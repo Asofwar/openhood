@@ -560,6 +560,7 @@ name = "oh-formats"
 version = "0.0.1"
 dependencies = [
  "half",
+ "oh-dbpf",
  "proptest",
  "thiserror",
 ]

@@ -1,0 +1,227 @@
+use oh_dbpf::Tgi;
+use thiserror::Error;
+
+/// Index buffer chunks.
+pub mod ibuf;
+/// Mesh group chunks.
+pub mod mlod;
+/// Model LOD directory chunks.
+pub mod modl;
+/// Vertex buffer chunks.
+pub mod vbuf;
+/// Vertex layout chunks.
+pub mod vrtf;
+
+mod material;
+mod mesh;
+mod reader;
+
+pub use mesh::{Mesh, MeshPart, TextureBinding};
+
+use reader::Reader;
+
+/// Failure to parse a scenegraph or resolve a mesh.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The container version is not supported.
+    #[error("unsupported RCOL version {0:#010x}")]
+    Version(u32),
+    /// A section extends past the available input.
+    #[error("RCOL data is truncated in {0}")]
+    Truncated(&'static str),
+    /// A field is inconsistent with the format.
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+    /// The referenced chunk or resource is missing.
+    #[error("cannot resolve {0}")]
+    Reference(&'static str),
+    /// A vertex declaration cannot be decoded.
+    #[error("unsupported vertex format {0:#x}")]
+    VertexFormat(u32),
+    /// The mesh primitive cannot be converted to triangles.
+    #[error("unsupported mesh primitive {0}")]
+    Primitive(u8),
+    /// The requested mesh data could not be allocated.
+    #[error("cannot allocate mesh data")]
+    Allocation(#[from] std::collections::TryReserveError),
+}
+
+/// One internal block with its original data, including unknown block types.
+#[derive(Debug)]
+pub struct Chunk<'a> {
+    /// The internal key in the scenegraph directory.
+    pub tgi: Tgi,
+    /// The unmodified bytes of the block.
+    pub data: &'a [u8],
+}
+
+impl Chunk<'_> {
+    /// Returns whether the first bytes carry the given block tag.
+    pub fn has_tag(&self, tag: &[u8; 4]) -> bool {
+        self.data.starts_with(tag)
+    }
+}
+
+/// Resolved internal or external target of a block reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// An ordinal into the container's internal blocks.
+    Chunk(usize),
+    /// An external package key.
+    External(Tgi),
+}
+
+/// A borrowed RCOL container with a parsed block directory.
+#[derive(Debug)]
+pub struct Rcol<'a> {
+    /// Container version.
+    pub version: u32,
+    /// Internal blocks in directory order.
+    pub chunks: Vec<Chunk<'a>>,
+    /// External package keys in directory order.
+    pub external: Vec<Tgi>,
+    public: usize,
+}
+
+/// Parses the versioned RCOL directory and borrows its internal blocks.
+pub fn parse(input: &[u8]) -> Result<Rcol<'_>, Error> {
+    let header = "RCOL header";
+    let mut reader = Reader::new(input, header);
+    let version = reader.word()?;
+    if !matches!(version, 1 | 3 | 4) {
+        return Err(Error::Version(version));
+    }
+    let public = reader.count()?;
+    reader.skip(4)?;
+    let external = reader.count()?;
+    let internal = reader.count()?;
+    if public > internal {
+        return Err(Error::Invalid("RCOL public chunk count"));
+    }
+    let key_bytes = internal
+        .checked_add(external)
+        .and_then(|count| count.checked_mul(16))
+        .ok_or(Error::Truncated(header))?;
+    let positions = internal.checked_mul(8).ok_or(Error::Truncated(header))?;
+    let mut keys = Reader::new(reader.take(key_bytes)?, "RCOL keys");
+    let ranges = reader.take(positions)?;
+    let directory_end = input.len() - reader.remaining().len();
+    let mut offsets = Reader::new(ranges, "RCOL chunk ranges");
+    let mut chunks = Vec::with_capacity(internal);
+    for _ in 0..internal {
+        let tgi = keys.itg()?;
+        let offset = offsets.count()?;
+        let length = offsets.count()?;
+        if length != 0 && offset < directory_end {
+            return Err(Error::Invalid("RCOL chunk offset"));
+        }
+        let data = input
+            .get(offset..)
+            .and_then(|tail| tail.get(..length))
+            .ok_or(Error::Truncated("RCOL chunk"))?;
+        chunks.push(Chunk { tgi, data });
+    }
+    let external = (0..external)
+        .map(|_| keys.itg())
+        .collect::<Result<_, _>>()?;
+    Ok(Rcol {
+        version,
+        chunks,
+        external,
+        public,
+    })
+}
+
+impl Rcol<'_> {
+    /// Resolves a one-based public, private or external reference.
+    pub fn resolve(&self, reference: u32) -> Option<Target> {
+        let slot = ((reference & 0x0fff_ffff) as usize).checked_sub(1)?;
+        match reference >> 28 {
+            0 if slot < self.public => Some(Target::Chunk(slot)),
+            1 => {
+                let slot = self.public.checked_add(slot)?;
+                self.chunks.get(slot).map(|_| Target::Chunk(slot))
+            }
+            2 | 3 => self.external.get(slot).copied().map(Target::External),
+            _ => None,
+        }
+    }
+
+    fn key(&self, reference: u32) -> Option<Tgi> {
+        match self.resolve(reference)? {
+            Target::Chunk(index) => self.chunks.get(index).map(|chunk| chunk.tgi),
+            Target::External(tgi) => Some(tgi),
+        }
+    }
+
+    fn chunk(
+        &self,
+        reference: u32,
+        tag: &[u8; 4],
+        field: &'static str,
+    ) -> Result<&Chunk<'_>, Error> {
+        let Some(Target::Chunk(index)) = self.resolve(reference) else {
+            return Err(Error::Reference(field));
+        };
+        self.chunks
+            .get(index)
+            .filter(|chunk| chunk.has_tag(tag))
+            .ok_or(Error::Reference(field))
+    }
+
+    /// Describes the LOD links of the first MODL block without loading external resources.
+    pub fn lods(&self) -> Result<Vec<modl::Lod>, Error> {
+        let chunk = self
+            .chunks
+            .iter()
+            .find(|chunk| chunk.has_tag(b"MODL"))
+            .ok_or(Error::Reference("MODL block"))?;
+        modl::parse(chunk.data)?
+            .into_iter()
+            .map(|raw| {
+                let target = self
+                    .key(raw.reference)
+                    .ok_or(Error::Reference("MODL LOD"))?;
+                Ok(modl::Lod {
+                    id: raw.id,
+                    flags: raw.flags,
+                    target,
+                    reference: raw.reference,
+                })
+            })
+            .collect()
+    }
+
+    /// Decodes the first internal MLOD block into a triangle mesh.
+    pub fn decode_mesh(&self) -> Result<Mesh, Error> {
+        let chunk = self
+            .chunks
+            .iter()
+            .find(|chunk| chunk.has_tag(b"MLOD"))
+            .ok_or(Error::Reference("MLOD block"))?;
+        mesh::decode(self, chunk.data)
+    }
+
+    /// Decodes a MODL LOD, asking the caller for external MLOD bytes if needed.
+    pub fn decode_lod<B: AsRef<[u8]>>(
+        &self,
+        lod: &modl::Lod,
+        mut load_external: impl FnMut(Tgi) -> Option<B>,
+    ) -> Result<Mesh, Error> {
+        if self.key(lod.reference) != Some(lod.target) {
+            return Err(Error::Reference("MODL LOD"));
+        }
+        let mut mesh = match self.resolve(lod.reference) {
+            Some(Target::Chunk(_)) => {
+                mesh::decode(self, self.chunk(lod.reference, b"MLOD", "MLOD block")?.data)?
+            }
+            Some(Target::External(tgi)) => {
+                let bytes = load_external(tgi).ok_or(Error::Reference("external MLOD"))?;
+                parse(bytes.as_ref())?.decode_mesh()?
+            }
+            None => return Err(Error::Reference("MODL LOD")),
+        };
+        mesh.lods.push(*lod);
+        Ok(mesh)
+    }
+}

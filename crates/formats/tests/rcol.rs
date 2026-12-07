@@ -1,0 +1,182 @@
+use oh_dbpf::Tgi;
+use oh_formats::{rcol, types};
+use proptest::prelude::*;
+
+fn push(bytes: &mut Vec<u8>, words: &[u32]) {
+    for value in words {
+        bytes.extend(value.to_le_bytes());
+    }
+}
+
+fn tagged(tag: &[u8; 4], words: &[u32]) -> Vec<u8> {
+    let mut bytes = tag.to_vec();
+    push(&mut bytes, words);
+    bytes
+}
+
+fn key(type_id: u32, instance: u64) -> Tgi {
+    Tgi {
+        type_id,
+        group: 0x40,
+        instance,
+    }
+}
+
+fn triangle() -> Vec<u8> {
+    let vrtf = tagged(
+        b"VRTF",
+        &[2, 24, 3, 0, 0x0002_0000, 0x0c05_0001, 0x1001_0002],
+    );
+    let mut vbuf = tagged(b"VBUF", &[0x101, 0, 0]);
+    for (pos, uv) in [
+        ([0.0f32, 0.0, 0.0], [0.0f32, 0.0]),
+        ([1.0, 0.0, 0.0], [1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 1.0]),
+    ] {
+        vbuf.extend(pos.into_iter().flat_map(f32::to_le_bytes));
+        vbuf.extend([255, 128, 128, 128]);
+        vbuf.extend(uv.into_iter().flat_map(f32::to_le_bytes));
+    }
+    let mut ibuf = tagged(b"IBUF", &[0x101, 1, 0]);
+    ibuf.extend([0i16, 1, 1].into_iter().flat_map(i16::to_le_bytes));
+    let mut mlod = tagged(b"MLOD", &[0x201, 1, 88]);
+    push(
+        &mut mlod,
+        &[
+            3,
+            0x1000_0004,
+            0x1000_0001,
+            0x1000_0002,
+            0x1000_0003,
+            3,
+            0,
+            0,
+            0,
+            0,
+            3,
+            1,
+        ],
+    );
+    push(&mut mlod, &[0; 10]);
+    let matd = tagged(
+        b"MATD",
+        &[
+            0x103,
+            0,
+            1,
+            48,
+            0,
+            0,
+            u32::from_le_bytes(*b"MTNF"),
+            0,
+            16,
+            1,
+            0x6cc0_fd85,
+            4,
+            4,
+            32,
+            0x3000_0001,
+            0,
+            0,
+            0,
+        ],
+    );
+    container(
+        1,
+        &[
+            (types::MLOD, mlod),
+            (0x01d0_e723, vrtf),
+            (0x01d0_e6fb, vbuf),
+            (0x01d0_e70f, ibuf),
+            (types::MATD, matd),
+            (0xdead_beef, vec![3, 4]),
+        ],
+        &[key(types::DDS, 100)],
+    )
+}
+
+fn container(public: u32, chunks: &[(u32, Vec<u8>)], external: &[Tgi]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    push(
+        &mut bytes,
+        &[3, public, 0, external.len() as u32, chunks.len() as u32],
+    );
+    for tgi in chunks
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, _))| key(*kind, i as u64 + 1))
+        .chain(external.iter().copied())
+    {
+        bytes.extend(tgi.instance.to_le_bytes());
+        push(&mut bytes, &[tgi.type_id, tgi.group]);
+    }
+    let mut offset = bytes.len() + chunks.len() * 8;
+    for (_, data) in chunks {
+        push(&mut bytes, &[offset as u32, data.len() as u32]);
+        offset += data.len();
+    }
+    for (_, data) in chunks {
+        bytes.extend(data);
+    }
+    bytes
+}
+
+#[test]
+fn decodes_triangle_with_private_chunks_and_delayed_texture() {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    assert_eq!(graph.chunks[5].tgi.type_id, 0xdead_beef);
+    assert_eq!(graph.chunks[5].data, [3, 4]);
+    let mesh = graph.decode_mesh().unwrap();
+    assert_eq!(
+        mesh.positions,
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    );
+    assert_eq!(mesh.normals, [[0.0, 0.0, 1.0]; 3]);
+    assert_eq!(mesh.uvs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+    assert_eq!(mesh.indices, [0, 1, 2]);
+    assert_eq!(mesh.material_refs, [key(types::MATD, 5)]);
+    assert_eq!(mesh.texture_refs, [key(types::DDS, 100)]);
+    assert_eq!(mesh.parts[0].indices, 0..3);
+}
+
+#[test]
+fn resolves_external_model_lods_without_loading_during_parse() {
+    let mut modl = tagged(b"MODL", &[0x102, 1]);
+    push(&mut modl, &[0; 9]);
+    push(&mut modl, &[0x3000_0001, 0, 2, 0, 0]);
+    let lod_key = key(types::MLOD, 8);
+    let mut bytes = container(1, &[(types::MODL, modl)], &[lod_key]);
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    let model = rcol::parse(&bytes).unwrap();
+    let lods = model.lods().unwrap();
+    assert_eq!(lods[0].target, lod_key);
+    let mesh = model
+        .decode_lod(&lods[0], |tgi| (tgi == lod_key).then(triangle))
+        .unwrap();
+    assert_eq!(mesh.indices, [0, 1, 2]);
+    assert_eq!(mesh.lods[0].id, 2);
+}
+
+#[test]
+fn a_declared_empty_mlod_has_no_geometry() {
+    let input = container(1, &[(types::MLOD, tagged(b"MLOD", &[0x201, 0]))], &[]);
+    let mesh = rcol::parse(&input).unwrap().decode_mesh().unwrap();
+    assert!(mesh.indices.is_empty());
+    assert!(mesh.positions.is_empty());
+}
+
+proptest! {
+    #[test]
+    fn malformed_rcol_never_panics(edits in prop::collection::vec((any::<usize>(), any::<u8>()), 0..16)) {
+        let mut data = triangle();
+        for (index, mask) in edits {
+            let offset = index % data.len();
+            data[offset] ^= mask;
+        }
+        if let Ok(graph) = rcol::parse(&data) {
+            let _ = graph.decode_mesh();
+            let _ = graph.lods();
+        }
+    }
+}

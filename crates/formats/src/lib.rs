@@ -2,6 +2,9 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Scenegraph block directories, mesh layout and buffers.
+pub mod rcol;
+
 /// Version 2 localization string tables.
 pub mod stbl;
 /// DDS pixel formats, borrowed mip payloads, and RGBA previews.
