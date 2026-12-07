@@ -49,6 +49,17 @@ enum Command {
     },
     /// Summarize one package or recursively scan a directory of packages.
     Stats { path: PathBuf },
+    /// Compare cold and cached VFS startup for an installed game.
+    VfsStats {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Optional index cache file. Defaults to the user's cache directory.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -72,6 +83,11 @@ fn main() -> Result<()> {
             type_id,
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
+        Command::VfsStats {
+            game_dir,
+            user_dir,
+            cache,
+        } => stats::vfs(game_dir, user_dir.as_deref(), cache.as_deref(), &mut output),
     };
     output.flush().context("cannot flush standard output")?;
     result

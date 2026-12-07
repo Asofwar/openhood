@@ -1,3 +1,350 @@
 //! Virtual file system: merges base game, expansion and user packages into one TGI key space with override priority.
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
+
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::SystemTime,
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use rayon::prelude::*;
+use walkdir::WalkDir;
+
+mod cache;
+mod install;
+
+pub use install::GameInstall;
+
+/// One package or a directory of packages with a common override priority.
+#[derive(Clone, Debug, Hash)]
+pub struct Source {
+    path: PathBuf,
+    priority: i32,
+    label: String,
+}
+
+impl Source {
+    /// Creates a source. Higher priorities override lower priorities.
+    pub fn new(path: impl Into<PathBuf>, priority: i32) -> Self {
+        let path = path.into();
+        let label = path.display().to_string();
+        Self {
+            path,
+            priority,
+            label,
+        }
+    }
+
+    /// Returns the package or directory path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the priority used for overrides.
+    pub fn priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+/// A resource selected by the VFS index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceRef {
+    tgi: Tgi,
+    package: u32,
+    entry: u32,
+}
+
+impl ResourceRef {
+    /// Returns the key of the indexed resource.
+    pub fn tgi(&self) -> Tgi {
+        self.tgi
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct Stamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata =
+            fs::metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+struct File {
+    path: PathBuf,
+    stamp: Stamp,
+    priority: i32,
+    package: OnceLock<Package>,
+}
+
+impl File {
+    fn open(&self) -> Result<Package> {
+        ensure!(
+            Stamp::read(&self.path)? == self.stamp,
+            "package changed: {}",
+            self.path.display()
+        );
+        let package = Package::open(&self.path)
+            .with_context(|| format!("cannot read {}", self.path.display()))?;
+        ensure!(
+            Stamp::read(&self.path)? == self.stamp,
+            "package changed: {}",
+            self.path.display()
+        );
+        Ok(package)
+    }
+}
+
+/// An ordered index over package data. Packages are loaded lazily for resource reads.
+pub struct Vfs {
+    files: Vec<File>,
+    rows: Vec<ResourceRef>,
+    overrides: usize,
+    package_counts: BTreeMap<String, usize>,
+    cache_hit: bool,
+}
+
+impl Vfs {
+    /// Builds an index or loads a valid cache from the user's cache directory.
+    pub fn new(sources: Vec<Source>) -> Result<Self> {
+        Self::open_default(&sources, false)
+    }
+
+    /// Forces an index rebuild and refreshes the cache in the user's cache directory.
+    pub fn rebuild(sources: Vec<Source>) -> Result<Self> {
+        Self::open_default(&sources, true)
+    }
+
+    /// Uses a caller-specified cache file.
+    pub fn with_cache(sources: Vec<Source>, path: &Path) -> Result<Self> {
+        Self::open(&sources, Some(path), false)
+    }
+
+    /// Forces a rebuild and refreshes a caller-specified cache file.
+    pub fn rebuild_with_cache(sources: Vec<Source>, path: &Path) -> Result<Self> {
+        Self::open(&sources, Some(path), true)
+    }
+
+    fn open_default(sources: &[Source], refresh: bool) -> Result<Self> {
+        let mut hasher = DefaultHasher::new();
+        sources.hash(&mut hasher);
+        let path = dirs::cache_dir().map(|root| {
+            root.join("openhood")
+                .join(format!("vfs-{:016x}.idx", hasher.finish()))
+        });
+        Self::open(sources, path.as_deref(), refresh)
+    }
+
+    fn open(sources: &[Source], path: Option<&Path>, refresh: bool) -> Result<Self> {
+        let (files, package_counts) = collect_files(sources)?;
+        let manifest = cache::manifest(&files);
+        if let Some(path) = path.filter(|_| !refresh) {
+            if let Ok((rows, overrides)) = cache::load(path, &manifest, files.len()) {
+                return Ok(Self {
+                    files,
+                    rows,
+                    overrides,
+                    package_counts,
+                    cache_hit: true,
+                });
+            }
+        }
+        let (rows, overrides) = build_index(&files)?;
+        if let Some(path) = path {
+            cache::save(path, &manifest, &rows, overrides)
+                .with_context(|| format!("cannot save VFS cache {}", path.display()))?;
+        }
+        Ok(Self {
+            files,
+            rows,
+            overrides,
+            package_counts,
+            cache_hit: false,
+        })
+    }
+
+    /// Finds the winning resource for a key.
+    pub fn get(&self, tgi: &Tgi) -> Option<ResourceRef> {
+        self.rows
+            .binary_search_by_key(tgi, |row| row.tgi)
+            .ok()
+            .map(|index| self.rows[index])
+    }
+
+    /// Reads the winning resource, borrowing uncompressed data when possible.
+    ///
+    /// References are valid for the VFS that issued them.
+    pub fn read(&self, resource: &ResourceRef) -> Result<Cow<'_, [u8]>> {
+        ensure!(
+            self.get(&resource.tgi) == Some(*resource),
+            "resource is not in this VFS"
+        );
+        let file = &self.files[resource.package as usize];
+        let package = match file.package.get() {
+            Some(package) => package,
+            None => {
+                let opened = file.open()?;
+                file.package.get_or_init(|| opened)
+            }
+        };
+        let entry = package
+            .entries()
+            .get(resource.entry as usize)
+            .filter(|entry| entry.tgi == resource.tgi)
+            .context("cached resource does not match its package index")?;
+        package
+            .read(entry)
+            .with_context(|| format!("cannot read {} from {}", entry.tgi, file.path.display()))
+    }
+
+    /// Iterates over winning resources of the requested type in key order.
+    pub fn iter_type(&self, type_id: u32) -> impl Iterator<Item = ResourceRef> + '_ {
+        let start = self.rows.partition_point(|row| row.tgi.type_id < type_id);
+        self.rows[start..]
+            .iter()
+            .copied()
+            .take_while(move |row| row.tgi.type_id == type_id)
+    }
+
+    /// Returns the number of unique keys.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Reports whether there are no indexed keys.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Returns the number of entries hidden by another entry with the same key.
+    pub fn overrides(&self) -> usize {
+        self.overrides
+    }
+
+    /// Returns the number of distinct packages selected per source label.
+    pub fn package_counts(&self) -> &BTreeMap<String, usize> {
+        &self.package_counts
+    }
+
+    /// Reports whether this instance loaded a valid disk cache.
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+}
+
+fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
+    let mut owners = HashMap::new();
+    for (source_id, source) in sources.iter().enumerate() {
+        let path = source
+            .path
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", source.path.display()))?;
+        if path.is_dir() {
+            for path in find_packages(&path)? {
+                assign(&mut owners, path, source.priority, source_id);
+            }
+        } else {
+            ensure!(
+                path.is_file(),
+                "not a package or directory: {}",
+                path.display()
+            );
+            assign(&mut owners, path, source.priority, source_id);
+        }
+    }
+    let mut ordered: Vec<_> = owners.into_iter().collect();
+    ordered.sort_unstable_by(|(path_a, rule_a), (path_b, rule_b)| {
+        rule_a.cmp(rule_b).then_with(|| path_a.cmp(path_b))
+    });
+
+    let mut package_counts = BTreeMap::new();
+    let mut files = Vec::with_capacity(ordered.len());
+    for (path, (priority, source_id)) in ordered {
+        *package_counts
+            .entry(sources[source_id].label.clone())
+            .or_default() += 1;
+        files.push(File {
+            stamp: Stamp::read(&path)?,
+            path,
+            priority,
+            package: OnceLock::new(),
+        });
+    }
+    Ok((files, package_counts))
+}
+
+fn assign(
+    owners: &mut HashMap<PathBuf, (i32, usize)>,
+    path: PathBuf,
+    priority: i32,
+    source_id: usize,
+) {
+    let rule = (priority, source_id);
+    let owner = owners.entry(path).or_insert(rule);
+    *owner = (*owner).max(rule);
+}
+
+fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for item in WalkDir::new(path).follow_root_links(false) {
+        let item = item?;
+        if item.file_type().is_file()
+            && item.path().extension().is_some_and(|ext| {
+                ["package", "world", "dbc"]
+                    .iter()
+                    .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+            })
+        {
+            paths.push(item.into_path());
+        }
+    }
+    Ok(paths)
+}
+
+fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
+    ensure!(u32::try_from(files.len()).is_ok(), "too many packages");
+    let indices: Result<Vec<_>> = files
+        .par_iter()
+        .enumerate()
+        .map(|(package, file)| {
+            let package_index = file.open()?;
+            let entries = package_index.entries();
+            ensure!(
+                u32::try_from(entries.len()).is_ok(),
+                "too many entries in {}",
+                file.path.display()
+            );
+            Ok(entries
+                .iter()
+                .enumerate()
+                .map(|(entry, node)| ResourceRef {
+                    tgi: node.tgi,
+                    package: package as u32,
+                    entry: entry as u32,
+                })
+                .collect::<Vec<_>>())
+        })
+        .collect();
+    let mut rows: Vec<_> = indices?.into_iter().flatten().collect();
+    rows.par_sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
+    let total = rows.len();
+    rows.dedup_by_key(|row| row.tgi);
+    let overrides = total - rows.len();
+    Ok((rows, overrides))
+}

@@ -1,0 +1,248 @@
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use anyhow::{ensure, Context, Result};
+use glob::{MatchOptions, Pattern};
+
+use crate::{find_packages, Source};
+
+const MATCH_OPTIONS: MatchOptions = MatchOptions {
+    case_sensitive: false,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+const PACK_ORDER: &[&str] = &[
+    "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "EP7",
+    "SP7", "EP8", "SP8", "EP9", "SP9", "EP10", "EP11",
+];
+
+/// An explicitly located base game and its discovered content sources.
+#[derive(Debug)]
+pub struct GameInstall {
+    sources: Vec<Source>,
+}
+
+impl GameInstall {
+    /// Discovers base and add-on content under the provided installation root.
+    pub fn discover(root: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", root.display()))?;
+        ensure!(
+            root.join("GameData").is_dir(),
+            "no GameData directory in {}",
+            root.display()
+        );
+        let mut install = Self {
+            sources: Vec::new(),
+        };
+        install.add_layer(&root, "Base game", -10_000)?;
+        for (order, label) in PACK_ORDER.iter().enumerate() {
+            let path = root.join(label);
+            if path.join("GameData").is_dir() {
+                install.add_layer(&path, label, -9_000 + order as i32 * 8)?;
+            }
+        }
+        install.with_user_content(&root)
+    }
+
+    /// Adds a user-data directory explicitly supplied by the caller.
+    ///
+    /// Its Mods directory may define Priority and PackedFile rules in Resource.cfg.
+    pub fn with_user_content(mut self, root: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", root.display()))?;
+        for (name, priority) in [
+            ("DCCache", 500),
+            ("InstalledWorlds", 500),
+            ("Library", 500),
+            ("Collections", 500),
+        ] {
+            let path = root.join(name);
+            if path.is_dir() {
+                for file in find_packages(&path)? {
+                    self.add_file(file, name, priority);
+                }
+            }
+        }
+        let mods = root.join("Mods");
+        if mods.is_dir() {
+            if let Some(rules) = read_rules(&mods, &mods.join("Resource.cfg"))? {
+                for file in find_packages(&mods)? {
+                    if let Some(priority) = matching_priority(&mods, &file, &rules) {
+                        self.add_file(file, "Mods", priority);
+                    }
+                }
+            } else {
+                for (folder, priority) in [("Packages", 500), ("DCCache", 500), ("Overrides", 1000)]
+                {
+                    let path = mods.join(folder);
+                    if path.is_dir() {
+                        for file in find_packages(&path)? {
+                            self.add_file(file, "Mods", priority);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Returns the ordered package sources for the installation.
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
+    }
+
+    fn add_layer(&mut self, root: &Path, label: &str, fallback: i32) -> Result<()> {
+        let mut rules = Vec::new();
+        for name in ["GameData/Shared", "GameData/Win32", "Game/Bin"] {
+            if let Some(config) = read_rules(root, &root.join(name).join("Resource.cfg"))? {
+                rules.extend(config);
+            }
+        }
+        let mut files = Vec::new();
+        for name in ["GameData", "Game/Bin", "Thumbnails", "Caches"] {
+            let path = root.join(name);
+            if path.is_dir() {
+                files.extend(find_packages(&path)?);
+            }
+        }
+        files.sort_unstable();
+        for path in files {
+            let priority = matching_priority(root, &path, &rules).unwrap_or_else(|| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if name.starts_with("autobuild") {
+                    fallback + 3
+                } else if name.starts_with("deltabuild") || name.starts_with("deltapackage") {
+                    fallback + 2
+                } else if name.starts_with("fullbuild") {
+                    fallback + 1
+                } else {
+                    fallback
+                }
+            });
+            self.add_file(path, label, priority);
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, path: PathBuf, label: &str, priority: i32) {
+        self.sources.push(Source {
+            path,
+            priority,
+            label: label.to_owned(),
+        });
+    }
+}
+
+struct Rule {
+    pattern: Pattern,
+    priority: i32,
+}
+
+fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let config = String::from_utf8_lossy(&bytes);
+    let directory = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(scope).ok())
+        .unwrap_or(Path::new(""));
+    let mut rules = Vec::new();
+    let mut priority = 0;
+    let mut conditional = 0usize;
+    for (line_index, line) in config.trim_start_matches('\u{feff}').lines().enumerate() {
+        let Some((directive, args)) = line.trim().split_once(char::is_whitespace) else {
+            if line.trim().eq_ignore_ascii_case("end") {
+                conditional = conditional.saturating_sub(1);
+            }
+            continue;
+        };
+        if directive.eq_ignore_ascii_case("select") {
+            conditional += 1;
+            continue;
+        }
+        if directive.eq_ignore_ascii_case("end") {
+            conditional = conditional.saturating_sub(1);
+        }
+        if conditional != 0 {
+            continue;
+        }
+        let args = args.trim();
+        if directive.eq_ignore_ascii_case("priority") {
+            if let Some(number) = args.split_whitespace().next() {
+                priority = number.parse().with_context(|| {
+                    format!("invalid priority at {}:{}", path.display(), line_index + 1)
+                })?;
+            }
+        }
+        if directive.eq_ignore_ascii_case("packedfile") {
+            let pattern = if let Some(quoted) = args.strip_prefix('"') {
+                quoted.split_once('"').map(|(pattern, _)| pattern)
+            } else {
+                args.split_whitespace().next()
+            }
+            .with_context(|| {
+                format!(
+                    "invalid PackedFile at {}:{}",
+                    path.display(),
+                    line_index + 1
+                )
+            })?;
+            if let Some(pattern) = within_scope(directory, pattern) {
+                let pattern = Pattern::new(&pattern).with_context(|| {
+                    format!(
+                        "invalid PackedFile at {}:{}",
+                        path.display(),
+                        line_index + 1
+                    )
+                })?;
+                rules.push(Rule { pattern, priority });
+            }
+        }
+    }
+    Ok(Some(rules))
+}
+
+fn within_scope(directory: &Path, pattern: &str) -> Option<String> {
+    let pattern = pattern.replace('\\', "/");
+    if pattern.contains(':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in directory
+        .components()
+        .chain(Path::new(&pattern).components())
+    {
+        match part {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn matching_priority(scope: &Path, path: &Path, rules: &[Rule]) -> Option<i32> {
+    let relative = path.strip_prefix(scope).ok()?;
+    let path = relative.to_string_lossy().replace('\\', "/");
+    rules
+        .iter()
+        .filter(|rule| rule.pattern.matches_with(&path, MATCH_OPTIONS))
+        .map(|rule| rule.priority)
+        .max()
+}

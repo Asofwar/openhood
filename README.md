@@ -31,11 +31,14 @@ cargo run -p oh-tools --bin s3inspect -- list input.package --type 0xA --json
 cargo run -p oh-tools --bin s3inspect -- extract input.package 0000000A:00000000:0000000000000001 -o resource.bin
 cargo run -p oh-tools --bin s3inspect -- extract-all input.package -o extracted --type 0xA
 cargo run --release -p oh-tools --bin s3inspect -- stats "путь к установленной игре"
+cargo run --release -p oh-tools --bin s3inspect -- vfs-stats "путь к установленной игре"
 ```
 
 `--json` выдаёт по одному JSON-объекту на строку. `stats` читает индексы пакетов, показывает суммарные размеры и 20 самых частых типов. Для несжатых записей в сумму размера в памяти входит фактический размер ресурса. При ошибках чтения команда печатает сводку и возвращает ненулевой код.
 
 `extract-all` использует TGI как имя файла. На Windows разделители в имени заменяются на `_`. Извлечение сохраняет существующие файлы. Держи извлечённые ресурсы вне репозитория.
+
+`vfs-stats` показывает число пакетов по источникам, уникальные ключи, перекрытия и время холодного и повторного построения индекса. Для внешнего каталога пользовательского контента передай `--user-dir`. Правила загрузки описаны в [заметке об установке](docs/formats/install-layout.md).
 
 ## Документы
 
