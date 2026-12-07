@@ -5,8 +5,56 @@ use oh_dbpf::Tgi;
 use oh_formats::{objd, rcol, stbl, texture, types};
 use oh_vfs::Vfs;
 
-const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 const SHADOW_LOD: u32 = 0x0001_0000;
+
+/// One decoded mesh level with its resource key and model-level flags.
+pub struct ModelLod {
+    pub id: u32,
+    pub key: Tgi,
+    pub mesh: rcol::Mesh,
+}
+
+impl ModelLod {
+    /// Whether this LOD is used for projected shadows.
+    pub fn is_shadow(&self) -> bool {
+        self.id & SHADOW_LOD != 0
+    }
+}
+
+/// Decodes each available LOD of a MODL or standalone MLOD.
+///
+/// An unavailable or malformed child LOD leaves other detail levels available.
+pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) -> Result<()> {
+    ensure!(
+        matches!(key.type_id, types::MODL | types::MLOD),
+        "expected MODL or MLOD"
+    );
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing model {key}"))?;
+    let bytes = vfs.read(&entry)?;
+    let graph = rcol::parse(&bytes)?;
+    if key.type_id == types::MLOD {
+        visit(ModelLod {
+            id: key.group & SHADOW_LOD,
+            key,
+            mesh: graph.decode_mesh()?,
+        });
+    } else {
+        for lod in graph.lods()? {
+            if let Ok(mesh) = graph.decode_lod(&lod, |target| {
+                vfs.get(&target).and_then(|entry| vfs.read(&entry).ok())
+            }) {
+                visit(ModelLod {
+                    id: lod.id,
+                    key: lod.target,
+                    mesh,
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 /// An object catalog entry and the resources available in this installation.
 #[derive(Debug)]
@@ -62,8 +110,8 @@ impl<'a> Catalog<'a> {
         Ok(Self { vfs, strings })
     }
 
-    /// Resolves a catalog entry. Missing textures or models leave partial results.
-    pub fn resolve(&self, key: Tgi) -> Result<ResolvedObject> {
+    /// Reads object metadata and localized name without opening geometry or textures.
+    pub fn describe(&self, key: Tgi) -> Result<(String, objd::Object)> {
         ensure!(key.type_id == types::OBJD, "expected an OBJD resource key");
         let entry = self
             .vfs
@@ -78,6 +126,12 @@ impl<'a> Catalog<'a> {
             .filter(|text| !text.is_empty())
             .cloned()
             .unwrap_or_else(|| properties.internal_name.clone());
+        Ok((name, properties))
+    }
+
+    /// Resolves a catalog entry. Missing textures or models leave partial results.
+    pub fn resolve(&self, key: Tgi) -> Result<ResolvedObject> {
+        let (name, properties) = self.describe(key)?;
         let mut object = ResolvedObject {
             name,
             properties,
@@ -89,8 +143,11 @@ impl<'a> Catalog<'a> {
         };
         let mut diffuse = BTreeSet::new();
         if let Some(link) = object.properties.model_link {
-            for model in self.models(link) {
-                self.collect_model(model, &mut object, &mut diffuse);
+            for model in self.model_keys(link) {
+                let _ = visit_model_lods(self.vfs, model, |lod| {
+                    collect_mesh(model, &lod.mesh, lod.is_shadow(), &mut object, &mut diffuse);
+                    object.lods.insert(lod.key);
+                });
             }
         }
         for preset in &object.properties.materials {
@@ -106,7 +163,8 @@ impl<'a> Catalog<'a> {
         Ok(object)
     }
 
-    fn models(&self, key: Tgi) -> Vec<Tgi> {
+    /// Follows an OBJK or VPXY to its candidate model keys.
+    pub fn model_keys(&self, key: Tgi) -> Vec<Tgi> {
         let key = if key.type_id == types::OBJK {
             let Some(key) = self
                 .vfs
@@ -134,38 +192,6 @@ impl<'a> Catalog<'a> {
             return models;
         }
         vec![key]
-    }
-
-    fn collect_model(&self, model: Tgi, object: &mut ResolvedObject, diffuse: &mut BTreeSet<Tgi>) {
-        if !matches!(model.type_id, types::MODL | types::MLOD) {
-            return;
-        }
-        let Some(entry) = self.vfs.get(&model) else {
-            return;
-        };
-        let Ok(bytes) = self.vfs.read(&entry) else {
-            return;
-        };
-        let Ok(graph) = rcol::parse(&bytes) else {
-            return;
-        };
-        if model.type_id == types::MLOD {
-            if let Ok(mesh) = graph.decode_mesh() {
-                collect_mesh(model, &mesh, model.group & SHADOW_LOD != 0, object, diffuse);
-                object.lods.insert(model);
-            }
-        } else if let Ok(lods) = graph.lods() {
-            for lod in lods {
-                if let Ok(mesh) = graph.decode_lod(&lod, |key| {
-                    self.vfs
-                        .get(&key)
-                        .and_then(|entry| self.vfs.read(&entry).ok())
-                }) {
-                    collect_mesh(model, &mesh, lod.id & SHADOW_LOD != 0, object, diffuse);
-                    object.lods.insert(lod.target);
-                }
-            }
-        }
     }
 
     fn has_image(&self, key: Tgi) -> bool {
@@ -196,7 +222,7 @@ fn collect_mesh(
             .iter()
             .filter(|part| !part.indices.is_empty())
             .flat_map(|part| &part.textures)
-            .filter(|binding| binding.parameter == DIFFUSE_MAP)
+            .filter(|binding| binding.parameter == rcol::DIFFUSE_MAP)
             .map(|binding| binding.texture),
     );
 }

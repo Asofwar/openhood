@@ -1,0 +1,154 @@
+use std::ops::Range;
+
+use anyhow::{ensure, Context, Result};
+use oh_formats::{rcol::Mesh, texture};
+
+mod gpu;
+
+pub use gpu::{GpuMaterials, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget};
+pub use wgpu;
+
+/// Interleaved position, surface normal and UV.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+/// Validated vertex and index data ready for upload.
+#[derive(Debug)]
+pub struct PreparedMesh {
+    pub vertices: Vec<Vertex>,
+    pub triangles: Vec<u32>,
+    pub lines: Vec<u32>,
+    pub parts: Vec<Range<u32>>,
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+/// Interleaves vertex attributes, validates draw ranges and generates line indices.
+pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
+    let vertex_count = mesh.positions.len();
+    ensure!(
+        vertex_count > 0 && mesh.normals.len() == vertex_count && mesh.uvs.len() == vertex_count,
+        "inconsistent vertex arrays"
+    );
+    ensure!(
+        !mesh.indices.is_empty()
+            && mesh.indices.len().is_multiple_of(3)
+            && mesh.indices.len() <= u32::MAX as usize / 2
+            && mesh
+                .indices
+                .iter()
+                .all(|&index| (index as usize) < vertex_count),
+        "invalid triangle indices"
+    );
+    let mut min = mesh.positions[0];
+    let mut max = min;
+    for &index in &mesh.indices {
+        let position = mesh.positions[index as usize];
+        ensure!(
+            position.iter().all(|value| value.is_finite()),
+            "non-finite mesh position"
+        );
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    let center = std::array::from_fn(|axis| 0.5 * min[axis] + 0.5 * max[axis]);
+    let half = std::array::from_fn::<_, 3, _>(|axis| max[axis] - center[axis]);
+    let radius = half[0].hypot(half[1]).hypot(half[2]).max(0.001);
+    ensure!(radius.is_finite(), "mesh bounds overflow");
+    let vertices = mesh
+        .positions
+        .iter()
+        .zip(&mesh.normals)
+        .zip(&mesh.uvs)
+        .map(|((&position, &normal), &uv)| Vertex {
+            position,
+            normal,
+            uv,
+        })
+        .collect();
+    let lines = mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|face| [face[0], face[1], face[1], face[2], face[2], face[0]])
+        .collect();
+    let mut parts = Vec::with_capacity(mesh.parts.len().max(1));
+    for part in &mesh.parts {
+        let range = &part.indices;
+        ensure!(
+            range.start <= range.end
+                && range.end <= mesh.indices.len()
+                && range.start.is_multiple_of(3)
+                && range.end.is_multiple_of(3),
+            "invalid mesh part range"
+        );
+        parts.push(range.start as u32..range.end as u32);
+    }
+    if parts.is_empty() {
+        parts.push(0..mesh.indices.len() as u32);
+    }
+    Ok(PreparedMesh {
+        vertices,
+        triangles: mesh.indices.clone(),
+        lines,
+        parts,
+        center,
+        radius,
+    })
+}
+
+/// Pixel or block format used for the preview's base texture level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelLayout {
+    Bc1,
+    Bc3,
+    Rgba8,
+}
+
+/// Tightly packed color data or native BC blocks.
+#[derive(Debug)]
+pub struct PreparedTexture {
+    pub size: [u32; 2],
+    pub row_pitch: u32,
+    pub layout: PixelLayout,
+    pub data: Vec<u8>,
+}
+
+/// Preserves the original BC1/BC3 payload when supported by the adapter.
+pub fn prepare_texture(bytes: &[u8], compressed: bool) -> Result<PreparedTexture> {
+    let texture = texture::parse(bytes)?;
+    let mip = texture
+        .mips()
+        .first()
+        .context("texture has no base level")?;
+    let (width, height) = mip.dimensions();
+    if compressed && width.is_multiple_of(4) && height.is_multiple_of(4) {
+        let layout = match texture.format() {
+            texture::Format::Bc1 => Some(PixelLayout::Bc1),
+            texture::Format::Bc3 => Some(PixelLayout::Bc3),
+            _ => None,
+        };
+        if let Some(layout) = layout {
+            return Ok(PreparedTexture {
+                size: [width, height],
+                row_pitch: mip.row_pitch().try_into()?,
+                layout,
+                data: mip.data().to_vec(),
+            });
+        }
+    }
+    Ok(PreparedTexture {
+        size: [width, height],
+        row_pitch: width.checked_mul(4).context("texture pitch overflow")?,
+        layout: PixelLayout::Rgba8,
+        data: texture.to_rgba8(0)?,
+    })
+}
