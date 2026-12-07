@@ -4,6 +4,8 @@
 
 /// Character part catalog metadata and resource references.
 pub mod casp;
+/// Character geometry, skinning attributes and local material bindings.
+pub mod geom;
 /// Object catalog metadata and model references.
 pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
