@@ -2,9 +2,12 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
-use std::{fmt, io, path::Path};
+use std::{borrow::Cow, fmt, io, path::Path};
 
 use thiserror::Error;
+
+/// RefPack (QFS) codec for compressed package entries.
+pub mod refpack;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -74,6 +77,17 @@ pub enum DbpfError {
     /// The index fields are inconsistent or unsupported.
     #[error("invalid DBPF index: {0}")]
     InvalidIndex(&'static str),
+    /// The compressed resource could not be decoded.
+    #[error("cannot decode resource: {0}")]
+    RefPack(#[from] refpack::RefPackError),
+    /// The decoded resource size disagrees with the DBPF index.
+    #[error("DBPF index declares {expected} bytes but RefPack decoded {actual}")]
+    ResourceSizeMismatch {
+        /// Uncompressed size declared by the index.
+        expected: u32,
+        /// Number of bytes decoded.
+        actual: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -138,6 +152,24 @@ impl Package {
     pub fn raw(&self, entry: &IndexEntry) -> Result<&[u8]> {
         byte_range(self.backing.as_slice(), entry.offset, entry.file_size)
             .ok_or(DbpfError::OutOfBounds("resource"))
+    }
+
+    /// Borrows a stored resource or decodes a compressed one into an owned buffer.
+    ///
+    /// Pass an entry from this package to read its resource.
+    pub fn read(&self, entry: &IndexEntry) -> Result<Cow<'_, [u8]>> {
+        let raw = self.raw(entry)?;
+        if !entry.compressed {
+            return Ok(Cow::Borrowed(raw));
+        }
+        let decoded = refpack::decompress(raw)?;
+        if decoded.len() != entry.mem_size as usize {
+            return Err(DbpfError::ResourceSizeMismatch {
+                expected: entry.mem_size,
+                actual: decoded.len(),
+            });
+        }
+        Ok(Cow::Owned(decoded))
     }
 }
 
