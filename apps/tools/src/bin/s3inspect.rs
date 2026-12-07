@@ -8,8 +8,9 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
+use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use oh_dbpf::{IndexEntry, Package, Tgi};
-use oh_formats::{stbl, types};
+use oh_formats::{stbl, texture, types};
 use oh_vfs::{GameInstall, Vfs};
 
 #[path = "s3inspect/stats.rs"]
@@ -81,6 +82,21 @@ enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// Decode one texture from the installation and export a local PNG preview.
+    Texture {
+        game_dir: PathBuf,
+        #[arg(value_parser = parse_tgi)]
+        tgi: Tgi,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Zero-based mip level of the first face.
+        #[arg(long, default_value_t = 0)]
+        mip: usize,
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -116,13 +132,19 @@ fn main() -> Result<()> {
             user_dir,
             cache,
         } => {
-            let install = discover_install(game_dir, user_dir.as_deref())?;
-            let sources = install.sources().to_vec();
-            let vfs = match cache {
-                Some(path) => Vfs::with_cache(sources, &path)?,
-                None => Vfs::new(sources)?,
-            };
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
             strings::run(&vfs, lang, &find, &mut output)
+        }
+        Command::Texture {
+            game_dir,
+            tgi,
+            output,
+            mip,
+            user_dir,
+            cache,
+        } => {
+            let vfs = open_vfs(Some(game_dir), user_dir.as_deref(), cache.as_deref())?;
+            export_texture(&vfs, tgi, mip, &output)
         }
     };
     output.flush().context("cannot flush standard output")?;
@@ -138,6 +160,18 @@ fn discover_install(game_dir: Option<PathBuf>, user_dir: Option<&Path>) -> Resul
         install.with_user_content(user_dir)
     } else {
         Ok(install)
+    }
+}
+
+fn open_vfs(
+    game_dir: Option<PathBuf>,
+    user_dir: Option<&Path>,
+    cache: Option<&Path>,
+) -> Result<Vfs> {
+    let sources = discover_install(game_dir, user_dir)?.sources().to_vec();
+    match cache {
+        Some(path) => Vfs::with_cache(sources, path),
+        None => Vfs::new(sources),
     }
 }
 
@@ -257,14 +291,36 @@ fn write_resource(package: &Package, entry: &IndexEntry, output: &Path) -> Resul
     let bytes = package
         .read(entry)
         .with_context(|| format!("cannot read {}", entry.tgi))?;
+    write_output(output, |file| Ok(file.write_all(&bytes)?))
+}
+
+fn export_texture(vfs: &Vfs, tgi: Tgi, mip: usize, output: &Path) -> Result<()> {
+    let entry = vfs
+        .get(&tgi)
+        .with_context(|| format!("resource {tgi} not found"))?;
+    let bytes = vfs.read(&entry)?;
+    let texture = texture::parse(&bytes).with_context(|| format!("cannot parse texture {tgi}"))?;
+    let level = texture
+        .mips()
+        .get(mip)
+        .with_context(|| format!("texture {tgi} has no mip {mip}"))?;
+    let (width, height) = level.dimensions();
+    let rgba = texture
+        .to_rgba8(mip)
+        .with_context(|| format!("cannot decode texture {tgi}"))?;
+    write_output(output, |file| {
+        Ok(PngEncoder::new(file).write_image(&rgba, width, height, ExtendedColorType::Rgba8)?)
+    })
+}
+
+fn write_output(output: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("cannot stage {}", output.display()))?;
-    file.write_all(&bytes)
-        .with_context(|| format!("cannot write {}", output.display()))?;
+    write(file.as_file_mut()).with_context(|| format!("cannot write {}", output.display()))?;
     file.persist_noclobber(output)
         .with_context(|| format!("cannot create {}", output.display()))?;
     Ok(())

@@ -14,6 +14,7 @@ path = "src/bin/s3inspect.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-formats = { path = "../../crates/formats" }
 oh-vfs = { path = "../../crates/vfs" }

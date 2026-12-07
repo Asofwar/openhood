@@ -4,5 +4,7 @@
 
 /// Version 2 localization string tables.
 pub mod stbl;
+/// DDS pixel formats, borrowed mip payloads, and RGBA previews.
+pub mod texture;
 /// Community labels for known resource type IDs.
 pub mod types;
