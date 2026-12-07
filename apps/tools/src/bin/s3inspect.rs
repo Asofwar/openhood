@@ -1,6 +1,197 @@
-//! Package inspector. Implemented in `prompts/stage-1/04-s3inspect-cli.md`.
+//! Command-line inspector for DBPF packages.
 
-fn main() {
-    eprintln!("s3inspect: not implemented yet, see prompts/stage-1/04-s3inspect-cli.md");
-    std::process::exit(2);
+use std::{
+    fs,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{ensure, Context, Result};
+use clap::{Parser, Subcommand};
+use oh_dbpf::{IndexEntry, Package, Tgi};
+
+#[path = "s3inspect/stats.rs"]
+mod stats;
+
+#[derive(Parser)]
+#[command(about = "Inspect and extract DBPF packages")]
+#[command(after_help = "Extracted files contain game data. Keep them out of the repository.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the resource keys, sizes, and compression flags in a package.
+    List {
+        package: PathBuf,
+        #[arg(long = "type", value_name = "HEX", value_parser = parse_type)]
+        type_id: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a single resource identified by its hexadecimal TGI.
+    Extract {
+        package: PathBuf,
+        #[arg(value_parser = parse_tgi)]
+        tgi: Tgi,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Write the selected resources to a directory, naming each file by its TGI.
+    ExtractAll {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long = "type", value_name = "HEX", value_parser = parse_type)]
+        type_id: Option<u32>,
+    },
+    /// Summarize one package or recursively scan a directory of packages.
+    Stats { path: PathBuf },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let stdout = io::stdout();
+    let mut output = BufWriter::new(stdout.lock());
+    let result = match cli.command {
+        Command::List {
+            package,
+            type_id,
+            json,
+        } => list(&package, type_id, json, &mut output),
+        Command::Extract {
+            package,
+            tgi,
+            output,
+        } => extract(&package, tgi, &output),
+        Command::ExtractAll {
+            package,
+            output,
+            type_id,
+        } => extract_all(&package, &output, type_id),
+        Command::Stats { path } => stats::run(&path, &mut output),
+    };
+    output.flush().context("cannot flush standard output")?;
+    result
+}
+
+fn parse_type(value: &str) -> Result<u32> {
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    ensure!(
+        !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "expected a 32-bit hexadecimal type"
+    );
+    Ok(u32::from_str_radix(hex, 16)?)
+}
+
+fn parse_tgi(value: &str) -> Result<Tgi> {
+    let invalid = "expected TGI in TTTTTTTT:GGGGGGGG:IIIIIIIIIIIIIIII format";
+    let (type_id, rest) = value.split_once(':').context(invalid)?;
+    let (group, instance) = rest.split_once(':').context(invalid)?;
+    ensure!(
+        type_id.len() == 8
+            && group.len() == 8
+            && instance.len() == 16
+            && [type_id, group, instance]
+                .iter()
+                .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit())),
+        "{invalid}"
+    );
+    Ok(Tgi {
+        type_id: u32::from_str_radix(type_id, 16)?,
+        group: u32::from_str_radix(group, 16)?,
+        instance: u64::from_str_radix(instance, 16)?,
+    })
+}
+
+fn open(path: &Path) -> Result<Package> {
+    Package::open(path).with_context(|| format!("cannot open {}", path.display()))
+}
+
+fn filtered(package: &Package, type_id: Option<u32>) -> impl Iterator<Item = &IndexEntry> {
+    package
+        .entries()
+        .iter()
+        .filter(move |entry| type_id.map_or(true, |wanted| entry.tgi.type_id == wanted))
+}
+
+fn list(path: &Path, type_id: Option<u32>, json: bool, output: &mut impl Write) -> Result<()> {
+    let package = open(path)?;
+    if !json {
+        writeln!(
+            output,
+            "{:<34} {:>12} {:>12} Compressed",
+            "TGI", "File bytes", "Memory bytes"
+        )?;
+    }
+    for entry in filtered(&package, type_id) {
+        if json {
+            serde_json::to_writer(
+                &mut *output,
+                &serde_json::json!({
+                    "tgi": entry.tgi.to_string(),
+                    "file_size": entry.file_size,
+                    "mem_size": entry.mem_size,
+                    "compressed": entry.compressed,
+                }),
+            )?;
+            writeln!(output)?;
+        } else {
+            writeln!(
+                output,
+                "{} {:>12} {:>12} {}",
+                entry.tgi, entry.file_size, entry.mem_size, entry.compressed
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn extract(path: &Path, tgi: Tgi, output: &Path) -> Result<()> {
+    let package = open(path)?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == tgi)
+        .with_context(|| format!("resource {tgi} not found in {}", path.display()))?;
+    write_resource(&package, entry, output)
+}
+
+fn extract_all(path: &Path, output: &Path, type_id: Option<u32>) -> Result<()> {
+    let package = open(path)?;
+    fs::create_dir_all(output)
+        .with_context(|| format!("cannot create directory {}", output.display()))?;
+    for entry in filtered(&package, type_id) {
+        // Colons in the display form are reserved on Windows.
+        let name = entry.tgi.to_string();
+        let name = if cfg!(windows) {
+            name.replace(':', "_")
+        } else {
+            name
+        };
+        write_resource(&package, entry, &output.join(name))?;
+    }
+    Ok(())
+}
+
+fn write_resource(package: &Package, entry: &IndexEntry, output: &Path) -> Result<()> {
+    let bytes = package
+        .read(entry)
+        .with_context(|| format!("cannot read {}", entry.tgi))?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("cannot stage {}", output.display()))?;
+    file.write_all(&bytes)
+        .with_context(|| format!("cannot write {}", output.display()))?;
+    file.persist_noclobber(output)
+        .with_context(|| format!("cannot create {}", output.display()))?;
+    Ok(())
 }

@@ -9,7 +9,7 @@
 - [x] 01 Заголовок и индекс DBPF 2.0
 - [x] 02 Распаковка RefPack (QFS)
 - [x] 03 Writer пакетов для синтетических тестов и fuzz
-- [ ] 04 CLI `s3inspect`: list, extract, stats
+- [x] 04 CLI `s3inspect`: list, extract, stats
 - [ ] 05 VFS: поиск установки, объединение пакетов, приоритеты
 - [ ] 06 Таблица имён типов ресурсов и парсер STBL
 
