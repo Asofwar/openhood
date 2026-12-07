@@ -13,6 +13,8 @@ use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::{stbl, texture, types};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "s3inspect/cas_parts.rs"]
+mod cas_parts;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -101,6 +103,17 @@ enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// List character parts, categories, reference counts, and geometry availability.
+    CasParts {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Optional index cache file. Defaults to the user's cache directory.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -163,6 +176,14 @@ fn main() -> Result<()> {
         } => {
             let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
             objects::run(&vfs, lang, find.as_deref(), &mut output)
+        }
+        Command::CasParts {
+            game_dir,
+            user_dir,
+            cache,
+        } => {
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
+            cas_parts::run(&vfs, &mut output)
         }
         Command::Texture {
             game_dir,
