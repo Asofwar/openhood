@@ -1,3 +1,243 @@
 //! Reader for DBPF 2.0 .package containers: header, index, RefPack (QFS) decompression.
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
+
+use std::{fmt, io, path::Path};
+
+use thiserror::Error;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod mmap;
+
+const HEADER_SIZE: usize = 96;
+const SHARED_KEY_FIELDS: u32 = 0b111;
+
+type Result<T> = std::result::Result<T, DbpfError>;
+
+/// Resource key consisting of type, group, and instance identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Tgi {
+    /// Resource type identifier.
+    pub type_id: u32,
+    /// Resource group identifier, including its flag bits.
+    pub group: u32,
+    /// Full 64-bit instance identifier.
+    pub instance: u64,
+}
+
+impl fmt::Display for Tgi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:08X}:{:08X}:{:016X}",
+            self.type_id, self.group, self.instance
+        )
+    }
+}
+
+/// Location and storage metadata of a resource in a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    /// Resource key.
+    pub tgi: Tgi,
+    /// Absolute byte offset of the stored resource.
+    pub offset: u32,
+    /// Stored length in bytes.
+    pub file_size: u32,
+    /// Uncompressed length in bytes.
+    pub mem_size: u32,
+    /// Whether the stored resource is compressed.
+    pub compressed: bool,
+}
+
+/// Failure to open or interpret a DBPF package.
+#[derive(Debug, Error)]
+pub enum DbpfError {
+    /// Opening or reading the package failed.
+    #[error("cannot read package: {0}")]
+    Io(#[from] io::Error),
+    /// The header does not start with the DBPF signature.
+    #[error("invalid DBPF signature")]
+    InvalidMagic,
+    /// The container version is not DBPF 2.0.
+    #[error("unsupported DBPF version {major}.{minor}")]
+    UnsupportedVersion {
+        /// Major version from the header.
+        major: u32,
+        /// Minor version from the header.
+        minor: u32,
+    },
+    /// The specified section extends past the end of the package.
+    #[error("{0} is outside the package bounds")]
+    OutOfBounds(&'static str),
+    /// The index fields are inconsistent or unsupported.
+    #[error("invalid DBPF index: {0}")]
+    InvalidIndex(&'static str),
+}
+
+#[derive(Debug)]
+enum Backing {
+    Owned(Vec<u8>),
+    #[cfg(windows)]
+    Mapped(mmap::MappedFile),
+}
+
+impl Backing {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(windows)]
+            Self::Mapped(file) => file.as_slice(),
+        }
+    }
+}
+
+/// A read-only DBPF 2.0 container with a parsed resource index.
+#[derive(Debug)]
+pub struct Package {
+    backing: Backing,
+    entries: Vec<IndexEntry>,
+}
+
+impl Package {
+    /// Opens a package and parses its index.
+    ///
+    /// On Windows the file is memory mapped and held open with read sharing only.
+    /// Other platforms read the file into owned memory to avoid concurrent changes
+    /// to a file-backed mapping.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::new(Backing::Mapped(mmap::MappedFile::open(path.as_ref())?))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::from_bytes(std::fs::read(path)?)
+        }
+    }
+
+    /// Parses a package from owned bytes without copying the buffer.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::new(Backing::Owned(bytes))
+    }
+
+    fn new(backing: Backing) -> Result<Self> {
+        let entries = parse_index(backing.as_slice())?;
+        Ok(Self { backing, entries })
+    }
+
+    /// Returns the entries in their on-disk index order.
+    pub fn entries(&self) -> &[IndexEntry] {
+        &self.entries
+    }
+
+    /// Returns the byte range identified by an entry without decompressing it.
+    ///
+    /// Pass an entry from this package to read its resource.
+    pub fn raw(&self, entry: &IndexEntry) -> Result<&[u8]> {
+        byte_range(self.backing.as_slice(), entry.offset, entry.file_size)
+            .ok_or(DbpfError::OutOfBounds("resource"))
+    }
+}
+
+fn byte_range(bytes: &[u8], offset: u32, size: u32) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    bytes.get(start..end)
+}
+
+fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>> {
+    let header = bytes
+        .get(..HEADER_SIZE)
+        .ok_or(DbpfError::OutOfBounds("header"))?;
+    if !header.starts_with(b"DBPF") {
+        return Err(DbpfError::InvalidMagic);
+    }
+    let header_word = |offset: usize| {
+        header
+            .get(offset..)
+            .and_then(|tail| tail.first_chunk::<4>())
+            .map(|word| u32::from_le_bytes(*word))
+            .ok_or(DbpfError::OutOfBounds("header"))
+    };
+    let major = header_word(4)?;
+    let minor = header_word(8)?;
+    if (major, minor) != (2, 0) {
+        return Err(DbpfError::UnsupportedVersion { major, minor });
+    }
+    let count = header_word(36)?;
+    let size = header_word(44)?;
+    let offset = header_word(64)?;
+    if (count, size, offset) == (0, 0, 0) {
+        return Ok(Vec::new());
+    }
+    if offset < HEADER_SIZE as u32 {
+        return Err(DbpfError::InvalidIndex("index starts inside the header"));
+    }
+
+    let mut index = byte_range(bytes, offset, size).ok_or(DbpfError::OutOfBounds("index"))?;
+    let mut next_word = || -> Result<u32> {
+        let (word, remaining) = index
+            .split_first_chunk()
+            .ok_or(DbpfError::InvalidIndex("truncated field"))?;
+        index = remaining;
+        Ok(u32::from_le_bytes(*word))
+    };
+    let flags = next_word()?;
+    if flags & !SHARED_KEY_FIELDS != 0 {
+        return Err(DbpfError::InvalidIndex("unsupported shared field mask"));
+    }
+
+    let shared_count = flags.count_ones();
+    let expected_size = (8 - shared_count)
+        .checked_mul(count)
+        .and_then(|words| words.checked_add(1 + shared_count))
+        .and_then(|words| words.checked_mul(4));
+    if expected_size != Some(size) {
+        return Err(DbpfError::InvalidIndex(
+            "size does not match the entry count and mask",
+        ));
+    }
+
+    let mut shared = [None; 3];
+    for (bit, field) in shared.iter_mut().enumerate() {
+        if flags & (1 << bit) != 0 {
+            *field = Some(next_word()?);
+        }
+    }
+
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count as usize)
+        .map_err(|_| DbpfError::InvalidIndex("entry table cannot be allocated"))?;
+    for _ in 0..count {
+        let mut key_word = |bit: usize| shared[bit].map_or_else(&mut next_word, Ok);
+        let type_id = key_word(0)?;
+        let group = key_word(1)?;
+        let high = key_word(2)?;
+        let low = next_word()?;
+        let offset = next_word()?;
+        let file_size = next_word()? & 0x7fff_ffff;
+        let mem_size = next_word()?;
+        let compressed = match next_word()? as u16 {
+            0 => false,
+            0xffff => true,
+            _ => return Err(DbpfError::InvalidIndex("unknown compression marker")),
+        };
+        byte_range(bytes, offset, file_size).ok_or(DbpfError::OutOfBounds("resource"))?;
+        entries.push(IndexEntry {
+            tgi: Tgi {
+                type_id,
+                group,
+                instance: (u64::from(high) << 32) | u64::from(low),
+            },
+            offset,
+            file_size,
+            mem_size,
+            compressed,
+        });
+    }
+
+    Ok(entries)
+}

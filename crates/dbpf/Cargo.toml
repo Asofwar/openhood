@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+memmap2 = "0.9"
 
 [lints]
 workspace = true
