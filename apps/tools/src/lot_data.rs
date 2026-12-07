@@ -1,0 +1,108 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
+use oh_dbpf::Tgi;
+use oh_render::{
+    character_material::{ComposedTexture, Compositor},
+    preview::{wgpu, PixelLayout, PreparedMesh, PreparedTexture},
+    terrain::{self, Paint, PaintLayer, TerrainGrid},
+};
+use oh_world::lot::LotSpec;
+
+/// CPU terrain mesh and the paint inputs resolved from an authored lot.
+pub struct TerrainPreview<'a> {
+    pub mesh: PreparedMesh,
+    /// Material IDs that used their authored colors after a failed texture lookup.
+    pub texture_errors: BTreeMap<u32, String>,
+    size: [u32; 2],
+    base: u32,
+    layers: Vec<(u32, &'a [u8])>,
+    images: BTreeMap<u32, PreparedTexture>,
+}
+
+impl TerrainPreview<'_> {
+    /// Composes color shared by every chunk at the requested output resolution.
+    pub fn paint(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &Compositor,
+        output_size: [u32; 2],
+    ) -> Result<ComposedTexture> {
+        let layers: Vec<_> = self
+            .layers
+            .iter()
+            .map(|&(id, coverage)| PaintLayer {
+                image: &self.images[&id],
+                coverage,
+            })
+            .collect();
+        terrain::paint(
+            device,
+            queue,
+            compositor,
+            &Paint {
+                grid_size: self.size,
+                output_size,
+                base: &self.images[&self.base],
+                layers: &layers,
+            },
+        )
+    }
+}
+
+/// Builds the terrain mesh and loads each referenced image once per material.
+///
+/// The loader can use the shared DDS preparation path and choose BC or RGBA for
+/// the device. A missing or unreadable image uses its material's sRGBA color.
+pub fn prepare_terrain(
+    lot: &LotSpec,
+    chunk_cells: u32,
+    mut load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+) -> Result<TerrainPreview<'_>> {
+    lot.validate()?;
+    let mesh =
+        TerrainGrid::new(lot.size, lot.cell_size, &lot.terrain.heights)?.mesh(chunk_cells)?;
+    let base = lot.terrain.material;
+    let layers: Vec<_> = lot
+        .terrain
+        .layers
+        .iter()
+        .map(|layer| (layer.material, layer.coverage.as_slice()))
+        .collect();
+    let used: BTreeSet<_> = std::iter::once(base)
+        .chain(layers.iter().map(|&(id, _)| id))
+        .collect();
+    let mut images = BTreeMap::new();
+    let mut texture_errors = BTreeMap::new();
+    for material in lot
+        .materials
+        .iter()
+        .filter(|material| used.contains(&material.id))
+    {
+        let resolved = material.texture.and_then(|key| match load_texture(key.0) {
+            Ok(texture) => Some(texture),
+            Err(err) => {
+                texture_errors.insert(material.id, format!("{:#}", err));
+                None
+            }
+        });
+        images.insert(
+            material.id,
+            resolved.unwrap_or_else(|| PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: PixelLayout::Rgba8,
+                data: material.color.to_vec(),
+            }),
+        );
+    }
+    Ok(TerrainPreview {
+        mesh,
+        texture_errors,
+        size: lot.size,
+        base,
+        layers,
+        images,
+    })
+}
