@@ -1,0 +1,46 @@
+struct Surface {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+struct Parameters {
+    opacity: f32,
+    masked: u32,
+    padding: vec2<u32>,
+}
+
+@group(0) @binding(0) var color: texture_2d<f32>;
+@group(0) @binding(1) var mask: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> parameters: Parameters;
+
+@vertex
+fn triangle(@builtin(vertex_index) index: u32) -> Surface {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    let point = points[index];
+    return Surface(vec4(point, 0.0, 1.0), point * vec2(0.5, -0.5) + vec2(0.5));
+}
+
+fn texel(image: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = textureDimensions(image, 0);
+    let pixel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), vec2<i32>(size) - vec2(1));
+    return textureLoad(image, pixel, 0);
+}
+
+@fragment
+fn layer(input: Surface) -> @location(0) vec4<f32> {
+    let source = texel(color, input.uv);
+    var coverage = source.a * parameters.opacity;
+    if parameters.masked != 0u {
+        coverage *= texel(mask, input.uv).r;
+    }
+    return vec4(source.rgb * coverage, coverage);
+}
+
+@fragment
+fn resolve(input: Surface) -> @location(0) vec4<f32> {
+    let source = texel(color, input.uv);
+    if source.a <= 0.0 {
+        return vec4(0.0);
+    }
+    return vec4(source.rgb / source.a, source.a);
+}

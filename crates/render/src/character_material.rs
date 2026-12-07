@@ -1,0 +1,368 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::Tgi;
+use wgpu::{util::DeviceExt, *};
+
+use crate::{
+    gpu_texture::{image, upload},
+    preview::{PixelLayout, PreparedTexture},
+};
+
+/// Texture interpretation used for a composed map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Map {
+    /// sRGB color input and output with linear-light blending.
+    Color,
+    /// Linear numeric channels, such as scalar material properties.
+    LinearData,
+}
+
+/// Identifies the particular part, material variant and map targeted by a recipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MaterialSlot {
+    pub part: Tgi,
+    pub variant: Option<u16>,
+    pub map: Map,
+}
+
+/// An optional overlay. Mask red is interpreted as linear coverage.
+#[derive(Clone, Copy)]
+pub struct Layer<'a> {
+    pub image: Option<&'a PreparedTexture>,
+    pub mask: Option<&'a PreparedTexture>,
+    pub opacity: f32,
+}
+
+/// An independently authored material and its ordered overlays.
+pub struct Recipe<'a> {
+    pub slot: MaterialSlot,
+    pub base: &'a PreparedTexture,
+    pub layers: &'a [Layer<'a>],
+}
+
+/// An optional image that was absent and left the material unchanged.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SkippedLayer {
+    pub index: usize,
+}
+
+/// Sampleable texture bound to a character part's material slot.
+pub struct ComposedMaterial {
+    texture: Texture,
+    slot: MaterialSlot,
+    skipped: Vec<SkippedLayer>,
+    _allocation: Arc<Allocation>,
+}
+
+impl ComposedMaterial {
+    /// Returns the part, variant and map this texture supplies.
+    pub fn slot(&self) -> MaterialSlot {
+        self.slot
+    }
+
+    /// Borrows the output texture while its budget reservation remains live.
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
+    /// Lists optional layers omitted because their image was absent.
+    pub fn skipped(&self) -> &[SkippedLayer] {
+        &self.skipped
+    }
+}
+
+/// Executes alpha composition and accounts for live GPU texture payloads.
+pub struct Compositor {
+    layer: RenderPipeline,
+    color: RenderPipeline,
+    data: RenderPipeline,
+    budget: usize,
+    resident: Arc<AtomicUsize>,
+}
+
+impl Compositor {
+    /// Creates the composition pipelines and their shared texture budget.
+    pub fn new(device: &Device, budget_bytes: usize) -> Self {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Character material compositor"),
+            source: ShaderSource::Wgsl(include_str!("character_material.wgsl").into()),
+        });
+        Self {
+            layer: pipeline(
+                device,
+                &shader,
+                "layer",
+                TextureFormat::Rgba16Float,
+                Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            color: pipeline(
+                device,
+                &shader,
+                "resolve",
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ),
+            data: pipeline(device, &shader, "resolve", TextureFormat::Rgba8Unorm, None),
+            budget: budget_bytes,
+            resident: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Reports output payloads and temporary textures in flight.
+    pub fn resident_bytes(&self) -> usize {
+        self.resident.load(Ordering::Relaxed)
+    }
+
+    /// Queues source-over composition and returns an owned, straight-alpha texture.
+    pub fn compose(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        recipe: &Recipe<'_>,
+    ) -> Result<ComposedMaterial> {
+        validate(device, recipe.base)?;
+        let mut skipped = Vec::new();
+        let mut sources = vec![(recipe.base, None, 1.0)];
+        let pixels = (recipe.base.size[0] as usize)
+            .checked_mul(recipe.base.size[1] as usize)
+            .context("texture area overflow")?;
+        let output_bytes = pixels
+            .checked_mul(4)
+            .context("output texture size overflow")?;
+        let mut temporary_bytes = pixels
+            .checked_mul(8)
+            .context("intermediate texture size overflow")?;
+        temporary_bytes = checked_add(temporary_bytes, recipe.base.data.len())?;
+        for (index, layer) in recipe.layers.iter().enumerate() {
+            let Some(data) = layer.image else {
+                skipped.push(SkippedLayer { index });
+                continue;
+            };
+            ensure!(
+                (0.0..=1.0).contains(&layer.opacity),
+                "invalid opacity for layer {index}"
+            );
+            validate(device, data)?;
+            temporary_bytes = checked_add(temporary_bytes, data.data.len())?;
+            if let Some(mask) = layer.mask {
+                validate(device, mask)?;
+                temporary_bytes = checked_add(temporary_bytes, mask.data.len())?;
+            }
+            sources.push((data, layer.mask, layer.opacity));
+        }
+        let temporary = self.reserve(temporary_bytes)?;
+        let allocation = Arc::new(self.reserve(output_bytes)?);
+        let srgb = recipe.slot.map == Map::Color;
+        let intermediate = image(
+            device,
+            recipe.base.size,
+            TextureFormat::Rgba16Float,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        );
+        let (format, pipeline) = if srgb {
+            (TextureFormat::Rgba8UnormSrgb, &self.color)
+        } else {
+            (TextureFormat::Rgba8Unorm, &self.data)
+        };
+        let output = image(
+            device,
+            recipe.base.size,
+            format,
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        );
+        let layer_layout = self.layer.get_bind_group_layout(0);
+        let bindings = sources
+            .into_iter()
+            .map(|(data, mask, opacity)| {
+                layer_binding(device, queue, &layer_layout, data, mask, opacity, srgb)
+            })
+            .collect::<Vec<_>>();
+        let middle_view = intermediate.create_view(&Default::default());
+        let output_view = output.create_view(&Default::default());
+        let resolve = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Character material resolve binding"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[texture_binding(0, &middle_view)],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        draw(&mut encoder, &middle_view, &self.layer, &bindings);
+        draw(&mut encoder, &output_view, pipeline, &[resolve]);
+        queue.submit([encoder.finish()]);
+        let submitted_output = allocation.clone();
+        queue.on_submitted_work_done(move || drop((temporary, submitted_output)));
+        Ok(ComposedMaterial {
+            texture: output,
+            slot: recipe.slot,
+            skipped,
+            _allocation: allocation,
+        })
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<Allocation> {
+        self.resident
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes).filter(|new| *new <= self.budget)
+            })
+            .ok()
+            .context("character material texture budget exceeded")?;
+        Ok(Allocation {
+            bytes,
+            resident: self.resident.clone(),
+        })
+    }
+}
+
+struct Allocation {
+    bytes: usize,
+    resident: Arc<AtomicUsize>,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.resident.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn pipeline(
+    device: &Device,
+    shader: &ShaderModule,
+    entry: &str,
+    format: TextureFormat,
+    blend: Option<BlendState>,
+) -> RenderPipeline {
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Character composition pass"),
+        layout: None,
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some("triangle"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn draw(
+    encoder: &mut CommandEncoder,
+    view: &TextureView,
+    pipeline: &RenderPipeline,
+    bindings: &[BindGroup],
+) {
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::TRANSPARENT),
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    for binding in bindings {
+        pass.set_bind_group(0, binding, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn layer_binding(
+    device: &Device,
+    queue: &Queue,
+    layout: &BindGroupLayout,
+    data: &PreparedTexture,
+    mask: Option<&PreparedTexture>,
+    opacity: f32,
+    srgb: bool,
+) -> BindGroup {
+    let color = upload(device, queue, data, srgb).create_view(&Default::default());
+    let mask_view =
+        mask.map(|mask| upload(device, queue, mask, false).create_view(&Default::default()));
+    let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Character layer parameters"),
+        contents: bytemuck::cast_slice(&[opacity.to_bits(), u32::from(mask.is_some()), 0, 0]),
+        usage: BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Character layer binding"),
+        layout,
+        entries: &[
+            texture_binding(0, &color),
+            texture_binding(1, mask_view.as_ref().unwrap_or(&color)),
+            BindGroupEntry {
+                binding: 2,
+                resource: parameters.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn texture_binding(binding: u32, view: &TextureView) -> BindGroupEntry<'_> {
+    BindGroupEntry {
+        binding,
+        resource: BindingResource::TextureView(view),
+    }
+}
+
+fn validate(device: &Device, texture: &PreparedTexture) -> Result<()> {
+    let [width, height] = texture.size;
+    let limit = device.limits().max_texture_dimension_2d;
+    ensure!(
+        width > 0 && height > 0 && width <= limit && height <= limit,
+        "texture dimensions exceed device limits"
+    );
+    let (pitch, rows) = match texture.layout {
+        PixelLayout::Rgba8 => (width.checked_mul(4).context("RGBA pitch overflow")?, height),
+        layout => {
+            ensure!(
+                device.features().contains(Features::TEXTURE_COMPRESSION_BC),
+                "BC texture requires device support"
+            );
+            ensure!(
+                width.is_multiple_of(4) && height.is_multiple_of(4),
+                "BC texture needs block-aligned dimensions"
+            );
+            (
+                width / 4
+                    * if matches!(layout, PixelLayout::Bc1) {
+                        8
+                    } else {
+                        16
+                    },
+                height / 4,
+            )
+        }
+    };
+    ensure!(
+        pitch == texture.row_pitch
+            && (pitch as usize).checked_mul(rows as usize) == Some(texture.data.len()),
+        "texture payload size does not match its layout"
+    );
+    Ok(())
+}
+
+fn checked_add(left: usize, right: usize) -> Result<usize> {
+    left.checked_add(right).context("texture budget overflow")
+}

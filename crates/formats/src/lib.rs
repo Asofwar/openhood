@@ -4,6 +4,8 @@
 
 /// Character part catalog metadata and resource references.
 pub mod casp;
+/// Read-only texture recipe and skin tone reference tables.
+pub mod character_materials;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
 /// Blend geometry and body or facial blend reference records.

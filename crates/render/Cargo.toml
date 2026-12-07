@@ -11,6 +11,7 @@ rust-version = "1.95"
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
+oh-dbpf = { path = "../dbpf" }
 oh-formats = { path = "../formats" }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
