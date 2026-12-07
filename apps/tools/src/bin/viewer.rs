@@ -15,11 +15,13 @@ use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "viewer/character.rs"]
+mod character;
 #[path = "viewer/demo.rs"]
 mod demo;
 
 #[derive(Parser)]
-#[command(about = "Browse the object catalog and preview models")]
+#[command(about = "Preview catalog objects and authored characters")]
 struct Args {
     /// Installation directory, or set OPENHOOD_GAME_DIR.
     game_dir: Option<PathBuf>,
@@ -38,6 +40,9 @@ struct Args {
     /// Show a generated cube without an installation.
     #[arg(long, conflicts_with_all = ["game_dir", "find", "user_dir"])]
     demo: bool,
+    /// Open demo:workshop, demo:field-kit or an authored JSON preset.
+    #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo"])]
+    character: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -59,10 +64,22 @@ fn main() -> Result<()> {
             descriptor
         });
     }
+    let title = if args.character.is_some() {
+        "OpenHood Character Viewer"
+    } else {
+        "OpenHood Model Viewer"
+    };
     eframe::run_native(
-        "OpenHood Model Viewer",
+        title,
         options,
-        Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, args, locale)?))),
+        Box::new(move |cc| match &args.character {
+            Some(preset) => Ok(Box::new(character::CharacterApp::new(
+                cc,
+                preset.clone(),
+                args.cache_mib,
+            )?)),
+            None => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
+        }),
     )
     .map_err(|error| anyhow!("{error}"))
 }
@@ -222,69 +239,80 @@ impl ViewerApp {
             viewer::viewport_message(ui, &self.status, self.loading);
             return;
         };
-        let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(egui::vec2(1., 1.)),
-            egui::Sense::drag(),
+        draw_viewport(
+            ui,
+            &self.gpu,
+            &self.renderer,
+            &mut self.target,
+            &mut self.camera,
+            &model.lods[self.lod].mesh,
+            self.wire,
         );
-        if response.dragged() {
-            let delta = response.drag_delta();
-            self.camera.orbit(delta.x, delta.y);
-        }
-        if response.hovered() {
-            self.camera
-                .zoom(ui.input(|input| input.smooth_scroll_delta.y));
-        }
-        let pixels = ui.ctx().pixels_per_point();
-        let limit = self.gpu.device.limits().max_texture_dimension_2d;
-        let size = [rect.width(), rect.height()]
-            .map(|points| ((points * pixels).round() as u32).clamp(1, limit));
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|(target, _)| target.size != size)
-        {
-            let target = RenderTarget::new(&self.gpu.device, size);
-            let mut egui_renderer = self.gpu.renderer.write();
-            let id = if let Some((_, id)) = self.target {
-                egui_renderer.update_egui_texture_from_wgpu_texture(
-                    &self.gpu.device,
-                    &target.color,
-                    wgpu::FilterMode::Linear,
-                    id,
-                );
-                id
-            } else {
-                egui_renderer.register_native_texture(
-                    &self.gpu.device,
-                    &target.color,
-                    wgpu::FilterMode::Linear,
-                )
-            };
-            self.target = Some((target, id));
-        }
-        if let Some((target, id)) = &self.target {
-            self.renderer.draw(
-                &self.gpu.device,
-                &self.gpu.queue,
-                target,
-                &model.lods[self.lod].mesh,
-                &self.camera,
-                self.wire,
-            );
-            ui.painter().image(
+    }
+}
+
+fn draw_viewport(
+    ui: &mut egui::Ui,
+    gpu: &egui_wgpu::RenderState,
+    renderer: &PreviewRenderer,
+    viewport: &mut Option<(RenderTarget, egui::TextureId)>,
+    camera: &mut OrbitCamera,
+    mesh: &GpuMesh,
+    wire: bool,
+) {
+    let (rect, response) = ui.allocate_exact_size(
+        ui.available_size().max(egui::vec2(1., 1.)),
+        egui::Sense::drag(),
+    );
+    if response.dragged() {
+        let delta = response.drag_delta();
+        camera.orbit(delta.x, delta.y);
+    }
+    if response.hovered() {
+        camera.zoom(ui.input(|input| input.smooth_scroll_delta.y));
+    }
+    let pixels = ui.ctx().pixels_per_point();
+    let limit = gpu.device.limits().max_texture_dimension_2d;
+    let size = [rect.width(), rect.height()]
+        .map(|points| ((points * pixels).round() as u32).clamp(1, limit));
+    if viewport
+        .as_ref()
+        .is_none_or(|(target, _)| target.size != size)
+    {
+        let target = RenderTarget::new(&gpu.device, size);
+        let mut egui_renderer = gpu.renderer.write();
+        let id = if let Some((_, id)) = viewport {
+            egui_renderer.update_egui_texture_from_wgpu_texture(
+                &gpu.device,
+                &target.color,
+                wgpu::FilterMode::Linear,
                 *id,
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                egui::Color32::WHITE,
             );
-            ui.painter().text(
-                rect.left_bottom() + egui::vec2(16., -14.),
-                egui::Align2::LEFT_BOTTOM,
-                "Drag to orbit   ·   Scroll to zoom",
-                egui::FontId::proportional(13.),
-                egui::Color32::from_rgb(149, 168, 190),
-            );
-        }
+            *id
+        } else {
+            egui_renderer.register_native_texture(
+                &gpu.device,
+                &target.color,
+                wgpu::FilterMode::Linear,
+            )
+        };
+        *viewport = Some((target, id));
+    }
+    if let Some((target, id)) = viewport {
+        renderer.draw(&gpu.device, &gpu.queue, target, mesh, camera, wire);
+        ui.painter().image(
+            *id,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            egui::Color32::WHITE,
+        );
+        ui.painter().text(
+            rect.left_bottom() + egui::vec2(16., -14.),
+            egui::Align2::LEFT_BOTTOM,
+            "Drag to orbit   ·   Scroll to zoom",
+            egui::FontId::proportional(13.),
+            egui::Color32::from_rgb(149, 168, 190),
+        );
     }
 }
 
