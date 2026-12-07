@@ -2287,6 +2287,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "eframe",
+ "glam",
  "image",
  "oh-assets",
  "oh-dbpf",

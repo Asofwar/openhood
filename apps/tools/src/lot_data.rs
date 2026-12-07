@@ -9,6 +9,9 @@ use oh_render::{
 };
 use oh_world::lot::LotSpec;
 
+/// Structure geometry and camera-dependent cutaway for authored lots.
+pub mod structures;
+
 /// CPU terrain mesh and the paint inputs resolved from an authored lot.
 pub struct TerrainPreview<'a> {
     pub mesh: PreparedMesh,
@@ -58,7 +61,7 @@ impl TerrainPreview<'_> {
 pub fn prepare_terrain(
     lot: &LotSpec,
     chunk_cells: u32,
-    mut load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+    load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
 ) -> Result<TerrainPreview<'_>> {
     lot.validate()?;
     let mesh =
@@ -73,6 +76,24 @@ pub fn prepare_terrain(
     let used: BTreeSet<_> = std::iter::once(base)
         .chain(layers.iter().map(|&(id, _)| id))
         .collect();
+    let (images, texture_errors) = load_lot_images(lot, &used, load_texture);
+    Ok(TerrainPreview {
+        mesh,
+        texture_errors,
+        size: lot.size,
+        base,
+        layers,
+        images,
+    })
+}
+
+type TextureErrors = BTreeMap<u32, String>;
+
+fn load_lot_images(
+    lot: &LotSpec,
+    used: &BTreeSet<u32>,
+    mut load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+) -> (BTreeMap<u32, PreparedTexture>, TextureErrors) {
     let mut images = BTreeMap::new();
     let mut texture_errors = BTreeMap::new();
     for material in lot
@@ -97,12 +118,5 @@ pub fn prepare_terrain(
             }),
         );
     }
-    Ok(TerrainPreview {
-        mesh,
-        texture_errors,
-        size: lot.size,
-        base,
-        layers,
-        images,
-    })
+    (images, texture_errors)
 }
