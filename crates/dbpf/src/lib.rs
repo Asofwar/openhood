@@ -9,11 +9,15 @@ use thiserror::Error;
 /// RefPack (QFS) codec for compressed package entries.
 pub mod refpack;
 
+mod writer;
+pub use writer::{PackageWriteError, PackageWriter};
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod mmap;
 
 const HEADER_SIZE: usize = 96;
+const FILE_SIZE_MASK: u32 = 0x7fff_ffff;
 const SHARED_KEY_FIELDS: u32 = 0b111;
 
 type Result<T> = std::result::Result<T, DbpfError>;
@@ -136,6 +140,13 @@ impl Package {
         Self::new(Backing::Owned(bytes))
     }
 
+    /// Validates a package slice and copies the bytes into owned storage on success.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let entries = parse_index(bytes)?;
+        let backing = Backing::Owned(bytes.to_vec());
+        Ok(Self { backing, entries })
+    }
+
     fn new(backing: Backing) -> Result<Self> {
         let entries = parse_index(backing.as_slice())?;
         Ok(Self { backing, entries })
@@ -250,7 +261,7 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>> {
         let high = key_word(2)?;
         let low = next_word()?;
         let offset = next_word()?;
-        let file_size = next_word()? & 0x7fff_ffff;
+        let file_size = next_word()? & FILE_SIZE_MASK;
         let mem_size = next_word()?;
         let compressed = match next_word()? as u16 {
             0 => false,

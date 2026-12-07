@@ -1,0 +1,28 @@
+[package]
+name = "oh-dbpf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oh-dbpf = { path = ".." }
+
+[[bin]]
+name = "package"
+path = "fuzz_targets/package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "refpack"
+path = "fuzz_targets/refpack.rs"
+test = false
+doc = false
+bench = false
