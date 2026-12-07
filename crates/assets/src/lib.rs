@@ -8,6 +8,8 @@ pub mod cas_catalog;
 pub mod catalog;
 /// Versioned presets authored for the character viewer.
 pub mod character;
+/// Assembly and diagnostics for static, independently authored characters.
+pub mod character_assembly;
 /// Read-only checks of the resource graph behind packaged presets.
 pub mod preset_audit;
 
