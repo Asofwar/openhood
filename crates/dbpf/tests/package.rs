@@ -113,6 +113,33 @@ fn reads_each_shared_key_layout() {
 }
 
 #[test]
+fn reads_stored_entries_without_copying_and_expands_refpack() {
+    let mut bytes = sample(0);
+    let stream = [0x10, 0xfb, 0, 0, 5, 0x05, 0, b'X', 0xfc];
+    bytes.splice(98..99, stream);
+    let index = 98 + stream.len();
+    put_word(&mut bytes, 64, index as u32);
+    put_word(&mut bytes, index + 28, 0);
+    put_word(&mut bytes, index + 56, 0x8000_0000 | stream.len() as u32);
+    let package = Package::from_bytes(bytes).unwrap();
+    let stored = &package.entries()[0];
+    let compressed = &package.entries()[1];
+    let data = package.read(stored).unwrap();
+    assert!(matches!(data, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(data.as_ptr(), package.raw(stored).unwrap().as_ptr());
+    let data = package.read(compressed).unwrap();
+    assert!(matches!(data, std::borrow::Cow::Owned(_)));
+    assert_eq!(data.as_ref(), b"XXXXX");
+
+    let mut wrong_size = compressed.clone();
+    wrong_size.mem_size += 1;
+    assert!(matches!(
+        package.read(&wrong_size),
+        Err(DbpfError::ResourceSizeMismatch { .. })
+    ));
+}
+
+#[test]
 fn accepts_empty_package() {
     let package = Package::from_bytes(header()).unwrap();
     assert!(package.entries().is_empty());
@@ -186,6 +213,33 @@ fn parser_does_not_panic_on_random_bytes() {
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
 fn real_game_packages_open() -> std::io::Result<()> {
+    inspect_game_packages(|package| (package.entries().len(), 0), false)
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
+fn real_game_resources_decompress() -> std::io::Result<()> {
+    inspect_game_packages(
+        |package| {
+            let mut compressed = 0;
+            let mut errors = 0;
+            for entry in package.entries().iter().filter(|entry| entry.compressed) {
+                compressed += 1;
+                match package.read(entry) {
+                    Ok(bytes) if bytes.len() == entry.mem_size as usize => {}
+                    _ => errors += 1,
+                }
+            }
+            (compressed, errors)
+        },
+        true,
+    )
+}
+
+fn inspect_game_packages(
+    mut inspect: impl FnMut(&Package) -> (usize, usize),
+    expect_entries: bool,
+) -> std::io::Result<()> {
     let Some(dir) = std::env::var_os("OPENHOOD_GAME_DIR") else {
         return Ok(());
     };
@@ -205,7 +259,11 @@ fn real_game_packages_open() -> std::io::Result<()> {
             {
                 files += 1;
                 match Package::open(&path) {
-                    Ok(package) => entries += package.entries().len(),
+                    Ok(package) => {
+                        let (count, failures) = inspect(&package);
+                        entries += count;
+                        errors += failures;
+                    }
                     Err(_) => errors += 1,
                 }
             }
@@ -213,6 +271,9 @@ fn real_game_packages_open() -> std::io::Result<()> {
     }
     println!("files: {files}, entries: {entries}, errors: {errors}");
     assert!(files > 0);
+    if expect_entries {
+        assert!(entries > 0);
+    }
     assert_eq!(errors, 0);
     Ok(())
 }
