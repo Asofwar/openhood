@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 half = { version = "2", default-features = false }
+oh-dbpf = { path = "../dbpf" }
 thiserror = "2"
 
 [dev-dependencies]
