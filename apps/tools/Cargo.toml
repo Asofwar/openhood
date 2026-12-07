@@ -12,6 +12,17 @@ name = "s3inspect"
 path = "src/bin/s3inspect.rs"
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+oh-dbpf = { path = "../../crates/dbpf" }
+rayon = "1"
+serde_json = "1"
+tempfile = "3"
+walkdir = "2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
 
 [lints]
 workspace = true
