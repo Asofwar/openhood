@@ -30,6 +30,17 @@ DXT1 (BC1) занимает 8 байт на блок 4×4. DXT3 (BC2) и DXT5 (B
 
 Применяемый в ПК-версии игры вариант RLE не подтверждён публичным описанием или проверенными контейнерами. Опубликованные RLE2 и RLES относятся к другой версии игры. Пункт RLE остаётся открытым до появления источника и проверяемого образца формата.
 
+## Проверка кандидатов RLE
+
+Публичные списки расходятся по типу `0x2F7D0002`. В таблице Mod The Sims он помечен как UI Image (TGA), а список обработчиков s3pi указывает JPEG. Список Gibbed выделяет TGA под `0x2F7D0006`. [Mod The Sims Wiki — типы ресурсов](https://direct.modthesims.info/wiki.php?title=Sims_3%3APackedFileTypes) · [Список обработчиков s3pi](https://github.com/marcos4503/sims3-package-interface/blob/main/S3PI-Library-DLLs-Source/s3pi%20Wrappers/ImageResource/ImageResources.txt) · [Таблица Gibbed.Sims3](https://github.com/gibbed/Gibbed.Sims3/blob/master/bin/lists/types.xml)
+
+В 1 000 611 записях локальной установки ни один ресурс не имел типов `0x2F7D0002`, `0x2F7D0006`, `0x3453CF95` или `0xBA856C78`. Сигнатуры RLE2/RLES в первых двух 4-байтовых полях и футер TGA v2 также не встретились. У `0x2F7D0004` найдено 16 815 PNG и 3 961 заглушка. Это проверка конкретных идентификаторов и сигнатур в одной установке. Ранний TGA без футера и неизвестный контейнер требуют отдельного образца. [Спецификация Truevision TGA](https://raw.githubusercontent.com/DEAKSoftware/Truevision-TGA/master/truevision-tga.pdf) · [Mod The Sims Wiki — таблица типов The Sims 4](https://db.modthesims.info/wiki.php?title=Sims_4%3APackedFileTypes)
+
+```powershell
+$env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
+rtk proxy cargo test --release --locked -p oh-tools --test installed_textures installed_packages_probe_rle_texture_candidates -- --ignored --nocapture
+```
+
 ## Источники
 
 - [Microsoft Learn — структура и размещение данных DDS](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide)
