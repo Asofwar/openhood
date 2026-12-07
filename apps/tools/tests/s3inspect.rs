@@ -37,6 +37,63 @@ fn inspect() -> Command {
 }
 
 #[test]
+fn exports_a_texture_as_png_without_clobbering_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    let packages = root.join("GameData/Shared/Packages");
+    fs::create_dir_all(&packages).unwrap();
+    let mut dds = vec![0; 128];
+    dds[..4].copy_from_slice(b"DDS ");
+    for (offset, value) in [
+        (4, 124u32),
+        (8, 0x1007),
+        (12, 2),
+        (16, 2),
+        (76, 32),
+        (80, 4),
+    ] {
+        dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dds[84..88].copy_from_slice(b"DXT1");
+    dds.extend([0, 0xf8, 0xe0, 7, 0, 0, 0, 0]);
+
+    let key = Tgi {
+        type_id: oh_formats::types::DDS,
+        group: 0,
+        instance: 1,
+    };
+    let mut writer = PackageWriter::new();
+    writer.add(key, &dds, true).unwrap();
+    fs::write(
+        packages.join("FullBuild0.package"),
+        writer.finish().unwrap(),
+    )
+    .unwrap();
+    let output = temp.path().join("preview.png");
+    let cache = temp.path().join("textures.idx");
+    let run = || {
+        let mut cli = inspect();
+        cli.arg("texture")
+            .arg(&root)
+            .arg(key.to_string())
+            .arg("--cache")
+            .arg(&cache)
+            .arg("-o")
+            .arg(&output);
+        cli
+    };
+    run().assert().success();
+    let bytes = fs::read(&output).unwrap();
+    let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(decoded.dimensions(), (2, 2));
+    assert_eq!(decoded.as_raw(), &[255, 0, 0, 255].repeat(4));
+    run().assert().failure();
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+}
+
+#[test]
 fn named_types_and_localized_string_search() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("game");
