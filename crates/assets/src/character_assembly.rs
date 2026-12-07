@@ -116,6 +116,7 @@ pub struct CharacterMesh {
 pub struct ScenePart {
     pub key: Tgi,
     pub category: casp::Category,
+    pub applicability: u32,
     pub lod: Option<u8>,
     pub material_variant: Option<u16>,
     /// Range within the scene if the separate vertex buffers are concatenated.
@@ -143,6 +144,11 @@ impl ScenePart {
     /// Returns the nonempty material links declared on the CASP.
     pub fn material_links(&self) -> &[casp::Link] {
         &self.data.material_links
+    }
+
+    /// Returns the nonempty deformation references declared on the CASP.
+    pub fn morph_links(&self) -> &[casp::Link] {
+        &self.data.morph_links
     }
 }
 
@@ -190,10 +196,12 @@ pub struct CharacterScene {
 
 struct Part {
     category: casp::Category,
+    applicability: u32,
     overlay_priority: u32,
     sort_priority: f32,
     presets: Vec<Vec<u8>>,
     material_links: Vec<casp::Link>,
+    morph_links: Vec<casp::Link>,
     meshes: Vec<CharacterMesh>,
     levels: BTreeMap<Option<u8>, Vec<Option<usize>>>,
     issues: Vec<AssemblyIssue>,
@@ -207,6 +215,7 @@ fn decode_part(vfs: &Vfs, key: Tgi) -> Result<LoadedAsset<Part>> {
     let source = casp::parse(&bytes)?;
     let mut part = Part {
         category: source.category,
+        applicability: source.applicability,
         overlay_priority: source.overlay_priority,
         sort_priority: source.sort_priority,
         presets: source
@@ -226,6 +235,18 @@ fn decode_part(vfs: &Vfs, key: Tgi) -> Result<LoadedAsset<Part>> {
                         | casp::Role::SecondaryDiffuse
                         | casp::Role::SecondarySpecular
                 ) && link.target.is_some()
+            })
+            .collect(),
+        morph_links: source
+            .links
+            .iter()
+            .copied()
+            .filter(|link| {
+                link.target.is_some()
+                    && matches!(
+                        link.role,
+                        casp::Role::Fat | casp::Role::Fit | casp::Role::Thin | casp::Role::Special
+                    )
             })
             .collect(),
         meshes: Vec::new(),
@@ -294,6 +315,7 @@ impl Part {
             + self.presets.capacity() * size_of::<Vec<u8>>()
             + self.presets.iter().map(Vec::capacity).sum::<usize>()
             + self.material_links.capacity() * size_of::<casp::Link>()
+            + self.morph_links.capacity() * size_of::<casp::Link>()
             + self
                 .levels
                 .values()
@@ -457,6 +479,7 @@ fn select(
     Some(ScenePart {
         key,
         category: part.category,
+        applicability: part.applicability,
         lod,
         material_variant,
         vertex_range: 0..0,

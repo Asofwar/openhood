@@ -1,0 +1,343 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use anyhow::{ensure, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{casp, morphs as format, objd, types};
+use oh_vfs::Vfs;
+
+use crate::{
+    character::CharacterSpec,
+    character_assembly::{CharacterMesh, CharacterScene, ScenePart},
+};
+
+/// Associates a user-authored control with part data.
+#[derive(Clone, Copy, Debug)]
+pub enum Binding {
+    /// Consults the selected parts' own Fat, Fit, Thin or Special CASP slot.
+    PartRole(casp::Role),
+    /// Applies an explicit BGEO or blend chain only to the given CASP.
+    Resource { part: Tgi, source: Tgi },
+}
+
+/// One issue encountered while resolving or applying a control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MorphProblem {
+    UnknownControl,
+    MissingLink,
+    MissingResource { resource: Tgi },
+    Unreadable { resource: Tgi, reason: String },
+    UnsupportedTarget { resource: Tgi },
+    CyclicLink { resource: Tgi },
+    IncompatibleMesh { mesh: Tgi, geometry: Tgi },
+    NoDelta { vertices: usize },
+}
+
+/// Associates a diagnostic with the control and optional part that produced it.
+#[derive(Debug)]
+pub struct MorphIssue {
+    pub control: String,
+    pub part: Option<Tgi>,
+    pub problem: MorphProblem,
+}
+
+/// One mesh with evaluated positions and normals and the original indexed attributes.
+pub struct DeformedMesh<'a> {
+    pub part: Tgi,
+    pub source: &'a CharacterMesh,
+    pub positions: Cow<'a, [[f32; 3]]>,
+    pub normals: Option<Cow<'a, [[f32; 3]]>>,
+}
+
+/// Evaluated triangle buffers in the assembled scene's original order.
+pub struct DeformedCharacter<'a> {
+    pub meshes: Vec<DeformedMesh<'a>>,
+    pub issues: Vec<MorphIssue>,
+}
+
+/// Resolves the named controls and evaluates each mesh afresh from neutral vertices.
+pub fn deform<'a>(
+    vfs: &Vfs,
+    scene: &'a CharacterScene,
+    spec: &CharacterSpec,
+    bindings: &BTreeMap<String, Binding>,
+) -> Result<DeformedCharacter<'a>> {
+    spec.validate()?;
+    let mut result = DeformedCharacter {
+        meshes: Vec::new(),
+        issues: Vec::new(),
+    };
+    let mut resolver = Resolver {
+        vfs,
+        geometry: BTreeMap::new(),
+    };
+    let mut controls = Vec::new();
+    for (name, &weight) in &spec.morphs {
+        if weight == 0. {
+            continue;
+        }
+        match bindings.get(name) {
+            Some(binding) => controls.push((name, weight, binding)),
+            None => result
+                .issues
+                .push(issue(name, None, MorphProblem::UnknownControl)),
+        }
+    }
+
+    let mut linked = BTreeSet::new();
+    for part in &scene.parts {
+        let mut meshes = part
+            .meshes()
+            .map(|source| DeformedMesh {
+                part: part.key,
+                source,
+                positions: Cow::Borrowed(&source.positions),
+                normals: source.normals.as_deref().map(Cow::Borrowed),
+            })
+            .collect::<Vec<_>>();
+        for &(name, weight, binding) in &controls {
+            let Some(root) = root_for(part, *binding) else {
+                continue;
+            };
+            linked.insert(name);
+            let mut links = GeometryLinks::default();
+            resolver.follow(root, part.applicability, 1., &mut links)?;
+            result.issues.extend(
+                links
+                    .problems
+                    .into_iter()
+                    .map(|problem| issue(name, Some(part.key), problem)),
+            );
+            for (key, multiplier) in links.targets {
+                let source = match resolver.geometry(key) {
+                    Ok(geometry) => geometry,
+                    Err(problem) => {
+                        result
+                            .issues
+                            .push(issue(name, Some(part.key), problem.clone()));
+                        continue;
+                    }
+                };
+                let levels = source
+                    .regions
+                    .iter()
+                    .filter(|region| applicable(part.applicability, region.applicability))
+                    .filter_map(|region| region.levels.get(usize::from(part.lod.unwrap_or(0))))
+                    .collect::<Vec<_>>();
+                for mesh in &mut meshes {
+                    if let Some(problem) = apply(mesh, key, &levels, weight * multiplier)? {
+                        result.issues.push(issue(name, Some(part.key), problem));
+                    }
+                }
+            }
+        }
+        result.meshes.extend(meshes);
+    }
+    result.issues.extend(
+        controls
+            .iter()
+            .filter(|(name, _, _)| !linked.contains(name))
+            .map(|(name, _, _)| issue(name, None, MorphProblem::MissingLink)),
+    );
+    Ok(result)
+}
+
+fn root_for(part: &ScenePart, binding: Binding) -> Option<Tgi> {
+    match binding {
+        Binding::PartRole(role) => {
+            part.morph_links()
+                .iter()
+                .find(|link| link.role == role)?
+                .target
+        }
+        Binding::Resource {
+            part: target,
+            source,
+        } => (part.key == target).then_some(source),
+    }
+}
+
+fn issue(name: &str, part: Option<Tgi>, problem: MorphProblem) -> MorphIssue {
+    MorphIssue {
+        control: name.to_owned(),
+        part,
+        problem,
+    }
+}
+
+fn applicable(left: u32, right: u32) -> bool {
+    let species = (left & 0xcf00, right & 0xcf00);
+    (species.0 == 0 || species.1 == 0 || species.0 == species.1)
+        && [0x7f, 0x3000, 0x0030_0000].into_iter().all(|mask| {
+            let (left, right) = (left & mask, right & mask);
+            left == 0 || right == 0 || (left & right) != 0
+        })
+}
+
+fn apply(
+    mesh: &mut DeformedMesh<'_>,
+    geometry: Tgi,
+    levels: &[&format::Level],
+    weight: f32,
+) -> Result<Option<MorphProblem>> {
+    ensure!(weight.is_finite(), "nonfinite linked weight for {geometry}");
+    let incompatible = MorphProblem::IncompatibleMesh {
+        mesh: mesh.source.key,
+        geometry,
+    };
+    let Some(ids) = mesh.source.vertex_ids.as_deref() else {
+        return Ok(Some(incompatible));
+    };
+    let mut matched = 0;
+    let mut no_delta = 0;
+    for (index, &id) in ids.iter().enumerate() {
+        let Some(level) = levels.iter().find(|level| level.contains(id)) else {
+            continue;
+        };
+        matched += 1;
+        let Some(delta) = level.delta(id) else {
+            no_delta += 1;
+            continue;
+        };
+        if let Some(delta) = delta.position {
+            accumulate(&mut mesh.positions.to_mut()[index], delta, weight)?;
+        }
+        if let (Some(delta), Some(normals)) = (delta.normal, &mut mesh.normals) {
+            accumulate(&mut normals.to_mut()[index], delta, weight)?;
+        }
+    }
+    Ok(if matched == 0 {
+        Some(incompatible)
+    } else if no_delta > 0 {
+        Some(MorphProblem::NoDelta { vertices: no_delta })
+    } else {
+        None
+    })
+}
+
+fn accumulate(target: &mut [f32; 3], delta: [f32; 3], weight: f32) -> Result<()> {
+    for (value, delta) in target.iter_mut().zip(delta) {
+        *value += delta * weight;
+        ensure!(value.is_finite(), "nonfinite deformed vertex");
+    }
+    Ok(())
+}
+
+struct Resolver<'a> {
+    vfs: &'a Vfs,
+    geometry: BTreeMap<Tgi, Result<format::Geometry, MorphProblem>>,
+}
+
+#[derive(Default)]
+struct GeometryLinks {
+    targets: BTreeMap<Tgi, f32>,
+    problems: Vec<MorphProblem>,
+    active: BTreeSet<Tgi>,
+}
+
+impl Resolver<'_> {
+    fn geometry(&mut self, key: Tgi) -> &Result<format::Geometry, MorphProblem> {
+        self.geometry
+            .entry(key)
+            .or_insert_with(|| read(self.vfs, key, format::parse_geometry))
+    }
+
+    fn follow(
+        &self,
+        key: Tgi,
+        applicability: u32,
+        amount: f32,
+        links: &mut GeometryLinks,
+    ) -> Result<()> {
+        if amount == 0. {
+            return Ok(());
+        }
+        ensure!(amount.is_finite(), "nonfinite linked weight for {key}");
+        if !links.active.insert(key) {
+            links
+                .problems
+                .push(MorphProblem::CyclicLink { resource: key });
+            return Ok(());
+        }
+        if links.active.len() > 8 {
+            links
+                .problems
+                .push(MorphProblem::UnsupportedTarget { resource: key });
+        } else {
+            match key.type_id {
+                types::BGEO => {
+                    links.targets.entry(key).or_insert(amount);
+                }
+                types::FACE | types::BLEND_INFO | types::PET_BLEND => {
+                    match read(self.vfs, key, format::parse_blend) {
+                        Ok(blend) => {
+                            if let Some(geometry) = blend.geometry.filter(|key| key.instance != 0) {
+                                self.follow(geometry, applicability, amount, links)?;
+                            } else {
+                                let mut found = false;
+                                for reference in
+                                    blend.regions.iter().flat_map(|region| &region.geometry)
+                                {
+                                    if let Some(target) = reference.target.filter(|_| {
+                                        applicable(applicability, reference.applicability)
+                                    }) {
+                                        found = true;
+                                        self.follow(
+                                            target,
+                                            applicability,
+                                            amount * reference.amount,
+                                            links,
+                                        )?;
+                                    }
+                                }
+                                if !found {
+                                    links.problems.push(MorphProblem::MissingLink);
+                                }
+                            }
+                        }
+                        Err(problem) => links.problems.push(problem),
+                    }
+                }
+                types::VPXY => match read(self.vfs, key, objd::parse_vpxy_references) {
+                    Ok(references) => {
+                        let mut found = false;
+                        for reference in references
+                            .iter()
+                            .filter(|reference| reference.key.type_id == types::BGEO)
+                        {
+                            found = true;
+                            self.follow(reference.key, applicability, amount, links)?;
+                        }
+                        if !found {
+                            links.problems.push(MorphProblem::MissingLink);
+                        }
+                    }
+                    Err(problem) => links.problems.push(problem),
+                },
+                _ => links
+                    .problems
+                    .push(MorphProblem::UnsupportedTarget { resource: key }),
+            }
+        }
+        links.active.remove(&key);
+        Ok(())
+    }
+}
+
+fn read<T, E: std::fmt::Display>(
+    vfs: &Vfs,
+    key: Tgi,
+    parse: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<T, MorphProblem> {
+    let entry = vfs
+        .get(&key)
+        .ok_or(MorphProblem::MissingResource { resource: key })?;
+    let error = |reason| MorphProblem::Unreadable {
+        resource: key,
+        reason,
+    };
+    let bytes = vfs.read(&entry).map_err(|e| error(e.to_string()))?;
+    parse(&bytes).map_err(|e| error(e.to_string()))
+}

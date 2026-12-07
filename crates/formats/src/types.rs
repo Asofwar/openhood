@@ -41,6 +41,8 @@ resource_types! {
     SIME = 0x04F8_8964 => "SIME",
     BLEND_INFO = 0x062C_8204 => "BBLN",
     BGEO = 0x067C_AA11 => "BGEO",
+    PET_BLEND = 0x0A03_7DDA => "PetBlend",
+    BLEND_UNIT = 0xB52F_5055 => "FBLN",
     STBL = 0x2205_57DA => "STBL",
     IMAG_PNG = 0x2F7D_0004 => "IMAG",
     OBJD = 0x319E_4F1D => "OBJD",
