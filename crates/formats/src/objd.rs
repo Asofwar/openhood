@@ -124,6 +124,26 @@ pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
 
 /// Reads model references in a VPXY payload or its RCOL container.
 pub fn parse_vpxy(data: &[u8]) -> Result<Vec<Tgi>, Error> {
+    let mut models = Vec::new();
+    for entry in parse_vpxy_references(data)? {
+        if matches!(entry.key.type_id, types::MODL | types::MLOD | types::SPT2)
+            && !models.contains(&entry.key)
+        {
+            models.push(entry.key);
+        }
+    }
+    Ok(models)
+}
+
+/// A referenced visual resource with the optional detail level from VPXY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualReference {
+    pub level: Option<u8>,
+    pub key: Tgi,
+}
+
+/// Reads indexed visual resources without filtering their types.
+pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error> {
     let graph;
     let data = if data.starts_with(b"VPXY") {
         data
@@ -140,30 +160,26 @@ pub fn parse_vpxy(data: &[u8]) -> Result<Vec<Tgi>, Error> {
     if version != 4 {
         return Err(Error::Invalid("VPXY version"));
     }
-    let mut models = Vec::new();
+    let mut references = Vec::new();
     for _ in 0..body.byte()? {
         match body.byte()? {
             0 => {
-                body.skip(1)?; // LOD number.
+                let level = Some(body.byte()?);
                 for _ in 0..body.byte()? {
-                    add_model(&mut models, &keys, body.count()?)?;
+                    if let Some(key) = lookup(&keys, body.count()?)? {
+                        references.push(VisualReference { level, key });
+                    }
                 }
             }
-            1 => add_model(&mut models, &keys, body.count()?)?,
+            1 => {
+                if let Some(key) = lookup(&keys, body.count()?)? {
+                    references.push(VisualReference { level: None, key });
+                }
+            }
             _ => return Err(Error::Invalid("VPXY entry type")),
         }
     }
-    Ok(models)
-}
-
-fn add_model(models: &mut Vec<Tgi>, keys: &[Tgi], index: usize) -> Result<(), Error> {
-    if let Some(key) = lookup(keys, index)? {
-        if matches!(key.type_id, types::MODL | types::MLOD | types::SPT2) && !models.contains(&key)
-        {
-            models.push(key);
-        }
-    }
-    Ok(())
+    Ok(references)
 }
 
 fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
