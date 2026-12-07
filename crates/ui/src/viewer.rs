@@ -1,7 +1,7 @@
 use egui::{Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, TextEdit, Ui};
 
-const TEXT: Color32 = Color32::from_rgb(230, 237, 248);
-const MUTED: Color32 = Color32::from_rgb(149, 168, 190);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(230, 237, 248);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(149, 168, 190);
 const ACCENT: Color32 = Color32::from_rgb(113, 214, 237);
 const PANEL: Color32 = Color32::from_rgb(23, 29, 40);
 const BORDER: Color32 = Color32::from_rgb(49, 61, 77);
@@ -183,11 +183,16 @@ pub fn properties(ui: &mut Ui, details: &Details<'_>, lod: &mut usize, wire: &mu
 
 /// Draws the window header and clears the camera when the reset button is used.
 pub fn header(ui: &mut Ui, ready: bool) -> bool {
+    header_for(ui, "Model viewer", ready)
+}
+
+/// Shows the shared viewer header with a mode label.
+pub fn header_for(ui: &mut Ui, mode: &str, ready: bool) -> bool {
     let mut reset = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("OpenHood").size(19.).strong().color(ACCENT));
         ui.separator();
-        ui.label(RichText::new("Model viewer").size(15.).color(TEXT));
+        ui.label(RichText::new(mode).size(15.).color(TEXT));
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             reset = ui
                 .add_enabled(ready, egui::Button::new("Reset camera"))

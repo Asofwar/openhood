@@ -129,6 +129,11 @@ pub struct AssetServer {
 }
 
 impl AssetServer {
+    /// Provides indexed resources for callers resolving scene-level dependencies.
+    pub fn vfs(&self) -> &Vfs {
+        &self.shared.vfs
+    }
+
     /// Starts a bounded number of decoder threads with a soft resident byte limit.
     ///
     /// Assets with live handles stay resident even when their total exceeds the limit.
