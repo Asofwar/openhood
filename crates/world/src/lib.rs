@@ -1,3 +1,6 @@
 //! ECS world (bevy_ecs), world cells, lots, rooms, streaming of active cells.
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
+
+/// Authored lot documents and transactional ECS scene loading.
+pub mod lot;
