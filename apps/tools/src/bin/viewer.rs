@@ -2,15 +2,15 @@ use std::{
     path::PathBuf,
     sync::{mpsc, Arc},
     thread,
+    time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use eframe::{egui, egui_wgpu};
-use oh_assets::catalog::Catalog;
-use oh_dbpf::Tgi;
+use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, LoadedAsset};
 use oh_formats::stbl;
-use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget};
+use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
 use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
@@ -32,6 +32,9 @@ struct Args {
     /// Optional user-data root with Mods and installed content.
     #[arg(long)]
     user_dir: Option<PathBuf>,
+    /// Maximum retained model payload in MiB.
+    #[arg(long, default_value_t = 256)]
+    cache_mib: usize,
     /// Show a generated cube without an installation.
     #[arg(long, conflicts_with_all = ["game_dir", "find", "user_dir"])]
     demo: bool,
@@ -78,23 +81,20 @@ struct Loaded {
     textures: Vec<String>,
 }
 
-type Request = (u64, Tgi);
-
-enum Message {
-    Catalog(Vec<SearchRow>),
-    Loaded(u64, Result<Loaded>),
-    Failed(anyhow::Error),
+struct Bootstrap {
+    rows: Vec<SearchRow>,
+    assets: AssetServer,
 }
 
 struct ViewerApp {
-    requests: mpsc::Sender<Request>,
-    messages: mpsc::Receiver<Message>,
-    request_id: u64,
+    bootstrap: mpsc::Receiver<Result<Bootstrap>>,
+    assets: Option<AssetServer>,
+    pending: Option<Handle<Loaded>>,
     rows: Vec<SearchRow>,
     search: SearchPanel,
     active: Option<String>,
     pending_find: Option<String>,
-    loaded: Option<Loaded>,
+    loaded: Option<AssetRef<Loaded>>,
     status: String,
     loading: bool,
     lod: usize,
@@ -112,38 +112,28 @@ impl ViewerApp {
             .clone()
             .context("wgpu is unavailable")?;
         let renderer = Arc::new(PreviewRenderer::new(&gpu.device, &gpu.queue));
-        let (send_request, requests) = mpsc::channel();
-        let (send_message, messages) = mpsc::channel();
-        let pending_find = args.find.clone();
+        let (send_bootstrap, bootstrap) = mpsc::channel();
+        let pending_find = args
+            .demo
+            .then(|| demo::KEY.to_string())
+            .or_else(|| args.find.clone());
         let context = cc.egui_ctx.clone();
         let worker_gpu = gpu.clone();
         let worker_renderer = renderer.clone();
         thread::Builder::new()
-            .name("preview-loader".into())
+            .name("preview-catalog".into())
             .spawn(move || {
-                let notify = |message| {
-                    let sent = send_message.send(message).is_ok();
-                    context.request_repaint();
-                    sent
-                };
-                if let Err(error) = run_loader(
-                    args,
-                    locale,
-                    &worker_gpu,
-                    &worker_renderer,
-                    requests,
-                    notify,
-                ) {
-                    notify(Message::Failed(error));
-                }
+                let _ =
+                    send_bootstrap.send(open_catalog(args, locale, worker_gpu, worker_renderer));
+                context.request_repaint();
             })?;
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Ok(Self {
-            requests: send_request,
-            messages,
+            bootstrap,
+            assets: None,
+            pending: None,
             rows: Vec::new(),
             search: SearchPanel::default(),
-            request_id: 0,
             active: None,
             pending_find,
             loaded: None,
@@ -158,11 +148,12 @@ impl ViewerApp {
         })
     }
 
-    fn receive(&mut self) {
-        while let Ok(message) = self.messages.try_recv() {
-            match message {
-                Message::Catalog(rows) => {
+    fn receive(&mut self, ctx: &egui::Context) {
+        if let Ok(result) = self.bootstrap.try_recv() {
+            match result {
+                Ok(Bootstrap { rows, assets }) => {
                     self.rows = rows;
+                    self.assets = Some(assets);
                     self.loading = false;
                     self.status = "Select an object to preview".into();
                     if let Some(query) = self.pending_find.take() {
@@ -181,24 +172,26 @@ impl ViewerApp {
                         }
                     }
                 }
-                Message::Loaded(id, result) if id == self.request_id => {
-                    self.loading = false;
-                    match result {
-                        Ok(model) => {
-                            if id == 0 {
-                                self.active = Some(model.model.clone());
-                            }
-                            self.loaded = Some(model);
-                            self.lod = 0;
-                            self.camera = OrbitCamera::default();
-                        }
-                        Err(error) => self.status = format!("{error:#}"),
-                    }
-                }
-                Message::Loaded(_, _) => {}
-                Message::Failed(error) => {
+                Err(error) => {
                     self.loading = false;
                     self.status = format!("{error:#}");
+                }
+            }
+        }
+        if let Some(request) = &self.pending {
+            match request.state() {
+                AssetState::Loading => ctx.request_repaint_after(Duration::from_millis(16)),
+                AssetState::Ready(model) => {
+                    self.pending = None;
+                    self.loading = false;
+                    self.loaded = Some(model);
+                    self.lod = 0;
+                    self.camera = OrbitCamera::default();
+                }
+                AssetState::Failed(error) => {
+                    self.pending = None;
+                    self.loading = false;
+                    self.status = error.to_string();
                 }
             }
         }
@@ -210,17 +203,18 @@ impl ViewerApp {
             return;
         };
         let key_text = key.to_string();
-        if self.active.as_ref() == Some(&key_text) && self.loaded.is_some() {
+        if self.active.as_ref() == Some(&key_text)
+            && (self.loaded.is_some() || self.pending.is_some())
+        {
             return;
         }
-        self.request_id += 1;
+        let Some(assets) = &self.assets else { return };
         self.active = Some(key_text);
         self.loaded = None;
+        self.pending = None;
         self.status = "Loading model…".into();
-        self.loading = self.requests.send((self.request_id, key)).is_ok();
-        if !self.loading {
-            self.status = "The catalog loader is unavailable".into();
-        }
+        self.loading = true;
+        self.pending = Some(assets.load(key));
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -296,7 +290,7 @@ impl ViewerApp {
 
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.receive(ui.ctx());
         egui::Panel::top("viewer-title")
             .resizable(false)
             .frame(viewer::panel_frame())
@@ -312,6 +306,7 @@ impl eframe::App for ViewerApp {
             .show(ui, |ui| {
                 if let Some(query) = self.search.show(ui, &self.rows, self.active.as_deref()) {
                     self.select(query);
+                    ui.ctx().request_repaint();
                 }
             });
         egui::Panel::right("viewer-details")
@@ -319,6 +314,24 @@ impl eframe::App for ViewerApp {
             .size_range(222.0..=360.)
             .frame(viewer::panel_frame())
             .show(ui, |ui| {
+                if let Some(assets) = &self.assets {
+                    let stats = assets.metrics();
+                    if stats.pending > 0 {
+                        ui.ctx().request_repaint_after(Duration::from_millis(64));
+                    }
+                    egui::Panel::bottom("asset-cache")
+                        .resizable(false)
+                        .show(ui, |ui| {
+                            viewer::cache_metrics(
+                                ui,
+                                stats.loads,
+                                stats.cache_hits,
+                                stats.evictions,
+                                stats.resident_bytes,
+                                stats.budget_bytes,
+                            );
+                        });
+                }
                 if let Some(model) = &self.loaded {
                     let lod = &model.lods[self.lod];
                     viewer::properties(
@@ -342,14 +355,12 @@ impl eframe::App for ViewerApp {
     }
 }
 
-fn run_loader(
+fn open_catalog(
     args: Args,
     locale: u8,
-    gpu: &egui_wgpu::RenderState,
-    renderer: &PreviewRenderer,
-    requests: mpsc::Receiver<Request>,
-    notify: impl Fn(Message) -> bool,
-) -> Result<()> {
+    gpu: egui_wgpu::RenderState,
+    renderer: Arc<PreviewRenderer>,
+) -> Result<Bootstrap> {
     let options = TextureOptions {
         bc: gpu
             .device
@@ -357,14 +368,19 @@ fn run_loader(
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         max_dimension: gpu.device.limits().max_texture_dimension_2d,
     };
+    let budget = args
+        .cache_mib
+        .checked_mul(1024 * 1024)
+        .context("cache budget is too large")?;
+    let workers = thread::available_parallelism().map_or(2, |count| count.get().min(4));
     if args.demo {
-        let preview = demo::cube(options.bc)?;
-        notify(Message::Catalog(vec![SearchRow::new(
-            preview.name.clone(),
-            preview.model.to_string(),
-        )]));
-        notify(Message::Loaded(0, upload(gpu, renderer, preview)));
-        return Ok(());
+        let mut assets = AssetServer::new(Vfs::new(Vec::new())?, workers, budget)?;
+        assets.register(move |_, key| {
+            anyhow::ensure!(key == demo::KEY, "demo model {key} does not exist");
+            upload(&gpu, &renderer, demo::cube(options.bc)?)
+        })?;
+        let rows = vec![SearchRow::new(demo::NAME.into(), demo::KEY.to_string())];
+        return Ok(Bootstrap { rows, assets });
     }
     let root = args
         .game_dir
@@ -380,30 +396,28 @@ fn run_loader(
         .into_iter()
         .map(|item| SearchRow::new(item.name, item.key.to_string()))
         .collect();
-    if !notify(Message::Catalog(rows)) {
-        return Ok(());
-    }
-    while let Ok(first) = requests.recv() {
-        // A newer choice supersedes queued requests while a heavy model is in flight.
-        let (id, key) = requests.try_iter().last().unwrap_or(first);
-        let loaded = load_preview(&vfs, &catalog, key, options)
-            .and_then(|model| upload(gpu, renderer, model));
-        if !notify(Message::Loaded(id, loaded)) {
-            break;
-        }
-    }
-    Ok(())
+    let localization = catalog.localization();
+    let mut assets = AssetServer::new(vfs, workers, budget)?;
+    assets.register(move |vfs, key| {
+        let catalog = Catalog::with_localization(vfs, &localization);
+        let model = load_preview(vfs, &catalog, key, options)?;
+        upload(&gpu, &renderer, model)
+    })?;
+    Ok(Bootstrap { rows, assets })
 }
 
 fn upload(
     gpu: &egui_wgpu::RenderState,
     renderer: &PreviewRenderer,
     model: ModelPreview,
-) -> Result<Loaded> {
+) -> Result<LoadedAsset<Loaded>> {
+    let mut bytes: usize = model.images.iter().map(|image| image.data.len()).sum();
     let materials = renderer.upload_images(&gpu.device, &gpu.queue, &model.images);
     let mut lods = Vec::new();
     let mut labels = Vec::new();
     for lod in model.lods {
+        bytes += lod.mesh.vertices.len() * std::mem::size_of::<Vertex>()
+            + (lod.mesh.triangles.len() + lod.mesh.lines.len()) * std::mem::size_of::<u32>();
         let mesh = renderer.upload(&gpu.device, &lod.mesh, &materials, &lod.materials)?;
         lods.push(LodView {
             mesh,
@@ -412,7 +426,7 @@ fn upload(
         });
         labels.push(format!("LOD {}", lod.id));
     }
-    Ok(Loaded {
+    let loaded = Loaded {
         name: model.name,
         model: model.model.to_string(),
         lods,
@@ -422,5 +436,6 @@ fn upload(
             .into_iter()
             .map(|key| key.to_string())
             .collect(),
-    })
+    };
+    Ok(LoadedAsset::new(loaded, bytes))
 }

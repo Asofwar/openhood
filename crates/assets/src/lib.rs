@@ -4,3 +4,6 @@
 
 /// Object catalog and references resolved against an installation.
 pub mod catalog;
+
+mod server;
+pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics};

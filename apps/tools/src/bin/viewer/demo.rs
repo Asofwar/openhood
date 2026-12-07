@@ -7,6 +7,13 @@ use oh_formats::{
 use oh_render::preview::{prepare_mesh, prepare_texture};
 use oh_tools::viewer_data::{ModelPreview, PreviewLod};
 
+pub(super) const NAME: &str = "Synthetic calibration cube";
+pub(super) const KEY: Tgi = Tgi {
+    type_id: types::MLOD,
+    group: 0,
+    instance: 1,
+};
+
 pub(super) fn cube(bc: bool) -> Result<ModelPreview> {
     let texture_key = Tgi {
         type_id: types::DDS,
@@ -15,11 +22,8 @@ pub(super) fn cube(bc: bool) -> Result<ModelPreview> {
     };
     let image = prepare_texture(&checker(), bc)?;
     Ok(ModelPreview {
-        model: Tgi {
-            type_id: types::MLOD,
-            ..texture_key
-        },
-        name: "Synthetic calibration cube".into(),
+        model: KEY,
+        name: NAME.into(),
         lods: vec![cube_lod(0, 2)?, cube_lod(1, 1)?],
         images: vec![image],
         texture_keys: vec![texture_key],

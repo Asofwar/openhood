@@ -1,0 +1,384 @@
+use std::{
+    any::{Any, TypeId},
+    collections::{BTreeSet, HashMap},
+    marker::PhantomData,
+    ops::Deref,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    thread,
+};
+
+use anyhow::{ensure, Result};
+use oh_dbpf::Tgi;
+use oh_vfs::Vfs;
+
+type Value = Arc<dyn Any + Send + Sync>;
+type Decoder = Arc<dyn Fn(&Vfs, Tgi) -> Result<LoadedAsset<Value>> + Send + Sync>;
+type Key = (TypeId, Tgi);
+type Entry = OnceLock<std::result::Result<Value, Arc<str>>>;
+
+/// A decoded asset and the bytes it holds while resident.
+pub struct LoadedAsset<T> {
+    value: T,
+    bytes: usize,
+}
+
+impl<T> LoadedAsset<T> {
+    /// Reports the retained allocation size, including dependent resources owned by the value.
+    pub fn new(value: T, bytes: usize) -> Self {
+        Self { value, bytes }
+    }
+}
+
+/// Nonblocking snapshot of an asset request.
+pub enum AssetState<T> {
+    Loading,
+    Ready(AssetRef<T>),
+    Failed(Arc<str>),
+}
+
+/// A ready value that remains pinned in the cache for its lifetime.
+pub struct AssetRef<T> {
+    value: Arc<T>,
+    _lease: Handle<T>,
+}
+
+impl<T> Deref for AssetRef<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+/// A reference-counted request. Clones share a single decode.
+pub struct Handle<T> {
+    key: Key,
+    shared: Weak<Shared>,
+    entry: Option<Arc<Entry>>,
+    kind: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            shared: self.shared.clone(),
+            entry: self.entry.clone(),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Handle<T> {
+    /// Returns the current state without waiting for the worker.
+    pub fn state(&self) -> AssetState<T> {
+        match self.entry.as_deref().and_then(Entry::get) {
+            None => AssetState::Loading,
+            Some(Err(error)) => AssetState::Failed(error.clone()),
+            Some(Ok(value)) => match Arc::clone(value).downcast() {
+                Ok(value) => AssetState::Ready(AssetRef {
+                    value,
+                    _lease: self.clone(),
+                }),
+                Err(_) => AssetState::Failed("asset value has the wrong registered type".into()),
+            },
+        }
+    }
+}
+
+impl<T> Drop for Handle<T> {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let mut cache = shared.cache.lock().unwrap();
+        drop(self.entry.take());
+        if let Some(record) = cache.records.get(&self.key) {
+            if Arc::strong_count(&record.entry) == 1 {
+                let queue_item = record.pending.as_ref().map(|pending| pending.0);
+                if let Some(item) = queue_item {
+                    cache.queue.remove(&item);
+                    cache.records.remove(&self.key);
+                } else if matches!(record.entry.get(), Some(Err(_))) {
+                    cache.records.remove(&self.key);
+                }
+            }
+        }
+        let evicted = cache.trim();
+        drop(cache);
+        drop(evicted);
+    }
+}
+
+/// Cumulative worker/cache counters and the current byte budget.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub loads: u64,
+    pub cache_hits: u64,
+    pub evictions: u64,
+    pub resident_bytes: usize,
+    pub budget_bytes: usize,
+    /// Requests that are queued or currently decoding.
+    pub pending: usize,
+}
+
+/// Typed asynchronous asset cache backed by a shared VFS.
+pub struct AssetServer {
+    shared: Arc<Shared>,
+    decoders: HashMap<TypeId, Decoder>,
+}
+
+impl AssetServer {
+    /// Starts a bounded number of decoder threads with a soft resident byte limit.
+    ///
+    /// Assets with live handles stay resident even when their total exceeds the limit.
+    pub fn new(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
+        ensure!(workers > 0, "asset pool needs at least one worker");
+        let server = Self {
+            shared: Arc::new(Shared {
+                vfs,
+                available: Condvar::new(),
+                cache: Mutex::new(Cache {
+                    metrics: Metrics {
+                        budget_bytes,
+                        ..Metrics::default()
+                    },
+                    ..Cache::default()
+                }),
+            }),
+            decoders: HashMap::new(),
+        };
+        for index in 0..workers {
+            let shared = server.shared.clone();
+            thread::Builder::new()
+                .name(format!("asset-{index}"))
+                .spawn(move || shared.run())?;
+        }
+        Ok(server)
+    }
+
+    /// Registers the worker function for a concrete asset type.
+    pub fn register<T, F>(&mut self, decode: F) -> Result<()>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(&Vfs, Tgi) -> Result<LoadedAsset<T>> + Send + Sync + 'static,
+    {
+        let kind = TypeId::of::<T>();
+        ensure!(
+            !self.decoders.contains_key(&kind),
+            "asset type already registered"
+        );
+        self.decoders.insert(
+            kind,
+            Arc::new(move |vfs, key| {
+                let LoadedAsset { value, bytes } = decode(vfs, key)?;
+                Ok(LoadedAsset {
+                    value: Arc::new(value),
+                    bytes,
+                })
+            }),
+        );
+        Ok(())
+    }
+
+    /// Queues a foreground request or returns the existing handle.
+    pub fn load<T: Send + Sync + 'static>(&self, key: Tgi) -> Handle<T> {
+        self.load_at_distance(key, 0.0)
+    }
+
+    /// Queues a request by camera distance, nearest first and FIFO within equal distances.
+    ///
+    /// Requesting a pending key at a shorter distance promotes its existing job.
+    pub fn load_at_distance<T: Send + Sync + 'static>(&self, tgi: Tgi, distance: f32) -> Handle<T> {
+        let key = (TypeId::of::<T>(), tgi);
+        let Some(decoder) = self.decoders.get(&key.0) else {
+            return Handle {
+                key,
+                shared: Weak::new(),
+                entry: Some(Arc::new(OnceLock::from(Err(
+                    "no decoder registered for this asset type".into(),
+                )))),
+                kind: PhantomData,
+            };
+        };
+        let distance = if distance.is_nan() {
+            f32::INFINITY
+        } else if distance <= 0.0 {
+            0.0
+        } else {
+            distance
+        }
+        .to_bits();
+        let mut cache = self.shared.cache.lock().unwrap();
+        let serial = cache.stamp;
+        cache.stamp += 1;
+        let entry = if let Some(record) = cache.records.get_mut(&key) {
+            record.used = serial;
+            let entry = record.entry.clone();
+            let promotion = record.pending.as_mut().and_then(|(item, _)| {
+                if distance >= item.distance {
+                    return None;
+                }
+                let previous = *item;
+                item.distance = distance;
+                Some((previous, *item))
+            });
+            if let Some((previous, current)) = promotion {
+                cache.queue.remove(&previous);
+                cache.queue.insert(current);
+            }
+            cache.metrics.cache_hits += 1;
+            entry
+        } else {
+            let item = Job {
+                distance,
+                serial,
+                key,
+            };
+            let entry = Arc::new(Entry::new());
+            cache.records.insert(
+                key,
+                Record {
+                    entry: entry.clone(),
+                    used: serial,
+                    bytes: 0,
+                    pending: Some((item, decoder.clone())),
+                },
+            );
+            cache.queue.insert(item);
+            self.shared.available.notify_one();
+            entry
+        };
+        Handle {
+            key,
+            shared: Arc::downgrade(&self.shared),
+            entry: Some(entry),
+            kind: PhantomData,
+        }
+    }
+
+    /// Returns a consistent snapshot of the cache counters and accounting.
+    pub fn metrics(&self) -> Metrics {
+        let cache = self.shared.cache.lock().unwrap();
+        Metrics {
+            pending: cache.queue.len() + cache.running,
+            ..cache.metrics
+        }
+    }
+}
+
+impl Drop for AssetServer {
+    fn drop(&mut self) {
+        let mut cache = self.shared.cache.lock().unwrap();
+        cache.stopping = true;
+        for item in std::mem::take(&mut cache.queue) {
+            if let Some(record) = cache.records.remove(&item.key) {
+                let _ = record.entry.set(Err("asset server stopped".into()));
+            }
+        }
+        self.shared.available.notify_all();
+    }
+}
+
+struct Shared {
+    vfs: Vfs,
+    available: Condvar,
+    cache: Mutex<Cache>,
+}
+
+impl Shared {
+    fn run(&self) {
+        loop {
+            let mut cache = self.cache.lock().unwrap();
+            let (key, decoder) = loop {
+                if cache.stopping {
+                    return;
+                }
+                if let Some(item) = cache.queue.pop_first() {
+                    let (_, decoder) = cache
+                        .records
+                        .get_mut(&item.key)
+                        .unwrap()
+                        .pending
+                        .take()
+                        .unwrap();
+                    cache.metrics.loads += 1;
+                    cache.running += 1;
+                    break (item.key, decoder);
+                }
+                cache = self.available.wait(cache).unwrap();
+            };
+            drop(cache);
+
+            let decoded = catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)));
+            let mut cache = self.cache.lock().unwrap();
+            cache.running -= 1;
+            let value = decoded.and_then(|asset| {
+                cache.metrics.resident_bytes = cache
+                    .metrics
+                    .resident_bytes
+                    .checked_add(asset.bytes)
+                    .ok_or_else(|| anyhow::anyhow!("asset memory accounting overflow"))?;
+                cache.records.get_mut(&key).unwrap().bytes = asset.bytes;
+                Ok(asset.value)
+            });
+            let record = &cache.records[&key];
+            if value.is_err() && Arc::strong_count(&record.entry) == 1 {
+                cache.records.remove(&key);
+            } else {
+                let _ = record
+                    .entry
+                    .set(value.map_err(|error| format!("{error:#}").into()));
+            }
+            let evicted = cache.trim();
+            drop(cache);
+            drop(evicted);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Job {
+    distance: u32,
+    serial: u64,
+    key: Key,
+}
+
+struct Record {
+    entry: Arc<Entry>,
+    used: u64,
+    bytes: usize,
+    pending: Option<(Job, Decoder)>,
+}
+
+#[derive(Default)]
+struct Cache {
+    records: HashMap<Key, Record>,
+    queue: BTreeSet<Job>,
+    stamp: u64,
+    running: usize,
+    stopping: bool,
+    metrics: Metrics,
+}
+
+impl Cache {
+    // Detach evicted data under the lock and let the caller release it outside.
+    fn trim(&mut self) -> Vec<Record> {
+        let mut evicted = Vec::new();
+        while self.metrics.resident_bytes > self.metrics.budget_bytes {
+            let oldest = self
+                .records
+                .iter()
+                .filter(|(_, record)| record.bytes != 0 && Arc::strong_count(&record.entry) == 1)
+                .min_by_key(|(_, record)| record.used)
+                .map(|(&key, _)| key);
+            let Some(key) = oldest else { break };
+            let record = self.records.remove(&key).unwrap();
+            self.metrics.resident_bytes -= record.bytes;
+            self.metrics.evictions += 1;
+            evicted.push(record);
+        }
+        evicted
+    }
+}

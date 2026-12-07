@@ -205,6 +205,41 @@ pub fn panel_frame() -> Frame {
         .inner_margin(Margin::same(14))
 }
 
+/// Shows the asset pool's live cache counters below the selected model.
+pub fn cache_metrics(
+    ui: &mut Ui,
+    loads: u64,
+    hits: u64,
+    evictions: u64,
+    resident: usize,
+    budget: usize,
+) {
+    const MIB: f64 = 1024.0 * 1024.0;
+    ui.label(RichText::new("Asset cache").strong().color(TEXT));
+    egui::Grid::new("asset-cache-counters")
+        .num_columns(2)
+        .spacing([14., 5.])
+        .show(ui, |ui| {
+            for (label, value) in [
+                ("Loads", loads.to_string()),
+                ("Hits", hits.to_string()),
+                ("Evictions", evictions.to_string()),
+                (
+                    "Memory",
+                    format!(
+                        "{:.2} / {:.0} MiB",
+                        resident as f64 / MIB,
+                        budget as f64 / MIB
+                    ),
+                ),
+            ] {
+                ui.label(RichText::new(label).color(MUTED));
+                ui.label(RichText::new(value).monospace());
+                ui.end_row();
+            }
+        });
+}
+
 /// Shows progress or load errors in the viewport.
 pub fn viewport_message(ui: &mut Ui, message: &str, loading: bool) {
     ui.centered_and_justified(|ui| {
