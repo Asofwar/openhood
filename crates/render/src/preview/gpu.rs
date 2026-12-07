@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{ensure, Result};
 use glam::{Mat4, Vec3};
 use wgpu::{util::DeviceExt, *};
 
 use super::{PixelLayout, PreparedMesh, PreparedTexture, Vertex};
+use crate::character_material::{ComposedMaterial, Map, MaterialSlot};
+use crate::gpu_texture::{image, upload};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -70,7 +72,10 @@ pub struct GpuMesh {
 
 /// Color bindings shared by the detail levels of a model.
 #[derive(Clone)]
-pub struct GpuMaterials(Arc<[BindGroup]>);
+pub struct GpuMaterials {
+    bindings: Arc<[BindGroup]>,
+    _composed: Arc<[Arc<ComposedMaterial>]>,
+}
 
 /// Color and depth attachments for the model viewport.
 pub struct RenderTarget {
@@ -220,12 +225,51 @@ impl PreviewRenderer {
         queue: &Queue,
         images: &[PreparedTexture],
     ) -> GpuMaterials {
-        GpuMaterials(
-            images
+        GpuMaterials {
+            bindings: images
                 .iter()
                 .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
                 .collect(),
-        )
+            _composed: Arc::from([]),
+        }
+    }
+
+    /// Binds composed color maps by part and variant. Unfilled draws use the neutral material.
+    ///
+    /// The returned bindings hold the composed textures and their budget reservations.
+    pub fn bind_character_colors(
+        &self,
+        device: &Device,
+        materials: &[Arc<ComposedMaterial>],
+        slots: &[MaterialSlot],
+    ) -> Result<(GpuMaterials, Vec<Option<usize>>)> {
+        let mut indices = BTreeMap::new();
+        let mut bindings = Vec::new();
+        let mut retained = Vec::new();
+        for material in materials.iter().filter(|m| m.slot().map == Map::Color) {
+            ensure!(
+                indices.insert(material.slot(), bindings.len()).is_none(),
+                "two composed maps target the same color slot"
+            );
+            bindings.push(material_binding(
+                device,
+                &self.material_layout,
+                &self.sampler,
+                material.texture(),
+            ));
+            retained.push(material.clone());
+        }
+        let part_images = slots
+            .iter()
+            .map(|slot| indices.get(slot).copied())
+            .collect();
+        Ok((
+            GpuMaterials {
+                bindings: bindings.into(),
+                _composed: retained.into(),
+            },
+            part_images,
+        ))
     }
 
     /// Uploads one LOD and associates its draw ranges with existing images.
@@ -241,7 +285,7 @@ impl PreviewRenderer {
                 && part_images
                     .iter()
                     .flatten()
-                    .all(|&index| index < materials.0.len()),
+                    .all(|&index| index < materials.bindings.len()),
             "mesh draw ranges do not match the material bindings"
         );
         let buffer = |label, contents: &[u8], usage| {
@@ -339,7 +383,7 @@ impl PreviewRenderer {
                 pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
                 for (draw, index) in mesh.draws.iter().zip(&mesh.part_images) {
                     let binding = index
-                        .map(|index| &mesh.materials.0[index])
+                        .map(|index| &mesh.materials.bindings[index])
                         .unwrap_or(&self.neutral);
                     pass.set_bind_group(1, binding, &[]);
                     pass.draw_indexed(draw.clone(), 0, 0..1);
@@ -393,27 +437,6 @@ fn pipeline(
     })
 }
 
-fn extent([width, height]: [u32; 2]) -> Extent3d {
-    Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    }
-}
-
-fn image(device: &Device, size: [u32; 2], format: TextureFormat, usage: TextureUsages) -> Texture {
-    device.create_texture(&TextureDescriptor {
-        label: Some("Preview texture"),
-        size: extent(size),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage,
-        view_formats: &[],
-    })
-}
-
 fn material(
     device: &Device,
     queue: &Queue,
@@ -421,27 +444,16 @@ fn material(
     sampler: &Sampler,
     data: &PreparedTexture,
 ) -> BindGroup {
-    let format = match data.layout {
-        PixelLayout::Bc1 => TextureFormat::Bc1RgbaUnormSrgb,
-        PixelLayout::Bc3 => TextureFormat::Bc3RgbaUnormSrgb,
-        PixelLayout::Rgba8 => TextureFormat::Rgba8UnormSrgb,
-    };
-    let texture = image(
-        device,
-        data.size,
-        format,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-    );
-    queue.write_texture(
-        texture.as_image_copy(),
-        &data.data,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(data.row_pitch),
-            rows_per_image: None,
-        },
-        extent(data.size),
-    );
+    let texture = upload(device, queue, data, true);
+    material_binding(device, layout, sampler, &texture)
+}
+
+fn material_binding(
+    device: &Device,
+    layout: &BindGroupLayout,
+    sampler: &Sampler,
+    texture: &Texture,
+) -> BindGroup {
     let view = texture.create_view(&TextureViewDescriptor::default());
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("Preview diffuse material"),
