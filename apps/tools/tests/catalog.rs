@@ -1,9 +1,11 @@
 use std::fs;
 
 use assert_cmd::Command;
-use oh_assets::catalog::resolve_object;
+use oh_assets::catalog::{resolve_object, Catalog};
 use oh_dbpf::{PackageWriter, Tgi};
 use oh_formats::types;
+use oh_render::preview::PixelLayout;
+use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, TextureOptions};
 use oh_vfs::{GameInstall, Vfs};
 use predicates::prelude::*;
 
@@ -50,6 +52,23 @@ fn resolves_catalog_entry_and_finds_its_localized_name() -> anyhow::Result<()> {
     assert_eq!(resolved.mesh_tgi, Some(mesh));
     assert_eq!(resolved.lods.into_iter().collect::<Vec<_>>(), [mesh]);
     assert_eq!(resolved.diffuse.into_iter().collect::<Vec<_>>(), [texture]);
+    let catalog = Catalog::new(&vfs, 0)?;
+    assert_eq!(catalog_items(&vfs, &catalog)?[0].name, localized);
+    let key = parse_key(&object.to_string()).unwrap();
+    let preview = load_preview(
+        &vfs,
+        &catalog,
+        key,
+        TextureOptions {
+            bc: true,
+            max_dimension: 8192,
+        },
+    )?;
+    assert_eq!(preview.model, mesh);
+    assert_eq!(preview.lods[0].materials, [Some(0)]);
+    assert_eq!(preview.lods[0].mesh.triangles, [0, 1, 2]);
+    assert_eq!(preview.texture_keys, [texture]);
+    assert_eq!(preview.images[0].layout, PixelLayout::Bc1);
 
     let out = Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"))
         .arg("objects")

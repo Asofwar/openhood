@@ -248,7 +248,7 @@ fn filtered(package: &Package, type_id: Option<u32>) -> impl Iterator<Item = &In
     package
         .entries()
         .iter()
-        .filter(move |entry| type_id.map_or(true, |wanted| entry.tgi.type_id == wanted))
+        .filter(move |entry| type_id.is_none_or(|wanted| entry.tgi.type_id == wanted))
 }
 
 fn list(path: &Path, type_id: Option<u32>, json: bool, output: &mut impl Write) -> Result<()> {

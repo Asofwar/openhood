@@ -1,0 +1,460 @@
+use std::sync::Arc;
+
+use anyhow::{ensure, Result};
+use glam::{Mat4, Vec3};
+use wgpu::{util::DeviceExt, *};
+
+use super::{PixelLayout, PreparedMesh, PreparedTexture, Vertex};
+
+const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
+const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
+const ATTRIBUTES: [VertexAttribute; 3] =
+    vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+
+/// Orbit controls around a model's bounds.
+#[derive(Debug)]
+pub struct OrbitCamera {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.65,
+            pitch: 0.38,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl OrbitCamera {
+    /// Applies pointer movement in logical pixels.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw - dx * 0.009).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + dy * 0.009).clamp(-1.5, 1.5);
+    }
+
+    /// Applies scroll input in logical pixels.
+    pub fn zoom(&mut self, scroll: f32) {
+        self.zoom = (self.zoom * (-scroll * 0.0025).exp()).clamp(0.45, 4.0);
+    }
+
+    fn matrix(&self, aspect: f32, center: Vec3, radius: f32) -> [[f32; 4]; 4] {
+        let direction = Vec3::new(
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.cos() * self.pitch.cos(),
+        );
+        let fov = 45f32.to_radians();
+        let half_angle = (fov * 0.5).min((aspect * (fov * 0.5).tan()).atan());
+        let distance = radius * self.zoom / (half_angle.sin() * 0.9);
+        let far = distance + 2.0 * radius;
+        let view = Mat4::look_at_rh(center + distance * direction, center, Vec3::Y);
+        (Mat4::perspective_rh(fov, aspect, 0.005 * radius, far) * view).to_cols_array_2d()
+    }
+}
+
+/// Model geometry and material bindings resident on the GPU.
+pub struct GpuMesh {
+    vertex: Buffer,
+    triangles: Buffer,
+    lines: Buffer,
+    materials: GpuMaterials,
+    part_images: Vec<Option<usize>>,
+    draws: Vec<std::ops::Range<u32>>,
+    center: Vec3,
+    radius: f32,
+}
+
+/// Color bindings shared by the detail levels of a model.
+#[derive(Clone)]
+pub struct GpuMaterials(Arc<[BindGroup]>);
+
+/// Color and depth attachments for the model viewport.
+pub struct RenderTarget {
+    pub color: TextureView,
+    depth: TextureView,
+    pub size: [u32; 2],
+}
+
+impl RenderTarget {
+    /// Allocates the viewport's color and depth at the given physical size.
+    pub fn new(device: &Device, size: [u32; 2]) -> Self {
+        let color = image(
+            device,
+            size,
+            COLOR,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        );
+        let depth = image(device, size, DEPTH, TextureUsages::RENDER_ATTACHMENT);
+        Self {
+            color: color.create_view(&TextureViewDescriptor::default()),
+            depth: depth.create_view(&TextureViewDescriptor::default()),
+            size,
+        }
+    }
+}
+
+/// Two wgpu draw pipelines that share geometry and texture bindings.
+pub struct PreviewRenderer {
+    filled: RenderPipeline,
+    wire: RenderPipeline,
+    matrix: Buffer,
+    view: BindGroup,
+    material_layout: BindGroupLayout,
+    sampler: Sampler,
+    neutral: BindGroup,
+}
+
+impl PreviewRenderer {
+    /// Creates the lit triangle pipeline and portable line-list pipeline.
+    pub fn new(device: &Device, queue: &Queue) -> Self {
+        let matrix = device.create_buffer(&BufferDescriptor {
+            label: Some("Preview camera"),
+            size: 64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let view_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview view layout"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(64),
+                },
+                count: None,
+            }],
+        });
+        let view = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Preview view"),
+            layout: &view_layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: matrix.as_entire_binding(),
+            }],
+        });
+        let material_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview material layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Preview diffuse sampler"),
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let neutral = material(
+            device,
+            queue,
+            &material_layout,
+            &sampler,
+            &PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: PixelLayout::Rgba8,
+                data: vec![185, 193, 204, 255],
+            },
+        );
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Preview shader"),
+            source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Preview pipeline layout"),
+            bind_group_layouts: &[Some(&view_layout), Some(&material_layout)],
+            immediate_size: 0,
+        });
+        let filled = pipeline(
+            device,
+            &layout,
+            &shader,
+            PrimitiveTopology::TriangleList,
+            "surface",
+        );
+        let wire = pipeline(
+            device,
+            &layout,
+            &shader,
+            PrimitiveTopology::LineList,
+            "wire",
+        );
+        Self {
+            filled,
+            wire,
+            matrix,
+            view,
+            material_layout,
+            sampler,
+            neutral,
+        }
+    }
+
+    /// Uploads the images shared by all LODs.
+    pub fn upload_images(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        images: &[PreparedTexture],
+    ) -> GpuMaterials {
+        GpuMaterials(
+            images
+                .iter()
+                .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
+                .collect(),
+        )
+    }
+
+    /// Uploads one LOD and associates its draw ranges with existing images.
+    pub fn upload(
+        &self,
+        device: &Device,
+        mesh: &PreparedMesh,
+        materials: &GpuMaterials,
+        part_images: &[Option<usize>],
+    ) -> Result<GpuMesh> {
+        ensure!(
+            part_images.len() == mesh.parts.len()
+                && part_images
+                    .iter()
+                    .flatten()
+                    .all(|&index| index < materials.0.len()),
+            "mesh draw ranges do not match the material bindings"
+        );
+        let buffer = |label, contents: &[u8], usage| {
+            ensure!(
+                contents.len() as u64 <= device.limits().max_buffer_size,
+                "model buffer exceeds the GPU limit"
+            );
+            Ok(device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            }))
+        };
+        let vertex = buffer(
+            "Preview vertices",
+            bytemuck::cast_slice(&mesh.vertices),
+            BufferUsages::VERTEX,
+        )?;
+        let triangles = buffer(
+            "Preview triangles",
+            bytemuck::cast_slice(&mesh.triangles),
+            BufferUsages::INDEX,
+        )?;
+        let lines = buffer(
+            "Preview lines",
+            bytemuck::cast_slice(&mesh.lines),
+            BufferUsages::INDEX,
+        )?;
+        Ok(GpuMesh {
+            vertex,
+            triangles,
+            lines,
+            materials: materials.clone(),
+            part_images: part_images.to_vec(),
+            draws: mesh.parts.clone(),
+            center: mesh.center.into(),
+            radius: mesh.radius,
+        })
+    }
+
+    /// Draws a frame into the off-screen viewport.
+    pub fn draw(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        mesh: &GpuMesh,
+        camera: &OrbitCamera,
+        wire: bool,
+    ) {
+        let aspect = target.size[0] as f32 / target.size[1] as f32;
+        let matrix = camera.matrix(aspect, mesh.center, mesh.radius);
+        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&matrix));
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("Preview commands"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Model preview"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &target.color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color {
+                            r: 0.09,
+                            g: 0.11,
+                            b: 0.14,
+                            a: 1.0,
+                        }),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.view, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            if wire {
+                pass.set_pipeline(&self.wire);
+                pass.set_bind_group(1, &self.neutral, &[]);
+                pass.set_index_buffer(mesh.lines.slice(..), IndexFormat::Uint32);
+                for draw in &mesh.draws {
+                    pass.draw_indexed(draw.start * 2..draw.end * 2, 0, 0..1);
+                }
+            } else {
+                pass.set_pipeline(&self.filled);
+                pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+                for (draw, index) in mesh.draws.iter().zip(&mesh.part_images) {
+                    let binding = index
+                        .map(|index| &mesh.materials.0[index])
+                        .unwrap_or(&self.neutral);
+                    pass.set_bind_group(1, binding, &[]);
+                    pass.draw_indexed(draw.clone(), 0, 0..1);
+                }
+            }
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+fn pipeline(
+    device: &Device,
+    layout: &PipelineLayout,
+    shader: &ShaderModule,
+    topology: PrimitiveTopology,
+    fragment: &str,
+) -> RenderPipeline {
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some(fragment),
+        layout: Some(layout),
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[Some(VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: VertexStepMode::Vertex,
+                attributes: &ATTRIBUTES,
+            })],
+        },
+        primitive: PrimitiveState {
+            topology,
+            ..Default::default()
+        },
+        depth_stencil: Some(DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: MultisampleState::default(),
+        fragment: Some(FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(COLOR.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn extent([width, height]: [u32; 2]) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+fn image(device: &Device, size: [u32; 2], format: TextureFormat, usage: TextureUsages) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some("Preview texture"),
+        size: extent(size),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn material(
+    device: &Device,
+    queue: &Queue,
+    layout: &BindGroupLayout,
+    sampler: &Sampler,
+    data: &PreparedTexture,
+) -> BindGroup {
+    let format = match data.layout {
+        PixelLayout::Bc1 => TextureFormat::Bc1RgbaUnormSrgb,
+        PixelLayout::Bc3 => TextureFormat::Bc3RgbaUnormSrgb,
+        PixelLayout::Rgba8 => TextureFormat::Rgba8UnormSrgb,
+    };
+    let texture = image(
+        device,
+        data.size,
+        format,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        texture.as_image_copy(),
+        &data.data,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(data.row_pitch),
+            rows_per_image: None,
+        },
+        extent(data.size),
+    );
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Preview diffuse material"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&view),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}

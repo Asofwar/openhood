@@ -20,6 +20,9 @@ pub use mesh::{Mesh, MeshPart, TextureBinding};
 
 use reader::Reader;
 
+/// MATD shader parameter for a diffuse color map.
+pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
+
 /// Failure to parse a scenegraph or resolve a mesh.
 #[derive(Debug, Error)]
 pub enum Error {
