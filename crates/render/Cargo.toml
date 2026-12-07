@@ -1,0 +1,13 @@
+[package]
+name = "oh-render"
+description = "wgpu renderer: forward+/deferred, instancing, GPU skinning, shadows, LOD, cutaway walls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

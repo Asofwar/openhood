@@ -1,0 +1,13 @@
+[package]
+name = "oh-script"
+description = "Embedded Lua (mlua) for content behaviour: object interactions and events."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

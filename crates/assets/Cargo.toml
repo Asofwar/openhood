@@ -1,0 +1,13 @@
+[package]
+name = "oh-assets"
+description = "Async asset loading, ref-counted caches, GPU-ready conversion and memory budgets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

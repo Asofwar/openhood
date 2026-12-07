@@ -1,0 +1,13 @@
+[package]
+name = "oh-vfs"
+description = "Virtual file system: merges base game, expansion and user packages into one TGI key space with override priority."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

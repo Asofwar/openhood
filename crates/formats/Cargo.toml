@@ -1,0 +1,13 @@
+[package]
+name = "oh-formats"
+description = "Pure parsers for individual resource types (GEOM, MLOD/MODL, RCOL, DDS, CASP, OBJD, STBL, tuning XML)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

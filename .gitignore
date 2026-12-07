@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+.DS_Store
+.idea/
+.vscode/
+# Never commit game data, extracted resources or local paths to a game install.
+*.package
+*.dbc
+*.sims3pack
+*.nhd
+/game-data/
+/extracted/
+/local.toml
