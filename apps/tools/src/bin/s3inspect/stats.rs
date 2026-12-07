@@ -3,13 +3,79 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Instant,
 };
 
 use anyhow::{bail, Context, Result};
 use oh_dbpf::Package;
+use oh_vfs::{GameInstall, Vfs};
 use rayon::prelude::*;
 use walkdir::WalkDir;
+
+pub(super) fn vfs(
+    game_dir: Option<PathBuf>,
+    user_dir: Option<&Path>,
+    cache: Option<&Path>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let start = Instant::now();
+    let game_dir = game_dir
+        .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
+        .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
+    let mut install = GameInstall::discover(&game_dir)?;
+    if let Some(user_dir) = user_dir {
+        install = install.with_user_content(user_dir)?;
+    }
+    let discovery = start.elapsed();
+    let sources = install.sources();
+    let start = Instant::now();
+    let cold = match cache {
+        Some(path) => Vfs::rebuild_with_cache(sources.to_vec(), path)?,
+        None => Vfs::rebuild(sources.to_vec())?,
+    };
+    let cold_elapsed = start.elapsed();
+    let start = Instant::now();
+    let warm = match cache {
+        Some(path) => Vfs::with_cache(sources.to_vec(), path)?,
+        None => Vfs::new(sources.to_vec())?,
+    };
+    let warm_elapsed = start.elapsed();
+    anyhow::ensure!(
+        warm.cache_hit(),
+        "VFS cache was unavailable on the second startup"
+    );
+    anyhow::ensure!(
+        cold.len() == warm.len() && cold.overrides() == warm.overrides(),
+        "VFS changed between cold and cached startups"
+    );
+    writeln!(
+        output,
+        "Packages: {}",
+        cold.package_counts().values().sum::<usize>()
+    )?;
+    for (label, count) in cold.package_counts() {
+        writeln!(output, "  {label}: {count}")?;
+    }
+    writeln!(output, "Unique TGI: {}", cold.len())?;
+    writeln!(output, "Overrides: {}", cold.overrides())?;
+    writeln!(
+        output,
+        "Discovery: {:.2} ms",
+        discovery.as_secs_f64() * 1_000.0
+    )?;
+    writeln!(
+        output,
+        "Cold index: {:.2} ms",
+        cold_elapsed.as_secs_f64() * 1_000.0
+    )?;
+    writeln!(
+        output,
+        "Cached index: {:.2} ms",
+        warm_elapsed.as_secs_f64() * 1_000.0
+    )?;
+    Ok(())
+}
 
 #[derive(Default)]
 struct Stats {

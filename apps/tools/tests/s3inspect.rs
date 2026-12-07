@@ -36,6 +36,33 @@ fn inspect() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"))
 }
 
+#[test]
+fn vfs_stats_reports_installed_packages_and_uses_a_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    let base = root.join("GameData/Shared/Packages");
+    let expansion = root.join("EP1/GameData/Shared/Packages");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&expansion).unwrap();
+    fixture(&base.join("FullBuild0.package"));
+    fixture(&expansion.join("FullBuild1.package"));
+    let cache = temp.path().join("test.idx");
+    inspect()
+        .arg("vfs-stats")
+        .env("OPENHOOD_GAME_DIR", &root)
+        .arg("--cache")
+        .arg(&cache)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Packages: 2")
+                .and(predicate::str::contains("Unique TGI: 2"))
+                .and(predicate::str::contains("Overrides: 2"))
+                .and(predicate::str::contains("Cached index:")),
+        );
+    assert!(cache.is_file());
+}
+
 fn entry_name(tgi: &str) -> String {
     if cfg!(windows) {
         tgi.replace(':', "_")
