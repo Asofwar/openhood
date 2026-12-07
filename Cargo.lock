@@ -473,6 +473,10 @@ dependencies = [
 [[package]]
 name = "oh-formats"
 version = "0.0.1"
+dependencies = [
+ "proptest",
+ "thiserror",
+]
 
 [[package]]
 name = "oh-render"
@@ -498,6 +502,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "oh-dbpf",
+ "oh-formats",
  "oh-vfs",
  "predicates",
  "rayon",

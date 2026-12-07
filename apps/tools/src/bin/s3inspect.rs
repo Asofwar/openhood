@@ -9,9 +9,13 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use oh_dbpf::{IndexEntry, Package, Tgi};
+use oh_formats::{stbl, types};
+use oh_vfs::{GameInstall, Vfs};
 
 #[path = "s3inspect/stats.rs"]
 mod stats;
+#[path = "s3inspect/strings.rs"]
+mod strings;
 
 #[derive(Parser)]
 #[command(about = "Inspect and extract DBPF packages")]
@@ -60,6 +64,23 @@ enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// Find localized strings by substring and print their keys.
+    Strings {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Search locale, such as en-US, ru, or pt-BR.
+        #[arg(long, value_parser = parse_locale)]
+        lang: u8,
+        /// Case-insensitive substring to search for.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        find: String,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Optional index cache file. Defaults to the user's cache directory.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -88,9 +109,40 @@ fn main() -> Result<()> {
             user_dir,
             cache,
         } => stats::vfs(game_dir, user_dir.as_deref(), cache.as_deref(), &mut output),
+        Command::Strings {
+            game_dir,
+            lang,
+            find,
+            user_dir,
+            cache,
+        } => {
+            let install = discover_install(game_dir, user_dir.as_deref())?;
+            let sources = install.sources().to_vec();
+            let vfs = match cache {
+                Some(path) => Vfs::with_cache(sources, &path)?,
+                None => Vfs::new(sources)?,
+            };
+            strings::run(&vfs, lang, &find, &mut output)
+        }
     };
     output.flush().context("cannot flush standard output")?;
     result
+}
+
+fn discover_install(game_dir: Option<PathBuf>, user_dir: Option<&Path>) -> Result<GameInstall> {
+    let game_dir = game_dir
+        .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
+        .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
+    let install = GameInstall::discover(&game_dir)?;
+    if let Some(user_dir) = user_dir {
+        install.with_user_content(user_dir)
+    } else {
+        Ok(install)
+    }
+}
+
+fn parse_locale(value: &str) -> Result<u8> {
+    stbl::locale_id(value).with_context(|| format!("unsupported locale {value:?}"))
 }
 
 fn parse_type(value: &str) -> Result<u32> {
@@ -141,16 +193,18 @@ fn list(path: &Path, type_id: Option<u32>, json: bool, output: &mut impl Write) 
     if !json {
         writeln!(
             output,
-            "{:<34} {:>12} {:>12} Compressed",
-            "TGI", "File bytes", "Memory bytes"
+            "{:<34} {:<5} {:>12} {:>12} Compressed",
+            "TGI", "Type", "File bytes", "Memory bytes"
         )?;
     }
     for entry in filtered(&package, type_id) {
+        let name = types::name(entry.tgi.type_id);
         if json {
             serde_json::to_writer(
                 &mut *output,
                 &serde_json::json!({
                     "tgi": entry.tgi.to_string(),
+                    "type_name": name,
                     "file_size": entry.file_size,
                     "mem_size": entry.mem_size,
                     "compressed": entry.compressed,
@@ -160,8 +214,12 @@ fn list(path: &Path, type_id: Option<u32>, json: bool, output: &mut impl Write) 
         } else {
             writeln!(
                 output,
-                "{} {:>12} {:>12} {}",
-                entry.tgi, entry.file_size, entry.mem_size, entry.compressed
+                "{} {:<5} {:>12} {:>12} {}",
+                entry.tgi,
+                name.unwrap_or(""),
+                entry.file_size,
+                entry.mem_size,
+                entry.compressed
             )?;
         }
     }

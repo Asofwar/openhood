@@ -9,7 +9,8 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use oh_dbpf::Package;
-use oh_vfs::{GameInstall, Vfs};
+use oh_formats::types;
+use oh_vfs::Vfs;
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
@@ -20,13 +21,7 @@ pub(super) fn vfs(
     output: &mut impl Write,
 ) -> Result<()> {
     let start = Instant::now();
-    let game_dir = game_dir
-        .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
-        .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
-    let mut install = GameInstall::discover(&game_dir)?;
-    if let Some(user_dir) = user_dir {
-        install = install.with_user_content(user_dir)?;
-    }
+    let install = super::discover_install(game_dir, user_dir)?;
     let discovery = start.elapsed();
     let sources = install.sources();
     let start = Instant::now();
@@ -162,9 +157,10 @@ pub(super) fn run(path: &Path, output: &mut impl Write) -> Result<()> {
     writeln!(output, "Errors: {errors}")?;
     let mut types: Vec<_> = totals.types.into_iter().collect();
     types.sort_unstable_by_key(|&(type_id, count)| (Reverse(count), type_id));
-    writeln!(output, "Type        Entries")?;
+    writeln!(output, "Type      Name      Entries")?;
     for (type_id, count) in types.into_iter().take(20) {
-        writeln!(output, "{type_id:08X} {count:>10}")?;
+        let name = types::name(type_id).unwrap_or("");
+        writeln!(output, "{type_id:08X}  {name:<5} {count:>10}")?;
     }
     if errors != 0 {
         bail!("stats completed with {errors} read error(s)");

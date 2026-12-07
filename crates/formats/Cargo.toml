@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
