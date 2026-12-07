@@ -7,6 +7,7 @@ use std::{
 use oh_assets::{
     character::{CharacterSpec, PartSelection},
     character_assembly::{register, request, AssemblyIssue, CharacterRequest, CharacterScene},
+    morphs::{deform, Binding, MorphProblem},
     AssetServer, AssetState, LoadedAsset,
 };
 use oh_dbpf::{PackageWriter, Tgi};
@@ -20,6 +21,8 @@ const BODY: Tgi = key(types::CASP, 4);
 const HAIR: Tgi = key(types::CASP, 5);
 const ACCESSORY: Tgi = key(types::CASP, 6);
 const BROKEN_HEAD: Tgi = key(types::CASP, 7);
+const BODY_BLEND: Tgi = key(types::BLEND_INFO, 8);
+const FACE_BLEND: Tgi = key(types::FACE, 9);
 
 #[test]
 fn concurrent_outfits_share_parts_and_preserve_seams_and_ranges() -> anyhow::Result<()> {
@@ -125,6 +128,111 @@ fn missing_required_geometry_produces_a_partial_unusable_scene() -> anyhow::Resu
     Ok(())
 }
 
+#[test]
+fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<()> {
+    let (_root, server, vfs) = fixture_with_vfs()?;
+    let mut spec = preset(&[HEAD, BODY, ACCESSORY]);
+    let scene = finish(&request(&server, &spec, 0)?);
+    let bindings = [
+        (
+            "body".into(),
+            Binding::PartRole(oh_formats::casp::Role::Fat),
+        ),
+        (
+            "face".into(),
+            Binding::Resource {
+                part: HEAD,
+                source: FACE_BLEND,
+            },
+        ),
+        (
+            "different_ids".into(),
+            Binding::Resource {
+                part: HEAD,
+                source: key(types::BGEO, 12),
+            },
+        ),
+        (
+            "missing".into(),
+            Binding::Resource {
+                part: HEAD,
+                source: key(types::BGEO, 99),
+            },
+        ),
+        (
+            "body_extra".into(),
+            Binding::Resource {
+                part: BODY,
+                source: key(types::BGEO, 10),
+            },
+        ),
+        (
+            "unlinked".into(),
+            Binding::PartRole(oh_formats::casp::Role::Thin),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    spec.morphs.extend([
+        ("body".into(), 0.5),
+        ("face".into(), -1.0),
+        ("different_ids".into(), 1.0),
+        ("missing".into(), 1.0),
+    ]);
+    let output = deform(&vfs, &scene, &spec, &bindings)?;
+    let find = |key| output.meshes.iter().find(|mesh| mesh.part == key).unwrap();
+    assert_eq!(find(BODY).positions[0], [0.25, 0., 0.]);
+    assert_eq!(find(BODY).positions[1], [1., 0., 0.]);
+    assert_eq!(find(BODY).normals.as_ref().unwrap()[0], [0., 0.25, 1.]);
+    assert_eq!(find(HEAD).positions[0], [0., 1.75, 0.]);
+    assert_eq!(find(ACCESSORY).positions[0], [0., 1., 0.]);
+    assert!(output
+        .issues
+        .iter()
+        .any(|i| matches!(i.problem, MorphProblem::NoDelta { vertices: 2 })));
+    assert!(output
+        .issues
+        .iter()
+        .any(|i| matches!(i.problem, MorphProblem::IncompatibleMesh { .. })));
+    assert!(output
+        .issues
+        .iter()
+        .any(|i| matches!(i.problem, MorphProblem::MissingResource { .. })));
+    spec.morphs
+        .extend([("body_extra".into(), 0.25), ("unlinked".into(), 1.)]);
+    let combined = deform(&vfs, &scene, &spec, &bindings)?;
+    assert_eq!(
+        combined
+            .meshes
+            .iter()
+            .find(|mesh| mesh.part == BODY)
+            .unwrap()
+            .positions[0],
+        [0.375, 0., 0.],
+    );
+    assert!(combined
+        .issues
+        .iter()
+        .any(|issue| matches!(issue.problem, MorphProblem::MissingLink)));
+    spec.morphs.values_mut().for_each(|weight| *weight = 0.);
+    let neutral = deform(&vfs, &scene, &spec, &bindings)?;
+    assert_eq!(
+        neutral
+            .meshes
+            .iter()
+            .find(|mesh| mesh.part == HEAD)
+            .unwrap()
+            .positions[0],
+        [0., 2., 0.]
+    );
+    assert!(neutral.issues.is_empty());
+    spec.morphs.insert("face".into(), f32::NAN);
+    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    spec.morphs.insert("face".into(), -1.1);
+    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    Ok(())
+}
+
 fn keys(scene: &CharacterScene) -> Vec<Tgi> {
     scene.parts.iter().map(|part| part.key).collect()
 }
@@ -155,6 +263,11 @@ fn preset(parts: &[Tgi]) -> CharacterSpec {
 }
 
 fn fixture() -> anyhow::Result<(tempfile::TempDir, AssetServer)> {
+    let (root, server, _) = fixture_with_vfs()?;
+    Ok((root, server))
+}
+
+fn fixture_with_vfs() -> anyhow::Result<(tempfile::TempDir, AssetServer, Vfs)> {
     let root = tempfile::tempdir()?;
     let package = root.path().join("mannequin.package");
     let mut writer = PackageWriter::new();
@@ -176,19 +289,39 @@ fn fixture() -> anyhow::Result<(tempfile::TempDir, AssetServer)> {
         } else {
             mesh
         };
-        writer.add(part, &part_bytes(category, visual), false)?;
+        writer.add(
+            part,
+            &part_bytes(category, visual, (part == BODY).then_some(BODY_BLEND)),
+            false,
+        )?;
         if !matches!(part, HAIR | BROKEN_HEAD) {
             writer.add(mesh, &mesh_bytes(low, high), false)?;
         }
     }
-    std::fs::write(&package, writer.finish()?)?;
-    let vfs = Vfs::with_cache(
-        vec![Source::new(package, 0)],
-        &root.path().join("mannequin.idx"),
+    writer.add(BODY_BLEND, &blend_bytes(key(types::BGEO, 10)), false)?;
+    writer.add(FACE_BLEND, &blend_bytes(key(types::BGEO, 11)), false)?;
+    writer.add(
+        key(types::BGEO, 10),
+        &morph_bytes(101, [1000, 0, 0], Some([0, 1000, 0])),
+        false,
     )?;
+    writer.add(
+        key(types::BGEO, 11),
+        &morph_bytes(101, [0, 500, 0], None),
+        false,
+    )?;
+    writer.add(
+        key(types::BGEO, 12),
+        &morph_bytes(200, [0, 500, 0], None),
+        false,
+    )?;
+    std::fs::write(&package, writer.finish()?)?;
+    let sources = vec![Source::new(package, 0)];
+    let vfs = Vfs::with_cache(sources.clone(), &root.path().join("mannequin.idx"))?;
     let mut server = AssetServer::new(vfs, 1, 64 * 1024)?;
     register(&mut server)?;
-    Ok((root, server))
+    let vfs = Vfs::with_cache(sources, &root.path().join("mannequin.idx"))?;
+    Ok((root, server, vfs))
 }
 
 const fn key(type_id: u32, instance: u64) -> Tgi {
@@ -199,23 +332,32 @@ const fn key(type_id: u32, instance: u64) -> Tgi {
     }
 }
 
-fn part_bytes(category: u32, visual: Tgi) -> Vec<u8> {
+fn part_bytes(category: u32, visual: Tgi, blend: Option<Tgi>) -> Vec<u8> {
     let mut body = Vec::new();
     words(&mut body, &[1, 1]);
     body.extend([b'X', 0]);
     words(&mut body, &[0]);
     body.extend([0; 6]); // Empty name, priority and reserved.
     words(&mut body, &[category, 0, 0, 0]);
-    body.extend([255; 6]); // Empty parent and morph slots.
+    body.extend([
+        255,
+        255,
+        if blend.is_some() { 1 } else { 255 },
+        255,
+        255,
+        255,
+    ]);
     words(&mut body, &[0]); // Overlay priority.
     body.extend([1, 0]); // One visual reference.
     body.extend([0; 7]); // Empty lists and shoe material.
     let mut record = Vec::new();
     words(&mut record, &[18, body.len() as u32]);
     record.extend(body);
-    record.push(1);
-    record.extend(visual.instance.to_le_bytes());
-    words(&mut record, &[visual.group, visual.type_id]);
+    record.push(1 + u8::from(blend.is_some()));
+    for key in [Some(visual), blend].into_iter().flatten() {
+        record.extend(key.instance.to_le_bytes());
+        words(&mut record, &[key.group, key.type_id]);
+    }
     record
 }
 
@@ -237,16 +379,19 @@ fn proxy_bytes(missing: Tgi, fallback: Tgi) -> Vec<u8> {
 
 fn mesh_bytes(low: f32, high: f32) -> Vec<u8> {
     let mut body = Vec::new();
-    words(&mut body, &[0, 0, 0, 0, 3, 2, 1, 1]);
+    words(&mut body, &[0, 0, 0, 0, 3, 3, 1, 1]);
     body.push(12);
     words(&mut body, &[10, 4]);
     body.push(4);
+    words(&mut body, &[2, 1]);
+    body.push(12);
     for (id, point) in [[0., low, 0.], [1., low, 0.], [0., high, 0.]]
         .into_iter()
         .enumerate()
     {
         body.extend(point.into_iter().flat_map(f32::to_le_bytes));
         words(&mut body, &[101 + id as u32]);
+        body.extend([0f32, 0., 1.].into_iter().flat_map(f32::to_le_bytes));
     }
     words(&mut body, &[1]);
     body.push(2);
@@ -257,6 +402,35 @@ fn mesh_bytes(low: f32, high: f32) -> Vec<u8> {
     words(&mut record, &[5, body.len() as u32]);
     record.extend(body);
     record
+}
+
+fn blend_bytes(geometry: Tgi) -> Vec<u8> {
+    let mut body = vec![0];
+    words(&mut body, &[2, geometry.type_id, geometry.group]);
+    body.extend(geometry.instance.to_le_bytes());
+    words(&mut body, &[0]);
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[8, body.len() as u32 + 4, 12]);
+    bytes.extend(body);
+    words(&mut bytes, &[0]);
+    bytes
+}
+
+fn morph_bytes(id: u32, position: [i16; 3], normal: Option<[i16; 3]>) -> Vec<u8> {
+    let count = 1 + u32::from(normal.is_some());
+    let mut bytes = b"BGEO".to_vec();
+    words(&mut bytes, &[0x300, 1, 4, 3, count, 8, 12, 44, 100, 106]);
+    words(&mut bytes, &[0, 0, id, 3, count, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend([count as u8 * 2 - 1, 0, 0, 0, 0, 0]);
+    for vector in [Some(position), normal].into_iter().flatten() {
+        bytes.extend(
+            vector
+                .map(|value| value as u16 ^ 0x8000)
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    bytes
 }
 
 fn words(bytes: &mut Vec<u8>, values: &[u32]) {

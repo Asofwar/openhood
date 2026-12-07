@@ -6,6 +6,8 @@
 pub mod casp;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
+/// Blend geometry and body or facial blend reference records.
+pub mod morphs;
 /// Object catalog metadata and model references.
 pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
