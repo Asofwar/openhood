@@ -2294,6 +2294,7 @@ dependencies = [
  "oh-render",
  "oh-ui",
  "oh-vfs",
+ "oh-world",
  "pollster",
  "predicates",
  "rayon",

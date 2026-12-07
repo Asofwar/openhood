@@ -49,10 +49,30 @@ pub struct SkippedLayer {
 
 /// Sampleable texture bound to a character part's material slot.
 pub struct ComposedMaterial {
-    texture: Texture,
+    output: ComposedTexture,
     slot: MaterialSlot,
+}
+
+/// Sampleable composition output and its live GPU budget reservation.
+pub struct ComposedTexture {
+    texture: Texture,
     skipped: Vec<SkippedLayer>,
     _allocation: Arc<Allocation>,
+}
+
+impl ComposedTexture {
+    /// Borrows the composition's output texture.
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+}
+
+pub(crate) struct Composition<'a> {
+    pub size: [u32; 2],
+    pub map: Map,
+    pub base: &'a PreparedTexture,
+    pub layers: &'a [Layer<'a>],
+    pub vertex_masks: bool,
 }
 
 impl ComposedMaterial {
@@ -63,12 +83,12 @@ impl ComposedMaterial {
 
     /// Borrows the output texture while its budget reservation remains live.
     pub fn texture(&self) -> &Texture {
-        &self.texture
+        self.output.texture()
     }
 
     /// Lists optional layers omitted because their image was absent.
     pub fn skipped(&self) -> &[SkippedLayer] {
-        &self.skipped
+        &self.output.skipped
     }
 }
 
@@ -121,11 +141,35 @@ impl Compositor {
         queue: &Queue,
         recipe: &Recipe<'_>,
     ) -> Result<ComposedMaterial> {
+        let output = self.compose_texture(
+            device,
+            queue,
+            &Composition {
+                size: recipe.base.size,
+                map: recipe.slot.map,
+                base: recipe.base,
+                layers: recipe.layers,
+                vertex_masks: false,
+            },
+        )?;
+        Ok(ComposedMaterial {
+            output,
+            slot: recipe.slot,
+        })
+    }
+
+    pub(crate) fn compose_texture(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        recipe: &Composition<'_>,
+    ) -> Result<ComposedTexture> {
         validate(device, recipe.base)?;
+        validate_size(device, recipe.size)?;
         let mut skipped = Vec::new();
         let mut sources = vec![(recipe.base, None, 1.0)];
-        let pixels = (recipe.base.size[0] as usize)
-            .checked_mul(recipe.base.size[1] as usize)
+        let pixels = (recipe.size[0] as usize)
+            .checked_mul(recipe.size[1] as usize)
             .context("texture area overflow")?;
         let output_bytes = pixels
             .checked_mul(4)
@@ -153,10 +197,10 @@ impl Compositor {
         }
         let temporary = self.reserve(temporary_bytes)?;
         let allocation = Arc::new(self.reserve(output_bytes)?);
-        let srgb = recipe.slot.map == Map::Color;
+        let srgb = recipe.map == Map::Color;
         let intermediate = image(
             device,
-            recipe.base.size,
+            recipe.size,
             TextureFormat::Rgba16Float,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         );
@@ -167,7 +211,7 @@ impl Compositor {
         };
         let output = image(
             device,
-            recipe.base.size,
+            recipe.size,
             format,
             TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
@@ -176,8 +220,15 @@ impl Compositor {
         let layer_layout = self.layer.get_bind_group_layout(0);
         let bindings = sources
             .into_iter()
-            .map(|(data, mask, opacity)| {
-                layer_binding(device, queue, &layer_layout, data, mask, opacity, srgb)
+            .map(|source| {
+                layer_binding(
+                    device,
+                    queue,
+                    &layer_layout,
+                    source,
+                    srgb,
+                    recipe.vertex_masks,
+                )
             })
             .collect::<Vec<_>>();
         let middle_view = intermediate.create_view(&Default::default());
@@ -193,9 +244,8 @@ impl Compositor {
         queue.submit([encoder.finish()]);
         let submitted_output = allocation.clone();
         queue.on_submitted_work_done(move || drop((temporary, submitted_output)));
-        Ok(ComposedMaterial {
+        Ok(ComposedTexture {
             texture: output,
-            slot: recipe.slot,
             skipped,
             _allocation: allocation,
         })
@@ -288,17 +338,22 @@ fn layer_binding(
     device: &Device,
     queue: &Queue,
     layout: &BindGroupLayout,
-    data: &PreparedTexture,
-    mask: Option<&PreparedTexture>,
-    opacity: f32,
+    source: (&PreparedTexture, Option<&PreparedTexture>, f32),
     srgb: bool,
+    vertex_masks: bool,
 ) -> BindGroup {
+    let (data, mask, opacity) = source;
     let color = upload(device, queue, data, srgb).create_view(&Default::default());
     let mask_view =
         mask.map(|mask| upload(device, queue, mask, false).create_view(&Default::default()));
+    let mask_mode = if mask.is_some() {
+        1 + u32::from(vertex_masks)
+    } else {
+        0
+    };
     let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Character layer parameters"),
-        contents: bytemuck::cast_slice(&[opacity.to_bits(), u32::from(mask.is_some()), 0, 0]),
+        contents: bytemuck::cast_slice(&[opacity.to_bits(), mask_mode, 0, 0]),
         usage: BufferUsages::UNIFORM,
     });
     device.create_bind_group(&BindGroupDescriptor {
@@ -322,13 +377,18 @@ fn texture_binding(binding: u32, view: &TextureView) -> BindGroupEntry<'_> {
     }
 }
 
-fn validate(device: &Device, texture: &PreparedTexture) -> Result<()> {
-    let [width, height] = texture.size;
+fn validate_size(device: &Device, [width, height]: [u32; 2]) -> Result<()> {
     let limit = device.limits().max_texture_dimension_2d;
     ensure!(
         width > 0 && height > 0 && width <= limit && height <= limit,
         "texture dimensions exceed device limits"
     );
+    Ok(())
+}
+
+fn validate(device: &Device, texture: &PreparedTexture) -> Result<()> {
+    validate_size(device, texture.size)?;
+    let [width, height] = texture.size;
     let (pitch, rows) = match texture.layout {
         PixelLayout::Rgba8 => (width.checked_mul(4).context("RGBA pitch overflow")?, height),
         layout => {

@@ -6,5 +6,7 @@
 pub mod character_material;
 /// Preparation and drawing for the model preview.
 pub mod preview;
+/// Heightfield geometry and GPU terrain paint.
+pub mod terrain;
 
 mod gpu_texture;

@@ -5,7 +5,7 @@ struct Surface {
 
 struct Parameters {
     opacity: f32,
-    masked: u32,
+    mask_mode: u32,
     padding: vec2<u32>,
 }
 
@@ -26,12 +26,27 @@ fn texel(image: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     return textureLoad(image, pixel, 0);
 }
 
+fn vertex_coverage(uv: vec2<f32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(mask, 0)) - vec2(1);
+    let sample_pos = clamp(uv, vec2(0.0), vec2(1.0)) * vec2<f32>(last);
+    let start = vec2<i32>(sample_pos);
+    let end = min(start + vec2(1), last);
+    let weight = fract(sample_pos);
+    let front = mix(textureLoad(mask, start, 0).r,
+        textureLoad(mask, vec2(end.x, start.y), 0).r, weight.x);
+    let back = mix(textureLoad(mask, vec2(start.x, end.y), 0).r,
+        textureLoad(mask, end, 0).r, weight.x);
+    return mix(front, back, weight.y);
+}
+
 @fragment
 fn layer(input: Surface) -> @location(0) vec4<f32> {
     let source = texel(color, input.uv);
     var coverage = source.a * parameters.opacity;
-    if parameters.masked != 0u {
+    if parameters.mask_mode == 1u {
         coverage *= texel(mask, input.uv).r;
+    } else if parameters.mask_mode == 2u {
+        coverage *= vertex_coverage(input.uv);
     }
     return vec4(source.rgb * coverage, coverage);
 }

@@ -5,7 +5,7 @@ use glam::{Mat4, Vec3};
 use wgpu::{util::DeviceExt, *};
 
 use super::{PixelLayout, PreparedMesh, PreparedTexture, Vertex};
-use crate::character_material::{ComposedMaterial, Map, MaterialSlot};
+use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -75,6 +75,7 @@ pub struct GpuMesh {
 pub struct GpuMaterials {
     bindings: Arc<[BindGroup]>,
     _composed: Arc<[Arc<ComposedMaterial>]>,
+    _terrain: Option<Arc<ComposedTexture>>,
 }
 
 /// Color and depth attachments for the model viewport.
@@ -91,7 +92,9 @@ impl RenderTarget {
             device,
             size,
             COLOR,
-            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
         );
         let depth = image(device, size, DEPTH, TextureUsages::RENDER_ATTACHMENT);
         Self {
@@ -231,6 +234,7 @@ impl PreviewRenderer {
                 .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
                 .collect(),
             _composed: Arc::from([]),
+            _terrain: None,
         }
     }
 
@@ -267,9 +271,24 @@ impl PreviewRenderer {
             GpuMaterials {
                 bindings: bindings.into(),
                 _composed: retained.into(),
+                _terrain: None,
             },
             part_images,
         ))
+    }
+
+    /// Binds the composed terrain color at index zero and retains its GPU allocation.
+    pub fn bind_terrain_color(&self, device: &Device, color: ComposedTexture) -> GpuMaterials {
+        GpuMaterials {
+            bindings: Arc::from([material_binding(
+                device,
+                &self.material_layout,
+                &self.sampler,
+                color.texture(),
+            )]),
+            _composed: Arc::from([]),
+            _terrain: Some(Arc::new(color)),
+        }
     }
 
     /// Uploads one LOD and associates its draw ranges with existing images.
