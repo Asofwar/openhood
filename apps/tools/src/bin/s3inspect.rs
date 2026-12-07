@@ -15,6 +15,8 @@ use oh_vfs::{GameInstall, Vfs};
 
 #[path = "s3inspect/cas_parts.rs"]
 mod cas_parts;
+#[path = "s3inspect/cas_presets.rs"]
+mod cas_presets;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -114,6 +116,20 @@ enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// Audit preset and outfit dependencies without displaying character data.
+    CasPresets {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Optional index cache file.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Print each unresolved key and the reason to standard error.
+        #[arg(long)]
+        issues: bool,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -185,6 +201,15 @@ fn main() -> Result<()> {
             let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
             cas_parts::run(&vfs, &mut output)
         }
+        Command::CasPresets {
+            game_dir,
+            user_dir,
+            cache,
+            issues,
+        } => {
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
+            cas_presets::run(&vfs, issues, &mut output)
+        }
         Command::Texture {
             game_dir,
             tgi,
@@ -242,23 +267,7 @@ fn parse_type(value: &str) -> Result<u32> {
 }
 
 fn parse_tgi(value: &str) -> Result<Tgi> {
-    let invalid = "expected TGI in TTTTTTTT:GGGGGGGG:IIIIIIIIIIIIIIII format";
-    let (type_id, rest) = value.split_once(':').context(invalid)?;
-    let (group, instance) = rest.split_once(':').context(invalid)?;
-    ensure!(
-        type_id.len() == 8
-            && group.len() == 8
-            && instance.len() == 16
-            && [type_id, group, instance]
-                .iter()
-                .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit())),
-        "{invalid}"
-    );
-    Ok(Tgi {
-        type_id: u32::from_str_radix(type_id, 16)?,
-        group: u32::from_str_radix(group, 16)?,
-        instance: u64::from_str_radix(instance, 16)?,
-    })
+    Ok(value.parse()?)
 }
 
 fn open(path: &Path) -> Result<Package> {
