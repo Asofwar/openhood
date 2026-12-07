@@ -6,6 +6,10 @@
 pub mod cas_catalog;
 /// Object catalog and references resolved against an installation.
 pub mod catalog;
+/// Versioned presets authored for the character viewer.
+pub mod character;
+/// Read-only checks of the resource graph behind packaged presets.
+pub mod preset_audit;
 
 mod server;
 pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics};

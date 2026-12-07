@@ -2007,6 +2007,8 @@ dependencies = [
  "oh-dbpf",
  "oh-formats",
  "oh-vfs",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

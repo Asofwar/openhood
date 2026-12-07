@@ -11,6 +11,8 @@ pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
 pub mod rcol;
 
+/// Read-only dependency tables for character definitions and outfits.
+pub mod sim_presets;
 /// Version 2 localization string tables.
 pub mod stbl;
 /// DDS pixel formats, borrowed mip payloads, and RGBA previews.

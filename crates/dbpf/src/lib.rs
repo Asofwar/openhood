@@ -2,7 +2,7 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
-use std::{borrow::Cow, fmt, io, path::Path};
+use std::{borrow::Cow, fmt, io, path::Path, str::FromStr};
 
 use thiserror::Error;
 
@@ -40,6 +40,35 @@ impl fmt::Display for Tgi {
             "{:08X}:{:08X}:{:016X}",
             self.type_id, self.group, self.instance
         )
+    }
+}
+
+/// A resource key that is outside the canonical hexadecimal notation.
+#[derive(Debug, Error)]
+#[error("expected TGI in TTTTTTTT:GGGGGGGG:IIIIIIIIIIIIIIII format")]
+pub struct TgiParseError;
+
+impl FromStr for Tgi {
+    type Err = TgiParseError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let (type_id, rest) = value.split_once(':').ok_or(TgiParseError)?;
+        let (group, instance) = rest.split_once(':').ok_or(TgiParseError)?;
+        if [type_id, group, instance]
+            .iter()
+            .map(|part| part.len())
+            .ne([8, 8, 16])
+            || [type_id, group, instance]
+                .iter()
+                .any(|part| !part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(TgiParseError);
+        }
+        Ok(Self {
+            type_id: u32::from_str_radix(type_id, 16).map_err(|_| TgiParseError)?,
+            group: u32::from_str_radix(group, 16).map_err(|_| TgiParseError)?,
+            instance: u64::from_str_radix(instance, 16).map_err(|_| TgiParseError)?,
+        })
     }
 }
 
