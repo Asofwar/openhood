@@ -13,6 +13,8 @@ use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::{stbl, texture, types};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "s3inspect/objects.rs"]
+mod objects;
 #[path = "s3inspect/stats.rs"]
 mod stats;
 #[path = "s3inspect/strings.rs"]
@@ -82,6 +84,23 @@ enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// List object catalog names, categories, prices, and model keys.
+    Objects {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Case-insensitive name substring.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        find: Option<String>,
+        /// Name localization, such as en-US or ru.
+        #[arg(long, default_value = "en-US", value_parser = parse_locale)]
+        lang: u8,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Optional index cache file.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -134,6 +153,16 @@ fn main() -> Result<()> {
         } => {
             let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
             strings::run(&vfs, lang, &find, &mut output)
+        }
+        Command::Objects {
+            game_dir,
+            find,
+            lang,
+            user_dir,
+            cache,
+        } => {
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
+            objects::run(&vfs, lang, find.as_deref(), &mut output)
         }
         Command::Texture {
             game_dir,

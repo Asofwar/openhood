@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Object catalog metadata and model references.
+pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
 pub mod rcol;
 

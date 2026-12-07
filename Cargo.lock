@@ -540,6 +540,12 @@ version = "0.0.1"
 [[package]]
 name = "oh-assets"
 version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "oh-dbpf",
+ "oh-formats",
+ "oh-vfs",
+]
 
 [[package]]
 name = "oh-audio"
@@ -589,6 +595,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "image",
+ "oh-assets",
  "oh-dbpf",
  "oh-formats",
  "oh-vfs",
