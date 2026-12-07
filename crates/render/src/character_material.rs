@@ -1,7 +1,4 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -81,7 +78,7 @@ pub struct Compositor {
     color: RenderPipeline,
     data: RenderPipeline,
     budget: usize,
-    resident: Arc<AtomicUsize>,
+    resident: Arc<Mutex<usize>>,
 }
 
 impl Compositor {
@@ -108,13 +105,13 @@ impl Compositor {
             ),
             data: pipeline(device, &shader, "resolve", TextureFormat::Rgba8Unorm, None),
             budget: budget_bytes,
-            resident: Arc::new(AtomicUsize::new(0)),
+            resident: Arc::new(Mutex::new(0)),
         }
     }
 
     /// Reports output payloads and temporary textures in flight.
     pub fn resident_bytes(&self) -> usize {
-        self.resident.load(Ordering::Relaxed)
+        *self.resident.lock().unwrap()
     }
 
     /// Queues source-over composition and returns an owned, straight-alpha texture.
@@ -205,11 +202,10 @@ impl Compositor {
     }
 
     fn reserve(&self, bytes: usize) -> Result<Allocation> {
-        self.resident
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(bytes).filter(|new| *new <= self.budget)
-            })
-            .ok()
+        let mut resident = self.resident.lock().unwrap();
+        *resident = resident
+            .checked_add(bytes)
+            .filter(|&new| new <= self.budget)
             .context("character material texture budget exceeded")?;
         Ok(Allocation {
             bytes,
@@ -220,12 +216,12 @@ impl Compositor {
 
 struct Allocation {
     bytes: usize,
-    resident: Arc<AtomicUsize>,
+    resident: Arc<Mutex<usize>>,
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.resident.fetch_sub(self.bytes, Ordering::Relaxed);
+        *self.resident.lock().unwrap() -= self.bytes;
     }
 }
 
