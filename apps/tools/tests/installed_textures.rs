@@ -69,6 +69,7 @@ fn installed_packages_probe_rle_texture_candidates() -> anyhow::Result<()> {
                 (Some(b"RLE2"), _) | (_, Some(b"RLE2")) => Some("RLE2 header"),
                 (Some(b"RLES"), _) | (_, Some(b"RLES")) => Some("RLES header"),
                 _ if bytes.ends_with(b"TRUEVISION-XFILE.\0") => Some("TGA v2 footer"),
+                _ if is_legacy_rle_tga(&bytes) => Some("footerless TGA RLE candidate"),
                 _ => None,
             };
             let classification = signature.or_else(|| match kind {
@@ -93,4 +94,63 @@ fn installed_packages_probe_rle_texture_candidates() -> anyhow::Result<()> {
     }
     assert!(inspected > 0);
     Ok(())
+}
+
+fn is_legacy_rle_tga(bytes: &[u8]) -> bool {
+    let Some((header, data)) = bytes.split_first_chunk::<18>() else {
+        return false;
+    };
+    let read = |offset| usize::from(u16::from_le_bytes([header[offset], header[offset + 1]]));
+    let palette_len = read(5);
+    let palette_depth = usize::from(header[7]);
+    let pixel_depth = usize::from(header[16]);
+    let palette_bytes = match (header[2], header[1], pixel_depth) {
+        (9, 1, 8 | 16) if palette_len > 0 && matches!(palette_depth, 15 | 16 | 24 | 32) => {
+            palette_len * palette_depth.div_ceil(8)
+        }
+        (10, 0, 15 | 16 | 24 | 32) | (11, 0, 8 | 16) if palette_len == 0 && palette_depth == 0 => 0,
+        _ => return false,
+    };
+    let (width, height) = (read(12), read(14));
+    if width == 0 || height == 0 || header[17] & 0xc0 == 0xc0 {
+        return false;
+    }
+    let Some(mut packets) = data.get(usize::from(header[0]) + palette_bytes..) else {
+        return false;
+    };
+    let mut remaining = width * height;
+    let pixel_bytes = pixel_depth.div_ceil(8);
+    while remaining > 0 {
+        let Some((&packet, contents)) = packets.split_first() else {
+            return false;
+        };
+        let count = usize::from(packet & 0x7f) + 1;
+        let Some(left) = remaining.checked_sub(count) else {
+            return false;
+        };
+        let stored = if packet & 0x80 != 0 { 1 } else { count };
+        let Some(tail) = contents.get(stored * pixel_bytes..) else {
+            return false;
+        };
+        remaining = left;
+        packets = tail;
+    }
+    packets.is_empty()
+}
+
+#[test]
+fn recognizes_a_footerless_tga_only_when_packets_cover_the_image() {
+    let mut image = vec![0; 18];
+    image[2] = 10;
+    image[12..16].copy_from_slice(&[3, 0, 2, 0]);
+    image[16] = 24;
+    // A four-pixel run crossing the scanline, then two distinct pixels.
+    image.extend([0x83, 11, 22, 33, 1, 44, 55, 66, 77, 88, 99]);
+    assert!(is_legacy_rle_tga(&image));
+    assert!(!is_legacy_rle_tga(&image[..image.len() - 1]));
+    image[18] = 0x84;
+    assert!(!is_legacy_rle_tga(&image));
+    image[18] = 0x83;
+    image.push(0);
+    assert!(!is_legacy_rle_tga(&image));
 }
