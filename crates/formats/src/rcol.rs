@@ -12,9 +12,9 @@ pub mod vbuf;
 /// Vertex layout chunks.
 pub mod vrtf;
 
-mod material;
+pub(crate) mod material;
 mod mesh;
-mod reader;
+pub(crate) mod reader;
 
 pub use mesh::{Mesh, MeshPart, TextureBinding};
 

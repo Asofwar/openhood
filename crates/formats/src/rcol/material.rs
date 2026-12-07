@@ -82,31 +82,13 @@ impl Material {
         if version >= 0x103 {
             header.skip(8)?;
         }
-        let block = header.remaining();
-        let mut fields = Reader::new(block, "MATD parameter table");
-        let tag = fields.array::<4>()?;
-        if !matches!(&tag, b"MTNF" | b"MTRL") {
-            return Err(Error::Invalid("MATD parameter tag"));
-        }
-        fields.skip(8)?;
-        let count = fields.count()?;
-        let size = count
-            .checked_mul(16)
-            .ok_or(Error::Truncated("MATD parameter table"))?;
-        let mut fields = Reader::new(fields.take(size)?, "MATD parameter");
-        for _ in 0..count {
-            let parameter = fields.word()?;
-            let kind = fields.word()?;
-            let words = fields.count()?;
-            let offset = fields.count()?;
-            let length = words
-                .checked_mul(4)
-                .ok_or(Error::Truncated("MATD parameter data"))?;
-            let data = block
-                .get(offset..)
-                .and_then(|tail| tail.get(..length))
-                .ok_or(Error::Truncated("MATD parameter data"))?;
-            let mut value = Reader::new(data, "MATD value");
+        for parameter in parameters(header.remaining())? {
+            let Parameter {
+                hash: parameter,
+                kind,
+                words,
+                mut value,
+            } = parameter?;
             if kind == 4 {
                 let texture = match words {
                     4 => graph.key(value.word()?),
@@ -134,6 +116,48 @@ impl Material {
         }
         Ok(())
     }
+}
+
+pub(crate) struct Parameter<'a> {
+    pub(crate) hash: u32,
+    pub(crate) kind: u32,
+    pub(crate) words: usize,
+    pub(crate) value: Reader<'a>,
+}
+
+pub(crate) fn parameters(
+    block: &[u8],
+) -> Result<impl Iterator<Item = Result<Parameter<'_>, Error>>, Error> {
+    let mut fields = Reader::new(block, "material parameter table");
+    let tag = fields.array::<4>()?;
+    if !matches!(&tag, b"MTNF" | b"MTRL") {
+        return Err(Error::Invalid("material parameter tag"));
+    }
+    fields.skip(8)?;
+    let count = fields.count()?;
+    let size = count
+        .checked_mul(16)
+        .ok_or(Error::Truncated("material parameter table"))?;
+    let mut fields = Reader::new(fields.take(size)?, "material parameter");
+    Ok((0..count).map(move |_| {
+        let hash = fields.word()?;
+        let kind = fields.word()?;
+        let words = fields.count()?;
+        let offset = fields.count()?;
+        let length = words
+            .checked_mul(4)
+            .ok_or(Error::Truncated("material parameter data"))?;
+        let data = block
+            .get(offset..)
+            .and_then(|tail| tail.get(..length))
+            .ok_or(Error::Truncated("material parameter data"))?;
+        Ok(Parameter {
+            hash,
+            kind,
+            words,
+            value: Reader::new(data, "material value"),
+        })
+    }))
 }
 
 fn read_components(reader: &mut Reader<'_>, components: &mut [f32]) -> Result<(), Error> {
