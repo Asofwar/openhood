@@ -17,6 +17,8 @@ use oh_vfs::{GameInstall, Vfs};
 mod cas_parts;
 #[path = "s3inspect/cas_presets.rs"]
 mod cas_presets;
+#[path = "s3inspect/lot_links.rs"]
+mod lot_links;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -130,6 +132,17 @@ enum Command {
         #[arg(long)]
         issues: bool,
     },
+    /// Audit lot descriptions and companion resources without displaying lot content.
+    LotLinks {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// Include detailed reasons for unreadable records and missing companions.
+        #[arg(long)]
+        issues: bool,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -209,6 +222,14 @@ fn main() -> Result<()> {
         } => {
             let vfs = open_vfs(game_dir, user_dir.as_deref(), cache.as_deref())?;
             cas_presets::run(&vfs, issues, &mut output)
+        }
+        Command::LotLinks {
+            game_dir,
+            user_dir,
+            issues,
+        } => {
+            let install = discover_install(game_dir, user_dir.as_deref())?;
+            lot_links::run(install.sources(), issues, &mut output)
         }
         Command::Texture {
             game_dir,

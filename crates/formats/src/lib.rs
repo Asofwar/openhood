@@ -8,6 +8,8 @@ pub mod casp;
 pub mod character_materials;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
+/// Confirmed lot descriptor fields and wall or floor compositor references.
+pub mod lot;
 /// Blend geometry and body or facial blend reference records.
 pub mod morphs;
 /// Object catalog metadata and model references.
