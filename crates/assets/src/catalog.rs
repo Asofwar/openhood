@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -86,8 +89,12 @@ pub fn resolve_object(vfs: &Vfs, key: Tgi) -> Result<ResolvedObject> {
 /// Catalog resolver that shares STBL lookups across objects.
 pub struct Catalog<'a> {
     vfs: &'a Vfs,
-    strings: HashMap<u64, String>,
+    localization: Localization,
 }
+
+/// Shared strings for one locale in an installation.
+#[derive(Clone)]
+pub struct Localization(Arc<HashMap<u64, String>>);
 
 impl<'a> Catalog<'a> {
     /// Loads the STBL for a locale, preferring tables in game order.
@@ -107,7 +114,23 @@ impl<'a> Catalog<'a> {
                 strings.entry(key).or_insert_with(|| text.into());
             }
         }
-        Ok(Self { vfs, strings })
+        Ok(Self {
+            vfs,
+            localization: Localization(Arc::new(strings)),
+        })
+    }
+
+    /// Retains the localization tables for reuse by background requests.
+    pub fn localization(&self) -> Localization {
+        self.localization.clone()
+    }
+
+    /// Binds previously loaded localization tables to the VFS.
+    pub fn with_localization(vfs: &'a Vfs, localization: &Localization) -> Self {
+        Self {
+            vfs,
+            localization: localization.clone(),
+        }
     }
 
     /// Reads object metadata and localized name without opening geometry or textures.
@@ -121,7 +144,8 @@ impl<'a> Catalog<'a> {
         let properties =
             objd::parse(&bytes).with_context(|| format!("cannot decode OBJD {key}"))?;
         let name = self
-            .strings
+            .localization
+            .0
             .get(&properties.name_key)
             .filter(|text| !text.is_empty())
             .cloned()
