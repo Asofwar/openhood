@@ -37,6 +37,61 @@ fn inspect() -> Command {
 }
 
 #[test]
+fn named_types_and_localized_string_search() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    let packs = root.join("GameData/Shared/Packages");
+    fs::create_dir_all(&packs).unwrap();
+    let file = packs.join("strings.package");
+    let mut writer = PackageWriter::new();
+    for (instance, text) in [
+        (0x1200_1020_0000_0001, "СТРОКА\nс продолжением"),
+        (0x1200_0000_0000_0010, "строка с меньшим приоритетом"),
+        (0x0000_0000_0000_0001, "строка другого языка"),
+    ] {
+        let mut bytes = b"STBL\x02\0\0\x01\0\0\0\0\0\0\0\0\0".to_vec();
+        bytes.extend(7u64.to_le_bytes());
+        bytes.extend((text.encode_utf16().count() as u32).to_le_bytes());
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        writer
+            .add(
+                Tgi {
+                    type_id: 0x2205_57da,
+                    group: 0,
+                    instance,
+                },
+                &bytes,
+                true,
+            )
+            .unwrap();
+    }
+    fs::write(&file, writer.finish().unwrap()).unwrap();
+    inspect()
+        .arg("list")
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("220557DA:").and(predicate::str::contains("STBL")));
+    inspect()
+        .arg("stats")
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("220557DA  STBL"));
+    let result = inspect()
+        .arg("strings")
+        .arg(&root)
+        .args(["--lang", "ru", "--find", "строка", "--cache"])
+        .arg(temp.path().join("test.idx"))
+        .assert()
+        .success();
+    let text = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("0000000000000007"));
+    assert!(text.contains("СТРОКА\\n"));
+}
+
+#[test]
 fn vfs_stats_reports_installed_packages_and_uses_a_cache() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("game");

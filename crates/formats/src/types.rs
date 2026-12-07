@@ -1,0 +1,42 @@
+macro_rules! resource_types {
+    ($($constant:ident = $id:literal => $name:literal),+ $(,)?) => {
+        $(
+            #[doc = concat!("DBPF resource type ", $name, ".")]
+            pub const $constant: u32 = $id;
+        )+
+
+        /// Returns the community name for a known resource type.
+        pub fn name(type_id: u32) -> Option<&'static str> {
+            match type_id {
+                $($constant => Some($name),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+// Source: https://modthesims.info/wiki.php?title=Sims_3%3APackedFileTypes
+resource_types! {
+    BONE = 0x00AE_6C67 => "BONE",
+    DDS = 0x00B2_D882 => "_IMG",
+    GEOM = 0x015A_1849 => "GEOM",
+    NMAP = 0x0166_038C => "NMAP",
+    MODL = 0x0166_1233 => "MODL",
+    MATD = 0x01D0_E75D => "MATD",
+    SKIN = 0x01D0_E76B => "SKIN",
+    MLOD = 0x01D1_0F34 => "MLOD",
+    MTST = 0x0201_9972 => "MTST",
+    SPT2 = 0x021D_7E8C => "SPT2",
+    XML = 0x0333_406C => "_XML",
+    TXTC = 0x033A_1435 => "TXTC",
+    CASP = 0x034A_EECB => "CASP",
+    ITUN = 0x03B3_3DDF => "ITUN",
+    BGEO = 0x067C_AA11 => "BGEO",
+    STBL = 0x2205_57DA => "STBL",
+    IMAG_PNG = 0x2F7D_0004 => "IMAG",
+    OBJD = 0x319E_4F1D => "OBJD",
+    CLIP = 0x6B20_C4F3 => "CLIP",
+    VPXY = 0x7368_84F1 => "VPXY",
+    RIG = 0x8EAF_13DE => "_RIG",
+    ADS = 0x8FFB_80F6 => "_ADS",
+}
