@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1"
+oh-dbpf = { path = "../dbpf" }
+oh-formats = { path = "../formats" }
+oh-vfs = { path = "../vfs" }
 
 [lints]
 workspace = true

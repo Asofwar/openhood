@@ -1,0 +1,397 @@
+use oh_dbpf::Tgi;
+
+use crate::{rcol, types};
+
+/// A malformed object catalog record or model link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("truncated catalog resource")]
+    Truncated,
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+}
+
+/// One preset and its resource inputs.
+#[derive(Debug, Default)]
+pub struct Material {
+    pub templates: Vec<Tgi>,
+    pub textures: Vec<Tgi>,
+    pub diffuse: Vec<Tgi>,
+}
+
+/// Catalog properties read from an OBJD record.
+#[derive(Debug)]
+pub struct Object {
+    pub name_key: u64,
+    pub internal_name: String,
+    pub price: f32,
+    pub show_in_catalog: bool,
+    pub function_categories: u32,
+    pub room_categories: u32,
+    pub build_categories: u32,
+    pub model_link: Option<Tgi>,
+    pub materials: Vec<Material>,
+}
+
+impl Object {
+    /// Visible entries with a Buy Mode category appear in the purchase catalog.
+    pub fn in_buy_catalog(&self) -> bool {
+        self.show_in_catalog && (self.function_categories != 0 || self.room_categories != 0)
+    }
+}
+
+/// Reads catalog fields, the object key and material presets from a PC OBJD.
+pub fn parse(data: &[u8]) -> Result<Object, Error> {
+    let (version, mut body, keys) = keyed(data, false)?;
+    let material_count = body.count()?;
+    let mut materials = Vec::new();
+    for _ in 0..material_count {
+        materials.push(parse_material(&mut body)?);
+    }
+    let instance_name = if version >= 0x16 {
+        body.catalog_string()?
+    } else {
+        String::new()
+    };
+    let common_version = body.word()?;
+    let name_key = body.long()?;
+    body.skip(8)?; // Description key.
+    let mut internal_name = body.catalog_string()?;
+    if internal_name.is_empty() {
+        internal_name = instance_name;
+    }
+    body.catalog_bytes()?; // Description.
+    let price = f32::from_bits(body.word()?);
+    if !price.is_finite() {
+        return Err(Error::Invalid("catalog price"));
+    }
+    body.skip(8)?; // Niceness and crap scores.
+    let show_in_catalog = body.byte()? & 1 != 0;
+    body.skip(23)?;
+    body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
+    if common_version >= 0x0f {
+        body.skip(4)?;
+    }
+
+    let model_link = lookup(&keys, body.count()?)?;
+    body.skip(if version >= 0x1a { 24 } else { 20 })?;
+    let cutouts = usize::from(body.byte()?);
+    body.skip(cutouts * 24 + 9)?; // Wall cutouts, script flag, diagonal key and ambience.
+    let room_categories = body.word()?;
+    let function_categories = body.word()?;
+    body.skip(if version >= 0x1c { 24 } else { 16 })?;
+    let build_categories = body.word()?;
+    Ok(Object {
+        name_key,
+        internal_name,
+        price,
+        show_in_catalog,
+        function_categories,
+        room_categories,
+        build_categories,
+        model_link,
+        materials,
+    })
+}
+
+/// Reads the modelKey property of a version 7 OBJK without executing its script.
+pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let (version, mut body, keys) = keyed(data, false)?;
+    if version != 7 {
+        return Err(Error::Invalid("OBJK version"));
+    }
+    let components = usize::from(body.byte()?);
+    body.skip(components * 4)?;
+    let mut model = None;
+    for _ in 0..body.byte()? {
+        let name = body.objk_string()?;
+        match body.byte()? {
+            0 | 3 => {
+                body.objk_string()?;
+            }
+            1 | 2 => {
+                let index = body.count()?;
+                if name == b"modelKey" {
+                    model = lookup(&keys, index)?;
+                }
+            }
+            4 => body.skip(4)?,
+            _ => return Err(Error::Invalid("OBJK property type")),
+        }
+    }
+    Ok(model)
+}
+
+/// Reads model references in a VPXY payload or its RCOL container.
+pub fn parse_vpxy(data: &[u8]) -> Result<Vec<Tgi>, Error> {
+    let graph;
+    let data = if data.starts_with(b"VPXY") {
+        data
+    } else {
+        graph = rcol::parse(data).map_err(|_| Error::Invalid("VPXY RCOL"))?;
+        graph
+            .chunks
+            .iter()
+            .find(|chunk| chunk.data.starts_with(b"VPXY"))
+            .ok_or(Error::Invalid("VPXY chunk"))?
+            .data
+    };
+    let (version, mut body, keys) = keyed(&data[4..], true)?;
+    if version != 4 {
+        return Err(Error::Invalid("VPXY version"));
+    }
+    let mut models = Vec::new();
+    for _ in 0..body.byte()? {
+        match body.byte()? {
+            0 => {
+                body.skip(1)?; // LOD number.
+                for _ in 0..body.byte()? {
+                    add_model(&mut models, &keys, body.count()?)?;
+                }
+            }
+            1 => add_model(&mut models, &keys, body.count()?)?,
+            _ => return Err(Error::Invalid("VPXY entry type")),
+        }
+    }
+    Ok(models)
+}
+
+fn add_model(models: &mut Vec<Tgi>, keys: &[Tgi], index: usize) -> Result<(), Error> {
+    if let Some(key) = lookup(keys, index)? {
+        if matches!(key.type_id, types::MODL | types::MLOD | types::SPT2) && !models.contains(&key)
+        {
+            models.push(key);
+        }
+    }
+    Ok(())
+}
+
+fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
+    if body.byte()? != 1 {
+        body.skip(4)?;
+    }
+    let size = body.count()?;
+    let mut preset = Reader(body.take(size)?);
+    body.skip(4)?; // Preset trailer.
+    preset.skip(2)?;
+    let (mut block, keys) = key_section(preset, false)?;
+
+    let mut material = Material::default();
+    let mut pending = 1usize;
+    while pending > 0 {
+        pending -= 1;
+        let template_index = block.byte()?;
+        if let Some(template) = keys.get(usize::from(template_index)).copied() {
+            if template.type_id == types::XML && !material.templates.contains(&template) {
+                material.templates.push(template);
+            }
+        }
+        block.complate_string()?; // Name.
+        block.complate_string()?; // Pattern.
+        for _ in 0..block.count()? {
+            let variable = block.complate_string()?;
+            match block.byte()? {
+                1 => {
+                    block.complate_string()?;
+                }
+                2 | 4 => block.skip(4)?,
+                3 => {
+                    let index = usize::from(block.byte()?);
+                    if let Some(key) = keys.get(index).copied() {
+                        if matches!(key.type_id, types::DDS | types::IMAG_PNG | types::TXTC) {
+                            material.textures.push(key);
+                            if is_diffuse_input(variable) {
+                                material.diffuse.push(key);
+                            }
+                        }
+                    }
+                }
+                5 => block.skip(8)?,
+                6 => block.skip(12)?,
+                7 => block.skip(1)?,
+                _ => return Err(Error::Invalid("Complate value type")),
+            }
+        }
+        pending = pending
+            .checked_add(block.count()?)
+            .ok_or(Error::Truncated)?;
+    }
+    if !block.0.is_empty() {
+        return Err(Error::Invalid("Complate block size"));
+    }
+    Ok(material)
+}
+
+fn is_diffuse_input(name: ComplateString<'_>) -> bool {
+    match name {
+        ComplateString::Token(token) => matches!(token, 0x0b | 0x14 | 0x16 | 0x18),
+        ComplateString::Inline(bytes) => [
+            b"Background Image".as_slice(),
+            b"Multiplier",
+            b"1X Multiplier",
+            b"Overlay",
+            b"DiffuseMap",
+        ]
+        .iter()
+        .any(|name| bytes.eq_ignore_ascii_case(name)),
+    }
+}
+
+fn lookup(keys: &[Tgi], index: usize) -> Result<Option<Tgi>, Error> {
+    if index == u32::MAX as usize || (index == 0 && keys.is_empty()) {
+        return Ok(None);
+    }
+    let key = keys
+        .get(index)
+        .copied()
+        .ok_or(Error::Invalid("key index"))?;
+    Ok((key.type_id != 0).then_some(key))
+}
+
+fn keyed(data: &[u8], ignore_size: bool) -> Result<(u32, Reader<'_>, Vec<Tgi>), Error> {
+    let mut reader = Reader(data);
+    let version = reader.word()?;
+    let (body, keys) = key_section(reader, ignore_size)?;
+    Ok((version, body, keys))
+}
+
+fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>, Vec<Tgi>), Error> {
+    let offset = reader.count()?;
+    let (body, table) = reader.0.split_at_checked(offset).ok_or(Error::Truncated)?;
+    let size = reader.count()?;
+    let body = Reader(body.get(4..).ok_or(Error::Invalid("key table offset"))?);
+    let mut table = Reader(if ignore_size {
+        table
+    } else {
+        table.get(..size).ok_or(Error::Truncated)?
+    });
+    if table.0.is_empty() {
+        return Ok((body, Vec::new()));
+    }
+    let count = table.count()?;
+    let expected = count.checked_mul(16).ok_or(Error::Truncated)?;
+    if expected > table.0.len() || (!ignore_size && expected != table.0.len()) {
+        return Err(Error::Invalid("key table size"));
+    }
+    let keys = (0..count)
+        .map(|_| {
+            Ok(Tgi {
+                type_id: table.word()?,
+                group: table.word()?,
+                instance: table.long()?,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok((body, keys))
+}
+
+enum ComplateString<'a> {
+    Token(u8),
+    Inline(&'a [u8]),
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
+        let (bytes, rest) = self.0.split_at_checked(count).ok_or(Error::Truncated)?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, count: usize) -> Result<(), Error> {
+        self.take(count).map(|_| ())
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (bytes, rest) = self.0.split_first_chunk().ok_or(Error::Truncated)?;
+        self.0 = rest;
+        Ok(*bytes)
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn word(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn count(&mut self) -> Result<usize, Error> {
+        Ok(self.word()? as usize)
+    }
+
+    fn long(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn catalog_string(&mut self) -> Result<String, Error> {
+        let bytes = self.catalog_bytes()?;
+        if bytes.len() % 2 != 0 {
+            return Err(Error::Invalid("catalog UTF-16 string"));
+        }
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+        char::decode_utf16(units)
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Invalid("catalog UTF-16 string"))
+    }
+
+    fn catalog_bytes(&mut self) -> Result<&'a [u8], Error> {
+        let mut length = 0usize;
+        for shift in (0..=28).step_by(7) {
+            let byte = self.byte()?;
+            if shift == 28 && byte > 7 {
+                break;
+            }
+            length |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return self.take(length);
+            }
+        }
+        Err(Error::Invalid("catalog string length"))
+    }
+
+    fn objk_string(&mut self) -> Result<&'a [u8], Error> {
+        // OBJK counts UTF-16 code units and stores the text as UTF-8.
+        let mut units = self.count()?;
+        let original = self.0;
+        let prefix = original.get(..units).ok_or(Error::Truncated)?;
+        if prefix.is_ascii() {
+            return self.take(units);
+        }
+        while units > 0 {
+            let width = match self.0.first().copied().ok_or(Error::Truncated)? {
+                0x00..=0x7f => 1,
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Err(Error::Invalid("OBJK UTF-8 string")),
+            };
+            let bytes = self.take(width)?;
+            std::str::from_utf8(bytes).map_err(|_| Error::Invalid("OBJK UTF-8 string"))?;
+            units = units
+                .checked_sub(if width == 4 { 2 } else { 1 })
+                .ok_or(Error::Invalid("OBJK string length"))?;
+        }
+        Ok(&original[..original.len() - self.0.len()])
+    }
+
+    fn complate_string(&mut self) -> Result<ComplateString<'a>, Error> {
+        let tag = self.byte()?;
+        match tag {
+            0xc0..=0xff => {
+                let count = usize::from(self.byte()?);
+                Ok(ComplateString::Inline(self.take(count)?))
+            }
+            0x80..=0xbf => Ok(ComplateString::Inline(self.take(usize::from(tag & 0x3f))?)),
+            0x40 => Ok(ComplateString::Token(
+                self.byte()?
+                    .checked_add(0x40)
+                    .ok_or(Error::Invalid("Complate string token"))?,
+            )),
+            _ => Ok(ComplateString::Token(tag)),
+        }
+    }
+}

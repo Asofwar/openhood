@@ -27,6 +27,7 @@ resource_types! {
     MLOD = 0x01D1_0F34 => "MLOD",
     MTST = 0x0201_9972 => "MTST",
     SPT2 = 0x021D_7E8C => "SPT2",
+    OBJK = 0x02DC_343F => "OBJK",
     XML = 0x0333_406C => "_XML",
     TXTC = 0x033A_1435 => "TXTC",
     CASP = 0x034A_EECB => "CASP",
