@@ -43,7 +43,7 @@ impl OrbitCamera {
         self.zoom = (self.zoom * (-scroll * 0.0025).exp()).clamp(0.45, 4.0);
     }
 
-    fn matrix(&self, aspect: f32, center: Vec3, radius: f32) -> [[f32; 4]; 4] {
+    fn eye(&self, aspect: f32, center: Vec3, radius: f32) -> (Vec3, f32) {
         let direction = Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
             self.pitch.sin(),
@@ -52,9 +52,15 @@ impl OrbitCamera {
         let fov = 45f32.to_radians();
         let half_angle = (fov * 0.5).min((aspect * (fov * 0.5).tan()).atan());
         let distance = radius * self.zoom / (half_angle.sin() * 0.9);
+        (center + distance * direction, distance)
+    }
+
+    fn matrix(&self, aspect: f32, center: Vec3, radius: f32) -> [[f32; 4]; 4] {
+        let (eye, distance) = self.eye(aspect, center, radius);
         let far = distance + 2.0 * radius;
-        let view = Mat4::look_at_rh(center + distance * direction, center, Vec3::Y);
-        (Mat4::perspective_rh(fov, aspect, 0.005 * radius, far) * view).to_cols_array_2d()
+        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
+        (Mat4::perspective_rh(45f32.to_radians(), aspect, 0.005 * radius, far) * view)
+            .to_cols_array_2d()
     }
 }
 
@@ -68,6 +74,16 @@ pub struct GpuMesh {
     draws: Vec<std::ops::Range<u32>>,
     center: Vec3,
     radius: f32,
+}
+
+impl GpuMesh {
+    /// Returns the world-space eye used to draw this mesh at the given viewport size.
+    pub fn camera_eye(&self, camera: &OrbitCamera, [width, height]: [u32; 2]) -> [f32; 3] {
+        camera
+            .eye(width as f32 / height as f32, self.center, self.radius)
+            .0
+            .to_array()
+    }
 }
 
 /// Color bindings shared by the detail levels of a model.
@@ -114,6 +130,11 @@ pub struct PreviewRenderer {
     material_layout: BindGroupLayout,
     sampler: Sampler,
     neutral: BindGroup,
+}
+
+enum Draw<'a> {
+    Wire,
+    Solid(Option<&'a [usize]>),
 }
 
 impl PreviewRenderer {
@@ -355,6 +376,44 @@ impl PreviewRenderer {
         camera: &OrbitCamera,
         wire: bool,
     ) {
+        let draw = if wire { Draw::Wire } else { Draw::Solid(None) };
+        self.draw_frame(device, queue, target, mesh, camera, draw);
+    }
+
+    /// Draws the selected solid parts without rebuilding or uploading the mesh.
+    pub fn draw_parts(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        mesh: &GpuMesh,
+        camera: &OrbitCamera,
+        parts: &[usize],
+    ) -> Result<()> {
+        ensure!(
+            parts.iter().all(|&index| index < mesh.draws.len()),
+            "unknown mesh part"
+        );
+        self.draw_frame(
+            device,
+            queue,
+            target,
+            mesh,
+            camera,
+            Draw::Solid(Some(parts)),
+        );
+        Ok(())
+    }
+
+    fn draw_frame(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        mesh: &GpuMesh,
+        camera: &OrbitCamera,
+        draw: Draw<'_>,
+    ) {
         let aspect = target.size[0] as f32 / target.size[1] as f32;
         let matrix = camera.matrix(aspect, mesh.center, mesh.radius);
         queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&matrix));
@@ -390,22 +449,30 @@ impl PreviewRenderer {
             });
             pass.set_bind_group(0, &self.view, &[]);
             pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-            if wire {
-                pass.set_pipeline(&self.wire);
-                pass.set_bind_group(1, &self.neutral, &[]);
-                pass.set_index_buffer(mesh.lines.slice(..), IndexFormat::Uint32);
-                for draw in &mesh.draws {
-                    pass.draw_indexed(draw.start * 2..draw.end * 2, 0, 0..1);
+            match draw {
+                Draw::Wire => {
+                    pass.set_pipeline(&self.wire);
+                    pass.set_bind_group(1, &self.neutral, &[]);
+                    pass.set_index_buffer(mesh.lines.slice(..), IndexFormat::Uint32);
+                    for draw in &mesh.draws {
+                        pass.draw_indexed(draw.start * 2..draw.end * 2, 0, 0..1);
+                    }
                 }
-            } else {
-                pass.set_pipeline(&self.filled);
-                pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-                for (draw, index) in mesh.draws.iter().zip(&mesh.part_images) {
-                    let binding = index
-                        .map(|index| &mesh.materials.bindings[index])
-                        .unwrap_or(&self.neutral);
-                    pass.set_bind_group(1, binding, &[]);
-                    pass.draw_indexed(draw.clone(), 0, 0..1);
+                Draw::Solid(parts) => {
+                    pass.set_pipeline(&self.filled);
+                    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+                    let mut draw_part = |part: usize| {
+                        let binding = mesh.part_images[part]
+                            .map(|index| &mesh.materials.bindings[index])
+                            .unwrap_or(&self.neutral);
+                        pass.set_bind_group(1, binding, &[]);
+                        pass.draw_indexed(mesh.draws[part].clone(), 0, 0..1);
+                    };
+                    if let Some(parts) = parts {
+                        parts.iter().copied().for_each(draw_part);
+                    } else {
+                        (0..mesh.draws.len()).for_each(&mut draw_part);
+                    }
                 }
             }
         }
