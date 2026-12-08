@@ -62,6 +62,7 @@ resource_types! {
     CLIP = 0x6B20_C4F3 => "CLIP",
     VPXY = 0x7368_84F1 => "VPXY",
     AUDT = 0x8070_223D => "AUDT",
+    S3SA = 0x073F_AA07 => "S3SA",
     RIG = 0x8EAF_13DE => "_RIG",
     ADS = 0x8FFB_80F6 => "_ADS",
     LDES = 0xD063_545B => "LDES",
