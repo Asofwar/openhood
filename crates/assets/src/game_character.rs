@@ -56,10 +56,15 @@ pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
     else {
         return Ok(None);
     };
-    let overlay = material.texture("Overlay");
+    let is_hat = material.name == "HairUniversal";
+    let overlay = (!is_hat).then(|| material.texture("Overlay")).flatten();
     let Some(stencils) = material.clothing_stencils() else {
         return Ok(None);
     };
+    // HairUniversal draws hat stencils before the multiplier.
+    if is_hat && !stencils.is_empty() {
+        return Ok(None);
+    }
     let image_available = |key: Tgi| key.type_id == types::DDS && vfs.get(&key).is_some();
     if ![Some(mask), Some(multiplier), overlay]
         .into_iter()

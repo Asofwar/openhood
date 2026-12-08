@@ -145,9 +145,7 @@ impl GameCharacter {
 
     pub fn human_hair(&self, vfs: &Vfs, key: Tgi) -> Option<Hair> {
         let material = self.materials.get(&key)?.first()?;
-        if material.name != "HairUniversal"
-            || !material.values.get("IsHat")?.eq_ignore_ascii_case("false")
-        {
+        if material.name != "HairUniversal" {
             return None;
         }
         Hair::from_material(vfs, material, "Diffuse Map", "Control Map")

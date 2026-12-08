@@ -44,6 +44,14 @@ impl Complate {
         let channels = match self.name.as_str() {
             "CasRgbMask" => 3,
             "CasRgbaMask" => 4,
+            "HairUniversal"
+                if self
+                    .values
+                    .get("IsHat")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true")) =>
+            {
+                4
+            }
             _ => return None,
         };
         let enabled = |slot: &str| {

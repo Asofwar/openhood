@@ -10,7 +10,7 @@ mod hsv;
 mod pelt;
 mod skin;
 pub use eyes::{apply_eye_mask, prepare_solid_eye};
-pub use fabric::{prepare_fabric, Fabric, FabricColor};
+pub use fabric::{apply_hat, prepare_fabric, Fabric, FabricColor};
 pub use pelt::{apply_animal_body, apply_hair, paint_pelt, Marking, PeltLayer};
 pub use skin::prepare_skin_tone;
 

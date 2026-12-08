@@ -110,12 +110,25 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     let mut human_hair_parts = 0;
     let mut face_hair_layers = 0;
     let mut scalp_hair_layers = 0;
+    let mut hats = 0;
+    let mut resolved_hats = 0;
     let mut eye_paints = 0;
     let mut eye_meshes = 0;
     let mut bone_issues = BTreeMap::new();
     let mut bone_example = None;
     for preset in &presets {
         let model = game_character::load(server.vfs(), *preset)?;
+        for material in model.materials.values().flatten().filter(|material| {
+            material.name == "HairUniversal"
+                && material
+                    .values
+                    .get("IsHat")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        }) {
+            hats += 1;
+            resolved_hats +=
+                usize::from(game_character::clothing(server.vfs(), material)?.is_some());
+        }
         human_hair_parts += model
             .materials
             .keys()
@@ -441,6 +454,7 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     assert!(eye_paints > 0);
     println!("Installed eye overlays: {eye_paints}; separate eye slot meshes: {eye_meshes}");
     assert!(human_hair_parts > 0);
+    println!("Human hair hat recipes: {resolved_hats}/{hats}.");
     println!("Human hair color inputs: {human_hair_parts} parts, {face_hair_layers} face and {scalp_hair_layers} scalp layers.");
     assert!(with_bone_adjustments > 0);
     assert!(bone_example.is_some());

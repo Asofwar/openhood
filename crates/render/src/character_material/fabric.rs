@@ -95,6 +95,25 @@ pub fn prepare_fabric(
     })
 }
 
+/// Draws the hat target over the hair target using source alpha on all four channels.
+pub fn apply_hat(hair: &mut PreparedTexture, hat: &PreparedTexture) -> Result<()> {
+    let [width, height] = size(hair)?;
+    let [hat_width, hat_height] = size(hat)?;
+    for (index, pixel) in hair.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let uv = [(index % width) as f32 + 0.5, (index / width) as f32 + 0.5];
+        let x = (uv[0] * hat_width as f32 / width as f32) as usize;
+        let y = (uv[1] * hat_height as f32 / height as f32) as usize;
+        let offset = 4 * (y.min(hat_height - 1) * hat_width + x.min(hat_width - 1));
+        let source: [f32; 4] =
+            std::array::from_fn(|channel| f32::from(hat.data[offset + channel]) / 255.);
+        for (channel, source_channel) in pixel.iter_mut().zip(source) {
+            let target = f32::from(*channel) / 255.;
+            *channel = byte(target + source[3] * (source_channel - target));
+        }
+    }
+    Ok(())
+}
+
 impl<'a> PreparedFabric<'a> {
     fn new(fabric: Fabric<'a>) -> Result<Self> {
         if let Some(mask) = fabric.mask {
@@ -310,5 +329,12 @@ mod tests {
         let stencils = [rgba([255, 0, 0, 255]), rgba([0, 0, 255, 128])];
         let prepared = prepare_fabric(&outer, &multiplier, None, &stencils, [None; 4]).unwrap();
         assert_eq!(prepared.data, [127, 0, 128, 64]);
+    }
+
+    #[test]
+    fn hat_blends_both_color_and_alpha_over_hair() {
+        let mut hair = rgba([255, 0, 0, 0]);
+        apply_hat(&mut hair, &rgba([0, 0, 255, 128])).unwrap();
+        assert_eq!(hair.data, [127, 0, 128, 64]);
     }
 }

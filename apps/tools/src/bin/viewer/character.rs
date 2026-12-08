@@ -23,7 +23,7 @@ use oh_formats::{
 };
 use oh_render::{
     character_material::{
-        apply_animal_body, apply_eye_mask, apply_hair, paint_pelt, prepare_fabric,
+        apply_animal_body, apply_eye_mask, apply_hair, apply_hat, paint_pelt, prepare_fabric,
         prepare_skin_tone, prepare_solid_eye, ComposedMaterial, Compositor, Fabric, FabricColor,
         Layer, Map, Marking, MaterialSlot, PeltLayer, Recipe,
     },
@@ -641,7 +641,19 @@ impl Session {
             }
         }
         let base = match game.human_hair(self.assets.vfs(), part.key) {
-            Some(hair) => Some(self.prepare_hair(&hair)?),
+            Some(hair) => {
+                let mut base = self.prepare_hair(&hair)?;
+                if let Some(preset) = game
+                    .materials
+                    .get(&part.key)
+                    .and_then(|recipes| recipes.first())
+                {
+                    if let Some(hat) = self.clothing_fabric(preset)? {
+                        apply_hat(&mut base, &hat)?;
+                    }
+                }
+                Some(base)
+            }
             None => self.pet_surface(game, part, surface.coat)?,
         };
         if let Some(base) = base {
