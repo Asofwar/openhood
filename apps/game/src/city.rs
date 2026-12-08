@@ -4,15 +4,20 @@ use anyhow::{Context, Result};
 use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 use oh_render::preview::{CascadeSettings, PreviewRenderer, RenderTarget, SceneRenderer};
+use oh_sim::{
+    city_route::{plan_trip, LotEndpoint},
+    navigation::Location,
+};
 use oh_ui::{
-    lot_data::{household_demo::HouseholdSession, viewer::LotCamera},
+    lot_data::{demo::courtyard_navigation, household_demo::HouseholdSession, viewer::LotCamera},
     native::{ensure_viewport, lot_camera_input, paint_viewport},
     neighborhood::{
         demo,
         render::{CityGraphics, CityGraphicsStatus},
-        CityStream, StreamSettings,
+        CityStream, LoadedLot, StreamSettings,
     },
 };
+use oh_world::streets::{StreetNetwork, StreetRoute, StreetRouteRequest, TravelMode};
 
 const SETTINGS: StreamSettings = StreamSettings {
     radius: 1,
@@ -20,6 +25,12 @@ const SETTINGS: StreamSettings = StreamSettings {
     budget_bytes: 4 * 1024 * 1024,
 };
 const LAWN_COLORS: [[u8; 4]; 2] = [[137, 125, 78, 255], [92, 126, 87, 255]];
+
+struct TripPreview {
+    request: StreetRouteRequest,
+    street: Option<StreetRoute>,
+    lot_waypoints: usize,
+}
 
 pub(super) struct CityApp {
     gpu: egui_wgpu::RenderState,
@@ -33,6 +44,9 @@ pub(super) struct CityApp {
     frame: CityGraphicsStatus,
     last_time: Option<f64>,
     notice: Option<String>,
+    streets: StreetNetwork,
+    trip: Option<TripPreview>,
+    closed_link: Option<u32>,
 }
 
 impl CityApp {
@@ -48,7 +62,7 @@ impl CityApp {
         let preview = PreviewRenderer::new(&gpu.device, &gpu.queue);
         let renderer = SceneRenderer::new(&gpu.device, &preview, CascadeSettings::default())?;
         super::app::interface::style(&context.egui_ctx);
-        let graphics = CityGraphics::new(&gpu.device)?;
+        let mut graphics = CityGraphics::new(&gpu.device)?;
         let home = household.lot().clone();
         let stream = CityStream::new(demo::cedar_landing()?, edits, SETTINGS, move |placement| {
             if placement.id == demo::HOME_LOT {
@@ -57,6 +71,8 @@ impl CityApp {
                 demo::load_lot(placement)
             }
         })?;
+        let streets = demo::cedar_streets(stream.neighborhood())?;
+        graphics.show_streets((&gpu.device, &gpu.queue), &preview, &streets)?;
         let camera = camera_for(&stream, demo::DISTRICTS[0].1);
         Ok(Self {
             gpu,
@@ -70,6 +86,9 @@ impl CityApp {
             frame: CityGraphicsStatus::default(),
             last_time: None,
             notice: None,
+            streets,
+            trip: None,
+            closed_link: None,
         })
     }
 
@@ -166,6 +185,7 @@ impl CityApp {
             ui.heading(format!("Cell {}, {}", coord[0], coord[1]));
             self.active_cell(ui, coord);
         }
+        self.route_controls(ui);
         if let Some((coord, reason)) = self.graphics.failures().next() {
             ui.label(format!("Cell {}, {} · {reason}", coord[0], coord[1]));
         }
@@ -185,6 +205,20 @@ impl CityApp {
                         edit = Some((lot.placement.id, lot.spec.clone()));
                     }
                 });
+                if lot.placement.id != demo::HOME_LOT {
+                    ui.horizontal(|ui| {
+                        for (label, mode) in [
+                            ("Walk here", TravelMode::Foot),
+                            ("Drive here", TravelMode::Vehicle),
+                        ] {
+                            if ui.button(label).clicked() {
+                                self.notice =
+                                    self.plan(lot, mode).err().map(|error| format!("{error:#}"));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                }
             }
             if let Some((id, mut lot)) = edit {
                 drop(cell);
@@ -208,6 +242,101 @@ impl CityApp {
                 ui.ctx().request_repaint();
             }
         }
+    }
+
+    fn plan(&mut self, lot: &LoadedLot, mode: TravelMode) -> Result<()> {
+        let household = &self.household.household;
+        let walker = household
+            .scene()
+            .walker(household.selected())
+            .context("The selected member is away from home")?;
+        let frame = walker.current();
+        let origin = LotEndpoint {
+            lot: demo::HOME_LOT,
+            location: Location::new(frame.level, [frame.position.x, frame.position.z]),
+            navigation: self.household.navigation(),
+        };
+        let navigation = courtyard_navigation(&lot.spec)?;
+        let destination = LotEndpoint {
+            lot: lot.placement.id,
+            location: Location::new(1, [12., 15.]),
+            navigation: &navigation,
+        };
+        let route = plan_trip(&mut self.streets, origin, destination, mode)?;
+        let request = StreetRouteRequest {
+            origin: origin.lot,
+            destination: destination.lot,
+            mode,
+        };
+        self.graphics.show_route(
+            (&self.gpu.device, &self.gpu.queue),
+            &self.preview,
+            &self.streets,
+            Some(&route.street),
+        )?;
+        self.trip = Some(TripPreview {
+            request,
+            street: Some(route.street),
+            lot_waypoints: route.departure.waypoints().len() + route.arrival.waypoints().len(),
+        });
+        Ok(())
+    }
+
+    fn route_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(trip) = &self.trip else {
+            return;
+        };
+        ui.separator();
+        ui.heading(format!("Route to lot {}", trip.request.destination));
+        if let Some(street) = &trip.street {
+            ui.label(format!(
+                "{:?} · {:.0} m · {} links",
+                trip.request.mode,
+                street.distance_cm as f64 / 100.,
+                street.edges.len()
+            ));
+            ui.label(format!("{} waypoints on lots", trip.lot_waypoints));
+        }
+        let change = match self.closed_link {
+            Some(link) if ui.button(format!("Reopen link {link}")).clicked() => Some((link, true)),
+            Some(_) => None,
+            None => trip
+                .street
+                .as_ref()
+                .and_then(|street| street.edges.first().copied())
+                .filter(|_| ui.button("Close first link").clicked())
+                .map(|link| (link, false)),
+        };
+        if let Some((link, open)) = change {
+            self.notice = Some(match self.update_link(link, open) {
+                Ok(()) if open => format!("Link {link} reopened"),
+                Ok(()) => format!("Link {link} closed"),
+                Err(error) => format!("{error:#}"),
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn update_link(&mut self, link: u32, open: bool) -> Result<()> {
+        let trip = self.trip.as_mut().context("There is no route to update")?;
+        let affected = self.streets.set_edge_open(link, open)?;
+        self.closed_link = (!open).then_some(link);
+        if affected.contains(&trip.request) || trip.street.is_none() {
+            let outcome = self.streets.route(
+                trip.request.origin,
+                trip.request.destination,
+                trip.request.mode,
+            );
+            trip.street = outcome.as_ref().ok().cloned();
+            self.graphics.show_route(
+                (&self.gpu.device, &self.gpu.queue),
+                &self.preview,
+                &self.streets,
+                trip.street.as_ref(),
+            )?;
+            outcome?;
+        }
+        Ok(())
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) -> Result<()> {

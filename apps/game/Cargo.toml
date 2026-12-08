@@ -17,6 +17,7 @@ oh-render = { path = "../../crates/render" }
 oh-sim = { path = "../../crates/sim" }
 oh-ui = { path = "../../crates/ui" }
 oh-vfs = { path = "../../crates/vfs" }
+oh-world = { path = "../../crates/world" }
 
 [lints]
 workspace = true

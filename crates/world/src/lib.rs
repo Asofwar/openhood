@@ -8,3 +8,5 @@ pub mod action;
 pub mod lot;
 /// Authored neighborhood cells and stable lot placement.
 pub mod neighborhood;
+/// Stable city streets, lot entrances, and deterministic directed routes.
+pub mod streets;
