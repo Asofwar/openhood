@@ -17,6 +17,7 @@ mod attachments;
 pub(super) mod finishes;
 pub(super) mod lot_paint;
 pub(super) mod openings;
+pub(super) mod paint_mip;
 pub(super) mod roofs;
 pub(crate) mod vegetation;
 pub mod world_ground;

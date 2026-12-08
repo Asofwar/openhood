@@ -309,11 +309,19 @@ fn prepare_open_lot(
             None => objects::read_image(assets.vfs(), key, options),
         }
     };
-    let terrain_textures = TextureOptions {
-        bc: textures.bc && world_color.is_none(),
-        ..textures
-    };
-    let terrain = prepare_terrain(&lot, 16, |key| load_texture(key, terrain_textures))?;
+    let terrain = prepare_terrain(&lot, 16, |key| {
+        if world_color.is_some() {
+            installed::paint_mip::read(
+                assets.vfs(),
+                key,
+                lot.size,
+                dimensions,
+                installed::lot_paint::TILE_METRES,
+            )
+        } else {
+            load_texture(key, textures)
+        }
+    })?;
     structure_issues.extend(
         terrain
             .texture_errors

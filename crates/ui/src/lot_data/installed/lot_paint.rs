@@ -7,6 +7,8 @@ use oh_render::{
 
 use super::world_ground::{linear_to_srgb, sample_diffuse, srgb_to_linear};
 
+pub(in crate::lot_data) const TILE_METRES: f32 = 8.;
+
 /// Composes the installed lot's local paint on the already projected terrain.
 pub(crate) fn compose(
     layers: &[PaintLayer<'_>],
@@ -39,7 +41,7 @@ pub(crate) fn compose(
     for (index, pixel) in pixels.iter_mut().enumerate() {
         let local = (Vec2::new((index % width) as f32, (index / width) as f32) + Vec2::splat(0.5))
             * local_step;
-        let uv = local / 8.;
+        let uv = local / TILE_METRES;
         let mask_position = local * 4. - Vec2::splat(0.5);
         let mut color = Vec3::new(
             linear[pixel[0] as usize],

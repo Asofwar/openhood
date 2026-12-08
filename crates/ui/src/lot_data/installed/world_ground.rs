@@ -12,7 +12,8 @@ use oh_formats::{lot, lot::world_ground, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 
-use crate::viewer_data::{decode_image, read_texture, TextureOptions};
+use super::paint_mip;
+use crate::viewer_data::{decode_image, TextureOptions};
 
 const CHUNK: u32 = 256;
 const SUNSET_VALLEY_TILE_SCALE: f32 = 8.;
@@ -176,18 +177,13 @@ pub fn close_color(
                 .collect::<Result<_>>()?;
             for &ordinal in record.layers {
                 if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
-                    let image = read_texture(
+                    let image = paint_mip::read(
                         vfs,
                         table.textures[usize::from(ordinal)],
-                        TextureOptions {
-                            bc: false,
-                            max_dimension: 2048,
-                        },
+                        lot_size,
+                        output_size,
+                        SUNSET_VALLEY_TILE_SCALE,
                     )?;
-                    ensure!(
-                        image.layout == PixelLayout::Rgba8,
-                        "unsupported world terrain diffuse format"
-                    );
                     entry.insert(image);
                 }
             }
