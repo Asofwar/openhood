@@ -61,6 +61,7 @@ pub struct CameraPaintChunk {
     /// Color array indices in native blend order.
     pub layers: Vec<u32>,
     /// Tightly packed 256 by 256 RGBA planes containing signed bytes.
+    /// An empty list marks a chunk with a single precomposited color texture.
     pub masks: Vec<Vec<u8>>,
 }
 
@@ -267,6 +268,72 @@ pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<Ca
         detail,
         colors,
         chunks: camera_chunks,
+    })
+}
+
+/// Reads the original distant color tiles with their authored mip chains.
+pub fn camera_composite(ground: &WorldGround, budget: usize) -> Result<CameraPaint> {
+    let start = UVec2::from_array(ground.mask_origin);
+    let size = UVec2::from_array(ground.mask_size);
+    ensure!(
+        size.cmpgt(UVec2::ZERO).all(),
+        "empty world terrain footprint"
+    );
+    let end = UVec2::new(
+        start
+            .x
+            .checked_add(size.x - 1)
+            .context("world terrain footprint overflow")?,
+        start
+            .y
+            .checked_add(size.y - 1)
+            .context("world terrain footprint overflow")?,
+    );
+    let first = start / CHUNK;
+    let last = end / CHUNK;
+    ensure!(
+        last.max_element() <= u32::from(u8::MAX),
+        "world terrain tile index exceeds the composite key range"
+    );
+    let counts = last - first + UVec2::ONE;
+    let count = (counts.x * counts.y) as usize;
+    ensure!(
+        count <= CAMERA_CHUNKS,
+        "camera world terrain footprint exceeds the chunk limit"
+    );
+
+    let package =
+        Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
+    let mut remaining = budget;
+    let mut colors = Vec::with_capacity(count);
+    let mut chunks = Vec::with_capacity(count);
+    for z in first.y..=last.y {
+        for x in first.x..=last.x {
+            let key = baked_color_key(x, z);
+            let bytes = super::resource(&package, key)?;
+            let mips = paint_mip::prepare_chain(&bytes, remaining)
+                .with_context(|| format!("read world terrain color {key}"))?;
+            ensure!(
+                mips[0].size == [CHUNK; 2],
+                "invalid world terrain color tile {key}"
+            );
+            remaining = remaining
+                .checked_sub(mips.iter().map(|mip| mip.data.len()).sum())
+                .context("world terrain colors exceed the budget")?;
+            chunks.push(CameraPaintChunk {
+                origin: [x * CHUNK, z * CHUNK],
+                layers: vec![u32::try_from(colors.len())?],
+                masks: Vec::new(),
+            });
+            colors.push(mips);
+        }
+    }
+    Ok(CameraPaint {
+        origin: ground.lot_origin,
+        axes: ground.lot_axes,
+        detail: 1.,
+        colors,
+        chunks,
     })
 }
 
@@ -747,6 +814,30 @@ mod tests {
             [0, 1, 2, 3]
         );
         assert!(ground.mask_origin[1] < 1024 && ground.mask_origin[1] + ground.mask_size[1] > 1024);
+
+        let budget = 696_320;
+        let composite = camera_composite(&ground, budget)?;
+        assert_eq!(composite.origin, ground.lot_origin);
+        assert_eq!(composite.axes, ground.lot_axes);
+        assert_eq!(composite.detail, 1.);
+        assert_eq!(composite.chunks.len(), 2);
+        assert_eq!(composite.colors.len(), 2);
+        for (index, chunk) in composite.chunks.iter().enumerate() {
+            assert_eq!(chunk.origin, [1024, (3 + index as u32) * CHUNK]);
+            assert_eq!(chunk.layers, [index as u32]);
+            assert!(chunk.masks.is_empty());
+            let mips = &composite.colors[index];
+            assert_eq!(mips.len(), 4);
+            for (mip, side) in mips.iter().zip([256, 128, 64, 32]) {
+                assert_eq!(mip.size, [side; 2]);
+                assert_eq!(mip.row_pitch, side * 4);
+                assert_eq!(mip.data.len(), (side * side * 4) as usize);
+            }
+        }
+        let error = camera_composite(&ground, budget - 1)
+            .err()
+            .context("composite exceeded its budget")?;
+        assert!(format!("{error:#}").contains("budget"));
 
         let size = [160, 240];
         let output = baked_color(&ground, descriptor.dimensions, size)?;

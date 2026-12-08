@@ -55,6 +55,40 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         },
     )?;
     let target = RenderTarget::new(&device, [256, 192]);
+    {
+        // The authored composite chains fit this budget alongside local paint.
+        // The six 1024² close-terrain chains do not.
+        let mut low_budget = open_lot(
+            &preset,
+            std::slice::from_ref(&override_path),
+            0,
+            32 * 1024 * 1024,
+            (&device, &queue),
+            &preview,
+        )?;
+        assert!(low_budget.uses_live_world_terrain_paint());
+        let camera = low_budget.start.view(target.size)?;
+        let (status, _) = low_budget.draw(
+            (&device, &queue),
+            &preview,
+            &renderer,
+            &target,
+            &camera,
+            &LotFrameOptions {
+                view: BuildingView::Exterior,
+                roofs: RoofVisibility::ExteriorOnly,
+                light: SceneLight::default(),
+            },
+        )?;
+        assert!(status
+            .issues
+            .iter()
+            .any(|issue| issue.starts_with("Close world ground camera sampling:")));
+        assert!(status
+            .issues
+            .iter()
+            .all(|issue| !issue.starts_with("World ground camera sampling:")));
+    }
     let mut lot = open_lot(
         &preset,
         &[override_path],
@@ -352,6 +386,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             !issue.starts_with("Close world ground material: ")
                 && !issue.starts_with("World ground material: ")
                 && !issue.starts_with("World ground camera sampling: ")
+                && !issue.starts_with("Close world ground camera sampling: ")
                 && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("Local paint camera sampling: ")

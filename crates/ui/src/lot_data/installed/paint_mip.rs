@@ -116,7 +116,7 @@ fn prepare(
     Ok(PaintMip { base, blend })
 }
 
-fn prepare_chain(bytes: &[u8], budget: usize) -> Result<Vec<PreparedTexture>> {
+pub(super) fn prepare_chain(bytes: &[u8], budget: usize) -> Result<Vec<PreparedTexture>> {
     let image = parse_2d(bytes)?;
     let size = image.mips().iter().try_fold(0usize, |total, level| {
         let (width, height) = level.dimensions();

@@ -208,3 +208,119 @@ fn live_world_paint_selects_authored_mips_and_blends_the_matching_chunk() -> any
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn live_world_composite_samples_authored_mips_in_chunk_coordinates() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 64.0, &[0.0; 4])?.mesh(1)?;
+    let fallback = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+
+    let mut left_base = solid_texture(256, [0, 255, 0, 255]);
+    for row in left_base.data.as_chunks_mut::<{ 256 * 4 }>().0 {
+        for texel in row[192 * 4..].as_chunks_mut::<4>().0 {
+            *texel = [255, 0, 0, 255];
+        }
+    }
+    let colors = [
+        vec![
+            left_base,
+            solid_texture(128, [0, 255, 0, 255]),
+            solid_texture(64, [0, 0, 255, 255]),
+        ],
+        (0..=2)
+            .map(|level| solid_texture(256 >> level, [255, 255, 0, 255]))
+            .collect(),
+    ];
+    let world = WorldTerrainPaint {
+        origin: [224.0, 70.0],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &colors,
+        chunks: &[
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[1],
+                masks: &[],
+            },
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[0],
+                masks: &[],
+            },
+        ],
+    };
+    preview.set_world_terrain_paint(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        &world,
+        2 * 1024 * 1024,
+    )?;
+
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: false,
+        timestamps: false,
+    };
+    let render_center = |x, height| -> anyhow::Result<[u8; 4]> {
+        let camera = CameraView::look_at([x, height, 32.0], [x, 0.0, 32.0], 1.0, [0.1, 1000.0])?;
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[48 * 97 + 48])
+    };
+
+    // World X 234.25 gives U > .75 within the left chunk and U < .5 with repeating /8 UVs.
+    let near = render_center(10.25, 1.0)?;
+    let edge = render_center(31.8, 1.0)?;
+    let fractional = render_center(10.25, 280.0)?;
+    let far = render_center(10.25, 650.0)?;
+    let adjacent = render_center(48.0, 1.0)?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("world composite GPU validation: {error}");
+    }
+    assert!(
+        near[0] > 192 && near[1] < 64 && near[2] < 64,
+        "near view should sample the red band within the native left chunk, got {near:?}"
+    );
+    assert!(
+        edge[0] > 192 && edge[1] < 64 && edge[2] < 64,
+        "chunk edge must clamp to the red texel instead of wrapping, got {edge:?}"
+    );
+    assert!(
+        fractional[1] > 192 && fractional[0] < 64 && fractional[2] < 64,
+        "fractional LOD should choose the green mip without blending blue, got {fractional:?}"
+    );
+    assert!(
+        far[2] > 192 && far[0] < 64 && far[1] < 64,
+        "far view should sample the blue final authored mip in the same chunk, got {far:?}"
+    );
+    assert!(
+        adjacent[0] > 192 && adjacent[1] > 192 && adjacent[2] < 64,
+        "view across the boundary should sample the yellow right chunk, got {adjacent:?}"
+    );
+    Ok(())
+}

@@ -413,32 +413,40 @@ fn prepare_open_lot(
             )?;
             let mut mesh = upload_terrain(color)?;
             if let Some(ground) = &world_ground {
+                let mut attach = |paint: installed::world_ground::CameraPaint| {
+                    let chunks: Vec<_> = paint
+                        .chunks
+                        .iter()
+                        .map(|chunk| WorldTerrainChunk {
+                            origin: chunk.origin,
+                            layers: &chunk.layers,
+                            masks: &chunk.masks,
+                        })
+                        .collect();
+                    let world = WorldTerrainPaint {
+                        origin: paint.origin,
+                        axes: paint.axes,
+                        detail: paint.detail,
+                        colors: &paint.colors,
+                        chunks: &chunks,
+                    };
+                    preview.set_world_terrain_paint(
+                        gpu,
+                        &mut mesh,
+                        &layers,
+                        mask_size,
+                        &world,
+                        paint_budget,
+                    )
+                };
                 let result = installed::world_ground::camera_paint(assets.vfs(), ground, remaining)
-                    .and_then(|paint| {
-                        let chunks: Vec<_> = paint
-                            .chunks
-                            .iter()
-                            .map(|chunk| WorldTerrainChunk {
-                                origin: chunk.origin,
-                                layers: &chunk.layers,
-                                masks: &chunk.masks,
-                            })
-                            .collect();
-                        let world = WorldTerrainPaint {
-                            origin: paint.origin,
-                            axes: paint.axes,
-                            detail: paint.detail,
-                            colors: &paint.colors,
-                            chunks: &chunks,
-                        };
-                        preview.set_world_terrain_paint(
-                            gpu,
-                            &mut mesh,
-                            &layers,
-                            mask_size,
-                            &world,
-                            paint_budget,
-                        )
+                    .and_then(&mut attach)
+                    .or_else(|close_error| {
+                        structure_issues.push(format!(
+                            "Close world ground camera sampling: {close_error:#}"
+                        ));
+                        installed::world_ground::camera_composite(ground, remaining)
+                            .and_then(attach)
                     });
                 match result {
                     Ok(()) => return Ok(mesh),

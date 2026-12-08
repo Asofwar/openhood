@@ -10,7 +10,7 @@ const MASK_SIDE: u32 = 256;
 const MASK_BYTES: usize = (MASK_SIDE * MASK_SIDE * 4) as usize;
 pub(super) const PARAMETER_BYTES: usize = std::mem::size_of::<Parameters>();
 
-/// Authored close-terrain colors and packed weights for the world under the lot.
+/// Authored terrain colors and optional packed weights for the world under the lot.
 pub struct WorldTerrainPaint<'a> {
     /// Lot origin in world X and Z coordinates.
     pub origin: [f32; 2],
@@ -24,13 +24,13 @@ pub struct WorldTerrainPaint<'a> {
     pub chunks: &'a [WorldTerrainChunk<'a>],
 }
 
-/// The color indices and packed blend weights of one native terrain chunk.
+/// One native terrain chunk, with either blend weights or a composite image.
 pub struct WorldTerrainChunk<'a> {
     /// Native chunk origin in world X and Z coordinates.
     pub origin: [u32; 2],
-    /// Global color indices in blend order for this chunk.
+    /// Global color indices in blend order, or the single index of a composite image.
     pub layers: &'a [u32],
-    /// Consecutive groups of four signed blend weights in 256 × 256 RGBA8Snorm blocks.
+    /// Groups of four signed weights in 256 × 256 RGBA8Snorm blocks, empty for composites.
     pub masks: &'a [Vec<u8>],
 }
 
@@ -115,6 +115,7 @@ pub(super) fn plan_colors<'a>(
 
 struct WorldUploadPlan {
     colors: ColorArrayPlan,
+    mask_side: u32,
     mask_count: u32,
     parameters: Parameters,
 }
@@ -145,6 +146,7 @@ fn plan_world(
                 mip_count: 1,
                 bytes: 4,
             },
+            mask_side: 1,
             mask_count: 1,
             parameters: Parameters::zeroed(),
         });
@@ -163,11 +165,13 @@ fn plan_world(
             && source.detail >= 0.,
         "invalid world terrain transform or detail"
     );
+    let composite = source.chunks[0].masks.is_empty();
+    let mask_side = if composite { 1 } else { MASK_SIDE };
     ensure!(
-        MASK_SIDE <= limits.max_texture_dimension_2d,
+        mask_side <= limits.max_texture_dimension_2d,
         "world terrain mask dimensions exceed GPU limits"
     );
-    let colors = plan_colors(limits, source.colors.iter().map(Vec::as_slice), true)?;
+    let colors = plan_colors(limits, source.colors.iter().map(Vec::as_slice), !composite)?;
     let mut parameters = Parameters {
         transform: [
             source.origin[0],
@@ -198,27 +202,33 @@ fn plan_world(
                 .all(|&side| side.checked_add(MASK_SIDE).is_some()),
             "world terrain chunk origin overflow"
         );
-        ensure!(
-            chunk.masks.len() == layer_count.div_ceil(4)
-                && chunk.masks.iter().all(|mask| mask.len() == MASK_BYTES),
-            "invalid world terrain chunk mask count or payload"
-        );
-        record[0] = [
-            chunk.origin[0],
-            chunk.origin[1],
-            u32::try_from(layer_count)?,
-            mask_count,
-        ];
+        let blend_layers = if composite {
+            ensure!(
+                layer_count == 1 && chunk.masks.is_empty(),
+                "world terrain composites require one color and no masks"
+            );
+            0
+        } else {
+            ensure!(
+                chunk.masks.len() == layer_count.div_ceil(4)
+                    && chunk.masks.iter().all(|mask| mask.len() == MASK_BYTES),
+                "invalid world terrain chunk mask count or payload"
+            );
+            u32::try_from(layer_count)?
+        };
+        record[0] = [chunk.origin[0], chunk.origin[1], blend_layers, mask_count];
         for (index, &layer) in chunk.layers.iter().enumerate() {
             record[1 + index / 4][index % 4] = layer;
         }
         mask_count += u32::try_from(chunk.masks.len())?;
     }
+    let mask_count = mask_count.max(1);
     ensure!(
         mask_count <= limits.max_texture_array_layers,
         "world terrain mask array exceeds GPU limits"
     );
-    let bytes = MASK_BYTES
+    let bytes_per_mask = if composite { 4 } else { MASK_BYTES };
+    let bytes = bytes_per_mask
         .checked_mul(usize::try_from(mask_count)?)
         .and_then(|bytes| bytes.checked_add(colors.bytes))
         .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
@@ -229,6 +239,7 @@ fn plan_world(
     );
     Ok(WorldUploadPlan {
         colors,
+        mask_side,
         mask_count,
         parameters,
     })
@@ -344,11 +355,7 @@ pub(super) fn upload(
             .into_iter()
             .flat_map(|paint| paint.colors.iter().map(Vec::as_slice)),
     );
-    let mask_size = if source.is_some() {
-        [MASK_SIDE; 2]
-    } else {
-        [1, 1]
-    };
+    let mask_size = [plan.mask_side; 2];
     let masks = array_texture(
         device,
         "World terrain masks",
@@ -363,7 +370,7 @@ pub(super) fn upload(
     for (layer, mask) in (0..plan.mask_count).zip(blocks) {
         write_slice(queue, &masks, 0, layer, mask_size, mask_size[0] * 4, mask);
     }
-    // The shader ignores both placeholder textures when the chunk count is zero.
+    // The shader skips the dummy mask for composites and both textures for inactive terrain.
     let params = device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("World terrain parameters"),
         contents: bytemuck::bytes_of(&plan.parameters),
@@ -389,6 +396,56 @@ mod tests {
         assert_eq!(plan.mask_count, 1);
         assert_eq!(plan.parameters.shape[3], 0.);
         assert!(plan_world(&limits, None, 231).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn plans_composite_tiles_with_partial_mips_and_one_dummy_mask_texel() -> Result<()> {
+        let colors: Vec<_> = (0..2)
+            .map(|_| {
+                vec![PreparedTexture {
+                    size: [4, 2],
+                    row_pitch: 16,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![0; 32],
+                }]
+            })
+            .collect();
+        let chunks = [WorldTerrainChunk {
+            origin: [256, 512],
+            layers: &[1],
+            masks: &[],
+        }];
+        let source = WorldTerrainPaint {
+            origin: [10., 20.],
+            axes: [[1., 0.], [0., 1.]],
+            detail: 1.,
+            colors: &colors,
+            chunks: &chunks,
+        };
+        let limits = Limits {
+            max_texture_dimension_2d: 4,
+            ..Limits::default()
+        };
+        let budget = PARAMETER_BYTES + 64 + 4;
+        let plan = plan_world(&limits, Some(&source), budget)?;
+        assert_eq!((plan.mask_side, plan.mask_count), (1, 1));
+        assert_eq!(plan.parameters.shape[3], 1.);
+        assert_eq!(
+            plan.parameters.chunks[0],
+            [[256, 512, 0, 0], [1, 0, 0, 0], [0; 4]]
+        );
+        assert!(plan_world(&limits, Some(&source), budget - 1).is_err());
+        let invalid_chunks = [WorldTerrainChunk {
+            origin: [256, 512],
+            layers: &[0, 1],
+            masks: &[],
+        }];
+        let invalid = WorldTerrainPaint {
+            chunks: &invalid_chunks,
+            ..source
+        };
+        assert!(plan_world(&limits, Some(&invalid), budget).is_err());
         Ok(())
     }
 

@@ -58,6 +58,7 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
                     min_binding_size: BufferSize::new(world_terrain::PARAMETER_BYTES as u64),
                 },
             ),
+            entry(8, sampler),
         ],
     })
 }
@@ -220,6 +221,15 @@ pub(super) fn upload(
         min_filter: FilterMode::Linear,
         ..Default::default()
     });
+    let composite_sampler = device.create_sampler(&SamplerDescriptor {
+        label: Some("World terrain composite sampler"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
     let parameters = [
         4. / plan.mask_size[0] as f32,
         4. / plan.mask_size[1] as f32,
@@ -244,6 +254,7 @@ pub(super) fn upload(
             entry(5, BindingResource::TextureView(&world_paint.colors)),
             entry(6, BindingResource::TextureView(&world_paint.masks)),
             entry(7, world_paint.params.as_entire_binding()),
+            entry(8, BindingResource::Sampler(&composite_sampler)),
         ],
     });
     Ok(TerrainPaintGpu {

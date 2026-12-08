@@ -75,6 +75,7 @@ struct WorldPaint {
 @group(3) @binding(5) var world_paint_colors: texture_2d_array<f32>;
 @group(3) @binding(6) var world_paint_masks: texture_2d_array<f32>;
 @group(3) @binding(7) var<uniform> world_paint: WorldPaint;
+@group(3) @binding(8) var world_composite_sampler: sampler;
 
 fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
     let world = world_paint.transform.xy
@@ -82,16 +83,24 @@ fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
     let uv = world * 0.125;
     let dx = dpdx(uv);
     let dy = dpdy(uv);
+    let composite_dx = dpdx(world / 256.0);
+    let composite_dy = dpdy(world / 256.0);
     for (var index = 0u; index < u32(world_paint.shape.w); index += 1u) {
         let chunk = world_paint.chunks[index];
         let local = world - vec2<f32>(chunk.info.xy);
         if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(256.0)) {
-            let mask_uv = local / 256.0;
+            let chunk_uv = local / 256.0;
+            if chunk.info.z == 0u {
+                return textureSampleGrad(
+                    world_paint_colors, world_composite_sampler, chunk_uv, chunk.colors_first.x,
+                    composite_dx, composite_dy,
+                ).rgb;
+            }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
                 let slot = layer % 4u;
                 let mask = textureSampleLevel(
-                    world_paint_masks, terrain_mask_sampler, mask_uv, chunk.info.w + layer / 4u, 0.0,
+                    world_paint_masks, terrain_mask_sampler, chunk_uv, chunk.info.w + layer / 4u, 0.0,
                 )[slot];
                 if mask > -1.0 {
                     let color_index = select(
