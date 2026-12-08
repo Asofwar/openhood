@@ -3,18 +3,19 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use glam::Vec3;
 use oh_assets::{
     catalog::{Catalog, Localization},
     AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
 };
 use oh_dbpf::Tgi;
+use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{CameraView, Instance, PreparedTexture};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 
-use crate::viewer_data::{decode_image, load_geometry, ColorLod, TextureOptions};
+use crate::viewer_data::{load_geometry, object_recipe, read_texture, ColorLod, TextureOptions};
 
 mod gpu;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
@@ -32,7 +33,15 @@ pub fn open_assets(
     locale: u8,
     textures: TextureOptions,
 ) -> Result<AssetServer> {
-    open(vfs, workers, budget_bytes, locale, textures, false)
+    open(
+        vfs,
+        workers,
+        budget_bytes,
+        locale,
+        textures,
+        false,
+        BTreeMap::new(),
+    )
 }
 
 pub(super) fn open(
@@ -42,10 +51,11 @@ pub(super) fn open(
     locale: u8,
     textures: TextureOptions,
     demo: bool,
+    recipes: BTreeMap<Tgi, Recipe>,
 ) -> Result<AssetServer> {
     let localization = Catalog::new(&vfs, locale)?.localization();
     let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
-    register_decoders(&mut server, localization, textures, demo)?;
+    register_decoders(&mut server, localization, textures, demo, recipes)?;
     Ok(server)
 }
 
@@ -55,7 +65,7 @@ pub fn register(
     localization: Localization,
     textures: TextureOptions,
 ) -> Result<()> {
-    register_decoders(server, localization, textures, false)
+    register_decoders(server, localization, textures, false, BTreeMap::new())
 }
 
 fn register_decoders(
@@ -63,6 +73,7 @@ fn register_decoders(
     localization: Localization,
     textures: TextureOptions,
     demo: bool,
+    recipes: BTreeMap<Tgi, Recipe>,
 ) -> Result<()> {
     server.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
@@ -81,6 +92,7 @@ fn register_decoders(
                 lod.mesh.buffer_bytes()
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.colors.as_slice())
+                    + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + lod
                         .colors
                         .iter()
@@ -96,9 +108,10 @@ fn register_decoders(
         } else {
             None
         };
-        let image = match generated {
-            Some(image) => image,
-            None => read_image(vfs, key, textures)?,
+        let image = match (generated, recipes.get(&key)) {
+            (Some(image), _) => image,
+            (None, Some(recipe)) => object_recipe::compose_program(vfs, recipe, textures)?,
+            (None, None) => read_image(vfs, key, textures)?,
         };
         let bytes = image.data.len();
         Ok(LoadedAsset::new(image, bytes))
@@ -107,10 +120,7 @@ fn register_decoders(
 
 /// Reads a package texture with the same limits and BC/RGBA selection as object images.
 pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<PreparedTexture> {
-    let entry = vfs
-        .get(&key)
-        .with_context(|| format!("missing color texture {key}"))?;
-    decode_image(&vfs.read(&entry)?, textures)
+    read_texture(vfs, key, textures)
 }
 
 struct Placement {
@@ -121,6 +131,7 @@ struct Placement {
     scale: f32,
     transform: Instance,
     lod: Option<usize>,
+    diffuse: Option<Tgi>,
 }
 
 /// Visibility and load state keyed by the authored instance ID.
@@ -147,6 +158,7 @@ pub struct ObjectGroup {
     pub instances: Vec<ObjectInstance>,
     lod_index: usize,
     distance: f32,
+    diffuse: Option<Tgi>,
     colors: Vec<Option<Tgi>>,
 }
 
@@ -158,6 +170,11 @@ struct BatchKey {
 }
 
 impl ObjectGroup {
+    pub(super) fn uses_placement_diffuse(&self) -> bool {
+        self.diffuse
+            .is_some_and(|key| self.colors.contains(&Some(key)))
+    }
+
     fn batch_key(&self, model: &ObjectModel) -> BatchKey {
         BatchKey {
             mesh: model.lods[self.lod_index].key,
@@ -202,6 +219,12 @@ impl LotObjects {
         Ok(result)
     }
 
+    pub(super) fn apply_placement_diffuse(&mut self, materials: &BTreeMap<u32, Tgi>) {
+        for placement in &mut self.placements {
+            placement.diffuse = materials.get(&placement.id).copied();
+        }
+    }
+
     pub(crate) fn set_neighborhood_lots<'a>(
         &mut self,
         lots: impl Iterator<Item = (&'a LotSpec, Vec3)>,
@@ -237,6 +260,7 @@ impl LotObjects {
                 scale: object.scale,
                 transform: Instance::new(position.to_array(), object.scale, object.yaw),
                 lod: None,
+                diffuse: None,
             }
         }));
     }
@@ -310,15 +334,26 @@ impl LotObjects {
                         distance / placement.scale,
                         self.lod_distance,
                     );
+                    let transform = if model.lods[lod].key.type_id == types::SPT2 {
+                        let view = eye - placement.position;
+                        Instance::new(
+                            placement.position.to_array(),
+                            placement.scale,
+                            view.x.atan2(view.z),
+                        )
+                    } else {
+                        placement.transform
+                    };
                     add_to_group(
                         &mut grouped,
                         model,
                         lod,
                         distance,
+                        placement.diffuse,
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
-                            transform: placement.transform,
+                            transform,
                             placement_index,
                         },
                     );
@@ -361,6 +396,7 @@ impl LotObjects {
                             model,
                             previous,
                             eye.distance(placement.position),
+                            placement.diffuse,
                             instance,
                         );
                     }
@@ -407,19 +443,21 @@ impl LotObjects {
 }
 
 fn add_to_group(
-    groups: &mut BTreeMap<(Tgi, usize), ObjectGroup>,
+    groups: &mut BTreeMap<(Tgi, usize, Option<Tgi>), ObjectGroup>,
     model: &ObjectModel,
     lod: usize,
     distance: f32,
+    diffuse: Option<Tgi>,
     instance: ObjectInstance,
 ) {
     let group = groups
-        .entry((instance.model, lod))
+        .entry((instance.model, lod, diffuse))
         .or_insert_with(|| ObjectGroup {
             key: instance.model,
             lod: model.lods[lod].id,
             lod_index: lod,
             distance,
+            diffuse,
             instances: Vec::new(),
             colors: Vec::new(),
         });
@@ -435,9 +473,11 @@ fn resolve_colors(
     active: &mut BTreeSet<Tgi>,
 ) -> bool {
     let mut ready = true;
-    for candidates in &frame.models[&group.key].lods[group.lod_index].colors {
+    let lod = &frame.models[&group.key].lods[group.lod_index];
+    for (candidates, &placement_diffuse) in lod.colors.iter().zip(&lod.placement_diffuse) {
+        let authored = group.diffuse.filter(|_| placement_diffuse);
         let mut color = None;
-        for &key in candidates {
+        for key in authored.into_iter().chain(candidates.iter().copied()) {
             active.insert(key);
             if frame.missing_textures.contains_key(&key) {
                 continue;

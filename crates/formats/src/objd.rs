@@ -30,7 +30,18 @@ pub struct Object {
     pub room_categories: u32,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
+    /// The sole nonzero SpeedTree key in the catalog record, if present.
+    pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
+    pub wall_cutouts: Vec<WallCutout>,
+}
+
+/// One wall mask and the four placement coordinates stored with it.
+#[derive(Debug, Clone, Copy)]
+pub struct WallCutout {
+    pub bounds: [f32; 4],
+    pub level_offset: i32,
+    pub mask: Option<Tgi>,
 }
 
 impl Object {
@@ -76,11 +87,29 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
     let model_link = lookup(&keys, body.count()?)?;
     body.skip(if version >= 0x1a { 24 } else { 20 })?;
     let cutouts = usize::from(body.byte()?);
-    body.skip(cutouts * 24 + 9)?; // Wall cutouts, script flag, diagonal key and ambience.
+    let mut wall_cutouts = Vec::with_capacity(cutouts);
+    for _ in 0..cutouts {
+        let mut float = || body.word().map(f32::from_bits);
+        let bounds = [float()?, float()?, float()?, float()?];
+        let level_offset = body.word()? as i32;
+        let index = body.count()?;
+        wall_cutouts.push(WallCutout {
+            bounds,
+            level_offset,
+            mask: lookup(&keys, index).ok().flatten(),
+        });
+    }
+    body.skip(9)?; // Script flag, diagonal key and ambience.
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     body.skip(if version >= 0x1c { 24 } else { 16 })?;
     let build_categories = body.word()?;
+    let mut plants = keys
+        .into_iter()
+        .filter(|key| key.type_id == types::SPT2 && key.instance != 0);
+    let speedtree = plants
+        .next()
+        .filter(|first| plants.all(|key| key == *first));
     Ok(Object {
         name_key,
         internal_name,
@@ -90,8 +119,62 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
         room_categories,
         build_categories,
         model_link,
+        speedtree,
         materials,
+        wall_cutouts,
     })
+}
+
+/// Shape and fallback materials from a version-two Catalog Roof Style resource.
+#[derive(Debug, Clone, Copy)]
+pub struct RoofStyle {
+    pub kind: u32,
+    pub default_pattern: Option<Tgi>,
+    pub default_floor: Option<Tgi>,
+    pub default_slope: f32,
+    pub flags: u32,
+}
+
+/// Reads the roof-specific fields following the common catalog block.
+pub fn parse_roof_style(data: &[u8]) -> Result<RoofStyle, Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    if version != 2 {
+        return Err(Error::Invalid("roof style version"));
+    }
+    let mut fields = catalog_tail(body, 20)?;
+    let kind = fields.word()?;
+    let default_pattern = lookup(&keys, fields.count()?)?;
+    let default_floor = lookup(&keys, fields.count()?)?;
+    let default_slope = f32::from_bits(fields.word()?);
+    if !default_slope.is_finite() || default_slope < 0. {
+        return Err(Error::Invalid("roof style slope"));
+    }
+    Ok(RoofStyle {
+        kind,
+        default_pattern,
+        default_floor,
+        default_slope,
+        flags: fields.word()?,
+    })
+}
+
+/// Material proxies for the top, underside and side strips of a roof.
+pub fn parse_roof_pattern(data: &[u8]) -> Result<[Option<Tgi>; 3], Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    if version != 3 {
+        return Err(Error::Invalid("roof pattern version"));
+    }
+    let mut fields = catalog_tail(body, 12)?;
+    Ok([
+        lookup(&keys, fields.count()?)?,
+        lookup(&keys, fields.count()?)?,
+        lookup(&keys, fields.count()?)?,
+    ])
+}
+
+fn catalog_tail(body: Reader<'_>, length: usize) -> Result<Reader<'_>, Error> {
+    let start = body.0.len().checked_sub(length).ok_or(Error::Truncated)?;
+    Ok(Reader(&body.0[start..]))
 }
 
 /// Reads the modelKey property of a version 7 OBJK without executing its script.

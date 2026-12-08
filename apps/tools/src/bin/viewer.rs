@@ -52,7 +52,7 @@ struct Args {
     /// Play an installed animation by its embedded name on the base adult outfit.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["demo", "find", "character", "lot"])]
     clip: Option<String>,
-    /// Open demo:courtyard or an authored JSON lot.
+    /// Open demo:courtyard, an authored JSON lot or world:<path>#<LDES key>.
     #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
     lot: Option<String>,
     /// Supply an optional authored package or package directory for the lot.

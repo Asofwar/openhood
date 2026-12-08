@@ -26,6 +26,7 @@ pub struct StructurePart {
     pub level: u32,
     pub material: u32,
     cut_plane: Option<(Vec2, Vec2)>,
+    facing: Option<(Vec2, Vec2, bool)>,
 }
 
 /// Shows the full building or opens a particular level by its authored ID.
@@ -56,6 +57,9 @@ impl Structures {
         self.mesh.translate([x, 0., z]);
         for part in &mut self.parts {
             if let Some((origin, _)) = &mut part.cut_plane {
+                *origin += Vec2::new(x, z);
+            }
+            if let Some((origin, _, _)) = &mut part.facing {
                 *origin += Vec2::new(x, z);
             }
         }
@@ -125,6 +129,12 @@ impl Structures {
                     _ => None,
                 };
             }
+            if part
+                .facing
+                .is_some_and(|(origin, normal, front)| ((eye - origin).dot(normal) >= 0.) != front)
+            {
+                return None;
+            }
             if let Some((level, elevation)) = selected {
                 if part.level == level {
                     if part
@@ -145,6 +155,22 @@ impl Structures {
 
 /// Builds wall surfaces, floors and roofs once from validated lot coordinates.
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
+    prepare_structures_with_details(lot, &[], &BTreeMap::new())
+}
+
+pub(super) type RoofWallFace = ([[f32; 3]; 3], [[f32; 2]; 3]);
+
+pub(super) struct RoofWalls {
+    pub roof_id: u32,
+    pub material: u32,
+    pub faces: Vec<RoofWallFace>,
+}
+
+pub(super) fn prepare_structures_with_details(
+    lot: &LotSpec,
+    roof_walls: &[RoofWalls],
+    wall_finishes: &BTreeMap<u32, [u32; 2]>,
+) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
         .levels
@@ -174,7 +200,6 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     let mut mesh = Mesh::default();
     let mut parts = Vec::new();
     for wall in &lot.walls {
-        let first = mesh.indices.len();
         let from = grid_point(wall.from, lot.cell_size);
         let to = grid_point(wall.to, lot.cell_size);
         let inside = center(
@@ -191,19 +216,30 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
         let interior = (inside - from).dot(side);
         let cut_plane =
             (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()));
-        wall_faces(&mut mesh, wall, from, to, elevations[&wall.level]);
-        push_part(
-            &mut mesh,
-            &mut parts,
-            first,
-            StructurePart {
-                kind: StructureKind::Wall,
-                id: wall.id,
-                level: wall.level,
-                material: wall.material,
-                cut_plane,
-            },
-        );
+        let mut face = |material, facing, back| {
+            let first = mesh.indices.len();
+            wall_faces(&mut mesh, wall, from, to, elevations[&wall.level], back);
+            push_part(
+                &mut mesh,
+                &mut parts,
+                first,
+                StructurePart {
+                    kind: StructureKind::Wall,
+                    id: wall.id,
+                    level: wall.level,
+                    material,
+                    cut_plane,
+                    facing,
+                },
+            );
+        };
+        match wall_finishes.get(&wall.id) {
+            Some(&[front, back]) => {
+                face(front, Some((from, side, true)), false);
+                face(back, Some((from, side, false)), true);
+            }
+            None => face(wall.material, None, false),
+        }
     }
     for floor in &lot.floors {
         let first = mesh.indices.len();
@@ -224,6 +260,7 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
                 level: floor.level,
                 material: floor.material,
                 cut_plane: None,
+                facing: None,
             },
         );
     }
@@ -246,8 +283,28 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
                 level: roof.level,
                 material: roof.material,
                 cut_plane: None,
+                facing: None,
             },
         );
+        for walls in roof_walls.iter().filter(|walls| walls.roof_id == roof.id) {
+            let first = mesh.indices.len();
+            for (positions, uv) in &walls.faces {
+                push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
+            }
+            push_part(
+                &mut mesh,
+                &mut parts,
+                first,
+                StructurePart {
+                    kind: StructureKind::Roof,
+                    id: roof.id,
+                    level: roof.level,
+                    material: walls.material,
+                    cut_plane: None,
+                    facing: None,
+                },
+            );
+        }
     }
     if parts.is_empty() {
         return Ok(None);
@@ -281,7 +338,14 @@ fn push_part(mesh: &mut Mesh, parts: &mut Vec<StructurePart>, first: usize, part
     }
 }
 
-fn wall_faces(mesh: &mut Mesh, wall: &WallSpec, from: Vec2, to: Vec2, elevation: f32) {
+fn wall_faces(
+    mesh: &mut Mesh,
+    wall: &WallSpec,
+    from: Vec2,
+    to: Vec2,
+    elevation: f32,
+    reverse_winding: bool,
+) {
     let mut columns = vec![0., 1.];
     for opening in &wall.openings {
         columns.extend(opening.along);
@@ -301,7 +365,7 @@ fn wall_faces(mesh: &mut Mesh, wall: &WallSpec, from: Vec2, to: Vec2, elevation:
         let mut bottom = 0.;
         for [top, next] in gaps.chain([[wall.height, wall.height]]) {
             if top > bottom {
-                let positions = [
+                let mut positions = [
                     xyz(front, elevation + bottom),
                     xyz(back, elevation + bottom),
                     xyz(back, elevation + top),
@@ -309,16 +373,17 @@ fn wall_faces(mesh: &mut Mesh, wall: &WallSpec, from: Vec2, to: Vec2, elevation:
                 ];
                 let v_bottom = 1. - bottom / wall.height;
                 let v_top = 1. - top / wall.height;
-                push_face(
-                    mesh,
-                    &positions,
-                    &[
-                        [left, v_bottom],
-                        [right, v_bottom],
-                        [right, v_top],
-                        [left, v_top],
-                    ],
-                );
+                let mut uv = [
+                    [left, v_bottom],
+                    [right, v_bottom],
+                    [right, v_top],
+                    [left, v_top],
+                ];
+                if reverse_winding {
+                    positions.swap(1, 3);
+                    uv.swap(1, 3);
+                }
+                push_face(mesh, &positions, &uv);
             }
             bottom = bottom.max(next);
         }
@@ -332,8 +397,20 @@ fn horizontal_faces(
     elevation: f32,
     shape: RoofShape,
 ) {
-    let min = grid_point(bounds.min, cell);
-    let max = grid_point(bounds.max, cell);
+    let footprint_min = grid_point(bounds.min, cell);
+    let footprint_max = grid_point(bounds.max, cell);
+    let (gable, overhang) = match shape {
+        RoofShape::Flat => (None, 0.),
+        RoofShape::Gable { axis, rise } => (Some((axis, rise)), 0.),
+        RoofShape::GableSurface {
+            axis,
+            rise,
+            overhang,
+        } => (Some((axis, rise)), overhang),
+    };
+    let min = footprint_min - Vec2::splat(overhang);
+    let max = footprint_max + Vec2::splat(overhang);
+    let span = footprint_max - footprint_min;
     let mut surface = |uv: [[f32; 2]; 4], heights: [f32; 4]| {
         let positions = std::array::from_fn::<_, 4, _>(|i| {
             xyz(
@@ -344,15 +421,16 @@ fn horizontal_faces(
         push_face(mesh, &positions, &uv);
     };
     let [a, b, c, d] = [[0., 0.], [0., 1.], [1., 1.], [1., 0.]];
-    match shape {
-        RoofShape::Flat => surface([a, b, c, d], [0.; 4]),
-        RoofShape::Gable {
-            axis: Axis::X,
-            rise,
-        } => {
+    match gable {
+        None => surface([a, b, c, d], [0.; 4]),
+        Some((Axis::X, rise)) => {
             let [e, f] = [[0., 0.5], [1., 0.5]];
-            surface([a, e, f, d], [0., rise, rise, 0.]);
-            surface([e, b, c, f], [rise, 0., 0., rise]);
+            let edge = -2. * rise * overhang / span.y;
+            surface([a, e, f, d], [edge, rise, rise, edge]);
+            surface([e, b, c, f], [rise, edge, edge, rise]);
+            if overhang > 0. {
+                return;
+            }
             let middle = (min.y + max.y) * 0.5;
             for (x, z0, z1) in [(min.x, min.y, max.y), (max.x, max.y, min.y)] {
                 gable_end(
@@ -365,13 +443,14 @@ fn horizontal_faces(
                 );
             }
         }
-        RoofShape::Gable {
-            axis: Axis::Z,
-            rise,
-        } => {
+        Some((Axis::Z, rise)) => {
             let [e, f] = [[0.5, 0.], [0.5, 1.]];
-            surface([a, b, f, e], [0., 0., rise, rise]);
-            surface([e, f, c, d], [rise, rise, 0., 0.]);
+            let edge = -2. * rise * overhang / span.x;
+            surface([a, b, f, e], [edge, edge, rise, rise]);
+            surface([e, f, c, d], [rise, rise, edge, edge]);
+            if overhang > 0. {
+                return;
+            }
             let middle = (min.x + max.x) * 0.5;
             for (z, x0, x1) in [(min.y, max.x, min.x), (max.y, min.x, max.x)] {
                 gable_end(
@@ -415,5 +494,41 @@ fn push_face(mesh: &mut Mesh, positions: &[Vec3], uv: &[[f32; 2]]) {
     for corner in 1..positions.len() as u32 - 1 {
         mesh.indices
             .extend([first, first + corner, first + corner + 1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_textured_wall_uses_only_the_material_on_the_viewed_side() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let wall = &lot.walls[0];
+        let materials = [lot.materials[0].id, lot.materials[1].id];
+        let structures =
+            prepare_structures_with_details(&lot, &[], &BTreeMap::from([(wall.id, materials)]))?
+                .unwrap();
+        let start = grid_point(wall.from, lot.cell_size);
+        let end = grid_point(wall.to, lot.cell_size);
+        let normal = (end - start).perp().normalize();
+        let mut visible = Vec::new();
+        for (offset, material) in [normal, -normal].into_iter().zip(materials) {
+            let p = (start + end) * 0.5 + offset;
+            structures.visible_parts(
+                [p.x, 0., p.y],
+                BuildingView::Exterior,
+                RoofVisibility::Always,
+                &mut visible,
+            )?;
+            let drawn: Vec<_> = visible
+                .iter()
+                .map(|&i| &structures.parts[i])
+                .filter(|part| part.kind == StructureKind::Wall && part.id == wall.id)
+                .map(|part| part.material)
+                .collect();
+            assert_eq!(drawn, [material]);
+        }
+        Ok(())
     }
 }

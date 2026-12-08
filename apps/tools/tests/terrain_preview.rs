@@ -133,6 +133,7 @@ fn lot(slope: bool) -> LotSpec {
             },
             material: 1,
             layers: vec![TerrainLayer {
+                coverage_size: None,
                 material: 2,
                 coverage: vec![0, 127, 255, 0, 191, 255],
             }],

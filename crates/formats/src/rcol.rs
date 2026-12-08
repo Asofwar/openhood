@@ -136,6 +136,19 @@ pub fn parse(input: &[u8]) -> Result<Rcol<'_>, Error> {
 }
 
 impl Rcol<'_> {
+    /// Reads texture bindings from a standalone material container.
+    pub fn material_textures(&self) -> Result<Vec<mesh::TextureBinding>, Error> {
+        let mut material = material::Material::default();
+        let data = self
+            .chunks
+            .iter()
+            .find(|chunk| chunk.has_tag(b"MATD"))
+            .ok_or(Error::Invalid("MATD chunk"))?
+            .data;
+        material.read_material(self, data)?;
+        Ok(material.textures)
+    }
+
     /// Resolves a one-based public, private or external reference.
     pub fn resolve(&self, reference: u32) -> Option<Target> {
         let slot = ((reference & 0x0fff_ffff) as usize).checked_sub(1)?;

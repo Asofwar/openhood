@@ -11,6 +11,7 @@ mod pelt;
 mod skin;
 pub use eyes::{apply_eye_mask, apply_face_detail, apply_face_tint, prepare_solid_eye};
 pub use fabric::{apply_hat, prepare_fabric, Fabric, FabricColor};
+pub use hsv::HsvVolume;
 pub use pelt::{apply_animal_body, apply_hair, paint_pelt, Marking, PeltLayer};
 pub use skin::prepare_skin_tone;
 

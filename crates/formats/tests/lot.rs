@@ -1,4 +1,4 @@
-use oh_formats::lot;
+use oh_formats::{lot, types};
 use proptest::prelude::*;
 
 #[test]
@@ -41,6 +41,216 @@ fn compositor_keeps_external_ordinals_and_internal_rule_ids() {
     assert!(lot::parse_compositor(&bytes).is_err());
 }
 
+#[test]
+fn reads_a_version_four_roof_and_rejects_incomplete_records() {
+    let mut bytes = 4u32.to_le_bytes().to_vec();
+    bytes.extend([5u16, 9].into_iter().flat_map(u16::to_le_bytes));
+    words(&mut bytes, &[0.5f32.to_bits(), 7]);
+    bytes.push(1);
+    words(
+        &mut bytes,
+        &[
+            1,
+            7,
+            18.5f32.to_bits(),
+            9f32.to_bits(),
+            2,
+            3f32.to_bits(),
+            6f32.to_bits(),
+            2,
+        ],
+    );
+    bytes.extend(8u16.to_le_bytes());
+    bytes.extend(0.25f32.to_le_bytes());
+
+    let roof = lot::parse_roof(&bytes).unwrap();
+    assert_eq!(roof.material_refs, [5, 9]);
+    assert_eq!(roof.default_height, 0.5);
+    assert_eq!(roof.pieces.len(), 1);
+    let piece = &roof.pieces[0];
+    assert_eq!(piece.id, 7);
+    assert_eq!(piece.start, [18.5, 9.]);
+    assert_eq!(piece.end, [3., 6.]);
+    assert_eq!(piece.floors, [2, 2]);
+    assert_eq!(piece.shape_ref, 8);
+    assert_eq!(piece.height, 0.25);
+    for end in 0..bytes.len() {
+        assert!(lot::parse_roof(&bytes[..end]).is_err());
+    }
+    bytes.extend([1]);
+    assert!(lot::parse_roof(&bytes).is_err());
+}
+
+#[test]
+fn wall_graph_resolves_sparse_vertex_ids_and_preserves_edge_labels() {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[1, 0, 9, 7, 4, 53, 14, 2]);
+    words(&mut bytes, &[52, 1f32.to_bits(), 4f32.to_bits(), 1]);
+    words(&mut bytes, &[7, 6f32.to_bits(), 4f32.to_bits(), 1]);
+    words(&mut bytes, &[2, 11, 22, 1, 13, 7, 11, 52, 22]);
+
+    let walls = lot::parse_walls(&bytes).unwrap();
+    assert_eq!(walls.grid_size, [9, 7]);
+    assert_eq!(walls.vertices[&52].position, [1., 4.]);
+    assert_eq!(walls.vertices[&7].floor, 1);
+    assert_eq!(walls.edges[0].vertices, [7, 52]);
+    assert_eq!(walls.edges[0].labels, [11, 22]);
+    for end in 0..bytes.len() {
+        assert!(lot::parse_walls(&bytes[..end]).is_err());
+    }
+    let unknown_vertex = bytes.len() - 8;
+    bytes[unknown_vertex..unknown_vertex + 4].copy_from_slice(&99u32.to_le_bytes());
+    assert!(lot::parse_walls(&bytes).is_err());
+}
+
+#[test]
+fn lot_key_table_uses_stored_ordinals() {
+    let mut bytes = vec![3, 0, 0];
+    words(&mut bytes, &[2, 100, 3]);
+    bytes.extend(71u64.to_le_bytes());
+    bytes.extend(7u16.to_le_bytes());
+    words(&mut bytes, &[200, 4]);
+    bytes.extend(72u64.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend([1, 2, 3]);
+    let keys = lot::parse_key_table(&bytes).unwrap();
+    assert_eq!(keys.keys[&7].instance, 71);
+    assert_eq!(keys.keys[&2].type_id, 200);
+    assert_eq!(keys.tail, [1, 2, 3]);
+    assert!(lot::parse_key_table(&bytes[..42]).is_err());
+}
+
+#[test]
+fn terrain_mask_checks_partial_blocks_at_the_texture_edges() {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[1, 9, 5, 16]);
+    bytes.extend(
+        [0u16, 0x8001, 0x8000, 0x8000, 0x8000, 0x8000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    bytes.extend(0..16);
+    bytes.extend([7; 6]);
+    let mask = lot::parse_terrain_mask(&bytes).unwrap();
+    assert_eq!(mask.size, [9, 5]);
+    assert_eq!(mask.explicit_blocks(), 1);
+    assert_eq!(mask.block(0), Some(std::array::from_fn(|i| i as u8)));
+    assert_eq!(mask.block(5), Some([7; 16]));
+    assert_eq!(mask.block(6), None);
+    assert_eq!(mask.sample(2, 3), Some(14));
+    assert_eq!(mask.sample(4, 0), Some(7));
+    assert_eq!(mask.sample(8, 4), Some(7));
+    assert_eq!(mask.sample(9, 4), None);
+    assert!(lot::parse_terrain_mask(&bytes[..bytes.len() - 1]).is_err());
+    bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
+    assert!(lot::parse_terrain_mask(&bytes).is_err());
+}
+
+#[test]
+fn terrain_layers_preserve_texture_order() {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[12, 2]);
+    for (reference, count) in [(21u16, 100), (9, 20)] {
+        bytes.extend(reference.to_le_bytes());
+        words(&mut bytes, &[count]);
+    }
+    words(&mut bytes, &[u32::MAX, 0]);
+    let header = lot::parse_terrain_layers(&bytes).unwrap();
+    assert_eq!(header.layers[0].texture_ref, 21);
+    assert_eq!(header.layers[1].coverage_count, 20);
+    assert_eq!(header.trailer, [u32::MAX, 0]);
+}
+
+#[test]
+fn lot_height_grid_keeps_planes_separate() {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[1, 2, 2, 2]);
+    bytes.extend(
+        [-0.25f32, 0., 0.25, 0.5, 1., 1.25, 1.5, 1.75]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let grid = lot::parse_height_grid(&bytes).unwrap();
+    assert_eq!(grid.size, [2, 2]);
+    assert_eq!(
+        grid.level(0).unwrap().collect::<Vec<_>>(),
+        [-0.25, 0., 0.25, 0.5]
+    );
+    assert_eq!(
+        grid.level(1).unwrap().collect::<Vec<_>>(),
+        [1., 1.25, 1.5, 1.75]
+    );
+    assert!(grid.level(2).is_none());
+    assert_eq!(grid.sample(1, 0, 1), Some(1.25));
+    assert_eq!(grid.sample(1, 1, 0), Some(1.5));
+    bytes[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(lot::parse_height_grid(&bytes).is_err());
+}
+
+#[test]
+fn lot_object_container_checks_record_region_and_reads_component_versions() {
+    let transform = 0x54cb_7ebb;
+    let mut records = 0x1122u64.to_le_bytes().to_vec();
+    words(&mut records, &[10, 1, transform]);
+    records.extend([90u16, 1, 93].into_iter().flat_map(u16::to_le_bytes));
+    records.extend(
+        [4f32, 5., 6., 0., 0., 0., 1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    records.extend(0x3344u64.to_le_bytes());
+    words(&mut records, &[0x5566]);
+    records.extend([2, 1]);
+    words(&mut records, &[0]); // Region trailer.
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[20, 1, types::OBJK, 0, 1, types::VPXY, 0]);
+    words(
+        &mut bytes,
+        &[1f32.to_bits(), 2f32.to_bits(), 3f32.to_bits(), 0],
+    );
+    let trailer_offset = 64 + records.len() as u32 + 12;
+    words(
+        &mut bytes,
+        &[trailer_offset, 28, u32::MAX, records.len() as u32, 1],
+    );
+    bytes.extend(records);
+    words(&mut bytes, &[transform, 4, 3 << 16]);
+    bytes.extend(b"NOBJ");
+    bytes.extend([0; 24]);
+
+    let lot = lot::parse_placements(&bytes).unwrap();
+    assert_eq!(lot.origin, [1., 2., 3.]);
+    assert_eq!(lot.record_count, 1);
+    assert_eq!(lot.component_versions[&transform], 3);
+    let (object, remaining) = lot::parse_placement_prefix(lot.records).unwrap();
+    assert_eq!(object.id, 0x1122);
+    assert_eq!(object.components, [transform]);
+    assert_eq!(
+        [object.catalog_ref, object.preset_ref, object.visual_ref],
+        [90, 1, 93]
+    );
+    assert_eq!(remaining.len(), 46);
+    let keys = lot::KeyTable {
+        keys: Default::default(),
+        tail: &[],
+    };
+    let mut decoded = Vec::new();
+    lot.read_records(&keys, |record| decoded.push(record))
+        .unwrap();
+    let pose = decoded[0].transform.as_ref().unwrap();
+    assert_eq!(pose.position, [4., 5., 6.]);
+    assert_eq!(pose.rotation, [0., 0., 0., 1.]);
+    assert_eq!(
+        pose.parent,
+        Some(lot::ParentSlot {
+            object_id: 0x3344,
+            slot_hash: 0x5566,
+            flags: [2, 1],
+        })
+    );
+    assert!(lot::parse_placements(&bytes[..bytes.len() - 1]).is_err());
+}
+
 fn descriptor(version: u16) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
     bytes.extend([0; 24]);
@@ -70,5 +280,31 @@ proptest! {
     fn arbitrary_lot_resources_do_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..600)) {
         let _ = lot::parse_description(&bytes);
         let _ = lot::parse_compositor(&bytes);
+        let _ = lot::parse_roof(&bytes);
+        let _ = lot::parse_walls(&bytes);
+        let _ = lot::parse_wall_edge_attributes(&bytes);
+        let _ = lot::parse_key_table(&bytes);
+        let _ = lot::parse_terrain_layers(&bytes);
+        let _ = lot::parse_terrain_mask(&bytes);
+        let _ = lot::parse_height_grid(&bytes);
+        let _ = lot::parse_floor_flags(&bytes);
+        let _ = lot::parse_floor_patterns(&bytes);
+        let _ = lot::parse_wall_finish_palette(&bytes);
+        let _ = lot::parse_floor_finish_palette(&bytes);
+        let _ = lot::parse_compositor_presets(&bytes);
+        let keys = lot::KeyTable { keys: Default::default(), tail: &[] };
+        let _ = lot::parse_compositor_rules(&bytes, &keys);
+        if let Ok(placements) = lot::parse_placements(&bytes) {
+            let _ = placements.parse_texture_rules(&keys);
+            let _ = placements.read_records(&keys, |_| {});
+        }
+        let _ = lot::parse_placement_prefix(&bytes);
+        let _ = lot::world_ground::parse_layer_table(&bytes);
+        let _ = lot::world_ground::parse_blend_map(&bytes);
+        let _ = oh_formats::animated_texture::parse(&bytes);
+        let _ = oh_formats::speedtree::billboard(&bytes, 0);
+        if let Ok(rcol) = oh_formats::rcol::parse(&bytes) {
+            let _ = oh_formats::slots::parse_containment(&rcol);
+        }
     }
 }

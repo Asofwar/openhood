@@ -112,11 +112,11 @@ impl<'a> TerrainGrid<'a> {
 pub struct PaintLayer<'a> {
     pub image: &'a PreparedTexture,
     pub coverage: &'a [u8],
+    pub size: [u32; 2],
 }
 
 /// Terrain textures and output resolution for GPU paint composition.
 pub struct Paint<'a> {
-    pub grid_size: [u32; 2],
     pub output_size: [u32; 2],
     pub base: &'a PreparedTexture,
     pub layers: &'a [PaintLayer<'a>],
@@ -129,18 +129,13 @@ pub fn paint(
     compositor: &Compositor,
     paint: &Paint<'_>,
 ) -> Result<ComposedTexture> {
-    ensure!(
-        paint
-            .grid_size
-            .into_iter()
-            .all(|side| (1..=1024).contains(&side)),
-        "invalid terrain dimensions"
-    );
-    let [width, height] = paint.grid_size.map(|side| side + 1);
     let mut masks = Vec::with_capacity(paint.layers.len());
     for layer in paint.layers {
+        let [width, height] = layer.size;
         ensure!(
-            layer.coverage.len() == (width * height) as usize,
+            (2..=4097).contains(&width)
+                && (2..=4097).contains(&height)
+                && layer.coverage.len() == (width * height) as usize,
             "incorrect terrain coverage count"
         );
         masks.push(PreparedTexture {

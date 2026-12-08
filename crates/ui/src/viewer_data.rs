@@ -9,6 +9,8 @@ use oh_render::preview::{
 };
 use oh_vfs::Vfs;
 
+pub(crate) mod object_recipe;
+
 /// One model search result.
 pub struct CatalogItem {
     pub key: Tgi,
@@ -104,6 +106,7 @@ pub(crate) struct ColorLod {
     pub key: Tgi,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
+    pub placement_diffuse: Vec<bool>,
 }
 
 pub(crate) fn load_geometry(
@@ -113,7 +116,13 @@ pub(crate) fn load_geometry(
 ) -> Result<(Tgi, String, Vec<ColorLod>)> {
     let (name, models, presets) = if key.type_id == types::OBJD {
         let (name, object) = catalog.describe(key)?;
-        let models = catalog.model_keys(object.model_link.context("object has no model link")?);
+        let mut models = match object.model_link {
+            Some(link) => catalog.model_keys(link),
+            None => Vec::new(),
+        };
+        if let Some(tree) = object.speedtree.filter(|tree| !models.contains(tree)) {
+            models.push(tree);
+        }
         let mut seen = BTreeSet::new();
         let presets: Vec<_> = object
             .materials
@@ -130,6 +139,19 @@ pub(crate) fn load_geometry(
     let mut seen_lods = BTreeSet::new();
     let mut last_error = None;
     for model in models {
+        if model.type_id == types::SPT2 {
+            match crate::lot_data::installed::vegetation::load(vfs, model) {
+                Ok(lod) if seen_lods.insert(lod.key) => {
+                    if lods.is_empty() {
+                        selected_model = model;
+                    }
+                    lods.push(lod);
+                }
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
+            }
+            continue;
+        }
         if let Err(error) = visit_model_lods(vfs, model, |lod| {
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
@@ -140,6 +162,29 @@ pub(crate) fn load_geometry(
             if lods.is_empty() {
                 selected_model = model;
             }
+            let material_diffuse = |part: &rcol::MeshPart| {
+                part.textures
+                    .iter()
+                    .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
+                    .map(|binding| binding.texture)
+            };
+            let material_recipes: BTreeSet<_> = lod
+                .mesh
+                .parts
+                .iter()
+                .filter_map(material_diffuse)
+                .filter(|key| key.type_id == types::TXTC)
+                .collect();
+            let mut placement_diffuse: Vec<_> = lod
+                .mesh
+                .parts
+                .iter()
+                .map(|part| {
+                    material_recipes.len() == 1
+                        && material_diffuse(part).is_some_and(|key| key.type_id == types::TXTC)
+                })
+                .collect();
+            placement_diffuse.resize(mesh.parts.len(), false);
             let mut colors: Vec<Vec<_>> = lod
                 .mesh
                 .parts
@@ -159,6 +204,7 @@ pub(crate) fn load_geometry(
                 key: lod.key,
                 mesh,
                 colors,
+                placement_diffuse,
             });
         }) {
             last_error = Some(error);
@@ -180,14 +226,31 @@ fn find_texture(
     preview: &mut ModelPreview,
 ) -> Option<usize> {
     *read.entry(key).or_insert_with(|| {
-        let entry = vfs.get(&key)?;
-        let bytes = vfs.read(&entry).ok()?;
-        let texture = decode_image(&bytes, options).ok()?;
+        let texture = read_texture(vfs, key, options).ok()?;
         let index = preview.images.len();
         preview.images.push(texture);
         preview.texture_keys.push(key);
         Some(index)
     })
+}
+
+pub(crate) fn read_texture(
+    vfs: &Vfs,
+    key: Tgi,
+    options: TextureOptions,
+) -> Result<PreparedTexture> {
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing color texture {key}"))?;
+    let bytes = vfs.read(&entry)?;
+    match key.type_id {
+        types::TXTC => object_recipe::compose(vfs, &bytes, options),
+        types::ANIM => decode_image(
+            oh_formats::animated_texture::parse(&bytes)?.first_frame(),
+            options,
+        ),
+        _ => decode_image(&bytes, options),
+    }
 }
 
 pub(crate) fn decode_image(bytes: &[u8], options: TextureOptions) -> Result<PreparedTexture> {

@@ -1,5 +1,6 @@
 mod support;
 
+use oh_dbpf::{Package, Tgi};
 use oh_render::preview::{
     wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
@@ -7,13 +8,198 @@ use oh_tools::{
     lot_data::{
         demo,
         objects::{LotObjects, ObjectStatus},
-        structures::{BuildingView, RoofVisibility},
+        structures::{prepare_structures, BuildingView, RoofVisibility, StructureKind},
         viewer::{open_lot, LotFrameOptions},
     },
     viewer_data::TextureOptions,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotScene;
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and a local wgpu adapter"]
+fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
+    let world = std::path::PathBuf::from(root)
+        .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let preset = format!(
+        "world:{}#D063545B:00000000:6C11001BA64BDAF0",
+        world.display()
+    );
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 128,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [256, 192]);
+    let mut lot = open_lot(
+        &preset,
+        &[],
+        0,
+        128 * 1024 * 1024,
+        (&device, &queue),
+        &preview,
+    )?;
+    let spec = lot.simulation_lot().unwrap();
+    assert_eq!(spec.size, [20, 30]);
+    assert_eq!(spec.objects.len(), 58);
+    let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
+    assert_eq!(ground, 150);
+    assert_eq!(spec.floors.len() - ground, 182);
+    assert_eq!(spec.walls.len(), 67);
+    let cut_walls = spec
+        .walls
+        .iter()
+        .filter(|wall| !wall.openings.is_empty())
+        .count();
+    println!("{cut_walls} walls with catalog mask geometry");
+    assert_eq!(cut_walls, 10);
+    assert_eq!(spec.roofs.len(), 1);
+    let structures = prepare_structures(&spec)?.unwrap();
+    let roof_part = structures
+        .parts()
+        .iter()
+        .position(|part| part.kind == StructureKind::Roof)
+        .unwrap();
+    let roof_mesh = structures.mesh();
+    let indices = roof_mesh.parts[roof_part].clone();
+    assert_eq!(indices.len(), 12);
+    let world = Package::open(&world)?;
+    let imposter: Tgi = "01661233:00B0C507:6C11001BA64BDAF0".parse()?;
+    assert!(spec.materials.iter().any(|material| {
+        material.texture.is_some_and(|texture| {
+            texture.0.type_id == oh_formats::types::DDS
+                && texture.0.group == imposter.group
+                && texture.0.instance == imposter.instance
+        })
+    }));
+    let find = |key: Tgi| world.entries().iter().find(|entry| entry.tgi == key);
+    let bytes = world.read(find(imposter).expect("installed lot distance model"))?;
+    let model = oh_formats::rcol::parse(&bytes)?;
+    let lod = model.lods()?.into_iter().next().unwrap();
+    let reference = model.decode_lod(&lod, |key| {
+        find(key).and_then(|entry| world.read(entry).ok())
+    })?;
+    for index in indices {
+        let p = roof_mesh.vertices[roof_mesh.triangles[index as usize] as usize].position;
+        assert!(
+            reference
+                .positions
+                .iter()
+                .any(|q| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 0.001)),
+            "unmatched roof position {p:?}"
+        );
+    }
+    assert_eq!(spec.terrain.layers.len(), 4);
+    assert!(spec
+        .terrain
+        .layers
+        .iter()
+        .all(|layer| layer.coverage_size == Some([81, 121])));
+    let camera = lot.start.view(target.size)?;
+    let options = LotFrameOptions {
+        view: BuildingView::Exterior,
+        roofs: RoofVisibility::ExteriorOnly,
+        light: SceneLight::default(),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        let (status, _) = lot.draw(
+            (&device, &queue),
+            &preview,
+            &renderer,
+            &target,
+            &camera,
+            &options,
+        )?;
+        if status.pending_resources == 0 && status.loading == 0 {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let texture_issues = status
+        .issues
+        .iter()
+        .filter(|issue| issue.starts_with("Image "))
+        .count();
+    println!(
+        "catalog draw: {}/{} placements, {texture_issues} image issues, {} hidden",
+        status.drawn, status.placed, status.hidden,
+    );
+    for issue in status
+        .issues
+        .iter()
+        .filter(|issue| issue.starts_with("Object "))
+    {
+        println!("{issue}");
+    }
+    assert_eq!(status.drawn, 57, "{:?}", status.issues);
+    assert!(status
+        .issues
+        .iter()
+        .any(|issue| issue.contains("SpeedTree model")
+            && issue.contains("no baked vertical billboard")));
+    println!("{} objects with authored diffuse", status.authored_diffuse);
+    assert_eq!(status.authored_diffuse, 50, "{:?}", status.issues);
+    assert_eq!(texture_issues, 0, "{:?}", status.issues);
+    assert!(
+        status.issues.iter().any(|issue| {
+            issue.contains("finish programs identified for 130 wall sides and 282 floor cells")
+        }),
+        "{:?}",
+        status.issues
+    );
+    assert!(
+        status.issues.iter().all(|issue| {
+            !issue.contains("gable walls")
+                && !issue.contains("upper wall edges")
+                && !issue.contains("Skipped 24 wall edges")
+        }),
+        "{:?}",
+        status.issues
+    );
+    assert!(
+        status
+            .issues
+            .iter()
+            .all(|issue| !issue.starts_with("Surface material ")),
+        "{:?}",
+        status.issues
+    );
+    assert!(
+        status
+            .issues
+            .iter()
+            .all(|issue| !issue.starts_with("World ground material: ")),
+        "{:?}",
+        status.issues
+    );
+    assert!(
+        status
+            .issues
+            .iter()
+            .all(|issue| !issue.starts_with("Terrain material ")),
+        "{:?}",
+        status.issues
+    );
+    let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+    let (pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    let background = &pixels[0];
+    assert!(pixels.iter().filter(|pixel| *pixel != background).count() > 500);
+    assert!(pollster::block_on(check.pop()).is_none());
+    Ok(())
+}
 
 #[test]
 fn courtyard_loads_original_models_without_game_packages() -> anyhow::Result<()> {

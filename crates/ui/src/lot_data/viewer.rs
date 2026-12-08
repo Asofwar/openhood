@@ -10,14 +10,14 @@ use oh_render::{
         SceneLight, SceneRenderer, StaticBatch,
     },
 };
-use oh_vfs::{Source, Vfs};
+use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
-    demo,
+    demo, installed,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
-    structures::{prepare_structures, BuildingView, RoofVisibility, Structures},
+    structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
 use crate::viewer_data::TextureOptions;
 
@@ -96,6 +96,7 @@ pub struct LotFrameStatus {
     pub loading: usize,
     pub hidden: usize,
     pub drawn: usize,
+    pub authored_diffuse: usize,
     pub batches: usize,
     pub over_budget: usize,
     pub pending_resources: usize,
@@ -122,7 +123,7 @@ pub struct OpenLot {
     visible_levels: Vec<u32>,
 }
 
-/// Loads an authored file or the built-in courtyard, then prepares its ECS snapshot.
+/// Loads an installed world lot, an authored file or the built-in courtyard.
 pub fn open_lot(
     preset: &str,
     sources: &[PathBuf],
@@ -133,9 +134,38 @@ pub fn open_lot(
 ) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
+    let mut issues = Vec::new();
+    let mut mounts = Vec::new();
+    let mut installed_parts = None;
+    let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
         demo::NAME.to_owned()
+    } else if let Some(selected) = installed_world {
+        let (world, key) = selected
+            .rsplit_once('#')
+            .context("expected world:<path>#<LDES key>")?;
+        let world = Path::new(world);
+        let imported = installed::read_lot(world, key.parse()?)?;
+        scene.replace(imported.spec)?;
+        issues = imported.issues;
+        installed_parts = Some(imported.catalog);
+        if let Some(root) = std::env::var_os("OPENHOOD_GAME_DIR").filter(|root| !root.is_empty()) {
+            match GameInstall::discover_with_user_content(Path::new(&root), None) {
+                Ok(install) => mounts.extend_from_slice(install.sources()),
+                Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
+            }
+        } else if sources.is_empty() {
+            issues.push("Set OPENHOOD_GAME_DIR to load models from the installed catalog".into());
+        }
+        mounts.push(Source::new(world, 0));
+        format!(
+            "{} · {key}",
+            world
+                .file_stem()
+                .unwrap_or(world.as_os_str())
+                .to_string_lossy()
+        )
     } else {
         ensure!(!preset.starts_with("demo:"), "unknown lot preset {preset}");
         let path = Path::new(preset);
@@ -147,14 +177,22 @@ pub fn open_lot(
             .to_string_lossy()
             .into_owned()
     };
-    prepare_open_lot(
+    mounts.extend(
+        sources
+            .iter()
+            .enumerate()
+            .map(|(index, path)| Source::new(path, index as i32)),
+    );
+    let mut lot = prepare_open_lot(
         scene,
         title,
         is_demo,
-        (sources, locale, budget),
+        (mounts, locale, budget, installed_parts),
         gpu,
         preview,
-    )
+    )?;
+    lot.structure_issues.extend(issues);
+    Ok(lot)
 }
 
 /// Prepares the current Courtyard lot, including an authored lot restored from a save.
@@ -169,7 +207,7 @@ pub fn open_courtyard(
         scene,
         demo::NAME.to_owned(),
         true,
-        (&[], 0, 128 * 1024 * 1024),
+        (Vec::new(), 0, 128 * 1024 * 1024, None),
         gpu,
         preview,
     )
@@ -179,12 +217,17 @@ fn prepare_open_lot(
     mut scene: LotScene,
     title: String,
     is_demo: bool,
-    (sources, locale, budget): (&[PathBuf], u8, usize),
+    (sources, locale, budget, installed_parts): (
+        Vec<Source>,
+        u8,
+        usize,
+        Option<installed::CatalogParts>,
+    ),
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
     let (device, queue) = gpu;
-    let lot = scene.snapshot().context("lot has no ECS snapshot")?;
+    let mut lot = scene.snapshot().context("lot has no ECS snapshot")?;
     let limit = device.limits().max_texture_dimension_2d;
     let textures = TextureOptions {
         bc: device
@@ -192,27 +235,73 @@ fn prepare_open_lot(
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         max_dimension: limit,
     };
-    let vfs = Vfs::new(
-        sources
-            .iter()
-            .enumerate()
-            .map(|(index, path)| Source::new(path, index as i32))
-            .collect(),
-    )?;
+    let vfs = Vfs::new(sources)?;
+    let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
+    let mut structure_issues = Vec::new();
+    let mut roof_walls = Vec::new();
+    let mut world_color = None;
+    let mut object_appearance = installed::ObjectAppearance::default();
+    let mut finishes = installed::SurfaceAppearance::default();
+    if let Some(parts) = installed_parts {
+        object_appearance = parts.object_appearance;
+        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes);
+        if let Some(ground) = parts.world_ground {
+            match installed::world_ground::baked_color(&vfs, &ground, lot.size, dimensions) {
+                Ok(image) => world_color = Some(image),
+                Err(error) => structure_issues.push(format!("World ground material: {error:#}")),
+            }
+        }
+        structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
+        structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
+        if let Some(roof) = parts.roof {
+            structure_issues.extend(roof.apply(&mut lot, &vfs));
+            match roof.gable_walls(&mut lot, &vfs, &parts.upper_edges) {
+                Ok((walls, skipped)) => {
+                    roof_walls = walls;
+                    if skipped > 0 {
+                        structure_issues.push(format!(
+                            "Skipped {skipped} upper wall edges without matching distance geometry"
+                        ));
+                    }
+                }
+                Err(error) => structure_issues.push(format!("World lot gable walls: {error:#}")),
+            }
+        } else if !parts.upper_edges.is_empty() {
+            structure_issues.push("Skipped upper wall edges without a roof definition".into());
+        }
+        scene.replace(lot.clone())?;
+    }
     let assets = if is_demo {
         demo::open_assets(vfs, 2, budget, locale, textures)?
     } else {
-        objects::open_assets(vfs, 2, budget, locale, textures)?
+        objects::open(
+            vfs,
+            2,
+            budget,
+            locale,
+            textures,
+            false,
+            object_appearance.recipes,
+        )?
     };
-    let load_texture = |key| objects::read_image(assets.vfs(), key, textures);
+    let load_texture = |key| match finishes.recipes.get(&key) {
+        Some(recipe) => {
+            crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, textures)
+        }
+        None => objects::read_image(assets.vfs(), key, textures),
+    };
     let terrain = prepare_terrain(&lot, 16, load_texture)?;
-    let mut structure_issues: Vec<_> = terrain
-        .texture_errors
-        .iter()
-        .map(|(id, err)| format!("Terrain material {id}: {err}"))
-        .collect();
-    let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
-    let painted = terrain.paint(device, queue, &Compositor::new(device, budget), dimensions)?;
+    structure_issues.extend(
+        terrain
+            .texture_errors
+            .iter()
+            .map(|(id, err)| format!("Terrain material {id}: {err}")),
+    );
+    let compositor = Compositor::new(device, budget);
+    let painted = match &world_color {
+        Some(image) => terrain.paint_on(device, queue, &compositor, dimensions, image)?,
+        None => terrain.paint(device, queue, &compositor, dimensions)?,
+    };
     let image = preview.bind_terrain_color(device, painted);
     let terrain = preview.upload(
         device,
@@ -220,7 +309,7 @@ fn prepare_open_lot(
         &image,
         &vec![Some(0); terrain.mesh.parts.len()],
     )?;
-    let structures = prepare_structures(&lot)?
+    let structures = prepare_structures_with_details(&lot, &roof_walls, &finishes.walls)?
         .map(|structures| -> Result<_> {
             let (mesh, issues) = structures.upload(device, queue, preview, load_texture)?;
             structure_issues.extend(
@@ -231,7 +320,8 @@ fn prepare_open_lot(
             Ok((structures, mesh))
         })
         .transpose()?;
-    let objects = LotObjects::new(&lot, 32.)?;
+    let mut objects = LotObjects::new(&lot, 32.)?;
+    objects.apply_placement_diffuse(&object_appearance.diffuse);
     let object_gpu = LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
     let [width, depth] = lot.size.map(|size| size as f32 * lot.cell_size);
     let extent = width.max(depth);
@@ -382,6 +472,12 @@ impl OpenLot {
         let mut status = LotFrameStatus {
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
+            authored_diffuse: frame
+                .groups
+                .iter()
+                .filter(|group| group.uses_placement_diffuse())
+                .map(|group| group.instances.len())
+                .sum(),
             batches: prepared.stats.batches,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: self.assets.metrics().pending,

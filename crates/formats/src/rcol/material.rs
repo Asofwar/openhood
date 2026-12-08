@@ -75,7 +75,7 @@ impl Material {
         Ok(())
     }
 
-    fn read_material(&mut self, graph: &Rcol<'_>, data: &[u8]) -> Result<(), Error> {
+    pub(super) fn read_material(&mut self, graph: &Rcol<'_>, data: &[u8]) -> Result<(), Error> {
         let mut header = Reader::tagged(data, b"MATD", "MATD")?;
         let version = header.word()?;
         header.skip(12)?;
