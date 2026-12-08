@@ -21,7 +21,9 @@ pub use scene::{
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;
-pub use world_terrain::{WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint};
+pub use world_terrain::{
+    WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -135,6 +137,13 @@ impl GpuMesh {
         self.terrain_paint
             .as_ref()
             .is_some_and(|paint| paint.light_maps)
+    }
+
+    /// Returns whether this mesh stores authored normal maps for its distant terrain.
+    pub fn has_world_terrain_normal_maps(&self) -> bool {
+        self.terrain_paint
+            .as_ref()
+            .is_some_and(|paint| paint.normal_maps)
     }
 
     /// Selects which source chunks use their nearby color layers for subsequent draws.
@@ -647,7 +656,7 @@ impl PreviewRenderer {
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            (None, None, None),
+            (None, None, None, None),
             budget,
         )?;
         mesh.terrain_paint = Some(paint);
@@ -707,12 +716,39 @@ impl PreviewRenderer {
         ),
         budget: usize,
     ) -> Result<()> {
+        self.set_world_terrain_paint_with_maps(
+            gpu,
+            mesh,
+            layers,
+            mask_size,
+            (primary, far, lights, None),
+            budget,
+        )
+    }
+
+    /// Attaches world ground paint and optional authored distant light and normal maps.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_paint_with_maps(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (primary, far, lights, normals): (
+            &WorldTerrainPaint<'_>,
+            Option<&WorldTerrainPaint<'_>>,
+            Option<&WorldTerrainLightMaps<'_>>,
+            Option<&WorldTerrainNormalMaps<'_>>,
+        ),
+        budget: usize,
+    ) -> Result<()> {
         mesh.terrain_paint = Some(terrain_paint::upload(
             gpu,
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            (Some(primary), far, lights),
+            (Some(primary), far, lights, normals),
             budget,
         )?);
         Ok(())

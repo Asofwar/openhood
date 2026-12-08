@@ -5,7 +5,7 @@ use oh_render::{
         wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
         PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
         SceneLight, SceneRenderer, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -556,6 +556,124 @@ fn world_terrain_selects_near_and_far_per_chunk() -> anyhow::Result<()> {
         ],
         "expected near red and far yellow, then far blue and near green, got {pixels_by_mask:?}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let diffuse = [192, 192, 192, 255];
+    let base = preview.upload_images(&device, &queue, &[solid_texture(1, diffuse)]);
+    let mut mesh = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+
+    let colors = [vec![solid_texture(2, diffuse), solid_texture(1, diffuse)]];
+    let world_masks = [[0, 128, 128, 128].repeat(256 * 256)];
+    let near = WorldTerrainPaint {
+        origin: [64., 64.],
+        axes: [[1., 0.], [0., 1.]],
+        detail: 1.,
+        colors: &colors,
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &world_masks,
+        }],
+    };
+    let far = WorldTerrainPaint {
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+        ..near
+    };
+    let mut coverage = [0; 33 * 33];
+    for row in coverage.as_chunks_mut::<33>().0 {
+        row[17..].fill(255);
+    }
+    let layers = [TerrainPaintLayer {
+        mips: &colors[0],
+        coverage: &coverage,
+    }];
+    let camera = CameraView::look_at([4., 8., 4.], [4., 0., 4.], 1.0, [0.1, 100.])?;
+    let mut render = |normal, toward_light| -> anyhow::Result<[[[u8; 4]; 2]; 2]> {
+        let normals = WorldTerrainNormalMaps {
+            normals: &[vec![solid_texture(2, normal)]],
+            origins: &[[0, 0]],
+        };
+        preview.set_world_terrain_paint_with_maps(
+            gpu,
+            &mut mesh,
+            &layers,
+            [33; 2],
+            (&near, Some(&far), None, Some(&normals)),
+            2 * 1024 * 1024,
+        )?;
+        let mut samples = [[[0; 4]; 2]; 2];
+        for (mask, sample) in [0, 1].into_iter().zip(&mut samples) {
+            mesh.set_world_terrain_near_chunks(&queue, mask);
+            let scene = SceneBatches {
+                surfaces: &[StaticBatch {
+                    mesh: &mesh,
+                    parts: None,
+                }],
+                objects: None,
+            };
+            let light = SceneLight {
+                toward_light,
+                shadows: false,
+                timestamps: false,
+            };
+            renderer.draw(gpu, &preview, &target, &camera, &scene, light)?;
+            let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+            // With +Z up, the right pixel has smaller local X and no lot paint.
+            *sample = [pixels[48 * 97 + 80], pixels[48 * 97 + 16]];
+        }
+        Ok(samples)
+    };
+    let flat = [32, 128, 217, 128];
+    for (tilted, light) in [
+        ([32, 128, 217, 230], [1., 0., 0.]),
+        ([32, 230, 217, 128], [0., 0., 1.]),
+    ] {
+        let [[flat_far, flat_paint], flat_near] = render(flat, light)?;
+        let [[tilted_far, tilted_paint], tilted_near] = render(tilted, light)?;
+        assert!(
+            tilted_far[0] > flat_far[0].saturating_add(35),
+            "normal {tilted:?} should turn toward {light:?}, got {flat_far:?} and {tilted_far:?}"
+        );
+        assert_eq!(
+            flat_paint, tilted_paint,
+            "local paint must ignore the normal map"
+        );
+        assert_eq!(
+            flat_near, tilted_near,
+            "near terrain must ignore the normal map"
+        );
+        assert_eq!(flat_paint, flat_near[1]);
+        for pixel in [flat_far, tilted_far, flat_paint, flat_near[0]] {
+            assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);
+        }
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("far world normal map GPU validation: {error}");
+    }
     Ok(())
 }
 

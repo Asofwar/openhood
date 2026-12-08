@@ -12,7 +12,7 @@ pub use gpu::{
     OrbitCamera, PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
     SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning,
     SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
-    WorldTerrainLightMaps, WorldTerrainPaint,
+    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, Instance, TerrainFog, ViewFrustum};

@@ -13,7 +13,8 @@ use oh_render::{
         wgpu, CameraView, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
         StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame,
-        ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+        WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -588,33 +589,80 @@ fn prepare_open_lot(
                                 .map(|_| paint)
                         });
                         if let Some(composite) = composite {
-                            let light_budget = remaining
+                            let map_budget = remaining
                                 .saturating_sub(world_paint_bytes(paint))
                                 .saturating_sub(far.map_or(0, world_paint_bytes));
-                            let lit = installed::world_ground::camera_light_maps(
+                            let light_maps = installed::world_ground::camera_light_maps(
                                 ground,
                                 &composite.chunks,
-                                light_budget,
-                            )
-                            .and_then(|maps| {
-                                let lights = WorldTerrainLightMaps {
-                                    radius: maps.radius,
-                                    colors: &maps.colors,
-                                    origins: &maps.origins,
-                                };
-                                preview.set_world_terrain_sources(
+                                map_budget,
+                            );
+                            let light_maps = match light_maps {
+                                Ok(maps) => Some(maps),
+                                Err(error) => {
+                                    issues.push(format!("World terrain light maps: {error:#}"));
+                                    None
+                                }
+                            };
+                            let lights = light_maps.as_ref().map(|maps| WorldTerrainLightMaps {
+                                radius: maps.radius,
+                                colors: &maps.colors,
+                                origins: &maps.origins,
+                            });
+                            let normal_budget =
+                                map_budget.saturating_sub(light_maps.as_ref().map_or(0, |maps| {
+                                    maps.colors
+                                        .iter()
+                                        .flatten()
+                                        .map(|image| image.data.len())
+                                        .sum()
+                                }));
+                            match installed::world_ground::camera_normal_maps(
+                                ground,
+                                &composite.chunks,
+                                normal_budget,
+                            ) {
+                                Ok(maps) => {
+                                    let normals = WorldTerrainNormalMaps {
+                                        normals: &maps.colors,
+                                        origins: &maps.origins,
+                                    };
+                                    match preview.set_world_terrain_paint_with_maps(
+                                        gpu,
+                                        &mut mesh,
+                                        &layers,
+                                        mask_size,
+                                        (
+                                            &source,
+                                            far_source.as_ref(),
+                                            lights.as_ref(),
+                                            Some(&normals),
+                                        ),
+                                        paint_budget,
+                                    ) {
+                                        Ok(()) => return Ok(()),
+                                        Err(error) => issues.push(format!(
+                                            "World terrain upload with normal maps: {error:#}"
+                                        )),
+                                    }
+                                }
+                                Err(error) => {
+                                    issues.push(format!("World terrain normal maps: {error:#}"))
+                                }
+                            }
+                            if let Some(lights) = lights.as_ref() {
+                                match preview.set_world_terrain_sources(
                                     gpu,
                                     &mut mesh,
                                     &layers,
                                     mask_size,
-                                    (&source, far_source.as_ref(), Some(&lights)),
+                                    (&source, far_source.as_ref(), Some(lights)),
                                     paint_budget,
-                                )
-                            });
-                            match lit {
-                                Ok(()) => return Ok(()),
-                                Err(error) => {
-                                    issues.push(format!("World terrain light maps: {error:#}"))
+                                ) {
+                                    Ok(()) => return Ok(()),
+                                    Err(error) => issues.push(format!(
+                                        "World terrain upload with light maps: {error:#}"
+                                    )),
                                 }
                             }
                         }
@@ -923,6 +971,11 @@ impl OpenLot {
     /// Whether the installed world's distant light maps are resident for rendering.
     pub fn has_world_terrain_light_maps(&self) -> bool {
         self.terrain.has_world_terrain_light_maps()
+    }
+
+    /// Whether the installed world's distant normal maps are resident for rendering.
+    pub fn has_world_terrain_normal_maps(&self) -> bool {
+        self.terrain.has_world_terrain_normal_maps()
     }
 
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.

@@ -44,12 +44,21 @@ pub struct WorldTerrainLightMaps<'a> {
     pub origins: &'a [[u32; 2]],
 }
 
+/// Optional authored normal maps for the distant terrain chunks.
+pub struct WorldTerrainNormalMaps<'a> {
+    /// Linear RGBA8 mip chains. Alpha and green encode the normal's two horizontal components.
+    pub normals: &'a [Vec<PreparedTexture>],
+    /// Native chunk origin in world X/Z for each normal map.
+    pub origins: &'a [[u32; 2]],
+}
+
 pub(super) struct WorldTerrainGpu {
     pub(super) colors: TextureView,
     pub(super) masks: TextureView,
     pub(super) params: Buffer,
     pub(super) far_colors: TextureView,
     pub(super) light_maps: TextureView,
+    pub(super) normal_maps: TextureView,
     pub(super) lod: Option<WorldTerrainLod>,
 }
 
@@ -74,6 +83,7 @@ struct Parameters {
     far_layers: [u32; MAX_CHUNKS],
     light_layers: [u32; MAX_CHUNKS],
     light_params: [f32; 4],
+    normal_layers: [u32; MAX_CHUNKS],
 }
 
 impl Parameters {
@@ -170,6 +180,7 @@ struct WorldUploadPlan {
     parameters: Parameters,
     far_colors: ColorArrayPlan,
     light_maps: ColorArrayPlan,
+    normal_maps: ColorArrayPlan,
 }
 
 fn plan_world(
@@ -177,6 +188,7 @@ fn plan_world(
     source: Option<&WorldTerrainPaint<'_>>,
     far: Option<&WorldTerrainPaint<'_>>,
     lights: Option<&WorldTerrainLightMaps<'_>>,
+    normals: Option<&WorldTerrainNormalMaps<'_>>,
     budget: usize,
 ) -> Result<WorldUploadPlan> {
     ensure!(
@@ -210,11 +222,31 @@ fn plan_world(
         }
         plan.far_colors = far_plan.colors;
     }
+    let distant_source = source.filter(|_| far.is_some() || plan.mask_side == 1);
     if let Some(lights) = lights {
-        let source = source
-            .filter(|_| far.is_some() || plan.mask_side == 1)
-            .context("world terrain light maps require distant terrain")?;
+        let source = distant_source.context("world terrain light maps require distant terrain")?;
         plan.light_maps = plan_light_maps(limits, lights, source.chunks, &mut plan.parameters)?;
+    }
+    if let Some(normals) = normals {
+        let source = distant_source.context("world terrain normal maps require distant terrain")?;
+        let maps = plan_mapped_layers(
+            limits,
+            normals.normals,
+            normals.origins,
+            source.chunks,
+            &mut plan.parameters.normal_layers,
+            "normal map",
+        )?;
+        let composites = if far.is_some() {
+            &plan.far_colors
+        } else {
+            &plan.colors
+        };
+        ensure!(
+            maps.size == composites.size,
+            "world terrain normal maps must match the distant composite dimensions"
+        );
+        plan.normal_maps = maps;
     }
     let bytes_per_mask = if plan.mask_side == MASK_SIDE {
         MASK_BYTES
@@ -226,6 +258,7 @@ fn plan_world(
         .and_then(|bytes| bytes.checked_add(plan.colors.bytes))
         .and_then(|bytes| bytes.checked_add(plan.far_colors.bytes))
         .and_then(|bytes| bytes.checked_add(plan.light_maps.bytes))
+        .and_then(|bytes| bytes.checked_add(plan.normal_maps.bytes))
         .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
         .context("world terrain size overflow")?;
     ensure!(
@@ -245,24 +278,40 @@ fn plan_light_maps(
         lights.radius.is_finite() && lights.radius > 0.,
         "invalid world terrain light map radius"
     );
+    let maps = plan_mapped_layers(
+        limits,
+        lights.colors,
+        lights.origins,
+        chunks,
+        &mut parameters.light_layers,
+        "light map",
+    )?;
+    parameters.light_params[0] = lights.radius;
+    Ok(maps)
+}
+
+fn plan_mapped_layers(
+    limits: &Limits,
+    images: &[Vec<PreparedTexture>],
+    origins: &[[u32; 2]],
+    chunks: &[WorldTerrainChunk<'_>],
+    layers: &mut [u32; MAX_CHUNKS],
+    kind: &str,
+) -> Result<ColorArrayPlan> {
     ensure!(
-        lights.colors.len() == lights.origins.len() && lights.origins.len() <= chunks.len(),
-        "world terrain light maps and chunk origins differ"
+        images.len() == origins.len() && origins.len() <= chunks.len(),
+        "world terrain {kind} count and chunk origins differ"
     );
-    let maps = plan_colors(limits, lights.colors.iter().map(Vec::as_slice), false)?;
-    for (layer, origin) in (0..maps.layer_count).zip(lights.origins) {
+    let maps = plan_colors(limits, images.iter().map(Vec::as_slice), false)?;
+    for (layer, origin) in (0..maps.layer_count).zip(origins) {
         let chunk = chunks
             .iter()
             .position(|chunk| chunk.origin == *origin)
-            .context("world terrain light map has no matching chunk origin")?;
-        let slot = &mut parameters.light_layers[chunk];
-        ensure!(
-            *slot == u32::MAX,
-            "duplicate world terrain light map origin"
-        );
+            .with_context(|| format!("world terrain {kind} has no matching chunk origin"))?;
+        let slot = &mut layers[chunk];
+        ensure!(*slot == u32::MAX, "duplicate world terrain {kind} origin");
         *slot = layer;
     }
-    parameters.light_params[0] = lights.radius;
     Ok(maps)
 }
 
@@ -279,10 +328,12 @@ fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Resul
             parameters: Parameters {
                 far_layers: [u32::MAX; MAX_CHUNKS],
                 light_layers: [u32::MAX; MAX_CHUNKS],
+                normal_layers: [u32::MAX; MAX_CHUNKS],
                 ..Parameters::zeroed()
             },
             far_colors: ColorArrayPlan::dummy(),
             light_maps: ColorArrayPlan::dummy(),
+            normal_maps: ColorArrayPlan::dummy(),
         });
     };
     ensure!(
@@ -323,6 +374,7 @@ fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Resul
         far_layers: [u32::MAX; MAX_CHUNKS],
         light_layers: [u32::MAX; MAX_CHUNKS],
         light_params: [0.; 4],
+        normal_layers: [u32::MAX; MAX_CHUNKS],
     };
     let mut mask_count = 0;
     for (index, (chunk, record)) in source.chunks.iter().zip(&mut parameters.chunks).enumerate() {
@@ -377,6 +429,7 @@ fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Resul
         parameters,
         far_colors: ColorArrayPlan::dummy(),
         light_maps: ColorArrayPlan::dummy(),
+        normal_maps: ColorArrayPlan::dummy(),
     })
 }
 
@@ -499,9 +552,10 @@ pub(super) fn upload(
     source: Option<&WorldTerrainPaint<'_>>,
     far: Option<&WorldTerrainPaint<'_>>,
     lights: Option<&WorldTerrainLightMaps<'_>>,
+    normals: Option<&WorldTerrainNormalMaps<'_>>,
     budget: usize,
 ) -> Result<WorldTerrainGpu> {
-    let plan = plan_world(&device.limits(), source, far, lights, budget)?;
+    let plan = plan_world(&device.limits(), source, far, lights, normals, budget)?;
     let colors = upload_colors(
         device,
         queue,
@@ -525,6 +579,16 @@ pub(super) fn upload(
             .into_iter()
             .flat_map(|lights| lights.colors.iter().map(Vec::as_slice)),
         "World terrain light maps",
+        TextureFormat::Rgba8Unorm,
+    );
+    let normal_maps = upload_rgba_array(
+        device,
+        queue,
+        &plan.normal_maps,
+        normals
+            .into_iter()
+            .flat_map(|normals| normals.normals.iter().map(Vec::as_slice)),
+        "World terrain normal maps",
         TextureFormat::Rgba8Unorm,
     );
     let mask_size = [plan.mask_side; 2];
@@ -558,6 +622,7 @@ pub(super) fn upload(
         params,
         far_colors,
         light_maps,
+        normal_maps,
         lod,
     })
 }
@@ -569,17 +634,19 @@ mod tests {
     #[test]
     fn reserves_inactive_bindings_and_the_fixed_shader_parameter_layout() -> Result<()> {
         let limits = Limits::default();
-        assert_eq!(PARAMETER_BYTES, 272);
+        assert_eq!(PARAMETER_BYTES, 288);
         assert_eq!(std::mem::offset_of!(Parameters, far_layers), 224);
         assert_eq!(std::mem::offset_of!(Parameters, light_layers), 240);
         assert_eq!(std::mem::offset_of!(Parameters, light_params), 256);
-        let plan = plan_world(&limits, None, None, None, 288)?;
+        assert_eq!(std::mem::offset_of!(Parameters, normal_layers), 272);
+        let plan = plan_world(&limits, None, None, None, None, 308)?;
         assert_eq!(plan.colors.size, [1, 1]);
         assert_eq!(plan.mask_count, 1);
         assert_eq!(plan.parameters.shape[3], 0.);
         assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
         assert_eq!(plan.parameters.light_layers, [u32::MAX; MAX_CHUNKS]);
-        assert!(plan_world(&limits, None, None, None, 287).is_err());
+        assert_eq!(plan.parameters.normal_layers, [u32::MAX; MAX_CHUNKS]);
+        assert!(plan_world(&limits, None, None, None, None, 307).is_err());
         Ok(())
     }
 
@@ -611,8 +678,8 @@ mod tests {
             max_texture_dimension_2d: 4,
             ..Limits::default()
         };
-        let budget = PARAMETER_BYTES + 64 + 12;
-        let plan = plan_world(&limits, Some(&source), None, None, budget)?;
+        let budget = PARAMETER_BYTES + 64 + 16;
+        let plan = plan_world(&limits, Some(&source), None, None, None, budget)?;
         assert_eq!((plan.mask_side, plan.mask_count), (1, 1));
         assert_eq!(plan.parameters.shape[3], 1.);
         assert_eq!(
@@ -620,7 +687,7 @@ mod tests {
             [[256, 512, 0, 0], [1, 0, 0, 0], [0; 4]]
         );
         assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
-        assert!(plan_world(&limits, Some(&source), None, None, budget - 1).is_err());
+        assert!(plan_world(&limits, Some(&source), None, None, None, budget - 1).is_err());
         let invalid_chunks = [WorldTerrainChunk {
             origin: [256, 512],
             layers: &[0, 1],
@@ -630,7 +697,7 @@ mod tests {
             chunks: &invalid_chunks,
             ..source
         };
-        assert!(plan_world(&limits, Some(&invalid), None, None, budget).is_err());
+        assert!(plan_world(&limits, Some(&invalid), None, None, None, budget).is_err());
         Ok(())
     }
 
@@ -659,8 +726,8 @@ mod tests {
             chunks: &chunks,
         };
         let limits = Limits::default();
-        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES + 8;
-        let plan = plan_world(&limits, Some(&source), None, None, budget)?;
+        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES + 12;
+        let plan = plan_world(&limits, Some(&source), None, None, None, budget)?;
         assert_eq!(plan.mask_count, 3);
         assert_eq!(plan.parameters.transform, [10., 20., 1., 0.]);
         assert_eq!(plan.parameters.shape, [0., 1., 0.5, 2.]);
@@ -669,7 +736,7 @@ mod tests {
             [[0, 256, 5, 0], [2, 1, 4, 3], [0, 0, 0, 0]]
         );
         assert_eq!(plan.parameters.chunks[1][0], [256, 256, 1, 2]);
-        assert!(plan_world(&limits, Some(&source), None, None, budget - 1).is_err());
+        assert!(plan_world(&limits, Some(&source), None, None, None, budget - 1).is_err());
 
         let invalid_chunks = [WorldTerrainChunk {
             origin: [256, 256],
@@ -680,7 +747,7 @@ mod tests {
             chunks: &invalid_chunks,
             ..source
         };
-        assert!(plan_world(&limits, Some(&invalid_indices), None, None, budget).is_err());
+        assert!(plan_world(&limits, Some(&invalid_indices), None, None, None, budget).is_err());
         Ok(())
     }
 
@@ -746,8 +813,15 @@ mod tests {
             }]],
             origins: &[[256, 0]],
         };
-        let budget = PARAMETER_BYTES + 4 + 64 + 2 * MASK_BYTES + 16;
-        let plan = plan_world(&limits, Some(&near), Some(&far), Some(&light_maps), budget)?;
+        let budget = PARAMETER_BYTES + 4 + 64 + 2 * MASK_BYTES + 16 + 4;
+        let plan = plan_world(
+            &limits,
+            Some(&near),
+            Some(&far),
+            Some(&light_maps),
+            None,
+            budget,
+        )?;
         assert_eq!(plan.colors.size, [1, 1]);
         assert_eq!(plan.far_colors.size, [4, 2]);
         assert_eq!(plan.parameters.far_layers, [1, 0, u32::MAX, u32::MAX]);
@@ -763,15 +837,59 @@ mod tests {
             Some(&near),
             Some(&far),
             Some(&light_maps),
+            None,
             budget - 1
         )
         .is_err());
-        assert!(plan_world(&limits, Some(&near), None, Some(&light_maps), budget).is_err());
-        let standalone = plan_world(&limits, Some(&far), None, Some(&light_maps), budget)?;
+        assert!(plan_world(&limits, Some(&near), None, Some(&light_maps), None, budget).is_err());
+        let standalone = plan_world(&limits, Some(&far), None, Some(&light_maps), None, budget)?;
         assert_eq!(
             standalone.parameters.light_layers,
             [0, u32::MAX, u32::MAX, u32::MAX]
         );
+
+        let normal_chain = [vec![
+            PreparedTexture {
+                size: [4, 2],
+                row_pitch: 16,
+                layout: PixelLayout::Rgba8,
+                data: vec![0; 32],
+            },
+            PreparedTexture {
+                size: [2, 1],
+                row_pitch: 8,
+                layout: PixelLayout::Rgba8,
+                data: vec![0; 8],
+            },
+        ]];
+        let normals = WorldTerrainNormalMaps {
+            normals: &normal_chain,
+            origins: &[[0, 0]],
+        };
+        let budget_with_normals = budget - 4 + 40;
+        let plan_with_normals = |normals, budget| {
+            plan_world(
+                &limits,
+                Some(&near),
+                Some(&far),
+                Some(&light_maps),
+                Some(normals),
+                budget,
+            )
+        };
+        let mapped = plan_with_normals(&normals, budget_with_normals)?;
+        let mapped_near = mapped.parameters.with_near_chunks(0b01);
+        assert_eq!(mapped_near.normal_layers, [0, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mapped.far_colors.mip_count, 1);
+        assert_eq!(mapped.normal_maps.mip_count, 2);
+        assert_eq!(mapped.normal_maps.bytes, 40);
+        assert!(plan_with_normals(&normals, budget_with_normals - 1).is_err());
+        let wrong_shape = WorldTerrainNormalMaps {
+            normals: &near_colors,
+            ..normals
+        };
+        assert!(plan_with_normals(&wrong_shape, budget_with_normals).is_err());
+
         let far = {
             let origin = far_chunks[0].origin;
             far_chunks[1].origin = origin;
@@ -781,7 +899,7 @@ mod tests {
                 ..near
             }
         };
-        let error = plan_world(&limits, Some(&near), Some(&far), None, budget)
+        let error = plan_world(&limits, Some(&near), Some(&far), None, None, budget)
             .err()
             .context("expected duplicate chunk origin to be rejected")?;
         assert_eq!(error.to_string(), "duplicate world terrain chunk origin");

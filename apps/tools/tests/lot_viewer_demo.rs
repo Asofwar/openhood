@@ -83,6 +83,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         )?;
         assert!(low_budget.uses_live_world_terrain_paint());
         assert!(low_budget.has_world_terrain_light_maps());
+        assert!(low_budget.has_world_terrain_normal_maps());
         let camera = low_budget.start.view(target.size)?;
         let (status, _) = low_budget.draw(
             (&device, &queue),
@@ -121,6 +122,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(lot.uses_live_terrain_paint());
     assert!(lot.uses_live_world_terrain_paint());
     assert!(lot.has_world_terrain_light_maps());
+    assert!(lot.has_world_terrain_normal_maps());
     let noon_direction = lot.configure_clear_noon_lighting()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");

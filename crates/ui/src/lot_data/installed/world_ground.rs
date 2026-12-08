@@ -75,6 +75,14 @@ pub struct CameraLightMaps {
     pub origins: Vec<[u32; 2]>,
 }
 
+/// Authored distant terrain normal tiles from the selected world.
+pub struct CameraNormalMaps {
+    /// Largest-first linear RGBA8 mips carrying world X and Z in alpha and green.
+    pub colors: Vec<Vec<PreparedTexture>>,
+    /// Minimum world X/Z corner of each tile, in color array order.
+    pub origins: Vec<[u32; 2]>,
+}
+
 /// One diffuse texture and coverage plane from a world's terrain paint.
 pub struct GroundLayer {
     /// Layer ordinal in the world texture table.
@@ -365,6 +373,50 @@ pub fn camera_light_maps(
         "invalid world terrain light map height range"
     );
 
+    let WorldMapTiles { colors, origins } =
+        read_bc3_world_tiles(&package, chunks, size, 0x0007_0000, 4, budget)?;
+    Ok(CameraLightMaps {
+        radius: height_range as f32 * 0.5,
+        colors,
+        origins,
+    })
+}
+
+/// Loads the installed normal map chains for the supplied composite chunks in source order.
+pub fn camera_normal_maps(
+    ground: &WorldGround,
+    composites: &[CameraPaintChunk],
+    budget: usize,
+) -> Result<CameraNormalMaps> {
+    ensure!(
+        (1..=CAMERA_CHUNKS).contains(&composites.len())
+            && composites
+                .iter()
+                .all(|chunk| chunk.layers.len() == 1 && chunk.masks.is_empty()),
+        "expected one to four composite world terrain normal map chunks"
+    );
+    let package =
+        Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
+    let table = super::resource(&package, key(world_ground::TEXTURES))?;
+    let size = world_ground::parse_layer_table(&table)?.size;
+    let WorldMapTiles { colors, origins } =
+        read_bc3_world_tiles(&package, composites, size, 1, 9, budget)?;
+    Ok(CameraNormalMaps { colors, origins })
+}
+
+struct WorldMapTiles {
+    colors: Vec<Vec<PreparedTexture>>,
+    origins: Vec<[u32; 2]>,
+}
+
+fn read_bc3_world_tiles(
+    package: &Package,
+    chunks: &[CameraPaintChunk],
+    size: [u32; 2],
+    instance_high: u32,
+    levels: usize,
+    budget: usize,
+) -> Result<WorldMapTiles> {
     let mut remaining = budget;
     let mut origins = Vec::with_capacity(chunks.len());
     let mut colors = Vec::with_capacity(chunks.len());
@@ -376,25 +428,23 @@ pub fn camera_light_maps(
                     && coord / CHUNK <= u32::from(u8::MAX)
                     && coord.checked_add(CHUNK).is_some_and(|end| end <= side)
             }) && !origins.contains(&origin),
-            "invalid or duplicate world terrain light map chunk {origin:?}"
+            "invalid or duplicate world terrain map chunk {origin:?}"
         );
         let [x, z] = origin.map(|coord| coord / CHUNK);
-        let key = world_tile_key(7, x, z);
-        let bytes = super::resource(&package, key)?;
-        let image = texture::parse(&bytes)
-            .with_context(|| format!("read world terrain light map {key}"))?;
+        let key = world_tile_key(instance_high, x, z);
+        let bytes = super::resource(package, key)?;
+        let image =
+            texture::parse(&bytes).with_context(|| format!("read world terrain map {key}"))?;
         ensure!(
-            image.format() == texture::Format::Bc3 && image.mips().len() == 4,
-            "expected a BC3 world terrain light map with four authored mips ({key})"
+            image.format() == texture::Format::Bc3
+                && image.mips().len() == levels
+                && image.mips()[0].dimensions() == (CHUNK, CHUNK),
+            "expected a {CHUNK} × {CHUNK} BC3 world terrain map with {levels} authored mips ({key})"
         );
         colors.push(prepare_world_tile(&bytes, key, &mut remaining)?);
         origins.push(origin);
     }
-    Ok(CameraLightMaps {
-        radius: height_range as f32 * 0.5,
-        colors,
-        origins,
-    })
+    Ok(WorldMapTiles { colors, origins })
 }
 
 fn prepare_world_tile(
@@ -759,14 +809,14 @@ pub fn baked_color(
 }
 
 fn baked_color_key(chunk_x: u32, chunk_z: u32) -> Tgi {
-    world_tile_key(2, chunk_x, chunk_z)
+    world_tile_key(0x0002_0000, chunk_x, chunk_z)
 }
 
-fn world_tile_key(prefix: u16, chunk_x: u32, chunk_z: u32) -> Tgi {
+fn world_tile_key(instance_high: u32, chunk_x: u32, chunk_z: u32) -> Tgi {
     Tgi {
         type_id: types::DDS,
         group: 1,
-        instance: (u64::from(prefix) << 48)
+        instance: (u64::from(instance_high) << 32)
             | (u64::from(chunk_z) << 24)
             | (u64::from(chunk_x) << 8),
     }
@@ -947,6 +997,35 @@ mod tests {
         let error = camera_light_maps(&ground, &composite.chunks, budget - 1)
             .err()
             .context("light maps exceeded their budget")?;
+        assert!(format!("{error:#}").contains("budget"));
+
+        let normal_budget = 699_048;
+        let normal_maps = camera_normal_maps(&ground, &composite.chunks, normal_budget)?;
+        assert_eq!(normal_maps.origins, light_maps.origins);
+        assert_eq!(normal_maps.colors.len(), 2);
+        let normal_instances = [0x0000_0001_0400_0400, 0x0000_0001_0300_0400];
+        for (mips, instance) in normal_maps.colors.iter().zip(normal_instances) {
+            let source = super::super::resource(
+                &package,
+                Tgi {
+                    type_id: types::DDS,
+                    group: 1,
+                    instance,
+                },
+            )?;
+            let image = texture::parse(&source)?;
+            assert_eq!(image.format(), texture::Format::Bc3);
+            assert_eq!(mips.len(), 9);
+            for (level, mip) in mips.iter().enumerate() {
+                let side = CHUNK >> level;
+                assert_eq!(mip.size, [side; 2]);
+                assert_eq!(mip.row_pitch, side * 4);
+                assert_eq!(mip.data, image.to_rgba8(level)?);
+            }
+        }
+        let error = camera_normal_maps(&ground, &composite.chunks, normal_budget - 1)
+            .err()
+            .context("normal maps exceeded their budget")?;
         assert!(format!("{error:#}").contains("budget"));
 
         let size = [160, 240];
