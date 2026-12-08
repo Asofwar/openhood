@@ -91,6 +91,7 @@ impl RoomMembership {
             .map(|level| (level.id, level.elevation))
             .collect();
         for object in &mut spec.objects {
+            object.room = None;
             let Some(&floor) = levels.get(&object.level) else {
                 continue;
             };

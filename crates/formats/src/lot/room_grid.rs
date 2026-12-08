@@ -38,7 +38,7 @@ pub fn parse(bytes: &[u8]) -> Result<RoomGrid<'_>, Error> {
     })
 }
 
-/// Reads the version-nine Room Index with the revision-one list layout.
+/// Returns the second label list from the version-nine Room Index in stored order.
 pub fn parse_index(bytes: &[u8]) -> Result<Vec<u16>, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
@@ -48,17 +48,8 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<u16>, Error> {
             version: u32::from(version),
         });
     }
-    let revision = u16::from_le_bytes(reader.array()?);
-    if revision != 1 {
-        return Err(Error::Version {
-            kind: "lot room index revision",
-            version: u32::from(revision),
-        });
-    }
-    if reader.word()? != 0 {
-        return Err(Error::Invalid("lot room index header"));
-    }
-    let mut labels = table(&mut reader, 2, "lot room index label count")?;
+    table(&mut reader, 2, "lot room index first list count")?;
+    let mut labels = table(&mut reader, 2, "lot room index second list count")?;
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("lot room index trailing bytes"));
     }
@@ -106,8 +97,20 @@ mod tests {
         let mut wrong_version = bytes;
         wrong_version[0] = 8;
         assert!(parse_index(&wrong_version).is_err());
-        let mut wrong_revision = bytes;
-        wrong_revision[2] = 2;
-        assert!(parse_index(&wrong_revision).is_err());
+    }
+
+    #[test]
+    fn reads_the_second_list_after_multiple_first_list_entries() {
+        let bytes = [9, 0, 2, 0, 0, 0, 0, 0, 9, 0, 2, 0, 0, 0, 4, 0, 3, 0];
+        assert_eq!(parse_index(&bytes).unwrap(), [4, 3]);
+        for end in 0..bytes.len() {
+            assert!(parse_index(&bytes[..end]).is_err());
+        }
+
+        for offset in [2, 10] {
+            let mut oversized = bytes;
+            oversized[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(parse_index(&oversized).is_err());
+        }
     }
 }

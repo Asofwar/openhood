@@ -107,6 +107,18 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let indices = roof_mesh.parts[roof_part].clone();
     assert_eq!(indices.len(), 12);
     let world = Package::open(&world)?;
+    let room_indices: Vec<_> = world
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry.tgi.type_id == oh_formats::types::ROOM_INDEX
+                && entry.tgi.group == oh_formats::lot::room_grid::INDEX_GROUP
+        })
+        .collect();
+    assert_eq!(room_indices.len(), 92);
+    for entry in room_indices {
+        oh_formats::lot::room_grid::parse_index(&world.read(entry)?)?;
+    }
     assert!(spec.materials.iter().any(|material| {
         material.texture.is_some_and(|texture| {
             texture.0.type_id == oh_formats::types::DDS
