@@ -23,6 +23,7 @@ glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
 oh-anim = { path = "../../crates/anim" }
 oh-assets = { path = "../../crates/assets" }
+oh-audio = { path = "../../crates/audio" }
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }

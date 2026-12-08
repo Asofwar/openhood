@@ -28,6 +28,10 @@ use oh_ui::viewer;
 use super::{character, ensure_viewport, paint_viewport};
 use demo::actions::{self, ACTOR, REST, WATER};
 
+#[path = "lot_audio.rs"]
+mod lot_audio;
+use lot_audio::LotAudio;
+
 type OpenRequest = (u64, String);
 type OpenResult = (u64, Result<OpenLot>);
 
@@ -73,6 +77,7 @@ pub(super) struct LotApp {
     walker: Option<WalkDemo>,
     follow_walker: bool,
     autonomy: bool,
+    volume: f32,
 }
 
 struct WalkDemo {
@@ -84,6 +89,7 @@ struct WalkDemo {
     last_frame: f64,
     last_result: Option<Event>,
     decision: Option<Decision>,
+    audio: LotAudio,
 }
 
 impl WalkDemo {
@@ -112,6 +118,7 @@ impl WalkDemo {
             last_frame: now,
             last_result: None,
             decision: None,
+            audio: LotAudio::new(),
         };
         demo.update(gpu, now)?;
         lot.set_character(mesh);
@@ -133,6 +140,7 @@ impl WalkDemo {
         self.last_frame = now;
         self.scene
             .advance(&self.nav, elapsed, oh_script::evaluate)?;
+        self.audio.publish(self.scene.take_audio_events());
         for event in self.scene.take_need_events() {
             if let NeedEventKind::Decision(decision) = event.kind {
                 self.decision = Some(decision);
@@ -218,6 +226,7 @@ impl LotApp {
             walker: None,
             follow_walker: true,
             autonomy: false,
+            volume: 0.65,
         };
         app.request();
         Ok(app)
@@ -425,6 +434,10 @@ impl LotApp {
             }
         }
         if let Some(walk) = &mut self.walker {
+            if !walk.audio.available() {
+                ui.label("Audio output unavailable");
+            }
+            ui.add(egui::Slider::new(&mut self.volume, 0. ..=1.).text("Volume"));
             if autonomy_changed {
                 if let Err(error) = walk.scene.set_autonomy(ACTOR, self.autonomy) {
                     self.open_error = Some(format!("{error:#}"));
@@ -517,6 +530,7 @@ impl LotApp {
         );
         camera_input(ui, &response, camera);
         if let Some(walk) = &mut self.walker {
+            walk.audio.volume(self.volume);
             match walk.update(
                 (&self.gpu.device, &self.gpu.queue),
                 ui.input(|input| input.time),
@@ -535,6 +549,7 @@ impl LotApp {
                         self.options.view = BuildingView::Cutaway(actor.current().level);
                         self.options.roofs = RoofVisibility::Hidden;
                     }
+                    walk.audio.listener(camera);
                 }
                 Err(error) => {
                     viewer::viewport_message(ui, &format!("{error:#}"), false);

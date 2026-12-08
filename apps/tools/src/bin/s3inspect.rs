@@ -13,6 +13,8 @@ use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::{stbl, texture, types};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "s3inspect/audio_formats.rs"]
+mod audio_formats;
 #[path = "s3inspect/cas_parts.rs"]
 mod cas_parts;
 #[path = "s3inspect/cas_presets.rs"]
@@ -153,6 +155,14 @@ enum Command {
         #[arg(long)]
         user_dir: Option<PathBuf>,
     },
+    /// Inventory public audio headers without exporting or decoding sound.
+    AudioFormats {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -244,6 +254,10 @@ fn main() -> Result<()> {
         Command::MotionFormats { game_dir, user_dir } => {
             let vfs = open_vfs(game_dir, user_dir.as_deref(), None)?;
             motion_formats::run(&vfs, &mut output)
+        }
+        Command::AudioFormats { game_dir, user_dir } => {
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), None)?;
+            audio_formats::run(&vfs, &mut output)
         }
         Command::Texture {
             game_dir,

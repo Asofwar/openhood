@@ -9,6 +9,8 @@ use oh_render::{
 };
 use oh_world::lot::{LotSpec, MaterialSpec};
 
+/// Bridge between fixed-tick simulation events and the audio mixer.
+pub mod audio;
 /// Procedurally authored demonstration lot and resources.
 pub mod demo;
 /// Shared loading, visibility and instanced drawing for lot objects.

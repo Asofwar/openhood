@@ -32,6 +32,23 @@ pub enum Cue {
     Watering,
 }
 
+/// Spatial audio requests emitted by the fixed-step simulation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioEvent {
+    pub tick: u64,
+    pub actor: u32,
+    pub source: [f32; 3],
+    pub kind: AudioEventKind,
+}
+
+/// Cue, foot contact or cancellation of a single interaction's sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioEventKind {
+    Step,
+    Interaction { cue: Cue, ticket: Ticket },
+    Stop(Ticket),
+}
+
 /// Authored definition of an interaction and its presentation.
 #[derive(Clone, Copy)]
 pub struct Action {
@@ -129,6 +146,7 @@ struct World {
     reservations: BTreeMap<u32, (u32, Ticket)>,
     events: Vec<Event>,
     need_events: Vec<NeedEvent>,
+    audio_events: VecDeque<AudioEvent>,
     tick: u64,
 }
 
@@ -164,6 +182,7 @@ impl InteractionScene {
                 reservations: BTreeMap::new(),
                 events: Vec::new(),
                 need_events: Vec::new(),
+                audio_events: VecDeque::new(),
                 tick: 0,
             },
             clock: TickClock::default(),
@@ -389,6 +408,11 @@ impl InteractionScene {
         std::mem::take(&mut self.world.events)
     }
 
+    /// Drains pending audio events in tick order.
+    pub fn take_audio_events(&mut self) -> impl Iterator<Item = AudioEvent> + '_ {
+        self.world.audio_events.drain(..)
+    }
+
     /// Indicates that movement, animation or queued work still needs ticks.
     pub fn needs_ticks(&self) -> bool {
         self.actors.values().any(|actor| {
@@ -442,6 +466,7 @@ impl InteractionScene {
             let before = self.world.events.len();
             consider_needs(&mut self.world, &mut self.next_ticket, nav, id, actor)?;
             tick_actor(&mut self.world, nav, id, actor, &mut script)?;
+            record_audio(&mut self.world, id, actor, before);
             if let Some(runtime) = actor.needs.as_mut() {
                 for event in &self.world.events[before..] {
                     if let EventKind::Finished(outcome) = event.kind {
@@ -469,6 +494,40 @@ impl InteractionScene {
             }
         }
         Ok(())
+    }
+}
+
+fn record_audio(world: &mut World, id: u32, actor: &Actor, since: usize) {
+    let sample = actor.walker.current();
+    let queue = &mut world.audio_events;
+    let mut push = |kind, source| {
+        if queue.len() == 256 {
+            queue.pop_front();
+        }
+        queue.push_back(AudioEvent {
+            tick: world.tick,
+            actor: id,
+            source,
+            kind,
+        });
+    };
+    for (fall, foot) in sample.footfalls.into_iter().zip(sample.feet) {
+        if fall {
+            push(AudioEventKind::Step, foot.sole.to_array());
+        }
+    }
+    for event in &world.events[since..] {
+        let kind = match event.kind {
+            EventKind::Sound(cue) => AudioEventKind::Interaction {
+                cue,
+                ticket: event.ticket,
+            },
+            EventKind::Finished(outcome) if outcome != Outcome::Completed => {
+                AudioEventKind::Stop(event.ticket)
+            }
+            _ => continue,
+        };
+        push(kind, sample.position.to_array());
     }
 }
 

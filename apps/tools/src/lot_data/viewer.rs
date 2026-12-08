@@ -68,6 +68,11 @@ impl LotCamera {
         )
     }
 
+    /// World direction toward the right edge of the view.
+    pub fn right(&self) -> Vec3 {
+        self.direction().cross(Vec3::Y).normalize_or_zero()
+    }
+
     fn direction(self) -> Vec3 {
         Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
