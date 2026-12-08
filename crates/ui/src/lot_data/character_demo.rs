@@ -46,25 +46,31 @@ impl CourtyardSession {
 
     /// Extracts an interpolated presentation snapshot from the fixed-step simulation.
     pub fn capture(&self) -> Result<CharacterFrame> {
-        let actor = self
-            .interactions
-            .walker(ACTOR)
-            .context("Courtyard actor missing")?;
-        let frame = self.interactions.frame(ACTOR)?;
-        let model = Mat4::from_translation(frame.position) * Mat4::from_rotation_y(frame.yaw);
-        Ok(CharacterFrame {
-            id: ACTOR,
-            tick: self.interactions.tick_index(),
-            level: actor.current().level,
-            position: frame.position.to_array(),
-            palette: frame
-                .pose
-                .skinning()
-                .iter()
-                .map(|matrix| (model * *matrix).to_cols_array())
-                .collect(),
-        })
+        capture_actor(&self.interactions, ACTOR, 1.)
     }
+}
+
+/// Extracts an interpolated render snapshot for an actor present on the lot.
+pub fn capture_actor(scene: &InteractionScene, id: u32, scale: f32) -> Result<CharacterFrame> {
+    let actor = scene.walker(id).context("Courtyard actor missing")?;
+    let frame = scene.frame(id)?;
+    let model = Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        glam::Quat::from_rotation_y(frame.yaw),
+        frame.position,
+    );
+    Ok(CharacterFrame {
+        id,
+        tick: scene.tick_index(),
+        level: actor.current().level,
+        position: frame.position.to_array(),
+        palette: frame
+            .pose
+            .skinning()
+            .iter()
+            .map(|matrix| (model * *matrix).to_cols_array())
+            .collect(),
+    })
 }
 
 /// Compact audio diagnostics that do not depend on an attached output device.

@@ -19,6 +19,8 @@ pub mod demo;
 pub mod household_demo;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
+/// Playback of authored lot sounds on the native audio endpoint.
+pub mod output;
 /// Structure geometry and camera-dependent cutaway for authored lots.
 pub mod structures;
 /// Scene loading and rendering shared by the viewer and its checks.

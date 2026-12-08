@@ -8,7 +8,24 @@ repository.workspace = true
 rust-version = "1.95"
 
 [dependencies]
+anyhow = "1"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 egui = "0.38"
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+oh-anim = { path = "../anim" }
+oh-assets = { path = "../assets" }
+oh-audio = { path = "../audio" }
+oh-dbpf = { path = "../dbpf" }
+oh-formats = { path = "../formats" }
+oh-render = { path = "../render" }
+oh-save = { path = "../save" }
+oh-script = { path = "../script" }
+oh-sim = { path = "../sim" }
+oh-vfs = { path = "../vfs" }
+oh-world = { path = "../world" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 
 [lints]
 workspace = true
