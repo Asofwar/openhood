@@ -63,10 +63,44 @@ struct Args {
     /// Replay the Courtyard character scenario and print diagnostics without opening a window.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs"])]
     verify_character: bool,
+    /// Simulate two days for the Courtyard household without opening a window.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "lot_assets"])]
+    trace_household: bool,
+    /// Read supported numerical settings from this local installation for the household trace.
+    #[arg(long, requires = "trace_household", value_name = "PATH")]
+    tuning_install: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_household {
+        use oh_formats::motive_tuning::KEY;
+        use oh_tools::lot_data::{demo::PRESET, household_demo::HouseholdSession};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(PRESET),
+            "the household trace requires demo:courtyard"
+        );
+        let vfs = args
+            .tuning_install
+            .as_deref()
+            .map(|path| {
+                let install = GameInstall::discover(path)?;
+                Vfs::new(install.sources().to_vec())
+            })
+            .transpose()?;
+        let mut session = HouseholdSession::new(vfs.as_ref())?;
+        let source = session.tuning;
+        println!("household={} tuning_key={KEY} status={:?} fields_applied={} energy_from_install={} engagement_from_install={}", session.household.id(), source.status, source.fields_applied, source.energy_from_install, source.engagement_from_install);
+        for day in session.run_days(2)? {
+            for member in day.members {
+                println!(
+                    "day={} actor={} rests={} waters={}",
+                    day.day, member.actor, member.rests, member.waters
+                );
+            }
+        }
+        return Ok(());
+    }
     if args.character_demo || args.verify_character {
         anyhow::ensure!(
             args.lot.as_deref() == Some(oh_tools::lot_data::demo::PRESET),

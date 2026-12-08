@@ -110,6 +110,25 @@ impl NeedsProfile {
         Ok(Self(profile))
     }
 
+    /// Applies host-provided initial needs in whole points, in the range zero through 100.
+    /// An absent override keeps the authored value for that need.
+    pub fn override_initial(&mut self, energy: Option<u8>, engagement: Option<u8>) -> Result<()> {
+        ensure!(
+            [energy, engagement]
+                .into_iter()
+                .flatten()
+                .all(|value| value <= 100),
+            "initial needs exceed 100 points"
+        );
+        if let Some(energy) = energy {
+            self.0.initial.energy = u32::from(energy);
+        }
+        if let Some(engagement) = engagement {
+            self.0.initial.engagement = u32::from(engagement);
+        }
+        Ok(())
+    }
+
     pub(crate) fn actions(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.actions.iter().map(|rule| rule.id)
     }

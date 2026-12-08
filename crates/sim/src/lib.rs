@@ -4,6 +4,8 @@
 
 /// Game calendar and ordered schedule events.
 pub mod clock;
+/// A playable family and command routing for its selected member.
+pub mod household;
 /// Fixed-tick interactions, queues and reservations.
 pub mod interactions;
 /// Fixed-step route following and foot placement.
