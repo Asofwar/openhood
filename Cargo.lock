@@ -2482,6 +2482,7 @@ dependencies = [
  "half",
  "oh-dbpf",
  "proptest",
+ "quick-xml",
  "thiserror 2.0.21",
 ]
 

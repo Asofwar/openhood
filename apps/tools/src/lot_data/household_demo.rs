@@ -1,0 +1,170 @@
+use anyhow::{Context, Result};
+use oh_formats::motive_tuning::{parse_motives, MotiveTuning, KEY};
+use oh_sim::{
+    clock::{CalendarEventKind, GameClock, GameSpeed},
+    household::Household,
+    interactions::{EventKind, Outcome},
+    locomotion::Walker,
+    navigation::{Location, Navigation},
+};
+use oh_vfs::Vfs;
+
+use super::demo::{self, actions};
+
+const MEMBERS: [u32; 2] = [actions::ACTOR, 2];
+
+/// Whether local settings were available to the household at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuningStatus {
+    Authored,
+    Missing,
+    Invalid,
+    Loaded,
+}
+
+/// Source and application statistics without resource payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TuningReport {
+    pub status: TuningStatus,
+    pub fields_applied: usize,
+    pub energy_from_install: bool,
+    pub engagement_from_install: bool,
+}
+
+/// Completed authored actions for one member in one game day.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberActions {
+    pub actor: u32,
+    pub rests: u32,
+    pub waters: u32,
+}
+
+/// Activity recorded between two consecutive day boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaySummary {
+    pub day: u64,
+    pub members: [MemberActions; 2],
+}
+
+/// The two-member authored household and a navigation graph for its lot.
+pub struct HouseholdSession {
+    pub household: Household,
+    pub tuning: TuningReport,
+    nav: Navigation,
+}
+
+impl HouseholdSession {
+    /// Creates the household once from a winning VFS resource, or authored defaults.
+    pub fn new(vfs: Option<&Vfs>) -> Result<Self> {
+        let lot = demo::courtyard();
+        let nav = demo::courtyard_navigation(&lot)?;
+        let mut scene = actions::scene(&lot, &nav)?;
+        scene.add_actor(
+            2,
+            Walker::courtyard(&nav, Location::new(1, [13., 15.]))?,
+            35,
+        )?;
+        let (status, energy, engagement) = load_initial(vfs);
+        for actor in MEMBERS {
+            let mut profile = actions::needs_profile()?;
+            profile.override_initial(energy, engagement)?;
+            scene.configure_needs(actor, profile, true)?;
+        }
+        scene.set_calendar(GameClock::new(0));
+        Ok(Self {
+            household: Household::new(1, MEMBERS, actions::ACTOR, scene)?,
+            tuning: TuningReport {
+                status,
+                energy_from_install: energy.is_some(),
+                engagement_from_install: engagement.is_some(),
+                fields_applied: 2
+                    * (usize::from(energy.is_some()) + usize::from(engagement.is_some())),
+            },
+            nav,
+        })
+    }
+
+    /// Advances exactly one simulation tick using the authored script evaluator.
+    pub fn tick(&mut self) -> Result<()> {
+        self.household
+            .scene_mut()
+            .tick(&self.nav, oh_script::evaluate)
+    }
+
+    /// Runs up to the requested number of day boundaries without wall-clock waits.
+    pub fn run_days(&mut self, days: u8) -> Result<Vec<DaySummary>> {
+        self.household
+            .scene_mut()
+            .calendar_mut()
+            .context("missing household calendar")?
+            .set_speed(GameSpeed::Fast);
+        let empty_counts = || {
+            MEMBERS.map(|actor| MemberActions {
+                actor,
+                ..MemberActions::default()
+            })
+        };
+        let mut summary = Vec::with_capacity(days.into());
+        let mut members = empty_counts();
+        while summary.len() < usize::from(days) {
+            self.tick()?;
+            let scene = self.household.scene_mut();
+            for event in scene.take_events() {
+                if event.kind != EventKind::Finished(Outcome::Completed) {
+                    continue;
+                }
+                if let Some(member) = members
+                    .iter_mut()
+                    .find(|member| member.actor == event.actor)
+                {
+                    match event.action {
+                        action if action == actions::REST.0 => member.rests += 1,
+                        action if action == actions::WATER.0 => member.waters += 1,
+                        _ => {}
+                    }
+                }
+            }
+            scene.take_need_events();
+            scene.take_audio_events().for_each(drop);
+            let clock = scene.calendar_mut().context("missing household calendar")?;
+            for event in clock.take_events() {
+                if event.kind == CalendarEventKind::DayStarted {
+                    summary.push(DaySummary {
+                        day: event.minute / oh_sim::clock::MINUTES_PER_DAY - 1,
+                        members: std::mem::replace(&mut members, empty_counts()),
+                    });
+                }
+            }
+        }
+        Ok(summary)
+    }
+}
+
+fn load_initial(vfs: Option<&Vfs>) -> (TuningStatus, Option<u8>, Option<u8>) {
+    let Some(vfs) = vfs else {
+        return (TuningStatus::Authored, None, None);
+    };
+    let Some(entry) = vfs.get(&KEY) else {
+        return (TuningStatus::Missing, None, None);
+    };
+    let Ok(bytes) = vfs.read(&entry) else {
+        return (TuningStatus::Invalid, None, None);
+    };
+    let Ok(motives) = parse_motives(&bytes) else {
+        return (TuningStatus::Invalid, None, None);
+    };
+    (
+        TuningStatus::Loaded,
+        motives.energy.and_then(initial_points),
+        motives.engagement.and_then(initial_points),
+    )
+}
+
+fn initial_points(motive: MotiveTuning) -> Option<u8> {
+    let [low, high] = [motive.initial_min?, motive.initial_max?];
+    if !(-100.0..=100.0).contains(&low) || !(-100.0..=100.0).contains(&high) || low > high {
+        return None;
+    }
+    // Map the midpoint of the imported range onto the authored 0–100 scale.
+    Some(((low + high + 200.) / 4.).round() as u8)
+}
