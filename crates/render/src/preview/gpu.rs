@@ -1,10 +1,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{ensure, Result};
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
-use super::{PixelLayout, PreparedMesh, PreparedTexture, Vertex};
+use super::{
+    view::{CameraView, Instance, FOV_Y},
+    PixelLayout, PreparedMesh, PreparedTexture, Vertex,
+};
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
@@ -12,6 +15,8 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
+    vertex_attr_array![3 => Float32x4, 4 => Float32x2];
 
 /// Orbit controls around a model's bounds.
 #[derive(Debug)]
@@ -49,18 +54,18 @@ impl OrbitCamera {
             self.pitch.sin(),
             self.yaw.cos() * self.pitch.cos(),
         );
-        let fov = 45f32.to_radians();
-        let half_angle = (fov * 0.5).min((aspect * (fov * 0.5).tan()).atan());
+        let half_angle = (FOV_Y * 0.5).min((aspect * (FOV_Y * 0.5).tan()).atan());
         let distance = radius * self.zoom / (half_angle.sin() * 0.9);
         (center + distance * direction, distance)
     }
 
-    fn matrix(&self, aspect: f32, center: Vec3, radius: f32) -> [[f32; 4]; 4] {
+    /// Frames the scene bounds and returns the camera used for drawing and culling.
+    pub fn view(&self, size: [u32; 2], center: [f32; 3], radius: f32) -> CameraView {
+        let aspect = size[0] as f32 / size[1] as f32;
+        let center = Vec3::from_array(center);
         let (eye, distance) = self.eye(aspect, center, radius);
         let far = distance + 2.0 * radius;
-        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
-        (Mat4::perspective_rh(45f32.to_radians(), aspect, 0.005 * radius, far) * view)
-            .to_cols_array_2d()
+        CameraView::perspective(eye, center, aspect, 0.005 * radius, far)
     }
 }
 
@@ -92,6 +97,43 @@ pub struct GpuMaterials {
     bindings: Arc<[BindGroup]>,
     _composed: Arc<[Arc<ComposedMaterial>]>,
     _terrain: Option<Arc<ComposedTexture>>,
+}
+
+/// One uploaded color image that can be shared across models or detail levels.
+pub struct GpuImage(BindGroup);
+
+/// Reusable vertex buffer for the instance transforms in one frame.
+pub struct InstanceBuffer {
+    buffer: Buffer,
+    capacity: usize,
+}
+
+impl InstanceBuffer {
+    /// Allocates room for up to the given number of instances.
+    pub fn new(device: &Device, capacity: usize) -> Result<Self> {
+        let size = (capacity.max(1) as u64)
+            .checked_mul(std::mem::size_of::<Instance>() as u64)
+            .filter(|&size| size <= device.limits().max_buffer_size)
+            .ok_or_else(|| anyhow::anyhow!("instance buffer exceeds the GPU limit"))?;
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("Lot instance transforms"),
+            size,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self { buffer, capacity })
+    }
+
+    /// Returns the number of bytes reserved by the buffer.
+    pub fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+}
+
+/// One mesh and a contiguous range of its transforms in the frame.
+pub struct InstanceBatch<'a> {
+    pub mesh: &'a GpuMesh,
+    pub instances: std::ops::Range<u32>,
 }
 
 /// Color and depth attachments for the model viewport.
@@ -130,11 +172,13 @@ pub struct PreviewRenderer {
     material_layout: BindGroupLayout,
     sampler: Sampler,
     neutral: BindGroup,
+    identity: Buffer,
 }
 
 enum Draw<'a> {
-    Wire,
-    Solid(Option<&'a [usize]>),
+    Wire(&'a GpuMesh),
+    Solid(&'a GpuMesh, Option<&'a [usize]>),
+    Instances(&'a InstanceBuffer, &'a [InstanceBatch<'a>]),
 }
 
 impl PreviewRenderer {
@@ -231,6 +275,11 @@ impl PreviewRenderer {
             PrimitiveTopology::LineList,
             "wire",
         );
+        let identity = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Preview identity transform"),
+            contents: bytemuck::bytes_of(&Instance::IDENTITY),
+            usage: BufferUsages::VERTEX,
+        });
         Self {
             filled,
             wire,
@@ -239,6 +288,7 @@ impl PreviewRenderer {
             material_layout,
             sampler,
             neutral,
+            identity,
         }
     }
 
@@ -254,6 +304,26 @@ impl PreviewRenderer {
                 .iter()
                 .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
                 .collect(),
+            _composed: Arc::from([]),
+            _terrain: None,
+        }
+    }
+
+    /// Uploads one sRGB image through the common BC or RGBA path.
+    pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
+        GpuImage(material(
+            device,
+            queue,
+            &self.material_layout,
+            &self.sampler,
+            data,
+        ))
+    }
+
+    /// Creates indexed material slots from already uploaded color images.
+    pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
+        GpuMaterials {
+            bindings: images.into_iter().map(|image| image.0.clone()).collect(),
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -376,8 +446,13 @@ impl PreviewRenderer {
         camera: &OrbitCamera,
         wire: bool,
     ) {
-        let draw = if wire { Draw::Wire } else { Draw::Solid(None) };
-        self.draw_frame(device, queue, target, mesh, camera, draw);
+        let view = camera.view(target.size, mesh.center.to_array(), mesh.radius);
+        let draw = if wire {
+            Draw::Wire(mesh)
+        } else {
+            Draw::Solid(mesh, None)
+        };
+        self.draw_frame(device, queue, target, &view, draw);
     }
 
     /// Draws the selected solid parts without rebuilding or uploading the mesh.
@@ -394,15 +469,44 @@ impl PreviewRenderer {
             parts.iter().all(|&index| index < mesh.draws.len()),
             "unknown mesh part"
         );
+        let view = camera.view(target.size, mesh.center.to_array(), mesh.radius);
+        self.draw_frame(device, queue, target, &view, Draw::Solid(mesh, Some(parts)));
+        Ok(())
+    }
+
+    /// Uploads transforms once and draws one indexed call per material part of each batch.
+    pub fn draw_instances(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        view: &CameraView,
+        instances: (&InstanceBuffer, &[Instance]),
+        batches: &[InstanceBatch<'_>],
+    ) -> Result<usize> {
+        let (buffer, transforms) = instances;
+        ensure!(
+            transforms.len() <= buffer.capacity,
+            "instance capacity exceeded"
+        );
+        ensure!(
+            batches
+                .iter()
+                .all(|batch| batch.instances.start < batch.instances.end
+                    && batch.instances.end as usize <= transforms.len()),
+            "invalid instance batch range"
+        );
+        if !transforms.is_empty() {
+            queue.write_buffer(&buffer.buffer, 0, bytemuck::cast_slice(transforms));
+        }
         self.draw_frame(
             device,
             queue,
             target,
-            mesh,
-            camera,
-            Draw::Solid(Some(parts)),
+            view,
+            Draw::Instances(buffer, batches),
         );
-        Ok(())
+        Ok(batches.iter().map(|batch| batch.mesh.draws.len()).sum())
     }
 
     fn draw_frame(
@@ -410,13 +514,10 @@ impl PreviewRenderer {
         device: &Device,
         queue: &Queue,
         target: &RenderTarget,
-        mesh: &GpuMesh,
-        camera: &OrbitCamera,
+        view: &CameraView,
         draw: Draw<'_>,
     ) {
-        let aspect = target.size[0] as f32 / target.size[1] as f32;
-        let matrix = camera.matrix(aspect, mesh.center, mesh.radius);
-        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&matrix));
+        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&view.matrix));
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Preview commands"),
         });
@@ -448,9 +549,10 @@ impl PreviewRenderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.view, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
             match draw {
-                Draw::Wire => {
+                Draw::Wire(mesh) => {
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.wire);
                     pass.set_bind_group(1, &self.neutral, &[]);
                     pass.set_index_buffer(mesh.lines.slice(..), IndexFormat::Uint32);
@@ -458,25 +560,44 @@ impl PreviewRenderer {
                         pass.draw_indexed(draw.start * 2..draw.end * 2, 0, 0..1);
                     }
                 }
-                Draw::Solid(parts) => {
+                Draw::Solid(mesh, parts) => {
+                    pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-                    let mut draw_part = |part: usize| {
-                        let binding = mesh.part_images[part]
-                            .map(|index| &mesh.materials.bindings[index])
-                            .unwrap_or(&self.neutral);
-                        pass.set_bind_group(1, binding, &[]);
-                        pass.draw_indexed(mesh.draws[part].clone(), 0, 0..1);
-                    };
-                    if let Some(parts) = parts {
-                        parts.iter().copied().for_each(draw_part);
-                    } else {
-                        (0..mesh.draws.len()).for_each(&mut draw_part);
+                    self.draw_solid(&mut pass, mesh, parts, 0..1);
+                }
+                Draw::Instances(buffer, batches) => {
+                    pass.set_vertex_buffer(1, buffer.buffer.slice(..));
+                    pass.set_pipeline(&self.filled);
+                    for batch in batches {
+                        self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
                     }
                 }
             }
         }
         queue.submit([encoder.finish()]);
+    }
+
+    fn draw_solid(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        parts: Option<&[usize]>,
+        instances: std::ops::Range<u32>,
+    ) {
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        let draw_part = |part: usize| {
+            let binding = mesh.part_images[part]
+                .map(|index| &mesh.materials.bindings[index])
+                .unwrap_or(&self.neutral);
+            pass.set_bind_group(1, binding, &[]);
+            pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+        };
+        if let Some(parts) = parts {
+            parts.iter().copied().for_each(draw_part);
+        } else {
+            (0..mesh.draws.len()).for_each(draw_part);
+        }
     }
 }
 
@@ -494,11 +615,18 @@ fn pipeline(
             module: shader,
             entry_point: Some("vertex"),
             compilation_options: Default::default(),
-            buffers: &[Some(VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: VertexStepMode::Vertex,
-                attributes: &ATTRIBUTES,
-            })],
+            buffers: &[
+                Some(VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &ATTRIBUTES,
+                }),
+                Some(VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: VertexStepMode::Instance,
+                    attributes: &INSTANCE_ATTRIBUTES,
+                }),
+            ],
         },
         primitive: PrimitiveState {
             topology,

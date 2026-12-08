@@ -1,0 +1,409 @@
+use std::{
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use anyhow::{ensure, Context, Result};
+use glam::Vec3;
+use oh_assets::{
+    catalog::{Catalog, Localization},
+    AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
+};
+use oh_dbpf::Tgi;
+use oh_render::preview::{CameraView, Instance, PreparedTexture};
+use oh_vfs::Vfs;
+use oh_world::lot::LotSpec;
+
+use crate::viewer_data::{decode_image, load_geometry, ColorLod, TextureOptions};
+
+mod gpu;
+pub use gpu::{LotObjectGpu, ObjectDrawStats};
+
+struct ObjectModel {
+    lods: Vec<ColorLod>,
+    radius: f32,
+}
+
+/// Opens the lot asset cache with a strict CPU residency budget for decoded data.
+pub fn open_assets(
+    vfs: Vfs,
+    workers: usize,
+    budget_bytes: usize,
+    locale: u8,
+    textures: TextureOptions,
+) -> Result<AssetServer> {
+    let localization = Catalog::new(&vfs, locale)?.localization();
+    let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
+    register(&mut server, localization, textures)?;
+    Ok(server)
+}
+
+/// Registers the background geometry decoder and shared image decoder for one device.
+pub fn register(
+    server: &mut AssetServer,
+    localization: Localization,
+    textures: TextureOptions,
+) -> Result<()> {
+    server.register(move |vfs, key| {
+        let catalog = Catalog::with_localization(vfs, &localization);
+        let (_, _, lods) = load_geometry(vfs, &catalog, key)?;
+        let radius = lods
+            .iter()
+            .map(|lod| Vec3::from_array(lod.mesh.center).length() + lod.mesh.radius)
+            .fold(0., f32::max);
+        let bytes = lods
+            .iter()
+            .map(|lod| {
+                lod.mesh.buffer_bytes()
+                    + std::mem::size_of_val(lod.mesh.parts.as_slice())
+                    + std::mem::size_of_val(lod.colors.as_slice())
+                    + lod
+                        .colors
+                        .iter()
+                        .map(|keys| std::mem::size_of_val(keys.as_slice()))
+                        .sum::<usize>()
+            })
+            .sum();
+        Ok(LoadedAsset::new(ObjectModel { lods, radius }, bytes))
+    })?;
+    server.register(move |vfs, key| {
+        let entry = vfs
+            .get(&key)
+            .with_context(|| format!("missing color texture {key}"))?;
+        let image = decode_image(&vfs.read(&entry)?, textures)?;
+        let bytes = image.data.len();
+        Ok(LoadedAsset::new(image, bytes))
+    })
+}
+
+struct Placement {
+    id: u32,
+    key: Tgi,
+    position: Vec3,
+    scale: f32,
+    transform: Instance,
+    lod: Option<usize>,
+}
+
+/// Visibility and load state keyed by the authored instance ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectStatus {
+    Loading,
+    Missing(Arc<str>),
+    Hidden,
+    Ready,
+}
+
+/// One authored object with the transform passed to the vertex shader.
+pub struct ObjectInstance {
+    pub id: u32,
+    pub model: Tgi,
+    pub transform: Instance,
+    placement_index: usize,
+}
+
+/// Objects with identical geometry detail and material bindings.
+pub struct ObjectGroup {
+    pub key: Tgi,
+    pub lod: u32,
+    pub instances: Vec<ObjectInstance>,
+    lod_index: usize,
+    distance: f32,
+    colors: Vec<Option<Tgi>>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BatchKey {
+    mesh: Tgi,
+    lod: u32,
+    colors: Vec<Option<Tgi>>,
+}
+
+impl ObjectGroup {
+    fn batch_key(&self, model: &ObjectModel) -> BatchKey {
+        BatchKey {
+            mesh: model.lods[self.lod_index].key,
+            lod: self.lod,
+            colors: self.colors.clone(),
+        }
+    }
+}
+
+/// Ready draw batches and statuses from a nonblocking scene update.
+pub struct ObjectFrame {
+    pub groups: Vec<ObjectGroup>,
+    pub objects: BTreeMap<u32, ObjectStatus>,
+    pub missing_textures: BTreeMap<Tgi, Arc<str>>,
+    models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
+    images: BTreeMap<Tgi, AssetRef<PreparedTexture>>,
+}
+
+/// Object placements, shared resource leases, and stable LOD state for one lot.
+pub struct LotObjects {
+    placements: Vec<Placement>,
+    models: BTreeMap<Tgi, Handle<ObjectModel>>,
+    images: BTreeMap<Tgi, Handle<PreparedTexture>>,
+    lod_distance: f32,
+}
+
+impl LotObjects {
+    /// Creates lot-relative placements with a distance for the first LOD transition.
+    pub fn new(lot: &LotSpec, lod_distance: f32) -> Result<Self> {
+        lot.validate()?;
+        ensure!(
+            lod_distance.is_finite() && lod_distance > 0.,
+            "invalid LOD distance"
+        );
+        let elevations: BTreeMap<_, _> = lot
+            .levels
+            .iter()
+            .map(|level| (level.id, level.elevation))
+            .collect();
+        let placements = lot
+            .objects
+            .iter()
+            .map(|object| {
+                let mut position = Vec3::from_array(object.position);
+                position.y += elevations[&object.level];
+                Placement {
+                    id: object.id,
+                    key: object.model.0,
+                    position,
+                    scale: object.scale,
+                    transform: Instance::new(position.to_array(), object.scale, object.yaw),
+                    lod: None,
+                }
+            })
+            .collect();
+        Ok(Self {
+            placements,
+            models: BTreeMap::new(),
+            images: BTreeMap::new(),
+            lod_distance,
+        })
+    }
+
+    /// Queues new resources, reports missing ones, and groups visible instances.
+    pub fn update(&mut self, server: &AssetServer, view: &CameraView) -> ObjectFrame {
+        let eye = Vec3::from_array(view.eye());
+        let mut frame = ObjectFrame {
+            groups: Vec::new(),
+            objects: BTreeMap::new(),
+            missing_textures: BTreeMap::new(),
+            models: BTreeMap::new(),
+            images: BTreeMap::new(),
+        };
+        let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
+        for placement in self
+            .placements
+            .iter()
+            .filter(|placement| !self.models.contains_key(&placement.key))
+        {
+            distances
+                .entry(placement.key)
+                .and_modify(|distance| {
+                    *distance = distance.min(eye.distance(placement.position));
+                })
+                .or_insert_with(|| eye.distance(placement.position));
+        }
+        let mut pending: Vec<_> = distances.into_iter().collect();
+        pending.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (key, distance) in pending {
+            self.models
+                .insert(key, server.load_at_distance(key, distance));
+        }
+        let mut missing_models = BTreeMap::new();
+        for (&key, handle) in &self.models {
+            match handle.state() {
+                AssetState::Loading => {}
+                AssetState::Failed(error) => {
+                    missing_models.insert(key, error);
+                }
+                AssetState::Ready(model) => {
+                    frame.models.insert(key, model);
+                }
+            }
+        }
+        let mut grouped = BTreeMap::new();
+        for (placement_index, placement) in self.placements.iter().enumerate() {
+            let status = if let Some(model) = frame.models.get(&placement.key) {
+                let distance = eye.distance(placement.position);
+                if view.sphere_visible(
+                    placement.position.to_array(),
+                    model.radius * placement.scale,
+                ) {
+                    let lod = select_lod(
+                        placement.lod,
+                        model.lods.len(),
+                        distance / placement.scale,
+                        self.lod_distance,
+                    );
+                    add_to_group(
+                        &mut grouped,
+                        model,
+                        lod,
+                        distance,
+                        ObjectInstance {
+                            id: placement.id,
+                            model: placement.key,
+                            transform: placement.transform,
+                            placement_index,
+                        },
+                    );
+                    ObjectStatus::Loading
+                } else {
+                    ObjectStatus::Hidden
+                }
+            } else if let Some(error) = missing_models.get(&placement.key) {
+                ObjectStatus::Missing(error.clone())
+            } else {
+                ObjectStatus::Loading
+            };
+            frame.objects.insert(placement.id, status);
+        }
+        let mut active_images = BTreeSet::new();
+        let mut groups: Vec<_> = grouped.into_values().collect();
+        groups.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let mut ready = BTreeMap::new();
+        let mut fallback = BTreeMap::new();
+        for mut group in groups {
+            if resolve_colors(
+                &mut group,
+                server,
+                &mut frame,
+                &mut self.images,
+                &mut active_images,
+            ) {
+                self.accept_group(&mut frame, &mut ready, group);
+            } else {
+                // Keep the last drawable LOD while a different level's images load.
+                let model = &frame.models[&group.key];
+                for instance in group.instances {
+                    let placement = &self.placements[instance.placement_index];
+                    if let Some(previous) = placement
+                        .lod
+                        .filter(|&previous| previous != group.lod_index)
+                    {
+                        add_to_group(
+                            &mut fallback,
+                            model,
+                            previous,
+                            eye.distance(placement.position),
+                            instance,
+                        );
+                    }
+                }
+            }
+        }
+        for mut group in fallback.into_values() {
+            if resolve_colors(
+                &mut group,
+                server,
+                &mut frame,
+                &mut self.images,
+                &mut active_images,
+            ) {
+                self.accept_group(&mut frame, &mut ready, group);
+            }
+        }
+        frame.groups = ready.into_values().collect();
+        frame
+            .groups
+            .sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        self.images.retain(|key, _| active_images.contains(key));
+        frame
+    }
+
+    fn accept_group(
+        &mut self,
+        frame: &mut ObjectFrame,
+        ready: &mut BTreeMap<BatchKey, ObjectGroup>,
+        mut group: ObjectGroup,
+    ) {
+        for instance in &group.instances {
+            self.placements[instance.placement_index].lod = Some(group.lod_index);
+            frame.objects.insert(instance.id, ObjectStatus::Ready);
+        }
+        let key = group.batch_key(&frame.models[&group.key]);
+        if let Some(existing) = ready.get_mut(&key) {
+            existing.distance = existing.distance.min(group.distance);
+            existing.instances.append(&mut group.instances);
+        } else {
+            ready.insert(key, group);
+        }
+    }
+}
+
+fn add_to_group(
+    groups: &mut BTreeMap<(Tgi, usize), ObjectGroup>,
+    model: &ObjectModel,
+    lod: usize,
+    distance: f32,
+    instance: ObjectInstance,
+) {
+    let group = groups
+        .entry((instance.model, lod))
+        .or_insert_with(|| ObjectGroup {
+            key: instance.model,
+            lod: model.lods[lod].id,
+            lod_index: lod,
+            distance,
+            instances: Vec::new(),
+            colors: Vec::new(),
+        });
+    group.distance = group.distance.min(distance);
+    group.instances.push(instance);
+}
+
+fn resolve_colors(
+    group: &mut ObjectGroup,
+    server: &AssetServer,
+    frame: &mut ObjectFrame,
+    handles: &mut BTreeMap<Tgi, Handle<PreparedTexture>>,
+    active: &mut BTreeSet<Tgi>,
+) -> bool {
+    let mut ready = true;
+    for candidates in &frame.models[&group.key].lods[group.lod_index].colors {
+        let mut color = None;
+        for &key in candidates {
+            active.insert(key);
+            if frame.missing_textures.contains_key(&key) {
+                continue;
+            }
+            if let Entry::Vacant(entry) = frame.images.entry(key) {
+                match handles
+                    .entry(key)
+                    .or_insert_with(|| server.load_at_distance(key, group.distance))
+                    .state()
+                {
+                    AssetState::Loading => {
+                        ready = false;
+                        break;
+                    }
+                    AssetState::Failed(error) => {
+                        frame.missing_textures.insert(key, error);
+                        continue;
+                    }
+                    AssetState::Ready(image) => {
+                        entry.insert(image);
+                    }
+                }
+            }
+            color = Some(key);
+            break;
+        }
+        group.colors.push(color);
+    }
+    ready
+}
+
+fn select_lod(previous: Option<usize>, count: usize, distance: f32, first: f32) -> usize {
+    let (mut lod, enter, leave) = previous.map_or((0, 1., 1.), |lod| (lod, 1.1, 0.9));
+    while lod + 1 < count && distance > first * 2f32.powi(lod as i32) * enter {
+        lod += 1;
+    }
+    while lod > 0 && distance < first * 2f32.powi(lod as i32 - 1) * leave {
+        lod -= 1;
+    }
+    lod
+}

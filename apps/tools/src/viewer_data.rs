@@ -71,6 +71,46 @@ pub fn load_preview(
     key: Tgi,
     options: TextureOptions,
 ) -> Result<ModelPreview> {
+    let (model, name, lods) = load_geometry(vfs, catalog, key)?;
+    let mut preview = ModelPreview {
+        model,
+        name,
+        lods: Vec::with_capacity(lods.len()),
+        images: Vec::new(),
+        texture_keys: Vec::new(),
+    };
+    let mut read_images = BTreeMap::new();
+    for lod in lods {
+        let materials = lod
+            .colors
+            .iter()
+            .map(|keys| {
+                keys.iter().find_map(|&key| {
+                    find_texture(vfs, key, options, &mut read_images, &mut preview)
+                })
+            })
+            .collect();
+        preview.lods.push(PreviewLod {
+            id: lod.id,
+            mesh: lod.mesh,
+            materials,
+        });
+    }
+    Ok(preview)
+}
+
+pub(crate) struct ColorLod {
+    pub id: u32,
+    pub key: Tgi,
+    pub mesh: PreparedMesh,
+    pub colors: Vec<Vec<Tgi>>,
+}
+
+pub(crate) fn load_geometry(
+    vfs: &Vfs,
+    catalog: &Catalog<'_>,
+    key: Tgi,
+) -> Result<(Tgi, String, Vec<ColorLod>)> {
     let (name, models, presets) = if key.type_id == types::OBJD {
         let (name, object) = catalog.describe(key)?;
         let models = catalog.model_keys(object.model_link.context("object has no model link")?);
@@ -85,14 +125,8 @@ pub fn load_preview(
     } else {
         (key.to_string(), catalog.model_keys(key), Vec::new())
     };
-    let mut preview = ModelPreview {
-        model: key,
-        name,
-        lods: Vec::new(),
-        images: Vec::new(),
-        texture_keys: Vec::new(),
-    };
-    let mut read_images = BTreeMap::new();
+    let mut selected_model = key;
+    let mut lods = Vec::new();
     let mut seen_lods = BTreeSet::new();
     let mut last_error = None;
     for model in models {
@@ -103,10 +137,10 @@ pub fn load_preview(
             let Ok(mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
-            if preview.lods.is_empty() {
-                preview.model = model;
+            if lods.is_empty() {
+                selected_model = model;
             }
-            let materials = lod
+            let mut colors: Vec<Vec<_>> = lod
                 .mesh
                 .parts
                 .iter()
@@ -116,26 +150,26 @@ pub fn load_preview(
                         .filter(|binding| binding.parameter == rcol::DIFFUSE_MAP)
                         .map(|binding| binding.texture)
                         .chain(presets.iter().copied())
-                        .find_map(|key| {
-                            find_texture(vfs, key, options, &mut read_images, &mut preview)
-                        })
+                        .collect()
                 })
                 .collect();
-            preview.lods.push(PreviewLod {
+            colors.resize_with(mesh.parts.len(), Vec::new);
+            lods.push(ColorLod {
                 id: lod.id,
+                key: lod.key,
                 mesh,
-                materials,
+                colors,
             });
         }) {
             last_error = Some(error);
         }
     }
-    if preview.lods.is_empty() {
+    if lods.is_empty() {
         return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable geometry")))
             .with_context(|| format!("cannot open {key}"));
     }
-    preview.lods.sort_by_key(|lod| lod.id);
-    Ok(preview)
+    lods.sort_by_key(|lod| lod.id);
+    Ok((selected_model, name, lods))
 }
 
 fn find_texture(
@@ -156,7 +190,7 @@ fn find_texture(
     })
 }
 
-fn decode_image(bytes: &[u8], options: TextureOptions) -> Result<PreparedTexture> {
+pub(crate) fn decode_image(bytes: &[u8], options: TextureOptions) -> Result<PreparedTexture> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         use image::{ImageFormat, ImageReader, Limits};
         let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png);
