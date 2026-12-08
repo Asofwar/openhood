@@ -11,7 +11,7 @@ use oh_render::{
     },
 };
 use oh_vfs::{Source, Vfs};
-use oh_world::lot::{LevelSpec, LotScene};
+use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
     demo,
@@ -109,6 +109,7 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
+    scene: LotScene,
     character: Option<GpuMesh>,
     terrain: GpuMesh,
     structures: Option<(Structures, GpuMesh)>,
@@ -228,6 +229,7 @@ pub fn open_lot(
         levels,
         start,
         is_demo,
+        scene,
         character: None,
         terrain,
         structures,
@@ -242,6 +244,19 @@ pub fn open_lot(
 }
 
 impl OpenLot {
+    /// Reads the same ECS lot used to prepare terrain and other render assets.
+    pub fn simulation_lot(&mut self) -> Option<LotSpec> {
+        self.scene.snapshot()
+    }
+
+    /// Publishes a simulation frame and returns the same snapshot for GPU upload.
+    pub fn publish_character(&mut self, snapshot: CharacterFrame) -> Result<&CharacterFrame> {
+        let id = snapshot.id;
+        self.scene.publish_character(snapshot)?;
+        self.scene
+            .character(id)
+            .context("missing published character snapshot")
+    }
     /// Adds a character vertex stream already transformed into lot coordinates.
     pub fn set_character(&mut self, mesh: GpuMesh) {
         self.character = Some(mesh);

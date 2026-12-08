@@ -8,6 +8,7 @@
 
 ```powershell
 cargo run --release -p oh-tools --bin viewer -- --lot demo:courtyard
+cargo run --release -p oh-tools --bin viewer -- --lot demo:courtyard --character-demo
 cargo run --release -p oh-tools --bin viewer -- --lot 'D:/Projects/Lots/my-lot.json'
 cargo run --release -p oh-tools --bin viewer -- --lot 'D:/Projects/Lots/my-lot.json' --lot-assets 'D:/Projects/Lots/my-assets.package'
 ```
@@ -27,6 +28,22 @@ cargo run --release -p oh-tools --bin viewer -- --lot 'D:/Projects/Lots/my-lot.j
 | Настроить показ крыши и теней | `Roof` и `Shadows` |
 
 В поле `Preset or lot file` можно открыть другой участок. Пока он загружается, камера работает в открытой сцене. Только результат последнего запроса может её заменить. Если загрузка завершилась ошибкой, предыдущий участок остаётся доступным.
+
+## Живой персонаж в Courtyard Studio
+
+`--character-demo` запускает персонажа с включённой автономией и камерой слежения. Снимите `Follow walker`, чтобы перемещаться свободной камерой. Кнопки `Rest on bench` и `Water plants` ставят действия в очередь. Панель `Simulation diagnostics` показывает такт симуляции, маршрут, очередь, потребности и счётчики звуковых событий. Громкость регулирует `Volume`.
+
+Для ручной проверки выключите `Autonomy`, дождитесь окончания текущего действия или нажмите `Stop`. Запустите `Replay walk` и дождитесь выхода на второй этаж. Выберите отдых и нажмите `Stop`, пока персонаж идёт. Затем снова выберите отдых и добавьте полив в очередь. После обоих действий персонаж возвращается в ожидание.
+
+Автоматическая проверка использует ту же сцену, навигацию и симуляцию, что и просмотрщик, и направляет звук в стереомикшер без аудиоустройства:
+
+```powershell
+cargo run --release -p oh-tools --bin viewer -- --lot demo:courtyard --verify-character
+```
+
+Два независимых запуска дали [одинаковый журнал](behavior/courtyard-character.trace). Персонаж прошёл через дверь и лестницу, отменил первый подход без восстановления энергии, выполнил отдых и полив, затем вернулся в ожидание. Уход за клумбой вырос с 20 до 55. Микшер получил 85 шагов, сигналы отдыха и полива и команду остановки при отмене.
+
+![Персонаж Courtyard Studio и панель диагностики](behavior/courtyard-character.png)
 
 ## Диагностика совместимости форматов
 
