@@ -13,16 +13,18 @@ pub const SPT: u32 = 0x00b5_52ea;
 const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_\xea\x03\x00\x00";
 const ATLAS_SECTION: &[u8] = b"\x10\x27\x00\x00\x12\x27\x00\x00";
 const BILLBOARD_MAP: &[u8] = b"\x69\xea\x00\x00\x70\x11\x01\x00";
+const BILLBOARD_METADATA: &[u8] = b"\x20\x4e\x00\x00\x22\x4e\x00\x00";
 
-/// An original vertical billboard frame and its source image.
+/// Original billboard frames and their source atlas.
 #[derive(Debug, PartialEq)]
 pub struct Billboard {
     /// Diffuse DDS key derived from the billboard map name and SPT group.
     pub texture: Tgi,
-    /// Right-top, left-top, left-bottom, right-bottom UVs in DDS coordinates.
-    pub uv: [[f32; 2]; 4],
-    /// Number of angles stored in the source atlas.
-    pub frame_count: usize,
+    /// Vertical frames in stored order, each with right-top, left-top, left-bottom,
+    /// right-bottom UVs in DDS coordinates.
+    pub frames: Vec<[[f32; 2]; 4]>,
+    /// Last atlas entry when the source marks it as a horizontal billboard.
+    pub horizontal: Option<[[f32; 2]; 4]>,
 }
 
 /// Reads the XYZ minimum and maximum of the selected SPT2 TREE chunk.
@@ -53,7 +55,7 @@ pub fn bounds(spt2: &[u8], key: Tgi) -> Result<[[f32; 3]; 2], Error> {
     Ok(bounds)
 }
 
-/// Reads the first baked vertical view of a legacy SPT, if the source stores one.
+/// Reads the baked views of a legacy SPT, if the source stores any.
 pub fn billboard(spt: &[u8], group: u32) -> Result<Option<Billboard>, Error> {
     let data = spt
         .strip_prefix(HEADER)
@@ -66,29 +68,23 @@ pub fn billboard(spt: &[u8], group: u32) -> Result<Option<Billboard>, Error> {
     let frame_bytes = frame_count
         .checked_mul(32)
         .ok_or(Error::Invalid("SPT billboard frame count"))?;
-    let frames = atlas.take(frame_bytes)?;
+    let mut frame_data = Reader::new(atlas.take(frame_bytes)?, "SPT billboard frames");
     expect_tag(&mut atlas, 10_004)?;
     let fronds = atlas.count()?;
     atlas.skip_items(fronds, 32)?;
     expect_tag(&mut atlas, 10_001)?;
-    if frames.is_empty() {
+    if frame_count == 0 {
         return Ok(None);
     }
-    let mut frame = Reader::new(frames, "SPT billboard frame");
-    let mut uv = [[0.; 2]; 4];
-    for [u, v] in &mut uv {
-        *u = f32::from_bits(frame.word()?);
-        *v = 1. - f32::from_bits(frame.word()?);
+    let mut frames = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        frames.push(read_frame(&mut frame_data)?);
     }
-    let [[right, top], [left, top_left], [left_bottom, bottom], [right_bottom, bottom_right]] = uv;
-    if !(0. ..right).contains(&left)
-        || right > 1.
-        || !(0. ..bottom).contains(&top)
-        || bottom > 1.
-        || [right, left, top, bottom] != [right_bottom, left_bottom, top_left, bottom_right]
-    {
-        return Err(Error::Invalid("SPT billboard UV rectangle"));
-    }
+    let horizontal = if has_horizontal_billboard(data)? {
+        frames.pop()
+    } else {
+        None
+    };
     let mut map = Reader::new(unique_section(data, BILLBOARD_MAP)?, "SPT billboard map");
     expect_tag(&mut map, 70_002)?;
     let length = map.count()?;
@@ -115,9 +111,46 @@ pub fn billboard(spt: &[u8], group: u32) -> Result<Option<Billboard>, Error> {
             group,
             instance,
         },
-        uv,
-        frame_count,
+        frames,
+        horizontal,
     }))
+}
+
+fn has_horizontal_billboard(data: &[u8]) -> Result<bool, Error> {
+    let Some(metadata) = find_section(data, BILLBOARD_METADATA)? else {
+        return Ok(false);
+    };
+    let mut reader = Reader::new(metadata, "SPT billboard metadata");
+    let length = reader.count()?;
+    reader.skip(length)?;
+    let mut horizontal = false;
+    loop {
+        match reader.word()? {
+            20_001 => return Ok(horizontal),
+            20_003 => horizontal = reader.array::<1>()?[0] != 0,
+            20_004 => reader.skip(1)?,
+            20_005 => reader.skip(32)?,
+            _ => return Err(Error::Invalid("SPT billboard metadata tag")),
+        }
+    }
+}
+
+fn read_frame(frame: &mut Reader<'_>) -> Result<[[f32; 2]; 4], Error> {
+    let mut uv = [[0.; 2]; 4];
+    for [u, v] in &mut uv {
+        *u = f32::from_bits(frame.word()?);
+        *v = 1. - f32::from_bits(frame.word()?);
+    }
+    let [[right, top], [left, top_left], [left_bottom, bottom], [right_bottom, bottom_right]] = uv;
+    if !(0. ..right).contains(&left)
+        || right > 1.
+        || !(0. ..bottom).contains(&top)
+        || bottom > 1.
+        || [right, left, top, bottom] != [right_bottom, left_bottom, top_left, bottom_right]
+    {
+        return Err(Error::Invalid("SPT billboard UV rectangle"));
+    }
+    Ok(uv)
 }
 
 fn expect_tag(reader: &mut Reader<'_>, tag: u32) -> Result<(), Error> {
@@ -128,15 +161,21 @@ fn expect_tag(reader: &mut Reader<'_>, tag: u32) -> Result<(), Error> {
 }
 
 fn unique_section<'a>(data: &'a [u8], marker: &[u8]) -> Result<&'a [u8], Error> {
+    find_section(data, marker)?.ok_or(Error::Reference("SPT section"))
+}
+
+fn find_section<'a>(data: &'a [u8], marker: &[u8]) -> Result<Option<&'a [u8]>, Error> {
     let mut matches = data
         .windows(marker.len())
         .enumerate()
         .filter_map(|(index, bytes)| (bytes == marker).then_some(index));
-    let start = matches.next().ok_or(Error::Reference("SPT section"))?;
+    let Some(start) = matches.next() else {
+        return Ok(None);
+    };
     if matches.next().is_some() {
         return Err(Error::Invalid("ambiguous SPT section"));
     }
-    Ok(&data[start + marker.len()..])
+    Ok(Some(&data[start + marker.len()..]))
 }
 
 #[cfg(test)]
@@ -144,16 +183,17 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn resource(with_frame: bool) -> Vec<u8> {
+    const FRAME: [f32; 8] = [0.5, 0.75, 0.25, 0.75, 0.25, 0.5, 0.5, 0.5];
+    const OTHER_FRAME: [f32; 8] = [1., 0.5, 0.75, 0.5, 0.75, 0.25, 1., 0.25];
+
+    fn resource(frames: &[[f32; 8]]) -> Vec<u8> {
         let mut data = HEADER.to_vec();
         data.extend(ATLAS_SECTION);
-        for word in [0u32, 10_003, u32::from(with_frame)] {
+        for word in [0u32, 10_003, frames.len() as u32] {
             data.extend(word.to_le_bytes());
         }
-        if with_frame {
-            for component in [0.5f32, 0.75, 0.25, 0.75, 0.25, 0.5, 0.5, 0.5] {
-                data.extend(component.to_le_bytes());
-            }
+        for component in frames.iter().flatten() {
+            data.extend(component.to_le_bytes());
         }
         for word in [10_004u32, 0, 10_001] {
             data.extend(word.to_le_bytes());
@@ -174,7 +214,9 @@ mod tests {
 
     #[test]
     fn reads_vertical_billboard_and_converts_image_coordinates() {
-        let billboard = billboard(&resource(true), 7).unwrap().unwrap();
+        let billboard = billboard(&resource(&[FRAME, OTHER_FRAME]), 7)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             billboard.texture,
             Tgi {
@@ -183,16 +225,48 @@ mod tests {
                 instance: 0xd8cb_c718_6ba1_3533,
             }
         );
-        assert_eq!(billboard.frame_count, 1);
         assert_eq!(
-            billboard.uv,
-            [[0.5, 0.25], [0.25, 0.25], [0.25, 0.5], [0.5, 0.5]]
+            billboard.frames,
+            [
+                [[0.5, 0.25], [0.25, 0.25], [0.25, 0.5], [0.5, 0.5]],
+                [[1., 0.5], [0.75, 0.5], [0.75, 0.75], [1., 0.75]],
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_an_invalid_billboard_frame_after_a_valid_one() {
+        let mut invalid = OTHER_FRAME;
+        invalid[0] = f32::NAN;
+        assert!(matches!(
+            billboard(&resource(&[FRAME, invalid]), 7),
+            Err(Error::Invalid("SPT billboard UV rectangle"))
+        ));
+    }
+
+    #[test]
+    fn handles_horizontal_frame_separately_from_vertical_angles() {
+        let mut data = resource(&[FRAME, OTHER_FRAME]);
+        for word in [20_000u32, 20_002, 0, 20_003] {
+            data.extend(word.to_le_bytes());
+        }
+        data.push(1);
+        data.extend(20_004u32.to_le_bytes());
+        data.push(0);
+        data.extend(20_005u32.to_le_bytes());
+        data.extend([0; 32]);
+        data.extend(20_001u32.to_le_bytes());
+        let atlas = billboard(&data, 7).unwrap().unwrap();
+        assert_eq!(atlas.frames.len(), 1);
+        assert_eq!(
+            atlas.horizontal,
+            Some([[1., 0.5], [0.75, 0.5], [0.75, 0.75], [1., 0.75]])
         );
     }
 
     #[test]
     fn reports_when_the_source_has_only_leaf_or_frond_uvs() {
-        assert_eq!(billboard(&resource(false), 0).unwrap(), None);
+        assert_eq!(billboard(&resource(&[]), 0).unwrap(), None);
     }
 
     #[test]

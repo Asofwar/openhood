@@ -161,6 +161,7 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
 }
 
@@ -194,6 +195,7 @@ pub(super) fn prepare_structures_with_details(
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
+    roof_trim: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -319,14 +321,12 @@ pub(super) fn prepare_structures_with_details(
         }
     }
     for roof in &lot.roofs {
+        let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        horizontal_faces(
-            &mut mesh,
-            roof.bounds,
-            lot.cell_size,
-            elevations[&roof.level] + roof.offset,
-            roof.shape,
-        );
+        horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
+        if roof_trim == Some(roof.id) {
+            trim_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
+        }
         push_part(
             &mut mesh,
             &mut parts,
@@ -520,6 +520,54 @@ fn horizontal_faces(
     }
 }
 
+fn trim_faces(mesh: &mut Mesh, bounds: GridRect, cell: f32, elevation: f32, shape: RoofShape) {
+    let RoofShape::GableSurface {
+        axis,
+        rise,
+        overhang,
+    } = shape
+    else {
+        return;
+    };
+    let wall_min = grid_point(bounds.min, cell);
+    let wall_max = grid_point(bounds.max, cell);
+    let min = wall_min - Vec2::splat(overhang);
+    let max = wall_max + Vec2::splat(overhang);
+    let across = match axis {
+        Axis::X => Vec2::Y,
+        Axis::Z => Vec2::X,
+    };
+    let center = (wall_min + wall_max).dot(across) * 0.5;
+    let half_span = (wall_max - wall_min).dot(across) * 0.5;
+    let height =
+        |point: Vec2| elevation + rise * (1. - (point.dot(across) - center).abs() / half_span);
+
+    let lo = 408.5 / 512.;
+    let hi = 508.5 / 512.;
+    let uv = [[lo, lo], [lo, hi], [hi, hi], [hi, lo]];
+    let corners = [min, Vec2::new(min.x, max.y), max, Vec2::new(max.x, min.y)];
+    for (from, to) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+        let edge = to - from;
+        let segments = (edge.length() * 2.) as u32;
+        let step = edge / segments as f32;
+        for index in 0..segments {
+            let a = from + step * index as f32;
+            let b = from + step * (index + 1) as f32;
+            let (top_a, top_b) = (height(a), height(b));
+            push_face(
+                mesh,
+                &[
+                    xyz(a, top_a),
+                    xyz(a, top_a - 0.25),
+                    xyz(b, top_b - 0.25),
+                    xyz(b, top_b),
+                ],
+                &uv,
+            );
+        }
+    }
+}
+
 fn gable_end(mesh: &mut Mesh, left: Vec2, right: Vec2, ridge: Vec2, elevation: f32, rise: f32) {
     push_face(
         mesh,
@@ -566,6 +614,7 @@ mod tests {
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            None,
         )?
         .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
@@ -613,6 +662,7 @@ mod tests {
                     },
                 )]),
                 &BTreeMap::new(),
+                None,
             )?
             .unwrap();
             let floor_parts: Vec<_> = structures

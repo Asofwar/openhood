@@ -17,6 +17,10 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         .with_context(|| format!("missing SpeedTree definition {spt}"))?;
     let frame = speedtree::billboard(&vfs.read(&entry)?, model.group)?
         .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
+    let uv = frame
+        .frames
+        .first()
+        .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
     vfs.get(&frame.texture)
         .with_context(|| format!("missing SpeedTree billboard image {}", frame.texture))?;
 
@@ -32,7 +36,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
             [right, base, 0.],
         ],
         normals: vec![[0., 0., 1.]; 4],
-        uvs: frame.uv.to_vec(),
+        uvs: uv.to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],
         ..Mesh::default()
     })?;
@@ -66,7 +70,22 @@ mod tests {
                 .speedtree
                 .context("missing plant SPT2")
         };
-        let tree = load(&vfs, model("319E4F1D:00000000:000000000000046B")?)?;
+        let tree_key = model("319E4F1D:00000000:000000000000046B")?;
+        let source = vfs
+            .get(&Tgi {
+                type_id: speedtree::SPT,
+                ..tree_key
+            })
+            .context("missing installed tree definition")?;
+        let atlas = speedtree::billboard(&vfs.read(&source)?, tree_key.group)?
+            .context("missing installed tree atlas frames")?;
+        assert_eq!(atlas.frames.len(), 7);
+        let horizontal = atlas.horizontal.context("missing source overhead frame")?;
+        assert!(!atlas.frames.contains(&horizontal));
+        for (index, frame) in atlas.frames.iter().enumerate() {
+            assert!(!atlas.frames[..index].contains(frame));
+        }
+        let tree = load(&vfs, tree_key)?;
         assert_eq!(tree.mesh.triangles.len(), 6);
         assert_eq!(
             tree.colors,

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, objd, rcol, types};
+use oh_formats::{lot, objd, rcol, texture, types};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
 
@@ -49,8 +49,9 @@ pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofReso
 }
 
 impl RoofResources {
-    pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> Vec<String> {
+    pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, Option<u32>) {
         let mut issues = Vec::new();
+        let mut trim = None;
         for piece in &self.roof.pieces {
             match self.surface(world, vfs, piece) {
                 Ok((mut roof, texture)) => {
@@ -61,12 +62,19 @@ impl RoofResources {
                         texture: Some(AssetKey(texture)),
                     });
                     roof.material = material;
+                    // The complete perimeter is known for a single, unobstructed TallGable.
+                    if self.roof.pieces.len() == 1 {
+                        match trim_atlas(vfs, texture) {
+                            Ok(()) => trim = Some(roof.id),
+                            Err(error) => issues.push(format!("Roof {} trim: {error:#}", roof.id)),
+                        }
+                    }
                     world.roofs.push(roof);
                 }
                 Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
             }
         }
-        issues
+        (issues, trim)
     }
 
     pub(in crate::lot_data) fn gable_walls(
@@ -237,6 +245,16 @@ impl RoofResources {
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+fn trim_atlas(vfs: &Vfs, key: Tgi) -> Result<()> {
+    let bytes = read_catalog(vfs, key)?;
+    let atlas = texture::parse(&bytes)?;
+    ensure!(
+        atlas.face_count() == 1 && atlas.mips()[0].dimensions() == (512, 512),
+        "expected a 512 × 512 roof atlas for the trim"
+    );
+    Ok(())
 }
 
 fn end_edges(edges: &[UpperEdge], roof: &RoofSpec, axis: usize, end: u32) -> Option<Vec<usize>> {

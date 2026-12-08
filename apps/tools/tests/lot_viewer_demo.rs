@@ -115,6 +115,33 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     println!("{cut_walls} walls with catalog mask geometry");
     assert_eq!(cut_walls, 10);
     assert_eq!(spec.roofs.len(), 1);
+    let (roof_indices, roof_part) = actual_building
+        .parts()
+        .iter()
+        .enumerate()
+        .find(|(index, part)| {
+            part.kind == StructureKind::Roof && actual_building.mesh().parts[*index].len() == 612
+        })
+        .map(|(index, part)| (actual_building.mesh().parts[index].clone(), part))
+        .expect("100 original half-cell perimeter strips");
+    assert_eq!(roof_part.material, spec.roofs[0].material);
+    let mesh = actual_building.mesh();
+    let strips = roof_indices.start + 12..roof_indices.end;
+    for (strip, quad) in strips.step_by(6).enumerate() {
+        let p =
+            (0..6).map(|offset| &mesh.vertices[mesh.triangles[quad as usize + offset] as usize]);
+        let vertices: Vec<_> = p.collect();
+        let [x, top, z] = vertices[0].position;
+        assert!(
+            x == 3.5 || x == 16.5 || z == 3.5 || z == 15.5,
+            "roof strip {strip} outside the perimeter"
+        );
+        assert_eq!(vertices[1].position, [x, top - 0.25, z]);
+        assert_eq!(vertices[0].uv, [408.5 / 512., 408.5 / 512.]);
+        assert_eq!(vertices[1].uv, [408.5 / 512., 508.5 / 512.]);
+        assert_eq!(vertices[2].uv, [508.5 / 512., 508.5 / 512.]);
+        assert_eq!(vertices[5].uv, [508.5 / 512., 408.5 / 512.]);
+    }
     let structures = prepare_structures(&spec)?.unwrap();
     let roof_part = structures
         .parts()
