@@ -129,6 +129,28 @@ fn budget_evicts_oldest_idle_asset_and_retains_borrowed_value() -> anyhow::Resul
 }
 
 #[test]
+fn resident_limit_admits_idle_eviction_but_denies_overcommit() -> anyhow::Result<()> {
+    let (_root, vfs) = fixture()?;
+    let mut server = AssetServer::with_resident_limit(vfs, 1, 4)?;
+    server.register(read)?;
+    let first = server.load::<Vec<u8>>(key(1));
+    assert!(matches!(await_state(&first), AssetState::Ready(_)));
+    let blocked = server.load::<Vec<u8>>(key(2));
+    let AssetState::Failed(error) = await_state(&blocked) else {
+        panic!("pinned asset must prevent overcommit");
+    };
+    assert!(error.contains("resident asset budget exceeded"));
+    assert_eq!(server.metrics().resident_bytes, 4);
+    drop(blocked);
+    drop(first);
+    let retry = server.load::<Vec<u8>>(key(2));
+    assert!(matches!(await_state(&retry), AssetState::Ready(_)));
+    assert_eq!(server.metrics().resident_bytes, 4);
+    assert_eq!(server.metrics().evictions, 1);
+    Ok(())
+}
+
+#[test]
 fn nearest_queued_decode_runs_first_and_unused_request_is_cancelled() -> anyhow::Result<()> {
     let (_root, vfs) = fixture()?;
     let mut server = AssetServer::new(vfs, 1, 64)?;

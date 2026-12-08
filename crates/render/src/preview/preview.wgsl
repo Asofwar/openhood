@@ -9,9 +9,17 @@ struct VertexOutput {
 @group(1) @binding(0) var diffuse: texture_2d<f32>;
 @group(1) @binding(1) var diffuse_sampler: sampler;
 
+fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
+    return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
+}
+
 @vertex
-fn vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> VertexOutput {
-    return VertexOutput(view_projection * vec4<f32>(position, 1.0), normal, uv, position);
+fn vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+) -> VertexOutput {
+    let world = position_scale.xyz + position_scale.w * rotate_y(position, sin_cos);
+    return VertexOutput(view_projection * vec4<f32>(world, 1.0), rotate_y(normal, sin_cos), uv, world);
 }
 
 @fragment

@@ -4,8 +4,13 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::{rcol::Mesh, texture};
 
 mod gpu;
+mod view;
 
-pub use gpu::{GpuMaterials, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget};
+pub use gpu::{
+    GpuImage, GpuMaterials, GpuMesh, InstanceBatch, InstanceBuffer, OrbitCamera, PreviewRenderer,
+    RenderTarget,
+};
+pub use view::{CameraView, Instance};
 pub use wgpu;
 
 /// Interleaved position, surface normal and UV.
@@ -26,6 +31,15 @@ pub struct PreparedMesh {
     pub parts: Vec<Range<u32>>,
     pub center: [f32; 3],
     pub radius: f32,
+}
+
+impl PreparedMesh {
+    /// Returns the bytes occupied by its vertex, triangle and line arrays.
+    pub fn buffer_bytes(&self) -> usize {
+        std::mem::size_of_val(self.vertices.as_slice())
+            + std::mem::size_of_val(self.triangles.as_slice())
+            + std::mem::size_of_val(self.lines.as_slice())
+    }
 }
 
 /// Interleaves vertex attributes, validates draw ranges and generates line indices.

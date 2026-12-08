@@ -138,11 +138,24 @@ impl AssetServer {
     ///
     /// Assets with live handles stay resident even when their total exceeds the limit.
     pub fn new(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
+        Self::open(vfs, workers, budget_bytes, false)
+    }
+
+    /// Starts workers with a strict limit on admitted decoded payloads.
+    ///
+    /// Idle entries can be evicted. A decode that cannot fit alongside pinned
+    /// entries reports failure. Worker scratch allocations are outside this limit.
+    pub fn with_resident_limit(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
+        Self::open(vfs, workers, budget_bytes, true)
+    }
+
+    fn open(vfs: Vfs, workers: usize, budget_bytes: usize, strict: bool) -> Result<Self> {
         ensure!(workers > 0, "asset pool needs at least one worker");
         let server = Self {
             shared: Arc::new(Shared {
                 vfs,
                 available: Condvar::new(),
+                strict,
                 cache: Mutex::new(Cache {
                     metrics: Metrics {
                         budget_bytes,
@@ -288,6 +301,7 @@ impl Drop for AssetServer {
 struct Shared {
     vfs: Vfs,
     available: Condvar,
+    strict: bool,
     cache: Mutex<Cache>,
 }
 
@@ -319,12 +333,22 @@ impl Shared {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)));
             let mut cache = self.cache.lock().unwrap();
             cache.running -= 1;
+            let mut evicted = Vec::new();
+            let mut rejected = None;
             let value = decoded.and_then(|asset| {
-                cache.metrics.resident_bytes = cache
-                    .metrics
-                    .resident_bytes
-                    .checked_add(asset.bytes)
-                    .ok_or_else(|| anyhow::anyhow!("asset memory accounting overflow"))?;
+                if self.strict {
+                    if let Some(limit) = cache.metrics.budget_bytes.checked_sub(asset.bytes) {
+                        evicted = cache.trim_to(limit);
+                    }
+                }
+                let total = cache.metrics.resident_bytes.checked_add(asset.bytes);
+                let Some(total) =
+                    total.filter(|&bytes| !self.strict || bytes <= cache.metrics.budget_bytes)
+                else {
+                    rejected = Some(asset.value);
+                    anyhow::bail!("resident asset budget exceeded");
+                };
+                cache.metrics.resident_bytes = total;
                 cache.records.get_mut(&key).unwrap().bytes = asset.bytes;
                 Ok(asset.value)
             });
@@ -336,9 +360,9 @@ impl Shared {
                     .entry
                     .set(value.map_err(|error| format!("{error:#}").into()));
             }
-            let evicted = cache.trim();
+            evicted.extend(cache.trim());
             drop(cache);
-            drop(evicted);
+            drop((evicted, rejected));
         }
     }
 }
@@ -370,8 +394,12 @@ struct Cache {
 impl Cache {
     // Detach evicted data under the lock and let the caller release it outside.
     fn trim(&mut self) -> Vec<Record> {
+        self.trim_to(self.metrics.budget_bytes)
+    }
+
+    fn trim_to(&mut self, limit: usize) -> Vec<Record> {
         let mut evicted = Vec::new();
-        while self.metrics.resident_bytes > self.metrics.budget_bytes {
+        while self.metrics.resident_bytes > limit {
             let oldest = self
                 .records
                 .iter()

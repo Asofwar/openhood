@@ -1,0 +1,180 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+use anyhow::{ensure, Result};
+use oh_dbpf::Tgi;
+use oh_render::preview::{
+    wgpu, CameraView, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
+    RenderTarget,
+};
+
+use super::{BatchKey, ObjectFrame, ObjectGroup};
+
+/// Counters for one draw and the cache's resident resource payload.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ObjectDrawStats {
+    pub instances: usize,
+    pub batches: usize,
+    pub draw_calls: usize,
+    pub omitted_by_budget: usize,
+    pub mesh_uploads: usize,
+    pub texture_uploads: usize,
+    pub resident_bytes: u64,
+}
+
+/// Shared geometry, images and transforms for instanced lot drawing.
+pub struct LotObjectGpu {
+    budget: u64,
+    capacity: usize,
+    buffer: InstanceBuffer,
+    transforms: Vec<Instance>,
+    meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
+    images: BTreeMap<Tgi, (GpuImage, u64)>,
+}
+
+impl LotObjectGpu {
+    /// Reserves instance space inside the given total GPU payload budget.
+    pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
+        let capacity = capacity as usize;
+        let bytes = capacity.max(1) as u64 * std::mem::size_of::<Instance>() as u64;
+        ensure!(
+            bytes <= budget,
+            "instance buffer exceeds the lot object budget"
+        );
+        let buffer = InstanceBuffer::new(device, capacity)?;
+        Ok(Self {
+            budget,
+            capacity,
+            buffer,
+            transforms: Vec::new(),
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+        })
+    }
+
+    /// Updates the working set within budget and draws visible groups in one pass.
+    pub fn draw(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        renderer: &PreviewRenderer,
+        target: &RenderTarget,
+        view: &CameraView,
+        frame: &ObjectFrame,
+    ) -> Result<ObjectDrawStats> {
+        let (device, queue) = gpu;
+        let mut stats = ObjectDrawStats::default();
+        let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
+        let mut chosen_images = BTreeSet::new();
+        let mut planned_bytes = self.buffer.bytes();
+        let mut new_bytes = 0;
+        self.transforms.clear();
+        for group in &frame.groups {
+            let count = group
+                .instances
+                .len()
+                .min(self.capacity - self.transforms.len());
+            if count == 0 {
+                stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            let model = &frame.models[&group.key];
+            let key = group.batch_key(model);
+            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
+            let mesh_bytes = model.lods[group.lod_index].mesh.buffer_bytes() as u64;
+            let images_bytes = image_keys
+                .difference(&chosen_images)
+                .map(|key| frame.images[key].data.len() as u64)
+                .sum::<u64>();
+            if planned_bytes + mesh_bytes + images_bytes > self.budget {
+                stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            planned_bytes += mesh_bytes + images_bytes;
+            if !self.meshes.contains_key(&key) {
+                new_bytes += mesh_bytes;
+            }
+            new_bytes += image_keys
+                .difference(&chosen_images)
+                .filter(|key| !self.images.contains_key(key))
+                .map(|key| frame.images[key].data.len() as u64)
+                .sum::<u64>();
+            chosen_images.extend(image_keys);
+            let start = self.transforms.len() as u32;
+            self.transforms.extend(
+                group
+                    .instances
+                    .iter()
+                    .take(count)
+                    .map(|instance| instance.transform),
+            );
+            plan.insert(key, (start..self.transforms.len() as u32, group));
+            stats.omitted_by_budget += group.instances.len() - count;
+        }
+        if self.resident_bytes() + new_bytes > self.budget {
+            self.meshes.retain(|key, _| plan.contains_key(key));
+            self.images.retain(|key, _| chosen_images.contains(key));
+        }
+        for key in chosen_images {
+            self.images.entry(key).or_insert_with(|| {
+                let data = &frame.images[&key];
+                stats.texture_uploads += 1;
+                (
+                    renderer.upload_image(device, queue, data),
+                    data.data.len() as u64,
+                )
+            });
+        }
+        for (key, (_, group)) in &plan {
+            if self.meshes.contains_key(key) {
+                continue;
+            }
+            let lod = &frame.models[&group.key].lods[group.lod_index];
+            let mut slots = Vec::new();
+            let mut indices = BTreeMap::new();
+            let assignments: Vec<_> = key
+                .colors
+                .iter()
+                .map(|image| {
+                    image.map(|key| {
+                        *indices.entry(key).or_insert_with(|| {
+                            slots.push(&self.images[&key].0);
+                            slots.len() - 1
+                        })
+                    })
+                })
+                .collect();
+            let materials = renderer.bind_images(slots);
+            let mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
+            self.meshes
+                .insert(key.clone(), (mesh, lod.mesh.buffer_bytes() as u64));
+            stats.mesh_uploads += 1;
+        }
+        let batches: Vec<_> = plan
+            .into_iter()
+            .map(|(key, (instances, _))| InstanceBatch {
+                mesh: &self.meshes[&key].0,
+                instances,
+            })
+            .collect();
+        stats.instances = self.transforms.len();
+        stats.batches = batches.len();
+        stats.draw_calls = renderer.draw_instances(
+            device,
+            queue,
+            target,
+            view,
+            (&self.buffer, &self.transforms),
+            &batches,
+        )?;
+        stats.resident_bytes = self.resident_bytes();
+        Ok(stats)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.buffer.bytes()
+            + self.meshes.values().map(|(_, bytes)| bytes).sum::<u64>()
+            + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
+    }
+}

@@ -9,6 +9,8 @@ use oh_render::{
 };
 use oh_world::lot::LotSpec;
 
+/// Shared loading, visibility and instanced drawing for lot objects.
+pub mod objects;
 /// Structure geometry and camera-dependent cutaway for authored lots.
 pub mod structures;
 
