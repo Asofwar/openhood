@@ -67,6 +67,8 @@ pub struct WalkSample {
     pub failure: Option<RouteError>,
     pub pose: Pose,
     pub feet: [FootContact; 2],
+    /// Feet crossing the start of support during this tick.
+    pub footfalls: [bool; 2],
 }
 
 /// Interpolated presentation state in world coordinates and its model-space skeleton pose.
@@ -178,6 +180,7 @@ impl Walker {
             failure: None,
             pose,
             feet: [FootContact::default(); 2],
+            footfalls: [false; 2],
         };
         let mut actor = Self {
             previous: WalkFrame {
@@ -332,6 +335,7 @@ impl Walker {
 
     /// Advances one fixed simulation tick.
     pub fn tick(&mut self, nav: &Navigation) -> Result<()> {
+        self.current.footfalls = [false; 2];
         self.previous = WalkFrame {
             position: self.current.position,
             yaw: self.current.yaw,
@@ -393,7 +397,9 @@ impl Walker {
         } else {
             0.
         };
-        self.current.phase = (self.current.phase + traveled / CYCLE_DISTANCE).rem_euclid(1.);
+        let previous_phase = self.current.phase;
+        let phase_delta = traveled / CYCLE_DISTANCE;
+        self.current.phase = (previous_phase + phase_delta).rem_euclid(1.);
         let desired_weight = (speed / 0.7).clamp(0., 1.);
         self.weight = approach(
             self.weight,
@@ -429,7 +435,15 @@ impl Walker {
                 self.gesture = None;
             }
         }
-        self.animate(nav)
+        self.animate(nav)?;
+        self.current.footfalls = [0.115f32, 0.615].map(|contact| {
+            let distance = (contact - previous_phase).rem_euclid(1.);
+            traveled > 0.002 && distance > 0. && distance <= phase_delta
+        });
+        for (fall, foot) in self.current.footfalls.iter_mut().zip(self.current.feet) {
+            *fall &= foot.error.is_some_and(|error| error < 0.12);
+        }
+        Ok(())
     }
 
     fn follow(&mut self, nav: &Navigation, mut distance: f32) -> f32 {
