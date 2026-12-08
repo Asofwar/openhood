@@ -75,6 +75,8 @@ pub struct MemberActions {
     pub returns: u32,
     pub missed: u32,
     pub credit: u64,
+    pub gardening_points: u8,
+    pub gardening_level: u8,
 }
 
 /// Activity recorded between two consecutive day boundaries.
@@ -107,6 +109,7 @@ impl HouseholdSession {
             let mut profile = actions::needs_profile()?;
             profile.override_initial(energy, engagement)?;
             scene.configure_needs(actor, profile, true)?;
+            scene.configure_gardening(actor, actions::WATER.0)?;
         }
         scene.set_calendar(GameClock::new(0))?;
         for (actor, kind, start, end, credit, x) in [
@@ -182,6 +185,7 @@ impl HouseholdSession {
             }
             scene.take_need_events();
             scene.take_audio_events().for_each(drop);
+            scene.take_skill_events();
             for record in scene.take_attendance_events() {
                 if let Some(member) = members
                     .iter_mut()
@@ -200,13 +204,24 @@ impl HouseholdSession {
                 }
             }
             let clock = scene.calendar_mut().context("missing household calendar")?;
+            let mut ended_day = None;
             for event in clock.take_events() {
                 if event.kind == CalendarEventKind::DayStarted {
-                    summary.push(DaySummary {
-                        day: event.minute / oh_sim::clock::MINUTES_PER_DAY - 1,
-                        members: std::mem::replace(&mut members, empty_counts()),
-                    });
+                    ended_day = Some(event.minute / oh_sim::clock::MINUTES_PER_DAY - 1);
                 }
+            }
+            if let Some(day) = ended_day {
+                for member in &mut members {
+                    let progress = scene
+                        .gardening(member.actor)
+                        .context("missing gardening skill")?;
+                    member.gardening_points = progress.points;
+                    member.gardening_level = progress.level;
+                }
+                summary.push(DaySummary {
+                    day,
+                    members: std::mem::replace(&mut members, empty_counts()),
+                });
             }
         }
         Ok(summary)
