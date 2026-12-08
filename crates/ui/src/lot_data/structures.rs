@@ -52,6 +52,15 @@ pub struct Structures {
 }
 
 impl Structures {
+    pub(crate) fn translate_horizontal(&mut self, [x, z]: [f32; 2]) {
+        self.mesh.translate([x, 0., z]);
+        for part in &mut self.parts {
+            if let Some((origin, _)) = &mut part.cut_plane {
+                *origin += Vec2::new(x, z);
+            }
+        }
+    }
+
     /// Returns the static geometry for all building parts.
     pub fn mesh(&self) -> &PreparedMesh {
         &self.mesh

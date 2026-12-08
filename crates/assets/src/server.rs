@@ -69,6 +69,31 @@ impl<T> Clone for Handle<T> {
     }
 }
 
+impl<T> Handle<T> {
+    /// Releases this request and discards its result when no other leases remain.
+    /// A decode already running may finish, but it cannot publish to a replacement request.
+    pub fn discard(mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let mut cache = shared.cache.lock().unwrap();
+        drop(self.entry.take());
+        let unused = cache
+            .records
+            .get(&self.key)
+            .is_some_and(|record| Arc::strong_count(&record.entry) == 1);
+        if unused {
+            let record = cache.records.remove(&self.key).unwrap();
+            if let Some((job, _)) = &record.pending {
+                cache.queue.remove(job);
+            }
+            cache.metrics.resident_bytes -= record.bytes;
+            drop(cache);
+            drop(record);
+        }
+    }
+}
+
 impl<T: Send + Sync + 'static> Handle<T> {
     /// Returns the current state without waiting for the worker.
     pub fn state(&self) -> AssetState<T> {
@@ -88,6 +113,9 @@ impl<T: Send + Sync + 'static> Handle<T> {
 
 impl<T> Drop for Handle<T> {
     fn drop(&mut self) {
+        if self.entry.is_none() {
+            return;
+        }
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -309,21 +337,17 @@ impl Shared {
     fn run(&self) {
         loop {
             let mut cache = self.cache.lock().unwrap();
-            let (key, decoder) = loop {
+            let (key, entry, decoder) = loop {
                 if cache.stopping {
                     return;
                 }
                 if let Some(item) = cache.queue.pop_first() {
-                    let (_, decoder) = cache
-                        .records
-                        .get_mut(&item.key)
-                        .unwrap()
-                        .pending
-                        .take()
-                        .unwrap();
+                    let record = cache.records.get_mut(&item.key).unwrap();
+                    let (_, decoder) = record.pending.take().unwrap();
+                    let entry = Arc::downgrade(&record.entry);
                     cache.metrics.loads += 1;
                     cache.running += 1;
-                    break (item.key, decoder);
+                    break (item.key, entry, decoder);
                 }
                 cache = self.available.wait(cache).unwrap();
             };
@@ -333,6 +357,15 @@ impl Shared {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)));
             let mut cache = self.cache.lock().unwrap();
             cache.running -= 1;
+            let current = cache
+                .records
+                .get(&key)
+                .is_some_and(|record| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(&record.entry)));
+            if !current {
+                drop(cache);
+                drop(decoded);
+                continue;
+            }
             let mut evicted = Vec::new();
             let mut rejected = None;
             let value = decoded.and_then(|asset| {

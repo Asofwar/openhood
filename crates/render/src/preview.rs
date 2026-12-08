@@ -37,6 +37,18 @@ pub struct PreparedMesh {
 }
 
 impl PreparedMesh {
+    /// Offsets positions and the culling center without modifying normals or bounds.
+    pub fn translate(&mut self, offset: [f32; 3]) {
+        for vertex in &mut self.vertices {
+            for (position, offset) in vertex.position.iter_mut().zip(offset) {
+                *position += offset;
+            }
+        }
+        for (center, offset) in self.center.iter_mut().zip(offset) {
+            *center += offset;
+        }
+    }
+
     /// Returns the bytes occupied by its vertex, triangle and line arrays.
     pub fn buffer_bytes(&self) -> usize {
         std::mem::size_of_val(self.vertices.as_slice())

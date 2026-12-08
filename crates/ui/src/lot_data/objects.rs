@@ -192,34 +192,53 @@ impl LotObjects {
             lod_distance.is_finite() && lod_distance > 0.,
             "invalid LOD distance"
         );
+        let mut result = Self {
+            placements: Vec::new(),
+            models: BTreeMap::new(),
+            images: BTreeMap::new(),
+            lod_distance,
+        };
+        result.extend_lot(lot, Vec3::ZERO, |id| id);
+        Ok(result)
+    }
+
+    pub(crate) fn set_neighborhood_lots<'a>(
+        &mut self,
+        lots: impl Iterator<Item = (&'a LotSpec, Vec3)>,
+    ) {
+        self.placements.clear();
+        let mut ids = 1..;
+        for (lot, origin) in lots {
+            self.extend_lot(lot, origin, |_| ids.next().unwrap());
+        }
+        let models: BTreeSet<_> = self.placements.iter().map(|object| object.key).collect();
+        self.models.retain(|key, _| models.contains(key));
+    }
+
+    fn extend_lot(
+        &mut self,
+        lot: &LotSpec,
+        origin: Vec3,
+        mut placement_id: impl FnMut(u32) -> u32,
+    ) {
         let elevations: BTreeMap<_, _> = lot
             .levels
             .iter()
             .map(|level| (level.id, level.elevation))
             .collect();
-        let placements = lot
-            .objects
-            .iter()
-            .map(|object| {
-                let mut position = Vec3::from_array(object.position);
-                position.y += elevations[&object.level];
-                Placement {
-                    id: object.id,
-                    level: object.level,
-                    key: object.model.0,
-                    position,
-                    scale: object.scale,
-                    transform: Instance::new(position.to_array(), object.scale, object.yaw),
-                    lod: None,
-                }
-            })
-            .collect();
-        Ok(Self {
-            placements,
-            models: BTreeMap::new(),
-            images: BTreeMap::new(),
-            lod_distance,
-        })
+        self.placements.extend(lot.objects.iter().map(|object| {
+            let mut position = origin + Vec3::from_array(object.position);
+            position.y += elevations[&object.level];
+            Placement {
+                id: placement_id(object.id),
+                level: object.level,
+                key: object.model.0,
+                position,
+                scale: object.scale,
+                transform: Instance::new(position.to_array(), object.scale, object.yaw),
+                lod: None,
+            }
+        }));
     }
 
     /// Queues new resources, reports missing ones, and groups visible instances.
