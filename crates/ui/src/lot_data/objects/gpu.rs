@@ -4,13 +4,12 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
-use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, CameraView, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
     RenderTarget, SceneInstances,
 };
 
-use super::{BatchKey, ObjectFrame, ObjectGroup};
+use super::{BatchKey, ObjectFrame, ObjectGroup, TextureFrame};
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -31,7 +30,7 @@ pub struct LotObjectGpu {
     buffer: InstanceBuffer,
     transforms: Vec<Instance>,
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
-    images: BTreeMap<Tgi, (GpuImage, u64)>,
+    images: BTreeMap<TextureFrame, (GpuImage, u64)>,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -124,7 +123,7 @@ impl LotObjectGpu {
             let mesh_bytes = model.lods[group.lod_index].mesh.buffer_bytes() as u64;
             let images_bytes = image_keys
                 .difference(&chosen_images)
-                .map(|key| frame.images[key].data.len() as u64)
+                .map(|&key| frame.image(key).data.len() as u64)
                 .sum::<u64>();
             if planned_bytes + mesh_bytes + images_bytes > self.budget {
                 stats.omitted_by_budget += group.instances.len();
@@ -137,7 +136,7 @@ impl LotObjectGpu {
             new_bytes += image_keys
                 .difference(&chosen_images)
                 .filter(|key| !self.images.contains_key(key))
-                .map(|key| frame.images[key].data.len() as u64)
+                .map(|&key| frame.image(key).data.len() as u64)
                 .sum::<u64>();
             chosen_images.extend(image_keys);
             let start = self.transforms.len() as u32;
@@ -157,7 +156,7 @@ impl LotObjectGpu {
         }
         for key in chosen_images {
             self.images.entry(key).or_insert_with(|| {
-                let data = &frame.images[&key];
+                let data = frame.image(key);
                 stats.texture_uploads += 1;
                 (
                     renderer.upload_image(device, queue, data),

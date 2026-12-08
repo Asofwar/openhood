@@ -1,9 +1,10 @@
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use oh_assets::{
     catalog::{Catalog, Localization},
@@ -17,12 +18,35 @@ use oh_world::lot::LotSpec;
 
 use crate::viewer_data::{load_geometry, object_recipe, read_texture, ColorLod, TextureOptions};
 
+mod animation;
 mod gpu;
+use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 
 struct ObjectModel {
     lods: Vec<ColorLod>,
     radius: f32,
+}
+
+enum ObjectImage {
+    Static(PreparedTexture),
+    Animated(TextureSequence),
+}
+
+impl ObjectImage {
+    fn frame(&self, index: usize) -> &PreparedTexture {
+        match self {
+            Self::Static(image) => image,
+            Self::Animated(sequence) => &sequence.frames()[index],
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Static(image) => image.data.len(),
+            Self::Animated(sequence) => sequence.resident_bytes(),
+        }
+    }
 }
 
 /// Opens the lot asset cache with a strict CPU residency budget for decoded data.
@@ -75,6 +99,7 @@ fn register_decoders(
     demo: bool,
     recipes: BTreeMap<Tgi, Recipe>,
 ) -> Result<()> {
+    let image_budget = server.metrics().budget_bytes;
     server.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
         let generated = if demo { super::demo::model(key)? } else { None };
@@ -109,11 +134,23 @@ fn register_decoders(
             None
         };
         let image = match (generated, recipes.get(&key)) {
-            (Some(image), _) => image,
-            (None, Some(recipe)) => object_recipe::compose_program(vfs, recipe, textures)?,
-            (None, None) => read_image(vfs, key, textures)?,
+            (Some(image), _) => ObjectImage::Static(image),
+            (None, Some(recipe)) => {
+                ObjectImage::Static(object_recipe::compose_program(vfs, recipe, textures)?)
+            }
+            (None, None) if key.type_id == types::ANIM => {
+                let entry = vfs
+                    .get(&key)
+                    .with_context(|| format!("missing ANIM {key}"))?;
+                ObjectImage::Animated(TextureSequence::decode(
+                    &vfs.read(&entry)?,
+                    textures,
+                    image_budget,
+                )?)
+            }
+            (None, None) => ObjectImage::Static(read_image(vfs, key, textures)?),
         };
-        let bytes = image.data.len();
+        let bytes = image.resident_bytes();
         Ok(LoadedAsset::new(image, bytes))
     })
 }
@@ -159,20 +196,26 @@ pub struct ObjectGroup {
     lod_index: usize,
     distance: f32,
     diffuse: Option<Tgi>,
-    colors: Vec<Option<Tgi>>,
+    colors: Vec<Option<TextureFrame>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TextureFrame {
+    key: Tgi,
+    index: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
     mesh: Tgi,
     lod: u32,
-    colors: Vec<Option<Tgi>>,
+    colors: Vec<Option<TextureFrame>>,
 }
 
 impl ObjectGroup {
     pub(super) fn uses_placement_diffuse(&self) -> bool {
         self.diffuse
-            .is_some_and(|key| self.colors.contains(&Some(key)))
+            .is_some_and(|key| self.colors.iter().flatten().any(|image| image.key == key))
     }
 
     fn batch_key(&self, model: &ObjectModel) -> BatchKey {
@@ -190,14 +233,38 @@ pub struct ObjectFrame {
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
     models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
-    images: BTreeMap<Tgi, AssetRef<PreparedTexture>>,
+    images: BTreeMap<Tgi, SceneImage>,
+}
+
+struct SceneImage {
+    value: AssetRef<ObjectImage>,
+    index: usize,
+    next_frame: Option<Duration>,
+}
+
+struct ImageRequest {
+    handle: Handle<ObjectImage>,
+    started: Option<Instant>,
+}
+
+impl ObjectFrame {
+    fn image(&self, frame: TextureFrame) -> &PreparedTexture {
+        self.images[&frame.key].value.frame(frame.index)
+    }
+
+    pub(super) fn next_animation_frame(&self) -> Option<Duration> {
+        self.images
+            .values()
+            .filter_map(|image| image.next_frame)
+            .min()
+    }
 }
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
 pub struct LotObjects {
     placements: Vec<Placement>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
-    images: BTreeMap<Tgi, Handle<PreparedTexture>>,
+    images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
 }
 
@@ -276,6 +343,16 @@ impl LotObjects {
         server: &AssetServer,
         view: &CameraView,
         levels: Option<&[u32]>,
+    ) -> ObjectFrame {
+        self.update_at(server, view, levels, Instant::now())
+    }
+
+    pub(super) fn update_at(
+        &mut self,
+        server: &AssetServer,
+        view: &CameraView,
+        levels: Option<&[u32]>,
+        now: Instant,
     ) -> ObjectFrame {
         let eye = Vec3::from_array(view.eye());
         let mut frame = ObjectFrame {
@@ -380,6 +457,7 @@ impl LotObjects {
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
+                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             } else {
@@ -410,6 +488,7 @@ impl LotObjects {
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
+                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             }
@@ -469,8 +548,9 @@ fn resolve_colors(
     group: &mut ObjectGroup,
     server: &AssetServer,
     frame: &mut ObjectFrame,
-    handles: &mut BTreeMap<Tgi, Handle<PreparedTexture>>,
+    handles: &mut BTreeMap<Tgi, ImageRequest>,
     active: &mut BTreeSet<Tgi>,
+    now: Instant,
 ) -> bool {
     let mut ready = true;
     let lod = &frame.models[&group.key].lods[group.lod_index];
@@ -483,11 +563,11 @@ fn resolve_colors(
                 continue;
             }
             if let Entry::Vacant(entry) = frame.images.entry(key) {
-                match handles
-                    .entry(key)
-                    .or_insert_with(|| server.load_at_distance(key, group.distance))
-                    .state()
-                {
+                let request = handles.entry(key).or_insert_with(|| ImageRequest {
+                    handle: server.load_at_distance(key, group.distance),
+                    started: None,
+                });
+                match request.handle.state() {
                     AssetState::Loading => {
                         ready = false;
                         break;
@@ -497,11 +577,29 @@ fn resolve_colors(
                         continue;
                     }
                     AssetState::Ready(image) => {
-                        entry.insert(image);
+                        let (index, next_frame) = match &*image {
+                            ObjectImage::Static(_) => (0, None),
+                            ObjectImage::Animated(sequence) => {
+                                let start = *request.started.get_or_insert(now);
+                                let elapsed = now.saturating_duration_since(start);
+                                (
+                                    sequence.frame_index(elapsed),
+                                    sequence.time_until_next_frame(elapsed),
+                                )
+                            }
+                        };
+                        entry.insert(SceneImage {
+                            value: image,
+                            index,
+                            next_frame,
+                        });
                     }
                 }
             }
-            color = Some(key);
+            color = Some(TextureFrame {
+                key,
+                index: frame.images[&key].index,
+            });
             break;
         }
         group.colors.push(color);

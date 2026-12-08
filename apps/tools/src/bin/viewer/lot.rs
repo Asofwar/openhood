@@ -630,6 +630,9 @@ impl LotApp {
                 {
                     ui.ctx().request_repaint();
                 }
+                if let Some(delay) = status.next_animation_frame {
+                    ui.ctx().request_repaint_after(delay);
+                }
                 self.frame_status = status;
                 self.render_error = None;
                 paint_viewport(ui, rect, *id);

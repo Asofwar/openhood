@@ -32,11 +32,12 @@ fn key(lot: Tgi, (type_id, group): (u32, u32)) -> Tgi {
 pub(in crate::lot_data) struct GroundFloorGeometry {
     pub omitted: usize,
     pub sloped: BTreeMap<u32, [f32; 4]>,
+    pub centers: BTreeMap<u32, f32>,
     /// Covered triangles in source order: north, east, south, west.
     pub mixed: BTreeMap<u32, [bool; 4]>,
 }
 
-/// Adds ground cells covered by a verified planar set of floor triangles.
+/// Adds ground cells covered by verified floor geometry.
 pub(super) fn add_ground_floors(
     package: &Package,
     lot: Tgi,
@@ -78,11 +79,15 @@ pub(super) fn add_ground_floors(
                 geometry.omitted += 1;
                 continue;
             };
+            let mixed = pieces != [pieces[0]; 4];
+            let nw_se = f64::from(nw) + f64::from(se);
+            let sw_ne = f64::from(sw) + f64::from(ne);
+            let planar = nw_se == sw_ne;
             if pieces
                 .iter()
                 .any(|id| *id != 0 && !palette.contains_key(id))
                 || flags.sample(0, x, z) != Some(u8::MAX)
-                || f64::from(nw) + f64::from(se) != f64::from(sw) + f64::from(ne)
+                || (!mixed && !planar)
             {
                 geometry.omitted += 1;
                 continue;
@@ -92,8 +97,12 @@ pub(super) fn add_ground_floors(
             if corners != [elevation; 4] {
                 geometry.sloped.insert(id, corners);
             }
-            if pieces != [pieces[0]; 4] {
+            if mixed {
                 geometry.mixed.insert(id, pieces.map(|index| index != 0));
+                // The installed floor renderer joins the sectors on the higher diagonal.
+                if !planar {
+                    geometry.centers.insert(id, (nw_se.max(sw_ne) * 0.5) as f32);
+                }
             }
             spec.floors.push(FloorSpec {
                 id,

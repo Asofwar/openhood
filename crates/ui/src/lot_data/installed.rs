@@ -255,6 +255,7 @@ pub(super) fn apply_surface_finishes(
                 super::structures::FloorDetail {
                     elevations,
                     sectors,
+                    center_elevation: ground_floors.centers.get(&floor.id).copied(),
                 },
             );
         }

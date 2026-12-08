@@ -53,7 +53,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert_eq!(spec.size, [20, 30]);
     assert_eq!(spec.objects.len(), 58);
     let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
-    assert_eq!(ground, 169);
+    assert_eq!(ground, 177);
     assert_eq!(spec.floors.len() - ground, 182);
     assert_eq!(spec.walls.len(), 67);
     let cut_walls = spec
@@ -152,9 +152,10 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     println!("{} objects with authored diffuse", status.authored_diffuse);
     assert_eq!(status.authored_diffuse, 50, "{:?}", status.issues);
     assert_eq!(texture_issues, 0, "{:?}", status.issues);
+    assert!(status.next_animation_frame.is_some());
     assert!(
         status.issues.iter().any(|issue| {
-            issue.contains("finish programs identified for 130 wall sides and 301 floor cells")
+            issue.contains("finish programs identified for 130 wall sides and 309 floor cells")
         }),
         "{:?}",
         status.issues

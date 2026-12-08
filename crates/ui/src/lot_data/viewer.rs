@@ -100,6 +100,7 @@ pub struct LotFrameStatus {
     pub batches: usize,
     pub over_budget: usize,
     pub pending_resources: usize,
+    pub next_animation_frame: Option<std::time::Duration>,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -482,6 +483,7 @@ impl OpenLot {
             batches: prepared.stats.batches,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: self.assets.metrics().pending,
+            next_animation_frame: frame.next_animation_frame(),
             issues: self.structure_issues.clone(),
             ..Default::default()
         };

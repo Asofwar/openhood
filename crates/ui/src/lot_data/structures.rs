@@ -170,6 +170,8 @@ pub(super) struct RoofWalls {
 pub(super) struct FloorDetail {
     /// Absolute elevations at NW, SW, SE and NE.
     pub elevations: Option<[f32; 4]>,
+    /// Native center elevation for a tessellated, nonplanar floor.
+    pub center_elevation: Option<f32>,
     /// Painted sectors adjacent to the north, east, south and west edges.
     pub sectors: Option<[Option<u32>; 4]>,
 }
@@ -281,7 +283,10 @@ pub(super) fn prepare_structures_with_details(
             );
         };
         if let Some(sectors) = sectors {
-            let center = (positions[0] + positions[2]) * 0.5;
+            let mut center = (positions[0] + positions[2]) * 0.5;
+            if let Some(y) = detail.and_then(|item| item.center_elevation) {
+                center.y = y;
+            }
             for ([a, b], material) in [[3, 0], [2, 3], [1, 2], [0, 1]].into_iter().zip(sectors) {
                 if let Some(material) = material {
                     face(
@@ -568,39 +573,47 @@ mod tests {
     }
 
     #[test]
-    fn a_planar_floor_draws_only_its_painted_sectors() -> Result<()> {
+    fn a_mixed_floor_draws_only_its_painted_sectors_at_the_correct_elevation() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
         lot.floors.truncate(1);
         let floor = &lot.floors[0];
-        let structures = prepare_structures_with_details(
-            &lot,
-            &[],
-            &BTreeMap::new(),
-            &BTreeMap::from([(
-                floor.id,
-                FloorDetail {
-                    elevations: Some([0., 1., 1., 0.]),
-                    sectors: Some([Some(floor.material), None, None, None]),
-                },
-            )]),
-        )?
-        .unwrap();
-        let index = structures
-            .parts()
-            .iter()
-            .position(|part| part.kind == StructureKind::Floor)
+        for (heights, center_elevation, expected_y) in [
+            ([0., 1., 1., 0.], None, 0.5),
+            ([0., 1., 0., 2.], Some(1.5), 1.5),
+        ] {
+            let structures = prepare_structures_with_details(
+                &lot,
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::from([(
+                    floor.id,
+                    FloorDetail {
+                        elevations: Some(heights),
+                        center_elevation,
+                        sectors: Some([Some(floor.material), None, None, None]),
+                    },
+                )]),
+            )?
             .unwrap();
-        let mesh = structures.mesh();
-        let triangle = mesh.parts[index].clone();
-        assert_eq!(triangle.len(), 3);
-        let vertices: Vec<_> = triangle
-            .map(|index| mesh.vertices[mesh.triangles[index as usize] as usize].position)
-            .collect();
-        let min = grid_point(floor.bounds.min, lot.cell_size);
-        let max = grid_point(floor.bounds.max, lot.cell_size);
-        assert!(vertices.contains(&[min.x, 0., min.y]));
-        assert!(vertices.contains(&[max.x, 0., min.y]));
-        assert!(vertices.contains(&[(min.x + max.x) * 0.5, 0.5, (min.y + max.y) * 0.5]));
+            let floor_parts: Vec<_> = structures
+                .parts()
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.kind == StructureKind::Floor)
+                .collect();
+            assert_eq!(floor_parts.len(), 1);
+            let mesh = structures.mesh();
+            let triangle = mesh.parts[floor_parts[0].0].clone();
+            assert_eq!(triangle.len(), 3);
+            let vertices: Vec<_> = triangle
+                .map(|index| mesh.vertices[mesh.triangles[index as usize] as usize].position)
+                .collect();
+            let min = grid_point(floor.bounds.min, lot.cell_size);
+            let max = grid_point(floor.bounds.max, lot.cell_size);
+            assert!(vertices.contains(&[min.x, heights[0], min.y]));
+            assert!(vertices.contains(&[max.x, heights[3], min.y]));
+            assert!(vertices.contains(&[(min.x + max.x) * 0.5, expected_y, (min.y + max.y) * 0.5]));
+        }
         Ok(())
     }
 }

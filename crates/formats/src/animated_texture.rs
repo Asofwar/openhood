@@ -2,15 +2,27 @@
 
 use crate::rcol::{self, reader::Reader, Error};
 
+const MIN_PLAYBACK_RATE: f64 = 1e-5;
+
 /// A sequence of separately encoded DDS images.
 #[derive(Debug)]
 pub struct AnimatedTexture<'a> {
-    /// The timing scalar from the ANIM header. Its playback units are unverified.
+    /// The source frame rate in frames per second, before applying the native fallback.
     pub timing: f32,
     frames: Vec<&'a [u8]>,
 }
 
 impl<'a> AnimatedTexture<'a> {
+    /// Returns the effective base frame rate, before any per-material playback override.
+    pub fn frame_rate_hz(&self) -> f64 {
+        let rate = f64::from(self.timing);
+        if rate > MIN_PLAYBACK_RATE {
+            rate
+        } else {
+            1.
+        }
+    }
+
     /// Returns the initial DDS image for a static preview.
     pub fn first_frame(&self) -> &'a [u8] {
         self.frames[0]
@@ -39,7 +51,7 @@ fn parse_chunk(data: &[u8]) -> Result<AnimatedTexture<'_>, Error> {
         return Err(Error::Invalid("ANIM version"));
     }
     let timing = f32::from_bits(reader.word()?);
-    if !timing.is_finite() || timing <= 0. {
+    if !timing.is_finite() {
         return Err(Error::Invalid("ANIM timing"));
     }
     let count = reader.count()?;
@@ -105,8 +117,22 @@ mod tests {
         let data = fixture();
         let animation = parse(&data).unwrap();
         assert_eq!(animation.timing, 2.5);
+        assert_eq!(animation.frame_rate_hz(), 2.5);
         assert_eq!(animation.frames(), [&data[68..197], &data[197..326]]);
         assert_eq!(animation.first_frame(), &data[68..197]);
+    }
+
+    #[test]
+    fn uses_the_native_fallback_for_low_rates() {
+        let mut data = fixture();
+        for rate in [-2.0f32, 0., 1e-5] {
+            data[52..56].copy_from_slice(&rate.to_bits().to_le_bytes());
+            assert_eq!(parse(&data).unwrap().frame_rate_hz(), 1.);
+        }
+        data[52..56].copy_from_slice(&0.125f32.to_bits().to_le_bytes());
+        assert_eq!(parse(&data).unwrap().frame_rate_hz(), 0.125);
+        data[52..56].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        assert!(parse(&data).is_err());
     }
 
     #[test]
