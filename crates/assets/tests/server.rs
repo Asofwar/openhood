@@ -230,3 +230,41 @@ fn failed_decode_can_be_retried_after_releasing_its_handle() -> anyhow::Result<(
     assert_eq!(server.metrics().loads, 2);
     Ok(())
 }
+
+#[test]
+fn discarded_decode_cannot_publish_into_a_replacement_request() -> anyhow::Result<()> {
+    let (_root, vfs) = fixture()?;
+    let mut server = AssetServer::with_resident_limit(vfs, 1, 8)?;
+    let (started, starts) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Mutex::new(release);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    server.register(move |_vfs, _key| {
+        let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        started.send(attempt)?;
+        if attempt == 0 {
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?;
+        }
+        Ok(LoadedAsset::new(vec![attempt as u8; 4], 4))
+    })?;
+
+    let deadline = Duration::from_secs(5);
+    let stale = server.load::<Vec<u8>>(key(1));
+    assert_eq!(starts.recv_timeout(deadline)?, 0);
+    stale.discard();
+    let fresh = server.load::<Vec<u8>>(key(1));
+    resume.send(())?;
+    assert_eq!(starts.recv_timeout(deadline)?, 1);
+    let AssetState::Ready(data) = await_state(&fresh) else {
+        panic!("replacement request failed");
+    };
+    assert_eq!(&*data, &[1; 4]);
+    assert_eq!(server.metrics().resident_bytes, 4);
+    drop(data);
+    fresh.discard();
+    assert_eq!(server.metrics().resident_bytes, 0);
+    Ok(())
+}

@@ -27,7 +27,7 @@ use oh_ui::{
 use oh_vfs::Vfs;
 
 #[path = "interface.rs"]
-mod interface;
+pub(super) mod interface;
 
 enum Command {
     Select(u32),

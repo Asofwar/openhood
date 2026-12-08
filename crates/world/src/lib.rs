@@ -6,3 +6,5 @@
 pub mod action;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
+/// Authored neighborhood cells and stable lot placement.
+pub mod neighborhood;

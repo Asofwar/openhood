@@ -17,7 +17,7 @@ const LINE: Color32 = Color32::from_rgb(61, 81, 73);
 const ACCENT: Color32 = Color32::from_rgb(241, 190, 123);
 const ALERT: Color32 = Color32::from_rgb(255, 169, 142);
 
-pub(super) fn style(context: &egui::Context) {
+pub(crate) fn style(context: &egui::Context) {
     context.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = PANEL;

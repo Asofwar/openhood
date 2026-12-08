@@ -1,6 +1,7 @@
 //! Native game executable for the authored Courtyard household.
 
 mod app;
+mod city;
 
 use std::path::PathBuf;
 
@@ -21,6 +22,12 @@ struct Args {
     /// Use numerical start settings from a local installation for new games.
     #[arg(long, value_name = "DIRECTORY")]
     tuning_install: Option<PathBuf>,
+    /// Open the authored Cedar Landing neighborhood around the household.
+    #[arg(long)]
+    city: bool,
+    /// Store Cedar Landing lot edits in this directory.
+    #[arg(long, requires = "city", value_name = "DIRECTORY")]
+    city_edits: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -47,10 +54,24 @@ fn main() -> Result<()> {
             .with_min_inner_size([1000., 670.]),
         ..Default::default()
     };
+    let title = if args.city {
+        "OpenHood · Cedar Landing"
+    } else {
+        "OpenHood · Courtyard Studio"
+    };
     eframe::run_native(
-        "OpenHood · Courtyard Studio",
+        title,
         options,
-        Box::new(move |cc| Ok(Box::new(app::GameApp::new(cc, session, tuning, slot)?))),
+        Box::new(move |cc| {
+            if args.city {
+                let edits = args
+                    .city_edits
+                    .unwrap_or_else(|| PathBuf::from("cedar-edits"));
+                Ok(Box::new(city::CityApp::new(cc, session, &edits)?))
+            } else {
+                Ok(Box::new(app::GameApp::new(cc, session, tuning, slot)?))
+            }
+        }),
     )
     .map_err(|error| anyhow!("cannot open the game window: {error}"))
 }
