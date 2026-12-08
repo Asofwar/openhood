@@ -13,6 +13,28 @@ pub(super) fn run(
     output_dir: Option<&Path>,
     output: &mut impl Write,
 ) -> Result<()> {
+    writeln!(output, "TGI\tPackage\tModule\tMetadata version\tBytes")?;
+    visit(game_dir, |key, label, assembly| {
+        if let Some(dir) = output_dir {
+            extract(dir, key, &assembly.image)?;
+        }
+        writeln!(
+            output,
+            "{}\t{}\t{}\t{}\t{}",
+            key,
+            label.escape_debug(),
+            assembly.metadata.module_name.escape_debug(),
+            assembly.metadata.version.escape_debug(),
+            assembly.image.len(),
+        )?;
+        Ok(())
+    })
+}
+
+pub(super) fn visit(
+    game_dir: &Path,
+    mut visitor: impl FnMut(Tgi, &str, s3sa::ScriptAssembly) -> Result<()>,
+) -> Result<()> {
     let bin = game_dir.join("Game/Bin");
     let mut packages = Vec::new();
     for entry in fs::read_dir(&bin).with_context(|| format!("cannot read {}", bin.display()))? {
@@ -28,7 +50,6 @@ pub(super) fn run(
     }
     packages.sort_unstable();
 
-    writeln!(output, "TGI\tPackage\tModule\tMetadata version\tBytes")?;
     for path in packages {
         let package =
             Package::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -43,18 +64,7 @@ pub(super) fn run(
                 .with_context(|| format!("cannot read {} from {}", entry.tgi, path.display()))?;
             let assembly = s3sa::parse(&assembly)
                 .with_context(|| format!("cannot decode {} from {}", entry.tgi, path.display()))?;
-            if let Some(dir) = output_dir {
-                extract(dir, entry.tgi, &assembly.image)?;
-            }
-            writeln!(
-                output,
-                "{}\t{}\t{}\t{}\t{}",
-                entry.tgi,
-                label.escape_debug(),
-                assembly.metadata.module_name.escape_debug(),
-                assembly.metadata.version.escape_debug(),
-                assembly.image.len(),
-            )?;
+            visitor(entry.tgi, &label, assembly)?;
         }
     }
     Ok(())

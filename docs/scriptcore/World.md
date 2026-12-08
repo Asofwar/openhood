@@ -1,0 +1,382 @@
+# ScriptCore.World
+
+| Метод | Сигнатура |
+| --- | --- |
+| World_RegisterCallbackMethodImpl | void(uint32, string, string) |
+| World_RegisterCallbackDelegateImpl | void(uint32, System.Delegate) |
+| World_GetTerrainHeightImpl | float32(float32, float32, bool) |
+| World_LotSetTerrainHeightImpl | void(uint64, float32, float32, float32) |
+| World_GetSeaLevelImpl | float32() |
+| World_GetPondLevelImpl | bool(float32, float32, float32&amp;) |
+| World_GetLevelHeightImpl | float32(float32, float32, int32) |
+| World_ResourceExistsImpl | bool(Sims3.SimIFace.ResourceKey) |
+| World_GetTerrainTypeImpl | int32(float32, float32, int32) |
+| World_GetTerrainSurfaceTypeImpl | int32(float32, float32, int32) |
+| World_AddObjectToObjectManagerImpl | void(uint64) |
+| World_AddObjectToObjectManagersImpl | bool(uint64, uint64, Sims3.SimIFace.Vector3, int32, Sims3.SimIFace.Vector3, uint32) |
+| World_RemoveObjectFromObjectManagerImpl | void(uint64) |
+| World_MoveObjectToObjectManager | void(uint64, uint64) |
+| World_AddObjectToSceneImpl | void(uint64) |
+| World_GetManagerIdForObject | uint64(uint64) |
+| World_GetGlobalObjectManagerId | uint64() |
+| World_GetTerrainExtentsImpl | Sims3.SimIFace.Rect() |
+| World_GetObjectScreenSpacePosImpl | bool(uint64, float32, float32, float32, Sims3.SimIFace.Vector2&amp;) |
+| World_GetScreenSpacePosImpl | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector2&amp;) |
+| World_LightSetDimmerImpl | void(uint64, float32) |
+| World_LightGetDimmerImpl | float32(uint64) |
+| World_LightSetColorImpl | void(uint64, float32, float32, float32) |
+| World_BurninateWindowImpl | void(uint64) |
+| World_ScratchObjectImpl | void(uint64, bool) |
+| World_SetObjectSnowImpl | void(uint64, bool) |
+| World_HasObjectSnowImpl | bool(uint64, bool) |
+| World_LotChangeDisplayLevelImpl | void(uint64, bool) |
+| World_LotSetDisplayLevelImpl | void(uint64, int32) |
+| World_LotSetVisibilityImpl | void(uint64, bool, bool) |
+| World_LotUpdateVisibilityImpl | void(uint64) |
+| World_LotShowRoofImpl | void(uint64, bool) |
+| World_LotRoofVisibleImpl | bool(uint64) |
+| World_LotRoofUpImpl | void(uint64) |
+| World_LotDoAutoRoofImpl | void(uint64) |
+| World_LotSetAutoRoofStyleImpl | void(uint64, Sims3.SimIFace.ResourceKey) |
+| World_LotGetAutoRoofStyleImpl | Sims3.SimIFace.ResourceKey(uint64) |
+| World_LotRemoveAllRoofsImpl | void(uint64) |
+| World_LotIsEmptyImpl | bool(uint64) |
+| World_LotSetForceDoorVisibilityCheckImpl | void(uint64, bool) |
+| World_DoesFoundationExistOnLotImpl | bool(uint64) |
+| World_IsDeckFoundationAtLotLocImpl | bool(uint64, float32, float32, int32) |
+| World_LotSetHighlightColorImpl | void(uint64, float32, float32, float32) |
+| World_AreHolidayHouseLightsEnabledImpl | bool(uint64) |
+| World_LotSetHolidayHouseLightsImpl | void(uint64, bool, bool, uint16, float32, float32, float32) |
+| World_LotGetDefaultAutoRoofStyleImpl | Sims3.SimIFace.ResourceKey(uint64) |
+| World_LotGetIsAutoRoofEnabledImpl | bool(uint64) |
+| World_LotAreRoofChangesAllowedImpl | bool(uint64) |
+| World_TreesWithinRadialRangeImpl | uint32(uint64, Sims3.SimIFace.Vector3, float32) |
+| World_LotClusterTreesImpl | void(uint64, bool) |
+| World_BulldozeLotImpl | void(uint64, bool, bool) |
+| World_ChimneyCapObjectFromFireplaceObjectImpl | uint64(uint64, uint64) |
+| World_FireplaceObjectFromChimneyObjectImpl | uint64(uint64, uint64) |
+| World_LotGetDisplayLevelInfoImpl | Sims3.SimIFace.LotDisplayLevelInfo(uint64) |
+| World_LotGetCornersImpl | Sims3.SimIFace.LotCorners(uint64) |
+| World_LotGetWorldToLotTransformImpl | Sims3.SimIFace.Matrix44(uint64) |
+| World_LotGetPtInsideImpl | Sims3.SimIFace.Vector3(uint64) |
+| World_SetActiveLotImpl | void(uint64) |
+| World_SetFocusLotImpl | void(uint64) |
+| World_SetWallCutawayFocusPosImpl | void(Sims3.SimIFace.Vector3) |
+| World_GetUpdateLightRigsImpl | bool() |
+| World_SetUpdateLightRigsImpl | void(bool) |
+| World_EnableCustomLightRiggingImpl | void(bool) |
+| World_SetStartTime | void(int64) |
+| World_SetAdvancedTime | void(int64) |
+| World_IsObjectOnScreenImpl | bool(uint64) |
+| World_EnableInGameAdsImpl | void(bool) |
+| World_SetTestingCheatsEnabledImpl | void(bool) |
+| World_EnableBuyDebugModeImpl | void(bool) |
+| World_RestrictBuildBuyInBuildingsImpl | void(bool) |
+| World_LoadHeightMapRelatedDataImpl | void(bool) |
+| World_UnloadHeightMapRelatedDataImpl | void(bool) |
+| World_BuildRoutingDataImpl | void() |
+| World_HasAnyRoofAtPosImpl | bool(Sims3.SimIFace.Vector3) |
+| World_HasAnyRoofOrFloorAbovePosImpl | bool(Sims3.SimIFace.Vector3) |
+| World_HasAnyRoofImpl | bool(uint64) |
+| World_HasAnyRoofWithAdjustableSlopeImpl | bool(uint64) |
+| World_CanSeeSkyFromPosImpl | bool(Sims3.SimIFace.Vector3) |
+| World_IsPosInsideGreenhouseImpl | bool(Sims3.SimIFace.Vector3) |
+| World_GetObjectTombRoomIdImpl | int16(uint64) |
+| World_GetRoomIdAtPosImpl | int16(Sims3.SimIFace.Vector3, int32) |
+| World_GetRoomIdAtPosOnLotImpl | int16(uint64, Sims3.SimIFace.Vector3, int32) |
+| World_SetImposterMode | void(bool) |
+| World_SetMapViewActiveLotMode | void(bool) |
+| World_RegenImposter | void(uint64) |
+| World_LotSnowUpdate | void(uint64) |
+| World_TestIfObjectsIntersect | bool(uint64, uint64, Sims3.SimIFace.Matrix44&amp;) |
+| World_TestObjectPlacementP | bool(uint64, uint32, Sims3.SimIFace.Vector3&amp;) |
+| World_TestObjectPlacementPE | bool(uint64, uint32, Sims3.SimIFace.Vector3&amp;, uint32, uint32&amp;, uint64[]&amp;, uint64[]&amp;) |
+| World_TestObjectPlacementPQ | bool(uint64, uint32, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;) |
+| World_TestObjectPlacementPQI | bool(uint64, uint32, uint64[], Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;) |
+| World_TestObjectPlacementPQE | bool(uint64, uint32, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;, uint32, uint32&amp;, uint64[]&amp;, uint64[]&amp;) |
+| World_TestObjectPlacementPQEI | bool(uint64, uint32, uint64[], Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;, uint32, uint32&amp;, uint64[]&amp;, uint64[]&amp;) |
+| World_FindGoodLocation | bool(uint64, Sims3.SimIFace.Vector3, int32, int32, uint32, uint32, int32, int32, System.Delegate, uint64[], Sims3.SimIFace.Vector3&amp;, float32&amp;, bool, int32, float32) |
+| World_FindGoodLocationAtCustomDepth | bool(uint64, Sims3.SimIFace.Vector3, int32, int32, uint32, uint32, int32, int32, System.Delegate, uint64[], float32, float32, Sims3.SimIFace.Vector3&amp;, float32&amp;, bool, int32, float32) |
+| World_FindPlaceOnRoad | bool(uint64, Sims3.SimIFace.Vector3&amp;, uint32, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;) |
+| World_FindPlacesOnRoad | bool(uint64, uint64[], Sims3.SimIFace.Vector3&amp;, uint32, uint32, float32, float32[]&amp;, float32[]&amp;) |
+| World_FindPlaceOnRoadOffScreen | bool(uint64, Sims3.SimIFace.Vector3&amp;, uint32, float32, float32[]&amp;, float32[]&amp;) |
+| World_FindPointsOnRoofs | bool(uint64, uint32, float32[]&amp;) |
+| World_FindPointsOnRoofsAbove | bool(uint64, float32[]&amp;, float32[]&amp;) |
+| World_FindPondRepresentativePositions | bool(uint64, float32[]&amp;) |
+| World_GetAllPondIds | bool(uint64, uint32[]&amp;) |
+| World_GetPondInfo | bool(uint32, uint64, Sims3.SimIFace.PondInfo&amp;) |
+| World_GetPondAtPoint | uint32(uint64, Sims3.SimIFace.Vector3) |
+| World_GetNumPonds | uint32(uint64) |
+| World_FindPlaceOutsideLot | bool(uint64, uint32&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_IsSimNearShoreline | bool(uint64, Sims3.SimIFace.Vector3&amp;) |
+| World_FindPlacesOnShoreline | bool(uint64, Sims3.SimIFace.Vector3&amp;, uint32, bool, float32[]&amp;, float32[]&amp;) |
+| World_FindPlacesToDisembarkOnShoreline | bool(uint64, Sims3.SimIFace.Vector3&amp;, uint32, float32[]&amp;, float32[]&amp;) |
+| World_FindGoodLocationForSpecialLotObject | bool(uint64, uint64, uint64, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Quaternion&amp;) |
+| World_PickWallAtWindowPoint | bool(int32, int32, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_PickFloorAtWindowPoint | bool(int32, int32, Sims3.SimIFace.Vector3&amp;) |
+| World_ArePointsConnectedByLand | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3) |
+| World_ArePointsInSameBodyOfWater | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3) |
+| World_GetLotLocationImpl | uint64(Sims3.SimIFace.Vector3, Sims3.SimIFace.LotLocation&amp;, Sims3.SimIFace.eRoomDefinition) |
+| World_GetLotLocationAtFloorImpl | uint64(Sims3.SimIFace.Vector3, Sims3.SimIFace.LotLocation&amp;, Sims3.SimIFace.eRoomDefinition) |
+| World_IsPositionOutsideImpl | bool(Sims3.SimIFace.Vector3) |
+| World_IsOnRoofImpl | bool(uint64) |
+| World_GetRoomIdImpl | int16(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.eRoomDefinition) |
+| World_GetWorldPositionImpl | void(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.Vector3&amp;) |
+| World_GetObjectsImpl | uint64[](uint64, Sims3.SimIFace.LotLocation) |
+| World_GetObjectCountImpl | uint32(uint64, Sims3.SimIFace.LotLocation) |
+| World_ObjectGetProductKey | Sims3.SimIFace.ResourceKey(uint64) |
+| World_ObjectSetModel | void(uint64, string, uint32) |
+| World_ObjectSetModelKey | void(uint64, Sims3.SimIFace.ResourceKey) |
+| World_ObjectPreloadMaterial | void(uint64, string) |
+| World_ObjectSetMaterial | void(uint64, string, float32, bool) |
+| World_ObjectSetGeometryVisibilityState | void(uint64, string) |
+| World_ObjectSetCustomLightRig | void(uint64, string) |
+| World_ObjectSetOpacity | void(uint64, float32, float32) |
+| World_ObjectSetOpacityTransition | void(uint64, float32, float32, float32) |
+| World_ObjectSetNeverFade | void(uint64, bool) |
+| World_ObjectPropagateFade | void(uint64, bool) |
+| World_ObjectSetDoNotDrawModel | void(uint64, bool) |
+| World_ObjectSetColorTint | void(uint64, float32, float32, float32, float32) |
+| World_ObjectSetColorTintTransition | void(uint64, float32, float32, float32, float32, float32, float32, float32) |
+| World_ObjectSetGhostState | void(uint64, uint32, uint32) |
+| World_ObjectSetSculptureType | void(uint64, uint32) |
+| World_ObjectSetVisualOverride | bool(uint64, uint32, float32[]) |
+| World_ObjectRemoveVisualOverride | bool(uint64, uint32) |
+| World_ObjectSetCurrentLotFlag | void(uint64, bool) |
+| World_ObjectDetachAutoDestroyEffects | void(uint64, bool) |
+| World_ObjectSetElevationOffset | void(uint64, float32) |
+| World_ObjectGetElevationOffset | float32(uint64) |
+| World_ObjectSetHiddenFlags | void(uint64, uint32) |
+| World_ObjectSetHiddenFlagsWithWorldFootprint | void(uint64, uint32) |
+| World_ObjectGetHiddenFlags | uint32(uint64) |
+| World_ObjectResetParentVisibilityFlags | void(uint64) |
+| World_ObjectResetBindPoseWithRotation | void(uint64) |
+| World_ObjectResetBindPose | void(uint64) |
+| World_ObjectEnableFootprint | bool(uint64, uint32, bool) |
+| World_ObjectIsFootprintEnabled | bool(uint64, uint32) |
+| World_ObjectResetFootprintState | bool(uint64) |
+| World_ObjectGetFootprintExtents | bool(uint64, uint32, Sims3.SimIFace.Vector2&amp;, Sims3.SimIFace.Vector2&amp;, int8&amp;) |
+| World_ObjectFootprintContainsPoint | bool(uint64, uint32, Sims3.SimIFace.Vector3) |
+| World_ObjectFootprintContainsPoints | bool(uint64, uint32, uint64[], int32[]&amp;) |
+| World_ObjectGetFootprintNameHashes | uint32[](uint64) |
+| World_ObjectSetPosition | void(uint64, Sims3.SimIFace.Vector3, int32) |
+| World_ObjectSetPlacementMode | void(uint64, uint32) |
+| World_ObjectGetPlacementMode | uint32(uint64) |
+| World_ObjectCanBeMovedUpAndDownOnWall | bool(uint64) |
+| World_ObjectSetFogAreaEffect | void(uint64, float32, float32, float32, float32, float32, float32) |
+| World_ObjectPlayVideo | uint32(uint64, string, bool, uint32) |
+| World_ObjectPlayVideoFromKey | uint32(uint64, Sims3.SimIFace.ResourceKey, bool) |
+| World_ObjectStopVideo | void(uint64) |
+| World_ObjectSetPainting | void(uint64, Sims3.SimIFace.ResourceKey, uint32) |
+| World_StairsGetProductInformation | void(Sims3.SimIFace.Vector3, Sims3.SimIFace.ResourceKey&amp;, Sims3.SimIFace.ResourceKey&amp;) |
+| World_SetRoomMarkerSeed | void(uint64, uint32) |
+| World_ClearRoomMarkerSeed | void(uint64, uint32) |
+| World_SetRoomStrobeDelay | void(uint64, int32, float32) |
+| World_StairsGetFloorCoverExtents | void(Sims3.SimIFace.ObjectGuid, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_FogOfExplorationSetFadeTime | void(float32) |
+| World_CapturePhoto | void(uint32, Sims3.SimIFace.ObjectGuid[], System.Delegate) |
+| World_CaptureSceneForMemoryOrPicture | void(uint32, uint32, uint32, uint32, uint32, uint32, bool, System.Delegate) |
+| World_SetIsPaintingTextureInUse | void(Sims3.SimIFace.ResourceKey, bool, bool) |
+| World_CaptureMeshForSculpture | void(uint64, System.Delegate) |
+| World_DeleteSculptureMesh | void(Sims3.SimIFace.ResourceKey) |
+| World_DeleteTravelDBResource | bool(Sims3.SimIFace.ResourceKey) |
+| World_GetSunriseTime | float32() |
+| World_GetSunsetTime | float32() |
+| World_HandToolAttach | bool(uint64, bool) |
+| World_HandToolDetach | uint64() |
+| World_HandToolGetObjectHeld | uint64() |
+| World_HandToolHide | bool() |
+| World_HandToolShow | bool() |
+| World_ObjectDesigner_SetObjectImpl | bool(uint64) |
+| World_ObjectDesigner_SetCASPartImpl | bool(Sims3.SimIFace.ResourceKey) |
+| World_ObjectDesigner_SetPatternImpl | bool(Sims3.SimIFace.ResourceKey, Sims3.SimIFace.ResourceKey) |
+| World_ObjectDesigner_SetBuildBuyProductImpl | bool(uint32, Sims3.SimIFace.ResourceKey, Sims3.SimIFace.ResourceKey) |
+| World_ObjectDesigner_IsProcessingImpl | bool() |
+| World_ObjectDesigner_SetNewCompositorImpl | void(uint32, uint8[]) |
+| World_ObjectDesigner_GetCompositorPreviewImageImpl | uint32(uint32) |
+| World_ObjectDesigner_GetPatternKeyImpl | Sims3.SimIFace.ResourceKey(uint32) |
+| World_ObjectDesigner_SetNewPatternImpl | void(uint32, uint8[]) |
+| World_ObjectDesigner_UpdateTextureImpl | void(uint32) |
+| World_ObjectDesigner_SetThumbnailCompositorImpl | void(uint64, uint8[], uint8[]) |
+| World_ObjectDesigner_SetHairSwatchCompositorImpl | void(uint8[]) |
+| World_ObjectDesigner_IsHairSwatchCompositorValidImpl | bool() |
+| World_ObjectDesigner_AreSharedCompositorsValidImpl | bool() |
+| World_ObjectDesigner_ClearLargePatternThumbnailImpl | void() |
+| World_ObjectDesigner_CreateLargePatternThumbnailImpl | void(uint64, uint64, uint8[]) |
+| World_ObjectDesigner_GetPatternThumbnailImpl | uint32(uint64, uint64, uint8[]) |
+| World_ObjectDesigner_GetHairSwatchThumbnailImpl | uint32(uint64, uint32, uint32, uint32, uint32) |
+| World_ObjectDesigner_EndDesigningImpl | void(bool, string) |
+| World_ObjectDesigner_GetCurrentObjectImpl | uint64() |
+| World_ObjectDesigner_GetOriginalObjectImpl | uint64() |
+| World_ObjectDesigner_GetCurrentPatternImpl | Sims3.SimIFace.ResourceKey() |
+| World_ObjectDesigner_GetCurrentPatternTypeImpl | int32() |
+| World_ObjectDesigner_GetDesignPresetCountImpl | uint32() |
+| World_ObjectDesigner_GetDefaultPresetIdImpl | uint32() |
+| World_ObjectDesigner_GetDesignPresetImpl | string(uint32) |
+| World_ObjectDesigner_GetDesignPresetSubsortImpl | uint32(uint32) |
+| World_ObjectDesigner_GetDesignPresetIndexFromIdImpl | uint32(uint32) |
+| World_ObjectDesigner_GetDesignPresetIndexFromKeyAndIdImpl | uint32(Sims3.SimIFace.ResourceKey, uint32) |
+| World_ObjectDesigner_GetDesignPresetIdFromIndexImpl | uint32(uint32) |
+| World_ObjectDesigner_SetDesignPresetCompositorImpl | void(uint8[]) |
+| World_ObjectDesigner_CreateDesignPresetThumbnailImpl | void(uint32, uint8[], uint8[]) |
+| World_ObjectDesigner_GetDesignPresetThumbnailImpl | uint32(uint32) |
+| World_ObjectDesigner_AddDesignPresetImpl | uint32(string, uint32) |
+| World_ObjectDesigner_ShareDesignPresetImpl | bool(string, string, string, uint32, uint32) |
+| World_ObjectDesigner_SaveCurrentPresetAsXmlImpl | bool(string, string) |
+| World_ObjectDesigner_BuildExportImagesImpl | void() |
+| World_ObjectDesigner_RemoveDesignPresetByIdImpl | bool(uint32) |
+| World_ObjectDesigner_IsUserDesignPresetImpl | bool(uint32) |
+| World_ObjectDesigner_GetPresetContentCategoryImpl | uint32(uint32) |
+| World_ObjectDesigner_GetPresetContentCategoryFromKeyImpl | uint32(Sims3.SimIFace.ResourceKey, uint32) |
+| World_WinAttachToObjImpl | void(uint32, uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector2, bool, bool, bool) |
+| World_ObjectDesigner_AddColorInfoPresetImpl | void(Sims3.SimIFace.ResourceKey, uint8[]) |
+| World_ObjectDesigner_RemoveColorInfoPresetImpl | void(Sims3.SimIFace.ResourceKey) |
+| World_ObjectDesigner_IsUserColorInfoPresetImpl | bool(Sims3.SimIFace.ResourceKey) |
+| World_WinDetachFromObjImpl | void(uint32, bool, bool) |
+| World_WinAttachToWorldPositionImpl | void(uint32, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector2, bool, bool, bool, bool) |
+| World_WinDetachFromWorldPositionImpl | void(uint32, bool, bool) |
+| World_SetMapTagStickToScreenBoundsImpl | void(uint32, bool) |
+| World_ForceMaptagTickImpl | void(uint32) |
+| World_ObjectDesigner_GetObjectDesignPresetImpl | string(uint64) |
+| World_ObjectDesigner_GetBuildBuyDesignPresetImpl | string(uint32, Sims3.SimIFace.Vector3) |
+| World_ObjectDesigner_ClearObjectDesignPresetImpl | void(uint64) |
+| World_ObjectDesigner_SetPresetInfoImpl | void(uint64, string) |
+| World_GetInformationAboutRoomImpl | Sims3.SimIFace.RoomInfo(uint64, int32, Sims3.SimIFace.eRoomDefinition) |
+| World_GetPercentageOfWallsCoveredImpl | float32(uint64, int32, Sims3.SimIFace.eRoomDefinition) |
+| World_GetLotType | int32(uint64) |
+| World_SetLotType | void(uint64, int32) |
+| World_GetResidentialLotSubType | uint32(uint64) |
+| World_SetResidentialLotSubType | void(uint64, uint32) |
+| World_GetCommercialLotSubType | uint32(uint64) |
+| World_SetCommercialLotSubType | void(uint64, uint32) |
+| World_GetLotAdditionalPropertyValue | float32(uint64) |
+| World_GetLotBeautifulVistaBuf | float32(uint64) |
+| World_GetHighestPointOnLot | float32(uint64) |
+| World_GetLotIsPartiallyInSea | bool(uint64) |
+| World_GetLotBuildBuyEnabledFlag | bool(uint64) |
+| World_SetLotBuildBuyEnabledFlag | void(uint64, bool) |
+| World_SetUnchartedLot | void(uint64, float32) |
+| World_MarkLotWorthDirty | void(uint64) |
+| World_GetLotWorth | int32(uint64) |
+| World_GetUnfurnishedLotWorth | int32(uint64) |
+| World_GetEmptyLotWorth | int32(uint64) |
+| World_GetWorldNameKey | string() |
+| World_GetWorldFileName | string() |
+| World_GetLotName | string(uint64) |
+| World_GetLotNameKey | string(uint64) |
+| World_GetLotDescription | string(uint64) |
+| World_GetLotDescriptionKey | string(uint64) |
+| World_GetLotAddress | string(uint64) |
+| World_GetLotAddressKey | string(uint64) |
+| World_SetLotName | void(uint64, string) |
+| World_SetLotDescription | void(uint64, string) |
+| World_GetLotSaveFileName | native int(uint64) |
+| World_GetObjectScreenCoverageData | uint64[]() |
+| World_EnableObjectScreenCoverage | void(uint32) |
+| World_ForceVisibilityForPicture | void(bool) |
+| World_GetGameObjTuningDataImpl | uint8[](uint64) |
+| World_SetGameObjTuningDataImpl | void(uint64, uint8[]) |
+| World_GetDoorRoomsImpl | int32[](uint64, Sims3.SimIFace.eRoomDefinition) |
+| World_DropLeavesFromTreesImpl | void(uint64, float32) |
+| World_DecayLeavesImpl | void(uint64, float32) |
+| World_SetFloorFeaturesImpl | void(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.FloorFeatureFlags, bool, uint16) |
+| World_GetFloorFeatureMaskImpl | uint16(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.FloorFeatureFlags) |
+| World_HasFloorFeaturesImpl | bool(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.FloorFeatureFlags, uint16) |
+| World_HasFloorFeaturesWorldPosImpl | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.FloorFeatureFlags, uint16) |
+| World_GetTilesWithFloorFeaturesImpl | uint64[](uint64, Sims3.SimIFace.eRoomDefinition, Sims3.SimIFace.FloorFeatureFlags, uint16) |
+| World_HasSolidFloorImpl | bool(uint64, Sims3.SimIFace.LotLocation) |
+| World_GetFloorSurfaceTypeImpl | string(uint64, Sims3.SimIFace.Vector3) |
+| World_ChangeStairStateImpl | void(uint64, uint64, bool) |
+| World_HasBasementImpl | bool(uint64, Sims3.SimIFace.LotLocation) |
+| World_HasPoolImpl | bool(uint64, Sims3.SimIFace.LotLocation) |
+| World_HasDiagonalWallImpl | bool(uint64, Sims3.SimIFace.LotLocation) |
+| World_WallExistsBetweenImpl | bool(uint64, Sims3.SimIFace.LotLocation, Sims3.SimIFace.LotLocation) |
+| World_WallExistsBetweenPointsImpl | bool(uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3, int32) |
+| World_IsLiveDraggingEnabledImpl | bool(uint64) |
+| World_StaysAfterEvictImpl | bool(uint64) |
+| World_CanSeeObjectImpl | bool(Sims3.SimIFace.Vector3, uint64, bool) |
+| World_CanSeePointImpl | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3, uint64) |
+| World_IsEditInGameFromWBModeImpl | bool() |
+| World_ExportInfoImpl | void() |
+| World_GetCatalogRefundRateImpl | float32() |
+| World_DesignModeSwap_CreateImpl | uint32() |
+| World_DesignModeSwap_ReleaseImpl | void(uint32) |
+| World_DesignModeSwap_GetPatternKeyImpl | Sims3.SimIFace.ResourceKey(uint32, uint32) |
+| World_DesignModeSwap_SetSourceObjectImpl | bool(uint32, uint64) |
+| World_DesignModeSwap_SetFloodImpl | bool(uint32, bool) |
+| World_DesignModeSwap_SetSourceBuildBuyImpl | bool(uint32, uint32, Sims3.SimIFace.Vector3) |
+| World_DesignModeSwap_ClearOldCompositorsImpl | void(uint32) |
+| World_DesignModeSwap_SetNewCompositorImpl | bool(uint32, uint32, uint8[]) |
+| World_DesignModeSwap_SetNewPatternImpl | bool(uint32, uint32, uint8[]) |
+| World_DesignModeSwap_SetSubsortImpl | void(uint32, uint32) |
+| World_DesignModeSwap_StartMaterialBuildImpl | bool(uint32, string) |
+| World_DesignModeSwap_IsMaterialBuiltImpl | bool(uint32) |
+| World_DesignModeSwap_ApplyToObjectImpl | void(uint32) |
+| World_DesignModeSwap_DisableSubmitOfUndoableImpl | void(uint32, bool) |
+| World_ReplaceUndoableObjectImpl | void(uint64, uint64) |
+| World_IsSimRoutableImpl | bool(float32, float32) |
+| World_IsCameraRoutableImpl | bool(float32, float32) |
+| World_LotWasRefreshedImpl | bool(uint64) |
+| World_SetObjectHighlightImpl | void(uint64, bool) |
+| World_SetWallCutoutStateForObjectImpl | void(uint64, bool) |
+| World_SetFloorCutoutStateForObjectImpl | void(uint64, bool) |
+| World_DoorLockStateChangedImpl | void(uint64, bool) |
+| World_WaitForDetailedLots | void(System.Delegate, uint64, uint32) |
+| World_SetPagodaRoofCurveChoiceImpl | void(uint32) |
+| World_GetPagodaRoofCurveChoiceImpl | uint32() |
+| World_SetRoofSlopeAngleImpl | void(uint32) |
+| World_GetRoofSlopeAngleImpl | uint32() |
+| World_HasRoofsWhoseSlopesCantBeChangedImpl | bool() |
+| World_HasPagodaRoofsImpl | bool() |
+| World_RebuildLotCompositorsImpl | void(uint64) |
+| World_GetLotMainEntranceLocationImpl | bool(uint64, Sims3.SimIFace.Vector3&amp;) |
+| World_GetLotFrontDoorImpl | uint64(uint64, uint32) |
+| World_SetLotFrontDoorImpl | bool(uint64, uint64, uint32) |
+| World_LotSetEntranceByTargetPointImpl | void(uint64, bool, Sims3.SimIFace.Vector3) |
+| World_LotIsEntranceFromTargetPointImpl | bool(uint64) |
+| World_LotGetEntraceTargetPointImpl | Sims3.SimIFace.Vector3(uint64) |
+| World_GetConnectedRoomsImpl | int32[](uint64, int32, int32) |
+| World_GetInsideRoomsAtLevelImpl | int32[](uint64, int32, Sims3.SimIFace.eRoomDefinition) |
+| World_GetPoolRoomsImpl | int32[](uint64) |
+| World_IsInPoolImpl | bool(Sims3.SimIFace.Vector3) |
+| World_GetPoolObjectIdForPoolBelowPositionImpl | uint64(Sims3.SimIFace.Vector3) |
+| World_IsOnPlatformImpl | bool(Sims3.SimIFace.Vector3) |
+| World_LotSetDetailPriority | void(uint64, Sims3.SimIFace.LotDetailPriority) |
+| World_IsSimOnHill | bool(uint64) |
+| World_SetIsSimInPool | void(uint64, bool, float32) |
+| World_GetNearestSwimmingPoint | bool(Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_FindNearbyPointToSwimTo | bool(Sims3.SimIFace.Vector3, float32, float32, Sims3.SimIFace.Vector3&amp;) |
+| World_UpdateMoodStateImpl | void(uint32, bool, float32, float32, float32, int32) |
+| World_SetDarkLotRendering | void(uint64, bool) |
+| World_IsDarkLotRenderingEnabled | bool(uint64) |
+| World_RandomizeCloudinessImmediately | void(float32) |
+| World_SetMoonCycleImpl | void(int32) |
+| World_SetMoonPhaseImpl | void(int32) |
+| World_ForceMoonCycleImpl | void(int32) |
+| World_ForceMoonPhaseImpl | void(int32) |
+| World_GetMoonCycleImpl | int32() |
+| World_GetMoonPhaseImpl | int32() |
+| World_GetNumDaysUntilFullMoonImpl | int32() |
+| World_SetLightingValuesImpl | void(int32) |
+| World_HasAnySnowAtPoint | bool(Sims3.SimIFace.Vector3) |
+| World_SetVisualOverrideImpl | void(uint32) |
+| World_LoadTickImpl | void() |
+| World_GetRainPuddlesOnLotImpl | bool(uint64, float32[]&amp;) |
+| World_HasAnyValidRainPuddlesOnLotImpl | bool(uint64) |
+| World_CreateHouseboatLotImpl | uint64(uint32, uint32, uint32, uint32) |
+| World_DeleteHouseboatLotImpl | bool(uint64) |
+| World_IsHouseboatLotImpl | bool(uint64) |
+| World_ParentLotToHouseboatImpl | void(uint64, uint64) |
+| World_GetHouseboatParentImpl | Sims3.SimIFace.ObjectGuid(uint64) |
+| World_GetWorldToHouseboatDisplayPositionImpl | bool(uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3&amp;) |
+| World_GetHouseboatDisplayToWorldPositionImpl | bool(uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3&amp;) |
+| World_GetWorldToHouseboatDisplayPositionAndForwardImpl | bool(uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_GetHouseboatDisplayToWorldPositionAndForwardImpl | bool(uint64, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3, Sims3.SimIFace.Vector3&amp;, Sims3.SimIFace.Vector3&amp;) |
+| World_GetNumSpeedTreesImpl | uint32(uint64) |
+| World_IsWallVertexACornerImpl | bool(uint64, Sims3.SimIFace.LotLocation) |
+
+## Назначение
+
+## Поведение
+
+## Статус

@@ -1,6 +1,29 @@
-use super::{Error, Metadata};
+mod inventory;
+mod signature;
+mod tables;
 
-pub(super) fn read(image: &[u8]) -> Result<Metadata, Error> {
+pub use inventory::{inventory, Assembly, LibraryReference, NativeMethod, NativeParameter};
+
+use crate::s3sa::{Error, Metadata};
+
+pub(crate) fn read_module(image: &[u8]) -> Result<Metadata, Error> {
+    let streams = streams(image)?;
+    let module_name = module_name(streams.tables, streams.strings)?;
+    Ok(Metadata {
+        module_name: module_name.into(),
+        version: streams.version.into(),
+    })
+}
+
+struct Streams<'a> {
+    tables: &'a [u8],
+    strings: &'a [u8],
+    blobs: Option<&'a [u8]>,
+    version: &'a str,
+    delta: bool,
+}
+
+fn streams(image: &[u8]) -> Result<Streams<'_>, Error> {
     let metadata = cli_metadata(image)?;
     if !metadata.starts_with(b"BSJB") {
         return Err(Error::Invalid("CLI metadata signature"));
@@ -13,6 +36,8 @@ pub(super) fn read(image: &[u8]) -> Result<Metadata, Error> {
     header += 4;
     let mut tables = None;
     let mut strings = None;
+    let mut blobs = None;
+    let mut delta = false;
     for _ in 0..stream_count {
         let offset = word(metadata, header, "metadata stream offset")? as usize;
         let size = word(metadata, header + 4, "metadata stream size")? as usize;
@@ -25,6 +50,11 @@ pub(super) fn read(image: &[u8]) -> Result<Metadata, Error> {
         let target = match name {
             "#~" | "#-" => &mut tables,
             "#Strings" => &mut strings,
+            "#Blob" => &mut blobs,
+            "#JTD" => {
+                delta = true;
+                continue;
+            }
             _ => continue,
         };
         if target.replace(contents).is_some() {
@@ -33,10 +63,12 @@ pub(super) fn read(image: &[u8]) -> Result<Metadata, Error> {
     }
     let tables = tables.ok_or(Error::Invalid("missing CLI tables stream"))?;
     let strings = strings.ok_or(Error::Invalid("missing CLI strings stream"))?;
-    let module_name = module_name(tables, strings)?;
-    Ok(Metadata {
-        module_name: module_name.into(),
-        version: version.into(),
+    Ok(Streams {
+        tables,
+        strings,
+        blobs,
+        version,
+        delta,
     })
 }
 
