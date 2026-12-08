@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use anyhow::{ensure, Result};
 
 use crate::{
-    interactions::{InteractionScene, Ticket},
+    interactions::{InteractionScene, SceneCheckpoint, Ticket},
+    navigation::Navigation,
     social::SocialAction,
 };
 
@@ -15,7 +16,42 @@ pub struct Household {
     scene: InteractionScene,
 }
 
+/// Household identity, selected member and simulation checkpoint.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseholdCheckpoint {
+    id: u32,
+    members: BTreeSet<u32>,
+    selected: u32,
+    scene: SceneCheckpoint,
+}
+
 impl Household {
+    /// Captures the full household state for a save slot.
+    pub fn checkpoint(&self) -> HouseholdCheckpoint {
+        HouseholdCheckpoint {
+            id: self.id,
+            members: self.members.clone(),
+            selected: self.selected,
+            scene: self.scene.checkpoint(),
+        }
+    }
+
+    /// Consumes an initialized household and restores a checkpoint of the same roster.
+    pub fn restore_checkpoint(
+        mut self,
+        nav: &Navigation,
+        saved: HouseholdCheckpoint,
+    ) -> Result<Self> {
+        ensure!(
+            self.id == saved.id && self.members == saved.members,
+            "checkpoint belongs to a different household"
+        );
+        self.select(saved.selected)?;
+        self.scene = self.scene.restore_checkpoint(nav, saved.scene)?;
+        Ok(self)
+    }
+
     /// Binds playable actors in a scene to one household and chooses the initial member.
     pub fn new(
         id: u32,

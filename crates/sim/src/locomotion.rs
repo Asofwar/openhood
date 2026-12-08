@@ -6,7 +6,9 @@ use oh_anim::{demo, Clip, Playback, Pose, Skeleton, Transform};
 
 use crate::navigation::{Location, Navigation, Route, RouteError};
 
+mod checkpoint;
 mod feet;
+pub(crate) use checkpoint::WalkerCheckpoint;
 use feet::{Foot, Leg};
 
 pub(crate) const TICKS_PER_SECOND: u64 = 60;
@@ -18,7 +20,7 @@ const DECEL: f32 = 4.;
 const CYCLE_DISTANCE: f32 = 0.93;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TickClock(u64);
 
 impl TickClock {
@@ -35,10 +37,14 @@ impl TickClock {
     pub(crate) fn alpha(&self) -> f32 {
         self.0 as f32 / NANOS_PER_SECOND as f32
     }
+
+    pub(crate) fn valid(self) -> bool {
+        self.0 < NANOS_PER_SECOND
+    }
 }
 
 /// State of the fixed-step movement controller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WalkState {
     Idle,
     Starting,
@@ -48,7 +54,7 @@ pub enum WalkState {
 }
 
 /// Support diagnostics for one foot at a simulation tick.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FootContact {
     pub sole: Vec3,
     pub planted: bool,
@@ -86,6 +92,7 @@ pub struct RouteProgress {
     pub remaining_m: f64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Path {
     route: Route,
     next: usize,
@@ -95,6 +102,7 @@ struct Path {
 
 struct Gesture {
     clip: Clip,
+    motion: demo::Motion,
     duration: u16,
     tick: u16,
     cancelled: Option<u8>,
@@ -303,6 +311,7 @@ impl Walker {
         self.face_toward(facing);
         self.gesture = Some(Gesture {
             clip: demo::clip(&self.skeleton, motion)?,
+            motion,
             duration,
             tick: 0,
             cancelled: None,

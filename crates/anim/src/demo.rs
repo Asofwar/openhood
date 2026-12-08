@@ -3,7 +3,7 @@ use anyhow::Result;
 use super::{Clip, Skeleton};
 
 /// Independently authored demonstration clips.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Motion {
     Idle,
     Walk,

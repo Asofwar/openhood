@@ -16,13 +16,14 @@ use super::{
 #[derive(Default)]
 pub(super) struct SocialState {
     pub(super) listeners: BTreeMap<u32, (u32, Ticket)>,
-    values: BTreeMap<(u32, u32), i16>,
+    pub(super) values: BTreeMap<(u32, u32), i16>,
     events: Vec<SocialEvent>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct SocialProgress {
-    peer_at: Location,
-    started: Option<u64>,
+    pub(super) peer_at: Location,
+    pub(super) started: Option<u64>,
 }
 
 impl SocialProgress {

@@ -1,15 +1,19 @@
+use std::{path::Path, time::Duration};
+
 use anyhow::{ensure, Context, Result};
 use oh_formats::motive_tuning::{parse_motives, MotiveTuning, KEY};
 use oh_sim::{
     attendance::{AttendanceEvent, AttendanceKind, Schedule},
     clock::{CalendarEventKind, GameClock, GameSpeed},
-    household::Household,
+    household::{Household, HouseholdCheckpoint},
     interactions::{EventKind, Outcome},
     locomotion::Walker,
     navigation::{Location, Navigation},
     social::{SocialAction, SocialEvent, SocialOutcome},
 };
 use oh_vfs::Vfs;
+use oh_world::lot::LotSpec;
+use serde::{Deserialize, Serialize};
 
 use super::demo::{self, actions};
 
@@ -48,7 +52,7 @@ pub fn replay_social() -> Result<Vec<SocialEvent>> {
 }
 
 /// Whether local settings were available to the household at startup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TuningStatus {
     Authored,
     Missing,
@@ -57,7 +61,7 @@ pub enum TuningStatus {
 }
 
 /// Source and application statistics without resource payloads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuningReport {
     pub status: TuningStatus,
     pub fields_applied: usize,
@@ -91,12 +95,24 @@ pub struct HouseholdSession {
     pub household: Household,
     pub tuning: TuningReport,
     nav: Navigation,
+    lot: LotSpec,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HouseholdSave {
+    lot: LotSpec,
+    household: HouseholdCheckpoint,
+    tuning: TuningReport,
 }
 
 impl HouseholdSession {
     /// Creates the household once from a winning VFS resource, or authored defaults.
     pub fn new(vfs: Option<&Vfs>) -> Result<Self> {
-        let lot = demo::courtyard();
+        Self::build(demo::courtyard(), vfs)
+    }
+
+    fn build(lot: LotSpec, vfs: Option<&Vfs>) -> Result<Self> {
         let nav = demo::courtyard_navigation(&lot)?;
         let mut scene = actions::scene(&lot, &nav)?;
         scene.add_actor(
@@ -140,6 +156,7 @@ impl HouseholdSession {
                     * (usize::from(energy.is_some()) + usize::from(engagement.is_some())),
             },
             nav,
+            lot,
         })
     }
 
@@ -148,6 +165,47 @@ impl HouseholdSession {
         self.household
             .scene_mut()
             .tick(&self.nav, oh_script::evaluate)
+    }
+
+    /// Advances the household by elapsed presentation time using the scene's fixed step.
+    pub fn advance(&mut self, elapsed: Duration) -> Result<()> {
+        self.household
+            .scene_mut()
+            .advance(&self.nav, elapsed, oh_script::evaluate)
+    }
+
+    /// Writes the current authoritative household and lot to a save slot.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        Ok(oh_save::write(
+            path,
+            &HouseholdSave {
+                lot: self.lot.clone(),
+                household: self.household.checkpoint(),
+                tuning: self.tuning,
+            },
+        )?)
+    }
+
+    /// Rebuilds and validates a saved household before returning it to the application.
+    pub fn load(path: &Path) -> Result<Self> {
+        let HouseholdSave {
+            lot,
+            household,
+            tuning,
+        } = oh_save::read(path)?;
+        ensure!(
+            tuning.fields_applied
+                == 2 * (usize::from(tuning.energy_from_install)
+                    + usize::from(tuning.engagement_from_install))
+                && (tuning.status == TuningStatus::Loaded || tuning.fields_applied == 0),
+            "invalid tuning source checkpoint"
+        );
+        let mut session = Self::build(lot, None)?;
+        session.household = session
+            .household
+            .restore_checkpoint(&session.nav, household)?;
+        session.tuning = tuning;
+        Ok(session)
     }
 
     /// Runs up to the requested number of day boundaries without wall-clock waits.

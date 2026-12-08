@@ -8,6 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
+thiserror = "2"
+zstd = { version = "0.13.3", default-features = false }
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

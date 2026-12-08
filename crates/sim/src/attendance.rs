@@ -3,14 +3,14 @@ use anyhow::{ensure, Result};
 use crate::clock::MINUTES_PER_DAY;
 
 /// The obligation that takes the member off the lot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttendanceKind {
     Work,
     School,
 }
 
 /// One weekday time window, in minutes from midnight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Schedule {
     kind: AttendanceKind,
     start: u64,
@@ -43,7 +43,7 @@ impl Schedule {
 }
 
 /// Whether the member can take actions on the lot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Presence {
     Home,
     Waiting,
@@ -59,7 +59,7 @@ pub enum AttendanceEvent {
 }
 
 /// Counts of visits finished, visits finished after a late start and visits missed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttendanceSummary {
     pub attended: u64,
     pub late: u64,
@@ -68,6 +68,8 @@ pub struct AttendanceSummary {
 }
 
 /// Progress for one member's work or school schedule.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attendance {
     schedule: Schedule,
     minute: u64,
@@ -77,6 +79,26 @@ pub struct Attendance {
 }
 
 impl Attendance {
+    pub(crate) fn validate_checkpoint(&self, minute: u64) -> Result<()> {
+        let s = self.schedule;
+        Schedule::weekdays(s.kind, s.start, s.deadline, s.end, s.credit)?;
+        let time = minute % MINUTES_PER_DAY;
+        let expected = match self.presence {
+            Presence::Home => true,
+            Presence::Waiting => (s.start..s.deadline).contains(&time),
+            Presence::Away => (s.start..s.end).contains(&time),
+        };
+        ensure!(
+            self.minute == minute
+                && expected
+                && self.summary.late <= self.summary.attended
+                && self.summary.attended.saturating_add(self.summary.missed)
+                    <= minute / MINUTES_PER_DAY + 1,
+            "invalid attendance checkpoint"
+        );
+        Ok(())
+    }
+
     /// Initializes a member on the lot at the current calendar minute.
     pub fn new(schedule: Schedule, minute: u64) -> Self {
         let waiting = minute / MINUTES_PER_DAY % 7 < 5

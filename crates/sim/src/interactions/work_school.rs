@@ -10,9 +10,10 @@ use crate::{
 
 use super::{Actor, InteractionScene};
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Commitment {
-    state: Attendance,
-    return_at: Location,
+    pub(super) state: Attendance,
+    pub(super) return_at: Location,
 }
 
 /// An actor's obligation, current presence and most recent attendance totals.
