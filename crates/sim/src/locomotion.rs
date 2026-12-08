@@ -78,6 +78,14 @@ pub struct WalkFrame {
     pub pose: Pose,
 }
 
+/// Progress along the current smoothed route.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteProgress {
+    pub segment: usize,
+    pub segments: usize,
+    pub remaining_m: f64,
+}
+
 struct Path {
     route: Route,
     next: usize,
@@ -218,6 +226,15 @@ impl Walker {
     /// Most recent simulation state, including foot contact error.
     pub fn current(&self) -> &WalkSample {
         &self.current
+    }
+
+    /// Returns route diagnostics while traversing or stopping on a path.
+    pub fn route_progress(&self) -> Option<RouteProgress> {
+        self.path.as_ref().map(|path| RouteProgress {
+            segment: path.next,
+            segments: path.route.waypoints().len() - 1,
+            remaining_m: path.remaining,
+        })
     }
 
     /// Indicates motion or a pose transition that still needs simulation ticks.

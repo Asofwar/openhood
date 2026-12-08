@@ -1,0 +1,27 @@
+tick=0 spawn actor=1 energy_milli=28000
+tick=110 crossed the south wall at its door
+tick=257 entered transition 15
+tick=642 left transition 15 on level 2
+tick=808 arrived at gallery on level 2
+tick=809 ticket=1 action=1 target=11 Approaching
+tick=809 needs NeedValues { energy_milli: 26382, engagement_milli: 54764 } Decision(Player { action: 1, target: 11 })
+tick=837 ticket=1 action=1 target=11 Finished(Cancelled)
+tick=837 needs NeedValues { energy_milli: 26326, engagement_milli: 54652 } Finished { action: 1, target: 11, ticket: 1, outcome: Cancelled, origin: Player }
+tick=837 audio_frame=669600 Stop(1)
+tick=857 ticket=2 action=1 target=11 Approaching
+tick=857 needs NeedValues { energy_milli: 26286, engagement_milli: 54572 } Decision(Player { action: 1, target: 11 })
+tick=996 entered transition 15
+tick=1381 left transition 15 on level 1
+tick=1777 ticket=2 action=1 target=11 Started { motion: Sit, ticks: 200 }
+tick=1827 ticket=2 action=1 target=11 Sound(Bench)
+tick=1827 audio_frame=1461600 Interaction { cue: Bench, ticket: 2 }
+tick=1977 ticket=2 action=1 target=11 Finished(Completed)
+tick=1977 needs NeedValues { energy_milli: 44046, engagement_milli: 50092 } Finished { action: 1, target: 11, ticket: 2, outcome: Completed, origin: Player }
+tick=1978 ticket=3 action=2 target=8 Approaching
+tick=1978 needs NeedValues { energy_milli: 44044, engagement_milli: 50088 } Decision(Player { action: 2, target: 8 })
+tick=2479 ticket=3 action=2 target=8 Started { motion: Tend, ticks: 150 }
+tick=2524 ticket=3 action=2 target=8 Sound(Watering)
+tick=2524 audio_frame=2019200 Interaction { cue: Watering, ticket: 3 }
+tick=2629 ticket=3 action=2 target=8 Finished(Completed)
+tick=2629 needs NeedValues { energy_milli: 38742, engagement_milli: 75484 } Finished { action: 2, target: 8, ticket: 3, outcome: Completed, origin: Player }
+summary DemoSummary { ticks: 2629, level_reached: 2, door_crossed: true, transition_crossed: true, completed: 2, cancelled: 1, initial_energy: 28000, final_energy: 38742, final_engagement: 75484, plant_care: 55, final_palette_joints: 16, audio: AudioCounts { steps: 85, bench: 1, water: 1, stops: 1 }, mixed_frames: 2103200, audible_frames: 642816 }

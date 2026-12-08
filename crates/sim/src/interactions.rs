@@ -440,6 +440,11 @@ impl InteractionScene {
             .frame_at(self.clock.alpha())
     }
 
+    /// Returns the authoritative fixed tick for snapshots and diagnostics.
+    pub fn tick_index(&self) -> u64 {
+        self.world.tick
+    }
+
     /// Executes one tick, admitting player requests first and ordering ties by actor ID.
     ///
     /// Existing reservations retain ownership until their request terminates.

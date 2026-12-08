@@ -57,10 +57,28 @@ struct Args {
     /// Print Courtyard's fixed-tick needs decisions and results without opening a window.
     #[arg(long, requires = "lot", conflicts_with = "trace_route")]
     trace_needs: bool,
+    /// Start Courtyard with its character and autonomous needs enabled.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "verify_character"])]
+    character_demo: bool,
+    /// Replay the Courtyard character scenario and print diagnostics without opening a window.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs"])]
+    verify_character: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.character_demo || args.verify_character {
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(oh_tools::lot_data::demo::PRESET),
+            "the character demo requires demo:courtyard"
+        );
+    }
+    if args.verify_character {
+        for line in oh_tools::lot_data::character_demo::verify()?.lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if args.trace_needs {
         use oh_tools::lot_data::demo::{self as courtyard, actions};
         anyhow::ensure!(
@@ -138,6 +156,7 @@ fn main() -> Result<()> {
                 args.lot_assets,
                 locale,
                 args.cache_mib,
+                args.character_demo,
             )?)),
             (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                 cc,
