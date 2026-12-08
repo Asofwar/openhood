@@ -31,8 +31,7 @@ use oh_render::{
 use oh_ui::{character as panel, viewer};
 use oh_vfs::{Source, Vfs};
 
-#[path = "character_demo.rs"]
-pub(super) mod demo;
+pub(super) use oh_ui::character_demo as demo;
 
 #[derive(Clone)]
 struct Edits {

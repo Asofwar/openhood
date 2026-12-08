@@ -12,6 +12,7 @@ use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, Loa
 use oh_formats::stbl;
 use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
 use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
+use oh_ui::native::{ensure_viewport, paint_viewport};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
 
@@ -63,12 +64,99 @@ struct Args {
     /// Replay the Courtyard character scenario and print diagnostics without opening a window.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs"])]
     verify_character: bool,
+    /// Simulate days for the Courtyard household without opening a window.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "lot_assets"])]
+    trace_household: bool,
+    /// Trace two reciprocal social actions in the authored Courtyard household.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "trace_household", "lot_assets"])]
+    trace_social: bool,
+    /// Read supported numerical settings from this local installation for the household trace.
+    #[arg(long, requires = "trace_household", value_name = "PATH")]
+    tuning_install: Option<PathBuf>,
+    /// Number of days in the household trace (two by default).
+    #[arg(long, requires = "trace_household", value_parser = clap::value_parser!(u8).range(1..))]
+    household_days: Option<u8>,
+    /// Continue a household trace from a saved slot.
+    #[arg(
+        long,
+        requires = "trace_household",
+        conflicts_with = "tuning_install",
+        value_name = "PATH"
+    )]
+    load_slot: Option<PathBuf>,
+    /// Write a save slot at the end of the household trace.
+    #[arg(long, requires = "trace_household", value_name = "PATH")]
+    save_slot: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     #[cfg(feature = "profiling")]
     let _tracy = tracy_client::Client::start();
     let args = Args::parse();
+    if args.trace_social {
+        use oh_tools::lot_data::{demo::PRESET, household_demo::replay_social};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(PRESET),
+            "the social trace requires demo:courtyard"
+        );
+        for event in replay_social()? {
+            println!(
+                "tick={} ticket={} actor={} peer={} action={:?} outcome={:?} relationship={}",
+                event.tick,
+                event.ticket,
+                event.actor,
+                event.peer,
+                event.action,
+                event.outcome,
+                event.value
+            );
+        }
+        return Ok(());
+    }
+    if args.trace_household {
+        use oh_formats::motive_tuning::KEY;
+        use oh_tools::lot_data::{demo::PRESET, household_demo::HouseholdSession};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(PRESET),
+            "the household trace requires demo:courtyard"
+        );
+        let mut session = if let Some(path) = &args.load_slot {
+            HouseholdSession::load(path)?
+        } else {
+            let vfs = args
+                .tuning_install
+                .as_deref()
+                .map(|path| {
+                    let install = GameInstall::discover(path)?;
+                    Vfs::new(install.sources().to_vec())
+                })
+                .transpose()?;
+            HouseholdSession::new(vfs.as_ref())?
+        };
+        let source = session.tuning;
+        println!("household={} tuning_key={KEY} status={:?} fields_applied={} energy_from_install={} engagement_from_install={}", session.household.id(), source.status, source.fields_applied, source.energy_from_install, source.engagement_from_install);
+        for day in session.run_days(args.household_days.unwrap_or(2))? {
+            for member in day.members {
+                println!(
+                    "day={} actor={} rests={} waters={} returns={} late_departures={} missed={} credit={} gardening_points={} gardening_level={}",
+                    day.day,
+                    member.actor,
+                    member.rests,
+                    member.waters,
+                    member.returns,
+                    member.late_departures,
+                    member.missed,
+                    member.credit,
+                    member.gardening_points,
+                    member.gardening_level
+                );
+            }
+        }
+        if let Some(path) = &args.save_slot {
+            session.save(path)?;
+        }
+        return Ok(());
+    }
     if args.character_demo || args.verify_character {
         anyhow::ensure!(
             args.lot.as_deref() == Some(oh_tools::lot_data::demo::PRESET),
@@ -370,50 +458,6 @@ fn draw_viewport(
             egui::Color32::from_rgb(149, 168, 190),
         );
     }
-}
-
-fn ensure_viewport(
-    ui: &egui::Ui,
-    gpu: &egui_wgpu::RenderState,
-    viewport: &mut Option<(RenderTarget, egui::TextureId)>,
-    rect: egui::Rect,
-) {
-    let pixels = ui.ctx().pixels_per_point();
-    let limit = gpu.device.limits().max_texture_dimension_2d;
-    let size = [rect.width(), rect.height()]
-        .map(|points| ((points * pixels).round() as u32).clamp(1, limit));
-    if viewport
-        .as_ref()
-        .is_none_or(|(target, _)| target.size != size)
-    {
-        let target = RenderTarget::new(&gpu.device, size);
-        let mut egui_renderer = gpu.renderer.write();
-        let id = if let Some((_, id)) = viewport {
-            egui_renderer.update_egui_texture_from_wgpu_texture(
-                &gpu.device,
-                &target.color,
-                wgpu::FilterMode::Linear,
-                *id,
-            );
-            *id
-        } else {
-            egui_renderer.register_native_texture(
-                &gpu.device,
-                &target.color,
-                wgpu::FilterMode::Linear,
-            )
-        };
-        *viewport = Some((target, id));
-    }
-}
-
-fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, id: egui::TextureId) {
-    ui.painter().image(
-        id,
-        rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        egui::Color32::WHITE,
-    );
 }
 
 impl eframe::App for ViewerApp {

@@ -28,9 +28,7 @@ use oh_ui::viewer;
 use super::{character, ensure_viewport, paint_viewport};
 use demo::actions::{ACTOR, REST, WATER};
 
-#[path = "lot_audio.rs"]
-mod lot_audio;
-use lot_audio::LotAudio;
+use oh_ui::{lot_data::output::LotAudio, native::lot_camera_input};
 
 type OpenRequest = (u64, String);
 type OpenResult = (u64, Result<OpenLot>);
@@ -574,7 +572,7 @@ impl LotApp {
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        camera_input(ui, &response, camera);
+        lot_camera_input(ui, &response, camera);
         if let Some(walk) = &mut self.walker {
             walk.audio.volume(self.volume);
             match walk.update(
@@ -716,38 +714,6 @@ fn roof_label(mode: RoofVisibility) -> &'static str {
         RoofVisibility::ExteriorOnly => "Exterior only",
         RoofVisibility::Always => "Always visible",
         RoofVisibility::Hidden => "Hidden",
-    }
-}
-
-fn camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) {
-    if response.clicked() || response.drag_started() {
-        response.request_focus();
-    }
-    if response.dragged() {
-        let delta = response.drag_delta();
-        camera.look(delta.x, delta.y);
-    }
-    if response.hovered() {
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        camera.dolly(scroll * 0.022);
-    }
-    if response.has_focus() {
-        let (right, up, forward, distance) = ui.input(|input| {
-            let active = |key| input.key_down(key) || input.key_pressed(key);
-            let axis =
-                |positive, negative| f32::from(active(positive)) - f32::from(active(negative));
-            let speed = if input.modifiers.shift { 16. } else { 6. };
-            (
-                axis(egui::Key::D, egui::Key::A),
-                axis(egui::Key::E, egui::Key::Q),
-                axis(egui::Key::W, egui::Key::S),
-                input.stable_dt.clamp(1. / 120., 0.055) * speed,
-            )
-        });
-        if right != 0. || up != 0. || forward != 0. {
-            camera.walk(right, up, forward, distance);
-            ui.ctx().request_repaint();
-        }
     }
 }
 

@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use oh_anim::demo::Motion;
 use oh_sim::{
+    clock::{CalendarEvent, CalendarEventKind, GameClock, GameSpeed},
     interactions::{Action, ActionTarget, Cue, EventKind, InteractionScene, Outcome, Phase},
     locomotion::Walker,
     navigation::{Location, RouteError},
@@ -9,6 +12,71 @@ use oh_tools::lot_data::demo::{actions, courtyard, courtyard_navigation};
 const START: Location = Location::new(1, [12., 15.]);
 const BENCH: u32 = 11;
 const APPROACH: Location = Location::new(1, [9.6, 7.2]);
+
+#[test]
+fn calendar_keeps_fixed_steps_and_orders_events_through_midnight() -> anyhow::Result<()> {
+    let nav = courtyard_navigation(&courtyard())?;
+    let replay = |frames: &[Duration]| -> anyhow::Result<_> {
+        let mut scene = InteractionScene::new(&[action("return {version=1}")])?;
+        scene.add_actor(1, Walker::courtyard(&nav, START)?, 30)?;
+        scene.add_target(target(APPROACH))?;
+        let mut clock = GameClock::new(1_439);
+        clock.schedule(1_440, 12)?;
+        clock.schedule(1_440, 3)?;
+        clock.schedule(1_441, 2)?;
+        assert!(clock.schedule(1_440, 3).is_err());
+        assert!(clock.schedule(1_439, 1).is_err());
+        scene.set_calendar(clock)?;
+
+        assert!(scene.needs_ticks());
+        scene.advance(&nav, Duration::from_millis(955), oh_script::evaluate)?;
+        assert_eq!(scene.tick_index(), 57);
+        let clock = scene.calendar_mut().unwrap();
+        assert_eq!(clock.minute(), 1_439);
+        clock.set_speed(GameSpeed::Paused);
+        let request = scene.enqueue(1, 10, BENCH)?;
+        assert!(!scene.needs_ticks());
+        scene.advance(&nav, Duration::from_secs(5), oh_script::evaluate)?;
+        scene.tick(&nav, oh_script::evaluate)?;
+        assert_eq!(scene.tick_index(), 57);
+        assert_eq!(scene.queued(1), 1);
+        assert!(scene.phase(1).is_none());
+        let clock = scene.calendar_mut().unwrap();
+        assert_eq!(clock.minute(), 1_439);
+        clock.set_speed(GameSpeed::Fast);
+        assert!(scene.needs_ticks());
+        assert!(scene
+            .advance(&nav, Duration::from_secs(2), oh_script::evaluate)
+            .is_err());
+        assert_eq!(scene.tick_index(), 57);
+
+        for &frame in frames {
+            scene.advance(&nav, frame, oh_script::evaluate)?;
+        }
+        assert_eq!(scene.phase(1), Some((request, Phase::Approaching)));
+        assert_eq!(scene.tick_index(), 87);
+        let clock = scene.calendar_mut().unwrap();
+        assert_eq!(clock.minute(), 1_441);
+        Ok(clock.take_events().collect::<Vec<_>>())
+    };
+
+    let former = replay(&[Duration::from_millis(500)])?;
+    let split = replay(&[Duration::from_millis(25); 20])?;
+    let event = |tick, minute, kind| CalendarEvent { tick, minute, kind };
+    assert_eq!(former, split);
+    assert_eq!(
+        former,
+        [
+            event(58, 1440, CalendarEventKind::DayStarted),
+            event(58, 1440, CalendarEventKind::MinuteStarted),
+            event(58, 1440, CalendarEventKind::Scheduled(3)),
+            event(58, 1440, CalendarEventKind::Scheduled(12)),
+            event(73, 1441, CalendarEventKind::MinuteStarted),
+            event(73, 1441, CalendarEventKind::Scheduled(2)),
+        ]
+    );
+    Ok(())
+}
 
 fn action(source: &'static str) -> Action {
     Action {

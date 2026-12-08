@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 use glam::Vec3;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     interactions::{ActionTarget, Origin, Outcome, Ticket},
@@ -13,7 +13,7 @@ pub(crate) const UNITS: u32 = 1_000;
 pub(crate) const MAX: u32 = 100 * UNITS;
 
 /// The need whose deficit makes an authored action valuable.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Need {
     Energy,
@@ -21,7 +21,7 @@ pub enum Need {
 }
 
 /// Exact needs in thousandths of a point, bounded by zero and 100,000.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NeedValues {
     pub energy_milli: u32,
     pub engagement_milli: u32,
@@ -49,14 +49,14 @@ pub(crate) fn effect(value: u32, points: i16) -> u32 {
         .min(MAX)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Amounts {
     energy: u32,
     engagement: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Rule {
     id: u32,
@@ -69,7 +69,7 @@ struct Rule {
 /// Versioned parameters for decay, decisions and effects of successful actions.
 pub struct NeedsProfile(Profile);
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     version: u8,
@@ -81,10 +81,9 @@ struct Profile {
     actions: Vec<Rule>,
 }
 
-impl NeedsProfile {
-    /// Loads and validates independently authored version 1 needs parameters.
-    pub fn from_json(json: &str) -> Result<Self> {
-        let mut profile: Profile = serde_json::from_str(json)?;
+impl Profile {
+    fn validate(&mut self) -> Result<()> {
+        let profile = self;
         ensure!(profile.version == 1, "unsupported needs profile version");
         ensure!(
             profile.initial.energy <= 100
@@ -107,7 +106,35 @@ impl NeedsProfile {
                     .all(|pair| pair[0].id != pair[1].id),
             "invalid or duplicate needs rule"
         );
+        Ok(())
+    }
+}
+
+impl NeedsProfile {
+    /// Loads and validates independently authored version 1 needs parameters.
+    pub fn from_json(json: &str) -> Result<Self> {
+        let mut profile: Profile = serde_json::from_str(json)?;
+        profile.validate()?;
         Ok(Self(profile))
+    }
+
+    /// Applies host-provided initial needs in whole points, in the range zero through 100.
+    /// An absent override keeps the authored value for that need.
+    pub fn override_initial(&mut self, energy: Option<u8>, engagement: Option<u8>) -> Result<()> {
+        ensure!(
+            [energy, engagement]
+                .into_iter()
+                .flatten()
+                .all(|value| value <= 100),
+            "initial needs exceed 100 points"
+        );
+        if let Some(energy) = energy {
+            self.0.initial.energy = u32::from(energy);
+        }
+        if let Some(engagement) = engagement {
+            self.0.initial.engagement = u32::from(engagement);
+        }
+        Ok(())
     }
 
     pub(crate) fn actions(&self) -> impl Iterator<Item = u32> + '_ {
@@ -166,6 +193,8 @@ pub struct NeedEvent {
     pub kind: NeedEventKind,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Runtime {
     pub automatic: bool,
     wait: u32,
@@ -173,6 +202,26 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn validate_checkpoint(
+        &mut self,
+        action_exists: impl Fn(u32) -> bool,
+    ) -> Result<()> {
+        self.profile.validate()?;
+        ensure!(
+            self.profile
+                .actions
+                .iter()
+                .all(|rule| action_exists(rule.id))
+                && self.wait
+                    <= self
+                        .profile
+                        .decision_interval_ticks
+                        .max(self.profile.cancel_cooldown_ticks),
+            "invalid needs runtime checkpoint"
+        );
+        Ok(())
+    }
+
     pub fn new(profile: NeedsProfile, automatic: bool) -> (Self, NeedValues) {
         let NeedsProfile(profile) = profile;
         let values = NeedValues::initial(

@@ -141,6 +141,10 @@ pub fn texture(part: Tgi) -> PreparedTexture {
         JACKET => ([171, 114, 52], [111, 70, 39]),
         _ => ([51, 79, 67], [37, 57, 50]),
     };
+    texture_with_colors(part, base, line)
+}
+
+fn texture_with_colors(part: Tgi, base: [u8; 3], line: [u8; 3]) -> PreparedTexture {
     pixels(|x, y| {
         let stripe = match part {
             HEAD => {
@@ -335,9 +339,26 @@ pub fn skin(skeleton: &Skeleton) -> Result<BTreeMap<Tgi, Vec<Influence>>> {
 }
 
 pub fn for_lot(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    rig: &Skeleton,
+) -> Result<(GpuMesh, SkinningPipeline, Skinning)> {
+    for_lot_with_outfit(gpu, preview, rig, OutfitColor::Blue)
+}
+
+/// Authored outfit variants used to distinguish Courtyard family members.
+#[derive(Clone, Copy)]
+pub enum OutfitColor {
+    Blue,
+    Ochre,
+}
+
+/// Builds an authored actor mesh, its materials and the GPU skin dispatch.
+pub fn for_lot_with_outfit(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
     rig: &Skeleton,
+    outfit: OutfitColor,
 ) -> Result<(GpuMesh, SkinningPipeline, Skinning)> {
     let mut mesh = Mesh::default();
     let mut images = Vec::new();
@@ -367,7 +388,11 @@ pub fn for_lot(
             materials: vec![],
             textures: vec![],
         });
-        images.push(preview.upload_image(device, queue, &texture(part)));
+        let image = match (part == COVERALL, outfit) {
+            (true, OutfitColor::Ochre) => texture_with_colors(part, [178, 103, 55], [126, 64, 37]),
+            _ => texture(part),
+        };
+        images.push(preview.upload_image(device, queue, &image));
         influences.extend_from_slice(&weights[&part]);
     }
     let pipeline = SkinningPipeline::new(device)?;

@@ -1,0 +1,63 @@
+start minute=450 tuning=authored actors=1,2
+command minute=450 actor=1 autonomy=false
+command minute=450 actor=2 autonomy=false
+command minute=450 actor=1 cancel=1 greet=2
+clock paused ticks=60 minute_delta=0 tick_delta=0
+clock normal ticks=60 minute_delta=1 tick_delta=60
+object minute=450 tick=1 actor=1 action=Rest origin=Player outcome=Cancelled ticket=1
+clock fast ticks=60 minute_delta=4 tick_delta=60
+social action=Greet outcome=Completed relationship=8 minute=451 tick=61 actor=1 peer=2 ticket=2
+command minute=470 actor=1 autonomy=true
+command minute=470 actor=2 autonomy=true
+attendance minute=480 actor=2 event=Departed { late: false }
+object minute=513 tick=1004 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=3
+attendance minute=540 actor=1 event=Departed { late: false }
+attendance minute=900 actor=2 event=Returned { credit: 10 }
+object minute=946 tick=7492 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=4
+object minute=983 tick=8053 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=5
+attendance minute=1020 actor=1 event=Returned { credit: 80 }
+object minute=1129 tick=10243 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=6
+object minute=1343 tick=13445 actor=2 action=Water origin=Autonomous outcome=Completed ticket=7
+object minute=1401 tick=14315 actor=1 action=Water origin=Autonomous outcome=Completed ticket=8
+day=0 actor=1 energy_milli=48610 engagement_milli=55220 attended=1 late=0 missed=0 credit=80 gardening_points=10 gardening_level=0 relationship=8
+day=0 actor=2 energy_milli=46810 engagement_milli=51620 attended=1 late=0 missed=0 credit=10 gardening_points=10 gardening_level=0 relationship=8
+object minute=1614 tick=17507 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=9
+object minute=1672 tick=18377 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=10
+object minute=1809 tick=20439 actor=2 action=Water origin=Autonomous outcome=Completed ticket=11
+object minute=1871 tick=21369 actor=1 action=Water origin=Autonomous outcome=Completed ticket=12
+attendance minute=1920 actor=2 event=Departed { late: false }
+attendance minute=1980 actor=1 event=Departed { late: false }
+attendance minute=2340 actor=2 event=Returned { credit: 10 }
+attendance minute=2460 actor=1 event=Returned { credit: 80 }
+command minute=2475 actor=2 water ticket=13
+checkpoint minute=2475
+object minute=2499 tick=30783 actor=2 action=Water origin=Player outcome=Completed ticket=13
+skill minute=2499 tick=30783 actor=2 points=30 level=1
+command minute=2520 actor=2 autonomy=true
+object minute=2566 tick=31797 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=14
+object minute=2675 tick=33428 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=15
+object minute=2815 tick=35520 actor=1 action=Water origin=Autonomous outcome=Completed ticket=16
+skill minute=2815 tick=35520 actor=1 points=30 level=1
+day=1 actor=1 energy_milli=51810 engagement_milli=53620 attended=2 late=0 missed=0 credit=160 gardening_points=30 gardening_level=1 relationship=8
+day=1 actor=2 energy_milli=48210 engagement_milli=46420 attended=2 late=0 missed=0 credit=20 gardening_points=30 gardening_level=1 relationship=8
+object minute=3004 tick=38358 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=17
+object minute=3163 tick=40750 actor=2 action=Water origin=Autonomous outcome=Completed ticket=18
+object minute=3217 tick=41562 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=19
+object minute=3281 tick=42514 actor=1 action=Water origin=Autonomous outcome=Completed ticket=20
+attendance minute=3360 actor=2 event=Departed { late: false }
+attendance minute=3420 actor=1 event=Departed { late: false }
+attendance minute=3780 actor=2 event=Returned { credit: 10 }
+attendance minute=3900 actor=1 event=Returned { credit: 80 }
+command minute=3930 actor=1 autonomy=false
+command minute=3930 actor=2 autonomy=false
+command minute=3930 actor=2 disagree ticket=21
+social action=Disagree outcome=Completed relationship=3 minute=3936 tick=52336 actor=2 peer=1 ticket=21
+command minute=4020 actor=1 autonomy=true
+command minute=4020 actor=2 autonomy=true
+object minute=4044 tick=53958 actor=2 action=Water origin=Autonomous outcome=Completed ticket=22
+object minute=4091 tick=54660 actor=2 action=Rest origin=Autonomous outcome=Completed ticket=23
+object minute=4173 tick=55891 actor=1 action=Water origin=Autonomous outcome=Completed ticket=24
+object minute=4231 tick=56773 actor=1 action=Rest origin=Autonomous outcome=Completed ticket=25
+day=2 actor=1 energy_milli=59010 engagement_milli=52020 attended=3 late=0 missed=0 credit=240 gardening_points=50 gardening_level=1 relationship=3
+day=2 actor=2 energy_milli=53610 engagement_milli=41220 attended=3 late=0 missed=0 credit=30 gardening_points=50 gardening_level=1 relationship=3
+finished minute=4320 tick=58095

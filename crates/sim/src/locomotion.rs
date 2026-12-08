@@ -6,10 +6,12 @@ use oh_anim::{demo, Clip, Playback, Pose, Skeleton, Transform};
 
 use crate::navigation::{Location, Navigation, Route, RouteError};
 
+mod checkpoint;
 mod feet;
+pub(crate) use checkpoint::WalkerCheckpoint;
 use feet::{Foot, Leg};
 
-const TICKS_PER_SECOND: u64 = 60;
+pub(crate) const TICKS_PER_SECOND: u64 = 60;
 const DT: f32 = 1. / TICKS_PER_SECOND as f32;
 const WALK_SPEED: f32 = 1.25;
 const STAIR_SPEED: f32 = 0.85;
@@ -18,7 +20,7 @@ const DECEL: f32 = 4.;
 const CYCLE_DISTANCE: f32 = 0.93;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TickClock(u64);
 
 impl TickClock {
@@ -35,10 +37,14 @@ impl TickClock {
     pub(crate) fn alpha(&self) -> f32 {
         self.0 as f32 / NANOS_PER_SECOND as f32
     }
+
+    pub(crate) fn valid(self) -> bool {
+        self.0 < NANOS_PER_SECOND
+    }
 }
 
 /// State of the fixed-step movement controller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WalkState {
     Idle,
     Starting,
@@ -48,7 +54,7 @@ pub enum WalkState {
 }
 
 /// Support diagnostics for one foot at a simulation tick.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FootContact {
     pub sole: Vec3,
     pub planted: bool,
@@ -86,6 +92,7 @@ pub struct RouteProgress {
     pub remaining_m: f64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Path {
     route: Route,
     next: usize,
@@ -95,6 +102,7 @@ struct Path {
 
 struct Gesture {
     clip: Clip,
+    motion: demo::Motion,
     duration: u16,
     tick: u16,
     cancelled: Option<u8>,
@@ -300,12 +308,10 @@ impl Walker {
         anchor: Option<Vec3>,
     ) -> Result<()> {
         let position = Vec2::new(self.current.position.x, self.current.position.z);
-        let direction = facing - position;
-        if let Some(unit) = direction.try_normalize() {
-            self.aim = Some(unit.x.atan2(unit.y));
-        }
+        self.face_toward(facing);
         self.gesture = Some(Gesture {
             clip: demo::clip(&self.skeleton, motion)?,
+            motion,
             duration,
             tick: 0,
             cancelled: None,
@@ -314,6 +320,13 @@ impl Walker {
             }),
         });
         Ok(())
+    }
+
+    pub(crate) fn face_toward(&mut self, facing: Vec2) {
+        let position = Vec2::new(self.current.position.x, self.current.position.z);
+        if let Some(unit) = (facing - position).try_normalize() {
+            self.aim = Some(unit.x.atan2(unit.y));
+        }
     }
 
     pub(crate) fn cancel_gesture(&mut self) {

@@ -116,7 +116,7 @@ pub struct OpenLot {
     pub start: LotCamera,
     pub is_demo: bool,
     scene: LotScene,
-    character: Option<GpuMesh>,
+    characters: std::collections::BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
@@ -137,10 +137,6 @@ pub fn open_lot(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
-    #[cfg(feature = "profiling")]
-    let _zone = tracy_client::Client::running()
-        .map(|client| client.span(tracy_client::span_location!("Open lot"), 0));
-    let (device, queue) = gpu;
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
     let title = if is_demo {
@@ -157,6 +153,46 @@ pub fn open_lot(
             .to_string_lossy()
             .into_owned()
     };
+    prepare_open_lot(
+        scene,
+        title,
+        is_demo,
+        (sources, locale, budget),
+        gpu,
+        preview,
+    )
+}
+
+/// Prepares the current Courtyard lot, including an authored lot restored from a save.
+pub fn open_courtyard(
+    lot: LotSpec,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
+    let mut scene = LotScene::default();
+    scene.replace(lot)?;
+    prepare_open_lot(
+        scene,
+        demo::NAME.to_owned(),
+        true,
+        (&[], 0, 128 * 1024 * 1024),
+        gpu,
+        preview,
+    )
+}
+
+fn prepare_open_lot(
+    mut scene: LotScene,
+    title: String,
+    is_demo: bool,
+    (sources, locale, budget): (&[PathBuf], u8, usize),
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
+    #[cfg(feature = "profiling")]
+    let _zone = tracy_client::Client::running()
+        .map(|client| client.span(tracy_client::span_location!("Open lot"), 0));
+    let (device, queue) = gpu;
     let lot = scene.snapshot().context("lot has no ECS snapshot")?;
     let limit = device.limits().max_texture_dimension_2d;
     let textures = TextureOptions {
@@ -239,7 +275,7 @@ pub fn open_lot(
         start,
         is_demo,
         scene,
-        character: None,
+        characters: std::collections::BTreeMap::new(),
         terrain,
         structures,
         objects,
@@ -268,7 +304,19 @@ impl OpenLot {
     }
     /// Adds a character vertex stream already transformed into lot coordinates.
     pub fn set_character(&mut self, mesh: GpuMesh) {
-        self.character = Some(mesh);
+        self.set_actor_mesh(demo::actions::ACTOR, mesh);
+    }
+
+    /// Registers a skinned world-space vertex stream for a stable actor ID.
+    pub fn set_actor_mesh(&mut self, id: u32, mesh: GpuMesh) {
+        self.characters.insert(id, (mesh, true));
+    }
+
+    /// Controls whether a registered actor participates in color and shadow passes.
+    pub fn set_actor_visible(&mut self, id: u32, visible: bool) {
+        if let Some((_, active)) = self.characters.get_mut(&id) {
+            *active = visible;
+        }
     }
 
     /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
@@ -284,12 +332,12 @@ impl OpenLot {
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::Client::running()
             .map(|client| client.span(tracy_client::span_location!("Prepare and submit lot"), 0));
-        let terrain = || StaticBatch {
+        let terrain = StaticBatch {
             mesh: &self.terrain,
             parts: None,
         };
-        let mut surfaces: [_; 3] = std::array::from_fn(|_| terrain());
-        let mut count = 1;
+        let mut surfaces = Vec::with_capacity(2 + self.characters.len());
+        surfaces.push(terrain);
         if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
                 camera.eye(),
@@ -297,15 +345,10 @@ impl OpenLot {
                 options.roofs,
                 &mut self.visible_parts,
             )?;
-            surfaces[count] = StaticBatch {
+            surfaces.push(StaticBatch {
                 mesh,
                 parts: Some(&self.visible_parts),
-            };
-            count += 1;
-        }
-        if let Some(mesh) = &self.character {
-            surfaces[count] = StaticBatch { mesh, parts: None };
-            count += 1;
+            });
         }
         let selected = match options.view {
             BuildingView::Exterior => None,
@@ -326,6 +369,15 @@ impl OpenLot {
                 Some(self.visible_levels.as_slice())
             }
         };
+        for (&id, (mesh, visible)) in &self.characters {
+            if *visible
+                && selected
+                    .zip(self.scene.character(id))
+                    .is_none_or(|(levels, frame)| levels.contains(&frame.level))
+            {
+                surfaces.push(StaticBatch { mesh, parts: None });
+            }
+        }
         let frame = self.objects.update_levels(&self.assets, camera, selected);
         let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
         let mut instances = prepared.scene_instances();
@@ -337,7 +389,7 @@ impl OpenLot {
             target,
             camera,
             &SceneBatches {
-                surfaces: &surfaces[..count],
+                surfaces: &surfaces,
                 objects: Some(instances),
             },
             options.light,
@@ -351,11 +403,10 @@ impl OpenLot {
             pending_resources: assets.pending,
             asset_loads: assets.loads,
             asset_cpu_bytes: assets.resident_bytes,
-            surfaces_gpu_bytes: self.terrain.payload_bytes()
-                + self
-                    .structures
-                    .as_ref()
-                    .map_or(0, |(_, mesh)| mesh.payload_bytes()),
+            surfaces_gpu_bytes: surfaces
+                .iter()
+                .map(|batch| batch.mesh.payload_bytes())
+                .sum(),
             objects_gpu_bytes: prepared.stats.resident_bytes,
             object_draw_calls,
             issues: self.structure_issues.clone(),

@@ -15,8 +15,12 @@ pub mod audio;
 pub mod character_demo;
 /// Procedurally authored demonstration lot and resources.
 pub mod demo;
+/// Repeatable household session on Courtyard with optional local tuning.
+pub mod household_demo;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
+/// Playback of authored lot sounds on the native audio endpoint.
+pub mod output;
 /// Structure geometry and camera-dependent cutaway for authored lots.
 pub mod structures;
 /// Scene loading and rendering shared by the viewer and its checks.

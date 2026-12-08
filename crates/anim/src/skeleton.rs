@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Local translation in metres, XYZW rotation, and positive per-axis scale.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Transform {
     pub translation: Vec3,
@@ -183,6 +183,22 @@ impl Skeleton {
                 .map(Transform::checked)
                 .collect::<Result<_>>()?,
         )
+    }
+
+    /// Restores checked local transforms without renormalizing the saved rotations.
+    pub fn restore_pose(&self, local: Vec<Transform>) -> Result<Pose> {
+        ensure!(
+            self.joints.len() == local.len(),
+            "wrong number of local transforms"
+        );
+        for transform in &local {
+            transform.checked()?;
+            ensure!(
+                (transform.rotation.length_squared() - 1.).abs() < 0.0001,
+                "checkpoint rotation is not normalized"
+            );
+        }
+        self.evaluate_owned(local)
     }
 
     pub(super) fn evaluate_owned(&self, local: Vec<Transform>) -> Result<Pose> {

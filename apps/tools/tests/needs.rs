@@ -202,7 +202,7 @@ fn low_engagement_selects_plant_care_when_energy_is_satisfied() -> anyhow::Resul
     let nav = courtyard_navigation(&lot)?;
     let mut scene = actions::scene(&lot, &nav)?;
     let mut profile: serde_json::Value =
-        serde_json::from_str(include_str!("../demo/courtyard/needs.json"))?;
+        serde_json::from_str(include_str!("../../../crates/ui/demo/courtyard/needs.json"))?;
     profile["initial"] = serde_json::json!({ "energy": 80, "engagement": 5 });
     scene.configure_needs(ACTOR, NeedsProfile::from_json(&profile.to_string())?, true)?;
     scene.tick(&nav, oh_script::evaluate)?;

@@ -37,7 +37,7 @@ impl Default for Agent {
 
 /// A point in metres, named by the author ID of its level.
 /// Without authored levels, the terrain is on level 0.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Location {
     pub level: u32,
     pub xz: [f32; 2],
@@ -105,7 +105,7 @@ pub enum BuildError {
 }
 
 /// Reason why a requested route could not be found.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteError {
     #[error("endpoint or approach list is invalid")]
     InvalidEndpoint,
@@ -116,7 +116,7 @@ pub enum RouteError {
 }
 
 /// A point of support in XYZ. The transition ID marks arrival at its landing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Waypoint {
     pub level: u32,
     pub position: [f32; 3],
@@ -142,7 +142,7 @@ impl Waypoint {
 }
 
 /// Route in travel order with exact endpoints and explicit transition landings.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Route(Vec<Waypoint>);
 
 impl Route {
@@ -435,6 +435,30 @@ impl Navigation {
     /// Changes whenever an obstacle is added, moved or removed.
     pub fn obstacle_revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn checkpoint_location(&self, location: Location) -> bool {
+        let point = Vec2::from(location.xz);
+        self.level(location.level).is_some()
+            && point.is_finite()
+            && point.cmpge(Vec2::ZERO).all()
+            && point.cmple(self.extent()).all()
+    }
+
+    pub(crate) fn checkpoint_transition(&self, id: Option<u32>) -> bool {
+        id.map_or(true, |id| self.transition_surface(id).is_some())
+    }
+
+    pub(crate) fn checkpoint_height(
+        &self,
+        location: Location,
+        transition: Option<u32>,
+        y: f32,
+    ) -> bool {
+        let height = transition
+            .and_then(|id| self.transition_height(id, location.xz))
+            .or_else(|| self.surface_height(location));
+        height.is_some_and(|height| (height - y).abs() <= 1.)
     }
 
     /// Physical floor or terrain height below a point, including terrain too steep to navigate.
@@ -827,6 +851,17 @@ impl Navigation {
                 .iter()
                 .any(|&segment| path.near(segment, self.agent.radius))
         })
+    }
+
+    pub(crate) fn direct_connection(&self, a: Location, b: Location) -> bool {
+        let (Ok(Some((level, a, first))), Ok(Some((other, b, second)))) =
+            (self.endpoint(a), self.endpoint(b))
+        else {
+            return false;
+        };
+        level == other
+            && self.static_connection(level, a, b, Some(first), Some(second)) == CLEAR
+            && !self.obstructed(self.levels[level].id, Segment(a, b))
     }
 
     fn endpoint(&self, location: Location) -> Result<Option<(usize, Vec2, Support)>, RouteError> {

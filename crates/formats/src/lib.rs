@@ -12,6 +12,8 @@ pub mod geom;
 pub mod lot;
 /// Blend geometry and body or facial blend reference records.
 pub mod morphs;
+/// Numerical parameters in the documented Motives XML resource.
+pub mod motive_tuning;
 /// Object catalog metadata and model references.
 pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
