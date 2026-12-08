@@ -4,7 +4,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, PixelLayout, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch, TerrainPaintLayer,
-        WorldTerrainChunk, WorldTerrainPaint,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -437,5 +437,106 @@ fn world_terrain_selects_near_and_far_per_chunk() -> anyhow::Result<()> {
         ],
         "expected near red and far yellow, then far blue and near green, got {pixels_by_mask:?}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn far_world_light_map_alpha_attenuates_direct_light_with_vertex_distance() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let fallback = preview.upload_images(&device, &queue, &[solid_texture(1, [0, 255, 0, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+
+    let world = WorldTerrainPaint {
+        origin: [64.0, 64.0],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &[vec![solid_texture(2, [192, 192, 192, 255])]],
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    let lights = WorldTerrainLightMaps {
+        radius: 10.0,
+        colors: &[vec![solid_texture(2, [255, 0, 255, 0])]],
+        origins: &[[0, 0]],
+    };
+    preview.set_world_terrain_sources(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        (&world, None, Some(&lights)),
+        2 * 1024 * 1024,
+    )?;
+
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let render_center = |height, toward_light| -> anyhow::Result<[u8; 4]> {
+        let camera = CameraView::look_at([4.0, height, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+        let light = SceneLight {
+            toward_light,
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[48 * 97 + 48])
+    };
+
+    let overhead = [0.0, 1.0, 0.0];
+    let ambient = render_center(20.0, [1.0, 0.0, 0.0])?;
+    let fully_lit = render_center(20.0, overhead)?;
+    let close = render_center(2.0, overhead)?;
+    let transition = render_center((9.5_f32.powi(2) - 32.0).sqrt(), overhead)?;
+    // The pixel is 8.5 m from the eye, but all four vertices are farther than 10 m.
+    let vertex_gate = render_center(8.5, overhead)?;
+
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("far world light map GPU validation: {error}");
+    }
+    assert!(
+        ambient[0] > 64 && fully_lit[0] > ambient[0].saturating_add(32),
+        "expected distinct ambient and fully lit controls, got {ambient:?} and {fully_lit:?}"
+    );
+    assert_eq!(close, ambient, "zero alpha should remove only direct light");
+    assert!(
+        transition[0] > ambient[0].saturating_add(8)
+            && fully_lit[0] > transition[0].saturating_add(8),
+        "expected partial direct light in the vertex fade, got {transition:?}"
+    );
+    assert_eq!(
+        vertex_gate, fully_lit,
+        "distance should be measured at the vertices"
+    );
+    for pixel in [close, transition, vertex_gate, fully_lit] {
+        assert_eq!(
+            pixel,
+            [pixel[0], pixel[0], pixel[0], 255],
+            "expected opaque gray terrain"
+        );
+    }
     Ok(())
 }

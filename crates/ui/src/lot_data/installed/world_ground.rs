@@ -65,6 +65,16 @@ pub struct CameraPaintChunk {
     pub masks: Vec<Vec<u8>>,
 }
 
+/// Authored distant terrain lighting tiles from the selected world.
+pub struct CameraLightMaps {
+    /// Native height encoding radius in metres.
+    pub radius: f32,
+    /// Largest-first RGBA8 mip chains with linear RGB and the original alpha.
+    pub colors: Vec<Vec<PreparedTexture>>,
+    /// Minimum world X/Z corner of each tile, in color array order.
+    pub origins: Vec<[u32; 2]>,
+}
+
 /// One diffuse texture and coverage plane from a world's terrain paint.
 pub struct GroundLayer {
     /// Layer ordinal in the world texture table.
@@ -311,15 +321,7 @@ pub fn camera_composite(ground: &WorldGround, budget: usize) -> Result<CameraPai
         for x in first.x..=last.x {
             let key = baked_color_key(x, z);
             let bytes = super::resource(&package, key)?;
-            let mips = paint_mip::prepare_chain(&bytes, remaining)
-                .with_context(|| format!("read world terrain color {key}"))?;
-            ensure!(
-                mips[0].size == [CHUNK; 2],
-                "invalid world terrain color tile {key}"
-            );
-            remaining = remaining
-                .checked_sub(mips.iter().map(|mip| mip.data.len()).sum())
-                .context("world terrain colors exceed the budget")?;
+            let mips = prepare_world_tile(&bytes, key, &mut remaining)?;
             chunks.push(CameraPaintChunk {
                 origin: [x * CHUNK, z * CHUNK],
                 layers: vec![u32::try_from(colors.len())?],
@@ -335,6 +337,81 @@ pub fn camera_composite(ground: &WorldGround, budget: usize) -> Result<CameraPai
         colors,
         chunks,
     })
+}
+
+/// Loads the installed light maps for the supplied world chunks in source order.
+pub fn camera_light_maps(
+    ground: &WorldGround,
+    chunks: &[CameraPaintChunk],
+    budget: usize,
+) -> Result<CameraLightMaps> {
+    ensure!(
+        (1..=CAMERA_CHUNKS).contains(&chunks.len()),
+        "expected one to four world terrain light map chunks"
+    );
+    let package =
+        Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
+    let table = super::resource(&package, key(world_ground::TEXTURES))?;
+    let size = world_ground::parse_layer_table(&table)?.size;
+    // The verified v11 WTXT header stores the light map height range at byte 0x12.
+    let height_range = u32::from_le_bytes(
+        table
+            .get(0x12..0x16)
+            .context("missing world terrain light map height range")?
+            .try_into()?,
+    );
+    ensure!(
+        height_range > 0,
+        "invalid world terrain light map height range"
+    );
+
+    let mut remaining = budget;
+    let mut origins = Vec::with_capacity(chunks.len());
+    let mut colors = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let origin = chunk.origin;
+        ensure!(
+            origin.into_iter().zip(size).all(|(coord, side)| {
+                coord.is_multiple_of(CHUNK)
+                    && coord / CHUNK <= u32::from(u8::MAX)
+                    && coord.checked_add(CHUNK).is_some_and(|end| end <= side)
+            }) && !origins.contains(&origin),
+            "invalid or duplicate world terrain light map chunk {origin:?}"
+        );
+        let [x, z] = origin.map(|coord| coord / CHUNK);
+        let key = world_tile_key(7, x, z);
+        let bytes = super::resource(&package, key)?;
+        let image = texture::parse(&bytes)
+            .with_context(|| format!("read world terrain light map {key}"))?;
+        ensure!(
+            image.format() == texture::Format::Bc3 && image.mips().len() == 4,
+            "expected a BC3 world terrain light map with four authored mips ({key})"
+        );
+        colors.push(prepare_world_tile(&bytes, key, &mut remaining)?);
+        origins.push(origin);
+    }
+    Ok(CameraLightMaps {
+        radius: height_range as f32 * 0.5,
+        colors,
+        origins,
+    })
+}
+
+fn prepare_world_tile(
+    bytes: &[u8],
+    key: Tgi,
+    remaining: &mut usize,
+) -> Result<Vec<PreparedTexture>> {
+    let mips = paint_mip::prepare_chain(bytes, *remaining)
+        .with_context(|| format!("read world terrain tile {key}"))?;
+    ensure!(
+        mips[0].size == [CHUNK; 2],
+        "invalid world terrain tile {key}"
+    );
+    *remaining = remaining
+        .checked_sub(mips.iter().map(|mip| mip.data.len()).sum())
+        .context("world terrain tiles exceed the budget")?;
+    Ok(mips)
 }
 
 struct CloseWorld {
@@ -682,10 +759,16 @@ pub fn baked_color(
 }
 
 fn baked_color_key(chunk_x: u32, chunk_z: u32) -> Tgi {
+    world_tile_key(2, chunk_x, chunk_z)
+}
+
+fn world_tile_key(prefix: u16, chunk_x: u32, chunk_z: u32) -> Tgi {
     Tgi {
         type_id: types::DDS,
         group: 1,
-        instance: 0x0002_0000_0000_0000 | (u64::from(chunk_z) << 24) | (u64::from(chunk_x) << 8),
+        instance: (u64::from(prefix) << 48)
+            | (u64::from(chunk_z) << 24)
+            | (u64::from(chunk_x) << 8),
     }
 }
 
@@ -816,7 +899,7 @@ mod tests {
         assert!(ground.mask_origin[1] < 1024 && ground.mask_origin[1] + ground.mask_size[1] > 1024);
 
         let budget = 696_320;
-        let composite = camera_composite(&ground, budget)?;
+        let mut composite = camera_composite(&ground, budget)?;
         assert_eq!(composite.origin, ground.lot_origin);
         assert_eq!(composite.axes, ground.lot_axes);
         assert_eq!(composite.detail, 1.);
@@ -837,6 +920,33 @@ mod tests {
         let error = camera_composite(&ground, budget - 1)
             .err()
             .context("composite exceeded its budget")?;
+        assert!(format!("{error:#}").contains("budget"));
+
+        composite.chunks.reverse();
+        let light_maps = camera_light_maps(&ground, &composite.chunks, budget)?;
+        assert_eq!(light_maps.radius, 500.);
+        assert_eq!(light_maps.origins, [[1024, 1024], [1024, 768]]);
+        assert_eq!(light_maps.colors.len(), 2);
+        let source_instances = [0x0007_0000_0400_0400, 0x0007_0000_0300_0400];
+        for (mips, instance) in light_maps.colors.iter().zip(source_instances) {
+            let key = Tgi {
+                type_id: types::DDS,
+                group: 1,
+                instance,
+            };
+            let source = super::super::resource(&package, key)?;
+            let image = texture::parse(&source)?;
+            assert_eq!(image.format(), texture::Format::Bc3);
+            assert_eq!(mips.len(), 4);
+            for (level, (mip, side)) in mips.iter().zip([256, 128, 64, 32]).enumerate() {
+                assert_eq!(mip.size, [side; 2]);
+                assert_eq!(mip.row_pitch, side * 4);
+                assert_eq!(mip.data, image.to_rgba8(level)?);
+            }
+        }
+        let error = camera_light_maps(&ground, &composite.chunks, budget - 1)
+            .err()
+            .context("light maps exceeded their budget")?;
         assert!(format!("{error:#}").contains("budget"));
 
         let size = [160, 240];

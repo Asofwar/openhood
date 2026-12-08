@@ -4,6 +4,7 @@ struct SceneLight {
     toward_light: vec4<f32>,
     splits: vec4<f32>,
     blend_starts: vec4<f32>,
+    camera_eye: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -71,6 +72,8 @@ struct WorldPaint {
     shape: vec4<f32>,
     chunks: array<WorldPaintChunk, 4>,
     far_layers: vec4<u32>,
+    light_layers: vec4<u32>,
+    light_params: vec4<f32>,
 }
 
 @group(3) @binding(5) var world_paint_colors: texture_2d_array<f32>;
@@ -78,8 +81,26 @@ struct WorldPaint {
 @group(3) @binding(7) var<uniform> world_paint: WorldPaint;
 @group(3) @binding(8) var world_composite_sampler: sampler;
 @group(3) @binding(9) var world_far_colors: texture_2d_array<f32>;
+@group(3) @binding(10) var world_far_lights: texture_2d_array<f32>;
 
-fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+@vertex
+fn terrain_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+) -> VertexOutput {
+    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    output.far_light_weight = world_paint.light_params.x - distance(sunlight.camera_eye.xyz, output.world);
+    return output;
+}
+
+struct WorldPaintSample {
+    color: vec3<f32>,
+    direct_loss: f32,
+}
+
+fn sample_world_paint(
+    lot: vec2<f32>, base: vec3<f32>, use_far_light: bool, far_light_weight: f32,
+) -> WorldPaintSample {
     let world = world_paint.transform.xy
         + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
     let uv = world * 0.125;
@@ -94,16 +115,28 @@ fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
             let chunk_uv = local / 256.0;
             if chunk.info.z == 0u {
                 let far_layer = world_paint.far_layers[index];
+                let light_layer = world_paint.light_layers[index];
+                var direct_loss = 0.0;
+                if use_far_light && light_layer != 0xffffffffu {
+                    let alpha = textureSampleGrad(
+                        world_far_lights, world_composite_sampler, chunk_uv, light_layer,
+                        composite_dx, composite_dy,
+                    ).a;
+                    direct_loss = (1.0 - alpha) * clamp(far_light_weight, 0.0, 1.0);
+                }
+                var color: vec3<f32>;
                 if far_layer != 0xffffffffu {
-                    return textureSampleGrad(
+                    color = textureSampleGrad(
                         world_far_colors, world_composite_sampler, chunk_uv, far_layer,
                         composite_dx, composite_dy,
                     ).rgb;
+                } else {
+                    color = textureSampleGrad(
+                        world_paint_colors, world_composite_sampler, chunk_uv, chunk.colors_first.x,
+                        composite_dx, composite_dy,
+                    ).rgb;
                 }
-                return textureSampleGrad(
-                    world_paint_colors, world_composite_sampler, chunk_uv, chunk.colors_first.x,
-                    composite_dx, composite_dy,
-                ).rgb;
+                return WorldPaintSample(color, direct_loss);
             }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
@@ -121,20 +154,25 @@ fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
                     color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
                 }
             }
-            return color * world_paint.shape.z;
+            return WorldPaintSample(color * world_paint.shape.z, 0.0);
         }
     }
-    return base;
+    return WorldPaintSample(base, 0.0);
 }
 
-fn sample_terrain_paint(input: VertexOutput) -> vec4<f32> {
+struct TerrainPaintSample {
+    color: vec4<f32>,
+    direct_subtraction: vec3<f32>,
+}
+
+fn sample_terrain_paint(input: VertexOutput, use_far_light: bool) -> TerrainPaintSample {
     let meters = input.world.xz;
     let color_uv = meters * 0.125;
     let dx = dpdx(color_uv);
     let dy = dpdy(color_uv);
     let weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
     let base = textureSample(diffuse, diffuse_sampler, input.uv);
-    let world_color = sample_world_paint(meters, base.rgb);
+    let world = sample_world_paint(meters, base.rgb, use_far_light, input.far_light_weight);
     var weighted_color = vec3<f32>(0.0);
     for (var layer = 0u; layer < u32(terrain_params.z); layer += 1u) {
         let weight = weights[layer];
@@ -146,20 +184,26 @@ fn sample_terrain_paint(input: VertexOutput) -> vec4<f32> {
         }
     }
     let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
-    return vec4(min(weighted_color + world_color * (1.0 - coverage), vec3(1.0)), base.a);
+    let world_color = world.color * (1.0 - coverage);
+    let color = vec4(min(weighted_color + world_color, vec3(1.0)), base.a);
+    let visible_world = min(world_color, max(vec3(1.0) - weighted_color, vec3(0.0)));
+    return TerrainPaintSample(color, visible_world * world.direct_loss);
 }
 
 @fragment
 fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade_material(
-        input, sample_terrain_paint(input), front, sunlight.toward_light.xyz,
-        light_visibility(input.world), 1.0,
+    let terrain = sample_terrain_paint(input, sunlight.toward_light.w == 0.0);
+    return shade_material_attenuated(
+        input, terrain.color, front, sunlight.toward_light.xyz,
+        light_visibility(input.world), 1.0, terrain.direct_subtraction,
     );
 }
 
 @fragment
 fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade_material(input, sample_terrain_paint(input), !front, sunlight.toward_light.xyz, 1.0, -1.0);
+    return shade_material(
+        input, sample_terrain_paint(input, false).color, !front, sunlight.toward_light.xyz, 1.0, -1.0,
+    );
 }
 
 @fragment

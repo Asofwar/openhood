@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use wgpu::{util::DeviceExt, *};
 
-use super::world_terrain::{self, ColorArrayPlan, WorldTerrainPaint};
+use super::world_terrain::{self, ColorArrayPlan, WorldTerrainLightMaps, WorldTerrainPaint};
 use super::{PixelLayout, PreparedTexture};
 
 const CHANNELS: usize = 4;
@@ -18,13 +18,18 @@ pub struct TerrainPaintLayer<'a> {
 pub(super) struct TerrainPaintGpu {
     pub(super) binding: BindGroup,
     pub(super) world: bool,
+    pub(super) light_maps: bool,
     pub(super) lod: Option<world_terrain::WorldTerrainLod>,
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
     let entry = |binding, ty| BindGroupLayoutEntry {
         binding,
-        visibility: ShaderStages::FRAGMENT,
+        visibility: if binding == 7 {
+            ShaderStages::VERTEX_FRAGMENT
+        } else {
+            ShaderStages::FRAGMENT
+        },
         ty,
         count: None,
     };
@@ -61,6 +66,7 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
             ),
             entry(8, sampler),
             entry(9, texture(TextureViewDimension::D2Array)),
+            entry(10, texture(TextureViewDimension::D2Array)),
         ],
     })
 }
@@ -165,9 +171,10 @@ pub(super) fn upload(
     layout: &BindGroupLayout,
     layers: &[TerrainPaintLayer<'_>],
     mask_size: [u32; 2],
-    (world, far): (
+    (world, far, lights): (
         Option<&WorldTerrainPaint<'_>>,
         Option<&WorldTerrainPaint<'_>>,
+        Option<&WorldTerrainLightMaps<'_>>,
     ),
     budget: usize,
 ) -> Result<TerrainPaintGpu> {
@@ -183,7 +190,8 @@ pub(super) fn upload(
     }];
     let mask_size = if layers.is_empty() { [1; 2] } else { mask_size };
     let plan = plan(&device.limits(), layers, mask_size, budget, &fallback)?;
-    let world_paint = world_terrain::upload(device, queue, world, far, budget - plan.bytes)?;
+    let world_paint =
+        world_terrain::upload(device, queue, world, far, lights, budget - plan.bytes)?;
     let mask = PreparedTexture {
         size: plan.mask_size,
         row_pitch: plan.mask_pitch,
@@ -261,11 +269,13 @@ pub(super) fn upload(
             entry(7, world_paint.params.as_entire_binding()),
             entry(8, BindingResource::Sampler(&composite_sampler)),
             entry(9, BindingResource::TextureView(&world_paint.far_colors)),
+            entry(10, BindingResource::TextureView(&world_paint.light_maps)),
         ],
     });
     Ok(TerrainPaintGpu {
         binding,
         world: world.is_some(),
+        light_maps: lights.is_some(),
         lod: world_paint.lod,
     })
 }

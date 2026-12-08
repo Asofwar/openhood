@@ -9,6 +9,7 @@ pub(super) struct LightParameters {
     pub toward_light: [f32; 4],
     pub splits: [f32; 4],
     pub blend_starts: [f32; 4],
+    pub camera_eye: [f32; 4],
 }
 
 pub(super) struct ShadowView {
@@ -53,7 +54,7 @@ impl Resources {
             entries: &[
                 BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     count: None,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
@@ -219,10 +220,32 @@ fn scene_pipelines(
     terrain: Option<(&PipelineLayout, &str)>,
 ) -> MaterialPipelines {
     MaterialPipelines {
-        regular: scene_pipeline(device, layout, shader, entry, depth_only, false),
-        billboards: scene_pipeline(device, layout, shader, entry, depth_only, true),
-        terrain: terrain
-            .map(|(layout, entry)| scene_pipeline(device, layout, shader, entry, false, false)),
+        regular: scene_pipeline(
+            device,
+            layout,
+            shader,
+            (entry, vertex_entry(false)),
+            depth_only,
+            false,
+        ),
+        billboards: scene_pipeline(
+            device,
+            layout,
+            shader,
+            (entry, vertex_entry(true)),
+            depth_only,
+            true,
+        ),
+        terrain: terrain.map(|(layout, entry)| {
+            scene_pipeline(
+                device,
+                layout,
+                shader,
+                (entry, "terrain_vertex"),
+                false,
+                false,
+            )
+        }),
     }
 }
 
@@ -230,7 +253,7 @@ fn scene_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,
-    entry: &str,
+    (entry, vertex): (&str, &str),
     depth_only: bool,
     billboards: bool,
 ) -> RenderPipeline {
@@ -253,7 +276,7 @@ fn scene_pipeline(
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some(vertex_entry(billboards)),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers: &vertex_layouts(billboards),
         },

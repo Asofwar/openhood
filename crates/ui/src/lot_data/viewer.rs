@@ -12,7 +12,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, StaticBatch,
-        TerrainPaintLayer, WorldTerrainChunk, WorldTerrainPaint,
+        TerrainPaintLayer, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -466,38 +466,68 @@ fn prepare_open_lot(
             )?;
             let mut mesh = upload_terrain(color)?;
             if let Some((ground, origin_y)) = world_ground.as_ref().zip(world_origin_y) {
-                let mut attach = |paint: &CameraPaint, far: Option<&CameraPaint>| {
-                    let chunks = world_paint_chunks(paint);
-                    let source = world_paint_source(paint, &chunks);
-                    if let Some(far) = far {
-                        let far_chunks = world_paint_chunks(far);
-                        let far = world_paint_source(far, &far_chunks);
-                        preview.set_world_terrain_lod_paint(
+                let mut attach =
+                    |paint: &CameraPaint, far: Option<&CameraPaint>, issues: &mut Vec<String>| {
+                        let chunks = world_paint_chunks(paint);
+                        let source = world_paint_source(paint, &chunks);
+                        let far_chunks = far.map(world_paint_chunks);
+                        let far_source = far
+                            .zip(far_chunks.as_deref())
+                            .map(|(far, chunks)| world_paint_source(far, chunks));
+                        let composite = far.or_else(|| {
+                            paint
+                                .chunks
+                                .first()
+                                .filter(|chunk| chunk.masks.is_empty())
+                                .map(|_| paint)
+                        });
+                        if let Some(composite) = composite {
+                            let light_budget = remaining
+                                .saturating_sub(world_paint_bytes(paint))
+                                .saturating_sub(far.map_or(0, world_paint_bytes));
+                            let lit = installed::world_ground::camera_light_maps(
+                                ground,
+                                &composite.chunks,
+                                light_budget,
+                            )
+                            .and_then(|maps| {
+                                let lights = WorldTerrainLightMaps {
+                                    radius: maps.radius,
+                                    colors: &maps.colors,
+                                    origins: &maps.origins,
+                                };
+                                preview.set_world_terrain_sources(
+                                    gpu,
+                                    &mut mesh,
+                                    &layers,
+                                    mask_size,
+                                    (&source, far_source.as_ref(), Some(&lights)),
+                                    paint_budget,
+                                )
+                            });
+                            match lit {
+                                Ok(()) => return Ok(()),
+                                Err(error) => {
+                                    issues.push(format!("World terrain light maps: {error:#}"))
+                                }
+                            }
+                        }
+                        preview.set_world_terrain_sources(
                             gpu,
                             &mut mesh,
                             &layers,
                             mask_size,
-                            (&source, &far),
+                            (&source, far_source.as_ref(), None),
                             paint_budget,
                         )
-                    } else {
-                        preview.set_world_terrain_paint(
-                            gpu,
-                            &mut mesh,
-                            &layers,
-                            mask_size,
-                            &source,
-                            paint_budget,
-                        )
-                    }
-                };
+                    };
                 let close = installed::world_ground::camera_paint(assets.vfs(), ground, remaining);
                 let result = close
                     .and_then(|near| {
                         let far_budget = remaining.saturating_sub(world_paint_bytes(&near));
                         let combined =
                             installed::world_ground::camera_composite(ground, far_budget)
-                                .and_then(|far| attach(&near, Some(&far)));
+                                .and_then(|far| attach(&near, Some(&far), &mut structure_issues));
                         match combined {
                             Ok(()) => {
                                 world_terrain_selection = Some(WorldTerrainSelection {
@@ -513,7 +543,7 @@ fn prepare_open_lot(
                             Err(error) => {
                                 structure_issues
                                     .push(format!("World terrain LOD transition: {error:#}"));
-                                attach(&near, None)
+                                attach(&near, None, &mut structure_issues)
                             }
                         }
                     })
@@ -522,7 +552,7 @@ fn prepare_open_lot(
                             "Close world ground camera sampling: {close_error:#}"
                         ));
                         installed::world_ground::camera_composite(ground, remaining)
-                            .and_then(|far| attach(&far, None))
+                            .and_then(|far| attach(&far, None, &mut structure_issues))
                     });
                 match result {
                     Ok(()) => return Ok(mesh),
@@ -764,6 +794,11 @@ impl OpenLot {
     /// Whether the installed world ground samples its original mip chains in the viewport.
     pub fn uses_live_world_terrain_paint(&self) -> bool {
         self.terrain.has_world_terrain_paint()
+    }
+
+    /// Whether the installed world's distant light maps are resident for rendering.
+    pub fn has_world_terrain_light_maps(&self) -> bool {
+        self.terrain.has_world_terrain_light_maps()
     }
 
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.

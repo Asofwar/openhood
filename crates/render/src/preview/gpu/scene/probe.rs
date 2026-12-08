@@ -244,6 +244,7 @@ impl SceneRenderer {
             toward_light: light_direction.extend(0.0).to_array(),
             splits: [0.0; 4],
             blend_starts: [0.0; 4],
+            camera_eye: Vec3::from_array(views[0].eye()).extend(0.0).to_array(),
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,

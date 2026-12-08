@@ -21,7 +21,7 @@ pub use scene::{
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;
-pub use world_terrain::{WorldTerrainChunk, WorldTerrainPaint};
+pub use world_terrain::{WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -111,6 +111,13 @@ impl GpuMesh {
     /// Returns whether scene draws also use the live world ground beneath local paint.
     pub fn has_world_terrain_paint(&self) -> bool {
         self.terrain_paint.as_ref().is_some_and(|paint| paint.world)
+    }
+
+    /// Returns whether authored distant-terrain lighting is resident for this mesh.
+    pub fn has_world_terrain_light_maps(&self) -> bool {
+        self.terrain_paint
+            .as_ref()
+            .is_some_and(|paint| paint.light_maps)
     }
 
     /// Selects which source chunks use their nearby color layers for subsequent draws.
@@ -608,7 +615,7 @@ impl PreviewRenderer {
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            (None, None),
+            (None, None, None),
             budget,
         )?;
         mesh.terrain_paint = Some(paint);
@@ -627,15 +634,7 @@ impl PreviewRenderer {
         world: &WorldTerrainPaint<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.terrain_paint = Some(terrain_paint::upload(
-            gpu,
-            &self.terrain_paint_layout,
-            layers,
-            mask_size,
-            (Some(world), None),
-            budget,
-        )?);
-        Ok(())
+        self.set_world_terrain_sources(gpu, mesh, layers, mask_size, (world, None, None), budget)
     }
 
     /// Attaches the nearby layer textures and distant composites for the same world chunks.
@@ -650,12 +649,38 @@ impl PreviewRenderer {
         (near, far): (&WorldTerrainPaint<'_>, &WorldTerrainPaint<'_>),
         budget: usize,
     ) -> Result<()> {
+        self.set_world_terrain_sources(
+            gpu,
+            mesh,
+            layers,
+            mask_size,
+            (near, Some(far), None),
+            budget,
+        )
+    }
+
+    /// Attaches world terrain sources and optional authored distant light maps.
+    ///
+    /// The maps affect the scene's distant world color with dynamic shadows disabled.
+    pub fn set_world_terrain_sources(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (primary, far, lights): (
+            &WorldTerrainPaint<'_>,
+            Option<&WorldTerrainPaint<'_>>,
+            Option<&WorldTerrainLightMaps<'_>>,
+        ),
+        budget: usize,
+    ) -> Result<()> {
         mesh.terrain_paint = Some(terrain_paint::upload(
             gpu,
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            (Some(near), Some(far)),
+            (Some(primary), far, lights),
             budget,
         )?);
         Ok(())

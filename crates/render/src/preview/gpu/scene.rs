@@ -154,6 +154,7 @@ impl SceneRenderer {
                 .to_array(),
             splits: [0.; 4],
             blend_starts: [0.; 4],
+            camera_eye: Vec3::from_array(camera.eye()).extend(0.0).to_array(),
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),

@@ -82,6 +82,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             &preview,
         )?;
         assert!(low_budget.uses_live_world_terrain_paint());
+        assert!(low_budget.has_world_terrain_light_maps());
         let camera = low_budget.start.view(target.size)?;
         let (status, _) = low_budget.draw(
             (&device, &queue),
@@ -92,7 +93,10 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             &LotFrameOptions {
                 view: BuildingView::Exterior,
                 roofs: RoofVisibility::ExteriorOnly,
-                light: SceneLight::default(),
+                light: SceneLight {
+                    shadows: false,
+                    ..SceneLight::default()
+                },
             },
         )?;
         assert!(status
@@ -115,6 +119,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     )?;
     assert!(lot.uses_live_terrain_paint());
     assert!(lot.uses_live_world_terrain_paint());
+    assert!(lot.has_world_terrain_light_maps());
     let noon_direction = lot.clear_noon_direction()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
@@ -414,6 +419,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("World ground camera sampling: ")
                 && !issue.starts_with("Close world ground camera sampling: ")
                 && !issue.starts_with("World terrain LOD transition: ")
+                && !issue.starts_with("World terrain light maps: ")
                 && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("Local paint camera sampling: ")
