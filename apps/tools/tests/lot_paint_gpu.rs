@@ -4,7 +4,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, PixelLayout, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch, TerrainPaintLayer,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -537,6 +537,134 @@ fn far_world_light_map_alpha_attenuates_direct_light_with_vertex_distance() -> a
             [pixel[0], pixel[0], pixel[0], 255],
             "expected opaque gray terrain"
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn far_world_light_map_alpha_takes_over_at_the_terrain_shadow_edge() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let fallback = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+
+    let world = WorldTerrainPaint {
+        origin: [64.0, 64.0],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &[vec![solid_texture(2, [192, 192, 192, 255])]],
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    let light_maps = WorldTerrainLightMaps {
+        radius: 10.0,
+        colors: &[vec![solid_texture(2, [255, 0, 255, 0])]],
+        origins: &[[0, 0]],
+    };
+    preview.set_world_terrain_sources(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        (&world, None, Some(&light_maps)),
+        2 * 1024 * 1024,
+    )?;
+
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let camera = CameraView::look_at([4.0, 2.0, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: true,
+        timestamps: false,
+    };
+    let render_center =
+        |renderer: &SceneRenderer, terrain_shadow, light| -> anyhow::Result<[u8; 4]> {
+            renderer.draw_with_terrain_shadow(
+                (&device, &queue),
+                &preview,
+                &target,
+                (&camera, 0., None, terrain_shadow),
+                &scene,
+                light,
+            )?;
+            let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+            Ok(pixels[48 * 97 + 48])
+        };
+    let frame = |center_clip_x: f32| TerrainShadowFrame {
+        projection: [
+            [0.0625, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.0625, 0.0],
+            [0.0, 0.0625, 0.0, 0.0],
+            [center_clip_x - 0.25, -0.25, 0.5, 1.0],
+        ],
+        resolution: 1024,
+    };
+
+    // Only the light projection changes. The test point remains at depth 0.5,
+    // while its distance from the shadow map center in U is 0, 7/16, then 9/16.
+    let interior = render_center(&renderer, Some(frame(0.0)), light)?;
+    let transition = render_center(&renderer, Some(frame(0.875)), light)?;
+    let exterior = render_center(&renderer, Some(frame(1.125)), light)?;
+    let baked = render_center(
+        &renderer,
+        None,
+        SceneLight {
+            shadows: false,
+            ..light
+        },
+    )?;
+    let no_cascades = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            max_distance: 0.05,
+            ..CascadeSettings::default()
+        },
+    )?;
+    assert_eq!(
+        render_center(&no_cascades, Some(frame(0.0)), light)?,
+        interior
+    );
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("terrain shadow edge GPU validation: {error}");
+    }
+
+    assert_eq!(
+        exterior, baked,
+        "outside the map, authored alpha takes over"
+    );
+    assert!(
+        interior[0] > transition[0].saturating_add(16)
+            && transition[0] > exterior[0].saturating_add(16),
+        "expected full, partial and baked-only visibility, got {interior:?}, {transition:?}, {exterior:?}"
+    );
+    for pixel in [interior, transition, exterior] {
+        assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);
     }
     Ok(())
 }

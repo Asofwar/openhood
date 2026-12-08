@@ -58,6 +58,13 @@ impl Default for SceneLight {
     }
 }
 
+/// Dedicated world-terrain depth projection for the current camera.
+#[derive(Clone, Copy)]
+pub struct TerrainShadowFrame {
+    pub projection: [[f32; 4]; 4],
+    pub resolution: u32,
+}
+
 /// Draws authored surfaces and object instances with a common directional light.
 pub struct SceneRenderer {
     settings: CascadeSettings,
@@ -132,8 +139,48 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         light: SceneLight,
     ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_terrain_shadow(
+            gpu,
+            preview,
+            target,
+            (camera, probe_yaw, probe, None),
+            scene,
+            light,
+        )
+    }
+
+    /// Draws the scene using a separate depth map for distant world terrain.
+    pub fn draw_with_terrain_shadow(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe, terrain_shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<TerrainShadowFrame>,
+        ),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
         let (device, queue) = gpu;
+        let terrain_shadow = terrain_shadow.filter(|_| light.shadows);
+        if let Some(shadow) = terrain_shadow {
+            ensure!(
+                matches!(shadow.resolution, 1024 | 2048)
+                    && shadow.resolution <= device.limits().max_texture_dimension_2d
+                    && shadow
+                        .projection
+                        .iter()
+                        .flatten()
+                        .all(|value| value.is_finite()),
+                "invalid terrain shadow map"
+            );
+        }
+        let terrain_view =
+            terrain_shadow.map(|shadow| self.resources.terrain_shadow(device, shadow.resolution));
         let direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
@@ -154,12 +201,16 @@ impl SceneRenderer {
                 .to_array(),
             splits: [0.; 4],
             blend_starts: [0.; 4],
-            camera_eye: Vec3::from_array(camera.eye()).extend(0.0).to_array(),
+            camera_eye: Vec3::from_array(camera.eye())
+                .extend(u32::from(terrain_view.is_some()) as f32)
+                .to_array(),
+            terrain_projection: terrain_shadow.map_or([[0.; 4]; 4], |shadow| shadow.projection),
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
         });
-        let shadow_passes = if cascades.is_some() { CASCADES } else { 0 };
+        let cascade_passes = if cascades.is_some() { CASCADES } else { 0 };
+        let shadow_passes = cascade_passes + usize::from(terrain_view.is_some());
         let queries = (light.timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
             .then(|| FrameQueries::new(device, shadow_passes + 1));
         if let Some(cascades) = cascades {
@@ -194,6 +245,33 @@ impl SceneRenderer {
                 );
             }
         }
+        if let Some((frame, view)) = terrain_shadow.zip(terrain_view) {
+            let shadow = &view.shadow;
+            queue.write_buffer(&shadow.matrix, 0, bytemuck::bytes_of(&frame.projection));
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("World terrain shadow"),
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &shadow.layer,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: queries
+                    .as_ref()
+                    .map(|queries| queries.writes(cascade_passes)),
+                ..Default::default()
+            });
+            pass.set_scissor_rect(1, 1, frame.resolution - 2, frame.resolution - 2);
+            pass.set_bind_group(0, &shadow.bind, &[]);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Material(&self.resources.depth),
+            );
+        }
         queue.write_buffer(
             &self.resources.lighting_buffer,
             0,
@@ -217,7 +295,8 @@ impl SceneRenderer {
                     .map(|queries| queries.writes(shadow_passes)),
             );
             pass.set_bind_group(0, &preview.view, &[]);
-            pass.set_bind_group(2, &self.resources.lighting, &[]);
+            let lighting = terrain_view.map_or(&self.resources.lighting, |view| &view.lighting);
+            pass.set_bind_group(2, lighting, &[]);
             draw_batches(
                 preview,
                 &mut pass,

@@ -6,6 +6,52 @@ use super::view::{CameraView, FOV_Y};
 pub(super) const CASCADES: usize = 3;
 const BLEND_FRACTION: f32 = 0.12;
 
+/// Fits the separate directional depth map used by distant world terrain.
+#[derive(Default)]
+pub struct TerrainShadowCamera {
+    anchor: Option<Vec3>,
+}
+
+impl TerrainShadowCamera {
+    /// Returns the light view-projection in WGPU's zero-to-one depth range.
+    ///
+    /// `toward_light` points toward the source. Its magnitude affects the
+    /// light camera position. An invalid fit leaves the retained anchor intact.
+    pub fn projection(
+        &mut self,
+        camera: &CameraView,
+        toward_light: [f32; 3],
+    ) -> Option<[[f32; 4]; 4]> {
+        let target = Vec3::from_array(camera.target());
+        let anchor = self
+            .anchor
+            .filter(|anchor| anchor.distance_squared(target) <= 1.0)
+            .unwrap_or(target);
+        let distance = Vec3::from_array(camera.eye()).distance(target) + 2.0;
+        let p = ((distance - 30.0) / 170.0).clamp(0.0, 1.0);
+        let q = ((-camera.direction.y - 0.4) / 0.35)
+            .clamp(0.0, 1.0)
+            .powf(0.4);
+        let raw_span = (distance * (2.0 - 1.2 * p)).max(20.0 - 10.0 * q);
+        let span = (raw_span / 5.0).trunc().max(1.0) * 5.0;
+        let far = (2.0 * span).max(200.0);
+        if !far.is_finite() {
+            return None;
+        }
+        let eye = anchor + Vec3::from_array(toward_light) * (1.0 + span.min(100.0));
+        let backward = (eye - anchor).try_normalize()?;
+        Vec3::Y.cross(backward).try_normalize()?;
+        let half_span = span * 0.5;
+        let clip = Mat4::orthographic_rh(-half_span, half_span, -half_span, half_span, 1.0, far);
+        let matrix = clip * Mat4::look_at_rh(eye, anchor, Vec3::Y);
+        if !matrix.is_finite() {
+            return None;
+        }
+        self.anchor = Some(anchor);
+        Some(matrix.to_cols_array_2d())
+    }
+}
+
 /// Settings for three texel-snapped directional depth maps.
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeSettings {
@@ -139,4 +185,61 @@ pub fn camera_cascades(
         "shadow projection overflow"
     );
     Ok(Some(cascades))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene_camera(target_x: f32, distance: f32) -> CameraView {
+        CameraView::look_at(
+            [target_x, 0.0, distance],
+            [target_x, 0.0, 0.0],
+            1.0,
+            [0.1, 1000.0],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn distant_terrain_retains_its_anchor_and_changes_span_in_five_metre_steps() {
+        let mut shadow = TerrainShadowCamera::default();
+        let light = [0.0, 0.6, 0.8];
+        let matrix = shadow.projection(&scene_camera(0.0, 20.0), light).unwrap();
+        assert_eq!(
+            shadow.projection(&scene_camera(1.0, 20.0), light),
+            Some(matrix)
+        );
+        assert!(shadow
+            .projection(&scene_camera(2.0, 20.0), [0.0, 1.0, 0.0])
+            .is_none());
+        assert_eq!(shadow.anchor, Some(Vec3::ZERO));
+        let matrix = shadow.projection(&scene_camera(1.25, 21.0), light).unwrap();
+        assert_eq!(shadow.anchor, Some(Vec3::new(1.25, 0.0, 0.0)));
+        let clip = Mat4::from_cols_array_2d(&matrix);
+        assert!(clip.transform_point3(Vec3::new(1.25, 0.0, 0.0)).x.abs() < 1e-5);
+        assert!(
+            (clip.transform_point3(Vec3::new(23.75, 0.0, 0.0)).x - 1.0).abs() < 1e-5,
+            "distance 21 m should fit a 45 m square"
+        );
+    }
+
+    #[test]
+    fn distant_terrain_depth_uses_raw_light_distance_and_wgpu_clip_planes() {
+        let mut shadow = TerrainShadowCamera::default();
+        let light = Vec3::new(0.0, 1.2, 1.6);
+        for (distance, eye_offset, far) in [(20.0, 41.0, 200.0), (250.0, 101.0, 400.0)] {
+            let matrix = shadow
+                .projection(&scene_camera(0.0, distance), light.to_array())
+                .unwrap();
+            let clip = Mat4::from_cols_array_2d(&matrix);
+            let eye = light * eye_offset;
+            let backward = light.normalize();
+            let center = clip.transform_point3(Vec3::ZERO);
+            assert!(center.truncate().length() < 1e-5);
+            assert!((center.z - (eye.length() - 1.0) / (far - 1.0)).abs() < 1e-5);
+            assert!(clip.transform_point3(eye - backward).z.abs() < 1e-5);
+            assert!((clip.transform_point3(eye - backward * far).z - 1.0).abs() < 1e-5);
+        }
+    }
 }

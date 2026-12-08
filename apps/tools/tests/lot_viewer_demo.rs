@@ -108,6 +108,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             .iter()
             .all(|issue| !issue.starts_with("World ground camera sampling:")));
         assert_eq!(status.world_terrain_near_chunks, None);
+        assert!(!status.used_world_terrain_shadow);
     }
     let mut lot = open_lot(
         &preset,
@@ -459,6 +460,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         &options,
     )?;
     assert_eq!(high.world_terrain_near_chunks, Some(0));
+    assert!(high.used_world_terrain_shadow);
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())
 }

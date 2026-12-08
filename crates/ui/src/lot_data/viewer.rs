@@ -12,7 +12,8 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, StaticBatch,
-        TerrainPaintLayer, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, WorldTerrainChunk,
+        WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -43,6 +44,11 @@ struct WorldTerrainSelection {
     origin_y: f32,
     origins: Vec<[u32; 2]>,
     current: Option<u8>,
+}
+
+struct WorldTerrainShadow {
+    camera: TerrainShadowCamera,
+    resolution: u32,
 }
 
 impl WorldTerrainSelection {
@@ -174,6 +180,8 @@ pub struct LotFrameStatus {
     pub used_exterior_probe: bool,
     /// Nearby world chunks in source order when both terrain representations are available.
     pub world_terrain_near_chunks: Option<u8>,
+    /// Whether the frame drew a dedicated dynamic map for distant world terrain.
+    pub used_world_terrain_shadow: bool,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -189,6 +197,7 @@ pub struct OpenLot {
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
     world_terrain_selection: Option<WorldTerrainSelection>,
+    world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
     assets: AssetServer,
@@ -437,6 +446,7 @@ fn prepare_open_lot(
         )
     };
     let mut world_terrain_selection = None;
+    let terrain_settings = world_ground.as_ref().map(|_| TerrainLod::from_user_dir());
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
             let paint_budget = budget
@@ -465,7 +475,11 @@ fn prepare_open_lot(
                 },
             )?;
             let mut mesh = upload_terrain(color)?;
-            if let Some((ground, origin_y)) = world_ground.as_ref().zip(world_origin_y) {
+            if let Some(((ground, origin_y), settings)) = world_ground
+                .as_ref()
+                .zip(world_origin_y)
+                .zip(terrain_settings)
+            {
                 let mut attach =
                     |paint: &CameraPaint, far: Option<&CameraPaint>, issues: &mut Vec<String>| {
                         let chunks = world_paint_chunks(paint);
@@ -531,7 +545,7 @@ fn prepare_open_lot(
                         match combined {
                             Ok(()) => {
                                 world_terrain_selection = Some(WorldTerrainSelection {
-                                    settings: TerrainLod::from_user_dir(),
+                                    settings,
                                     origin: near.origin,
                                     axes: near.axes,
                                     origin_y,
@@ -688,6 +702,12 @@ fn prepare_open_lot(
     } else {
         None
     };
+    let world_terrain_shadow = terrain_settings
+        .filter(|_| terrain.has_world_terrain_light_maps())
+        .map(|settings| WorldTerrainShadow {
+            camera: TerrainShadowCamera::default(),
+            resolution: settings.shadow_map_resolution(),
+        });
     Ok(OpenLot {
         world_source: None,
         title,
@@ -698,6 +718,7 @@ fn prepare_open_lot(
         characters: BTreeMap::new(),
         terrain,
         world_terrain_selection,
+        world_terrain_shadow,
         structures,
         objects,
         assets,
@@ -858,6 +879,28 @@ impl OpenLot {
             .world_terrain_selection
             .as_mut()
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
+        let uses_distant_terrain = self
+            .world_terrain_selection
+            .as_ref()
+            .is_none_or(|selection| {
+                world_terrain_near_chunks != Some((1u8 << selection.origins.len()) - 1)
+            });
+        let world_shadow = self
+            .world_terrain_shadow
+            .as_mut()
+            .filter(|shadow| {
+                options.light.shadows
+                    && shadow.resolution <= gpu.0.limits().max_texture_dimension_2d
+            })
+            .and_then(|shadow| {
+                let projection = shadow
+                    .camera
+                    .projection(camera, options.light.toward_light)?;
+                uses_distant_terrain.then_some(TerrainShadowFrame {
+                    projection,
+                    resolution: shadow.resolution,
+                })
+            });
         let terrain = StaticBatch {
             mesh: &self.terrain,
             parts: None,
@@ -993,11 +1036,11 @@ impl OpenLot {
         let has_reflection_probe =
             captured_probe.is_some() || self.object_gpu.has_reflection_probe();
         let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-        let timing = renderer.draw_with_probe(
+        let timing = renderer.draw_with_terrain_shadow(
             gpu,
             preview,
             target,
-            (camera, self.probe_yaw, captured_probe),
+            (camera, self.probe_yaw, captured_probe, world_shadow),
             &SceneBatches {
                 surfaces: &surfaces,
                 objects: Some(prepared.scene_instances()),
@@ -1006,6 +1049,7 @@ impl OpenLot {
         )?;
         let mut status = LotFrameStatus {
             world_terrain_near_chunks,
+            used_world_terrain_shadow: world_shadow.is_some(),
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
             authored_diffuse: frame

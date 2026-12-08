@@ -5,11 +5,12 @@ const NEAR_RADIUS_METRES: f32 = 181.119_34;
 const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
 const MAX_CHUNKS: usize = 4;
 
-/// Ordinary world terrain settings. The native property defaults are mode 0 and boost 0.
+/// Ordinary world terrain and shadow settings.
 #[derive(Clone, Copy, Default)]
 pub(in crate::lot_data) struct TerrainLod {
     advanced_rendering_off: bool,
     boost: bool,
+    small_shadow_map: bool,
 }
 
 impl TerrainLod {
@@ -74,6 +75,21 @@ impl TerrainLod {
                 "2" | "3" => self.boost = true,
                 _ => {}
             }
+        } else if key.eq_ignore_ascii_case("LightingQuality") {
+            match value {
+                "1" | "2" => self.small_shadow_map = true,
+                "3" => self.small_shadow_map = false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns the native shadow-map side length for the installed lighting quality.
+    pub(in crate::lot_data) fn shadow_map_resolution(self) -> u32 {
+        if self.small_shadow_map {
+            1024
+        } else {
+            2048
         }
     }
 
@@ -147,6 +163,26 @@ mod tests {
         assert_eq!(snap((-128.0_f32).next_down()), -256.0);
         assert_eq!(snap(-128.0), 0.0);
         assert_eq!(snap(-384.0), -256.0);
+    }
+
+    #[test]
+    fn reads_lighting_quality_with_native_shadow_map_fallback() {
+        let device = "=== Options ===\nLightingQuality 3\n\
+                      === Default Options ===\nLightingQuality 2\n\
+                      === Other ===\nLightingQuality 3";
+        for (options, expected) in [
+            ("", 1024),
+            ("LightingQuality=1", 1024),
+            ("[OPTIONS]\nlightingquality = 3 ; saved", 2048),
+            (
+                "[Options]\nLightingQuality=invalid\n[Other]\nLightingQuality=3",
+                1024,
+            ),
+        ] {
+            let settings = TerrainLod::from_settings(options, device);
+            assert_eq!(settings.shadow_map_resolution(), expected);
+        }
+        assert_eq!(TerrainLod::default().shadow_map_resolution(), 2048);
     }
 
     #[test]

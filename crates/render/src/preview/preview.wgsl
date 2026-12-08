@@ -98,9 +98,9 @@ fn shade_material_attenuated(
     let face_normal = handedness * cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let visible_normal = select(-normal, normal, front);
-    let direct = 0.58 * max(0.0, dot(visible_normal, light)) * visibility;
+    let direct = 0.58 * max(0.0, dot(visible_normal, light));
     if color.a < 0.3 { discard; }
-    let lit = color.rgb * (0.42 + direct) - direct_subtraction * direct;
+    let lit = color.rgb * (0.42 + direct * visibility) - direct_subtraction * direct;
     return vec4<f32>(pow(max(lit, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }
 

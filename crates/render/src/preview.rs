@@ -11,9 +11,10 @@ pub use gpu::{
     GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer,
     OrbitCamera, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
     SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
-    TerrainPaintLayer, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+    TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps,
+    WorldTerrainPaint,
 };
-pub use shadows::{camera_cascades, Cascade, CascadeSettings};
+pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, Instance};
 pub use wgpu;
 

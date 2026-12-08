@@ -5,11 +5,14 @@ struct SceneLight {
     splits: vec4<f32>,
     blend_starts: vec4<f32>,
     camera_eye: vec4<f32>,
+    terrain_projection: mat4x4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
 @group(2) @binding(1) var shadow_maps: texture_depth_2d_array;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(4) var terrain_shadow_map: texture_depth_2d;
+@group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
     let clip = (sunlight.projections[cascade] * vec4(world, 1.0)).xyz;
@@ -41,6 +44,25 @@ fn light_visibility(world: vec3<f32>) -> f32 {
         }
     }
     return 1.0;
+}
+
+fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
+    let baked_delta = clamp(weight, 0.0, 1.0) * (alpha - 1.0);
+    if sunlight.camera_eye.w == 0.0 {
+        return 1.0 + baked_delta;
+    }
+
+    let clip = (sunlight.terrain_projection * vec4(position, 1.0)).xyz;
+    let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5);
+    let edge = abs(uv - vec2(0.5));
+    let blend = clamp(8.0 * max(edge.x, edge.y) - 3.0, 0.0, 1.0);
+    var dynamic_visibility = 1.0;
+    if all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) && clip.z >= 0.0 && clip.z <= 1.0 {
+        dynamic_visibility = textureSampleCompareLevel(
+            terrain_shadow_map, terrain_shadow_sampler, uv, clip.z,
+        );
+    }
+    return min(mix(dynamic_visibility, 1.0, blend), 1.0 + blend * baked_delta);
 }
 
 @fragment
@@ -95,12 +117,13 @@ fn terrain_vertex(
 
 struct WorldPaintSample {
     color: vec3<f32>,
-    direct_loss: f32,
+    visibility_subtraction: f32,
 }
 
 fn sample_world_paint(
-    lot: vec2<f32>, base: vec3<f32>, use_far_light: bool, far_light_weight: f32,
+    input: VertexOutput, base: vec3<f32>, use_far_light: bool, ordinary_visibility: f32,
 ) -> WorldPaintSample {
+    let lot = input.world.xz;
     let world = world_paint.transform.xy
         + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
     let uv = world * 0.125;
@@ -116,13 +139,14 @@ fn sample_world_paint(
             if chunk.info.z == 0u {
                 let far_layer = world_paint.far_layers[index];
                 let light_layer = world_paint.light_layers[index];
-                var direct_loss = 0.0;
+                var visibility_subtraction = 0.0;
                 if use_far_light && light_layer != 0xffffffffu {
                     let alpha = textureSampleGrad(
                         world_far_lights, world_composite_sampler, chunk_uv, light_layer,
                         composite_dx, composite_dy,
                     ).a;
-                    direct_loss = (1.0 - alpha) * clamp(far_light_weight, 0.0, 1.0);
+                    let visibility = far_light_visibility(input.world, alpha, input.far_light_weight);
+                    visibility_subtraction = ordinary_visibility - visibility;
                 }
                 var color: vec3<f32>;
                 if far_layer != 0xffffffffu {
@@ -136,7 +160,7 @@ fn sample_world_paint(
                         composite_dx, composite_dy,
                     ).rgb;
                 }
-                return WorldPaintSample(color, direct_loss);
+                return WorldPaintSample(color, visibility_subtraction);
             }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
@@ -165,14 +189,16 @@ struct TerrainPaintSample {
     direct_subtraction: vec3<f32>,
 }
 
-fn sample_terrain_paint(input: VertexOutput, use_far_light: bool) -> TerrainPaintSample {
+fn sample_terrain_paint(
+    input: VertexOutput, use_far_light: bool, ordinary_visibility: f32,
+) -> TerrainPaintSample {
     let meters = input.world.xz;
     let color_uv = meters * 0.125;
     let dx = dpdx(color_uv);
     let dy = dpdy(color_uv);
     let weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
     let base = textureSample(diffuse, diffuse_sampler, input.uv);
-    let world = sample_world_paint(meters, base.rgb, use_far_light, input.far_light_weight);
+    let world = sample_world_paint(input, base.rgb, use_far_light, ordinary_visibility);
     var weighted_color = vec3<f32>(0.0);
     for (var layer = 0u; layer < u32(terrain_params.z); layer += 1u) {
         let weight = weights[layer];
@@ -186,23 +212,26 @@ fn sample_terrain_paint(input: VertexOutput, use_far_light: bool) -> TerrainPain
     let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
     let world_color = world.color * (1.0 - coverage);
     let color = vec4(min(weighted_color + world_color, vec3(1.0)), base.a);
+    // Replace cascade visibility only for the world contribution that survives the paint blend.
     let visible_world = min(world_color, max(vec3(1.0) - weighted_color, vec3(0.0)));
-    return TerrainPaintSample(color, visible_world * world.direct_loss);
+    return TerrainPaintSample(color, visible_world * world.visibility_subtraction);
 }
 
 @fragment
 fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let terrain = sample_terrain_paint(input, sunlight.toward_light.w == 0.0);
+    let visibility = light_visibility(input.world);
+    let use_far_light = sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
+    let terrain = sample_terrain_paint(input, use_far_light, visibility);
     return shade_material_attenuated(
         input, terrain.color, front, sunlight.toward_light.xyz,
-        light_visibility(input.world), 1.0, terrain.direct_subtraction,
+        visibility, 1.0, terrain.direct_subtraction,
     );
 }
 
 @fragment
 fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return shade_material(
-        input, sample_terrain_paint(input, false).color, !front, sunlight.toward_light.xyz, 1.0, -1.0,
+        input, sample_terrain_paint(input, false, 1.0).color, !front, sunlight.toward_light.xyz, 1.0, -1.0,
     );
 }
 

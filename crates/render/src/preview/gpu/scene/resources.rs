@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
 use wgpu::*;
 
@@ -10,12 +12,18 @@ pub(super) struct LightParameters {
     pub splits: [f32; 4],
     pub blend_starts: [f32; 4],
     pub camera_eye: [f32; 4],
+    pub terrain_projection: [[f32; 4]; 4],
 }
 
 pub(super) struct ShadowView {
     pub layer: TextureView,
     pub matrix: Buffer,
     pub bind: BindGroup,
+}
+
+pub(super) struct TerrainShadowView {
+    pub shadow: ShadowView,
+    pub lighting: BindGroup,
 }
 
 pub(super) struct MaterialPipelines {
@@ -31,91 +39,20 @@ pub(super) struct Resources {
     pub shadow_views: [ShadowView; CASCADES],
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
+    view_layout: BindGroupLayout,
+    lighting_bindings: LightingBindings,
+    terrain_shadows: [OnceLock<TerrainShadowView>; 2],
 }
 
 impl Resources {
     pub fn new(device: &Device, preview: &PreviewRenderer, resolution: u32) -> Self {
-        let atlas = device.create_texture(&TextureDescriptor {
-            label: Some("Lot shadow depth maps"),
-            size: Extent3d {
-                width: resolution,
-                height: resolution,
-                depth_or_array_layers: CASCADES as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: SHADOW_FORMAT,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let scene_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Lot lighting layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    count: None,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(
-                            std::mem::size_of::<LightParameters>() as u64
-                        ),
-                    },
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    count: None,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Depth,
-                        view_dimension: TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    count: None,
-                    ty: BindingType::Sampler(SamplerBindingType::Comparison),
-                },
-            ],
-        });
+        let atlas = shadow_texture(device, "Lot shadow depth maps", resolution, CASCADES as u32);
+        let lighting_bindings = LightingBindings::new(device, &atlas);
         let lighting_buffer = uniform(
             device,
             "Lot lighting parameters",
             std::mem::size_of::<LightParameters>() as u64,
         );
-        let atlas_view = atlas.create_view(&TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let shadow_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("Lot shadow comparison sampler"),
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            compare: Some(CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let lighting = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Lot lighting"),
-            layout: &scene_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: lighting_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&atlas_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
         let view_layout = preview.filled.get_bind_group_layout(0);
         let shadow_views = std::array::from_fn(|index| {
             let layer = atlas.create_view(&TextureViewDescriptor {
@@ -124,21 +61,9 @@ impl Resources {
                 array_layer_count: Some(1),
                 ..Default::default()
             });
-            let matrix = uniform(device, "Shadow projection", 64);
-            let bind = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("Shadow projection view"),
-                layout: &view_layout,
-                entries: &[BindGroupEntry {
-                    binding: 0,
-                    resource: matrix.as_entire_binding(),
-                }],
-            });
-            ShadowView {
-                layer,
-                matrix,
-                bind,
-            }
+            shadow_view(device, &view_layout, layer)
         });
+        let lighting = lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Lot lighting and shadow shaders"),
             source: ShaderSource::Wgsl(
@@ -155,7 +80,7 @@ impl Resources {
             bind_group_layouts: &[
                 Some(&view_layout),
                 Some(&preview.material_layout),
-                Some(&scene_layout),
+                Some(&lighting_bindings.layout),
             ],
             immediate_size: 0,
         });
@@ -164,7 +89,7 @@ impl Resources {
             bind_group_layouts: &[
                 Some(&view_layout),
                 Some(&preview.material_layout),
-                Some(&scene_layout),
+                Some(&lighting_bindings.layout),
                 Some(&preview.terrain_paint_layout),
             ],
             immediate_size: 0,
@@ -198,7 +123,150 @@ impl Resources {
             shadow_views,
             lighting_buffer,
             lighting,
+            view_layout,
+            lighting_bindings,
+            terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    pub(super) fn terrain_shadow(&self, device: &Device, resolution: u32) -> &TerrainShadowView {
+        let slot = match resolution {
+            1024 => &self.terrain_shadows[0],
+            2048 => &self.terrain_shadows[1],
+            _ => unreachable!("terrain shadow resolution was validated by the caller"),
+        };
+        slot.get_or_init(|| {
+            let texture = shadow_texture(device, "Terrain shadow depth map", resolution, 1);
+            let layer = texture.create_view(&TextureViewDescriptor::default());
+            let shadow = shadow_view(device, &self.view_layout, layer);
+            let lighting =
+                self.lighting_bindings
+                    .bind(device, &self.lighting_buffer, &shadow.layer);
+            TerrainShadowView { shadow, lighting }
+        })
+    }
+}
+
+struct LightingBindings {
+    layout: BindGroupLayout,
+    atlas: TextureView,
+    cascade_sampler: Sampler,
+    terrain_sampler: Sampler,
+}
+
+impl LightingBindings {
+    fn new(device: &Device, atlas: &Texture) -> Self {
+        let entry = |binding, visibility, ty| BindGroupLayoutEntry {
+            binding,
+            visibility,
+            count: None,
+            ty,
+        };
+        let depth = |view_dimension| BindingType::Texture {
+            sample_type: TextureSampleType::Depth,
+            view_dimension,
+            multisampled: false,
+        };
+        let comparison = BindingType::Sampler(SamplerBindingType::Comparison);
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Lot lighting layout"),
+            entries: &[
+                entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(
+                            std::mem::size_of::<LightParameters>() as u64
+                        ),
+                    },
+                ),
+                entry(
+                    1,
+                    ShaderStages::FRAGMENT,
+                    depth(TextureViewDimension::D2Array),
+                ),
+                entry(2, ShaderStages::FRAGMENT, comparison),
+                entry(4, ShaderStages::FRAGMENT, depth(TextureViewDimension::D2)),
+                entry(5, ShaderStages::FRAGMENT, comparison),
+            ],
+        });
+        let atlas = atlas.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let cascade_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Lot shadow comparison sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            compare: Some(CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let terrain_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Terrain shadow comparison sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            compare: Some(CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        Self {
+            layout,
+            atlas,
+            cascade_sampler,
+            terrain_sampler,
+        }
+    }
+
+    fn bind(&self, device: &Device, uniform: &Buffer, terrain: &TextureView) -> BindGroup {
+        let entry = |binding, resource| BindGroupEntry { binding, resource };
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Lot lighting"),
+            layout: &self.layout,
+            entries: &[
+                entry(0, uniform.as_entire_binding()),
+                entry(1, BindingResource::TextureView(&self.atlas)),
+                entry(2, BindingResource::Sampler(&self.cascade_sampler)),
+                entry(4, BindingResource::TextureView(terrain)),
+                entry(5, BindingResource::Sampler(&self.terrain_sampler)),
+            ],
+        })
+    }
+}
+
+fn shadow_texture(device: &Device, label: &str, resolution: u32, layers: u32) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d {
+            width: resolution,
+            height: resolution,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: SHADOW_FORMAT,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn shadow_view(device: &Device, layout: &BindGroupLayout, layer: TextureView) -> ShadowView {
+    let matrix = uniform(device, "Shadow projection", 64);
+    let bind = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Shadow projection view"),
+        layout,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: matrix.as_entire_binding(),
+        }],
+    });
+    ShadowView {
+        layer,
+        matrix,
+        bind,
     }
 }
 
