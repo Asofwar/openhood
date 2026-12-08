@@ -32,6 +32,38 @@ pub(in crate::lot_data) fn clear_noon_water_color(root: &Path) -> Result<[f32; 3
     noon_water_color(&source).with_context(|| format!("parse {}", path.display()))
 }
 
+/// Reads normalized RGB in sky top, sky bottom order for the default lighting profile.
+/// Call after checking the active world for embedded INI overrides.
+pub(in crate::lot_data) fn clear_noon_probe_dome(root: &Path) -> Result<Option<[[f32; 3]; 2]>> {
+    let ini = root.join("GameData/Shared/NonPackaged/Ini");
+    let lighting = ini.join("LightingCommon.ini");
+    if lighting
+        .try_exists()
+        .with_context(|| format!("check {}", lighting.display()))?
+    {
+        return Ok(None);
+    }
+    let path = ini.join("Sky_ClearLight.ini");
+    let source =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    noon_probe_dome(&source)
+        .map(Some)
+        .with_context(|| format!("parse {}", path.display()))
+}
+
+fn noon_probe_dome(source: &str) -> Result<[[f32; 3]; 2]> {
+    let rgb = |prefix| {
+        // Other hours can contain values above 255 in the stock tracks.
+        let color = noon_track::<u16>(source, prefix, ["red", "green", "blue"], |_| true)?;
+        ensure!(
+            color.iter().all(|&channel| channel <= 255),
+            "{prefix} is outside the supported noon RGB range"
+        );
+        Ok(color.map(|channel| f32::from(channel) / 255.))
+    };
+    Ok([rgb("AmbientSkyTop")?, rgb("AmbientSkyBottom")?])
+}
+
 fn noon_water_color(source: &str) -> Result<[f32; 3]> {
     let color = noon_track::<u8>(source, "WaterColor", ["red", "green", "blue"], |_| true)?;
     Ok(color.map(|byte| f32::from(byte) / 255.))
@@ -235,6 +267,21 @@ fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_constant_probe_dome_colors_at_noon() -> Result<()> {
+        let source = "[AmbientSkyTop1]\ntimeOfDay = 7\nred = 0\ngreen = 0\nblue = 300\n\
+                      [AmbientSkyTop2]\ntimeOfDay = 8\nred = 48\ngreen = 52\nblue = 60\n\
+                      [AmbientSkyTop3]\ntimeOfDay = 16\nred = 48\ngreen = 52\nblue = 60\n\
+                      [AmbientSkyBottom1]\ntimeOfDay = 12\nred = 10\ngreen = 20\nblue = 30";
+        assert_eq!(
+            noon_probe_dome(source)?,
+            [[48., 52., 60.], [10., 20., 30.]].map(|color| color.map(|channel| channel / 255.))
+        );
+        assert!(noon_probe_dome(&source.replacen("blue = 60", "blue = 61", 1)).is_err());
+        assert!(noon_probe_dome(&source.replace("blue = 30", "blue = 256")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reads_and_normalizes_a_constant_noon_water_color() -> Result<()> {

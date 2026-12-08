@@ -10,6 +10,7 @@ struct SceneLight {
     terrain_fog_color: vec4<f32>,
     terrain_water_parameters: vec4<f32>,
     terrain_water_color: vec4<f32>,
+    diffuse_probe: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -17,6 +18,8 @@ struct SceneLight {
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
 @group(2) @binding(4) var terrain_shadow_map: texture_depth_2d;
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
+@group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
+@group(2) @binding(7) var exterior_diffuse_sampler: sampler;
 
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
     let clip = (sunlight.projections[cascade] * vec4(world, 1.0)).xyz;
@@ -181,17 +184,31 @@ fn terrain_vertex(
 struct WorldPaintSample {
     color: vec3<f32>,
     visibility_subtraction: f32,
-    mapped_direct: f32,
+    // Lighting multiplier for the mapped world color, with an enable flag in W.
+    mapped_lighting: vec4<f32>,
 }
 
 fn far_terrain_normal(sampled: vec4<f32>) -> vec3<f32> {
     let world_xz = 2.0 * sampled.ag - vec2(256.0 / 255.0);
     let up = sqrt(clamp(1.0 - dot(world_xz, world_xz), 0.0, 1.0));
-    return vec3(
-        dot(world_xz, world_paint.transform.zw),
-        up,
-        dot(world_xz, world_paint.shape.xy),
+    return vec3(world_xz.x, up, world_xz.y);
+}
+
+fn far_terrain_lighting(world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
+    let lot_normal = vec3(
+        dot(world_normal.xz, world_paint.transform.zw),
+        world_normal.y,
+        dot(world_normal.xz, world_paint.shape.xy),
     );
+    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * visibility;
+    let ambient_scale = sunlight.diffuse_probe.x;
+    if ambient_scale > 0.0 {
+        let ambient = textureSampleLevel(
+            exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
+        ).rgb * ambient_scale;
+        return ambient + vec3(direct);
+    }
+    return vec3(0.42 + 0.58 * direct);
 }
 
 fn sample_world_paint(
@@ -237,16 +254,16 @@ fn sample_world_paint(
                     ).rgb;
                 }
                 let normal_layer = world_paint.normal_layers[index];
-                var mapped_direct = -1.0;
+                var mapped_lighting = vec4(0.0);
                 if use_far_normals && normal_layer != 0xffffffffu {
                     let encoded = textureSampleGrad(
                         world_far_normals, world_composite_sampler, chunk_uv, normal_layer,
                         composite_dx, composite_dy,
                     );
-                    let facing_light = dot(far_terrain_normal(encoded), sunlight.toward_light.xyz);
-                    mapped_direct = max(facing_light, 0.0) * world_visibility;
+                    let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
+                    mapped_lighting = vec4(lighting, 1.0);
                 }
-                return WorldPaintSample(color, visibility_subtraction, mapped_direct);
+                return WorldPaintSample(color, visibility_subtraction, mapped_lighting);
             }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
@@ -264,10 +281,10 @@ fn sample_world_paint(
                     color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
                 }
             }
-            return WorldPaintSample(color * world_paint.shape.z, 0.0, -1.0);
+            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0));
         }
     }
-    return WorldPaintSample(base, 0.0, -1.0);
+    return WorldPaintSample(base, 0.0, vec4(0.0));
 }
 
 struct TerrainPaintSample {
@@ -303,10 +320,10 @@ fn sample_terrain_paint(
     let color = vec4(min(weighted_color + world_color, vec3(1.0)), base.a);
     // Replace cascade visibility only for the world contribution that survives the paint blend.
     let visible_world = min(world_color, max(vec3(1.0) - weighted_color, vec3(0.0)));
-    if world.mapped_direct >= 0.0 {
-        // The composite and the local paint use different normals, but share the preview light.
+    if world.mapped_lighting.w != 0.0 {
+        // Light the mapped world contribution separately from the local paint.
         let painted_color = vec4(color.rgb - visible_world, color.a);
-        let mapped_light = visible_world * (0.42 + 0.58 * world.mapped_direct);
+        let mapped_light = visible_world * world.mapped_lighting.rgb;
         return TerrainPaintSample(painted_color, vec3(0.0), mapped_light);
     }
     return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0));

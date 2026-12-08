@@ -122,36 +122,63 @@ pub fn load_default_specular_probe(
     max_dimension: u32,
     budget: u64,
 ) -> Result<(PreparedCube, u64)> {
+    load_default_probe(
+        vfs,
+        max_dimension,
+        budget,
+        0x63e8_ea4e_fee3_e05d,
+        "DefaultSpecProbe",
+    )
+}
+
+/// Resolves and decodes the installed CAS diffuse cubemap within the given byte budget.
+pub(crate) fn load_default_diffuse_probe(
+    vfs: &Vfs,
+    max_dimension: u32,
+    budget: u64,
+) -> Result<(PreparedCube, u64)> {
+    load_default_probe(
+        vfs,
+        max_dimension,
+        budget,
+        0x57c5_fb33_dafa_7da4,
+        "CASDiffuseProbe",
+    )
+}
+
+fn load_default_probe(
+    vfs: &Vfs,
+    max_dimension: u32,
+    budget: u64,
+    instance: u64,
+    name: &str,
+) -> Result<(PreparedCube, u64)> {
     let key = Tgi {
         type_id: types::DDS,
         group: 0,
-        instance: 0x63e8_ea4e_fee3_e05d,
+        instance,
     };
-    let resource = vfs.get(&key).context("missing DefaultSpecProbe DDS")?;
+    let resource = vfs
+        .get(&key)
+        .with_context(|| format!("missing {name} DDS"))?;
     let data = vfs.read(&resource)?;
     let source = texture::parse(&data)?;
-    ensure!(
-        source.face_count() == 6,
-        "DefaultSpecProbe needs six DDS faces"
-    );
+    ensure!(source.face_count() == 6, "{name} needs six DDS faces");
     let mut byte_count = 0u64;
     for mip in source.mips() {
         let (width, height) = mip.dimensions();
         ensure!(
             width == height && width <= max_dimension,
-            "invalid DefaultSpecProbe dimensions"
+            "invalid {name} dimensions"
         );
         let level = (u64::from(width) * u64::from(height))
             .checked_mul(6 * 4)
-            .context("DefaultSpecProbe size overflow")?;
+            .with_context(|| format!("{name} size overflow"))?;
         byte_count = byte_count
             .checked_add(level)
-            .context("DefaultSpecProbe size overflow")?;
+            .with_context(|| format!("{name} size overflow"))?;
     }
-    ensure!(
-        byte_count < budget,
-        "DefaultSpecProbe exceeds the texture budget"
-    );
+    ensure!(byte_count < budget, "{name} exceeds the texture budget");
     let mut faces = std::array::from_fn(|_| Vec::with_capacity(source.mips().len()));
     for (ordinal, face) in faces.iter_mut().enumerate() {
         for (level, mip) in source.mips().iter().enumerate() {
@@ -160,7 +187,7 @@ pub fn load_default_specular_probe(
                 size: [width, height],
                 row_pitch: width
                     .checked_mul(4)
-                    .context("DefaultSpecProbe row overflow")?,
+                    .with_context(|| format!("{name} row overflow"))?,
                 layout: PixelLayout::Rgba8,
                 data: source.to_rgba8_face(ordinal, level)?,
             });

@@ -1,6 +1,10 @@
-use std::sync::OnceLock;
+use std::{
+    borrow::Cow,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
+use crate::preview::gpu::cube_texture_view;
 use wgpu::*;
 
 #[repr(C)]
@@ -17,6 +21,7 @@ pub(super) struct LightParameters {
     pub terrain_fog_color: [f32; 4],
     pub terrain_water_parameters: [f32; 4],
     pub terrain_water_color: [f32; 4],
+    pub diffuse_probe: [f32; 4],
 }
 
 pub(super) struct ShadowView {
@@ -48,6 +53,13 @@ pub(super) struct Resources {
     view_layout: BindGroupLayout,
     lighting_bindings: LightingBindings,
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
+    diffuse_lighting: Mutex<Option<DiffuseLighting>>,
+}
+
+struct DiffuseLighting {
+    diffuse: TextureView,
+    terrain: TextureView,
+    bind: BindGroup,
 }
 
 impl Resources {
@@ -69,7 +81,8 @@ impl Resources {
             });
             shadow_view(device, &view_layout, layer)
         });
-        let lighting = lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer);
+        let lighting =
+            lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer, None);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Lot lighting and shadow shaders"),
             source: ShaderSource::Wgsl(
@@ -166,7 +179,40 @@ impl Resources {
             view_layout,
             lighting_bindings,
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
+            diffuse_lighting: Mutex::new(None),
         }
+    }
+
+    pub(super) fn lighting_for_scene<'a>(
+        &'a self,
+        device: &Device,
+        terrain: Option<&'a TerrainShadowView>,
+        diffuse: Option<&TextureView>,
+    ) -> Cow<'a, BindGroup> {
+        let mut cache = self
+            .diffuse_lighting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(diffuse) = diffuse else {
+            *cache = None;
+            return Cow::Borrowed(terrain.map_or(&self.lighting, |view| &view.lighting));
+        };
+        let terrain = terrain.map_or(&self.shadow_views[0].layer, |view| &view.shadow.layer);
+        if let Some(cached) = cache
+            .as_ref()
+            .filter(|cached| &cached.diffuse == diffuse && &cached.terrain == terrain)
+        {
+            return Cow::Owned(cached.bind.clone());
+        }
+        let bind =
+            self.lighting_bindings
+                .bind(device, &self.lighting_buffer, terrain, Some(diffuse));
+        *cache = Some(DiffuseLighting {
+            diffuse: diffuse.clone(),
+            terrain: terrain.clone(),
+            bind: bind.clone(),
+        });
+        Cow::Owned(bind)
     }
 
     pub(super) fn terrain_shadow(&self, device: &Device, resolution: u32) -> &TerrainShadowView {
@@ -181,7 +227,7 @@ impl Resources {
             let shadow = shadow_view(device, &self.view_layout, layer);
             let lighting =
                 self.lighting_bindings
-                    .bind(device, &self.lighting_buffer, &shadow.layer);
+                    .bind(device, &self.lighting_buffer, &shadow.layer, None);
             TerrainShadowView { shadow, lighting }
         })
     }
@@ -192,6 +238,8 @@ struct LightingBindings {
     atlas: TextureView,
     cascade_sampler: Sampler,
     terrain_sampler: Sampler,
+    black_diffuse: TextureView,
+    diffuse_sampler: Sampler,
 }
 
 impl LightingBindings {
@@ -230,6 +278,20 @@ impl LightingBindings {
                 entry(2, ShaderStages::FRAGMENT, comparison),
                 entry(4, ShaderStages::FRAGMENT, depth(TextureViewDimension::D2)),
                 entry(5, ShaderStages::FRAGMENT, comparison),
+                entry(
+                    6,
+                    ShaderStages::FRAGMENT,
+                    BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                ),
+                entry(
+                    7,
+                    ShaderStages::FRAGMENT,
+                    BindingType::Sampler(SamplerBindingType::Filtering),
+                ),
             ],
         });
         let atlas = atlas.create_view(&TextureViewDescriptor {
@@ -252,15 +314,44 @@ impl LightingBindings {
             compare: Some(CompareFunction::LessEqual),
             ..Default::default()
         });
+        let black_diffuse = device.create_texture(&TextureDescriptor {
+            label: Some("Inactive exterior diffuse probe"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let diffuse_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Exterior diffuse probe sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            lod_max_clamp: 0.,
+            ..Default::default()
+        });
         Self {
             layout,
             atlas,
             cascade_sampler,
             terrain_sampler,
+            black_diffuse: cube_texture_view(&black_diffuse),
+            diffuse_sampler,
         }
     }
 
-    fn bind(&self, device: &Device, uniform: &Buffer, terrain: &TextureView) -> BindGroup {
+    fn bind(
+        &self,
+        device: &Device,
+        uniform: &Buffer,
+        terrain: &TextureView,
+        diffuse: Option<&TextureView>,
+    ) -> BindGroup {
         let entry = |binding, resource| BindGroupEntry { binding, resource };
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("Lot lighting"),
@@ -271,6 +362,11 @@ impl LightingBindings {
                 entry(2, BindingResource::Sampler(&self.cascade_sampler)),
                 entry(4, BindingResource::TextureView(terrain)),
                 entry(5, BindingResource::Sampler(&self.terrain_sampler)),
+                entry(
+                    6,
+                    BindingResource::TextureView(diffuse.unwrap_or(&self.black_diffuse)),
+                ),
+                entry(7, BindingResource::Sampler(&self.diffuse_sampler)),
             ],
         })
     }

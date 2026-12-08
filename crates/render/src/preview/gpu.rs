@@ -1117,82 +1117,12 @@ impl MirrorPipeline {
     }
 
     fn upload(&self, device: &Device, queue: &Queue, cube: &PreparedCube) -> Result<Arc<GpuCube>> {
-        let mip_count = cube.faces[0].len();
-        let size = cube.faces[0].first().map_or(0, |mip| mip.size[0]);
-        let limits = device.limits();
-        ensure!(
-            size > 0
-                && size <= limits.max_texture_dimension_2d
-                && limits.max_texture_array_layers >= 6
-                && mip_count <= (u32::BITS - size.leading_zeros()) as usize,
-            "invalid reflection probe dimensions or mip count"
-        );
-        for face in &cube.faces {
-            ensure!(
-                face.len() == mip_count,
-                "inconsistent reflection probe mip counts"
-            );
-            for (index, mip) in face.iter().enumerate() {
-                let side = (size >> index).max(1);
-                let packed_size = u64::from(side) * u64::from(side) * 4;
-                ensure!(
-                    mip.layout == PixelLayout::Rgba8
-                        && mip.size == [side; 2]
-                        && u64::from(mip.row_pitch) == u64::from(side) * 4
-                        && mip.data.len() as u64 == packed_size,
-                    "invalid reflection probe mip payload"
-                );
-            }
-        }
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("Static reflection probe"),
-            size: Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 6,
-            },
-            mip_level_count: mip_count as u32,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        for (face, levels) in cube.faces.iter().enumerate() {
-            for (level, mip) in levels.iter().enumerate() {
-                queue.write_texture(
-                    TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level as u32,
-                        origin: Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: face as u32,
-                        },
-                        aspect: TextureAspect::All,
-                    },
-                    &mip.data,
-                    TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(mip.row_pitch),
-                        rows_per_image: None,
-                    },
-                    Extent3d {
-                        width: mip.size[0],
-                        height: mip.size[1],
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
+        let texture = upload_cube_texture(device, queue, cube)?;
         Ok(Arc::new(self.bind_cube(device, &texture)))
     }
 
     fn bind_cube(&self, device: &Device, texture: &Texture) -> GpuCube {
-        let view = texture.create_view(&TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::Cube),
-            ..Default::default()
-        });
+        let view = cube_texture_view(texture);
         let binding = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Static reflection probe"),
             layout: &self.cube_layout,
@@ -1209,6 +1139,89 @@ impl MirrorPipeline {
         });
         GpuCube(binding)
     }
+}
+
+pub(super) fn cube_texture_view(texture: &Texture) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+pub(super) fn upload_cube_texture(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+) -> Result<Texture> {
+    let mip_count = cube.faces[0].len();
+    let size = cube.faces[0].first().map_or(0, |mip| mip.size[0]);
+    let limits = device.limits();
+    ensure!(
+        size > 0
+            && size <= limits.max_texture_dimension_2d
+            && limits.max_texture_array_layers >= 6
+            && mip_count <= (u32::BITS - size.leading_zeros()) as usize,
+        "invalid lighting probe dimensions or mip count"
+    );
+    for face in &cube.faces {
+        ensure!(
+            face.len() == mip_count,
+            "inconsistent lighting probe mip counts"
+        );
+        for (index, mip) in face.iter().enumerate() {
+            let side = (size >> index).max(1);
+            let packed_size = u64::from(side) * u64::from(side) * 4;
+            ensure!(
+                mip.layout == PixelLayout::Rgba8
+                    && mip.size == [side; 2]
+                    && u64::from(mip.row_pitch) == u64::from(side) * 4
+                    && mip.data.len() as u64 == packed_size,
+                "invalid lighting probe mip payload"
+            );
+        }
+    }
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("Static lighting probe"),
+        size: Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: mip_count as u32,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    for (face, levels) in cube.faces.iter().enumerate() {
+        for (level, mip) in levels.iter().enumerate() {
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: face as u32,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                &mip.data,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.row_pitch),
+                    rows_per_image: None,
+                },
+                Extent3d {
+                    width: mip.size[0],
+                    height: mip.size[1],
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    Ok(texture)
 }
 
 fn pipeline(

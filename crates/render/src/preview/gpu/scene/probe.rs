@@ -7,21 +7,33 @@ use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
+use super::super::{cube_texture_view, upload_cube_texture};
 use super::{
-    color_pass, draw_batches, prepare_batches, probe_mips, BatchPass, CameraView, GpuCube,
-    LightParameters, PreviewRenderer, SceneBatches, SceneLight, SceneRenderer, COLOR, DEPTH,
+    color_pass, diffuse_probe, draw_batches, prepare_batches, probe_mips, BatchPass, CameraView,
+    GpuCube, LightParameters, PreviewRenderer, SceneBatches, SceneLight, SceneRenderer, COLOR,
+    DEPTH,
 };
 use crate::gpu_texture::image;
+use crate::preview::PreparedCube;
 
 const MAX_RESOLUTION: u32 = 512;
 const FACE_COUNT: usize = 6;
 const CAMERA_BYTES: u64 = 64;
 const CLEAR_CHANNEL: f64 = 32.0 / 255.0;
+const DIFFUSE_SWAP_BYTES: u64 = 2 * 4 * FACE_COUNT as u64 * 32 * 32;
 
 struct Face {
     color: TextureView,
     matrix: Buffer,
     camera: BindGroup,
+}
+
+struct ExteriorDiffuse {
+    dome: [[f32; 3]; 2],
+    fallback_bytes: u64,
+    fallback_source: Option<PreparedCube>,
+    fallback: Option<TextureView>,
+    captured: Option<TextureView>,
 }
 
 /// Reusable GPU storage and readback for a filtered exterior reflection probe.
@@ -36,6 +48,7 @@ pub struct SceneProbe {
     resolution: u32,
     pending: Option<Receiver<std::result::Result<(), BufferAsyncError>>>,
     cube: Option<Arc<GpuCube>>,
+    diffuse: Option<ExteriorDiffuse>,
 }
 
 impl SceneProbe {
@@ -118,6 +131,7 @@ impl SceneProbe {
             resolution,
             pending: None,
             cube: None,
+            diffuse: None,
         })
     }
 
@@ -152,7 +166,63 @@ impl SceneProbe {
             })
             .sum();
         let filtered_swap = 2 * 4 * FACE_COUNT as u64 * texels_per_face;
-        raw + cameras + self.readback.size() + filtered_swap
+        let diffuse = self
+            .diffuse
+            .as_ref()
+            .map_or(0, |diffuse| diffuse.fallback_bytes + DIFFUSE_SWAP_BYTES);
+        raw + cameras + self.readback.size() + filtered_swap + diffuse
+    }
+
+    /// Uses a stock clear-noon dome and installed reserve cube for distant terrain.
+    pub fn configure_exterior_diffuse(
+        &mut self,
+        dome: [[f32; 3]; 2],
+        fallback: PreparedCube,
+    ) -> Result<()> {
+        ensure!(
+            dome.iter()
+                .flatten()
+                .all(|value| (0.0..=1.0).contains(value)),
+            "invalid exterior diffuse dome"
+        );
+        let fallback_bytes = fallback
+            .faces
+            .iter()
+            .flatten()
+            .map(|mip| mip.data.len() as u64)
+            .sum();
+        self.diffuse = Some(ExteriorDiffuse {
+            dome,
+            fallback_bytes,
+            fallback_source: Some(fallback),
+            fallback: None,
+            captured: None,
+        });
+        Ok(())
+    }
+
+    /// Releases the additional exterior diffuse resources.
+    pub fn clear_exterior_diffuse(&mut self) {
+        self.diffuse = None;
+    }
+
+    /// Makes the reserve cube available on the first frame of an enabled scene.
+    pub fn prepare_diffuse_fallback(&mut self, (device, queue): (&Device, &Queue)) -> Result<()> {
+        if let Some(diffuse) = &mut self.diffuse {
+            if let Some(source) = diffuse.fallback_source.take() {
+                diffuse.fallback = Some(cube_texture_view(&upload_cube_texture(
+                    device, queue, &source,
+                )?));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether diffuse light comes from a completed capture.
+    pub fn has_captured_exterior_diffuse(&self) -> bool {
+        self.diffuse
+            .as_ref()
+            .is_some_and(|diffuse| diffuse.captured.is_some())
     }
 
     /// Reports whether a raw capture still needs to finish readback and filtering.
@@ -191,8 +261,19 @@ impl SceneProbe {
                 self.read_faces()
             });
         self.readback.unmap();
-        let prepared = probe_mips::prepare(pixels?, self.resolution)?;
+        let pixels = pixels?;
+        let diffuse = self.diffuse.as_ref().map(|state| {
+            let [top, bottom] = state.dome;
+            diffuse_probe::prepare(&pixels, self.resolution, top, bottom)
+        });
+        let prepared = probe_mips::prepare(pixels, self.resolution)?;
         self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
+        if let Some((state, prepared)) = self.diffuse.as_mut().zip(diffuse) {
+            let cube = prepared.context("filter exterior diffuse capture")?;
+            state.captured = Some(cube_texture_view(&upload_cube_texture(
+                device, queue, &cube,
+            )?));
+        }
         Ok(true)
     }
 
@@ -211,6 +292,11 @@ impl SceneProbe {
 
     pub(super) fn captured_cube(&self) -> Option<&GpuCube> {
         self.cube.as_deref()
+    }
+
+    pub(super) fn diffuse_cube(&self) -> Option<&TextureView> {
+        let diffuse = self.diffuse.as_ref()?;
+        diffuse.captured.as_ref().or(diffuse.fallback.as_ref())
     }
 }
 
@@ -250,6 +336,7 @@ impl SceneRenderer {
             terrain_fog_color: [0.; 4],
             terrain_water_parameters: [0.; 4],
             terrain_water_color: [0.; 4],
+            diffuse_probe: [0.; 4],
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,

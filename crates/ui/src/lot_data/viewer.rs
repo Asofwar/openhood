@@ -30,7 +30,9 @@ use super::{
     prepare_terrain,
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
-use crate::viewer_data::{decode_image, load_default_specular_probe, TextureOptions};
+use crate::viewer_data::{
+    decode_image, load_default_diffuse_probe, load_default_specular_probe, TextureOptions,
+};
 
 const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
 
@@ -978,6 +980,13 @@ impl OpenLot {
         self.terrain.has_world_terrain_normal_maps()
     }
 
+    /// Whether a completed capture supplies diffuse light to the distant world terrain.
+    pub fn has_captured_exterior_diffuse(&self) -> bool {
+        self.exterior_probe
+            .as_ref()
+            .is_some_and(|probe| probe.target.has_captured_exterior_diffuse())
+    }
+
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
     pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
         let world = self
@@ -995,6 +1004,32 @@ impl OpenLot {
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        if let Some(probe) = self
+            .exterior_probe
+            .as_mut()
+            .filter(|_| self.terrain.has_world_terrain_normal_maps())
+        {
+            let result = (|| -> Result<()> {
+                let Some(dome) = installed::daylight::clear_noon_probe_dome(&root)? else {
+                    return Ok(());
+                };
+                let (fallback, _) = load_default_diffuse_probe(self.assets.vfs(), 64, 256 * 1024)?;
+                probe.target.configure_exterior_diffuse(dome, fallback)?;
+                if let Err(error) = self
+                    .object_gpu
+                    .reserve_scene_probe(probe.target.resident_bytes())
+                {
+                    probe.target.clear_exterior_diffuse();
+                    return Err(error);
+                }
+                probe.requested_at = None;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Clear-noon exterior diffuse probe: {error:#}"));
+            }
+        }
         let fog = (|| -> Result<ClearNoonFog> {
             let LotProjection::Installed(Some(profile)) = self.start.projection else {
                 anyhow::bail!("DrawDistance profile is unavailable");
@@ -1152,19 +1187,18 @@ impl OpenLot {
             }
         }
         let exterior = matches!(options.view, BuildingView::Exterior);
-        if let Some(probe) = self
-            .exterior_probe
-            .as_mut()
-            .filter(|probe| probe.target.is_pending())
-        {
+        if let Some(probe) = &mut self.exterior_probe {
+            if exterior {
+                if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
+                    self.structure_issues
+                        .push(format!("CASDiffuseProbe: {error:#}"));
+                }
+            } else {
+                probe.objects.release_probe_resources();
+            }
             if let Err(error) = probe.target.poll(gpu, preview) {
                 self.structure_issues
-                    .push(format!("Exterior reflection filter: {error:#}"));
-            }
-        }
-        if !exterior {
-            if let Some(probe) = &mut self.exterior_probe {
-                probe.objects.release_probe_resources();
+                    .push(format!("Exterior probe filter: {error:#}"));
             }
         }
         if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
@@ -1282,7 +1316,12 @@ impl OpenLot {
             gpu,
             preview,
             target,
-            (camera, self.probe_yaw, captured_probe, terrain_shadow),
+            (
+                camera,
+                self.probe_yaw,
+                exterior_probe.map(|probe| &probe.target),
+                terrain_shadow,
+            ),
             &SceneBatches {
                 surfaces: &surfaces,
                 objects: Some(prepared.scene_instances()),

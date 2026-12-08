@@ -11,6 +11,7 @@ use super::{
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
 
+mod diffuse_probe;
 mod probe;
 mod probe_mips;
 mod resources;
@@ -315,6 +316,7 @@ impl SceneRenderer {
             camera
                 .terrain_fog()
                 .map_or([[0.; 4]; 4], TerrainFog::uniforms);
+        let diffuse = probe.and_then(SceneProbe::diffuse_cube);
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -334,6 +336,7 @@ impl SceneRenderer {
             terrain_fog_color,
             terrain_water_parameters,
             terrain_water_color,
+            diffuse_probe: [u32::from(diffuse.is_some()) as f32, 0., 0., 0.],
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -392,6 +395,9 @@ impl SceneRenderer {
             bytemuck::bytes_of(&params),
         );
         preview.write_camera(queue, camera, probe_yaw);
+        let lighting =
+            self.resources
+                .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
         {
             let mut pass = color_pass(
                 &mut encoder,
@@ -409,8 +415,7 @@ impl SceneRenderer {
                     .map(|queries| queries.writes(shadow_passes)),
             );
             pass.set_bind_group(0, &preview.view, &[]);
-            let lighting = terrain.map_or(&self.resources.lighting, |(_, view)| &view.lighting);
-            pass.set_bind_group(2, lighting, &[]);
+            pass.set_bind_group(2, lighting.as_ref(), &[]);
             draw_batches(
                 preview,
                 &mut pass,

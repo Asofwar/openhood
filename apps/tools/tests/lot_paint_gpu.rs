@@ -3,9 +3,10 @@ mod support;
 use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
-        SceneLight, SceneRenderer, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
+        SceneInstances, SceneLight, SceneProbe, SceneRenderer, StaticBatch, TerrainFog,
+        TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps,
+        WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -612,17 +613,21 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
         coverage: &coverage,
     }];
     let camera = CameraView::look_at([4., 8., 4.], [4., 0., 4.], 1.0, [0.1, 100.])?;
-    let mut render = |normal, toward_light| -> anyhow::Result<[[[u8; 4]; 2]; 2]> {
-        let normals = WorldTerrainNormalMaps {
-            normals: &[vec![solid_texture(2, normal)]],
+    let mut render = |normal: Option<[u8; 4]>,
+                      toward_light,
+                      probe: Option<&SceneProbe>|
+     -> anyhow::Result<[[[u8; 4]; 2]; 2]> {
+        let maps = normal.map(|rgba| [vec![solid_texture(2, rgba)]]);
+        let normals = maps.as_ref().map(|normals| WorldTerrainNormalMaps {
+            normals,
             origins: &[[0, 0]],
-        };
+        });
         preview.set_world_terrain_paint_with_maps(
             gpu,
             &mut mesh,
             &layers,
             [33; 2],
-            (&near, Some(&far), None, Some(&normals)),
+            (&near, Some(&far), None, normals.as_ref()),
             2 * 1024 * 1024,
         )?;
         let mut samples = [[[0; 4]; 2]; 2];
@@ -640,7 +645,14 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
                 shadows: false,
                 timestamps: false,
             };
-            renderer.draw(gpu, &preview, &target, &camera, &scene, light)?;
+            renderer.draw_with_probe(
+                gpu,
+                &preview,
+                &target,
+                (&camera, 0., probe),
+                &scene,
+                light,
+            )?;
             let pixels = support::read_texture(&device, &queue, target.color.texture())?;
             // With +Z up, the right pixel has smaller local X and no lot paint.
             *sample = [pixels[48 * 97 + 80], pixels[48 * 97 + 16]];
@@ -652,8 +664,8 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
         ([32, 128, 217, 230], [1., 0., 0.]),
         ([32, 230, 217, 128], [0., 0., 1.]),
     ] {
-        let [[flat_far, flat_paint], flat_near] = render(flat, light)?;
-        let [[tilted_far, tilted_paint], tilted_near] = render(tilted, light)?;
+        let [[flat_far, flat_paint], flat_near] = render(Some(flat), light, None)?;
+        let [[tilted_far, tilted_paint], tilted_near] = render(Some(tilted), light, None)?;
         assert!(
             tilted_far[0] > flat_far[0].saturating_add(35),
             "normal {tilted:?} should turn toward {light:?}, got {flat_far:?} and {tilted_far:?}"
@@ -671,8 +683,40 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
             assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);
         }
     }
+
+    let mut probe = SceneProbe::new(&device, &preview, 16)?;
+    probe.configure_exterior_diffuse(
+        [[0.; 3]; 2],
+        PreparedCube {
+            faces: std::array::from_fn(|_| vec![solid_texture(1, [255, 0, 0, 255])]),
+        },
+    )?;
+    probe.prepare_diffuse_fallback(gpu)?;
+    let light = [-1., 0., 0.];
+    let [[unprobed_far, unprobed_paint], unprobed_near] = render(Some(flat), light, None)?;
+    let [[probed_far, probed_paint], probed_near] = render(Some(flat), light, Some(&probe))?;
+    assert!(
+        probed_far[0] > unprobed_far[0].saturating_add(35)
+            && probed_far[1] < 24
+            && probed_far[2] < 24
+            && probed_far[3] == 255,
+        "mapped far terrain should pick up red diffuse probe light, got {probed_far:?}"
+    );
+    assert_eq!(
+        probed_paint, unprobed_paint,
+        "local paint should ignore the probe"
+    );
+    assert_eq!(
+        probed_near, unprobed_near,
+        "near terrain should ignore the probe"
+    );
+    assert_eq!(
+        render(None, light, Some(&probe))?,
+        render(None, light, None)?,
+        "terrain without a mapped normal should ignore the probe"
+    );
     if let Some(error) = pollster::block_on(validation.pop()) {
-        anyhow::bail!("far world normal map GPU validation: {error}");
+        anyhow::bail!("far world normal map and exterior probe GPU validation: {error}");
     }
     Ok(())
 }
