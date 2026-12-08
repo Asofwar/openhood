@@ -1,0 +1,282 @@
+mod support;
+
+use glam::{Mat4, Vec3};
+use oh_formats::rcol::Mesh;
+use oh_render::{
+    character_material::Compositor,
+    preview::{
+        camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBatch,
+        InstanceBuffer, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+        SceneRenderer, StaticBatch,
+    },
+};
+use oh_tools::lot_data::{
+    prepare_terrain,
+    structures::{prepare_structures, BuildingView, RoofVisibility},
+};
+use oh_world::lot::{
+    GridRect, LevelSpec, LotSpec, MaterialSpec, RoofShape, RoofSpec, RoomSpec, TerrainSpec,
+    WallSpec,
+};
+
+const SIZE: u32 = 384;
+const CLIP: [f32; 2] = [0.5, 80.];
+const LIGHT: [f32; 3] = [1., 1., 0.];
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn lit_lot_casts_shadows_and_keeps_them_stable_through_cutaway_and_cascades() -> anyhow::Result<()>
+{
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        ..Default::default()
+    }))?;
+    println!("Adapter: {}", adapter.get_info().name);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let settings = CascadeSettings::default();
+    let renderer = SceneRenderer::new(&device, &preview, settings)?;
+    let target = RenderTarget::new(&device, [SIZE, SIZE]);
+    let lot = lot();
+    let terrain = prepare_terrain(&lot, 8, |_| unreachable!())?;
+    let terrain_texture =
+        terrain.paint(&device, &queue, &Compositor::new(&device, 1024), [1, 1])?;
+    let colors = preview.bind_terrain_color(&device, terrain_texture);
+    let terrain = preview.upload(
+        &device,
+        &terrain.mesh,
+        &colors,
+        &vec![Some(0); terrain.mesh.parts.len()],
+    )?;
+    let structures = prepare_structures(&lot)?.unwrap();
+    let (building, errors) = structures.upload(&device, &queue, &preview, |_| unreachable!())?;
+    assert!(errors.is_empty());
+
+    let object = prepare_mesh(&Mesh {
+        positions: vec![[0., 2., 0.], [0., 2., 1.], [1., 2., 1.], [1., 2., 0.]],
+        normals: vec![[0., 1., 0.]; 4],
+        uvs: vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    })?;
+    let object = preview.upload(&device, &object, &preview.bind_images([]), &[None])?;
+    let object_buffer = InstanceBuffer::new(&device, 1)?;
+    let transforms = [Instance::new([20., 0., 8.], 1., 0.)];
+    let objects = [InstanceBatch {
+        mesh: &object,
+        instances: 0..1,
+    }];
+
+    let draw = |view: &CameraView, selected: &[usize], shadows, timestamps| {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            view,
+            &SceneBatches {
+                surfaces: &[
+                    StaticBatch {
+                        mesh: &terrain,
+                        parts: None,
+                    },
+                    StaticBatch {
+                        mesh: &building,
+                        parts: Some(selected),
+                    },
+                ],
+                objects: Some(SceneInstances {
+                    buffer: &object_buffer,
+                    transforms: &transforms,
+                    batches: &objects,
+                }),
+            },
+            SceneLight {
+                toward_light: LIGHT,
+                shadows,
+                timestamps,
+            },
+        )
+    };
+    let read = || support::read_texture(&device, &queue, target.color.texture());
+    let eye = [6., 16., 27.];
+    let at = [13., 0., 12.];
+    let view = CameraView::look_at(eye, at, 1., CLIP)?;
+    let mut wall = Vec::new();
+    structures.visible_parts(
+        eye,
+        BuildingView::Exterior,
+        RoofVisibility::Hidden,
+        &mut wall,
+    )?;
+    draw(&view, &wall, false, false)?;
+    let unlit = read()?;
+    draw(&view, &wall, true, false)?;
+    let lit = read()?;
+    let ground = |pixels: &[_], x, z| sample(pixels, eye, at, [x, 0., z]);
+    for (label, x, z) in [("wall", 9.5, 12.), ("instance", 18.5, 8.5)] {
+        assert!(
+            ground(&unlit, x, z) > ground(&lit, x, z) + 25,
+            "{label} should cast toward negative X"
+        );
+    }
+    for (x, z) in [(7.7, 12.), (12.3, 12.), (17.7, 8.5)] {
+        assert!(
+            ground(&unlit, x, z).abs_diff(ground(&lit, x, z)) < 3,
+            "outside predicted shadow at {x},{z}"
+        );
+    }
+    for x in [8.15, 11.85] {
+        assert!(
+            ground(&unlit, x, 12.) > ground(&lit, x, 12.) + 25,
+            "inside the four-metre wall shadow at {x}"
+        );
+    }
+    let mut cut = Vec::new();
+    structures.visible_parts(
+        eye,
+        BuildingView::Cutaway(1),
+        RoofVisibility::ExteriorOnly,
+        &mut cut,
+    )?;
+    assert!(cut.is_empty());
+    draw(&view, &cut, true, false)?;
+    let open = read()?;
+    assert!(ground(&open, 9.5, 12.).abs_diff(ground(&unlit, 9.5, 12.)) < 3);
+    assert_eq!(ground(&open, 18.5, 8.5), ground(&lit, 18.5, 8.5));
+    let mut entire = Vec::new();
+    structures.visible_parts(
+        eye,
+        BuildingView::Exterior,
+        RoofVisibility::ExteriorOnly,
+        &mut entire,
+    )?;
+    draw(&view, &entire, true, false)?;
+    let closed = read()?;
+    assert!(
+        ground(&lit, 14.5, 17.) > ground(&closed, 14.5, 17.) + 25,
+        "the upper roof casts only when visible"
+    );
+
+    let cascades = camera_cascades(&view, LIGHT, settings)?.unwrap();
+    for split in cascades.iter().take(2).map(|cascade| cascade.far) {
+        let at = [8., 0., 12.];
+        for step in -5..=5 {
+            let depth = split + step as f32 * 0.16;
+            let eye = [8., 0.8 * depth, 12. + 0.6 * depth];
+            let route = CameraView::look_at(eye, at, 1., CLIP)?;
+            draw(&route, &wall, true, false)?;
+            let frame = read()?;
+            let shadow = sample(&frame, eye, at, [8.27, 0., 12.]);
+            let clear = sample(&frame, eye, at, [7.73, 0., 12.]);
+            assert!(
+                clear > shadow + 25,
+                "edge at split {split:.2} step {step}: {clear}, {shadow}"
+            );
+        }
+    }
+    if features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+        draw(&view, &entire, false, false)?;
+        draw(&view, &entire, true, false)?;
+        let mut enabled_color = Vec::new();
+        let mut disabled_color = Vec::new();
+        let mut shadow_time = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..9 {
+            let enabled = draw(&view, &entire, true, true)?.unwrap().read(&device)?;
+            let disabled = draw(&view, &entire, false, true)?.unwrap().read(&device)?;
+            assert_eq!(enabled.shadow_passes_ns.len(), 3);
+            assert!(disabled.shadow_passes_ns.is_empty());
+            enabled_color.push(enabled.color_pass_ns);
+            disabled_color.push(disabled.color_pass_ns);
+            for (times, ns) in shadow_time.iter_mut().zip(enabled.shadow_passes_ns) {
+                times.push(ns);
+            }
+        }
+        let median = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2] / 1000.
+        };
+        println!(
+            "GPU medians (us): depth {:?}; color with {:.2}; color without {:.2}",
+            shadow_time.map(median),
+            median(enabled_color),
+            median(disabled_color)
+        );
+    }
+    assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
+
+fn sample(pixels: &[[u8; 4]], eye: [f32; 3], at: [f32; 3], point: [f32; 3]) -> u8 {
+    let camera = Mat4::perspective_rh(45f32.to_radians(), 1., CLIP[0], CLIP[1])
+        * Mat4::look_at_rh(Vec3::from_array(eye), Vec3::from_array(at), Vec3::Y);
+    let clip = camera.project_point3(Vec3::from_array(point));
+    assert!(
+        clip.x.abs() < 1. && clip.y.abs() < 1.,
+        "point outside frame: {point:?}"
+    );
+    let x = ((clip.x + 1.) * 0.5 * SIZE as f32) as usize;
+    let y = ((1. - clip.y) * 0.5 * SIZE as f32) as usize;
+    pixels[y * SIZE as usize + x][0]
+}
+
+fn lot() -> LotSpec {
+    LotSpec {
+        version: 1,
+        size: [28, 28],
+        cell_size: 1.,
+        terrain: TerrainSpec {
+            heights: vec![0.; 29 * 29],
+            material: 1,
+            layers: Vec::new(),
+        },
+        materials: vec![MaterialSpec {
+            id: 1,
+            color: [185, 185, 185, 255],
+            texture: None,
+        }],
+        levels: vec![
+            LevelSpec {
+                id: 1,
+                elevation: 0.,
+            },
+            LevelSpec {
+                id: 2,
+                elevation: 3.,
+            },
+        ],
+        rooms: vec![RoomSpec {
+            id: 1,
+            level: 1,
+            bounds: GridRect {
+                min: [12, 9],
+                max: [16, 15],
+            },
+        }],
+        walls: vec![WallSpec {
+            id: 1,
+            level: 1,
+            room: Some(1),
+            from: [12, 9],
+            to: [12, 15],
+            height: 4.,
+            material: 1,
+            openings: Vec::new(),
+        }],
+        floors: Vec::new(),
+        roofs: vec![RoofSpec {
+            id: 1,
+            level: 2,
+            bounds: GridRect {
+                min: [18, 16],
+                max: [20, 19],
+            },
+            offset: 1.5,
+            material: 1,
+            shape: RoofShape::Flat,
+        }],
+        objects: Vec::new(),
+    }
+}

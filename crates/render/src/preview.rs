@@ -4,12 +4,15 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::{rcol::Mesh, texture};
 
 mod gpu;
+mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuImage, GpuMaterials, GpuMesh, InstanceBatch, InstanceBuffer, OrbitCamera, PreviewRenderer,
-    RenderTarget,
+    GpuImage, GpuMaterials, GpuMesh, InstanceBatch, InstanceBuffer, OrbitCamera,
+    PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+    SceneRenderer, SceneTimes, StaticBatch,
 };
+pub use shadows::{camera_cascades, Cascade, CascadeSettings};
 pub use view::{CameraView, Instance};
 pub use wgpu;
 

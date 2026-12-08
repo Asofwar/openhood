@@ -24,12 +24,15 @@ fn vertex(
 
 @fragment
 fn surface(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade(input, front, normalize(vec3(0.45, 0.82, 0.55)), 1.0);
+}
+
+fn shade(input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32) -> vec4<f32> {
     let color = textureSample(diffuse, diffuse_sampler, input.uv);
     let face_normal = cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let visible_normal = select(-normal, normal, front);
-    let light = normalize(vec3<f32>(0.45, 0.82, 0.55));
-    let illumination = 0.42 + 0.58 * max(0.0, dot(visible_normal, light));
+    let illumination = 0.42 + 0.58 * max(0.0, dot(visible_normal, light)) * visibility;
     if color.a < 0.3 { discard; }
     return vec4<f32>(pow(max(color.rgb * illumination, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }
