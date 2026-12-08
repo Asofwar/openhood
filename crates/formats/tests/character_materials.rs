@@ -149,5 +149,8 @@ proptest! {
     fn malformed_material_resources_do_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..384)) {
         let _ = material::parse_recipe(&bytes);
         let _ = material::parse_tone(&bytes);
+        let _ = material::parse_complate(&bytes);
+        let pattern = material::Pattern { template: None, values: Default::default() };
+        let _ = material::parse_pattern_paint(&bytes, &pattern);
     }
 }

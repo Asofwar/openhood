@@ -388,7 +388,12 @@ impl Session {
                 .issues
                 .iter()
                 .chain(&bone_morphs.issues)
-                .filter(|issue| !matches!(issue.problem, MorphProblem::NoDelta { .. }))
+                .filter(|issue| {
+                    !matches!(
+                        issue.problem,
+                        MorphProblem::NoDelta { .. } | MorphProblem::Placeholder { .. }
+                    )
+                })
                 .map(|issue| format!("{} · {:?}", issue.control, issue.problem)),
         );
         let mut posed = None;
@@ -409,7 +414,6 @@ impl Session {
                 Err(error) => warnings.push(format!("Bone morphs · {error:#}")),
             }
         }
-        warnings.insert(0, "Some appearance operations are unsupported".into());
         let tone = match game.skin_tone(self.assets.vfs()) {
             Ok(tone) => tone,
             Err(error) => {
@@ -429,16 +433,6 @@ impl Session {
             coat: coat.as_ref(),
             skin: BTreeMap::new(),
         };
-        let missing = game
-            .outfit
-            .parts
-            .iter()
-            .flat_map(|slot| slot.material_pairs.iter().flatten().flatten())
-            .filter(|key| self.assets.vfs().get(key).is_none())
-            .count();
-        if missing > 0 {
-            warnings.push(format!("{missing} outfit material references unavailable"));
-        }
         if !game.material_issues.is_empty() {
             warnings.push(format!(
                 "{} outfit material presets could not be matched to parts",

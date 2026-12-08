@@ -90,6 +90,11 @@ pub struct Level {
 }
 
 impl Level {
+    /// Whether the level has any position or normal contributions.
+    pub fn has_deltas(&self) -> bool {
+        !self.deltas.is_empty()
+    }
+
     /// Whether a source ID belongs to this level, including vertices without a delta.
     pub fn contains(&self, id: u32) -> bool {
         id.checked_sub(self.first_vertex)

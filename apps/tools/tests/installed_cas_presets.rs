@@ -121,6 +121,12 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     let mut face_masks = 0;
     let mut face_example = None;
     let mut robot_colors = 0;
+    let mut geometry_issue_kinds = BTreeMap::new();
+    let mut unique_geometry_missing = BTreeSet::new();
+    let mut unique_bones_missing = BTreeSet::new();
+    let mut input_complete = 0;
+    let mut partial_reasons = BTreeMap::new();
+    let mut unmatched_shapes = BTreeMap::new();
     for preset in &presets {
         let model = game_character::load(server.vfs(), *preset)?;
         for material in model.materials.values().flatten().filter(|material| {
@@ -326,9 +332,16 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
         }
         *rig_matches.entry(rig_key).or_insert(0) += 1;
         let morphs = model.bone_morphs(server.vfs());
+        let bone_inputs_complete = morphs
+            .issues
+            .iter()
+            .all(|issue| matches!(issue.problem, MorphProblem::Placeholder { .. }));
         for issue in morphs.issues {
             let label = match issue.problem {
-                MorphProblem::MissingResource { .. } => "missing",
+                MorphProblem::MissingResource { resource } => {
+                    unique_bones_missing.insert(resource);
+                    "missing"
+                }
                 MorphProblem::Unreadable { .. } => "unreadable",
                 MorphProblem::UnsupportedTarget { .. } => "unsupported",
                 _ => "other",
@@ -422,6 +435,59 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
         match model.deform(server.vfs(), &scene) {
             Ok(result) if !result.meshes.is_empty() => {
                 deformed_without_errors += 1;
+                let geometry_inputs_complete = result.issues.iter().all(|issue| {
+                    matches!(
+                        issue.problem,
+                        MorphProblem::NoDelta { .. } | MorphProblem::Placeholder { .. }
+                    )
+                });
+                let reasons: Vec<_> = [
+                    (!scene.issues.is_empty(), "part geometry"),
+                    (!model.material_issues.is_empty(), "material association"),
+                    (unresolved_clothing, "clothing"),
+                    (!bone_inputs_complete, "bone morph"),
+                    (!geometry_inputs_complete, "geometry morph"),
+                ]
+                .into_iter()
+                .filter_map(|(partial, reason)| partial.then_some(reason))
+                .collect();
+                if reasons.is_empty() {
+                    input_complete += 1;
+                } else {
+                    *partial_reasons.entry(reasons).or_insert(0) += 1;
+                }
+                for issue in result.issues {
+                    let name = match issue.problem {
+                        MorphProblem::MissingResource { resource } => {
+                            unique_geometry_missing.insert(resource);
+                            "missing"
+                        }
+                        MorphProblem::IncompatibleMesh { .. } => {
+                            let category = scene
+                                .parts
+                                .iter()
+                                .find(|part| Some(part.key) == issue.part)
+                                .map(|part| part.category.0);
+                            let control = if issue.control.starts_with("face_") {
+                                "face"
+                            } else {
+                                issue.control.as_str()
+                            };
+                            *unmatched_shapes
+                                .entry((category, control.to_owned()))
+                                .or_insert(0) += 1;
+                            "incompatible"
+                        }
+                        MorphProblem::NoDelta { .. } => "no delta",
+                        MorphProblem::UnsupportedTarget { .. } => "unsupported",
+                        MorphProblem::MissingLink => "missing link",
+                        MorphProblem::UnknownControl => "unknown control",
+                        MorphProblem::Unreadable { .. } => "unreadable",
+                        MorphProblem::Placeholder { .. } => "placeholder",
+                        MorphProblem::CyclicLink { .. } => "cycle",
+                    };
+                    *geometry_issue_kinds.entry(name).or_insert(0) += 1;
+                }
                 if *preset == "04F88964:00000000:025D018A413C9B89".parse()? {
                     let face = scene
                         .parts
@@ -486,6 +552,30 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     assert!(bone_example.is_some());
     println!("SIME geometry: {fully_resolved} fully resolved, {usable} usable, {} audited. Alternate CASP groups: {}. Issues: {groups:?}", presets.len(), base_groups.len());
     println!("Deformation returned meshes for {deformed_without_errors} presets. Errors: {deformation_errors:?}");
+    println!("Preset assembly audit: {input_complete} complete and {} partial across geometry, morph operations and clothing dependencies.", usable.saturating_sub(input_complete));
+    println!("Partial presets by reason: {partial_reasons:?}.");
+    let missing_instances: BTreeSet<_> = unique_geometry_missing
+        .iter()
+        .chain(&unique_bones_missing)
+        .map(|key| key.instance)
+        .collect();
+    let mut alternates = BTreeMap::new();
+    for key in [
+        types::BLEND_INFO,
+        types::FACE,
+        types::BGEO,
+        types::VPXY,
+        types::BONE_DELTA,
+    ]
+    .into_iter()
+    .flat_map(|kind| server.vfs().iter_type(kind))
+    .map(|entry| entry.tgi())
+    .filter(|key| missing_instances.contains(&key.instance))
+    {
+        *alternates.entry((key.type_id, key.group)).or_insert(0) += 1;
+    }
+    println!("Morph diagnostics: {geometry_issue_kinds:?}; missing {} geometry and {} bone resource keys; alternate types and groups: {alternates:X?}.", unique_geometry_missing.len(), unique_bones_missing.len());
+    println!("Morphs with no matching vertex interval by CASP category and control: {unmatched_shapes:?}.");
     println!("Material presets: {material_presets} matched or filled from CASP, {unmatched_material_presets} unconfirmed.");
     println!("Unconfirmed material records in {outfits_with_unmatched_materials} outfits by CASP category: {unmatched_material_categories:?}.");
     println!("Clothing templates: {solid_clothing_inputs} solid and {patterned_clothing_inputs} patterned compositions with supported inputs out of {clothing_templates}.");

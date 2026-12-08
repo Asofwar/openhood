@@ -28,6 +28,7 @@ pub enum MorphProblem {
     UnknownControl,
     MissingLink,
     MissingResource { resource: Tgi },
+    Placeholder { resource: Tgi },
     Unreadable { resource: Tgi, reason: String },
     UnsupportedTarget { resource: Tgi },
     CyclicLink { resource: Tgi },
@@ -210,8 +211,27 @@ pub fn deform<'a>(
                     .filter(|region| applicable(part.applicability, region.applicability))
                     .filter_map(|region| region.levels.get(usize::from(part.lod.unwrap_or(0))))
                     .collect::<Vec<_>>();
+                if !levels.iter().any(|level| level.has_deltas()) {
+                    continue;
+                }
+                let mut matched = false;
+                let mut first_mismatch = None;
                 for mesh in &mut meshes {
-                    if let Some(problem) = apply(mesh, key, &levels, weight * multiplier)? {
+                    match apply(mesh, key, &levels, weight * multiplier)? {
+                        Some(problem @ MorphProblem::IncompatibleMesh { .. }) => {
+                            first_mismatch.get_or_insert(problem);
+                        }
+                        problem => {
+                            matched = true;
+                            if let Some(problem) = problem {
+                                result.issues.push(issue(name, Some(part.key), problem));
+                            }
+                        }
+                    }
+                }
+                // A BGEO region can target a subset of the selected GEOM meshes.
+                if !matched {
+                    if let Some(problem) = first_mismatch {
                         result.issues.push(issue(name, Some(part.key), problem));
                     }
                 }
@@ -410,7 +430,7 @@ impl Resolver<'_> {
     }
 }
 
-fn read<T, E: std::fmt::Display>(
+fn read<T, E: std::error::Error + 'static>(
     vfs: &Vfs,
     key: Tgi,
     parse: impl FnOnce(&[u8]) -> Result<T, E>,
@@ -423,5 +443,14 @@ fn read<T, E: std::fmt::Display>(
         reason,
     };
     let bytes = vfs.read(&entry).map_err(|e| error(e.to_string()))?;
-    parse(&bytes).map_err(|e| error(e.to_string()))
+    parse(&bytes).map_err(|e| {
+        if matches!(
+            (&e as &dyn std::error::Error).downcast_ref(),
+            Some(format::Error::Placeholder)
+        ) {
+            MorphProblem::Placeholder { resource: key }
+        } else {
+            error(e.to_string())
+        }
+    })
 }

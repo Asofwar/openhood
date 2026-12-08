@@ -153,6 +153,13 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
             },
         ),
         (
+            "empty_level".into(),
+            Binding::Resource {
+                part: HEAD,
+                source: key(types::BGEO, 13),
+            },
+        ),
+        (
             "missing".into(),
             Binding::Resource {
                 part: HEAD,
@@ -177,6 +184,7 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
         ("body".into(), 0.5),
         ("face".into(), -1.0),
         ("different_ids".into(), 1.0),
+        ("empty_level".into(), 1.0),
         ("missing".into(), 1.0),
     ]);
     let output = deform(&vfs, &scene, &spec, &bindings)?;
@@ -194,6 +202,10 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
         .issues
         .iter()
         .any(|i| matches!(i.problem, MorphProblem::IncompatibleMesh { .. })));
+    assert!(output
+        .issues
+        .iter()
+        .all(|issue| issue.control != "empty_level"));
     assert!(output
         .issues
         .iter()
@@ -315,6 +327,10 @@ fn fixture_with_vfs() -> anyhow::Result<(tempfile::TempDir, AssetServer, Vfs)> {
         &morph_bytes(200, [0, 500, 0], None),
         false,
     )?;
+    let mut empty = b"BGEO".to_vec();
+    words(&mut empty, &[0x300, 1, 4, 0, 0, 8, 12, 44, 100, 100]);
+    words(&mut empty, &[0; 14]);
+    writer.add(key(types::BGEO, 13), &empty, false)?;
     std::fs::write(&package, writer.finish()?)?;
     let sources = vec![Source::new(package, 0)];
     let vfs = Vfs::with_cache(sources.clone(), &root.path().join("mannequin.idx"))?;
