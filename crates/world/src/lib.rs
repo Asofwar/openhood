@@ -2,5 +2,7 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Data shared by the simulation and authored action scripts.
+pub mod action;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
