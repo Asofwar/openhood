@@ -829,6 +829,17 @@ impl Navigation {
         })
     }
 
+    pub(crate) fn direct_connection(&self, a: Location, b: Location) -> bool {
+        let (Ok(Some((level, a, first))), Ok(Some((other, b, second)))) =
+            (self.endpoint(a), self.endpoint(b))
+        else {
+            return false;
+        };
+        level == other
+            && self.static_connection(level, a, b, Some(first), Some(second)) == CLEAR
+            && !self.obstructed(self.levels[level].id, Segment(a, b))
+    }
+
     fn endpoint(&self, location: Location) -> Result<Option<(usize, Vec2, Support)>, RouteError> {
         let level = self
             .level(location.level)

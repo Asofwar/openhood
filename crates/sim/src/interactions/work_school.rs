@@ -77,8 +77,10 @@ impl InteractionScene {
             let Some(visit) = actor.commitment.as_mut() else {
                 continue;
             };
-            let ready =
-                actor.active.is_none() && actor.pending.is_empty() && !actor.walker.needs_ticks();
+            let ready = actor.active.is_none()
+                && actor.pending.is_empty()
+                && !actor.walker.needs_ticks()
+                && !self.world.social.listeners.contains_key(&id);
             if let Some(event) = visit.state.observe_minute(minute, ready)? {
                 if matches!(event, AttendanceEvent::Returned { .. }) {
                     // Keep the last supported position if the return point was subsequently blocked.

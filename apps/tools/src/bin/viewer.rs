@@ -66,6 +66,9 @@ struct Args {
     /// Simulate two days for the Courtyard household without opening a window.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "lot_assets"])]
     trace_household: bool,
+    /// Trace two reciprocal social actions in the authored Courtyard household.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "trace_household", "lot_assets"])]
+    trace_social: bool,
     /// Read supported numerical settings from this local installation for the household trace.
     #[arg(long, requires = "trace_household", value_name = "PATH")]
     tuning_install: Option<PathBuf>,
@@ -73,6 +76,26 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_social {
+        use oh_tools::lot_data::{demo::PRESET, household_demo::replay_social};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(PRESET),
+            "the social trace requires demo:courtyard"
+        );
+        for event in replay_social()? {
+            println!(
+                "tick={} ticket={} actor={} peer={} action={:?} outcome={:?} relationship={}",
+                event.tick,
+                event.ticket,
+                event.actor,
+                event.peer,
+                event.action,
+                event.outcome,
+                event.value
+            );
+        }
+        return Ok(());
+    }
     if args.trace_household {
         use oh_formats::motive_tuning::KEY;
         use oh_tools::lot_data::{demo::PRESET, household_demo::HouseholdSession};

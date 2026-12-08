@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use anyhow::{ensure, Result};
 
-use crate::interactions::{InteractionScene, Ticket};
+use crate::{
+    interactions::{InteractionScene, Ticket},
+    social::SocialAction,
+};
 
 /// A stable set of playable members sharing one scene and its object reservations.
 pub struct Household {
@@ -60,6 +63,11 @@ impl Household {
     /// Queues an action for the selected member at player priority.
     pub fn enqueue_selected(&mut self, action: u32, target: u32) -> Result<Ticket> {
         self.scene.enqueue(self.selected, action, target)
+    }
+
+    /// Queues a social action from the selected member to an available actor.
+    pub fn enqueue_social_selected(&mut self, peer: u32, action: SocialAction) -> Result<Ticket> {
+        self.scene.enqueue_social(self.selected, peer, action)
     }
 
     /// Cancels requests for the selected member.

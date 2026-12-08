@@ -15,9 +15,12 @@ use crate::{
     locomotion::{TickClock, WalkFrame, Walker},
     navigation::{Location, Navigation, RouteError},
     needs::{self, Decision, NeedEvent, NeedEventKind, NeedValues, NeedsProfile},
+    social::{SocialAction, SocialOutcome},
 };
 
+mod social;
 mod work_school;
+use social::{PeerStatus, SocialProgress, SocialState};
 use work_school::Commitment;
 pub use work_school::{AttendanceRecord, AttendanceSnapshot};
 
@@ -120,9 +123,15 @@ pub struct Event {
 }
 
 #[derive(Clone, Copy)]
+enum RequestAction {
+    Object(u32),
+    Social(SocialAction),
+}
+
+#[derive(Clone, Copy)]
 struct Request {
     ticket: Ticket,
-    action: u32,
+    action: RequestAction,
     target: u32,
     cancelled: bool,
     origin: Origin,
@@ -131,6 +140,7 @@ struct Request {
 enum Progress {
     Routing,
     Running { start: u64, effect: Change },
+    Social(SocialProgress),
 }
 
 struct Active {
@@ -151,6 +161,7 @@ struct World {
     actions: BTreeMap<u32, Action>,
     targets: BTreeMap<u32, ActionTarget>,
     reservations: BTreeMap<u32, (u32, Ticket)>,
+    social: SocialState,
     events: Vec<Event>,
     need_events: Vec<NeedEvent>,
     audio_events: VecDeque<AudioEvent>,
@@ -189,6 +200,7 @@ impl InteractionScene {
                 actions: definitions,
                 targets: BTreeMap::new(),
                 reservations: BTreeMap::new(),
+                social: SocialState::default(),
                 events: Vec::new(),
                 need_events: Vec::new(),
                 audio_events: VecDeque::new(),
@@ -255,6 +267,10 @@ impl InteractionScene {
             self.world.actions.contains_key(&action) && target > 0,
             "unknown action or target"
         );
+        self.queue_player(actor, RequestAction::Object(action), target)
+    }
+
+    fn queue_player(&mut self, actor: u32, action: RequestAction, target: u32) -> Result<Ticket> {
         let actor = self.actors.get_mut(&actor).context("unknown actor")?;
         ensure!(!actor.away(), "actor is away from the lot");
         ensure!(actor.pending.len() < 64, "interaction queue is full");
@@ -303,9 +319,10 @@ impl InteractionScene {
     /// Returns an actor's phase and active ticket.
     pub fn phase(&self, actor: u32) -> Option<(Ticket, Phase)> {
         let active = self.actors.get(&actor)?.active.as_ref()?;
-        let phase = match active.progress {
+        let phase = match &active.progress {
             Progress::Routing => Phase::Approaching,
             Progress::Running { .. } => Phase::Executing,
+            Progress::Social(progress) => progress.phase(),
         };
         Some((active.request.ticket, phase))
     }
@@ -383,6 +400,10 @@ impl InteractionScene {
 
     /// Repositions a free actor while preserving its interaction state and needs.
     pub fn reset_walker(&mut self, id: u32, walker: Walker) -> Result<()> {
+        ensure!(
+            !self.world.social.listeners.contains_key(&id),
+            "actor is in a social encounter"
+        );
         let actor = self.actors.get_mut(&id).context("unknown actor")?;
         ensure!(!actor.away(), "actor is away from the lot");
         ensure!(
@@ -395,6 +416,10 @@ impl InteractionScene {
 
     /// Starts an ordinary walk when no action is queued for the actor.
     pub fn walk_to(&mut self, nav: &Navigation, actor: u32, goals: &[Location]) -> Result<()> {
+        ensure!(
+            !self.world.social.listeners.contains_key(&actor),
+            "actor is in a social encounter"
+        );
         let actor = self.actors.get_mut(&actor).context("unknown actor")?;
         ensure!(!actor.away(), "actor is away from the lot");
         ensure!(
@@ -406,6 +431,15 @@ impl InteractionScene {
 
     /// Stops an ordinary walk, or schedules cancellation of the active action.
     pub fn stop(&mut self, id: u32) {
+        if let Some(&(owner, _)) = self.world.social.listeners.get(&id) {
+            if let Some(active) = self
+                .actors
+                .get_mut(&owner)
+                .and_then(|actor| actor.active.as_mut())
+            {
+                active.request.cancelled = true;
+            }
+        }
         if let Some(actor) = self.actors.get_mut(&id) {
             for request in &mut actor.pending {
                 request.cancelled = true;
@@ -530,13 +564,28 @@ impl InteractionScene {
             (!player_waiting, *id)
         });
         for &id in &self.tick_order {
+            let peer = self.next_peer(id);
+            let facing = self.listener_facing(id);
+            let listening = self.world.social.listeners.contains_key(&id);
             let actor = self
                 .actors
                 .get_mut(&id)
                 .expect("tick order contains existing actors");
             let before = self.world.events.len();
+            discard_cancelled(&mut self.world, id, actor);
+            if listening {
+                if let Some(facing) = facing {
+                    actor.walker.face_toward(facing);
+                }
+                actor.walker.tick(nav)?;
+                if let Some(runtime) = actor.needs.as_mut() {
+                    runtime.decay(&mut actor.values);
+                }
+                record_audio(&mut self.world, id, actor, before);
+                continue;
+            }
             consider_needs(&mut self.world, &mut self.next_ticket, nav, id, actor)?;
-            tick_actor(&mut self.world, nav, id, actor, &mut script)?;
+            tick_actor(&mut self.world, nav, id, actor, peer, &mut script)?;
             record_audio(&mut self.world, id, actor, before);
             if let Some(runtime) = actor.needs.as_mut() {
                 for event in &self.world.events[before..] {
@@ -640,7 +689,7 @@ fn consider_needs(
         if let Decision::Selected(choice) = decision {
             actor.pending.push_back(Request {
                 ticket: allocate(next)?,
-                action: choice.action,
+                action: RequestAction::Object(choice.action),
                 target: choice.target,
                 cancelled: false,
                 origin: Origin::Autonomous,
@@ -662,11 +711,14 @@ impl World {
     }
 
     fn notify(&mut self, id: u32, request: Request, kind: EventKind, detail: Option<String>) {
+        let RequestAction::Object(action) = request.action else {
+            unreachable!("object event for social request")
+        };
         self.events.push(Event {
             tick: self.tick,
             actor: id,
             ticket: request.ticket,
-            action: request.action,
+            action,
             target: request.target,
             kind,
             origin: request.origin,
@@ -681,13 +733,20 @@ impl World {
         self.notify(id, request, EventKind::Finished(result), detail);
     }
 
-    fn admit(&mut self, nav: &Navigation, id: u32, actor: &mut Actor, request: Request) {
+    fn admit(
+        &mut self,
+        nav: &Navigation,
+        id: u32,
+        actor: &mut Actor,
+        request: Request,
+        action: u32,
+    ) {
         if request.origin == Origin::Player && actor.needs.is_some() && !request.cancelled {
             self.need_event(
                 id,
                 actor.values,
                 NeedEventKind::Decision(Decision::Player {
-                    action: request.action,
+                    action,
                     target: request.target,
                 }),
             );
@@ -695,7 +754,7 @@ impl World {
         let rejected = if request.cancelled {
             Some(Outcome::Cancelled)
         } else if let Some(target) = self.targets.get(&request.target) {
-            if target.action != request.action {
+            if target.action != action {
                 Some(Outcome::WrongAction)
             } else if self.reservations.contains_key(&request.target) {
                 Some(Outcome::Busy)
@@ -723,23 +782,46 @@ impl World {
     }
 }
 
+fn discard_cancelled(world: &mut World, actor_id: u32, actor: &mut Actor) {
+    actor.pending.retain(|request| {
+        if request.cancelled {
+            match request.action {
+                RequestAction::Object(_) => {
+                    world.finish(actor_id, *request, Outcome::Cancelled, None)
+                }
+                RequestAction::Social(action) => {
+                    world.finish_social(actor_id, *request, action, SocialOutcome::Cancelled)
+                }
+            }
+        }
+        !request.cancelled
+    });
+}
+
 fn tick_actor<E: Display>(
     world: &mut World,
     nav: &Navigation,
     actor_id: u32,
     actor: &mut Actor,
+    peer: PeerStatus,
     script: &mut impl FnMut(&'static str, Snapshot) -> Result<Change, E>,
 ) -> Result<()> {
-    actor.pending.retain(|request| {
-        if request.cancelled {
-            world.finish(actor_id, *request, Outcome::Cancelled, None);
-        }
-        !request.cancelled
-    });
     if actor.active.is_none() && !actor.walker.gesture_active() {
         if let Some(request) = actor.pending.pop_front() {
-            world.admit(nav, actor_id, actor, request);
+            match request.action {
+                RequestAction::Object(action) => world.admit(nav, actor_id, actor, request, action),
+                RequestAction::Social(action) => {
+                    world.admit_social(nav, actor_id, actor, request, action, peer)
+                }
+            }
         }
+    }
+    if actor
+        .active
+        .as_ref()
+        .is_some_and(|active| matches!(active.progress, Progress::Social(_)))
+    {
+        return world.tick_social(nav, actor_id, actor);
     }
     if let Some(active) = &actor.active {
         let request = active.request;
@@ -775,7 +857,10 @@ fn tick_actor<E: Display>(
         return Ok(());
     };
     let request = active.request;
-    let action = world.actions[&request.action];
+    let RequestAction::Object(action) = request.action else {
+        unreachable!("social interaction handled above")
+    };
+    let action = world.actions[&action];
     let progress = match active.progress {
         Progress::Routing => {
             if let Some(error) = actor.walker.current().failure {
@@ -870,6 +955,7 @@ fn tick_actor<E: Display>(
             }
             Progress::Running { start, effect }
         }
+        Progress::Social(_) => unreachable!("social interaction handled above"),
     };
     actor.active = Some(Active { request, progress });
     Ok(())

@@ -16,3 +16,5 @@ pub mod locomotion;
 pub mod navigation;
 /// Deterministic needs and scored action selection.
 pub mod needs;
+/// Social actions and symmetric relationship results.
+pub mod social;
