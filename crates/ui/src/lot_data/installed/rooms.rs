@@ -1,18 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
+use glam::Vec2;
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, lot::room_grid, types};
-use oh_world::lot::{GridRect, LotSpec, RoomSpec};
+use oh_world::lot::{GridRect, LotSpec, RoomSpec, WallSpec};
 
 use super::resource;
+use crate::lot_data::structures::WallSide;
 
 pub(in crate::lot_data) struct RoomMembership {
     size: [u32; 2],
     cells: BTreeMap<u32, Vec<u16>>,
+    pub(in crate::lot_data) wall_cutaways: BTreeMap<u32, WallSide>,
 }
 
-pub(super) fn read(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result<RoomMembership> {
+pub(super) fn read(
+    package: &Package,
+    key: Tgi,
+    spec: &mut LotSpec,
+    wall_labels: &BTreeMap<u32, [u32; 2]>,
+) -> Result<RoomMembership> {
     let index = room_grid::parse_index(&resource(
         package,
         Tgi {
@@ -20,9 +28,9 @@ pub(super) fn read(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result<Ro
             ..lot::companion_key(key, types::ROOM_INDEX)
         },
     )?)?;
-    let active: BTreeSet<_> = index.iter().copied().collect();
+    let active: BTreeSet<_> = index.large.iter().copied().collect();
     ensure!(
-        active.len() == index.len() && !active.contains(&0),
+        active.len() == index.large.len() && !active.contains(&0),
         "room index contains a duplicate or exterior ID"
     );
     let raw = resource(
@@ -75,12 +83,63 @@ pub(super) fn read(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result<Ro
         "active rooms are missing in the supported grid levels"
     );
     spec.rooms = rooms.into_values().collect();
+    let exterior: BTreeSet<_> = index.exterior.into_iter().collect();
+    let wall_cutaways = spec
+        .walls
+        .iter()
+        .filter_map(|wall| {
+            let labels = *wall_labels.get(&wall.id)?;
+            let side = exterior_wall_side(&grid, wall, labels, &exterior)?;
+            Some((wall.id, side))
+        })
+        .collect();
     let membership = RoomMembership {
         size: grid.size,
         cells,
+        wall_cutaways,
     };
     membership.assign(spec);
     Ok(membership)
+}
+
+fn exterior_wall_side(
+    grid: &room_grid::RoomGrid<'_>,
+    wall: &WallSpec,
+    labels: [u32; 2],
+    exterior: &BTreeSet<u16>,
+) -> Option<WallSide> {
+    let [front, back] = [
+        u16::try_from(labels[0]).ok()?,
+        u16::try_from(labels[1]).ok()?,
+    ];
+    let from = Vec2::from_array(wall.from.map(|value| value as f32));
+    let to = Vec2::from_array(wall.to.map(|value| value as f32));
+    let along = to - from;
+    if along.abs().element_sum() != 1. {
+        return None;
+    }
+    let center = (from + to) * 0.5;
+    let offset = along.perp() * 0.25;
+    let room_at = |point: Vec2| {
+        if point.cmplt(Vec2::ZERO).any()
+            || point
+                .cmpge(Vec2::from_array(grid.size.map(|value| value as f32)))
+                .any()
+        {
+            return Some(0);
+        }
+        let [x, z] = point.to_array().map(|value| value.floor() as u32);
+        let ids = grid.cell(wall.level, x, z)?;
+        (ids == [ids[0]; 4]).then_some(ids[0])
+    };
+    if room_at(center + offset) != Some(front) || room_at(center - offset) != Some(back) {
+        return None;
+    }
+    match (exterior.contains(&front), exterior.contains(&back)) {
+        (true, false) => Some(WallSide::Front),
+        (false, true) => Some(WallSide::Back),
+        _ => None,
+    }
 }
 
 impl RoomMembership {
@@ -143,6 +202,7 @@ mod tests {
         let rooms = RoomMembership {
             size: [2, 2],
             cells: BTreeMap::from([(0, vec![1, 1, 2, 2])]),
+            wall_cutaways: BTreeMap::new(),
         };
         assert_eq!(rooms.room_at(0, [0.5, 1.]), Some(1));
         assert_eq!(rooms.room_at(0, [0.99999, 1.]), None);

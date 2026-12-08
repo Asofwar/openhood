@@ -89,6 +89,24 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert_eq!(ground, 177);
     assert_eq!(spec.floors.len() - ground, 182);
     assert_eq!(spec.walls.len(), 67);
+    let actual_building = lot.structures().expect("installed building");
+    let mut visible = Vec::new();
+    for (eye_x, should_draw) in [(8., false), (10., true)] {
+        actual_building.visible_parts(
+            [eye_x, 2., 4.5],
+            BuildingView::Cutaway(0),
+            RoofVisibility::ExteriorOnly,
+            &mut visible,
+        )?;
+        assert_eq!(
+            visible.iter().any(|&index| {
+                let part = &actual_building.parts()[index];
+                part.kind == StructureKind::Wall && part.id == 0
+            }),
+            should_draw,
+            "cutaway of the west-facing wall at eye X={eye_x}"
+        );
+    }
     let cut_walls = spec
         .walls
         .iter()

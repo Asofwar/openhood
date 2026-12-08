@@ -155,7 +155,19 @@ impl Structures {
 
 /// Builds wall surfaces, floors and roofs once from validated lot coordinates.
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
-    prepare_structures_with_details(lot, &[], &BTreeMap::new(), &BTreeMap::new())
+    prepare_structures_with_details(
+        lot,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WallSide {
+    Front,
+    Back,
 }
 
 pub(super) type RoofWallFace = ([[f32; 3]; 3], [[f32; 2]; 3]);
@@ -181,6 +193,7 @@ pub(super) fn prepare_structures_with_details(
     roof_walls: &[RoofWalls],
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
+    wall_cutaways: &BTreeMap<u32, WallSide>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -225,8 +238,13 @@ pub(super) fn prepare_structures_with_details(
         let along = to - from;
         let side = along.perp().normalize();
         let interior = (inside - from).dot(side);
-        let cut_plane =
-            (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()));
+        let cut_plane = match wall_cutaways.get(&wall.id) {
+            Some(WallSide::Front) => Some((from, side)),
+            Some(WallSide::Back) => Some((from, -side)),
+            None => {
+                (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
+            }
+        };
         let mut face = |material, facing, back| {
             let first = mesh.indices.len();
             wall_faces(&mut mesh, wall, from, to, elevations[&wall.level], back);
@@ -547,6 +565,7 @@ mod tests {
             &[],
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )?
         .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
@@ -593,6 +612,7 @@ mod tests {
                         sectors: Some([Some(floor.material), None, None, None]),
                     },
                 )]),
+                &BTreeMap::new(),
             )?
             .unwrap();
             let floor_parts: Vec<_> = structures

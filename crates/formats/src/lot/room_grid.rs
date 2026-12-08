@@ -38,8 +38,17 @@ pub fn parse(bytes: &[u8]) -> Result<RoomGrid<'_>, Error> {
     })
 }
 
-/// Returns the second label list from the version-nine Room Index in stored order.
-pub fn parse_index(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+/// The two room label lists stored in a lot's Room Index.
+#[derive(Debug)]
+pub struct RoomIndex {
+    /// Exterior room labels, including the default exterior label zero.
+    pub exterior: Vec<u16>,
+    /// Labels present in more than three distinct lot cells, including exterior rooms of that size.
+    pub large: Vec<u16>,
+}
+
+/// Reads both label lists from the version-nine Room Index in stored order.
+pub fn parse_index(bytes: &[u8]) -> Result<RoomIndex, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
     if version != 9 {
@@ -48,11 +57,18 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<u16>, Error> {
             version: u32::from(version),
         });
     }
-    table(&mut reader, 2, "lot room index first list count")?;
-    let mut labels = table(&mut reader, 2, "lot room index second list count")?;
+    let exterior = table(&mut reader, 2, "lot room index exterior label count")?;
+    let large = table(&mut reader, 2, "lot room index large room label count")?;
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("lot room index trailing bytes"));
     }
+    Ok(RoomIndex {
+        exterior: read_labels(exterior)?,
+        large: read_labels(large)?,
+    })
+}
+
+fn read_labels(mut labels: Reader<'_>) -> Result<Vec<u16>, Error> {
     let mut result = Vec::with_capacity(labels.remaining().len() / 2);
     while !labels.remaining().is_empty() {
         result.push(u16::from_le_bytes(labels.array()?));
@@ -89,7 +105,9 @@ mod tests {
     #[test]
     fn reads_the_room_index_in_stored_order() {
         let bytes = [9, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 5, 0, 1, 0, 7, 0];
-        assert_eq!(parse_index(&bytes).unwrap(), [5, 1, 7]);
+        let index = parse_index(&bytes).unwrap();
+        assert_eq!(index.exterior, [0]);
+        assert_eq!(index.large, [5, 1, 7]);
         assert!(parse_index(&bytes[..bytes.len() - 1]).is_err());
         let mut wrong_count = bytes;
         wrong_count[8] = 2;
@@ -100,9 +118,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_second_list_after_multiple_first_list_entries() {
-        let bytes = [9, 0, 2, 0, 0, 0, 0, 0, 9, 0, 2, 0, 0, 0, 4, 0, 3, 0];
-        assert_eq!(parse_index(&bytes).unwrap(), [4, 3]);
+    fn reads_both_lists_with_multiple_entries() {
+        let bytes = [9, 0, 2, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 9, 0, 3, 0];
+        let index = parse_index(&bytes).unwrap();
+        assert_eq!(index.exterior, [9, 0]);
+        assert_eq!(index.large, [9, 3]);
         for end in 0..bytes.len() {
             assert!(parse_index(&bytes[..end]).is_err());
         }

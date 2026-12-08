@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -134,7 +135,7 @@ pub struct OpenLot {
     pub start: LotCamera,
     pub is_demo: bool,
     scene: LotScene,
-    characters: std::collections::BTreeMap<u32, (GpuMesh, bool)>,
+    characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
@@ -269,6 +270,7 @@ fn prepare_open_lot(
     let mut world_color = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
+    let mut wall_cutaways = BTreeMap::new();
     if let Some(parts) = installed_parts {
         world_heading = Some(parts.heading);
         object_appearance = parts.object_appearance;
@@ -289,6 +291,7 @@ fn prepare_open_lot(
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
+            wall_cutaways = rooms.wall_cutaways;
         }
         structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
         if let Some(roof) = parts.roof {
@@ -337,15 +340,20 @@ fn prepare_open_lot(
             None => objects::read_image(assets.vfs(), key, options),
         }
     };
+    let mut paint_blends = BTreeMap::new();
     let terrain = prepare_terrain(&lot, 16, |key| {
         if world_color.is_some() {
-            installed::paint_mip::read(
+            let source = installed::paint_mip::read(
                 assets.vfs(),
                 key,
                 lot.size,
                 dimensions,
                 installed::lot_paint::TILE_METRES,
-            )
+            )?;
+            if let Some(blend) = source.blend {
+                paint_blends.insert(key, blend);
+            }
+            Ok(source.base)
         } else {
             load_texture(key, textures)
         }
@@ -359,7 +367,20 @@ fn prepare_open_lot(
     let compositor = Compositor::new(device, budget);
     let painted = match &world_color {
         Some(image) => {
-            let composed = installed::lot_paint::compose(&terrain.paint_layers(), lot.size, image);
+            let blends = lot
+                .terrain
+                .layers
+                .iter()
+                .map(|layer| {
+                    let material = lot
+                        .materials
+                        .iter()
+                        .find(|item| item.id == layer.material)?;
+                    paint_blends.get(&material.texture?.0)
+                })
+                .collect::<Vec<_>>();
+            let composed =
+                installed::lot_paint::compose(&terrain.paint_layers(), &blends, lot.size, image);
             let base = match &composed {
                 Ok(base) => base,
                 Err(error) => {
@@ -387,19 +408,24 @@ fn prepare_open_lot(
         &image,
         &vec![Some(0); terrain.mesh.parts.len()],
     )?;
-    let structures =
-        prepare_structures_with_details(&lot, &roof_walls, &finishes.walls, &finishes.floors)?
-            .map(|structures| -> Result<_> {
-                let (mesh, issues) =
-                    structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
-                structure_issues.extend(
-                    issues
-                        .into_iter()
-                        .map(|(id, err)| format!("Surface material {id}: {err}")),
-                );
-                Ok((structures, mesh))
-            })
-            .transpose()?;
+    let structures = prepare_structures_with_details(
+        &lot,
+        &roof_walls,
+        &finishes.walls,
+        &finishes.floors,
+        &wall_cutaways,
+    )?
+    .map(|structures| -> Result<_> {
+        let (mesh, issues) =
+            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        structure_issues.extend(
+            issues
+                .into_iter()
+                .map(|(id, err)| format!("Surface material {id}: {err}")),
+        );
+        Ok((structures, mesh))
+    })
+    .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.apply_placement_diffuse(&object_appearance.diffuse);
     let mut object_gpu =
@@ -463,7 +489,7 @@ fn prepare_open_lot(
         start,
         is_demo,
         scene,
-        characters: std::collections::BTreeMap::new(),
+        characters: BTreeMap::new(),
         terrain,
         structures,
         objects,
@@ -479,6 +505,11 @@ fn prepare_open_lot(
 }
 
 impl OpenLot {
+    /// Returns the prepared building and its camera-dependent visibility metadata.
+    pub fn structures(&self) -> Option<&Structures> {
+        self.structures.as_ref().map(|(structures, _)| structures)
+    }
+
     /// Reads the same ECS lot used to prepare terrain and other render assets.
     pub fn simulation_lot(&mut self) -> Option<LotSpec> {
         self.scene.snapshot()

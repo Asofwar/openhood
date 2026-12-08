@@ -12,7 +12,7 @@ use oh_formats::{lot, lot::world_ground, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 
-use super::paint_mip;
+use super::paint_mip::{self, MipBlend};
 use crate::viewer_data::{decode_image, TextureOptions};
 
 const CHUNK: u32 = 256;
@@ -177,12 +177,13 @@ pub fn close_color(
                 .collect::<Result<_>>()?;
             for &ordinal in record.layers {
                 if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
-                    let image = paint_mip::read(
+                    let image = paint_mip::read_world(
                         vfs,
                         table.textures[usize::from(ordinal)],
                         lot_size,
                         output_size,
                         SUNSET_VALLEY_TILE_SCALE,
+                        ground.lot_axes,
                     )?;
                     entry.insert(image);
                 }
@@ -218,7 +219,8 @@ pub fn close_color(
                 if mask <= -1. {
                     continue;
                 }
-                let diffuse = sample_diffuse(&images[ordinal], uv, &linear);
+                let image = &images[ordinal];
+                let diffuse = sample_paint(&image.base, image.blend.as_ref(), uv, &linear);
                 let alpha = (4. * (diffuse.w + mask)).clamp(0., 1.);
                 color = color.lerp(diffuse.truncate(), alpha);
             }
@@ -334,7 +336,22 @@ fn read_detail(vfs: &Vfs) -> Result<f32> {
     Ok(2. * 128. / 255.)
 }
 
-pub(super) fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec4 {
+/// Applies the High texture-quality filter on both authored texel grids.
+pub(super) fn sample_paint(
+    image: &PreparedTexture,
+    blend: Option<&MipBlend>,
+    uv: Vec2,
+    linear: &[f32; 256],
+) -> Vec4 {
+    let base = sample_diffuse(image, uv, linear);
+    if let Some(blend) = blend {
+        base.lerp(sample_diffuse(&blend.upper, uv, linear), blend.weight)
+    } else {
+        base
+    }
+}
+
+fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec4 {
     let axis = |t: f32, size: u32| {
         let p = t.rem_euclid(1.) * size as f32 - 0.5;
         let low = p.floor();
@@ -476,6 +493,32 @@ mod tests {
     use oh_vfs::Source;
 
     use super::*;
+
+    #[test]
+    fn diffuse_mip_filter_combines_linear_rgb_and_alpha_before_world_blending() {
+        let base = PreparedTexture {
+            size: [2, 1],
+            row_pitch: 8,
+            layout: PixelLayout::Rgba8,
+            data: vec![0, 0, 0, 0, 255, 0, 0, 255],
+        };
+        let blend = MipBlend {
+            upper: PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: PixelLayout::Rgba8,
+                data: vec![0, 0, 255, 128],
+            },
+            weight: 0.5,
+        };
+        let linear = std::array::from_fn(|i| srgb_to_linear(i as u8));
+        let result = sample_paint(&base, Some(&blend), Vec2::splat(0.5), &linear);
+        assert_eq!(
+            result.truncate().to_array().map(linear_to_srgb),
+            [137, 0, 188]
+        );
+        assert!((result.w - 0.5 * (0.5 + 128.0 / 255.0)).abs() < 1e-6);
+    }
 
     #[test]
     fn close_terrain_uses_texel_centers_and_clamps_blends_at_chunk_edges() {

@@ -110,7 +110,15 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         Err(error) => issues.push(format!("World lot floor flags: {error:#}")),
     }
     let mut upper_edges = Vec::new();
-    match read_walls(&package, key, &heights, &mut spec, &mut upper_edges) {
+    let mut wall_labels = BTreeMap::new();
+    match read_walls(
+        &package,
+        key,
+        &heights,
+        &mut spec,
+        &mut upper_edges,
+        &mut wall_labels,
+    ) {
         Ok(skipped) if skipped > 0 => issues.push(format!(
             "Skipped {skipped} wall edges without two supported elevation planes and matching side attributes"
         )),
@@ -174,7 +182,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     for object in &mut spec.objects {
         object.position[1] -= floor_origin;
     }
-    let rooms = match rooms::read(&package, key, &mut spec) {
+    let rooms = match rooms::read(&package, key, &mut spec, &wall_labels) {
         Ok(rooms) => Some(rooms),
         Err(error) => {
             issues.push(format!("World lot rooms: {error:#}"));
@@ -294,6 +302,7 @@ fn read_walls(
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
     upper_edges: &mut Vec<roofs::UpperEdge>,
+    wall_labels: &mut BTreeMap<u32, [u32; 2]>,
 ) -> Result<usize> {
     let graph = lot::parse_walls(&resource(
         package,
@@ -376,6 +385,7 @@ fn read_walls(
             material: 0,
             openings: Vec::new(),
         });
+        wall_labels.insert(edge.id, edge.labels);
     }
     if let Some(elevation) = ground {
         spec.levels[0].elevation = elevation;

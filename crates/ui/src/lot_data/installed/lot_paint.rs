@@ -5,13 +5,19 @@ use oh_render::{
     terrain::PaintLayer,
 };
 
-use super::world_ground::{linear_to_srgb, sample_diffuse, srgb_to_linear};
+use super::{
+    paint_mip::MipBlend,
+    world_ground::{linear_to_srgb, sample_paint, srgb_to_linear},
+};
 
 pub(in crate::lot_data) const TILE_METRES: f32 = 8.;
 
 /// Composes the installed lot's local paint on the already projected terrain.
+///
+/// The mip blend slice is either empty or follows the same order as the layers.
 pub(crate) fn compose(
     layers: &[PaintLayer<'_>],
+    blends: &[Option<&MipBlend>],
     lot_size: [u32; 2],
     base: &PreparedTexture,
 ) -> Result<PreparedTexture> {
@@ -20,6 +26,13 @@ pub(crate) fn compose(
         "invalid lot paint dimensions"
     );
     validate_rgba(base)?;
+    ensure!(
+        blends.is_empty() || blends.len() == layers.len(),
+        "invalid lot paint mip blend count"
+    );
+    for blend in blends.iter().flatten() {
+        validate_rgba(&blend.upper)?;
+    }
     let mask_size = lot_size.map(|side| 4 * side + 1);
     for layer in layers {
         ensure!(
@@ -48,13 +61,14 @@ pub(crate) fn compose(
             linear[pixel[1] as usize],
             linear[pixel[2] as usize],
         );
-        for pass in layers.chunks(4) {
+        for (group, pass) in layers.chunks(4).enumerate() {
             let mut weight_sum = 0.;
             let mut rgb_sum = Vec3::ZERO;
-            for layer in pass {
+            for (index, layer) in pass.iter().enumerate() {
                 let weight = sample_weight(layer, mask_position);
                 if weight > 0. {
-                    rgb_sum += sample_diffuse(layer.image, uv, &linear).truncate() * weight;
+                    let blend = blends.get(group * 4 + index).copied().flatten();
+                    rgb_sum += sample_paint(layer.image, blend, uv, &linear).truncate() * weight;
                     weight_sum += weight;
                 }
             }
@@ -123,10 +137,30 @@ mod tests {
             coverage: &[255; 65 * 5],
             size: [65, 5],
         };
-        let result = compose(&[layer], [16, 1], &base)?;
+        let result = compose(&[layer], &[], [16, 1], &base)?;
         assert_eq!(
             result.data,
             [255, 0, 0, 211, 0, 255, 0, 211, 255, 0, 0, 211, 0, 255, 0, 211]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paint_mixes_rgb_between_authored_mips_and_preserves_base_alpha() -> Result<()> {
+        let base = rgba([1, 1], vec![0, 0, 0, 211]);
+        let black = rgba([2, 2], [0, 0, 0, 255].repeat(4));
+        let layer = PaintLayer {
+            image: &black,
+            coverage: &[255; 25],
+            size: [5, 5],
+        };
+        let blend = MipBlend {
+            upper: rgba([1, 1], vec![255, 255, 255, 0]),
+            weight: 0.5,
+        };
+        assert_eq!(
+            compose(&[layer], &[Some(&blend)], [1, 1], &base)?.data,
+            [188, 188, 188, 211],
         );
         Ok(())
     }
@@ -149,7 +183,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            compose(&layers, [1, 1], &base)?.data,
+            compose(&layers, &[], [1, 1], &base)?.data,
             [
                 linear_to_srgb(128. / 255.),
                 linear_to_srgb(64. / 255.),
@@ -163,7 +197,7 @@ mod tests {
             size: [5, 5],
         });
         assert_eq!(
-            compose(&layers, [1, 1], &base)?.data,
+            compose(&layers, &[], [1, 1], &base)?.data,
             [
                 linear_to_srgb(127. / 255.),
                 linear_to_srgb(128. / 255.),
@@ -187,10 +221,11 @@ mod tests {
         }];
         let pixel = linear_to_srgb(0.25);
         assert_eq!(
-            compose(&layers, [1, 1], &base)?.data,
+            compose(&layers, &[], [1, 1], &base)?.data,
             [pixel, pixel, pixel, 255]
         );
-        assert!(compose(&layers, [2, 1], &base).is_err());
+        assert!(compose(&layers, &[], [2, 1], &base).is_err());
+        assert!(compose(&layers, &[None, None], [1, 1], &base).is_err());
         Ok(())
     }
 }
