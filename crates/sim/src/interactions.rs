@@ -18,9 +18,11 @@ use crate::{
     social::{SocialAction, SocialOutcome},
 };
 
+mod checkpoint;
 mod skills;
 mod social;
 mod work_school;
+pub use checkpoint::SceneCheckpoint;
 use skills::Gardening;
 pub use skills::{GardeningProgress, SkillEvent};
 use social::{PeerStatus, SocialProgress, SocialState};
@@ -31,7 +33,7 @@ pub use work_school::{AttendanceRecord, AttendanceSnapshot};
 pub type Ticket = u64;
 
 /// Player commands take priority over requests from the needs policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     Player,
     Autonomous,
@@ -73,6 +75,8 @@ pub struct Action {
 }
 
 /// One placed object and its authored approach/animation positions.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionTarget {
     pub id: u32,
     pub action: u32,
@@ -125,13 +129,13 @@ pub struct Event {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum RequestAction {
     Object(u32),
     Social(SocialAction),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Request {
     ticket: Ticket,
     action: RequestAction,
@@ -140,12 +144,14 @@ struct Request {
     origin: Origin,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Progress {
     Routing,
     Running { start: u64, effect: Change },
     Social(SocialProgress),
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Active {
     request: Request,
     progress: Progress,

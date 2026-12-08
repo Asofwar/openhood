@@ -8,7 +8,7 @@ use crate::locomotion::TICKS_PER_SECOND;
 pub const MINUTES_PER_DAY: u64 = 24 * 60;
 
 /// Calendar speed relative to one game minute per second at 60 fixed ticks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GameSpeed {
     Paused,
     #[default]
@@ -43,15 +43,26 @@ pub enum CalendarEventKind {
 }
 
 /// Calendar advanced by the interaction scene's fixed ticks, with one-shot schedule entries.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GameClock {
     minute: u64,
     units: u64,
     speed: GameSpeed,
     scheduled: BTreeMap<u64, BTreeSet<u32>>,
+    #[serde(skip)]
     events: Vec<CalendarEvent>,
 }
 
 impl GameClock {
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        self.units < TICKS_PER_SECOND
+            && self
+                .scheduled
+                .iter()
+                .all(|(&minute, ids)| minute > self.minute && !ids.is_empty())
+    }
+
     /// Starts at an absolute minute. The starting instant does not emit a boundary event.
     pub fn new(minute: u64) -> Self {
         Self {

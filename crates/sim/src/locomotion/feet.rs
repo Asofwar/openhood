@@ -9,11 +9,19 @@ const STANCE: f32 = 0.57;
 const FADE: f32 = 0.10;
 const MAX_HIP_DROP: f32 = 0.19;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Foot {
     anchor: Option<Vec2>,
     height: Option<f32>,
     strength: f32,
+}
+
+impl Foot {
+    pub(super) fn valid(self) -> bool {
+        self.anchor.map_or(true, |value| value.is_finite())
+            && self.height.map_or(true, f32::is_finite)
+            && (0.0..=1.0).contains(&self.strength)
+    }
 }
 
 pub(super) struct Leg {

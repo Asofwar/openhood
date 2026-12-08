@@ -63,7 +63,7 @@ struct Args {
     /// Replay the Courtyard character scenario and print diagnostics without opening a window.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs"])]
     verify_character: bool,
-    /// Simulate two days for the Courtyard household without opening a window.
+    /// Simulate days for the Courtyard household without opening a window.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "character_demo", "verify_character", "lot_assets"])]
     trace_household: bool,
     /// Trace two reciprocal social actions in the authored Courtyard household.
@@ -72,6 +72,20 @@ struct Args {
     /// Read supported numerical settings from this local installation for the household trace.
     #[arg(long, requires = "trace_household", value_name = "PATH")]
     tuning_install: Option<PathBuf>,
+    /// Number of days in the household trace (two by default).
+    #[arg(long, requires = "trace_household", value_parser = clap::value_parser!(u8).range(1..))]
+    household_days: Option<u8>,
+    /// Continue a household trace from a saved slot.
+    #[arg(
+        long,
+        requires = "trace_household",
+        conflicts_with = "tuning_install",
+        value_name = "PATH"
+    )]
+    load_slot: Option<PathBuf>,
+    /// Write a save slot at the end of the household trace.
+    #[arg(long, requires = "trace_household", value_name = "PATH")]
+    save_slot: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -103,18 +117,22 @@ fn main() -> Result<()> {
             args.lot.as_deref() == Some(PRESET),
             "the household trace requires demo:courtyard"
         );
-        let vfs = args
-            .tuning_install
-            .as_deref()
-            .map(|path| {
-                let install = GameInstall::discover(path)?;
-                Vfs::new(install.sources().to_vec())
-            })
-            .transpose()?;
-        let mut session = HouseholdSession::new(vfs.as_ref())?;
+        let mut session = if let Some(path) = &args.load_slot {
+            HouseholdSession::load(path)?
+        } else {
+            let vfs = args
+                .tuning_install
+                .as_deref()
+                .map(|path| {
+                    let install = GameInstall::discover(path)?;
+                    Vfs::new(install.sources().to_vec())
+                })
+                .transpose()?;
+            HouseholdSession::new(vfs.as_ref())?
+        };
         let source = session.tuning;
         println!("household={} tuning_key={KEY} status={:?} fields_applied={} energy_from_install={} engagement_from_install={}", session.household.id(), source.status, source.fields_applied, source.energy_from_install, source.engagement_from_install);
-        for day in session.run_days(2)? {
+        for day in session.run_days(args.household_days.unwrap_or(2))? {
             for member in day.members {
                 println!(
                     "day={} actor={} rests={} waters={} returns={} late_departures={} missed={} credit={} gardening_points={} gardening_level={}",
@@ -130,6 +148,9 @@ fn main() -> Result<()> {
                     member.gardening_level
                 );
             }
+        }
+        if let Some(path) = &args.save_slot {
+            session.save(path)?;
         }
         return Ok(());
     }

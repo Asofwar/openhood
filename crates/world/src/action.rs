@@ -13,7 +13,7 @@ pub struct Snapshot {
 }
 
 /// Pending additive changes committed by the simulation at successful completion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     pub energy_delta: i16,
     pub care_delta: i16,

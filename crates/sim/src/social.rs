@@ -1,7 +1,7 @@
 use crate::interactions::Ticket;
 
 /// An authored action between two household members.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SocialAction {
     Greet,
     Disagree,

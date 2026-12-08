@@ -23,12 +23,19 @@ pub struct SkillEvent {
     pub level: u8,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Gardening {
     action: u32,
     points: u8,
 }
 
 impl Gardening {
+    pub(super) fn valid_checkpoint(&self, action_exists: impl FnOnce(u32) -> bool) -> bool {
+        self.points <= MAX_POINTS
+            && self.points % POINTS_PER_COMPLETION == 0
+            && action_exists(self.action)
+    }
+
     fn progress(&self) -> GardeningProgress {
         GardeningProgress {
             points: self.points,
