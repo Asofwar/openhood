@@ -10,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
 use oh_assets::{
     character_assembly as assembly,
-    game_character::{self, EyeTint, GameCharacter, Hair},
+    game_character::{self, EyeTint, FaceLayer, GameCharacter, Hair},
     morphs::MorphProblem,
     AssetServer, Metrics,
 };
@@ -23,9 +23,10 @@ use oh_formats::{
 };
 use oh_render::{
     character_material::{
-        apply_animal_body, apply_eye_mask, apply_hair, apply_hat, paint_pelt, prepare_fabric,
-        prepare_skin_tone, prepare_solid_eye, ComposedMaterial, Compositor, Fabric, FabricColor,
-        Layer, Map, Marking, MaterialSlot, PeltLayer, Recipe,
+        apply_animal_body, apply_eye_mask, apply_face_detail, apply_face_tint, apply_hair,
+        apply_hat, paint_pelt, prepare_fabric, prepare_skin_tone, prepare_solid_eye,
+        ComposedMaterial, Compositor, Fabric, FabricColor, Layer, Map, Marking, MaterialSlot,
+        PeltLayer, Recipe,
     },
     preview::{
         prepare_mesh, prepare_texture, wgpu, GpuMesh, OrbitCamera, PreparedTexture,
@@ -640,20 +641,24 @@ impl Session {
                 return Ok(Some(color));
             }
         }
+        let preset = game
+            .materials
+            .get(&part.key)
+            .and_then(|presets| presets.first());
         let base = match game.human_hair(self.assets.vfs(), part.key) {
             Some(hair) => {
                 let mut base = self.prepare_hair(&hair)?;
-                if let Some(preset) = game
-                    .materials
-                    .get(&part.key)
-                    .and_then(|recipes| recipes.first())
-                {
+                if let Some(preset) = preset {
                     if let Some(hat) = self.clothing_fabric(preset)? {
                         apply_hat(&mut base, &hat)?;
                     }
                 }
                 Some(base)
             }
+            None if game.outfit.appearance.species == Some(0x100) => preset
+                .map(|preset| self.clothing_fabric(preset))
+                .transpose()?
+                .flatten(),
             None => self.pet_surface(game, part, surface.coat)?,
         };
         if let Some(base) = base {
@@ -669,10 +674,6 @@ impl Session {
             self.materials.insert(cache_key, Arc::downgrade(&color));
             return Ok(Some(color));
         }
-        let preset = game
-            .materials
-            .get(&part.key)
-            .and_then(|presets| presets.first());
         let base_key = preset.and_then(|preset| {
             ["Diffuse Map", "Multiplier", "Face Diffuse Map"]
                 .into_iter()
@@ -816,13 +817,17 @@ impl Session {
                     .filter(|key| key.type_id == types::DDS)
                     .map(read)
                     .transpose()?;
-                entry.insert(prepare_skin_tone(
+                let mut base = prepare_skin_tone(
                     &ramp,
                     &read(light)?,
                     dark.as_ref(),
                     overlay.as_ref(),
                     position,
-                )?)
+                )?;
+                if region == SkinRegion::Face {
+                    self.paint_face(game, &mut base)?;
+                }
+                entry.insert(base)
             }
         };
         let preset = game
@@ -844,21 +849,13 @@ impl Session {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut eyes = Vec::new();
-        if region == SkinRegion::Face {
-            for eye in game.eye_paints(self.assets.vfs())? {
-                if let EyeTint::Solid(color) = eye.tint {
-                    eyes.push(prepare_solid_eye(
-                        &self.read_texture_format(eye.overlay, false)?,
-                        color,
-                    )?);
-                }
-            }
-        }
-        let hair = game
-            .human_hair_overlays(self.assets.vfs(), region)
-            .map(|hair| self.prepare_hair(&hair))
-            .collect::<Result<Vec<_>>>()?;
+        let hair = if region == SkinRegion::Scalp {
+            game.scalp_hair(self.assets.vfs())
+                .map(|hair| self.prepare_hair(&hair))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let layers = overlays
             .iter()
             .map(|image| Layer {
@@ -871,7 +868,7 @@ impl Session {
                 mask: None,
                 opacity: 1.,
             }))
-            .chain(hair.iter().chain(&eyes).map(|image| Layer {
+            .chain(hair.iter().map(|image| Layer {
                 image: Some(image),
                 mask: None,
                 opacity: 1.,
@@ -886,6 +883,38 @@ impl Session {
                 layers: &layers,
             },
         )?))
+    }
+
+    fn paint_face(&self, game: &GameCharacter, base: &mut PreparedTexture) -> Result<()> {
+        let read = |key| self.read_texture_format(key, false);
+        for layer in game.face_layers(self.assets.vfs())? {
+            match layer {
+                FaceLayer::Hair(hair) => apply_face_detail(base, &self.prepare_hair(&hair)?)?,
+                FaceLayer::Tint {
+                    overlay,
+                    color,
+                    opacity,
+                } => {
+                    apply_face_tint(base, &read(overlay)?, color, opacity)?;
+                }
+                FaceLayer::Overlay(paint) => {
+                    let overlay = read(paint.overlay)?;
+                    match paint.tint {
+                        EyeTint::Solid(color) => {
+                            apply_face_detail(base, &prepare_solid_eye(&overlay, color)?)?;
+                        }
+                        EyeTint::Masked {
+                            mask,
+                            opacity,
+                            colors,
+                        } => {
+                            apply_eye_mask(base, &overlay, &read(mask)?, colors, opacity)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn clothing_fabric(&self, material: &Complate) -> Result<Option<PreparedTexture>> {

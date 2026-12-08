@@ -151,36 +151,48 @@ impl GameCharacter {
         Hair::from_material(vfs, material, "Diffuse Map", "Control Map")
     }
 
-    pub fn human_hair_overlays<'a>(
-        &'a self,
-        vfs: &'a Vfs,
-        region: oh_formats::character_materials::SkinRegion,
-    ) -> impl Iterator<Item = Hair> + 'a {
-        let inputs = match region {
-            oh_formats::character_materials::SkinRegion::Scalp => {
-                Some(("DrawsOnScalp", "Scalp Diffuse Map", "Scalp Control Map"))
-            }
-            oh_formats::character_materials::SkinRegion::Face => {
-                Some(("DrawsOnFace", "Face Diffuse Map", "Face Control Map"))
-            }
-            _ => None,
-        };
+    pub fn scalp_hair<'a>(&'a self, vfs: &'a Vfs) -> impl Iterator<Item = Hair> + 'a {
         self.materials
             .values()
             .flatten()
             .filter_map(move |material| {
-                let (enabled, diffuse, control) = inputs?;
-                if material.name != "HairUniversal"
-                    || !material.values.get(enabled)?.eq_ignore_ascii_case("true")
-                {
-                    return None;
-                }
-                Hair::from_material(vfs, material, diffuse, control)
+                Hair::overlay(
+                    vfs,
+                    material,
+                    "DrawsOnScalp",
+                    "Scalp Diffuse Map",
+                    "Scalp Control Map",
+                )
             })
     }
 }
 
 impl Hair {
+    pub(super) fn face_overlay(vfs: &Vfs, material: &Complate) -> Option<Self> {
+        Self::overlay(
+            vfs,
+            material,
+            "DrawsOnFace",
+            "Face Diffuse Map",
+            "Face Control Map",
+        )
+    }
+
+    fn overlay(
+        vfs: &Vfs,
+        material: &Complate,
+        enabled: &str,
+        diffuse: &str,
+        control: &str,
+    ) -> Option<Self> {
+        if material.name != "HairUniversal"
+            || !material.values.get(enabled)?.eq_ignore_ascii_case("true")
+        {
+            return None;
+        }
+        Self::from_material(vfs, material, diffuse, control)
+    }
+
     fn from_material(vfs: &Vfs, material: &Complate, diffuse: &str, control: &str) -> Option<Self> {
         let diffuse = material
             .texture(diffuse)

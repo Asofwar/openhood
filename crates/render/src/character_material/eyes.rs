@@ -31,22 +31,9 @@ pub fn apply_eye_mask(
     colors: [Option<[f32; 3]>; 4],
     opacity: f32,
 ) -> Result<()> {
-    let [width, height] = size(base)?;
-    size(overlay)?;
     size(mask)?;
-    ensure!((0. ..=1.).contains(&opacity), "invalid eye overlay opacity");
-    for (index, pixel) in base.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let uv = [
-            ((index % width) as f32 + 0.5) / width as f32,
-            ((index / width) as f32 + 0.5) / height as f32,
-        ];
-        let detail = sample(overlay, uv, false);
-        let alpha = detail[3] * opacity;
-        if alpha == 0. {
-            continue;
-        }
-        let original = std::array::from_fn(|channel| f32::from(pixel[channel]) / 255.);
-        let mut paint = original;
+    paint_face(base, overlay, opacity, |original, detail, coverage, uv| {
+        let mut paint = *original;
         for (color, weight) in colors.into_iter().zip(sample(mask, uv, false)) {
             if let Some(color) = color {
                 blend(&mut paint, color, weight);
@@ -55,8 +42,56 @@ pub fn apply_eye_mask(
         for (channel, detail) in paint.iter_mut().zip(detail) {
             *channel *= detail;
         }
-        let mut color = original;
-        blend(&mut color, paint, alpha);
+        blend(original, paint, coverage);
+    })
+}
+
+/// Applies a tintable skin detail as a multiplicative pass followed by an alpha blend.
+pub fn apply_face_tint(
+    base: &mut PreparedTexture,
+    overlay: &PreparedTexture,
+    tint: [f32; 3],
+    opacity: f32,
+) -> Result<()> {
+    paint_face(base, overlay, opacity, |original, detail, coverage, _| {
+        for ((channel, tint), detail) in original.iter_mut().zip(tint).zip(detail) {
+            *channel *= (1. - coverage + tint).min(1.);
+            *channel += coverage * (detail * tint - *channel);
+        }
+    })
+}
+
+/// Draws a straight-alpha detail over the face, preserving atlas coverage.
+pub fn apply_face_detail(base: &mut PreparedTexture, overlay: &PreparedTexture) -> Result<()> {
+    paint_face(base, overlay, 1., |original, detail, coverage, _| {
+        blend(original, detail, coverage);
+    })
+}
+
+fn paint_face(
+    base: &mut PreparedTexture,
+    overlay: &PreparedTexture,
+    opacity: f32,
+    paint: impl Fn(&mut [f32; 3], [f32; 3], f32, [f32; 2]),
+) -> Result<()> {
+    let [width, height] = size(base)?;
+    size(overlay)?;
+    ensure!(
+        (0. ..=1.).contains(&opacity),
+        "invalid face overlay opacity"
+    );
+    for (index, pixel) in base.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let uv = [
+            ((index % width) as f32 + 0.5) / width as f32,
+            ((index / width) as f32 + 0.5) / height as f32,
+        ];
+        let [red, green, blue, coverage] = sample(overlay, uv, false);
+        let alpha = coverage * opacity;
+        if alpha == 0. {
+            continue;
+        }
+        let mut color = std::array::from_fn(|channel| f32::from(pixel[channel]) / 255.);
+        paint(&mut color, [red, green, blue], alpha, uv);
         for (channel, value) in pixel.iter_mut().zip(color) {
             *channel = byte(value);
         }
@@ -93,5 +128,13 @@ mod tests {
         let overlay = pair([128, 64, 255, 72, 255, 255, 255, 81]);
         let prepared = prepare_solid_eye(&overlay, [0.5, 1., 0.]).unwrap();
         assert_eq!(prepared.data, [128, 128, 0, 72, 255, 255, 0, 81]);
+    }
+
+    #[test]
+    fn face_tint_multiplies_then_blends_and_keeps_alpha() {
+        let mut base = pair([200, 160, 120, 77, 12, 34, 56, 88]);
+        let detail = pair([0, 255, 0, 255, 255, 255, 255, 0]);
+        apply_face_tint(&mut base, &detail, [0.25, 0.5, 1.], 0.5).unwrap();
+        assert_eq!(base.data, [75, 144, 60, 77, 12, 34, 56, 88]);
     }
 }

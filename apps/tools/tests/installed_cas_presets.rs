@@ -6,7 +6,8 @@ use std::{
 };
 
 use oh_assets::{
-    character_assembly, game_character,
+    character_assembly,
+    game_character::{self, EyeTint, FaceLayer},
     morphs::MorphProblem,
     preset_audit::{self, Issue},
     AssetServer,
@@ -116,6 +117,10 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     let mut eye_meshes = 0;
     let mut bone_issues = BTreeMap::new();
     let mut bone_example = None;
+    let mut face_tints = 0;
+    let mut face_masks = 0;
+    let mut face_example = None;
+    let mut robot_colors = 0;
     for preset in &presets {
         let model = game_character::load(server.vfs(), *preset)?;
         for material in model.materials.values().flatten().filter(|material| {
@@ -134,12 +139,28 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
             .keys()
             .filter(|key| model.human_hair(server.vfs(), **key).is_some())
             .count();
-        face_hair_layers += model
-            .human_hair_overlays(server.vfs(), SkinRegion::Face)
-            .count();
-        scalp_hair_layers += model
-            .human_hair_overlays(server.vfs(), SkinRegion::Scalp)
-            .count();
+        scalp_hair_layers += model.scalp_hair(server.vfs()).count();
+        if model.outfit.appearance.species == Some(0x10000) {
+            let mut has_mask = false;
+            let mut has_tint = false;
+            for layer in model.face_layers(server.vfs())? {
+                match layer {
+                    FaceLayer::Hair(_) => face_hair_layers += 1,
+                    FaceLayer::Tint { .. } => {
+                        face_tints += 1;
+                        has_tint = true;
+                    }
+                    FaceLayer::Overlay(paint) if matches!(paint.tint, EyeTint::Masked { .. }) => {
+                        face_masks += 1;
+                        has_mask = true;
+                    }
+                    FaceLayer::Overlay(_) => {}
+                }
+            }
+            if has_mask && has_tint {
+                face_example.get_or_insert(*preset);
+            }
+        }
         material_presets += model.materials.values().map(Vec::len).sum::<usize>();
         unmatched_material_presets += model.material_issues.len();
         if !model.material_issues.is_empty() {
@@ -161,6 +182,7 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
         {
             clothing_templates += 1;
             if let Some(clothing) = game_character::clothing(server.vfs(), material)? {
+                robot_colors += usize::from(model.outfit.appearance.species == Some(0x100));
                 if !clothing.stencils.is_empty() {
                     stencil_clothing_inputs += 1;
                     stencil_example.get_or_insert(*preset);
@@ -452,6 +474,10 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
     );
     assert!(pet_outfits > 0);
     assert!(eye_paints > 0);
+    assert!(face_tints > 0 && face_masks > 0);
+    println!("Human face layers: {face_tints} skin tints and {face_masks} masked overlays; example: {face_example:?}.");
+    assert!(robot_colors > 0);
+    println!("Robot shell color recipes: {robot_colors}.");
     println!("Installed eye overlays: {eye_paints}; separate eye slot meshes: {eye_meshes}");
     assert!(human_hair_parts > 0);
     println!("Human hair hat recipes: {resolved_hats}/{hats}.");

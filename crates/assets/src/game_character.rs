@@ -23,7 +23,7 @@ use crate::{
 
 mod eyes;
 mod pelt;
-pub use eyes::{EyePaint, EyeTint};
+pub use eyes::{EyePaint, EyeTint, FaceLayer};
 pub use pelt::{AnimalBody, Hair, PetCoat};
 
 const BODY_MORPHS: [(&str, casp::Role); 3] = [

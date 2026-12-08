@@ -9,7 +9,7 @@ use oh_formats::{
 };
 use oh_vfs::Vfs;
 
-use super::{matches_casp, read, GameCharacter};
+use super::{matches_casp, read, GameCharacter, Hair};
 
 /// The atlas detail image and original tint inputs for one eye overlay.
 pub struct EyePaint {
@@ -24,6 +24,16 @@ pub enum EyeTint {
         mask: Tgi,
         opacity: f32,
         colors: [Option<[f32; 3]>; 4],
+    },
+}
+
+pub enum FaceLayer {
+    Hair(Hair),
+    Overlay(EyePaint),
+    Tint {
+        overlay: Tgi,
+        color: [f32; 3],
+        opacity: f32,
     },
 }
 
@@ -51,6 +61,58 @@ impl GameCharacter {
         }
         Ok(paints)
     }
+
+    /// Resolves face atlas layers in CASP overlay priority and outfit order.
+    pub fn face_layers(&self, vfs: &Vfs) -> Result<Vec<FaceLayer>> {
+        let mut layers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for slot in &self.outfit.parts {
+            let Some(key) = slot.key else { continue };
+            let key = self.geometry_aliases.get(&key).copied().unwrap_or(key);
+            if !seen.insert(key) {
+                continue;
+            }
+            for material in self.materials.get(&key).into_iter().flatten() {
+                let layer = match material.name.as_str() {
+                    "HairUniversal" => Hair::face_overlay(vfs, material).map(FaceLayer::Hair),
+                    "CasSkinOverlayTintable" => skin_tint(vfs, material),
+                    "CasSkinOverlayColorizable" | "CasOverlayMultiTintable" => {
+                        eye_paint(vfs, material)?.map(FaceLayer::Overlay)
+                    }
+                    _ => None,
+                };
+                if let Some(layer) = layer {
+                    let bytes = read(vfs, key)?;
+                    let priority = casp::parse(&bytes)?.overlay_priority;
+                    layers.push((priority, layer));
+                }
+            }
+        }
+        layers.sort_by_key(|(priority, _)| *priority);
+        Ok(layers.into_iter().map(|(_, layer)| layer).collect())
+    }
+}
+
+fn skin_tint(vfs: &Vfs, material: &Complate) -> Option<FaceLayer> {
+    Some(FaceLayer::Tint {
+        overlay: image(vfs, material, "Face Overlay")?,
+        color: material.color("Tint Color")?,
+        opacity: opacity(material)?,
+    })
+}
+
+fn image(vfs: &Vfs, material: &Complate, name: &str) -> Option<Tgi> {
+    material
+        .texture(name)
+        .filter(|key| key.type_id == types::DDS && vfs.get(key).is_some())
+}
+
+fn opacity(material: &Complate) -> Option<f32> {
+    material
+        .values
+        .get("Opacity")
+        .map_or(Some(1.), |value| value.trim().parse().ok())
+        .filter(|value| (0. ..=1.).contains(value))
 }
 
 pub(super) fn resolve_preset(
@@ -91,11 +153,7 @@ pub(super) fn resolve_preset(
 }
 
 fn eye_paint(vfs: &Vfs, material: &Complate) -> Result<Option<EyePaint>> {
-    let texture = |name| {
-        material
-            .texture(name)
-            .filter(|key| key.type_id == types::DDS && vfs.get(key).is_some())
-    };
+    let texture = |name| image(vfs, material, name);
     let Some(overlay) = texture("Face Overlay") else {
         return Ok(None);
     };
@@ -118,12 +176,7 @@ fn eye_paint(vfs: &Vfs, material: &Complate) -> Result<Option<EyePaint>> {
             let Some(mask) = texture("Mask") else {
                 return Ok(None);
             };
-            let opacity = material
-                .values
-                .get("Opacity")
-                .and_then(|value| value.trim().parse::<f32>().ok())
-                .filter(|value| (0. ..=1.).contains(value));
-            let Some(opacity) = opacity else {
+            let Some(opacity) = opacity(material) else {
                 return Ok(None);
             };
             let mut colors = [None; 4];
