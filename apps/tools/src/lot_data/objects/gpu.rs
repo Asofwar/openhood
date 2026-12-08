@@ -7,7 +7,7 @@ use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, CameraView, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget,
+    RenderTarget, SceneInstances,
 };
 
 use super::{BatchKey, ObjectFrame, ObjectGroup};
@@ -32,6 +32,25 @@ pub struct LotObjectGpu {
     transforms: Vec<Instance>,
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
     images: BTreeMap<Tgi, (GpuImage, u64)>,
+}
+
+/// A prepared and budgeted instance stream for the common scene passes.
+pub struct PreparedObjectDraw<'a> {
+    buffer: &'a InstanceBuffer,
+    transforms: &'a [Instance],
+    batches: Vec<InstanceBatch<'a>>,
+    pub stats: ObjectDrawStats,
+}
+
+impl PreparedObjectDraw<'_> {
+    /// Borrows the instance stream for drawing alongside structures and terrain.
+    pub fn scene_instances(&self) -> SceneInstances<'_> {
+        SceneInstances {
+            buffer: self.buffer,
+            transforms: self.transforms,
+            batches: &self.batches,
+        }
+    }
 }
 
 impl LotObjectGpu {
@@ -63,6 +82,26 @@ impl LotObjectGpu {
         view: &CameraView,
         frame: &ObjectFrame,
     ) -> Result<ObjectDrawStats> {
+        let mut prepared = self.prepare(gpu, renderer, frame)?;
+        let inputs = prepared.scene_instances();
+        prepared.stats.draw_calls = renderer.draw_instances(
+            gpu.0,
+            gpu.1,
+            target,
+            view,
+            (inputs.buffer, inputs.transforms),
+            inputs.batches,
+        )?;
+        Ok(prepared.stats)
+    }
+
+    /// Updates cached GPU geometry and images without submitting a scene pass.
+    pub fn prepare(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        renderer: &PreviewRenderer,
+        frame: &ObjectFrame,
+    ) -> Result<PreparedObjectDraw<'_>> {
         let (device, queue) = gpu;
         let mut stats = ObjectDrawStats::default();
         let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
@@ -160,16 +199,13 @@ impl LotObjectGpu {
             .collect();
         stats.instances = self.transforms.len();
         stats.batches = batches.len();
-        stats.draw_calls = renderer.draw_instances(
-            device,
-            queue,
-            target,
-            view,
-            (&self.buffer, &self.transforms),
-            &batches,
-        )?;
         stats.resident_bytes = self.resident_bytes();
-        Ok(stats)
+        Ok(PreparedObjectDraw {
+            buffer: &self.buffer,
+            transforms: &self.transforms,
+            batches,
+            stats,
+        })
     }
 
     fn resident_bytes(&self) -> u64 {

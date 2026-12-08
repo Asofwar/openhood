@@ -11,6 +11,12 @@ use super::{
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
+mod scene;
+pub use scene::{
+    PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneTimes,
+    StaticBatch,
+};
+
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
@@ -127,6 +133,29 @@ impl InstanceBuffer {
     /// Returns the number of bytes reserved by the buffer.
     pub fn bytes(&self) -> u64 {
         self.buffer.size()
+    }
+
+    fn write(
+        &self,
+        queue: &Queue,
+        transforms: &[Instance],
+        batches: &[InstanceBatch<'_>],
+    ) -> Result<()> {
+        ensure!(
+            transforms.len() <= self.capacity,
+            "instance capacity exceeded"
+        );
+        ensure!(
+            batches
+                .iter()
+                .all(|batch| batch.instances.start < batch.instances.end
+                    && batch.instances.end as usize <= transforms.len()),
+            "invalid instance batch range"
+        );
+        if !transforms.is_empty() {
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(transforms));
+        }
+        Ok(())
     }
 }
 
@@ -485,20 +514,7 @@ impl PreviewRenderer {
         batches: &[InstanceBatch<'_>],
     ) -> Result<usize> {
         let (buffer, transforms) = instances;
-        ensure!(
-            transforms.len() <= buffer.capacity,
-            "instance capacity exceeded"
-        );
-        ensure!(
-            batches
-                .iter()
-                .all(|batch| batch.instances.start < batch.instances.end
-                    && batch.instances.end as usize <= transforms.len()),
-            "invalid instance batch range"
-        );
-        if !transforms.is_empty() {
-            queue.write_buffer(&buffer.buffer, 0, bytemuck::cast_slice(transforms));
-        }
+        buffer.write(queue, transforms, batches)?;
         self.draw_frame(
             device,
             queue,
@@ -615,18 +631,7 @@ fn pipeline(
             module: shader,
             entry_point: Some("vertex"),
             compilation_options: Default::default(),
-            buffers: &[
-                Some(VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &ATTRIBUTES,
-                }),
-                Some(VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRIBUTES,
-                }),
-            ],
+            buffers: &vertex_layouts(),
         },
         primitive: PrimitiveState {
             topology,
@@ -649,6 +654,21 @@ fn pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 2] {
+    [
+        Some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &ATTRIBUTES,
+        }),
+        Some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<Instance>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &INSTANCE_ATTRIBUTES,
+        }),
+    ]
 }
 
 fn material(

@@ -17,7 +17,7 @@ use oh_world::lot::LotSpec;
 use crate::viewer_data::{decode_image, load_geometry, ColorLod, TextureOptions};
 
 mod gpu;
-pub use gpu::{LotObjectGpu, ObjectDrawStats};
+pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 
 struct ObjectModel {
     lods: Vec<ColorLod>,

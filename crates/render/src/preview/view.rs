@@ -7,6 +7,9 @@ pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
 pub struct CameraView {
     eye: [f32; 3],
     pub(super) matrix: [[f32; 4]; 4],
+    pub(super) direction: Vec3,
+    pub(super) aspect: f32,
+    pub(super) depths: [f32; 2],
     planes: [Vec4; 6],
 }
 
@@ -51,6 +54,9 @@ impl CameraView {
         Self {
             eye: eye.to_array(),
             matrix: matrix.to_cols_array_2d(),
+            direction,
+            aspect,
+            depths: [near, far],
             planes,
         }
     }
