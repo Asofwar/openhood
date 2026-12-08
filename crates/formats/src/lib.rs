@@ -6,6 +6,8 @@
 pub mod casp;
 /// Read-only texture recipe and skin tone reference tables.
 pub mod character_materials;
+/// Named animation channels and encoded keyframes.
+pub mod clip;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
 /// Confirmed lot descriptor fields and wall or floor compositor references.

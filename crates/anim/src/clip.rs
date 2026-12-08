@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
+use oh_formats::clip as resource;
 use serde::Deserialize;
 
 use super::{skeleton::unit_rotation, Pose, Skeleton};
@@ -20,7 +21,7 @@ struct Key<T> {
     value: T,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Track {
     joint: u32,
@@ -50,18 +51,68 @@ pub struct Clip {
 impl Clip {
     /// Reads version 1 animation JSON and validates joint IDs and keyframes.
     pub fn from_json(bytes: &[u8], skeleton: &Skeleton) -> Result<Self> {
-        let mut file: ClipFile = serde_json::from_slice(bytes).context("invalid clip JSON")?;
+        let file: ClipFile = serde_json::from_slice(bytes).context("invalid clip JSON")?;
         ensure!(
             file.version == 1,
             "unsupported clip version {}",
             file.version
         );
+        Self::from_tracks(file.duration, file.tracks, skeleton)
+    }
+
+    /// Adapts a decoded CLIP to the joints that belong to this skeleton.
+    /// Scalar targets and rules without keys are omitted from the pose.
+    pub fn from_resource(decoded: resource::Clip<'_>, skeleton: &Skeleton) -> Result<Self> {
+        use resource::Values;
+
+        let mut tracks = BTreeMap::<u32, Track>::new();
+        let step = decoded.seconds_per_frame;
+        let mut duration = f32::from(decoded.frame_count.saturating_sub(1).max(1)) * step;
+        for channel in decoded.channels {
+            let joint = channel.joint;
+            if skeleton.slot(joint).is_none() {
+                continue;
+            }
+            let track = || Track {
+                joint,
+                ..Track::default()
+            };
+            let last_time = match channel.values {
+                Values::Translation(keys) if !keys.is_empty() => {
+                    let slot = &mut tracks.entry(joint).or_insert_with(track).translation;
+                    ensure!(
+                        slot.is_empty(),
+                        "duplicate translation for joint {joint:08X}"
+                    );
+                    *slot = time_keys(keys, step, Vec3::from_array);
+                    slot.last().map(|key| key.time)
+                }
+                Values::Rotation(keys) if !keys.is_empty() => {
+                    let slot = &mut tracks.entry(joint).or_insert_with(track).rotation;
+                    ensure!(slot.is_empty(), "duplicate rotation for joint {joint:08X}");
+                    *slot = time_keys(keys, step, Quat::from_array);
+                    slot.last().map(|key| key.time)
+                }
+                _ => None,
+            };
+            if let Some(time) = last_time {
+                duration = duration.max(time);
+            }
+        }
         ensure!(
-            file.duration.is_finite() && file.duration > 0.,
+            !tracks.is_empty(),
+            "clip has no pose keys for this skeleton"
+        );
+        Self::from_tracks(duration, tracks.into_values().collect(), skeleton)
+    }
+
+    fn from_tracks(duration: f32, mut tracks: Vec<Track>, skeleton: &Skeleton) -> Result<Self> {
+        ensure!(
+            duration.is_finite() && duration > 0.,
             "duration must be positive and finite"
         );
         let mut seen = BTreeSet::new();
-        for track in &mut file.tracks {
+        for track in &mut tracks {
             ensure!(
                 skeleton.slot(track.joint).is_some(),
                 "unknown joint {}",
@@ -72,9 +123,9 @@ impl Clip {
                 "duplicate track for joint {}",
                 track.joint
             );
-            key_times(&track.translation, file.duration)?;
-            key_times(&track.rotation, file.duration)?;
-            key_times(&track.scale, file.duration)?;
+            key_times(&track.translation, duration)?;
+            key_times(&track.rotation, duration)?;
+            key_times(&track.scale, duration)?;
             ensure!(
                 track.translation.iter().all(|key| key.value.is_finite()),
                 "non-finite translation key"
@@ -90,10 +141,7 @@ impl Clip {
                 key.value = unit_rotation(key.value)?;
             }
         }
-        Ok(Self {
-            duration: file.duration,
-            tracks: file.tracks,
-        })
+        Ok(Self { duration, tracks })
     }
 
     /// Returns the clip duration in seconds.
@@ -128,6 +176,19 @@ impl Clip {
         }
         skeleton.evaluate_owned(local)
     }
+}
+
+fn time_keys<T, U>(
+    keys: Vec<resource::Key<T>>,
+    frame_step: f32,
+    convert: impl Fn(T) -> U,
+) -> Vec<Key<U>> {
+    keys.into_iter()
+        .map(|key| Key {
+            time: f32::from(key.frame) * frame_step,
+            value: convert(key.value),
+        })
+        .collect()
 }
 
 fn key_times<T>(keys: &[Key<T>], duration: f32) -> Result<()> {

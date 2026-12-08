@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Affine3A, Mat4, Quat, Vec3};
 use oh_formats::rig::Rig;
 use serde::{Deserialize, Serialize};
 
@@ -170,7 +170,7 @@ impl Skeleton {
         let inverse_bind = rest_world
             .iter()
             .map(|matrix| {
-                let inverse = matrix.inverse();
+                let inverse = Mat4::from(Affine3A::from_mat4(*matrix).inverse());
                 ensure!(inverse.is_finite(), "non-finite inverse bind");
                 Ok(inverse)
             })
