@@ -311,9 +311,10 @@ impl SceneRenderer {
         } else {
             None
         };
-        let [terrain_fog_parameters, terrain_fog_color] = camera
-            .terrain_fog()
-            .map_or([[0.; 4]; 2], TerrainFog::uniforms);
+        let [terrain_fog_parameters, terrain_fog_color, terrain_water_parameters, terrain_water_color] =
+            camera
+                .terrain_fog()
+                .map_or([[0.; 4]; 4], TerrainFog::uniforms);
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -331,6 +332,8 @@ impl SceneRenderer {
             terrain_projection: terrain.map_or([[0.; 4]; 4], |(frame, _)| frame.projection),
             terrain_fog_parameters,
             terrain_fog_color,
+            terrain_water_parameters,
+            terrain_water_color,
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),

@@ -24,6 +24,19 @@ pub(in crate::lot_data) fn clear_noon_fog(root: &Path) -> Result<([f32; 3], [f32
     Ok((fog, horizon))
 }
 
+/// Reads the normalized RGB water color from the installed clear-noon sea track.
+pub(in crate::lot_data) fn clear_noon_water_color(root: &Path) -> Result<[f32; 3]> {
+    let path = root.join("GameData/Shared/NonPackaged/Ini/Sky_ClearSea.ini");
+    let source =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    noon_water_color(&source).with_context(|| format!("parse {}", path.display()))
+}
+
+fn noon_water_color(source: &str) -> Result<[f32; 3]> {
+    let color = noon_track::<u8>(source, "WaterColor", ["red", "green", "blue"], |_| true)?;
+    Ok(color.map(|byte| f32::from(byte) / 255.))
+}
+
 fn noon_fog_values(source: &str) -> Result<[f32; 3]> {
     noon_track::<f32>(source, "FogDistance", ["start", "end", "curve"], |values| {
         let [start, end, curve] = values;
@@ -222,6 +235,18 @@ fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_and_normalizes_a_constant_noon_water_color() -> Result<()> {
+        let source = "[WaterColor2]\nred = 12\ngreen = 34\nblue = 142\ntimeOfDay = 7.5\n\
+                      [WaterColor4]\nred = 12\ngreen = 34\nblue = 142\ntimeOfDay = 15";
+        assert_eq!(
+            noon_water_color(source)?,
+            [12u8, 34, 142].map(|channel| f32::from(channel) / 255.)
+        );
+        assert!(noon_water_color(&source.replacen("blue = 142", "blue = 141", 1)).is_err());
+        Ok(())
+    }
 
     const FOG: &str = "\u{feff}
 [FogDistance6] ; before noon

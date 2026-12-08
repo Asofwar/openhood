@@ -7,6 +7,7 @@ struct VertexOutput {
     @location(4) @interpolate(flat) billboard: vec2<f32>,
     @location(5) far_light_weight: f32,
     @location(6) terrain_fog: f32,
+    @location(7) terrain_water_depth: f32,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -29,6 +30,7 @@ fn transform_vertex(
         world,
         secondary_uv,
         billboard,
+        0.0,
         0.0,
         0.0,
     );

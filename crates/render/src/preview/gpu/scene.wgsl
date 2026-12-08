@@ -8,6 +8,8 @@ struct SceneLight {
     terrain_projection: mat4x4<f32>,
     terrain_fog_parameters: vec4<f32>,
     terrain_fog_color: vec4<f32>,
+    terrain_water_parameters: vec4<f32>,
+    terrain_water_color: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -87,9 +89,27 @@ fn terrain_fog_weight(eye_distance: f32) -> f32 {
     return pow(clamp((eye_distance - fog.x) / (fog.y - fog.x), 0.0, 1.0), fog.z);
 }
 
-fn encode_terrain_fog(lit: vec3<f32>, weight: f32) -> vec4<f32> {
+fn terrain_water_depth(world_y: f32) -> f32 {
+    let water = sunlight.terrain_water_parameters;
+    if water.w == 0.0 {
+        return 0.0;
+    }
+    // Retain the sign through interpolation so shorelines cross a triangle at sea level.
+    return (water.x - world_y) * water.y;
+}
+
+fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32) -> vec4<f32> {
+    let horizon = sunlight.terrain_fog_color.rgb;
+    if water_depth > 0.0 {
+        if sunlight.terrain_water_parameters.w < 0.0 {
+            return encode_lighting(lit);
+        }
+        let tint = mix(horizon, sunlight.terrain_water_color.rgb, clamp(water_depth, 0.0, 1.0));
+        let murk = clamp(water_depth * sunlight.terrain_water_parameters.z, 0.0, 1.0);
+        return encode_lighting(mix(lit, tint, mix(weight, 1.0, murk)));
+    }
     if weight > 0.0 {
-        return encode_lighting(mix(lit, sunlight.terrain_fog_color.rgb, weight));
+        return encode_lighting(mix(lit, horizon, weight));
     }
     return encode_lighting(lit);
 }
@@ -101,6 +121,7 @@ fn terrain_fog_vertex(
 ) -> VertexOutput {
     var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
     output.terrain_fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, output.world));
+    output.terrain_water_depth = terrain_water_depth(output.world.y);
     return output;
 }
 
@@ -110,7 +131,7 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
         input, sample_diffuse(input), front, sunlight.toward_light.xyz,
         light_visibility(input.world), 1.0, vec3(0.0),
     );
-    return encode_terrain_fog(lit, input.terrain_fog);
+    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth);
 }
 
 @group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
@@ -151,6 +172,7 @@ fn terrain_vertex(
     let eye_distance = distance(sunlight.camera_eye.xyz, output.world);
     output.far_light_weight = world_paint.light_params.x - eye_distance;
     output.terrain_fog = terrain_fog_weight(eye_distance);
+    output.terrain_water_depth = terrain_water_depth(output.world.y);
     return output;
 }
 
@@ -265,7 +287,7 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
         input, terrain.color, front, sunlight.toward_light.xyz,
         visibility, 1.0, terrain.direct_subtraction,
     );
-    return encode_terrain_fog(lit, input.terrain_fog);
+    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth);
 }
 
 @fragment

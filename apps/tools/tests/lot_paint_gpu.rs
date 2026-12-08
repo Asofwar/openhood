@@ -55,7 +55,8 @@ fn terrain_fog_blends_vertex_weights_after_paint_and_before_gamma() -> anyhow::R
     preview.set_world_terrain_paint(gpu, &mut mesh, &[], [0; 2], &world, budget)?;
 
     let view = || CameraView::look_at([2., 6., 2.], [2., 0., 2.], 1., [0.1, 100.]);
-    let fogged = view()?.with_terrain_fog(TerrainFog::new([0., 10., 2.], [1., 0., 0.])?);
+    let fog = TerrainFog::new([0., 10., 2.], [1., 0., 0.])?;
+    let fogged = view()?.with_terrain_fog(fog);
     let render = |mesh: &GpuMesh, camera: &CameraView| -> anyhow::Result<[u8; 4]> {
         renderer.draw(
             gpu,
@@ -89,6 +90,24 @@ fn terrain_fog_blends_vertex_weights_after_paint_and_before_gamma() -> anyhow::R
         render(&mesh, &fogged)?,
         [encode(0.44), 0, encode(0.56), 255],
     );
+    // Signed depth 0.5 blends the two fog colors equally and adds 0.02 of the remaining opacity.
+    let submerged = view()?.with_terrain_fog(fog.with_underwater(1., 0.5, 0.04, [0., 1., 0.])?);
+    check(
+        render(&mesh, &submerged)?,
+        [encode(0.2256), encode(0.2256), encode(0.5488), 255],
+    );
+    let no_water_tint = view()?.with_terrain_fog(fog.above_water_only(1.)?);
+    assert_eq!(render(&mesh, &no_water_tint)?, [0, 0, 255, 255]);
+    let above_shore = view()?.with_terrain_fog(fog.above_water_only(-1.)?);
+    assert_eq!(render(&mesh, &above_shore)?, render(&mesh, &fogged)?);
+
+    // The center ray hits the sloped surface at sea level. Clamping signed depth
+    // at the vertices would leave a visible underwater tint at that pixel.
+    let shore = TerrainGrid::new([1; 2], 4., &[-1., 1., -1., 1.])?.mesh(1)?;
+    let mut shore = preview.upload(&device, &shore, &fallback, &[Some(0)])?;
+    preview.set_world_terrain_paint(gpu, &mut shore, &[], [0; 2], &world, budget)?;
+    let waterline = view()?.with_terrain_fog(fog.with_underwater(0., 0.5, 0.04, [0., 1., 0.])?);
+    check(render(&shore, &waterline)?, render(&shore, &fogged)?);
     assert_eq!(render(&mesh, &view()?)?, [0, 0, 255, 255]);
 
     preview.set_world_terrain_paint(

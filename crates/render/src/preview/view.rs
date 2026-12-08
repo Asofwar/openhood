@@ -51,6 +51,7 @@ impl ViewFrustum {
 pub struct TerrainFog {
     parameters: [f32; 3],
     horizon: [f32; 3],
+    underwater: [[f32; 4]; 2],
 }
 
 impl TerrainFog {
@@ -70,13 +71,52 @@ impl TerrainFog {
         Ok(Self {
             parameters: [start, end, curve],
             horizon,
+            underwater: [[0.; 4]; 2],
         })
     }
 
-    pub(super) fn uniforms(self) -> [[f32; 4]; 2] {
+    /// Adds submerged-terrain fog below the given lot-local water surface height.
+    pub fn with_underwater(
+        mut self,
+        surface_y: f32,
+        depth_scale: f32,
+        murk_scale: f32,
+        tint: [f32; 3],
+    ) -> Result<Self> {
+        ensure!(
+            surface_y.is_finite()
+                && depth_scale.is_finite()
+                && murk_scale.is_finite()
+                && depth_scale >= 0.
+                && murk_scale >= 0.,
+            "invalid underwater terrain fog surface or scale"
+        );
+        ensure!(
+            tint.iter().all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid underwater terrain fog tint"
+        );
+        let [r, g, b] = tint;
+        self.underwater = [[surface_y, depth_scale, murk_scale, 1.], [r, g, b, 0.]];
+        Ok(self)
+    }
+
+    /// Keeps the air fog above a known water surface when the water tint is unavailable.
+    pub fn above_water_only(mut self, surface_y: f32) -> Result<Self> {
+        ensure!(surface_y.is_finite(), "invalid terrain fog water surface");
+        self.underwater = [[surface_y, 1., 0., -1.], [0.; 4]];
+        Ok(self)
+    }
+
+    pub(super) fn uniforms(self) -> [[f32; 4]; 4] {
         let [start, end, curve] = self.parameters;
         let [r, g, b] = self.horizon;
-        [[start, end, curve, 1.], [r, g, b, 0.]]
+        let [water_parameters, water_color] = self.underwater;
+        [
+            [start, end, curve, 1.],
+            [r, g, b, 0.],
+            water_parameters,
+            water_color,
+        ]
     }
 }
 
@@ -364,7 +404,44 @@ mod tests {
         let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 100.])?;
         assert_eq!(camera.terrain_fog(), None);
         assert_eq!(camera.with_terrain_fog(fog).terrain_fog(), Some(fog));
-        assert_eq!(fog.uniforms(), [[0., 200., 1.25, 1.], [0.5, 0., 1., 0.]]);
+        assert_eq!(
+            fog.uniforms(),
+            [[0., 200., 1.25, 1.], [0.5, 0., 1., 0.], [0.; 4], [0.; 4]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn underwater_fog_accepts_local_height_and_can_be_replaced_by_ordinary_fog() -> Result<()> {
+        let fog = TerrainFog::new([0., 200., 1.25], [0.5, 0., 1.])?;
+        let tint = [0.25, 1., 0.];
+        for [surface, depth, murk] in [
+            [f32::NAN, 0.25, 0.],
+            [-2., f32::INFINITY, 0.],
+            [-2., -0.25, 0.],
+            [-2., 0.25, -1.],
+        ] {
+            assert!(fog.with_underwater(surface, depth, murk, tint).is_err());
+        }
+        assert!(fog.with_underwater(-2., 0.25, 0., [1.1, 1., 0.]).is_err());
+        assert!(fog
+            .with_underwater(-2., 0.25, 0., [f32::NAN, 1., 0.])
+            .is_err());
+
+        let submerged = fog.with_underwater(-2., 0.25, 0., tint)?;
+        assert_eq!(
+            submerged.uniforms(),
+            [
+                [0., 200., 1.25, 1.],
+                [0.5, 0., 1., 0.],
+                [-2., 0.25, 0., 1.],
+                [0.25, 1., 0., 0.],
+            ]
+        );
+        let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 100.])?;
+        let camera = camera.with_terrain_fog(submerged);
+        assert_eq!(camera.terrain_fog(), Some(submerged));
+        assert_eq!(camera.with_terrain_fog(fog).terrain_fog(), Some(fog));
         Ok(())
     }
 

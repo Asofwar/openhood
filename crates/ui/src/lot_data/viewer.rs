@@ -97,6 +97,27 @@ pub struct LotCamera {
 struct ClearNoonFog {
     authored: [f32; 3],
     horizon: [f32; 3],
+    sea_surface_y: f32,
+    water_color: Option<[f32; 3]>,
+}
+
+impl ClearNoonFog {
+    fn at_focus(self, profile: InstalledCameraProfile, focus_distance: f32) -> Result<TerrainFog> {
+        let parameters = profile
+            .fog_parameters(self.authored, focus_distance)
+            .context("DrawDistance fog properties are unavailable")?;
+        let fog = TerrainFog::new(parameters, self.horizon)?;
+        if let Some(water_color) = self.water_color {
+            // The ordinary camera uses the effective fog end to tint the water and scale depth.
+            let tint_weight = ((parameters[1] - 100.) / 2_000.).clamp(0., 1.);
+            let tint = Vec3::from_array(self.horizon)
+                .lerp(Vec3::from_array(water_color), tint_weight)
+                .to_array();
+            fog.with_underwater(self.sea_surface_y, 5. * tint_weight, 0.04, tint)
+        } else {
+            fog.above_water_only(self.sea_surface_y)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,11 +190,11 @@ impl LotCamera {
                     }),
                     45_f32.to_radians(),
                 )?;
-                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
-                    let parameters = profile
-                        .fog_parameters(fog.authored, self.focus_distance)
-                        .context("invalid clear-noon terrain fog at this focus distance")?;
-                    Ok(view.with_terrain_fog(TerrainFog::new(parameters, fog.horizon)?))
+                if let Some((profile, fog)) = profile
+                    .zip(self.clear_noon_fog)
+                    .filter(|(_, fog)| self.eye.y >= fog.sea_surface_y)
+                {
+                    Ok(view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?))
                 } else {
                     Ok(view)
                 }
@@ -232,7 +253,7 @@ pub struct OpenLot {
     pub start: LotCamera,
     pub is_demo: bool,
     world_source: Option<PathBuf>,
-    terrain_world_min_y: Option<f32>,
+    terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
@@ -248,6 +269,11 @@ pub struct OpenLot {
     expected_missing: Option<u32>,
     visible_parts: Vec<usize>,
     visible_levels: Vec<u32>,
+}
+
+struct TerrainElevation {
+    origin_y: f32,
+    minimum_world_y: f32,
 }
 
 /// Loads an installed world lot, an authored file or the built-in courtyard.
@@ -500,13 +526,17 @@ fn prepare_open_lot(
             &vec![Some(0); terrain.mesh.parts.len()],
         )
     };
-    let terrain_world_min_y = world_origin_y.and_then(|origin_y| {
+    let terrain_elevation = world_origin_y.and_then(|origin_y| {
         terrain
             .mesh
             .vertices
             .iter()
             .map(|vertex| origin_y + vertex.position[1])
             .min_by(f32::total_cmp)
+            .map(|minimum_world_y| TerrainElevation {
+                origin_y,
+                minimum_world_y,
+            })
     });
     let mut world_terrain_selection = None;
     let live_terrain = world_color.as_ref().and_then(|base| {
@@ -782,7 +812,7 @@ fn prepare_open_lot(
         });
     Ok(OpenLot {
         world_source: None,
-        terrain_world_min_y,
+        terrain_elevation,
         title,
         levels,
         start,
@@ -916,19 +946,30 @@ impl OpenLot {
             let LotProjection::Installed(Some(profile)) = self.start.projection else {
                 anyhow::bail!("DrawDistance profile is unavailable");
             };
-            let minimum_height = self
-                .terrain_world_min_y
+            let elevation = self
+                .terrain_elevation
+                .as_ref()
                 .context("world-space terrain heights are unavailable")?;
-            ensure!(
-                minimum_height >= installed::sea_level(&package)?,
-                "terrain crosses the sea level"
-            );
+            let sea_level = installed::sea_level(&package)?;
             let (authored, horizon) = installed::daylight::clear_noon_fog(&root)?;
-            let parameters = profile
-                .fog_parameters(authored, self.start.focus_distance)
-                .context("DrawDistance fog properties are unavailable")?;
-            TerrainFog::new(parameters, horizon)?;
-            Ok(ClearNoonFog { authored, horizon })
+            let water_color = match installed::daylight::clear_noon_water_color(&root) {
+                Ok(color) => Some(color),
+                Err(error) => {
+                    if elevation.minimum_world_y < sea_level {
+                        self.structure_issues
+                            .push(format!("Clear-noon submerged terrain fog: {error:#}"));
+                    }
+                    None
+                }
+            };
+            let fog = ClearNoonFog {
+                authored,
+                horizon,
+                sea_surface_y: sea_level - elevation.origin_y,
+                water_color,
+            };
+            fog.at_focus(profile, self.start.focus_distance)?;
+            Ok(fog)
         })();
         self.start.clear_noon_fog = match fog {
             Ok(fog) => Some(fog),

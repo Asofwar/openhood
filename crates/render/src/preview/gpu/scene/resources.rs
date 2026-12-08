@@ -15,6 +15,8 @@ pub(super) struct LightParameters {
     pub terrain_projection: [[f32; 4]; 4],
     pub terrain_fog_parameters: [f32; 4],
     pub terrain_fog_color: [f32; 4],
+    pub terrain_water_parameters: [f32; 4],
+    pub terrain_water_color: [f32; 4],
 }
 
 pub(super) struct ShadowView {

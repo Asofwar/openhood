@@ -248,6 +248,8 @@ impl SceneRenderer {
             terrain_projection: [[0.; 4]; 4],
             terrain_fog_parameters: [0.; 4],
             terrain_fog_color: [0.; 4],
+            terrain_water_parameters: [0.; 4],
+            terrain_water_color: [0.; 4],
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,
