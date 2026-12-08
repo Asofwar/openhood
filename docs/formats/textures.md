@@ -1,4 +1,4 @@
-# Текстуры DDS
+# Текстуры DDS и проверка RLE
 
 Ресурсы `_IMG` (`0x00B2D882`) и `_ADS` (`0x8FFB80F6`) содержат DDS. Заголовок DDS занимает 128 байт вместе с сигнатурой. Числовые поля little-endian.
 
@@ -28,19 +28,32 @@ DXT1 (BC1) занимает 8 байт на блок 4×4. DXT3 (BC2) и DXT5 (B
 
 Из 55 638 ресурсов указанных типов 55 486 разобраны как DDS, ещё 152 содержат только один нулевой байт и распознаются как заглушки. Объёмные DDS и заголовки DX10 пока не поддерживаются, в проверенных ресурсах эти варианты не встретились.
 
-Применяемый в ПК-версии игры вариант RLE не подтверждён публичным описанием или проверенными контейнерами. Опубликованные RLE2 и RLES относятся к другой версии игры. Пункт RLE остаётся открытым до появления источника и проверяемого образца формата.
+Публичные материалы по CAS этой версии игры описывают DDS с DXT1, DXT3 и DXT5. [Mod The Sims — сжатие DDS для частей CAS](https://modthesims.info/wiki.php?title=Sims_3%3ADXT_Compression_Types)
+
+Отдельный тест прошёл по уникальным ссылкам на цветовые карты и карты блеска из победивших CASP, включая ссылки внутри вложенных и внешних TXTC. Разобраны 9 225 доступных рецептов. Верхний mip всех 10 436 найденных текстур `_IMG` декодирован в RGBA8. В пакетах VFS отсутствовали 608 ключей `_IMG`, 555 ключей TXTC и один ключ композитора ткани TXTF. Доля 10 436 из 10 436 относится к присутствующим изображениям на этом пути. Композиция материалов здесь не проверялась. [Mod The Sims — поля CASP](https://modthesims.info/wiki.php?title=Sims_3%3A0x034AEECB) · [Типы ресурсов](https://modthesims.info/wiki.php?title=Sims_3%3APackedFileTypes)
 
 ## Проверка кандидатов RLE
 
 Публичные списки расходятся по типу `0x2F7D0002`. В таблице Mod The Sims он помечен как UI Image (TGA), а список обработчиков s3pi указывает JPEG. Список Gibbed выделяет TGA под `0x2F7D0006`. [Mod The Sims Wiki — типы ресурсов](https://direct.modthesims.info/wiki.php?title=Sims_3%3APackedFileTypes) · [Список обработчиков s3pi](https://github.com/marcos4503/sims3-package-interface/blob/main/S3PI-Library-DLLs-Source/s3pi%20Wrappers/ImageResource/ImageResources.txt) · [Таблица Gibbed.Sims3](https://github.com/gibbed/Gibbed.Sims3/blob/master/bin/lists/types.xml)
 
-В 1 000 611 записях локальной установки ни один ресурс не имел типов `0x2F7D0002`, `0x2F7D0006`, `0x3453CF95` или `0xBA856C78`. Сигнатуры RLE2/RLES в первых двух 4-байтовых полях и футер TGA v2 также не встретились. У `0x2F7D0004` найдено 16 815 PNG и 3 961 заглушка. [Mod The Sims Wiki — таблица типов The Sims 4](https://db.modthesims.info/wiki.php?title=Sims_4%3APackedFileTypes)
+RLE2 (`0x3453CF95`) и RLES (`0xBA856C78`) документированы для The Sims 4. У обоих описанный заголовок начинается с `DXT5`, по смещению 4 расположен четырёхбайтовый тег варианта. В RLE2 предварительно описана таблица смещений потоков каждого mip-уровня. Семантика всех полей RLES и его отличия от RLE2 в этой работе не проверялись. [Структура RLE2](https://db.modthesims.info/wiki.php?title=Sims_4:0x3453CF95) · [Структура RLES](https://direct.modthesims.info/wiki.php?title=Sims_4%3A0xBA856C78)
 
-Дополнительно проверены ранние TGA без футера. Для типов RLE 9–11 проверка учитывает заголовок, смещения данных и полное покрытие изображения RLE-пакетами до последнего байта. Сканирование тех же 1 000 611 записей не нашло кандидатов. Результат относится к указанным признакам и одной установке. Для других контейнеров и вариантов с дополнительными данными понадобится проверяемый образец. [Спецификация Truevision TGA](https://raw.githubusercontent.com/DEAKSoftware/Truevision-TGA/master/truevision-tga.pdf)
+Проверки из [PR #13](https://github.com/Asofwar/openhood/pull/13) и [PR #22](https://github.com/Asofwar/openhood/pull/22) повторены на Steam-установке 1.67.2.024037. Прочитаны все 1 000 611 записей во всех пакетах, обнаруженных `GameInstall`, включая записи, перекрытые другими пакетами.
+
+| Признак | Найдено |
+| --- | ---: |
+| Типы `0x3453CF95` и `0xBA856C78` | 0 |
+| Теги `RLE2` и `RLES` по смещению 0 или 4 | 0 |
+| Типы `0x2F7D0002` и `0x2F7D0006` и футер TGA v2 | 0 |
+| TGA типов 9–11 без футера с полным покрытием RLE-пакетами | 0 |
+| `0x2F7D0004`, PNG | 16 815 |
+| `0x2F7D0004`, заглушки | 3 961 |
+
+Ранние TGA проверялись по заголовку, расположению палитры и полному покрытию изображения пакетами до конца записи. Результат относится к указанным признакам и проверенной установке. Ветвь задачи `03-rle-textures` закрыта по результату проверки отсутствия RLE2/RLES. [Спецификация Truevision TGA](https://raw.githubusercontent.com/DEAKSoftware/Truevision-TGA/master/truevision-tga.pdf)
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo test --release --locked -p oh-tools --test installed_textures installed_packages_probe_rle_texture_candidates -- --ignored --nocapture
+rtk proxy cargo test --release --locked -p oh-tools --test installed_textures -- --ignored --nocapture
 ```
 
 ## Источники
