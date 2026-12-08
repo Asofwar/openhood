@@ -54,10 +54,39 @@ struct Args {
     /// Print the authored Courtyard route without opening a window.
     #[arg(long, requires = "lot")]
     trace_route: bool,
+    /// Print Courtyard's fixed-tick needs decisions and results without opening a window.
+    #[arg(long, requires = "lot", conflicts_with = "trace_route")]
+    trace_needs: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_needs {
+        use oh_tools::lot_data::demo::{self as courtyard, actions};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(courtyard::PRESET),
+            "the needs trace requires demo:courtyard"
+        );
+        let lot = courtyard::courtyard();
+        let nav = courtyard::courtyard_navigation(&lot)?;
+        let mut scene = actions::scene(&lot, &nav)?;
+        scene.configure_needs(actions::ACTOR, actions::needs_profile()?, true)?;
+        for _ in 0..1_200 {
+            scene.tick(&nav, oh_script::evaluate)?;
+            scene.take_events();
+            for event in scene.take_need_events() {
+                println!(
+                    "tick={:04} actor={} energy_milli={} engagement_milli={} {:?}",
+                    event.tick,
+                    event.actor,
+                    event.values.energy_milli,
+                    event.values.engagement_milli,
+                    event.kind
+                );
+            }
+        }
+        return Ok(());
+    }
     if args.trace_route {
         use oh_tools::lot_data::demo as courtyard;
         anyhow::ensure!(

@@ -16,6 +16,7 @@ use oh_sim::{
     interactions::{Event, EventKind, InteractionScene, Outcome, Phase},
     locomotion::{WalkState, Walker},
     navigation::Navigation,
+    needs::{Decision, Need, NeedEventKind},
 };
 use oh_tools::lot_data::{
     demo,
@@ -71,6 +72,7 @@ pub(super) struct LotApp {
     target: Option<(RenderTarget, egui::TextureId)>,
     walker: Option<WalkDemo>,
     follow_walker: bool,
+    autonomy: bool,
 }
 
 struct WalkDemo {
@@ -81,6 +83,7 @@ struct WalkDemo {
     palette: Vec<Mat4>,
     last_frame: f64,
     last_result: Option<Event>,
+    decision: Option<Decision>,
 }
 
 impl WalkDemo {
@@ -89,10 +92,12 @@ impl WalkDemo {
         gpu: (&wgpu::Device, &wgpu::Queue),
         preview: &PreviewRenderer,
         now: f64,
+        autonomous: bool,
     ) -> Result<Self> {
         let courtyard = demo::courtyard();
         let nav = demo::courtyard_navigation(&courtyard)?;
-        let scene = actions::scene(&courtyard, &nav)?;
+        let mut scene = actions::scene(&courtyard, &nav)?;
+        scene.configure_needs(ACTOR, actions::needs_profile()?, autonomous)?;
         let rig = scene
             .walker(ACTOR)
             .context("Courtyard actor is missing")?
@@ -106,6 +111,7 @@ impl WalkDemo {
             palette: Vec::new(),
             last_frame: now,
             last_result: None,
+            decision: None,
         };
         demo.update(gpu, now)?;
         lot.set_character(mesh);
@@ -127,6 +133,11 @@ impl WalkDemo {
         self.last_frame = now;
         self.scene
             .advance(&self.nav, elapsed, oh_script::evaluate)?;
+        for event in self.scene.take_need_events() {
+            if let NeedEventKind::Decision(decision) = event.kind {
+                self.decision = Some(decision);
+            }
+        }
         for event in self.scene.take_events() {
             if matches!(event.kind, EventKind::Finished(_)) {
                 self.last_result = Some(event);
@@ -206,6 +217,7 @@ impl LotApp {
             target: None,
             walker: None,
             follow_walker: true,
+            autonomy: false,
         };
         app.request();
         Ok(app)
@@ -235,6 +247,7 @@ impl LotApp {
             match result {
                 Ok(lot) => {
                     self.walker = None;
+                    self.autonomy = false;
                     self.camera = Some(lot.start);
                     self.loaded = Some(lot);
                     self.frame_status = LotFrameStatus::default();
@@ -396,21 +409,31 @@ impl LotApp {
                 )
             })
             .inner;
-        if (replay || action.is_some()) && self.walker.is_none() {
+        let autonomy_changed = ui.checkbox(&mut self.autonomy, "Autonomy").changed();
+        if (replay || action.is_some() || self.autonomy) && self.walker.is_none() {
             if let Some(lot) = &mut self.loaded {
-                match WalkDemo::new(lot, (&self.gpu.device, &self.gpu.queue), &self.preview, now) {
+                match WalkDemo::new(
+                    lot,
+                    (&self.gpu.device, &self.gpu.queue),
+                    &self.preview,
+                    now,
+                    self.autonomy,
+                ) {
                     Ok(walk) => self.walker = Some(walk),
                     Err(error) => self.open_error = Some(format!("{error:#}")),
                 }
             }
         }
         if let Some(walk) = &mut self.walker {
+            if autonomy_changed {
+                if let Err(error) = walk.scene.set_autonomy(ACTOR, self.autonomy) {
+                    self.open_error = Some(format!("{error:#}"));
+                }
+                walk.decision = None;
+            }
             let result = if replay {
                 walk.replay(now)
             } else if let Some((action, target)) = action {
-                if !walk.scene.needs_ticks() {
-                    walk.last_frame = now;
-                }
                 walk.last_result = None;
                 walk.scene.enqueue(ACTOR, action, target).map(|_| ())
             } else {
@@ -449,11 +472,7 @@ impl LotApp {
                 ..
             }) = &walk.last_result
             {
-                let name = if *action == REST.0 {
-                    "Rest on bench"
-                } else {
-                    "Water plants"
-                };
+                let name = action_name(*action);
                 let result = match outcome {
                     Outcome::Completed => "completed",
                     Outcome::Cancelled => "cancelled",
@@ -464,11 +483,20 @@ impl LotApp {
                     ui.label(detail);
                 }
             }
+            if let Some(values) = walk.scene.need_values(ACTOR) {
+                ui.label(format!(
+                    "Energy {:.1} · Engagement {:.1}",
+                    f64::from(values.energy_milli) / 1000.,
+                    f64::from(values.engagement_milli) / 1000.
+                ));
+            }
             ui.label(format!(
-                "Energy {} · Plant care {}",
-                walk.scene.energy(ACTOR).unwrap_or_default(),
+                "Plant care {}",
                 walk.scene.care(WATER.1).unwrap_or_default()
             ));
+            if let Some(decision) = walk.decision {
+                ui.label(decision_label(decision));
+            }
         }
     }
 
@@ -496,6 +524,8 @@ impl LotApp {
                 Ok(position) => {
                     if walk.scene.needs_ticks() {
                         ui.ctx().request_repaint();
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
                     }
                     if let Some(actor) = walk.scene.walker(ACTOR).filter(|_| self.follow_walker) {
                         *camera = LotCamera::facing(
@@ -569,6 +599,44 @@ impl eframe::App for LotApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui));
+    }
+}
+
+fn action_name(action: u32) -> &'static str {
+    if action == REST.0 {
+        "Rest on bench"
+    } else {
+        "Water plants"
+    }
+}
+
+fn decision_label(decision: Decision) -> String {
+    match decision {
+        Decision::Selected(choice) => {
+            let need = match choice.need {
+                Need::Energy => "Low energy",
+                Need::Engagement => "Low engagement",
+            };
+            format!(
+                "{need} · {} ({:.1} m)",
+                action_name(choice.action),
+                f64::from(choice.distance_mm) / 1000.
+            )
+        }
+        Decision::Satisfied => "Needs satisfied".into(),
+        Decision::Unavailable(counts) => {
+            let reasons: Vec<_> = [
+                (counts.missing > 0, "missing"),
+                (counts.busy > 0, "busy"),
+                (counts.unreachable > 0, "unreachable"),
+                (counts.too_far > 0, "too far"),
+            ]
+            .into_iter()
+            .filter_map(|(present, label)| present.then_some(label))
+            .collect();
+            format!("Waiting · {}", reasons.join(", "))
+        }
+        Decision::Player { action, .. } => format!("Player command · {}", action_name(action)),
     }
 }
 

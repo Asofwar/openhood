@@ -8,3 +8,5 @@ pub mod interactions;
 pub mod locomotion;
 /// Route finding over authored lot geometry.
 pub mod navigation;
+/// Deterministic needs and scored action selection.
+pub mod needs;
