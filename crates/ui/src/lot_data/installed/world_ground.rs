@@ -1,18 +1,30 @@
 //! Installed world paint sampled on its native metre grid around a lot.
 
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
 use anyhow::{ensure, Context, Result};
-use glam::{UVec2, Vec2, Vec3};
+use glam::{UVec2, Vec2, Vec3, Vec4};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, lot::world_ground, types};
+use oh_formats::{lot, lot::world_ground, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 
-use crate::viewer_data::{read_texture, TextureOptions};
+use crate::viewer_data::{decode_image, read_texture, TextureOptions};
 
 const CHUNK: u32 = 256;
+const SUNSET_VALLEY_TILE_SCALE: f32 = 8.;
+const TERRAIN_DETAIL: Tgi = Tgi {
+    type_id: types::DDS,
+    group: 0,
+    instance: 0xe65d_a8a3_892f_387c,
+};
 
 /// World paint and the lot frame needed to place its native masks.
 pub struct WorldGround {
+    world: PathBuf,
     /// World X/Z of lot corner (0, 0).
     pub lot_origin: [f32; 2],
     /// World X/Z vectors for one metre along the lot's X and Z axes.
@@ -34,7 +46,11 @@ pub struct GroundLayer {
     pub coverage: Vec<u8>,
 }
 
-pub(super) fn read(package: &Package, lot: &lot::Description<'_>) -> Result<WorldGround> {
+pub(super) fn read(
+    package: &Package,
+    lot: &lot::Description<'_>,
+    world: &Path,
+) -> Result<WorldGround> {
     let table_data = super::resource(package, key(world_ground::TEXTURES))?;
     let table = world_ground::parse_layer_table(&table_data)?;
     let blend_data = super::resource(package, key(types::WORLD_TERRAIN_PAINT))?;
@@ -86,6 +102,7 @@ pub(super) fn read(package: &Package, lot: &lot::Description<'_>) -> Result<Worl
         }
     }
     Ok(WorldGround {
+        world: world.to_path_buf(),
         lot_origin: origin.to_array(),
         lot_axes: [x_axis.to_array(), z_axis.to_array()],
         mask_origin: start.to_array(),
@@ -102,9 +119,259 @@ fn key(type_id: u32) -> Tgi {
     }
 }
 
+/// Projects the installed close-range, neutral-weather diffuse terrain into lot UV space.
+///
+/// Unsupported world settings or resources return an error so callers can use `baked_color`.
+pub fn close_color(
+    vfs: &Vfs,
+    ground: &WorldGround,
+    lot_size: [u32; 2],
+    output_size: [u32; 2],
+) -> Result<PreparedTexture> {
+    ensure!(
+        output_size
+            .into_iter()
+            .all(|side| (1..=4096).contains(&side)),
+        "invalid world terrain color output dimensions"
+    );
+    let world = &ground.world;
+    ensure_sunset_valley_settings(world)?;
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let bytes = super::resource(&package, key(world_ground::TEXTURES))?;
+    let (table, records) = world_ground::parse_chunk_table(&bytes)?;
+    ensure!(
+        table.size == [2048; 2],
+        "unsupported Sunset Valley terrain dimensions"
+    );
+
+    let start = UVec2::from_array(ground.mask_origin);
+    let size = UVec2::from_array(ground.mask_size);
+    let world_size = UVec2::from_array(table.size);
+    ensure!(
+        start.cmplt(world_size).all()
+            && size.cmpgt(UVec2::ZERO).all()
+            && size.cmple(world_size - start).all(),
+        "invalid world terrain footprint"
+    );
+    let end = start + size - UVec2::ONE;
+    let mut chunks = BTreeMap::new();
+    let mut images = BTreeMap::new();
+    for z in start.y / CHUNK..=end.y / CHUNK {
+        for x in start.x / CHUNK..=end.x / CHUNK {
+            let chunk_origin = [x * CHUNK, z * CHUNK];
+            let mut matches = records.iter().filter(|chunk| chunk.origin == chunk_origin);
+            let record = matches.next().context("world terrain chunk missing")?;
+            ensure!(
+                matches.next().is_none()
+                    && record.size == [CHUNK; 2]
+                    && record.layers.first() == Some(&0)
+                    && record.layers.len() <= 8,
+                "unsupported world terrain chunk bounds or paint order"
+            );
+            let masks = record
+                .layers
+                .chunks(4)
+                .enumerate()
+                .map(|(index, layers)| read_mask(&package, x, z, index, layers.len()))
+                .collect::<Result<_>>()?;
+            for &ordinal in record.layers {
+                if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
+                    let image = read_texture(
+                        vfs,
+                        table.textures[usize::from(ordinal)],
+                        TextureOptions {
+                            bc: false,
+                            max_dimension: 2048,
+                        },
+                    )?;
+                    ensure!(
+                        image.layout == PixelLayout::Rgba8,
+                        "unsupported world terrain diffuse format"
+                    );
+                    entry.insert(image);
+                }
+            }
+            chunks.insert(
+                (x, z),
+                CloseChunk {
+                    layers: record.layers,
+                    masks,
+                },
+            );
+        }
+    }
+    let detail = read_detail(vfs)?;
+    let origin = Vec2::from_array(ground.lot_origin);
+    let [width, height] = output_size;
+    let x_step = Vec2::from_array(ground.lot_axes[0]) * (lot_size[0] as f32 / width as f32);
+    let z_step = Vec2::from_array(ground.lot_axes[1]) * (lot_size[1] as f32 / height as f32);
+    let linear = std::array::from_fn(|i| srgb_to_linear(i as u8));
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for z in 0..height {
+        for x in 0..width {
+            let at = origin + (x as f32 + 0.5) * x_step + (z as f32 + 0.5) * z_step;
+            let tile = at.as_uvec2() / CHUNK;
+            let chunk = chunks
+                .get(&(tile.x, tile.y))
+                .context("world terrain sample outside supported chunks")?;
+            let local = at - (tile * CHUNK).as_vec2();
+            let uv = at / SUNSET_VALLEY_TILE_SCALE;
+            let mut color = Vec3::ZERO;
+            for (index, ordinal) in chunk.layers.iter().enumerate() {
+                let mask = chunk.masks[index / 4].sample(local, index % 4);
+                if mask <= -1. {
+                    continue;
+                }
+                let diffuse = sample_diffuse(&images[ordinal], uv, &linear);
+                let alpha = (4. * (diffuse.w + mask)).clamp(0., 1.);
+                color = color.lerp(diffuse.truncate(), alpha);
+            }
+            data.extend((color * detail).to_array().map(linear_to_srgb));
+            data.push(255);
+        }
+    }
+    Ok(PreparedTexture {
+        size: output_size,
+        row_pitch: width * 4,
+        layout: PixelLayout::Rgba8,
+        data,
+    })
+}
+
+struct CloseChunk<'a> {
+    layers: &'a [u8],
+    masks: Vec<PackedMask>,
+}
+
+struct PackedMask {
+    data: Vec<u8>,
+    pitch: usize,
+    channels: usize,
+}
+
+impl PackedMask {
+    fn sample(&self, local: Vec2, channel: usize) -> f32 {
+        let last = Vec2::splat((CHUNK - 1) as f32);
+        let p = (local - Vec2::splat(0.5)).clamp(Vec2::ZERO, last);
+        let lo = p.as_uvec2();
+        let hi = (lo + UVec2::ONE).min(last.as_uvec2());
+        let f = p - lo.as_vec2();
+        let component = |x: u32, z: u32| {
+            let byte = self.data[z as usize * self.pitch + x as usize * self.channels + channel];
+            (f32::from(byte as i8) / 127.).max(-1.)
+        };
+        let north = component(lo.x, lo.y) * (1. - f.x) + component(hi.x, lo.y) * f.x;
+        let south = component(lo.x, hi.y) * (1. - f.x) + component(hi.x, hi.y) * f.x;
+        north * (1. - f.y) + south * f.y
+    }
+}
+
+fn ensure_sunset_valley_settings(path: &Path) -> Result<()> {
+    let matches = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Sunset Valley.world"));
+    ensure!(
+        matches,
+        "default terrain tile scale is only verified for Sunset Valley"
+    );
+    // Native TerrainTileScale comes from the optional per-world INI, with a default of 8.
+    match path.with_extension("ini").try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => anyhow::bail!("world INI may set a different terrain tile scale"),
+        Err(error) => Err(error).context("check world terrain INI"),
+    }
+}
+
+fn read_mask(
+    package: &Package,
+    x: u32,
+    z: u32,
+    index: usize,
+    required: usize,
+) -> Result<PackedMask> {
+    let key = Tgi {
+        type_id: types::DDS,
+        group: 1,
+        instance: 0x0010_0000_0000_0000
+            | ((index as u64) << 32)
+            | (u64::from(z) << 24)
+            | (u64::from(x) << 8),
+    };
+    let bytes = super::resource(package, key)?;
+    let texture = texture::parse(&bytes)
+        .with_context(|| format!("decode world terrain blend texture {key}"))?;
+    let channels = match texture.format() {
+        texture::Format::Q8W8V8U8 => 4,
+        texture::Format::V8U8 => 2,
+        _ => anyhow::bail!("unsupported world terrain blend texture format: {key}"),
+    };
+    ensure!(
+        channels >= required && texture.face_count() == 1,
+        "unsupported world terrain blend texture channels: {key}"
+    );
+    let mip = &texture.mips()[0];
+    ensure!(
+        mip.dimensions() == (CHUNK, CHUNK) && texture.mips().len() == 1,
+        "unsupported world terrain blend texture dimensions: {key}"
+    );
+    Ok(PackedMask {
+        data: mip.data().to_vec(),
+        pitch: mip.row_pitch(),
+        channels,
+    })
+}
+
+fn read_detail(vfs: &Vfs) -> Result<f32> {
+    let resource = vfs.get(&TERRAIN_DETAIL).context("missing terrain_detail")?;
+    let bytes = vfs.read(&resource)?;
+    let detail = texture::parse(&bytes)?;
+    ensure!(
+        detail.format() == texture::Format::L8
+            && detail.face_count() == 1
+            && detail
+                .mips()
+                .iter()
+                .all(|mip| mip.data().iter().all(|&value| value == 128)),
+        "only the uniform terrain_detail resource is supported"
+    );
+    Ok(2. * 128. / 255.)
+}
+
+fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec4 {
+    let axis = |t: f32, size: u32| {
+        let p = t.rem_euclid(1.) * size as f32 - 0.5;
+        let low = p.floor();
+        let i = (low as i32).rem_euclid(size as i32) as usize;
+        (i, (i + 1) % size as usize, p - low)
+    };
+    let (x0, x1, x) = axis(uv.x, image.size[0]);
+    let (z0, z1, z) = axis(uv.y, image.size[1]);
+    let at = |x, z| {
+        let p = z * image.row_pitch as usize + x * 4;
+        Vec4::new(
+            linear[image.data[p] as usize],
+            linear[image.data[p + 1] as usize],
+            linear[image.data[p + 2] as usize],
+            f32::from(image.data[p + 3]) / 255.,
+        )
+    };
+    at(x0, z0)
+        .lerp(at(x1, z0), x)
+        .lerp(at(x0, z1).lerp(at(x1, z1), x), z)
+}
+
+fn srgb_to_linear(byte: u8) -> f32 {
+    let s = f32::from(byte) / 255.;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Projects the world's installed distant diffuse map into the lot's local UV frame.
 pub fn baked_color(
-    vfs: &Vfs,
     ground: &WorldGround,
     lot_size: [u32; 2],
     output_size: [u32; 2],
@@ -120,21 +387,15 @@ pub fn baked_color(
     let end = start + size;
     let first_chunk = start / CHUNK;
     let last_chunk = (end - UVec2::ONE) / CHUNK;
-    let linear: [f32; 256] = std::array::from_fn(|i| {
-        let s = i as f32 / 255.;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    });
+    let package =
+        Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
+    let linear: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as u8));
     let mut colors = vec![Vec3::ZERO; (size.x * size.y) as usize];
     for chunk_z in first_chunk.y..=last_chunk.y {
         for chunk_x in first_chunk.x..=last_chunk.x {
             let key = baked_color_key(chunk_x, chunk_z);
-            let tile = read_texture(
-                vfs,
-                key,
+            let tile = decode_image(
+                &super::resource(&package, key)?,
                 TextureOptions {
                     bc: false,
                     max_dimension: CHUNK,
@@ -221,6 +482,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_terrain_uses_texel_centers_and_clamps_blends_at_chunk_edges() {
+        let image = PreparedTexture {
+            size: [2, 2],
+            row_pitch: 8,
+            layout: PixelLayout::Rgba8,
+            data: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        };
+        let linear = std::array::from_fn(|i| srgb_to_linear(i as u8));
+        let world_point = Vec2::new(1026., 774.);
+        let uv = world_point / SUNSET_VALLEY_TILE_SCALE;
+        let color = sample_diffuse(&image, uv, &linear);
+        assert_eq!(color, Vec4::new(0., 0., 1., 1.));
+        assert_eq!(
+            sample_diffuse(&image, uv + Vec2::new(1., 32.), &linear),
+            color
+        );
+        assert_eq!(
+            sample_diffuse(&image, Vec2::new(0., 0.25), &linear),
+            Vec4::new(0.5, 0.5, 0., 1.)
+        );
+
+        let mut mask = PackedMask {
+            data: vec![128; (CHUNK * CHUNK * 2) as usize],
+            pitch: CHUNK as usize * 2,
+            channels: 2,
+        };
+        mask.data[..4].copy_from_slice(&[127, 128, 0, 128]);
+        mask.data[(CHUNK as usize - 1) * 2] = 64;
+        assert!((mask.sample(Vec2::new(0.25, 0.5), 0) - 1.).abs() < 0.001);
+        assert!((mask.sample(Vec2::new(1., 0.5), 0) - 0.5).abs() < 0.001);
+        assert!((mask.sample(Vec2::new(255.75, 0.5), 0) - 64. / 127.).abs() < 0.001);
+        assert!((mask.sample(Vec2::new(1., 0.5), 1) + 1.).abs() < 0.001);
+    }
+
+    #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
     fn installed_color_crosses_the_world_chunk_boundary() -> Result<()> {
         let game = PathBuf::from(
@@ -237,7 +535,7 @@ mod tests {
             },
         )?;
         let descriptor = lot::parse_description(&descriptor)?;
-        let ground = read(&package, &descriptor)?;
+        let ground = read(&package, &descriptor, &path)?;
         assert_eq!(
             ground
                 .layers
@@ -248,9 +546,8 @@ mod tests {
         );
         assert!(ground.mask_origin[1] < 1024 && ground.mask_origin[1] + ground.mask_size[1] > 1024);
 
-        let vfs = Vfs::new(vec![Source::new(path, 0)])?;
         let size = [160, 240];
-        let output = baked_color(&vfs, &ground, descriptor.dimensions, size)?;
+        let output = baked_color(&ground, descriptor.dimensions, size)?;
         assert_eq!(output.size, size);
         assert_eq!(output.data.len(), (size[0] * size[1] * 4) as usize);
         let (pixels, _) = output.data.as_chunks::<4>();
@@ -259,6 +556,90 @@ mod tests {
             .iter()
             .any(|pixel| pixel[1] > pixel[0] && pixel[0] > pixel[2]));
         assert!(pixels.iter().any(|pixel| pixel != &pixels[0]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
+    fn installed_close_color_uses_the_original_packed_blends() -> Result<()> {
+        let game = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?,
+        );
+        let world = game.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let package = Package::open(&world)?;
+        let descriptor = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: 0x6c11_001b_a64b_daf0,
+            },
+        )?;
+        let description = lot::parse_description(&descriptor)?;
+        let ground = read(&package, &description, &world)?;
+        let packages = game.join("GameData/Shared/Packages");
+        let vfs = Vfs::new(vec![
+            Source::new(packages.join("FullBuild2.package"), 0),
+            Source::new(packages.join("DeltaBuild0.package"), 1),
+        ])?;
+        let table_bytes = super::super::resource(&package, key(world_ground::TEXTURES))?;
+        let (table, records) = world_ground::parse_chunk_table(&table_bytes)?;
+        assert_eq!(table.size, [2048; 2]);
+        assert_eq!(records.len(), 64);
+        let raw_bytes = super::super::resource(&package, key(types::WORLD_TERRAIN_PAINT))?;
+        let blend = world_ground::parse_blend_map(&raw_bytes)?;
+        for z_chunk in [3, 4] {
+            let origin = [1024, z_chunk * CHUNK];
+            let chunk = records
+                .iter()
+                .find(|chunk| chunk.origin == origin)
+                .context("missing target terrain chunk")?;
+            assert_eq!(chunk.size, [CHUNK, CHUNK]);
+            assert_eq!(chunk.layers, [0, 1, 2, 3, 9, 11]);
+            for (plane, ordinals) in chunk.layers.chunks(4).enumerate() {
+                let mask = read_mask(&package, 4, z_chunk, plane, ordinals.len())?;
+                for z in 0..CHUNK {
+                    for x in 0..CHUNK {
+                        let start = z as usize * mask.pitch + x as usize * mask.channels;
+                        for (channel, &ordinal) in ordinals.iter().enumerate() {
+                            let sample = blend
+                                .sample(usize::from(ordinal), [origin[0] + x, origin[1] + z])
+                                .context("missing source weight")?;
+                            assert_eq!(
+                                mask.data[start + channel],
+                                (128 + u16::from(sample) * 5 / 8) as u8
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mask = read_mask(&package, 4, 3, 0, 4)?;
+        let cell = UVec2::new(1114, 1023) - UVec2::from_array(ground.mask_origin);
+        let raw = ground
+            .layers
+            .iter()
+            .find(|layer| layer.ordinal == 1)
+            .context("missing grass layer")?
+            .coverage[(cell.y * ground.mask_size[0] + cell.x) as usize];
+        let packed = (128 + u16::from(raw) * 5 / 8) as u8;
+        let expected = (f32::from(packed as i8) / 127.).max(-1.);
+        assert!((mask.sample(Vec2::new(90.5, 255.5), 1) - expected).abs() < 0.001);
+
+        let size = [160, 240];
+        let close = close_color(&vfs, &ground, description.dimensions, size)?;
+        let baked = baked_color(&ground, description.dimensions, size)?;
+        assert_eq!(close.size, size);
+        let (pixels, _) = close.data.as_chunks::<4>();
+        assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+        assert!(pixels
+            .iter()
+            .any(|pixel| pixel[1] > pixel[0] && pixel[0] > pixel[2]));
+        assert_ne!(close.data, baked.data);
+        let mut wrong_world = ground;
+        wrong_world.world = world.with_file_name("Unselected World.world");
+        assert!(close_color(&vfs, &wrong_world, description.dimensions, size).is_err());
+        assert!(baked_color(&wrong_world, description.dimensions, size).is_err());
         Ok(())
     }
 }

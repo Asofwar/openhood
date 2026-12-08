@@ -5,7 +5,7 @@ use oh_dbpf::Tgi;
 use super::{finite_float, table, Error, KeyTable, Reader};
 use crate::{
     character_materials::{read_step, EmbeddedRecipe, Recipe, Step},
-    types,
+    speedtree, types,
 };
 
 /// A version-twenty placement container with an opaque record region.
@@ -47,10 +47,32 @@ pub struct ParentSlot {
     pub flags: [u8; 2],
 }
 
+/// Saved instances of one procedural plant definition in the lot.
+#[derive(Debug)]
+pub struct PlantGroup {
+    /// The source SpeedTree resource selected by the component's key ordinal.
+    pub model: Tgi,
+    /// Low 32 bits of the group owner's native object ID.
+    pub object_id_low: u32,
+    /// Individual plant positions and rotations in serialized order.
+    pub instances: Vec<PlantInstance>,
+}
+
+/// One whole-plant placement in the world coordinate frame.
+#[derive(Debug)]
+pub struct PlantInstance {
+    /// Columns of the saved affine matrix, with translation in the fourth column.
+    pub columns: [[f32; 4]; 4],
+    /// Scalar stored after the world matrix. Its application is unverified.
+    pub instance_factor: f32,
+}
+
 #[derive(Debug)]
 pub struct Placement<'a> {
     pub prefix: PlacementPrefix,
     pub transform: Option<PlacementTransform>,
+    /// Whole-plant transforms from the legacy SpeedTree component, when available.
+    pub plants: Option<PlantGroup>,
     /// Key ordinal of the attachment-slot resource referenced by this object.
     pub slots_ref: Option<u16>,
     /// Raw texture compositor payloads, including compact overrides, from the model component.
@@ -210,6 +232,7 @@ impl<'a> Placements<'a> {
             let (prefix, components) = parse_placement_prefix(records)?;
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
+            let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
             for hash in &prefix.components {
@@ -231,6 +254,9 @@ impl<'a> Placements<'a> {
                     (0x2954_e734, 14 | 16) => {
                         read_model(&mut reader, version, keys, &mut texture_recipes)
                     }
+                    (0xc602_cd31, 0) => {
+                        read_plant_group(&mut reader, keys).map(|value| plants = value)
+                    }
                     _ => skip_component(&mut reader, *hash, version),
                 };
                 decoded.map_err(|source| Error::Component {
@@ -243,6 +269,7 @@ impl<'a> Placements<'a> {
             visit(Placement {
                 prefix,
                 transform,
+                plants,
                 slots_ref,
                 texture_recipes,
             });
@@ -365,6 +392,44 @@ fn read_transform(reader: &mut Reader<'_>) -> Result<PlacementTransform, Error> 
         rotation,
         parent,
     })
+}
+
+fn read_plant_group(
+    reader: &mut Reader<'_>,
+    keys: &KeyTable<'_>,
+) -> Result<Option<PlantGroup>, Error> {
+    let ordinal = u16::from_le_bytes(reader.array()?);
+    let object_id_low = reader.word()?;
+    let mut rows = table(reader, 68, "lot object tree instances")?;
+    let Some(model) = keys
+        .keys
+        .get(&ordinal)
+        .copied()
+        .filter(|key| key.type_id == speedtree::SPT && key.instance != 0)
+    else {
+        return Ok(None);
+    };
+    let mut instances = Vec::with_capacity(rows.remaining().len() / 68);
+    while !rows.remaining().is_empty() {
+        let mut columns = [[0.; 4]; 4];
+        for entry in columns.iter_mut().flatten() {
+            *entry = f32::from_le_bytes(rows.array()?);
+        }
+        let instance_factor = f32::from_le_bytes(rows.array()?);
+        if !instance_factor.is_finite() || !columns.iter().flatten().all(|value| value.is_finite())
+        {
+            return Ok(None);
+        }
+        instances.push(PlantInstance {
+            columns,
+            instance_factor,
+        });
+    }
+    Ok((!instances.is_empty()).then_some(PlantGroup {
+        model,
+        object_id_low,
+        instances,
+    }))
 }
 
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
@@ -559,6 +624,7 @@ mod tests {
                 visual_ref: 0,
             },
             transform: None,
+            plants: None,
             slots_ref: None,
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
         };
@@ -606,5 +672,68 @@ mod tests {
         read_model(&mut reader, 16, &keys, &mut found).unwrap();
         assert_eq!(found, [(recipe, &data[start..end])]);
         assert_eq!(reader.remaining(), [0xff]);
+    }
+
+    #[test]
+    fn reads_cluster_transforms_and_retains_the_common_object_transform() {
+        let plant = Tgi {
+            type_id: speedtree::SPT,
+            group: 7,
+            instance: 5,
+        };
+        let keys = KeyTable {
+            keys: BTreeMap::from([(2, plant)]),
+            tail: &[],
+        };
+        let id = 0x0123_4567_89ab_cdefu64;
+        let mut records = id.to_le_bytes().to_vec();
+        let transform = 0x54cb_7ebbu32;
+        let trees = 0xc602_cd31u32;
+        for word in [10u32, 2, transform, trees] {
+            records.extend(word.to_le_bytes());
+        }
+        records.extend([0; 6]);
+        for component in [4f32, 1., 6., 0., 0., 0., 1.] {
+            records.extend(component.to_le_bytes());
+        }
+        records.extend(0u64.to_le_bytes());
+        records.extend(2u16.to_le_bytes());
+        records.extend((id as u32).to_le_bytes());
+        records.extend(2u32.to_le_bytes());
+        let axes = [[0f32, 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]];
+        let positions = [[4., 1., 6., 1.], [8., 2., 3., 1.]];
+        let factors = [1.25f32, 0.75];
+        for (position, factor) in positions.into_iter().zip(factors) {
+            for value in axes.into_iter().chain([position]).flatten().chain([factor]) {
+                records.extend(value.to_le_bytes());
+            }
+        }
+        records.extend(0u32.to_le_bytes());
+        let placements = Placements {
+            origin: [0.; 3],
+            heading: 0.,
+            record_count: 1,
+            component_versions: BTreeMap::from([(transform, 3), (trees, 0)]),
+            records: &records,
+            model_metadata: &[],
+        };
+        let mut visited = 0;
+        placements
+            .read_records(&keys, |entry| {
+                assert_eq!(entry.transform.unwrap().position, [4., 1., 6.]);
+                let plants = entry.plants.unwrap();
+                assert_eq!(plants.model, plant);
+                assert_eq!(plants.object_id_low, id as u32);
+                assert_eq!(plants.instances.len(), 2);
+                for ((instance, position), factor) in
+                    plants.instances.iter().zip(positions).zip(factors)
+                {
+                    assert_eq!(instance.columns, [axes[0], axes[1], axes[2], position]);
+                    assert_eq!(instance.instance_factor, factor);
+                }
+                visited += 1;
+            })
+            .unwrap();
+        assert_eq!(visited, 1);
     }
 }

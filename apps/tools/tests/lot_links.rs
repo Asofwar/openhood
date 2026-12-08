@@ -308,12 +308,19 @@ fn matches_wall_attributes_and_object_attachments_in_the_viewer_lot() -> anyhow:
     let mut ids = BTreeSet::new();
     let mut slots = Vec::new();
     let mut slot_owners = BTreeMap::new();
+    let mut plants = BTreeMap::new();
     placements.read_records(&keys, |object| {
         ids.insert(object.prefix.id);
         if let Some(key) = object.slots_ref.and_then(|ordinal| keys.keys.get(&ordinal)) {
             slot_owners.insert(object.prefix.id, *key);
         }
         if let Some(transform) = object.transform {
+            if let Some(group) = object.plants {
+                assert_eq!(group.object_id_low, object.prefix.id as u32);
+                let plant_origin = glam::Vec4::from_array(group.instances[0].columns[3]).truncate();
+                assert!(plant_origin.distance(glam::Vec3::from_array(transform.position)) < 0.001);
+                plants.insert(group.model, group.instances);
+            }
             if let Some(parent) = transform.parent {
                 assert_eq!(transform.position, [0.; 3]);
                 slots.push(parent);
@@ -321,6 +328,21 @@ fn matches_wall_attributes_and_object_attachments_in_the_viewer_lot() -> anyhow:
         }
     })?;
     assert_eq!(ids.len(), 58);
+    let hedge: Tgi = "00B552EA:00000000:7883D1198EDB2B93".parse()?;
+    let tree: Tgi = "00B552EA:00000000:90AE9AD36AB5D6AB".parse()?;
+    assert_eq!(plants[&hedge].len(), 4);
+    assert_eq!(plants[&tree].len(), 1);
+    let heading = glam::Quat::from_rotation_y(-placements.heading);
+    let origin = glam::Vec3::from_array(placements.origin);
+    for (instance, expected) in
+        plants[&hedge]
+            .iter()
+            .zip([[16.5, 3.5], [3.0, 14.5], [3.5, 15.5], [5.0, 16.0]])
+    {
+        let point = heading * (glam::Vec4::from_array(instance.columns[3]).truncate() - origin);
+        assert!((point.x - expected[0]).abs() < 0.001);
+        assert!((point.z - expected[1]).abs() < 0.001);
+    }
     assert_eq!(slots.len(), 7);
     assert!(slots
         .iter()

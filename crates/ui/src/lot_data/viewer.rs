@@ -247,7 +247,14 @@ fn prepare_open_lot(
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
         if let Some(ground) = parts.world_ground {
-            match installed::world_ground::baked_color(&vfs, &ground, lot.size, dimensions) {
+            let ground_color = installed::world_ground::close_color(
+                &vfs, &ground, lot.size, dimensions,
+            )
+            .or_else(|error| {
+                structure_issues.push(format!("Close world ground material: {error:#}"));
+                installed::world_ground::baked_color(&ground, lot.size, dimensions)
+            });
+            match ground_color {
                 Ok(image) => world_color = Some(image),
                 Err(error) => structure_issues.push(format!("World ground material: {error:#}")),
             }

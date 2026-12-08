@@ -90,7 +90,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     if let Err(error) = read_terrain_paint(&package, key, &mut spec) {
         issues.push(format!("Lot terrain paint: {error:#}"));
     }
-    let world_ground = match world_ground::read(&package, &descriptor) {
+    let world_ground = match world_ground::read(&package, &descriptor, world) {
         Ok(ground) => Some(ground),
         Err(error) => {
             issues.push(format!("World ground material: {error:#}"));
