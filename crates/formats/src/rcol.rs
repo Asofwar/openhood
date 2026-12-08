@@ -23,6 +23,9 @@ use reader::Reader;
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 
+/// MATD shader hash for the FlatMirror material.
+pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
+
 /// Failure to parse a scenegraph or resolve a mesh.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -145,7 +148,7 @@ impl Rcol<'_> {
             .find(|chunk| chunk.has_tag(b"MATD"))
             .ok_or(Error::Invalid("MATD chunk"))?
             .data;
-        material.read_material(self, data)?;
+        let _ = material.read_material(self, data)?;
         Ok(material.textures)
     }
 

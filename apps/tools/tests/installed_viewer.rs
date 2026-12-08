@@ -6,6 +6,48 @@ use oh_tools::viewer_data::{catalog_items, load_preview, TextureOptions};
 use oh_vfs::{GameInstall, Vfs};
 
 #[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the two Monotone mirror catalog objects"]
+fn keeps_catalog_color_off_monotone_mirror_faces() -> anyhow::Result<()> {
+    let path = std::env::var_os("OPENHOOD_GAME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
+    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let catalog = Catalog::new(&vfs, 0)?;
+    for key in [
+        "319E4F1D:00000000:0000000000000616",
+        "319E4F1D:00000000:00000000000005B5",
+    ] {
+        let preview = load_preview(
+            &vfs,
+            &catalog,
+            key.parse()?,
+            TextureOptions {
+                bc: false,
+                max_dimension: 8192,
+            },
+        )?;
+        let lod = &preview.lods[0];
+        assert!(
+            lod.mesh
+                .parts
+                .iter()
+                .zip(&lod.materials)
+                .any(|(range, image)| range.is_empty() && image.is_none()),
+            "the reflection-only part of {key} must have no diffuse draw"
+        );
+        assert!(
+            lod.mesh
+                .parts
+                .iter()
+                .zip(&lod.materials)
+                .any(|(range, image)| !range.is_empty() && image.is_some()),
+            "the mirror frame of {key} must keep its authored diffuse draw"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
 fn prepares_textured_previews_for_the_purchase_catalog() -> anyhow::Result<()> {
     let Some(path) = std::env::var_os("OPENHOOD_GAME_DIR") else {

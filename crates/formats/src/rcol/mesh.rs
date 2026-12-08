@@ -45,8 +45,17 @@ pub struct Mesh {
     pub texture_refs: Vec<Tgi>,
     /// Mesh groups with their index ranges and material bindings.
     pub parts: Vec<MeshPart>,
+    /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
+    pub part_shaders: Vec<Option<u32>>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
+}
+
+impl Mesh {
+    /// Returns the default MATD shader for a decoded part when available.
+    pub fn part_shader(&self, index: usize) -> Option<u32> {
+        self.part_shaders.get(index).copied().flatten()
+    }
 }
 
 pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
@@ -122,6 +131,7 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.materials.iter().copied());
         mesh.texture_refs
             .extend(material.textures.iter().map(|binding| binding.texture));
+        mesh.part_shaders.push(material.shader);
         mesh.parts.push(MeshPart {
             name: group.name,
             flags: group.flags,

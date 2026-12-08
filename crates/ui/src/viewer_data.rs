@@ -107,6 +107,7 @@ pub(crate) struct ColorLod {
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub placement_diffuse: Vec<bool>,
+    pub omitted_reflections: bool,
 }
 
 pub(crate) fn load_geometry(
@@ -156,9 +157,23 @@ pub(crate) fn load_geometry(
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
             }
-            let Ok(mesh) = prepare_mesh(&lod.mesh) else {
+            let Ok(mut mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
+            let is_mirror = |index| lod.mesh.part_shader(index) == Some(rcol::FLAT_MIRROR_SHADER);
+            let mut omitted_reflections = false;
+            for (index, part) in mesh.parts.iter_mut().enumerate() {
+                if is_mirror(index) && part.start != part.end {
+                    part.end = part.start;
+                    omitted_reflections = true;
+                }
+            }
+            if omitted_reflections && mesh.parts.iter().all(std::ops::Range::is_empty) {
+                last_error = Some(anyhow::anyhow!(
+                    "FlatMirror reflection probe is unavailable"
+                ));
+                return;
+            }
             if lods.is_empty() {
                 selected_model = model;
             }
@@ -172,6 +187,9 @@ pub(crate) fn load_geometry(
                 .mesh
                 .parts
                 .iter()
+                .enumerate()
+                .filter(|(index, _)| !is_mirror(*index))
+                .map(|(_, part)| part)
                 .filter_map(material_diffuse)
                 .filter(|key| key.type_id == types::TXTC)
                 .collect();
@@ -179,8 +197,10 @@ pub(crate) fn load_geometry(
                 .mesh
                 .parts
                 .iter()
-                .map(|part| {
-                    material_recipes.len() == 1
+                .enumerate()
+                .map(|(index, part)| {
+                    !is_mirror(index)
+                        && material_recipes.len() == 1
                         && material_diffuse(part).is_some_and(|key| key.type_id == types::TXTC)
                 })
                 .collect();
@@ -189,7 +209,11 @@ pub(crate) fn load_geometry(
                 .mesh
                 .parts
                 .iter()
-                .map(|part| {
+                .enumerate()
+                .map(|(index, part)| {
+                    if is_mirror(index) {
+                        return Vec::new();
+                    }
                     part.textures
                         .iter()
                         .filter(|binding| binding.parameter == rcol::DIFFUSE_MAP)
@@ -205,6 +229,7 @@ pub(crate) fn load_geometry(
                 mesh,
                 colors,
                 placement_diffuse,
+                omitted_reflections,
             });
         }) {
             last_error = Some(error);

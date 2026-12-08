@@ -11,6 +11,7 @@ const POS_OFFSET: u32 = 0x790e_bf2c;
 pub(super) struct Material {
     pub(super) materials: Vec<Tgi>,
     pub(super) textures: Vec<TextureBinding>,
+    pub(super) shader: Option<u32>,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -23,6 +24,7 @@ impl Default for Material {
         Self {
             materials: Vec::new(),
             textures: Vec::new(),
+            shader: None,
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -35,20 +37,25 @@ impl Default for Material {
 impl Material {
     pub(super) fn load(graph: &Rcol<'_>, primary: u32, transform: u32) -> Result<Self, Error> {
         let mut material = Self::default();
-        material.read_ref(graph, primary, true)?;
+        material.shader = material.read_ref(graph, primary, true)?;
         if transform != primary {
-            material.read_ref(graph, transform, false)?;
+            let _ = material.read_ref(graph, transform, false)?;
         }
         Ok(material)
     }
 
-    fn read_ref(&mut self, graph: &Rcol<'_>, reference: u32, allow_set: bool) -> Result<(), Error> {
+    fn read_ref(
+        &mut self,
+        graph: &Rcol<'_>,
+        reference: u32,
+        allow_set: bool,
+    ) -> Result<Option<u32>, Error> {
         let Some(key) = graph.key(reference) else {
-            return Ok(());
+            return Ok(None);
         };
         self.materials.push(key);
         let Some(Target::Chunk(index)) = graph.resolve(reference) else {
-            return Ok(());
+            return Ok(None);
         };
         let data = graph.chunks[index].data;
         if allow_set && data.starts_with(b"MTST") {
@@ -59,26 +66,34 @@ impl Material {
             if count > set.remaining().len() / 8 {
                 return Err(Error::Truncated("MTST entries"));
             }
-            self.read_ref(graph, default, false)?;
+            let shader = self.read_ref(graph, default, false)?;
             let uv = self.packed_uv_scale;
             for _ in 0..count {
                 let reference = set.word()?;
                 set.skip(4)?;
                 if reference != default {
-                    self.read_ref(graph, reference, false)?;
+                    let _ = self.read_ref(graph, reference, false)?;
                 }
             }
             self.packed_uv_scale = uv;
+            Ok(shader)
         } else if data.starts_with(b"MATD") {
-            self.read_material(graph, data)?;
+            self.read_material(graph, data)
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
-    pub(super) fn read_material(&mut self, graph: &Rcol<'_>, data: &[u8]) -> Result<(), Error> {
+    pub(super) fn read_material(
+        &mut self,
+        graph: &Rcol<'_>,
+        data: &[u8],
+    ) -> Result<Option<u32>, Error> {
         let mut header = Reader::tagged(data, b"MATD", "MATD")?;
         let version = header.word()?;
-        header.skip(12)?;
+        header.skip(4)?;
+        let shader = header.word()?;
+        header.skip(4)?;
         if version >= 0x103 {
             header.skip(8)?;
         }
@@ -114,7 +129,7 @@ impl Material {
                 }
             }
         }
-        Ok(())
+        Ok((shader != 0).then_some(shader))
     }
 }
 
@@ -168,4 +183,76 @@ fn read_components(reader: &mut Reader<'_>, components: &mut [f32]) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        rcol::{Chunk, DIFFUSE_MAP, FLAT_MIRROR_SHADER},
+        types,
+    };
+
+    fn matd(shader: u32, texture: Tgi) -> Vec<u8> {
+        let mut bytes = b"MATD".to_vec();
+        for word in [0x100_u32, 0, shader, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"MTRL");
+        for word in [0_u32, 0, 1, DIFFUSE_MAP, 4, 5, 32] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&texture.instance.to_le_bytes());
+        bytes.extend_from_slice(&texture.type_id.to_le_bytes());
+        bytes.extend_from_slice(&texture.group.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn default_shader_ignores_material_set_variants_and_vertex_transforms() {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let textures = [11, 12, 13].map(|id| key(types::DDS, id));
+        let mirror = matd(FLAT_MIRROR_SHADER, textures[0]);
+        let opaque = matd(2, textures[1]);
+        let transform = matd(3, textures[2]);
+        let mut set = b"MTST".to_vec();
+        for word in [0_u32, 0, 3, 2, 3, 0, 2, 0] {
+            set.extend_from_slice(&word.to_le_bytes());
+        }
+        let keys = [
+            key(types::MTST, 1),
+            key(types::MATD, 2),
+            key(types::MATD, 3),
+            key(types::MATD, 4),
+        ];
+        let graph = Rcol {
+            version: 3,
+            public: 4,
+            external: Vec::new(),
+            chunks: keys
+                .into_iter()
+                .zip([set.as_slice(), &mirror, &opaque, &transform])
+                .map(|(tgi, data)| Chunk { tgi, data })
+                .collect(),
+        };
+
+        let direct = Material::load(&graph, 2, 4).unwrap();
+        assert_eq!(direct.shader, Some(FLAT_MIRROR_SHADER));
+        let variants = Material::load(&graph, 1, 4).unwrap();
+        assert_eq!(variants.shader, Some(2));
+        assert_eq!(variants.materials, [keys[0], keys[2], keys[1], keys[3]]);
+        assert_eq!(
+            variants.textures,
+            [textures[1], textures[0], textures[2]].map(|texture| TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture
+            })
+        );
+        assert_eq!(Material::load(&graph, 0, 4).unwrap().shader, None);
+    }
 }

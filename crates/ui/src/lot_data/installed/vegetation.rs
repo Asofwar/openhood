@@ -42,6 +42,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         mesh,
         colors: vec![vec![frame.texture]],
         placement_diffuse: vec![false],
+        omitted_reflections: false,
     })
 }
 

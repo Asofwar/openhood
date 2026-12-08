@@ -248,6 +248,13 @@ struct ImageRequest {
 }
 
 impl ObjectFrame {
+    pub(super) fn omitted_reflections(&self) -> impl Iterator<Item = u32> + '_ {
+        self.groups
+            .iter()
+            .filter(|group| self.models[&group.key].lods[group.lod_index].omitted_reflections)
+            .flat_map(|group| group.instances.iter().map(|instance| instance.id))
+    }
+
     fn image(&self, frame: TextureFrame) -> &PreparedTexture {
         self.images[&frame.key].value.frame(frame.index)
     }

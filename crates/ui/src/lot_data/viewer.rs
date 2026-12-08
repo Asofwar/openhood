@@ -537,6 +537,11 @@ impl OpenLot {
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
+        status.issues.extend(
+            frame
+                .omitted_reflections()
+                .map(|id| format!("Object {id}: FlatMirror reflection probe is unavailable")),
+        );
         for (id, state) in frame.objects {
             match state {
                 ObjectStatus::Loading => status.loading += 1,
