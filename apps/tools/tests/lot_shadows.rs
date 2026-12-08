@@ -91,6 +91,7 @@ fn lit_lot_casts_shadows_and_keeps_them_stable_through_cutaway_and_cascades() ->
                     buffer: &object_buffer,
                     transforms: &transforms,
                     batches: &objects,
+                    submission: Default::default(),
                 }),
             },
             SceneLight {

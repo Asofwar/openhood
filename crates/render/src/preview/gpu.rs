@@ -88,6 +88,15 @@ pub struct GpuMesh {
 }
 
 impl GpuMesh {
+    /// Returns the mesh buffers and the material payload referenced by this mesh.
+    /// The material payload can be shared by multiple meshes.
+    pub fn payload_bytes(&self) -> u64 {
+        self.vertex.size()
+            + self.triangles.size()
+            + self.lines.size()
+            + self.materials.payload_bytes
+    }
+
     /// Returns the world-space eye used to draw this mesh at the given viewport size.
     pub fn camera_eye(&self, camera: &OrbitCamera, [width, height]: [u32; 2]) -> [f32; 3] {
         camera
@@ -101,12 +110,21 @@ impl GpuMesh {
 #[derive(Clone)]
 pub struct GpuMaterials {
     bindings: Arc<[BindGroup]>,
+    payload_bytes: u64,
     _composed: Arc<[Arc<ComposedMaterial>]>,
     _terrain: Option<Arc<ComposedTexture>>,
 }
 
 /// One uploaded color image that can be shared across models or detail levels.
-pub struct GpuImage(BindGroup);
+pub struct GpuImage(BindGroup, u64);
+
+/// Draws a batch in one call or issues one draw for each object using identical transforms.
+#[derive(Clone, Copy, Default)]
+pub enum InstanceSubmission {
+    #[default]
+    Batched,
+    Individual,
+}
 
 /// Reusable vertex buffer for the instance transforms in one frame.
 pub struct InstanceBuffer {
@@ -333,6 +351,7 @@ impl PreviewRenderer {
                 .iter()
                 .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
                 .collect(),
+            payload_bytes: images.iter().map(|image| image.data.len() as u64).sum(),
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -340,19 +359,25 @@ impl PreviewRenderer {
 
     /// Uploads one sRGB image through the common BC or RGBA path.
     pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
-        GpuImage(material(
-            device,
-            queue,
-            &self.material_layout,
-            &self.sampler,
-            data,
-        ))
+        GpuImage(
+            material(device, queue, &self.material_layout, &self.sampler, data),
+            data.data.len() as u64,
+        )
     }
 
     /// Creates indexed material slots from already uploaded color images.
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
+        let mut payload_bytes = 0;
+        let bindings = images
+            .into_iter()
+            .map(|image| {
+                payload_bytes += image.1;
+                image.0.clone()
+            })
+            .collect();
         GpuMaterials {
-            bindings: images.into_iter().map(|image| image.0.clone()).collect(),
+            bindings,
+            payload_bytes,
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -390,6 +415,7 @@ impl PreviewRenderer {
         Ok((
             GpuMaterials {
                 bindings: bindings.into(),
+                payload_bytes: retained.iter().map(|map| rgba_bytes(map.texture())).sum(),
                 _composed: retained.into(),
                 _terrain: None,
             },
@@ -400,6 +426,7 @@ impl PreviewRenderer {
     /// Binds the composed terrain color at index zero and retains its GPU allocation.
     pub fn bind_terrain_color(&self, device: &Device, color: ComposedTexture) -> GpuMaterials {
         GpuMaterials {
+            payload_bytes: rgba_bytes(color.texture()),
             bindings: Arc::from([material_binding(
                 device,
                 &self.material_layout,
@@ -579,13 +606,19 @@ impl PreviewRenderer {
                 Draw::Solid(mesh, parts) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    self.draw_solid(&mut pass, mesh, parts, 0..1);
+                    self.draw_solid(&mut pass, mesh, parts, 0..1, InstanceSubmission::Batched);
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
                     pass.set_pipeline(&self.filled);
                     for batch in batches {
-                        self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
+                        self.draw_solid(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            batch.instances.clone(),
+                            InstanceSubmission::Batched,
+                        );
                     }
                 }
             }
@@ -599,6 +632,7 @@ impl PreviewRenderer {
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
         instances: std::ops::Range<u32>,
+        submission: InstanceSubmission,
     ) {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
@@ -607,7 +641,16 @@ impl PreviewRenderer {
                 .map(|index| &mesh.materials.bindings[index])
                 .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
-            pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+            match submission {
+                InstanceSubmission::Batched => {
+                    pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone())
+                }
+                InstanceSubmission::Individual => {
+                    for item in instances.clone() {
+                        pass.draw_indexed(mesh.draws[part].clone(), 0, item..item + 1);
+                    }
+                }
+            }
         };
         if let Some(parts) = parts {
             parts.iter().copied().for_each(draw_part);
@@ -615,6 +658,11 @@ impl PreviewRenderer {
             (0..mesh.draws.len()).for_each(draw_part);
         }
     }
+}
+
+fn rgba_bytes(texture: &Texture) -> u64 {
+    let size = texture.size();
+    u64::from(size.width) * u64::from(size.height) * 4
 }
 
 fn pipeline(

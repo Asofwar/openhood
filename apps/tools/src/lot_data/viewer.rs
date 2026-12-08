@@ -6,8 +6,8 @@ use oh_assets::AssetServer;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GpuMesh, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches,
-        SceneLight, SceneRenderer, StaticBatch,
+        wgpu, CameraView, GpuMesh, InstanceSubmission, PendingSceneTiming, PreviewRenderer,
+        RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch,
     },
 };
 use oh_vfs::{Source, Vfs};
@@ -82,6 +82,7 @@ pub struct LotFrameOptions {
     pub view: BuildingView,
     pub roofs: RoofVisibility,
     pub light: SceneLight,
+    pub submission: InstanceSubmission,
 }
 
 /// Draw and loading counters with the current resource diagnostics.
@@ -95,6 +96,11 @@ pub struct LotFrameStatus {
     pub over_budget: usize,
     pub pending_resources: usize,
     pub expected_omissions: usize,
+    pub object_draw_calls: usize,
+    pub asset_loads: u64,
+    pub asset_cpu_bytes: usize,
+    pub surfaces_gpu_bytes: u64,
+    pub objects_gpu_bytes: u64,
     pub issues: Vec<String>,
 }
 
@@ -123,6 +129,9 @@ pub fn open_lot(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
+    #[cfg(feature = "profiling")]
+    let _zone = tracy_client::Client::running()
+        .map(|client| client.span(tracy_client::span_location!("Open lot"), 0));
     let (device, queue) = gpu;
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
@@ -243,6 +252,9 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        #[cfg(feature = "profiling")]
+        let _zone = tracy_client::Client::running()
+            .map(|client| client.span(tracy_client::span_location!("Prepare and submit lot"), 0));
         let terrain = || StaticBatch {
             mesh: &self.terrain,
             parts: None,
@@ -288,6 +300,9 @@ impl OpenLot {
         };
         let frame = self.objects.update_levels(&self.assets, camera, selected);
         let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
+        let mut instances = prepared.scene_instances();
+        instances.submission = options.submission;
+        let object_draw_calls = instances.draw_calls();
         let timing = renderer.draw(
             gpu,
             preview,
@@ -295,16 +310,26 @@ impl OpenLot {
             camera,
             &SceneBatches {
                 surfaces,
-                objects: Some(prepared.scene_instances()),
+                objects: Some(instances),
             },
             options.light,
         )?;
+        let assets = self.assets.metrics();
         let mut status = LotFrameStatus {
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
             batches: prepared.stats.batches,
             over_budget: prepared.stats.omitted_by_budget,
-            pending_resources: self.assets.metrics().pending,
+            pending_resources: assets.pending,
+            asset_loads: assets.loads,
+            asset_cpu_bytes: assets.resident_bytes,
+            surfaces_gpu_bytes: self.terrain.payload_bytes()
+                + self
+                    .structures
+                    .as_ref()
+                    .map_or(0, |(_, mesh)| mesh.payload_bytes()),
+            objects_gpu_bytes: prepared.stats.resident_bytes,
+            object_draw_calls,
             issues: self.structure_issues.clone(),
             ..Default::default()
         };

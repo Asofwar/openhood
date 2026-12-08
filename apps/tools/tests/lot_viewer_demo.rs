@@ -1,7 +1,8 @@
 mod support;
 
 use oh_render::preview::{
-    wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    wgpu, CameraView, CascadeSettings, InstanceSubmission, PreviewRenderer, RenderTarget,
+    SceneLight, SceneRenderer,
 };
 use oh_tools::{
     lot_data::{
@@ -93,6 +94,7 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
         view: BuildingView::Exterior,
         roofs: RoofVisibility::ExteriorOnly,
         light: SceneLight::default(),
+        submission: Default::default(),
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -129,10 +131,25 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
     assert!(
         exterior
             .iter()
-            .zip(cutaway)
-            .filter(|(a, b)| **a != *b)
+            .zip(&cutaway)
+            .filter(|(a, b)| *a != *b)
             .count()
             > 500
+    );
+    options.submission = InstanceSubmission::Individual;
+    let (individual, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &camera,
+        &options,
+    )?;
+    assert_eq!(individual.drawn, status.drawn);
+    assert!(individual.object_draw_calls > status.object_draw_calls);
+    assert_eq!(
+        cutaway,
+        support::read_texture(&device, &queue, target.color.texture())?
     );
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())

@@ -15,6 +15,13 @@ path = "src/bin/s3inspect.rs"
 name = "viewer"
 path = "src/bin/viewer.rs"
 
+[[bin]]
+name = "lot-profile"
+path = "src/bin/lot_profile.rs"
+
+[features]
+profiling = ["dep:tracy-client", "oh-assets/profiling"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -28,14 +35,15 @@ oh-render = { path = "../../crates/render" }
 oh-ui = { path = "../../crates/ui" }
 oh-vfs = { path = "../../crates/vfs" }
 oh-world = { path = "../../crates/world" }
+pollster = "1"
 rayon = "1"
 serde_json = "1"
 tempfile = "3"
+tracy-client = { version = "0.19", default-features = false, features = ["enable", "only-localhost", "ondemand"], optional = true }
 walkdir = "2"
 
 [dev-dependencies]
 assert_cmd = "2"
-pollster = "1"
 predicates = "3"
 
 [lints]

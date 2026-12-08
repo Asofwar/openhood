@@ -49,6 +49,7 @@ impl PreparedObjectDraw<'_> {
             buffer: self.buffer,
             transforms: self.transforms,
             batches: &self.batches,
+            submission: Default::default(),
         }
     }
 }

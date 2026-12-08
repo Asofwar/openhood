@@ -119,6 +119,7 @@ impl LotApp {
                 view: BuildingView::Exterior,
                 roofs: RoofVisibility::ExteriorOnly,
                 light: SceneLight::default(),
+                submission: Default::default(),
             },
             gpu,
             preview,
@@ -316,6 +317,10 @@ impl LotApp {
                 self.frame_status = status;
                 self.render_error = None;
                 paint_viewport(ui, rect, *id);
+                #[cfg(feature = "profiling")]
+                if let Some(client) = tracy_client::Client::running() {
+                    client.frame_mark();
+                }
             }
             Err(error) => {
                 let error = format!("{error:#}");

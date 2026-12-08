@@ -3,8 +3,8 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    vertex_layouts, CameraView, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget, COLOR, DEPTH,
+    vertex_layouts, CameraView, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
+    InstanceSubmission, PreviewRenderer, RenderTarget, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 
@@ -27,6 +27,23 @@ pub struct SceneInstances<'a> {
     pub buffer: &'a InstanceBuffer,
     pub transforms: &'a [Instance],
     pub batches: &'a [InstanceBatch<'a>],
+    pub submission: InstanceSubmission,
+}
+
+impl SceneInstances<'_> {
+    /// Counts indexed object draws in one geometry pass.
+    pub fn draw_calls(&self) -> usize {
+        self.batches
+            .iter()
+            .map(|batch| {
+                let copies = match self.submission {
+                    InstanceSubmission::Batched => 1,
+                    InstanceSubmission::Individual => batch.instances.len(),
+                };
+                copies * batch.mesh.draws.len()
+            })
+            .sum()
+    }
 }
 
 /// Static and instanced geometry used in both color and depth passes.
@@ -62,6 +79,11 @@ pub struct SceneRenderer {
 }
 
 impl SceneRenderer {
+    /// Returns the reserved depth-map payload, independent of the pass toggle.
+    pub fn shadow_bytes(&self) -> u64 {
+        u64::from(self.settings.resolution).pow(2) * CASCADES as u64 * 4
+    }
+
     /// Allocates depth maps and pipelines that share the preview mesh and material bindings.
     pub fn new(
         device: &Device,
@@ -210,13 +232,25 @@ fn draw_batches(preview: &PreviewRenderer, pass: &mut RenderPass<'_>, scene: &Sc
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            preview.draw_solid(pass, batch.mesh, batch.parts, 0..1);
+            preview.draw_solid(
+                pass,
+                batch.mesh,
+                batch.parts,
+                0..1,
+                InstanceSubmission::Batched,
+            );
         }
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
         for batch in objects.batches {
-            preview.draw_solid(pass, batch.mesh, None, batch.instances.clone());
+            preview.draw_solid(
+                pass,
+                batch.mesh,
+                None,
+                batch.instances.clone(),
+                objects.submission,
+            );
         }
     }
 }

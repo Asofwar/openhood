@@ -54,6 +54,8 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "profiling")]
+    let _tracy = tracy_client::Client::start();
     let args = Args::parse();
     let locale = stbl::locale_id(&args.lang).context("unsupported localization locale")?;
     let mut options = eframe::NativeOptions {

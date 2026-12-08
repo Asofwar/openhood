@@ -1,0 +1,559 @@
+{
+  "adapter": {
+    "backend": "Vulkan",
+    "device_id": 11266,
+    "device_type": "DiscreteGpu",
+    "driver": "NVIDIA",
+    "driver_info": "621.40",
+    "name": "NVIDIA GeForce RTX 5080",
+    "vendor_id": 4318
+  },
+  "arch": "x86_64",
+  "build": "release",
+  "os": "windows",
+  "reports": [
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 1.2589000000000001,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.07547833333333341,
+        "p50": 0.0669,
+        "p95": 0.1186,
+        "p99": 0.12940000000000002
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.16270633333333326,
+        "p50": 0.14730000000000001,
+        "p95": 0.2219,
+        "p99": 0.41209999999999997
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.022410666666666655,
+          "p50": 0.022624,
+          "p95": 0.030208,
+          "p99": 0.031328
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.007049600000000001,
+            "p50": 0.007872,
+            "p95": 0.008768,
+            "p99": 0.009216
+          },
+          {
+            "mean": 0.00595573333333333,
+            "p50": 0.005888,
+            "p95": 0.00656,
+            "p99": 0.00768
+          },
+          {
+            "mean": 0.003965866666666667,
+            "p50": 0.003968,
+            "p95": 0.004384,
+            "p99": 0.005024
+          }
+        ]
+      },
+      "mean_fps": 6146.042256089194,
+      "mode": "Baseline",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 2.1722,
+      "run": 1,
+      "warmup_laps": 75,
+      "warmup_ms": 1515.0505
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 0.5879,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.061136666666666575,
+        "p50": 0.0497,
+        "p95": 0.1009,
+        "p99": 0.1184
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.19192066666666657,
+        "p50": 0.1632,
+        "p95": 0.3186,
+        "p99": 0.4772
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.052320533333333336,
+          "p50": 0.055296,
+          "p95": 0.063136,
+          "p99": 0.065344
+        },
+        "shadow_ms": []
+      },
+      "mean_fps": 5210.486277315977,
+      "mode": "NoShadows",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 1.3888,
+      "run": 1,
+      "warmup_laps": 106,
+      "warmup_ms": 1519.0828000000001
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 1.0306,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.11149499999999998,
+        "p50": 0.1022,
+        "p95": 0.1594,
+        "p99": 0.1812
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.21098966666666674,
+        "p50": 0.1952,
+        "p95": 0.2784,
+        "p99": 0.475
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.021176000000000004,
+          "p50": 0.021216,
+          "p95": 0.029216,
+          "p99": 0.030144
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.0068464,
+            "p50": 0.00768,
+            "p95": 0.00864,
+            "p99": 0.00912
+          },
+          {
+            "mean": 0.005927466666666667,
+            "p50": 0.005888,
+            "p95": 0.00656,
+            "p99": 0.006688
+          },
+          {
+            "mean": 0.0039104,
+            "p50": 0.003904,
+            "p95": 0.004416,
+            "p99": 0.004736
+          }
+        ]
+      },
+      "mean_fps": 4739.5686044656195,
+      "mode": "IndividualDraws",
+      "object_draw_calls_per_pass": {
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "open_ms": 1.5467,
+      "run": 1,
+      "warmup_laps": 59,
+      "warmup_ms": 1506.4733
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 0.7142000000000001,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.05884333333333335,
+        "p50": 0.047599999999999996,
+        "p95": 0.0996,
+        "p99": 0.13620000000000002
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.12052866666666669,
+        "p50": 0.1039,
+        "p95": 0.16890000000000002,
+        "p99": 0.3544
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.01750293333333334,
+          "p50": 0.017792,
+          "p95": 0.023776,
+          "p99": 0.024256
+        },
+        "shadow_ms": []
+      },
+      "mean_fps": 8296.781401934808,
+      "mode": "NoShadows",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 1.3866,
+      "run": 2,
+      "warmup_laps": 101,
+      "warmup_ms": 1504.3684
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 0.866,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.10871716666666668,
+        "p50": 0.09809999999999999,
+        "p95": 0.1625,
+        "p99": 0.2197
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.19947933333333293,
+        "p50": 0.1784,
+        "p95": 0.3106,
+        "p99": 0.49019999999999997
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.021407999999999993,
+          "p50": 0.021248,
+          "p95": 0.029344,
+          "p99": 0.0304
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.007048533333333332,
+            "p50": 0.007936,
+            "p95": 0.008704,
+            "p99": 0.009152
+          },
+          {
+            "mean": 0.005965866666666667,
+            "p50": 0.005888,
+            "p95": 0.006656,
+            "p99": 0.00672
+          },
+          {
+            "mean": 0.003913066666666668,
+            "p50": 0.003904,
+            "p95": 0.004384,
+            "p99": 0.004544
+          }
+        ]
+      },
+      "mean_fps": 5013.0506418375935,
+      "mode": "IndividualDraws",
+      "object_draw_calls_per_pass": {
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "open_ms": 1.5820999999999998,
+      "run": 2,
+      "warmup_laps": 65,
+      "warmup_ms": 1508.1082000000001
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 0.8231999999999999,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.11050766666666662,
+        "p50": 0.0997,
+        "p95": 0.1616,
+        "p99": 0.1996
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.21268149999999994,
+        "p50": 0.1945,
+        "p95": 0.2917,
+        "p99": 0.5111
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.021216,
+          "p50": 0.02112,
+          "p95": 0.029664,
+          "p99": 0.03072
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.006872533333333333,
+            "p50": 0.007744,
+            "p95": 0.008544,
+            "p99": 0.008864
+          },
+          {
+            "mean": 0.005937066666666665,
+            "p50": 0.00592,
+            "p95": 0.006528,
+            "p99": 0.006656
+          },
+          {
+            "mean": 0.0038842666666666676,
+            "p50": 0.003872,
+            "p95": 0.004384,
+            "p99": 0.004576
+          }
+        ]
+      },
+      "mean_fps": 4701.866405869811,
+      "mode": "Baseline",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 1.4398,
+      "run": 2,
+      "warmup_laps": 63,
+      "warmup_ms": 1515.3599
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 1.1411,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.10818833333333337,
+        "p50": 0.0955,
+        "p95": 0.1565,
+        "p99": 0.24810000000000001
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.2008358333333334,
+        "p50": 0.17670000000000002,
+        "p95": 0.3363,
+        "p99": 0.4802
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.021403733333333334,
+          "p50": 0.02128,
+          "p95": 0.02944,
+          "p99": 0.031552
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.00705333333333333,
+            "p50": 0.007936,
+            "p95": 0.008672,
+            "p99": 0.009024
+          },
+          {
+            "mean": 0.0059626666666666665,
+            "p50": 0.005984,
+            "p95": 0.006656,
+            "p99": 0.00672
+          },
+          {
+            "mean": 0.003952533333333333,
+            "p50": 0.003872,
+            "p95": 0.00448,
+            "p99": 0.004704
+          }
+        ]
+      },
+      "mean_fps": 4979.1911304008645,
+      "mode": "IndividualDraws",
+      "object_draw_calls_per_pass": {
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "open_ms": 1.4417,
+      "run": 3,
+      "warmup_laps": 62,
+      "warmup_ms": 1501.3155
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 0.8583,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.10600766666666683,
+        "p50": 0.0955,
+        "p95": 0.1542,
+        "p99": 0.1792
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.19714216666666667,
+        "p50": 0.1799,
+        "p95": 0.26380000000000003,
+        "p99": 0.4838
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.02130293333333333,
+          "p50": 0.021152,
+          "p95": 0.029792,
+          "p99": 0.030592
+        },
+        "shadow_ms": [
+          {
+            "mean": 0.00703626666666667,
+            "p50": 0.007904,
+            "p95": 0.008832,
+            "p99": 0.010272
+          },
+          {
+            "mean": 0.005931199999999998,
+            "p50": 0.005856,
+            "p95": 0.006656,
+            "p99": 0.006912
+          },
+          {
+            "mean": 0.003893333333333333,
+            "p50": 0.003904,
+            "p95": 0.004384,
+            "p99": 0.00464
+          }
+        ]
+      },
+      "mean_fps": 5072.481534053682,
+      "mode": "Baseline",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 1.4368,
+      "run": 3,
+      "warmup_laps": 65,
+      "warmup_ms": 1519.3682
+    },
+    {
+      "asset_loads": 10,
+      "background_assets_ready_ms": 3.4168,
+      "cpu_asset_peak_bytes": 53876,
+      "cpu_submit_ms": {
+        "mean": 0.06692616666666669,
+        "p50": 0.0564,
+        "p95": 0.10289999999999999,
+        "p99": 0.131
+      },
+      "drawn_instances": {
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "frame_ms": {
+        "mean": 0.14197083333333346,
+        "p50": 0.1236,
+        "p95": 0.2161,
+        "p99": 0.383
+      },
+      "gpu_geometry_image_peak_bytes": 228316,
+      "gpu_passes": {
+        "color_ms": {
+          "mean": 0.01744,
+          "p50": 0.01776,
+          "p95": 0.024288,
+          "p99": 0.0248
+        },
+        "shadow_ms": []
+      },
+      "mean_fps": 7043.700290552631,
+      "mode": "NoShadows",
+      "object_draw_calls_per_pass": {
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "open_ms": 1.5952,
+      "run": 3,
+      "warmup_laps": 93,
+      "warmup_ms": 1506.6421
+    }
+  ],
+  "settings": {
+    "bc": true,
+    "cpu_asset_budget_bytes": 67108864,
+    "frame_clock": "CPU start through GPU completion, off-screen, one frame in flight",
+    "frames": 600,
+    "gpu_samples": 60,
+    "object_gpu_budget_bytes": 67108864,
+    "preset": "demo:courtyard",
+    "render_target_color_bytes": 8294400,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "route": "courtyard-v1",
+    "runs_per_mode": 3,
+    "shadow_caster_margin_m": 24.0,
+    "shadow_distance_m": 64.0,
+    "shadow_maps_gpu_bytes": 12582912,
+    "shadow_resolution": 1024,
+    "shadow_split_weight": 0.550000011920929,
+    "warmup_frames": 120,
+    "warmup_min_ms": 1500
+  },
+  "tracy": true
+}
