@@ -5,6 +5,7 @@ use oh_sim::{
     interactions::{Action, ActionTarget, Cue, InteractionScene},
     locomotion::Walker,
     navigation::{Location, Navigation},
+    needs::NeedsProfile,
 };
 use oh_world::lot::LotSpec;
 
@@ -16,6 +17,11 @@ pub const ACTOR: u32 = 1;
 pub const REST: (u32, u32) = (1, 11);
 /// Water action and its planter placement.
 pub const WATER: (u32, u32) = (2, 8);
+
+/// Loads Courtyard's authored rates, thresholds and decision weights.
+pub fn needs_profile() -> Result<NeedsProfile> {
+    NeedsProfile::from_json(include_str!("../../../demo/courtyard/needs.json"))
+}
 
 const ACTIONS: [Action; 2] = [
     Action {

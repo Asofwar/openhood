@@ -12,10 +12,18 @@ use oh_world::action::{Change, Snapshot, STATE_MAX};
 use crate::{
     locomotion::{TickClock, WalkFrame, Walker},
     navigation::{Location, Navigation, RouteError},
+    needs::{self, Decision, NeedEvent, NeedEventKind, NeedValues, NeedsProfile},
 };
 
 /// Stable identifier of a submitted request, unique within one scene.
 pub type Ticket = u64;
+
+/// Player commands take priority over requests from the needs policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Player,
+    Autonomous,
+}
 
 /// Authored sound cue emitted when an animation reaches contact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +92,7 @@ pub struct Event {
     pub action: u32,
     pub target: u32,
     pub kind: EventKind,
+    pub origin: Origin,
     pub detail: Option<String>,
 }
 
@@ -93,6 +102,7 @@ struct Request {
     action: u32,
     target: u32,
     cancelled: bool,
+    origin: Origin,
 }
 
 enum Progress {
@@ -107,7 +117,8 @@ struct Active {
 
 struct Actor {
     walker: Walker,
-    energy: u8,
+    values: NeedValues,
+    needs: Option<needs::Runtime>,
     active: Option<Active>,
     pending: VecDeque<Request>,
 }
@@ -117,12 +128,14 @@ struct World {
     targets: BTreeMap<u32, ActionTarget>,
     reservations: BTreeMap<u32, (u32, Ticket)>,
     events: Vec<Event>,
+    need_events: Vec<NeedEvent>,
     tick: u64,
 }
 
 /// Simulation owning action queues, movable actors and exclusive target reservations.
 pub struct InteractionScene {
     actors: BTreeMap<u32, Actor>,
+    tick_order: Vec<u32>,
     world: World,
     clock: TickClock,
     next_ticket: Ticket,
@@ -144,11 +157,13 @@ impl InteractionScene {
         }
         Ok(Self {
             actors: BTreeMap::new(),
+            tick_order: Vec::new(),
             world: World {
                 actions: definitions,
                 targets: BTreeMap::new(),
                 reservations: BTreeMap::new(),
                 events: Vec::new(),
+                need_events: Vec::new(),
                 tick: 0,
             },
             clock: TickClock::default(),
@@ -166,7 +181,8 @@ impl InteractionScene {
             id,
             Actor {
                 walker,
-                energy,
+                values: NeedValues::initial(energy, 0),
+                needs: None,
                 active: None,
                 pending: VecDeque::new(),
             },
@@ -210,16 +226,18 @@ impl InteractionScene {
         );
         let actor = self.actors.get_mut(&actor).context("unknown actor")?;
         ensure!(actor.pending.len() < 64, "interaction queue is full");
-        let ticket = self.next_ticket;
-        self.next_ticket = self
-            .next_ticket
-            .checked_add(1)
-            .context("action ticket space exhausted")?;
+        let ticket = allocate(&mut self.next_ticket)?;
+        if let Some(active) = &mut actor.active {
+            if active.request.origin == Origin::Autonomous {
+                active.request.cancelled = true;
+            }
+        }
         actor.pending.push_back(Request {
             ticket,
             action,
             target,
             cancelled: false,
+            origin: Origin::Player,
         });
         Ok(ticket)
     }
@@ -269,7 +287,53 @@ impl InteractionScene {
 
     /// Reads the actor's bounded energy.
     pub fn energy(&self, actor: u32) -> Option<u8> {
-        self.actors.get(&actor).map(|actor| actor.energy)
+        self.actors.get(&actor).map(Actor::energy)
+    }
+
+    /// Initializes the actor's needs and attaches an authored decision policy.
+    pub fn configure_needs(
+        &mut self,
+        actor: u32,
+        profile: NeedsProfile,
+        automatic: bool,
+    ) -> Result<()> {
+        ensure!(
+            profile
+                .actions()
+                .all(|id| self.world.actions.contains_key(&id)),
+            "needs profile refers to an unknown action"
+        );
+        let actor = self.actors.get_mut(&actor).context("unknown actor")?;
+        ensure!(
+            actor.active.is_none() && actor.pending.is_empty(),
+            "actor is executing an action"
+        );
+        let (runtime, values) = needs::Runtime::new(profile, automatic);
+        actor.values = values;
+        actor.needs = Some(runtime);
+        Ok(())
+    }
+
+    /// Enables or pauses new decisions. Active actions can be stopped separately.
+    pub fn set_autonomy(&mut self, actor: u32, enabled: bool) -> Result<()> {
+        let runtime = self
+            .actors
+            .get_mut(&actor)
+            .and_then(|entry| entry.needs.as_mut())
+            .context("actor has no needs policy")?;
+        runtime.set_automatic(enabled);
+        Ok(())
+    }
+
+    /// Returns exact fixed-point needs for a managed actor.
+    pub fn need_values(&self, actor: u32) -> Option<NeedValues> {
+        let actor = self.actors.get(&actor)?;
+        actor.needs.as_ref().map(|_| actor.values)
+    }
+
+    /// Takes the needs decisions and action results recorded since the last call.
+    pub fn take_need_events(&mut self) -> Vec<NeedEvent> {
+        std::mem::take(&mut self.world.need_events)
     }
 
     /// Reads the object's bounded care.
@@ -308,6 +372,9 @@ impl InteractionScene {
         if let Some(actor) = self.actors.get_mut(&id) {
             for request in &mut actor.pending {
                 request.cancelled = true;
+            }
+            if let Some(runtime) = &mut actor.needs {
+                runtime.cooldown();
             }
             if let Some(active) = &mut actor.active {
                 active.request.cancelled = true;
@@ -349,21 +416,119 @@ impl InteractionScene {
             .frame_at(self.clock.alpha())
     }
 
-    /// Executes one tick in stable actor ID order. Changes commit only on successful completion.
+    /// Executes one tick, admitting player requests first and ordering ties by actor ID.
+    ///
+    /// Existing reservations retain ownership until their request terminates.
     pub fn tick<E: Display>(
         &mut self,
         nav: &Navigation,
         mut script: impl FnMut(&'static str, Snapshot) -> Result<Change, E>,
     ) -> Result<()> {
         self.world.tick = self.world.tick.wrapping_add(1);
-        for (&id, actor) in &mut self.actors {
+        self.tick_order.clear();
+        self.tick_order.extend(self.actors.keys().copied());
+        self.tick_order.sort_unstable_by_key(|id| {
+            let player_waiting = self.actors[id]
+                .pending
+                .iter()
+                .any(|request| request.origin == Origin::Player && !request.cancelled);
+            (!player_waiting, *id)
+        });
+        for &id in &self.tick_order {
+            let actor = self
+                .actors
+                .get_mut(&id)
+                .expect("tick order contains existing actors");
+            let before = self.world.events.len();
+            consider_needs(&mut self.world, &mut self.next_ticket, nav, id, actor)?;
             tick_actor(&mut self.world, nav, id, actor, &mut script)?;
+            if let Some(runtime) = actor.needs.as_mut() {
+                for event in &self.world.events[before..] {
+                    if let EventKind::Finished(outcome) = event.kind {
+                        if outcome == Outcome::Completed {
+                            runtime.complete(&mut actor.values, event.action);
+                        } else if outcome == Outcome::Cancelled
+                            || event.origin == Origin::Autonomous
+                        {
+                            runtime.cooldown();
+                        }
+                        self.world.need_events.push(NeedEvent {
+                            tick: event.tick,
+                            actor: id,
+                            values: actor.values,
+                            kind: NeedEventKind::Finished {
+                                action: event.action,
+                                target: event.target,
+                                ticket: event.ticket,
+                                outcome,
+                                origin: event.origin,
+                            },
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }
 }
 
+impl Actor {
+    fn energy(&self) -> u8 {
+        (self.values.energy_milli / needs::UNITS) as u8
+    }
+}
+
+fn allocate(next: &mut Ticket) -> Result<Ticket> {
+    let ticket = *next;
+    *next = ticket
+        .checked_add(1)
+        .context("action ticket space exhausted")?;
+    Ok(ticket)
+}
+
+fn consider_needs(
+    world: &mut World,
+    next: &mut Ticket,
+    nav: &Navigation,
+    id: u32,
+    actor: &mut Actor,
+) -> Result<()> {
+    let Some(runtime) = actor.needs.as_mut() else {
+        return Ok(());
+    };
+    runtime.decay(&mut actor.values);
+    if actor.active.is_some() || !actor.pending.is_empty() || actor.walker.needs_ticks() {
+        return Ok(());
+    }
+    let at = actor.walker.current();
+    let start = Location::new(at.level, [at.position.x, at.position.z]);
+    if let Some(decision) = runtime.decide(actor.values, nav, start, &world.targets, |target| {
+        world.reservations.contains_key(&target)
+    }) {
+        if let Decision::Selected(choice) = decision {
+            actor.pending.push_back(Request {
+                ticket: allocate(next)?,
+                action: choice.action,
+                target: choice.target,
+                cancelled: false,
+                origin: Origin::Autonomous,
+            });
+        }
+        world.need_event(id, actor.values, NeedEventKind::Decision(decision));
+    }
+    Ok(())
+}
+
 impl World {
+    fn need_event(&mut self, actor: u32, values: NeedValues, kind: NeedEventKind) {
+        self.need_events.push(NeedEvent {
+            tick: self.tick,
+            actor,
+            values,
+            kind,
+        });
+    }
+
     fn notify(&mut self, id: u32, request: Request, kind: EventKind, detail: Option<String>) {
         self.events.push(Event {
             tick: self.tick,
@@ -372,6 +537,7 @@ impl World {
             action: request.action,
             target: request.target,
             kind,
+            origin: request.origin,
             detail,
         });
     }
@@ -384,6 +550,16 @@ impl World {
     }
 
     fn admit(&mut self, nav: &Navigation, id: u32, actor: &mut Actor, request: Request) {
+        if request.origin == Origin::Player && actor.needs.is_some() && !request.cancelled {
+            self.need_event(
+                id,
+                actor.values,
+                NeedEventKind::Decision(Decision::Player {
+                    action: request.action,
+                    target: request.target,
+                }),
+            );
+        }
         let rejected = if request.cancelled {
             Some(Outcome::Cancelled)
         } else if let Some(target) = self.targets.get(&request.target) {
@@ -495,7 +671,7 @@ fn tick_actor<E: Display>(
                 let copy = Snapshot {
                     actor: actor_id,
                     target: request.target,
-                    energy: actor.energy,
+                    energy: actor.energy(),
                     care: target.care,
                 };
                 let effect = match script(action.source, copy) {
@@ -550,7 +726,8 @@ fn tick_actor<E: Display>(
                 let apply = |value: u8, delta: i16| {
                     (i16::from(value) + delta).clamp(0, i16::from(STATE_MAX)) as u8
                 };
-                actor.energy = apply(actor.energy, effect.energy_delta);
+                actor.values.energy_milli =
+                    needs::effect(actor.values.energy_milli, effect.energy_delta);
                 let target = world
                     .targets
                     .get_mut(&request.target)

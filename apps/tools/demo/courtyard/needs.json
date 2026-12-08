@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "initial": {"energy": 28, "engagement": 58},
+  "decay_milli_per_tick": {"energy": 2, "engagement": 4},
+  "decision_interval_ticks": 60,
+  "cancel_cooldown_ticks": 180,
+  "distance_penalty_per_meter": 500,
+  "actions": [
+    {"id": 1, "need": "energy", "threshold": 45, "weight": 3, "engagement_delta": 0},
+    {"id": 2, "need": "engagement", "threshold": 35, "weight": 2, "engagement_delta": 28}
+  ]
+}
