@@ -18,8 +18,11 @@ use crate::{
     social::{SocialAction, SocialOutcome},
 };
 
+mod skills;
 mod social;
 mod work_school;
+use skills::Gardening;
+pub use skills::{GardeningProgress, SkillEvent};
 use social::{PeerStatus, SocialProgress, SocialState};
 use work_school::Commitment;
 pub use work_school::{AttendanceRecord, AttendanceSnapshot};
@@ -155,6 +158,7 @@ struct Actor {
     active: Option<Active>,
     pending: VecDeque<Request>,
     commitment: Option<Commitment>,
+    gardening: Option<Gardening>,
 }
 
 struct World {
@@ -165,6 +169,7 @@ struct World {
     events: Vec<Event>,
     need_events: Vec<NeedEvent>,
     audio_events: VecDeque<AudioEvent>,
+    skill_events: Vec<SkillEvent>,
     tick: u64,
 }
 
@@ -204,6 +209,7 @@ impl InteractionScene {
                 events: Vec::new(),
                 need_events: Vec::new(),
                 audio_events: VecDeque::new(),
+                skill_events: Vec::new(),
                 tick: 0,
             },
             clock: TickClock::default(),
@@ -228,6 +234,7 @@ impl InteractionScene {
                 active: None,
                 pending: VecDeque::new(),
                 commitment: None,
+                gardening: None,
             },
         );
         Ok(())
@@ -943,8 +950,9 @@ fn tick_actor<E: Display>(
                 let apply = |value: u8, delta: i16| {
                     (i16::from(value) + delta).clamp(0, i16::from(STATE_MAX)) as u8
                 };
-                actor.values.energy_milli =
-                    needs::effect(actor.values.energy_milli, effect.energy_delta);
+                let energy_delta =
+                    world.complete_gardening(actor_id, actor, request, effect.energy_delta);
+                actor.values.energy_milli = needs::effect(actor.values.energy_milli, energy_delta);
                 let target = world
                     .targets
                     .get_mut(&request.target)
