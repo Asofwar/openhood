@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1"
+glam = "0.30"
+oh-world = { path = "../world" }
+thiserror = "2"
 
 [lints]
 workspace = true

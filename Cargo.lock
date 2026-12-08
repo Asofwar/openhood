@@ -2289,6 +2289,12 @@ version = "0.0.1"
 [[package]]
 name = "oh-sim"
 version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "glam",
+ "oh-world",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "oh-tools"
@@ -2305,6 +2311,7 @@ dependencies = [
  "oh-dbpf",
  "oh-formats",
  "oh-render",
+ "oh-sim",
  "oh-ui",
  "oh-vfs",
  "oh-world",

@@ -51,10 +51,30 @@ struct Args {
     /// Supply an optional authored package or package directory for the lot.
     #[arg(long, requires = "lot", value_name = "PATH")]
     lot_assets: Vec<PathBuf>,
+    /// Print the authored Courtyard route without opening a window.
+    #[arg(long, requires = "lot")]
+    trace_route: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_route {
+        use oh_tools::lot_data::demo as courtyard;
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(courtyard::PRESET),
+            "the route trace requires demo:courtyard"
+        );
+        let nav = courtyard::courtyard_navigation(&courtyard::courtyard())?;
+        let [start, goal] = courtyard::NAVIGATION_ROUTE;
+        for point in nav.route(start, &[goal])?.waypoints() {
+            let [x, y, z] = point.position;
+            let arrival = point
+                .transition
+                .map_or_else(String::new, |id| format!(" via {id}"));
+            println!("level {} ({x:.3}, {y:.3}, {z:.3}){arrival}", point.level);
+        }
+        return Ok(());
+    }
     let locale = stbl::locale_id(&args.lang).context("unsupported localization locale")?;
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
