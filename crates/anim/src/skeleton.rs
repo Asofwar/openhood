@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3};
+use oh_formats::rig::Rig;
 use serde::{Deserialize, Serialize};
 
 /// Local translation in metres, XYZW rotation, and positive per-axis scale.
@@ -48,7 +49,7 @@ pub(super) fn unit_rotation(rotation: Quat) -> Result<Quat> {
     Ok(rotation / length.sqrt())
 }
 
-/// Stable authored joint ID and its rest transform relative to its parent.
+/// Stable joint ID and its rest transform relative to its parent.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Joint {
@@ -84,7 +85,40 @@ impl Skeleton {
             "unsupported skeleton version {}",
             file.version
         );
-        let mut joints = file.joints;
+        Self::from_joints(file.joints)
+    }
+
+    /// Builds the pose and inverse binds using a rig's stored bone hashes as joint IDs.
+    pub fn from_rig(rig: &Rig<'_>) -> Result<Self> {
+        let joints = rig
+            .bones
+            .iter()
+            .map(|bone| {
+                let parent = bone
+                    .parent
+                    .map(|index| {
+                        rig.bones
+                            .get(index)
+                            .map(|parent| parent.hash)
+                            .with_context(|| format!("unknown parent slot {index}"))
+                    })
+                    .transpose()?;
+                Ok(Joint {
+                    id: bone.hash,
+                    parent,
+                    name: bone.name.to_owned(),
+                    rest: Transform {
+                        translation: Vec3::from_array(bone.translation),
+                        rotation: Quat::from_array(bone.rotation),
+                        scale: Vec3::from_array(bone.scale),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_joints(joints)
+    }
+
+    fn from_joints(mut joints: Vec<Joint>) -> Result<Self> {
         let mut indices = BTreeMap::new();
         for (slot, joint) in joints.iter_mut().enumerate() {
             ensure!(
@@ -150,12 +184,12 @@ impl Skeleton {
         })
     }
 
-    /// Returns the authored joints in file order.
+    /// Returns the joints in file order.
     pub fn joints(&self) -> &[Joint] {
         &self.joints
     }
 
-    /// Resolves an authored ID into a pose or palette slot.
+    /// Resolves a joint ID into a pose or palette slot.
     pub fn slot(&self, id: u32) -> Option<usize> {
         self.indices.get(&id).copied()
     }
