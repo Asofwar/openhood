@@ -34,7 +34,7 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
     let preview = PreviewRenderer::new(&device, &queue);
     let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
     let target = RenderTarget::new(&device, [33; 2]);
-    let probe = SceneProbe::new(&device, &preview, 32)?;
+    let mut probe = SceneProbe::new(&device, &preview, 32)?;
     let panel = |center: Vec3, half: f32| {
         prepare_mesh(&Mesh {
             positions: [[-half, -half], [half, -half], [half, half], [-half, half]]
@@ -96,14 +96,28 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
         &queue,
         target.color.texture(),
     )?);
-    renderer.capture_probe(
+    assert!(renderer.capture_probe(
         (&device, &queue),
         &preview,
-        &probe,
+        &mut probe,
         (&camera, 0.),
         &scene,
         light,
-    )?;
+    )?);
+    assert!(probe.is_pending());
+    assert!(!probe.is_ready());
+    assert!(!renderer.capture_probe(
+        (&device, &queue),
+        &preview,
+        &mut probe,
+        (&camera, 0.),
+        &scene,
+        light,
+    )?);
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    assert!(probe.poll((&device, &queue), &preview)?);
+    assert!(!probe.is_pending());
+    assert!(probe.is_ready());
     renderer.draw_with_probe(
         (&device, &queue),
         &preview,
@@ -122,6 +136,20 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
         "{after:?}"
     );
     assert_ne!(before, after);
+    assert!(renderer.capture_probe(
+        (&device, &queue),
+        &preview,
+        &mut probe,
+        (&camera, 0.),
+        &scene,
+        light,
+    )?);
+    assert!(
+        probe.is_ready(),
+        "the prior filtered probe remains ready during a refresh"
+    );
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    assert!(probe.poll((&device, &queue), &preview)?);
     if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
     }

@@ -1,12 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    mpsc::{self, Receiver, TryRecvError},
+    Arc,
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    color_pass, draw_batches, prepare_batches, BatchPass, CameraView, GpuCube, LightParameters,
-    PreviewRenderer, SceneBatches, SceneLight, SceneRenderer, COLOR, DEPTH,
+    color_pass, draw_batches, prepare_batches, probe_mips, BatchPass, CameraView, GpuCube,
+    LightParameters, PreviewRenderer, SceneBatches, SceneLight, SceneRenderer, COLOR, DEPTH,
 };
 use crate::gpu_texture::image;
 
@@ -21,20 +24,22 @@ struct Face {
     camera: BindGroup,
 }
 
-/// Reusable GPU storage for the raw exterior reflection capture.
+/// Reusable GPU storage and readback for a filtered exterior reflection probe.
 ///
-/// Only mip zero is rendered. The game's separate filtering and seam pass for
-/// the final reflection probe is not part of this capture.
+/// The previous filtered cube remains available while a new raw capture is pending.
 pub struct SceneProbe {
     faces: [Face; FACE_COUNT],
+    texture: Texture,
     depth: TextureView,
-    cube: GpuCube,
+    readback: Buffer,
+    readback_pitch: u32,
     resolution: u32,
-    captured: AtomicBool,
+    pending: Option<Receiver<std::result::Result<(), BufferAsyncError>>>,
+    cube: Option<Arc<GpuCube>>,
 }
 
 impl SceneProbe {
-    /// Allocates a square cubemap, six camera uniforms and one shared depth attachment.
+    /// Allocates a raw cubemap, shared depth attachment, camera uniforms and readback buffer.
     pub fn new(device: &Device, preview: &PreviewRenderer, resolution: u32) -> Result<Self> {
         let limits = device.limits();
         ensure!(
@@ -42,6 +47,19 @@ impl SceneProbe {
                 && limits.max_texture_array_layers >= FACE_COUNT as u32,
             "exterior reflection probe exceeds capture limits"
         );
+        let readback_pitch =
+            (resolution * 4).div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback_size = u64::from(readback_pitch) * u64::from(resolution) * FACE_COUNT as u64;
+        ensure!(
+            readback_size <= limits.max_buffer_size,
+            "exterior reflection readback exceeds device limits"
+        );
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("Exterior reflection readback"),
+            size: readback_size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("Exterior reflection capture"),
             size: Extent3d {
@@ -53,7 +71,7 @@ impl SceneProbe {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: COLOR,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let depth = image(
@@ -93,10 +111,13 @@ impl SceneProbe {
         });
         Ok(Self {
             faces,
+            texture,
             depth,
-            cube: preview.mirrors.bind_cube(device, &texture),
+            readback,
+            readback_pitch,
             resolution,
-            captured: AtomicBool::new(false),
+            pending: None,
+            cube: None,
         })
     }
 
@@ -118,14 +139,78 @@ impl SceneProbe {
         Ok(views)
     }
 
-    /// Estimates resident bytes for face texels, one depth attachment and camera uniforms.
+    /// Estimates peak GPU bytes, reserving both filtered cubes during replacement.
     pub fn resident_bytes(&self) -> u64 {
         let side = u64::from(self.resolution);
-        4 * (FACE_COUNT as u64 + 1) * side * side + FACE_COUNT as u64 * CAMERA_BYTES
+        let raw = 4 * (FACE_COUNT as u64 + 1) * side * side;
+        let cameras = FACE_COUNT as u64 * CAMERA_BYTES;
+        let mip_count = u32::BITS - self.resolution.leading_zeros();
+        let texels_per_face: u64 = (0..mip_count)
+            .map(|level| {
+                let width = side >> level;
+                width * width
+            })
+            .sum();
+        let filtered_swap = 2 * 4 * FACE_COUNT as u64 * texels_per_face;
+        raw + cameras + self.readback.size() + filtered_swap
+    }
+
+    /// Reports whether a raw capture still needs to finish readback and filtering.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Reports whether a complete filtered cube is available for sampling.
+    pub fn is_ready(&self) -> bool {
+        self.cube.is_some()
+    }
+
+    /// Checks readback without waiting and publishes a new cube only after filtering succeeds.
+    pub fn poll(
+        &mut self,
+        (device, queue): (&Device, &Queue),
+        preview: &PreviewRenderer,
+    ) -> Result<bool> {
+        let Some(pending) = &self.pending else {
+            return Ok(false);
+        };
+        if let Err(error) = device.poll(PollType::Poll) {
+            self.pending = None;
+            self.readback.unmap();
+            return Err(error).context("poll exterior reflection readback");
+        }
+        let completion = pending.try_recv();
+        if matches!(completion, Err(TryRecvError::Empty)) {
+            return Ok(false);
+        }
+        self.pending = None;
+        let pixels = completion
+            .context("exterior reflection readback callback disconnected")
+            .and_then(|result| {
+                result.context("map exterior reflection readback")?;
+                self.read_faces()
+            });
+        self.readback.unmap();
+        let prepared = probe_mips::prepare(pixels?, self.resolution)?;
+        self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
+        Ok(true)
+    }
+
+    fn read_faces(&self) -> Result<[Vec<[u8; 4]>; FACE_COUNT]> {
+        let mapped = self.readback.slice(..).get_mapped_range()?;
+        let row_bytes = self.resolution as usize * 4;
+        let pitch = self.readback_pitch as usize;
+        let face_bytes = pitch * self.resolution as usize;
+        Ok(std::array::from_fn(|face| {
+            mapped[face * face_bytes..(face + 1) * face_bytes]
+                .chunks_exact(pitch)
+                .flat_map(|row| row[..row_bytes].as_chunks::<4>().0.iter().copied())
+                .collect()
+        }))
     }
 
     pub(super) fn captured_cube(&self) -> Option<&GpuCube> {
-        self.captured.load(Ordering::Acquire).then_some(&self.cube)
+        self.cube.as_deref()
     }
 }
 
@@ -133,16 +218,20 @@ impl SceneRenderer {
     /// Captures the supplied exterior geometry into all six faces of a reusable probe.
     ///
     /// The capture draws static and instanced materials with directional light.
-    /// Mirror parts, shadow maps, and timing queries are excluded.
+    /// Mirror parts, shadow maps, and timing queries are excluded. A submitted
+    /// capture returns true; a pending readback leaves the current capture untouched.
     pub fn capture_probe(
         &self,
         gpu: (&Device, &Queue),
         preview: &PreviewRenderer,
-        probe: &SceneProbe,
+        probe: &mut SceneProbe,
         (camera, probe_yaw): (&CameraView, f32),
         scene: &SceneBatches<'_>,
         light: SceneLight,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if probe.is_pending() {
+            return Ok(false);
+        }
         let (device, queue) = gpu;
         let views = SceneProbe::views(camera, probe_yaw)?;
         let light_direction = Vec3::from_array(light.toward_light)
@@ -185,8 +274,24 @@ impl SceneRenderer {
             pass.set_bind_group(2, &self.resources.lighting, &[]);
             draw_batches(preview, &mut pass, scene, BatchPass::Material);
         }
+        encoder.copy_texture_to_buffer(
+            probe.texture.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &probe.readback,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(probe.readback_pitch),
+                    rows_per_image: Some(probe.resolution),
+                },
+            },
+            probe.texture.size(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        encoder.map_buffer_on_submit(&probe.readback, MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+        probe.pending = Some(receiver);
         queue.submit([encoder.finish()]);
-        probe.captured.store(true, Ordering::Release);
-        Ok(())
+        Ok(true)
     }
 }

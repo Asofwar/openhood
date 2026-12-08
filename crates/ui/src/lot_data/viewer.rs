@@ -30,13 +30,13 @@ const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
 struct ExteriorProbe {
     target: SceneProbe,
     objects: LotObjects,
-    captured: Option<Instant>,
+    requested_at: Option<Instant>,
 }
 
 impl ExteriorProbe {
     fn until_capture(&self) -> Duration {
-        self.captured.map_or(Duration::ZERO, |captured| {
-            EXTERIOR_PROBE_INTERVAL.saturating_sub(captured.elapsed())
+        self.requested_at.map_or(Duration::ZERO, |requested_at| {
+            EXTERIOR_PROBE_INTERVAL.saturating_sub(requested_at.elapsed())
         })
     }
 }
@@ -419,7 +419,7 @@ fn prepare_open_lot(
             Ok(ExteriorProbe {
                 target,
                 objects,
-                captured: None,
+                requested_at: None,
             })
         })();
         match result {
@@ -563,16 +563,24 @@ impl OpenLot {
             }
         }
         let exterior = matches!(options.view, BuildingView::Exterior);
+        if let Some(probe) = self
+            .exterior_probe
+            .as_mut()
+            .filter(|probe| probe.target.is_pending())
+        {
+            if let Err(error) = probe.target.poll(gpu, preview) {
+                self.structure_issues
+                    .push(format!("Exterior reflection filter: {error:#}"));
+            }
+        }
         if !exterior {
             if let Some(probe) = &mut self.exterior_probe {
                 probe.objects.release_probe_resources();
             }
         }
-        if let Some(probe) = self
-            .exterior_probe
-            .as_mut()
-            .filter(|probe| exterior && probe.until_capture().is_zero())
-        {
+        if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
+            exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
+        }) {
             let result = (|| -> Result<()> {
                 let views = SceneProbe::views(camera, self.probe_yaw)?;
                 let frame = probe.objects.update_probe(&self.assets, &views);
@@ -604,10 +612,10 @@ impl OpenLot {
                     visible.then_some(StaticBatch { mesh, parts: None })
                 }));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-                renderer.capture_probe(
+                let submitted = renderer.capture_probe(
                     gpu,
                     preview,
-                    &probe.target,
+                    &mut probe.target,
                     (camera, self.probe_yaw),
                     &SceneBatches {
                         surfaces: &capture_surfaces,
@@ -615,23 +623,30 @@ impl OpenLot {
                     },
                     options.light,
                 )?;
-                probe.captured = Some(Instant::now());
-                probe.objects.release_probe_resources();
+                if submitted {
+                    probe.requested_at = Some(Instant::now());
+                    probe.objects.release_probe_resources();
+                }
                 Ok(())
             })();
             if let Err(error) = result {
                 self.structure_issues
                     .push(format!("Exterior reflection probe: {error:#}"));
-                self.exterior_probe = None;
-                self.object_gpu.reserve_scene_probe(0)?;
+                probe.requested_at = Some(Instant::now());
+                probe.objects.release_probe_resources();
             }
         }
         let exterior_probe = self.exterior_probe.as_ref().filter(|_| exterior);
         let captured_probe = exterior_probe
-            .filter(|probe| probe.captured.is_some())
+            .filter(|probe| probe.target.is_ready())
             .map(|probe| &probe.target);
-        let probe_redraw =
-            exterior_probe.map(|probe| probe.until_capture().max(Duration::from_millis(16)));
+        let probe_redraw = self.exterior_probe.as_ref().and_then(|probe| {
+            if probe.target.is_pending() {
+                Some(Duration::from_millis(16))
+            } else {
+                exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
+            }
+        });
         let frame = self.objects.update_levels(&self.assets, camera, selected);
         let has_reflection_probe =
             captured_probe.is_some() || self.object_gpu.has_reflection_probe();

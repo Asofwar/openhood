@@ -9,6 +9,7 @@ use super::{
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 
 mod probe;
+mod probe_mips;
 mod resources;
 mod timing;
 pub use probe::SceneProbe;
