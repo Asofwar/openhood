@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
 
-use super::view::{CameraView, FOV_Y};
+use super::view::CameraView;
 
 pub(super) const CASCADES: usize = 3;
 const BLEND_FRACTION: f32 = 0.12;
@@ -129,7 +129,7 @@ pub fn camera_cascades(
     let right = up.cross(light).normalize();
     let up = light.cross(right);
     let eye = Vec3::from_array(camera.eye());
-    let side = (FOV_Y * 0.5).tan() * camera.aspect.hypot(1.);
+    let side = (camera.fov_y * 0.5).tan() * camera.aspect.hypot(1.);
     let mut previous_split = near;
     let mut previous_blend = near;
     let cascades = std::array::from_fn(|index| {
@@ -199,6 +199,51 @@ mod tests {
             [0.1, 1000.0],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cascades_follow_the_camera_fov_and_cover_wide_slice_corners() -> Result<()> {
+        let eye = Vec3::new(6., 9., 22.);
+        let target = (eye - Vec3::Z).to_array();
+        let aspect = 1.6;
+        let depths = [0.1, 200.];
+        let fit = |camera: CameraView| {
+            camera_cascades(&camera, [1., 2., 3.], CascadeSettings::default())?
+                .context("expected shadow cascades")
+        };
+        let with_horizontal_fov = |fov| {
+            CameraView::look_at_with_horizontal_fov(eye.to_array(), target, aspect, depths, fov)
+        };
+        let standard = fit(CameraView::look_at(eye.to_array(), target, aspect, depths)?)?;
+        let standard_horizontal = 2. * (22.5_f32.to_radians().tan() * aspect).atan();
+        let equivalent = fit(with_horizontal_fov(standard_horizontal)?)?;
+        let narrow = fit(with_horizontal_fov(35_f32.to_radians())?)?;
+        let wide_fov = 110_f32.to_radians();
+        let wide = fit(with_horizontal_fov(wide_fov)?)?;
+        for (index, cascade) in wide.iter().enumerate() {
+            let standard_projection = standard[index].projection.iter().flatten();
+            let equivalent_projection = equivalent[index].projection.iter().flatten();
+            for (standard, equivalent) in standard_projection.zip(equivalent_projection) {
+                assert!((standard - equivalent).abs() < 1e-5);
+            }
+            assert!(narrow[index].texel_size < standard[index].texel_size);
+            assert!(standard[index].texel_size < cascade.texel_size);
+            let projection = Mat4::from_cols_array_2d(&cascade.projection);
+            for depth in [cascade.near, cascade.far] {
+                let width = depth * (wide_fov * 0.5).tan();
+                for x in [-width, width] {
+                    for y in [-width / aspect, width / aspect] {
+                        let clip = projection.transform_point3(eye + Vec3::new(x, y, -depth));
+                        assert!(
+                            clip.x.abs() <= 1.
+                                && clip.y.abs() <= 1.
+                                && (0. ..=1.).contains(&clip.z)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

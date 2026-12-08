@@ -89,7 +89,13 @@ pub struct LotCamera {
     yaw: f32,
     pitch: f32,
     focus_distance: f32,
-    installed_profile: Option<InstalledCameraProfile>,
+    projection: LotProjection,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LotProjection {
+    Preview,
+    Installed(Option<InstalledCameraProfile>),
 }
 
 impl LotCamera {
@@ -107,7 +113,7 @@ impl LotCamera {
             } else {
                 1.
             },
-            installed_profile: None,
+            projection: LotProjection::Preview,
         }
     }
 
@@ -139,14 +145,22 @@ impl LotCamera {
         } else {
             target
         };
-        CameraView::look_at(
-            self.eye.to_array(),
-            target.to_array(),
-            size[0] as f32 / size[1] as f32,
-            self.installed_profile.map_or([0.08, 2_000.], |profile| {
-                profile.clipping_planes(self.focus_distance)
-            }),
-        )
+        let eye = self.eye.to_array();
+        let target = target.to_array();
+        let aspect = size[0] as f32 / size[1] as f32;
+        let preview_depths = [0.08, 2_000.];
+        match self.projection {
+            LotProjection::Preview => CameraView::look_at(eye, target, aspect, preview_depths),
+            LotProjection::Installed(profile) => CameraView::look_at_with_horizontal_fov(
+                eye,
+                target,
+                aspect,
+                profile.map_or(preview_depths, |profile| {
+                    profile.clipping_planes(self.focus_distance)
+                }),
+                45_f32.to_radians(),
+            ),
+        }
     }
 
     /// World direction toward the right edge of the view.
@@ -719,7 +733,9 @@ fn prepare_open_lot(
         center + Vec3::new(extent * 0.69, extent * 0.63, extent * 0.9),
         center,
     );
-    start.installed_profile = installed_camera;
+    if installed_settings.is_some() {
+        start.projection = LotProjection::Installed(installed_camera);
+    }
     let mut levels = lot.levels;
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.id.cmp(&b.id)));
     let expected_missing = if is_demo {
@@ -1178,17 +1194,19 @@ mod camera_tests {
     #[test]
     fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {
         let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z * 150.);
-        camera.installed_profile = Some(InstalledCameraProfile {
+        camera.projection = LotProjection::Installed(Some(InstalledCameraProfile {
             distances: [0.25, 0.75, 200., 3_000.],
             exponent: 2.0,
             zoom_close: 100.,
             zoom_distant: 200.,
-        });
+        }));
         let view = camera.view([120, 80])?;
         assert!(!view.sphere_visible([0., 0., 0.2], 0.));
         assert!(view.sphere_visible([0., 0., 0.4], 0.));
         assert!(view.sphere_visible([0., 0., 890.], 0.));
         assert!(!view.sphere_visible([0., 0., 910.], 0.));
+        assert!(view.sphere_visible([4., 0., 10.], 0.));
+        assert!(!view.sphere_visible([4.3, 0., 10.], 0.));
         Ok(())
     }
 

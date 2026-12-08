@@ -53,18 +53,48 @@ pub struct CameraView {
     pub(super) matrix: [[f32; 4]; 4],
     pub(super) direction: Vec3,
     pub(super) aspect: f32,
+    pub(super) fov_y: f32,
     pub(super) depths: [f32; 2],
     frustum: Option<ViewFrustum>,
 }
 
 impl CameraView {
-    /// Builds a 45-degree perspective view using Y as the vertical world axis.
-    pub fn look_at(
+    /// Builds a perspective view with a 45-degree vertical angle and Y up.
+    pub fn look_at(eye: [f32; 3], target: [f32; 3], aspect: f32, depths: [f32; 2]) -> Result<Self> {
+        let (eye, target) = Self::validate_framing(eye, target, aspect, depths)?;
+        let [near, far] = depths;
+        Ok(Self::perspective(eye, target, aspect, near, far))
+    }
+
+    /// Builds a perspective view with the given horizontal angle in radians.
+    pub fn look_at_with_horizontal_fov(
+        eye: [f32; 3],
+        target: [f32; 3],
+        aspect: f32,
+        depths: [f32; 2],
+        horizontal_fov_radians: f32,
+    ) -> Result<Self> {
+        let (eye, target) = Self::validate_framing(eye, target, aspect, depths)?;
+        ensure!(
+            horizontal_fov_radians > 0.0 && horizontal_fov_radians < std::f32::consts::PI,
+            "invalid horizontal field of view"
+        );
+        let fov_y = 2.0 * ((horizontal_fov_radians * 0.5).tan() / aspect).atan();
+        ensure!(
+            fov_y > 0.0 && fov_y < std::f32::consts::PI,
+            "invalid vertical field of view after aspect conversion"
+        );
+        let view = Self::perspective_with_fov(eye, target, aspect, depths, fov_y);
+        ensure!(view.frustum.is_some(), "invalid camera projection");
+        Ok(view)
+    }
+
+    fn validate_framing(
         eye: [f32; 3],
         target: [f32; 3],
         aspect: f32,
         [near, far]: [f32; 2],
-    ) -> Result<Self> {
+    ) -> Result<(Vec3, Vec3)> {
         let eye = Vec3::from_array(eye);
         let target = Vec3::from_array(target);
         ensure!(
@@ -79,10 +109,20 @@ impl CameraView {
                 && far > near,
             "invalid camera framing"
         );
-        Ok(Self::perspective(eye, target, aspect, near, far))
+        Ok((eye, target))
     }
 
     pub(super) fn perspective(eye: Vec3, target: Vec3, aspect: f32, near: f32, far: f32) -> Self {
+        Self::perspective_with_fov(eye, target, aspect, [near, far], FOV_Y)
+    }
+
+    fn perspective_with_fov(
+        eye: Vec3,
+        target: Vec3,
+        aspect: f32,
+        [near, far]: [f32; 2],
+        fov_y: f32,
+    ) -> Self {
         let direction = (target - eye).normalize();
         let up = if direction.y.abs() > 0.999 {
             Vec3::Z
@@ -90,15 +130,16 @@ impl CameraView {
             Vec3::Y
         };
         let matrix =
-            Mat4::perspective_rh(FOV_Y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
-        Self::from_projection(eye, target, direction, aspect, [near, far], matrix)
+            Mat4::perspective_rh(fov_y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
+        Self::from_projection(eye, target, direction, aspect, fov_y, [near, far], matrix)
     }
 
     pub(super) fn cube_faces(eye: Vec3, world_yaw: f32, [near, far]: [f32; 2]) -> [Self; 6] {
         // Viewed from inside, WebGPU cube faces use a left-handed camera.
         // In DDS face order, the vertical faces have their own up axes.
         let world_to_local = Quat::from_rotation_y(-world_yaw);
-        let projection = Mat4::perspective_lh(std::f32::consts::FRAC_PI_2, 1.0, near, far);
+        let fov_y = std::f32::consts::FRAC_PI_2;
+        let projection = Mat4::perspective_lh(fov_y, 1.0, near, far);
         [
             (Vec3::X, Vec3::Y),
             (Vec3::NEG_X, Vec3::Y),
@@ -111,7 +152,7 @@ impl CameraView {
             let forward = world_to_local * forward;
             let up = world_to_local * up;
             let matrix = projection * Mat4::look_to_lh(eye, forward, up);
-            Self::from_projection(eye, eye + forward, forward, 1.0, [near, far], matrix)
+            Self::from_projection(eye, eye + forward, forward, 1.0, fov_y, [near, far], matrix)
         })
     }
 
@@ -120,6 +161,7 @@ impl CameraView {
         target: Vec3,
         direction: Vec3,
         aspect: f32,
+        fov_y: f32,
         depths: [f32; 2],
         matrix: Mat4,
     ) -> Self {
@@ -130,6 +172,7 @@ impl CameraView {
             matrix,
             direction,
             aspect,
+            fov_y,
             depths,
             frustum: ViewFrustum::from_projection(matrix),
         }
@@ -263,6 +306,46 @@ mod tests {
         let camera = CameraView::look_at(eye, target, 1., [0.1, 100.])?;
         assert_eq!(camera.target(), target);
         Ok(())
+    }
+
+    #[test]
+    fn horizontal_fov_preserves_side_planes_across_aspects() -> Result<()> {
+        let eye = [0.0; 3];
+        let target = [0.0, 0.0, -4.0];
+        let angle = std::f32::consts::FRAC_PI_2;
+        let square = CameraView::look_at_with_horizontal_fov(eye, target, 1.0, [1.0, 20.0], angle)?;
+        let wide = CameraView::look_at_with_horizontal_fov(eye, target, 2.0, [1.0, 20.0], angle)?;
+        assert!((square.fov_y - angle).abs() < 1e-6);
+        assert!((wide.fov_y - 2.0 * 0.5_f32.atan()).abs() < 1e-6);
+        for view in [&square, &wide] {
+            assert_eq!(view.target(), target);
+            assert!(view.sphere_visible([4.5, 0.0, -5.0], 0.1));
+            assert!(!view.sphere_visible([5.5, 0.0, -5.0], 0.1));
+        }
+        let vertically_high = [[-0.1, 2.9, -5.1], [0.1, 3.1, -4.9]];
+        assert!(square.aabb_visible(vertically_high));
+        assert!(!wide.aabb_visible(vertically_high));
+        let default = CameraView::look_at(eye, target, 2.0, [1.0, 20.0])?;
+        assert_eq!(default.fov_y, FOV_Y);
+        assert_eq!(
+            CameraView::cube_faces(Vec3::ZERO, 0.0, [1.0, 20.0])[0].fov_y,
+            angle
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_horizontal_fov() {
+        for angle in [0.0, -0.5, std::f32::consts::PI, f32::INFINITY, f32::NAN] {
+            assert!(CameraView::look_at_with_horizontal_fov(
+                [0.0; 3],
+                [0.0, 0.0, -1.0],
+                1.0,
+                [1.0, 20.0],
+                angle
+            )
+            .is_err());
+        }
     }
 
     #[test]
