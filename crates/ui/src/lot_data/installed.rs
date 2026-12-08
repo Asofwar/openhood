@@ -606,7 +606,7 @@ fn read_objects(
             );
             return;
         }
-        if let Some(object) = object_spec(
+        if let Some(mut object) = object_spec(
             descriptor.dimensions,
             index,
             0,
@@ -614,6 +614,15 @@ fn read_objects(
             world_to_lot * (position - origin),
             world_to_lot * rotation,
         ) {
+            let scale = placement.plants.and_then(|group| {
+                let [plant] = group.instances.as_slice() else {
+                    return None;
+                };
+                (group.object_id_low == owner.native_id as u32
+                    && (0.001..=1000.).contains(&plant.instance_factor))
+                .then_some(plant.instance_factor)
+            });
+            object.scale = scale.unwrap_or(object.scale);
             out.push(object);
             attachments.add_root(owner);
         }

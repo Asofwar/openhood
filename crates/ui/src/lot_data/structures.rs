@@ -195,7 +195,7 @@ pub(super) fn prepare_structures_with_details(
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
-    roof_trim: Option<u32>,
+    lower_gable: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -324,8 +324,8 @@ pub(super) fn prepare_structures_with_details(
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
         horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
-        if roof_trim == Some(roof.id) {
-            trim_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
+        if lower_gable == Some(roof.id) {
+            lower_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         }
         push_part(
             &mut mesh,
@@ -520,7 +520,13 @@ fn horizontal_faces(
     }
 }
 
-fn trim_faces(mesh: &mut Mesh, bounds: GridRect, cell: f32, elevation: f32, shape: RoofShape) {
+fn lower_gable_faces(
+    mesh: &mut Mesh,
+    bounds: GridRect,
+    cell: f32,
+    elevation: f32,
+    shape: RoofShape,
+) {
     let RoofShape::GableSurface {
         axis,
         rise,
@@ -542,13 +548,15 @@ fn trim_faces(mesh: &mut Mesh, bounds: GridRect, cell: f32, elevation: f32, shap
     let height =
         |point: Vec2| elevation + rise * (1. - (point.dot(across) - center).abs() / half_span);
 
+    const STEP: f32 = 0.5;
+    const DEPTH: f32 = 0.25;
     let lo = 408.5 / 512.;
     let hi = 508.5 / 512.;
     let uv = [[lo, lo], [lo, hi], [hi, hi], [hi, lo]];
     let corners = [min, Vec2::new(min.x, max.y), max, Vec2::new(max.x, min.y)];
     for (from, to) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
         let edge = to - from;
-        let segments = (edge.length() * 2.) as u32;
+        let segments = (edge.length() / STEP) as u32;
         let step = edge / segments as f32;
         for index in 0..segments {
             let a = from + step * index as f32;
@@ -558,12 +566,36 @@ fn trim_faces(mesh: &mut Mesh, bounds: GridRect, cell: f32, elevation: f32, shap
                 mesh,
                 &[
                     xyz(a, top_a),
-                    xyz(a, top_a - 0.25),
-                    xyz(b, top_b - 0.25),
+                    xyz(a, top_a - DEPTH),
+                    xyz(b, top_b - DEPTH),
                     xyz(b, top_b),
                 ],
                 &uv,
             );
+        }
+    }
+
+    let [width, depth] = ((max - min) / STEP).as_uvec2().to_array();
+    let odd_origin = (((min.x + min.y) / STEP) as i32).rem_euclid(2) == 1;
+    let lo = 0.5 / 512.;
+    let atlas = [[lo, lo], [hi, lo], [lo, hi], [hi, hi]];
+    for z in 0..depth {
+        for x in 0..width {
+            let corner = min + STEP * Vec2::new(x as f32, z as f32);
+            let points = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE].map(|offset| {
+                let point = corner + STEP * offset;
+                xyz(point, height(point) - DEPTH)
+            });
+            // UVs can differ across the shared diagonal, so each triangle has its own corners.
+            let odd = ((x + z) % 2 == 1) ^ odd_origin;
+            let (triangles, coordinates) = if odd {
+                ([[0, 1, 2], [1, 3, 2]], [[0, 3, 2], [0, 1, 3]])
+            } else {
+                ([[1, 3, 0], [3, 2, 0]], [[0, 1, 2], [1, 3, 2]])
+            };
+            for (triangle, uv) in triangles.into_iter().zip(coordinates) {
+                push_face(mesh, &triangle.map(|i| points[i]), &uv.map(|i| atlas[i]));
+            }
         }
     }
 }

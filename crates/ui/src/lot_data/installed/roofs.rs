@@ -51,7 +51,7 @@ pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofReso
 impl RoofResources {
     pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, Option<u32>) {
         let mut issues = Vec::new();
-        let mut trim = None;
+        let mut lower_gable = None;
         for piece in &self.roof.pieces {
             match self.surface(world, vfs, piece) {
                 Ok((mut roof, texture)) => {
@@ -62,11 +62,13 @@ impl RoofResources {
                         texture: Some(AssetKey(texture)),
                     });
                     roof.material = material;
-                    // The complete perimeter is known for a single, unobstructed TallGable.
+                    // The complete lower surfaces are known for an unobstructed TallGable.
                     if self.roof.pieces.len() == 1 {
-                        match trim_atlas(vfs, texture) {
-                            Ok(()) => trim = Some(roof.id),
-                            Err(error) => issues.push(format!("Roof {} trim: {error:#}", roof.id)),
+                        match check_gable_atlas(vfs, texture) {
+                            Ok(()) => lower_gable = Some(roof.id),
+                            Err(error) => {
+                                issues.push(format!("Roof {} lower surfaces: {error:#}", roof.id))
+                            }
                         }
                     }
                     world.roofs.push(roof);
@@ -74,7 +76,7 @@ impl RoofResources {
                 Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
             }
         }
-        (issues, trim)
+        (issues, lower_gable)
     }
 
     pub(in crate::lot_data) fn gable_walls(
@@ -247,12 +249,12 @@ impl RoofResources {
     }
 }
 
-fn trim_atlas(vfs: &Vfs, key: Tgi) -> Result<()> {
+fn check_gable_atlas(vfs: &Vfs, key: Tgi) -> Result<()> {
     let bytes = read_catalog(vfs, key)?;
     let atlas = texture::parse(&bytes)?;
     ensure!(
         atlas.face_count() == 1 && atlas.mips()[0].dimensions() == (512, 512),
-        "expected a 512 × 512 roof atlas for the trim"
+        "expected a 512 × 512 roof atlas"
     );
     Ok(())
 }

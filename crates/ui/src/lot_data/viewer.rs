@@ -265,7 +265,7 @@ fn prepare_open_lot(
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
     let mut roof_walls = Vec::new();
-    let mut roof_trim = None;
+    let mut lower_gable = None;
     let mut roof_atlas = None;
     let mut world_heading = None;
     let mut world_color = None;
@@ -296,9 +296,9 @@ fn prepare_open_lot(
         }
         structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
         if let Some(roof) = parts.roof {
-            let (issues, trim) = roof.apply(&mut lot, &vfs);
+            let (issues, lower) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
-            roof_trim = trim;
+            lower_gable = lower;
             match roof.gable_walls(&mut lot, &parts.upper_edges) {
                 Ok(gables) => {
                     roof_walls = gables.walls;
@@ -417,7 +417,7 @@ fn prepare_open_lot(
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
-        roof_trim,
+        lower_gable,
     )?
     .map(|structures| -> Result<_> {
         let (mesh, issues) =

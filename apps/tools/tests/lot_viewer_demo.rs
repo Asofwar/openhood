@@ -120,13 +120,14 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .iter()
         .enumerate()
         .find(|(index, part)| {
-            part.kind == StructureKind::Roof && actual_building.mesh().parts[*index].len() == 612
+            part.kind == StructureKind::Roof && actual_building.mesh().parts[*index].len() == 4356
         })
         .map(|(index, part)| (actual_building.mesh().parts[index].clone(), part))
-        .expect("100 original half-cell perimeter strips");
+        .expect("100 perimeter strips and 624 underside cells");
     assert_eq!(roof_part.material, spec.roofs[0].material);
     let mesh = actual_building.mesh();
-    let strips = roof_indices.start + 12..roof_indices.end;
+    let underside_start = roof_indices.start + 612;
+    let strips = roof_indices.start + 12..underside_start;
     for (strip, quad) in strips.step_by(6).enumerate() {
         let p =
             (0..6).map(|offset| &mesh.vertices[mesh.triangles[quad as usize + offset] as usize]);
@@ -142,6 +143,36 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         assert_eq!(vertices[2].uv, [508.5 / 512., 508.5 / 512.]);
         assert_eq!(vertices[5].uv, [508.5 / 512., 408.5 / 512.]);
     }
+    let underside = &mesh.triangles[underside_start as usize..roof_indices.end as usize];
+    assert_eq!(underside.len(), 1248 * 3);
+    let lo = 0.5 / 512.;
+    let hi = 508.5 / 512.;
+    let uv_corners = [[lo, lo], [hi, lo], [lo, hi], [hi, hi]];
+    for (cell, corners) in underside.as_chunks::<6>().0.iter().enumerate() {
+        let (x, z) = (cell % 26, cell / 26);
+        let (start_x, start_z) = (3.5 + x as f32 * 0.5, 3.5 + z as f32 * 0.5);
+        let (point_order, uv_order) = if (x + z) % 2 == 0 {
+            ([1, 3, 0, 3, 2, 0], [0, 1, 2, 1, 3, 2])
+        } else {
+            ([0, 1, 2, 1, 3, 2], [0, 3, 2, 0, 1, 3])
+        };
+        for ((&index, point), uv) in corners.iter().zip(point_order).zip(uv_order) {
+            let vertex = &mesh.vertices[index as usize];
+            let x = start_x + (point % 2) as f32 * 0.5;
+            let z = start_z + (point / 2) as f32 * 0.5;
+            assert_eq!([vertex.position[0], vertex.position[2]], [x, z]);
+            assert!((vertex.position[1] - (4.90329 - (x - 10.).abs() * 0.3443276)).abs() < 0.0001);
+            assert!(vertex.normal[1] < 0.);
+            assert_eq!(vertex.uv, uv_corners[uv]);
+        }
+    }
+    let tree_key: Tgi = "319E4F1D:00000000:000000000000046B".parse()?;
+    let tree = spec
+        .objects
+        .iter()
+        .find(|object| object.model.0 == tree_key)
+        .expect("installed Monotone tree");
+    assert_eq!(tree.scale, 1.069_011_1);
     let structures = prepare_structures(&spec)?.unwrap();
     let roof_part = structures
         .parts()

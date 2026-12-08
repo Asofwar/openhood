@@ -63,7 +63,7 @@ pub struct PlantGroup {
 pub struct PlantInstance {
     /// Columns of the saved affine matrix, with translation in the fourth column.
     pub columns: [[f32; 4]; 4],
-    /// Scalar stored after the world matrix. Its application is unverified.
+    /// Uniform size factor applied to the original plant's dimensions.
     pub instance_factor: f32,
 }
 
