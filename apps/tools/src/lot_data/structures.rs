@@ -7,7 +7,7 @@ use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::preview::{
     prepare_mesh, wgpu, GpuMesh, PreparedMesh, PreparedTexture, PreviewRenderer,
 };
-use oh_world::lot::{Axis, GridRect, LotSpec, RoofShape, WallSpec};
+use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
 use super::{load_lot_images, TextureErrors};
 
@@ -44,14 +44,14 @@ pub enum RoofVisibility {
 }
 
 /// Static mesh and draw metadata for one authored building.
-pub struct Structures<'a> {
-    lot: &'a LotSpec,
+pub struct Structures {
+    materials: Vec<MaterialSpec>,
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
     elevations: BTreeMap<u32, f32>,
 }
 
-impl Structures<'_> {
+impl Structures {
     /// Returns the static geometry for all building parts.
     pub fn mesh(&self) -> &PreparedMesh {
         &self.mesh
@@ -71,7 +71,7 @@ impl Structures<'_> {
         load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
     ) -> Result<(GpuMesh, TextureErrors)> {
         let used = self.parts.iter().map(|part| part.material).collect();
-        let (images, errors) = load_lot_images(self.lot, &used, load_texture);
+        let (images, errors) = load_lot_images(&self.materials, &used, load_texture);
         let slots: BTreeMap<_, _> = images
             .keys()
             .enumerate()
@@ -135,7 +135,7 @@ impl Structures<'_> {
 }
 
 /// Builds wall surfaces, floors and roofs once from validated lot coordinates.
-pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures<'_>>> {
+pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
         .levels
@@ -244,7 +244,7 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures<'_>>> {
         return Ok(None);
     }
     Ok(Some(Structures {
-        lot,
+        materials: lot.materials.clone(),
         mesh: prepare_mesh(&mesh)?,
         parts,
         elevations,

@@ -7,12 +7,16 @@ use oh_render::{
     preview::{wgpu, PixelLayout, PreparedMesh, PreparedTexture},
     terrain::{self, Paint, PaintLayer, TerrainGrid},
 };
-use oh_world::lot::LotSpec;
+use oh_world::lot::{LotSpec, MaterialSpec};
 
+/// Procedurally authored demonstration lot and resources.
+pub mod demo;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
 /// Structure geometry and camera-dependent cutaway for authored lots.
 pub mod structures;
+/// Scene loading and rendering shared by the viewer and its checks.
+pub mod viewer;
 
 /// CPU terrain mesh and the paint inputs resolved from an authored lot.
 pub struct TerrainPreview<'a> {
@@ -78,7 +82,7 @@ pub fn prepare_terrain(
     let used: BTreeSet<_> = std::iter::once(base)
         .chain(layers.iter().map(|&(id, _)| id))
         .collect();
-    let (images, texture_errors) = load_lot_images(lot, &used, load_texture);
+    let (images, texture_errors) = load_lot_images(&lot.materials, &used, load_texture);
     Ok(TerrainPreview {
         mesh,
         texture_errors,
@@ -92,14 +96,13 @@ pub fn prepare_terrain(
 type TextureErrors = BTreeMap<u32, String>;
 
 fn load_lot_images(
-    lot: &LotSpec,
+    materials: &[MaterialSpec],
     used: &BTreeSet<u32>,
     mut load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
 ) -> (BTreeMap<u32, PreparedTexture>, TextureErrors) {
     let mut images = BTreeMap::new();
     let mut texture_errors = BTreeMap::new();
-    for material in lot
-        .materials
+    for material in materials
         .iter()
         .filter(|material| used.contains(&material.id))
     {

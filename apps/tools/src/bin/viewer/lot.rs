@@ -1,0 +1,407 @@
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use eframe::{egui, egui_wgpu};
+use oh_render::preview::{
+    CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+};
+use oh_tools::lot_data::{
+    demo,
+    structures::{BuildingView, RoofVisibility},
+    viewer::{open_lot, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
+};
+use oh_ui::viewer;
+
+use super::{ensure_viewport, paint_viewport};
+
+type OpenRequest = (u64, String);
+type OpenResult = (u64, Result<OpenLot>);
+
+#[derive(Default)]
+struct LatestOpen {
+    issued: u64,
+    pending: Option<u64>,
+}
+
+impl LatestOpen {
+    fn issue(&mut self) -> u64 {
+        self.issued += 1;
+        self.pending = Some(self.issued);
+        self.issued
+    }
+
+    fn accept(&mut self, result: u64) -> bool {
+        if self.pending == Some(result) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(super) struct LotApp {
+    source: String,
+    request_name: String,
+    requests: mpsc::Sender<OpenRequest>,
+    results: mpsc::Receiver<OpenResult>,
+    latest: LatestOpen,
+    open_error: Option<String>,
+    render_error: Option<String>,
+    loaded: Option<OpenLot>,
+    frame_status: LotFrameStatus,
+    camera: Option<LotCamera>,
+    options: LotFrameOptions,
+    gpu: egui_wgpu::RenderState,
+    preview: Arc<PreviewRenderer>,
+    renderer: SceneRenderer,
+    target: Option<(RenderTarget, egui::TextureId)>,
+}
+
+impl LotApp {
+    pub(super) fn new(
+        cc: &eframe::CreationContext<'_>,
+        preset: String,
+        sources: Vec<PathBuf>,
+        locale: u8,
+        cache_mib: usize,
+    ) -> Result<Self> {
+        let gpu = cc
+            .wgpu_render_state
+            .clone()
+            .context("wgpu is unavailable")?;
+        let preview = Arc::new(PreviewRenderer::new(&gpu.device, &gpu.queue));
+        let renderer = SceneRenderer::new(&gpu.device, &preview, CascadeSettings::default())?;
+        let budget = cache_mib
+            .checked_mul(1024 * 1024)
+            .context("lot cache budget is too large")?;
+        let (requests, incoming) = mpsc::channel::<OpenRequest>();
+        let (outgoing, results) = mpsc::channel();
+        let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+        let worker_preview = Arc::clone(&preview);
+        let context = cc.egui_ctx.clone();
+        thread::Builder::new()
+            .name("openhood-lot-open".into())
+            .spawn(move || {
+                while let Ok(first) = incoming.recv() {
+                    let (id, source) = incoming.try_iter().last().unwrap_or(first);
+                    let result = open_lot(
+                        &source,
+                        &sources,
+                        locale,
+                        budget,
+                        (&device, &queue),
+                        &worker_preview,
+                    );
+                    if outgoing.send((id, result)).is_err() {
+                        break;
+                    }
+                    context.request_repaint();
+                }
+            })?;
+        let mut app = Self {
+            source: preset,
+            request_name: String::new(),
+            requests,
+            results,
+            latest: LatestOpen::default(),
+            open_error: None,
+            render_error: None,
+            loaded: None,
+            frame_status: LotFrameStatus::default(),
+            camera: None,
+            options: LotFrameOptions {
+                view: BuildingView::Exterior,
+                roofs: RoofVisibility::ExteriorOnly,
+                light: SceneLight::default(),
+            },
+            gpu,
+            preview,
+            renderer,
+            target: None,
+        };
+        app.request();
+        Ok(app)
+    }
+
+    fn request(&mut self) {
+        let source = self.source.trim();
+        let id = self.latest.issue();
+        if source.is_empty() {
+            self.latest.accept(id);
+            self.open_error = Some("Enter a preset or a path to a lot JSON file.".into());
+            return;
+        }
+        self.request_name = source.to_owned();
+        self.open_error = None;
+        if self.requests.send((id, self.request_name.clone())).is_err() {
+            self.latest.accept(id);
+            self.open_error = Some("The lot loader is unavailable.".into());
+        }
+    }
+
+    fn receive(&mut self) {
+        for (id, result) in self.results.try_iter() {
+            if !self.latest.accept(id) {
+                continue;
+            }
+            match result {
+                Ok(lot) => {
+                    self.camera = Some(lot.start);
+                    self.loaded = Some(lot);
+                    self.frame_status = LotFrameStatus::default();
+                    self.options.view = BuildingView::Exterior;
+                    self.open_error = None;
+                    self.render_error = None;
+                }
+                Err(error) => self.open_error = Some(format!("{error:#}")),
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        if viewer::header_for(ui, "Lot viewer", self.loaded.is_some()) {
+            self.camera = self.loaded.as_ref().map(|lot| lot.start);
+        }
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            let source_label = ui.label("Preset or lot file");
+            let width = (ui.available_width() - 148.).max(180.);
+            let source = ui
+                .add(egui::TextEdit::singleline(&mut self.source).desired_width(width))
+                .labelled_by(source_label.id);
+            let enter =
+                source.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("Open").clicked() || enter {
+                self.request();
+            }
+            if ui.button("Open demo").clicked() {
+                self.source = demo::PRESET.into();
+                self.request();
+            }
+        });
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        if let Some(lot) = &self.loaded {
+            ui.heading(&lot.title);
+            ui.add_space(12.);
+            egui::ComboBox::from_label("View")
+                .selected_text(match self.options.view {
+                    BuildingView::Exterior => "Exterior".into(),
+                    BuildingView::Cutaway(id) => format!("Level {id}"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.options.view, BuildingView::Exterior, "Exterior");
+                    for level in &lot.levels {
+                        ui.selectable_value(
+                            &mut self.options.view,
+                            BuildingView::Cutaway(level.id),
+                            format!("Level {}", level.id),
+                        );
+                    }
+                });
+            egui::ComboBox::from_label("Roof")
+                .selected_text(roof_label(self.options.roofs))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        RoofVisibility::ExteriorOnly,
+                        RoofVisibility::Always,
+                        RoofVisibility::Hidden,
+                    ] {
+                        ui.selectable_value(&mut self.options.roofs, mode, roof_label(mode));
+                    }
+                });
+            ui.checkbox(&mut self.options.light.shadows, "Shadows");
+            ui.add_space(12.);
+            ui.separator();
+            ui.add_space(10.);
+            ui.strong("Objects");
+            ui.label(format!(
+                "{} visible of {}",
+                self.frame_status.drawn, self.frame_status.placed
+            ));
+            if self.frame_status.loading != 0 {
+                ui.label(format!("{} loading", self.frame_status.loading));
+            }
+            if self.frame_status.over_budget != 0 {
+                ui.label(format!(
+                    "{} skipped by GPU budget",
+                    self.frame_status.over_budget
+                ));
+            }
+            if !self.frame_status.issues.is_empty() {
+                let count = self.frame_status.issues.len();
+                let heading = match (count, self.frame_status.expected_omissions) {
+                    (1, 1) => "1 expected omission".into(),
+                    (1, 0) => "1 resource issue".into(),
+                    _ => format!("{count} resource issues"),
+                };
+                egui::CollapsingHeader::new(heading).show(ui, |ui| {
+                    for issue in &self.frame_status.issues {
+                        ui.label(issue);
+                    }
+                });
+            }
+        }
+        if self.latest.pending.is_some() {
+            ui.add_space(10.);
+            ui.label(format!("Opening {}…", self.request_name));
+        }
+        if let Some(error) = self.open_error.as_ref().or(self.render_error.as_ref()) {
+            ui.add_space(8.);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(camera) = &self.camera {
+            ui.add_space(12.);
+            ui.separator();
+            ui.add_space(10.);
+            ui.strong("Camera");
+            ui.label("Drag to look · Scroll to fly");
+            ui.label("WASD move · Q / E down / up");
+            ui.label("Hold Shift to move faster");
+            ui.add_space(5.);
+            ui.monospace(format!(
+                "X {:.1}  Y {:.1}  Z {:.1}",
+                camera.eye.x, camera.eye.y, camera.eye.z
+            ));
+        }
+    }
+
+    fn viewport(&mut self, ui: &mut egui::Ui) {
+        let (Some(lot), Some(camera)) = (&mut self.loaded, &mut self.camera) else {
+            let pending = self.latest.pending.is_some();
+            let message = if pending {
+                "Opening lot…"
+            } else {
+                "Open a preset or a lot JSON file to begin."
+            };
+            viewer::viewport_message(ui, message, pending);
+            return;
+        };
+        let (rect, response) = ui.allocate_exact_size(
+            ui.available_size().max(egui::vec2(1., 1.)),
+            egui::Sense::click_and_drag(),
+        );
+        camera_input(ui, &response, camera);
+        ensure_viewport(ui, &self.gpu, &mut self.target, rect);
+        let Some((target, id)) = &self.target else {
+            return;
+        };
+        let drawn = camera.view(target.size).and_then(|view| {
+            lot.draw(
+                (&self.gpu.device, &self.gpu.queue),
+                &self.preview,
+                &self.renderer,
+                target,
+                &view,
+                &self.options,
+            )
+        });
+        match drawn {
+            Ok((status, _)) => {
+                if status.pending_resources > 0 || status.loading > 0 {
+                    ui.ctx().request_repaint_after(Duration::from_millis(32));
+                } else if status.drawn != self.frame_status.drawn
+                    || status.issues != self.frame_status.issues
+                    || self.render_error.is_some()
+                {
+                    ui.ctx().request_repaint();
+                }
+                self.frame_status = status;
+                self.render_error = None;
+                paint_viewport(ui, rect, *id);
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                viewer::viewport_message(ui, &error, false);
+                if self.render_error.as_deref() != Some(&error) {
+                    ui.ctx().request_repaint();
+                }
+                self.render_error = Some(error);
+            }
+        }
+    }
+}
+
+impl eframe::App for LotApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.receive();
+        egui::Panel::top("lot-title")
+            .resizable(false)
+            .frame(viewer::panel_frame())
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::left("lot-inspector")
+            .resizable(false)
+            .exact_size(240.)
+            .frame(viewer::panel_frame())
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.viewport(ui));
+    }
+}
+
+fn roof_label(mode: RoofVisibility) -> &'static str {
+    match mode {
+        RoofVisibility::ExteriorOnly => "Exterior only",
+        RoofVisibility::Always => "Always visible",
+        RoofVisibility::Hidden => "Hidden",
+    }
+}
+
+fn camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) {
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if response.dragged() {
+        let delta = response.drag_delta();
+        camera.look(delta.x, delta.y);
+    }
+    if response.hovered() {
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        camera.dolly(scroll * 0.022);
+    }
+    if response.has_focus() {
+        let (right, up, forward, distance) = ui.input(|input| {
+            let active = |key| input.key_down(key) || input.key_pressed(key);
+            let axis =
+                |positive, negative| f32::from(active(positive)) - f32::from(active(negative));
+            let speed = if input.modifiers.shift { 16. } else { 6. };
+            (
+                axis(egui::Key::D, egui::Key::A),
+                axis(egui::Key::E, egui::Key::Q),
+                axis(egui::Key::W, egui::Key::S),
+                input.stable_dt.clamp(1. / 120., 0.055) * speed,
+            )
+        });
+        if right != 0. || up != 0. || forward != 0. {
+            camera.walk(right, up, forward, distance);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LatestOpen;
+
+    #[test]
+    fn stale_open_results_never_replace_the_latest_request() {
+        let mut latest = LatestOpen::default();
+        let first = latest.issue();
+        let second = latest.issue();
+        let third = latest.issue();
+        assert!(!latest.accept(second));
+        assert!(latest.accept(third));
+        assert!(!latest.accept(first));
+        assert!(!latest.accept(third));
+    }
+}

@@ -281,14 +281,14 @@ fn building() -> anyhow::Result<LotSpec> {
     )
 }
 
-fn vertices<'a>(building: &'a Structures<'_>, part: usize) -> impl Iterator<Item = [f32; 3]> + 'a {
+fn vertices(building: &Structures, part: usize) -> impl Iterator<Item = [f32; 3]> + '_ {
     let mesh = building.mesh();
     mesh.triangles[mesh.parts[part].start as usize..mesh.parts[part].end as usize]
         .iter()
         .map(|&index| mesh.vertices[index as usize].position)
 }
 
-fn contains_wall_point(building: &Structures<'_>, part: usize, [x, y]: [f32; 2]) -> bool {
+fn contains_wall_point(building: &Structures, part: usize, [x, y]: [f32; 2]) -> bool {
     let positions: Vec<_> = vertices(building, part).collect();
     positions.as_chunks::<3>().0.iter().any(|triangle| {
         let signs = (0..3).map(|i| {
