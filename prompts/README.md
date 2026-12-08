@@ -22,7 +22,7 @@ Codex сам прочитает `AGENTS.md`, файл задачи и связа
 
 ## Порядок
 
-**Сейчас в работе: [prompts/realign/](realign/README.md)**, возврат движка к данным игры. Начинать с `realign/01-rig.md`.
+**Сейчас в работе:** [prompts/realign/](realign/README.md) задачи 04–06 (движок на данных игры), затем [prompts/script-host/](script-host/README.md) (запуск оригинальных сборок игры). Задачи realign 07–08 отменены.
 
 
 | Этап | Задачи | Результат |
