@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -27,6 +30,10 @@ fn key(lot: Tgi, (type_id, group): (u32, u32)) -> Tgi {
     }
 }
 
+pub(super) fn floor_pattern_data(package: &Package, lot: Tgi) -> Result<Cow<'_, [u8]>> {
+    resource(package, key(lot, FLOOR_PATTERNS))
+}
+
 /// Geometry that differs from the ordinary full four-corner flat floor.
 #[derive(Default)]
 pub(in crate::lot_data) struct GroundFloorGeometry {
@@ -44,7 +51,7 @@ pub(super) fn add_ground_floors(
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
 ) -> Result<GroundFloorGeometry> {
-    let pattern_data = resource(package, key(lot, FLOOR_PATTERNS))?;
+    let pattern_data = floor_pattern_data(package, lot)?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
     let flag_data = resource(package, key(lot, FLOOR_FLAGS))?;
     let flags = lot::parse_floor_flags(&flag_data)?;
@@ -202,7 +209,7 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
 
     let floor_palette =
         lot::parse_floor_finish_palette(&resource(package, key(lot, FLOOR_PALETTE))?)?;
-    let pattern_data = resource(package, key(lot, FLOOR_PATTERNS))?;
+    let pattern_data = floor_pattern_data(package, lot)?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
     let floor_program = |id| {
         let [_, first, second, preset] = floor_palette.get(&id)?.key_ordinals;

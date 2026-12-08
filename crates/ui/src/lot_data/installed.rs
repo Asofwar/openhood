@@ -451,6 +451,11 @@ fn read_elevated_floors(
         flags.size == spec.size && flags.levels == heights.levels,
         "floor flags do not match the elevation grid"
     );
+    let pattern_data = finishes::floor_pattern_data(package, key).ok();
+    let patterns = pattern_data
+        .as_deref()
+        .and_then(|data| lot::parse_floor_patterns(data).ok())
+        .filter(|patterns| patterns.size == heights.size && patterns.levels == heights.levels);
     let mut skipped = 0;
     for level in 1..flags.levels {
         let mut elevation = None;
@@ -474,6 +479,9 @@ fn read_elevated_floors(
                     continue;
                 }
                 elevation = Some(y);
+                if patterns.as_ref().and_then(|grid| grid.sample(level, x, z)) == Some([0; 4]) {
+                    continue;
+                }
                 spec.floors.push(FloorSpec {
                     id: u32::try_from(spec.floors.len())?,
                     level,

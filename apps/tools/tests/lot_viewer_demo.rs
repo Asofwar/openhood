@@ -6,7 +6,7 @@ use oh_render::preview::{
 };
 use oh_tools::{
     lot_data::{
-        demo,
+        demo, installed,
         objects::{LotObjects, ObjectStatus},
         structures::{prepare_structures, BuildingView, RoofVisibility, StructureKind},
         viewer::{open_lot, LotFrameOptions},
@@ -23,6 +23,21 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
     let world = std::path::PathBuf::from(root)
         .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let larger = installed::read_lot(&world, "D063545B:00000000:6C11001B1FD9D1B0".parse()?)?.spec;
+    for (id, height, count) in [(1, 0.75, 168), (2, 3.75, 0)] {
+        assert!(larger
+            .levels
+            .iter()
+            .any(|level| level.id == id && level.elevation == height));
+        assert_eq!(
+            larger
+                .floors
+                .iter()
+                .filter(|floor| floor.level == id)
+                .count(),
+            count
+        );
+    }
     let imposter: Tgi = "01661233:00B0C507:6C11001BA64BDAF0".parse()?;
     let override_dir = tempfile::tempdir()?;
     let override_path = override_dir.path().join("other-world.package");
@@ -129,7 +144,16 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert_eq!(spec.objects.len(), 58);
     let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
     assert_eq!(ground, 177);
-    assert_eq!(spec.floors.len() - ground, 182);
+    let upper: std::collections::BTreeSet<_> = spec
+        .floors
+        .iter()
+        .filter(|floor| floor.level != 0)
+        .map(|floor| (floor.level, floor.bounds.min, floor.bounds.max))
+        .collect();
+    let expected_upper = (4..16)
+        .flat_map(|x| (4..15).map(move |z| (1, [x, z], [x + 1, z + 1])))
+        .collect();
+    assert_eq!(upper, expected_upper);
     assert_eq!(spec.walls.len(), 67);
     let actual_building = lot.structures().expect("installed building");
     let mut visible = Vec::new();
