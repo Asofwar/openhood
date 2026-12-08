@@ -17,6 +17,7 @@ use oh_render::{
 };
 use oh_vfs::Vfs;
 use oh_world::neighborhood::CellCoord;
+use oh_world::streets::{StreetNetwork, StreetRoute};
 
 use crate::{
     lot_data::{
@@ -30,7 +31,12 @@ use crate::{
 
 use super::{CityStream, LoadedCell, LoadedLot};
 
+mod streets;
+use streets::StreetLayer;
+
 const SURFACE_BUDGET: usize = 16 * 1024 * 1024;
+const STREET_BUDGET: usize = 512 * 1024;
+const ROUTE_BUDGET: usize = 128 * 1024;
 const OBJECT_BUDGET: usize = 8 * 1024 * 1024;
 const OBJECT_CAPACITY: u32 = 2048;
 
@@ -59,6 +65,8 @@ pub struct CityGraphics {
     cells: BTreeMap<CellCoord, CellMeshes>,
     failed: BTreeMap<CellCoord, (u32, String)>,
     last_visible_wait: Option<Duration>,
+    streets: Option<StreetLayer>,
+    route: Option<StreetLayer>,
 }
 
 impl CityGraphics {
@@ -81,7 +89,35 @@ impl CityGraphics {
             cells: BTreeMap::new(),
             failed: BTreeMap::new(),
             last_visible_wait: None,
+            streets: None,
+            route: None,
         })
+    }
+
+    /// Prepares authored road and sidewalk geometry independently of lot residency.
+    pub fn show_streets(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        network: &StreetNetwork,
+    ) -> Result<()> {
+        self.streets = streets::surfaces(gpu, preview, network, STREET_BUDGET)?;
+        Ok(())
+    }
+
+    /// Replaces the highlighted outdoor route, using a separate bounded mesh.
+    pub fn show_route(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        network: &StreetNetwork,
+        route: Option<&StreetRoute>,
+    ) -> Result<()> {
+        self.route = match route {
+            Some(route) => streets::highlight(gpu, preview, network, route, ROUTE_BUDGET)?,
+            None => None,
+        };
+        Ok(())
     }
 
     /// Renders admitted cells in one color/depth pass with a shared camera and shadows.
@@ -99,6 +135,12 @@ impl CityGraphics {
             .cells
             .values()
             .flat_map(|cell| &cell.meshes)
+            .chain(
+                self.streets
+                    .iter()
+                    .chain(&self.route)
+                    .map(|layer| &layer.mesh),
+            )
             .map(|mesh| StaticBatch { mesh, parts: None })
             .collect();
         let frame = self.objects.update(&self.assets, camera);
@@ -128,6 +170,12 @@ impl CityGraphics {
                 .values()
                 .map(|cell| cell.bytes as u64)
                 .sum::<u64>()
+                + self
+                    .streets
+                    .iter()
+                    .chain(&self.route)
+                    .map(|layer| layer.bytes as u64)
+                    .sum::<u64>()
                 + prepared.stats.resident_bytes,
             gpu_budget: SURFACE_BUDGET + OBJECT_BUDGET,
             last_visible_wait: self.last_visible_wait,
@@ -173,8 +221,10 @@ impl CityGraphics {
             .min_by(|(a, _), (b, _)| distance(*a).total_cmp(&distance(*b)).then_with(|| a.cmp(b)));
         if let Some((coord, data)) = next {
             let revision = stream.revision(coord);
-            let remaining =
-                SURFACE_BUDGET - self.cells.values().map(|cell| cell.bytes).sum::<usize>();
+            let remaining = SURFACE_BUDGET
+                - STREET_BUDGET
+                - ROUTE_BUDGET
+                - self.cells.values().map(|cell| cell.bytes).sum::<usize>();
             match cell_meshes(
                 gpu,
                 preview,

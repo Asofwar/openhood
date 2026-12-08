@@ -112,6 +112,11 @@ impl HouseholdSession {
         &self.lot
     }
 
+    /// Provides the current home navmesh for a trip that starts or ends on the lot.
+    pub fn navigation(&self) -> &Navigation {
+        &self.nav
+    }
+
     /// Creates the household once from a winning VFS resource, or authored defaults.
     pub fn new(vfs: Option<&Vfs>) -> Result<Self> {
         Self::new_at(vfs, 0)

@@ -4,6 +4,8 @@
 
 /// Work and school schedules, presence and completed attendance.
 pub mod attendance;
+/// Trip planning across the outdoor network and the two lot navmeshes.
+pub mod city_route;
 /// Game calendar and ordered schedule events.
 pub mod clock;
 /// A playable family and command routing for its selected member.

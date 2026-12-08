@@ -2645,6 +2645,7 @@ dependencies = [
  "oh-sim",
  "oh-ui",
  "oh-vfs",
+ "oh-world",
 ]
 
 [[package]]
