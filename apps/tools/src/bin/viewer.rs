@@ -19,9 +19,11 @@ use oh_vfs::{GameInstall, Vfs};
 mod character;
 #[path = "viewer/demo.rs"]
 mod demo;
+#[path = "viewer/lot.rs"]
+mod lot;
 
 #[derive(Parser)]
-#[command(about = "Preview catalog objects and authored characters")]
+#[command(about = "Preview catalog objects, authored characters, and lots")]
 struct Args {
     /// Installation directory, or set OPENHOOD_GAME_DIR.
     game_dir: Option<PathBuf>,
@@ -43,6 +45,12 @@ struct Args {
     /// Open demo:workshop, demo:field-kit or an authored JSON preset.
     #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo"])]
     character: Option<String>,
+    /// Open demo:courtyard or an authored JSON lot.
+    #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
+    lot: Option<String>,
+    /// Supply an optional authored package or package directory for the lot.
+    #[arg(long, requires = "lot", value_name = "PATH")]
+    lot_assets: Vec<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -64,7 +72,9 @@ fn main() -> Result<()> {
             descriptor
         });
     }
-    let title = if args.character.is_some() {
+    let title = if args.lot.is_some() {
+        "OpenHood Lot Viewer"
+    } else if args.character.is_some() {
         "OpenHood Character Viewer"
     } else {
         "OpenHood Model Viewer"
@@ -72,13 +82,20 @@ fn main() -> Result<()> {
     eframe::run_native(
         title,
         options,
-        Box::new(move |cc| match &args.character {
-            Some(preset) => Ok(Box::new(character::CharacterApp::new(
+        Box::new(move |cc| match (&args.lot, &args.character) {
+            (Some(preset), _) => Ok(Box::new(lot::LotApp::new(
+                cc,
+                preset.clone(),
+                args.lot_assets,
+                locale,
+                args.cache_mib,
+            )?)),
+            (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                 cc,
                 preset.clone(),
                 args.cache_mib,
             )?)),
-            None => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
+            (None, None) => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
         }),
     )
     .map_err(|error| anyhow!("{error}"))
@@ -271,6 +288,26 @@ fn draw_viewport(
     if response.hovered() {
         camera.zoom(ui.input(|input| input.smooth_scroll_delta.y));
     }
+    ensure_viewport(ui, gpu, viewport, rect);
+    if let Some((target, id)) = viewport {
+        renderer.draw(&gpu.device, &gpu.queue, target, mesh, camera, wire);
+        paint_viewport(ui, rect, *id);
+        ui.painter().text(
+            rect.left_bottom() + egui::vec2(16., -14.),
+            egui::Align2::LEFT_BOTTOM,
+            "Drag to orbit   ·   Scroll to zoom",
+            egui::FontId::proportional(13.),
+            egui::Color32::from_rgb(149, 168, 190),
+        );
+    }
+}
+
+fn ensure_viewport(
+    ui: &egui::Ui,
+    gpu: &egui_wgpu::RenderState,
+    viewport: &mut Option<(RenderTarget, egui::TextureId)>,
+    rect: egui::Rect,
+) {
     let pixels = ui.ctx().pixels_per_point();
     let limit = gpu.device.limits().max_texture_dimension_2d;
     let size = [rect.width(), rect.height()]
@@ -298,22 +335,15 @@ fn draw_viewport(
         };
         *viewport = Some((target, id));
     }
-    if let Some((target, id)) = viewport {
-        renderer.draw(&gpu.device, &gpu.queue, target, mesh, camera, wire);
-        ui.painter().image(
-            *id,
-            rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-            egui::Color32::WHITE,
-        );
-        ui.painter().text(
-            rect.left_bottom() + egui::vec2(16., -14.),
-            egui::Align2::LEFT_BOTTOM,
-            "Drag to orbit   ·   Scroll to zoom",
-            egui::FontId::proportional(13.),
-            egui::Color32::from_rgb(149, 168, 190),
-        );
-    }
+}
+
+fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, id: egui::TextureId) {
+    ui.painter().image(
+        id,
+        rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        egui::Color32::WHITE,
+    );
 }
 
 impl eframe::App for ViewerApp {

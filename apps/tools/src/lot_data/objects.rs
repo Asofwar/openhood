@@ -32,9 +32,20 @@ pub fn open_assets(
     locale: u8,
     textures: TextureOptions,
 ) -> Result<AssetServer> {
+    open(vfs, workers, budget_bytes, locale, textures, false)
+}
+
+pub(super) fn open(
+    vfs: Vfs,
+    workers: usize,
+    budget_bytes: usize,
+    locale: u8,
+    textures: TextureOptions,
+    demo: bool,
+) -> Result<AssetServer> {
     let localization = Catalog::new(&vfs, locale)?.localization();
     let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
-    register(&mut server, localization, textures)?;
+    register_decoders(&mut server, localization, textures, demo)?;
     Ok(server)
 }
 
@@ -44,9 +55,22 @@ pub fn register(
     localization: Localization,
     textures: TextureOptions,
 ) -> Result<()> {
+    register_decoders(server, localization, textures, false)
+}
+
+fn register_decoders(
+    server: &mut AssetServer,
+    localization: Localization,
+    textures: TextureOptions,
+    demo: bool,
+) -> Result<()> {
     server.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
-        let (_, _, lods) = load_geometry(vfs, &catalog, key)?;
+        let generated = if demo { super::demo::model(key)? } else { None };
+        let lods = match generated {
+            Some(lods) => lods,
+            None => load_geometry(vfs, &catalog, key)?.2,
+        };
         let radius = lods
             .iter()
             .map(|lod| Vec3::from_array(lod.mesh.center).length() + lod.mesh.radius)
@@ -67,17 +91,31 @@ pub fn register(
         Ok(LoadedAsset::new(ObjectModel { lods, radius }, bytes))
     })?;
     server.register(move |vfs, key| {
-        let entry = vfs
-            .get(&key)
-            .with_context(|| format!("missing color texture {key}"))?;
-        let image = decode_image(&vfs.read(&entry)?, textures)?;
+        let generated = if demo {
+            super::demo::texture(key)
+        } else {
+            None
+        };
+        let image = match generated {
+            Some(image) => image,
+            None => read_image(vfs, key, textures)?,
+        };
         let bytes = image.data.len();
         Ok(LoadedAsset::new(image, bytes))
     })
 }
 
+/// Reads a package texture with the same limits and BC/RGBA selection as object images.
+pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<PreparedTexture> {
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing color texture {key}"))?;
+    decode_image(&vfs.read(&entry)?, textures)
+}
+
 struct Placement {
     id: u32,
+    level: u32,
     key: Tgi,
     position: Vec3,
     scale: f32,
@@ -167,6 +205,7 @@ impl LotObjects {
                 position.y += elevations[&object.level];
                 Placement {
                     id: object.id,
+                    level: object.level,
                     key: object.model.0,
                     position,
                     scale: object.scale,
@@ -185,6 +224,16 @@ impl LotObjects {
 
     /// Queues new resources, reports missing ones, and groups visible instances.
     pub fn update(&mut self, server: &AssetServer, view: &CameraView) -> ObjectFrame {
+        self.update_levels(server, view, None)
+    }
+
+    /// Updates the frame using only the selected authored levels when provided.
+    pub fn update_levels(
+        &mut self,
+        server: &AssetServer,
+        view: &CameraView,
+        levels: Option<&[u32]>,
+    ) -> ObjectFrame {
         let eye = Vec3::from_array(view.eye());
         let mut frame = ObjectFrame {
             groups: Vec::new(),
@@ -226,6 +275,10 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         for (placement_index, placement) in self.placements.iter().enumerate() {
+            if levels.is_some_and(|levels| !levels.contains(&placement.level)) {
+                frame.objects.insert(placement.id, ObjectStatus::Hidden);
+                continue;
+            }
             let status = if let Some(model) = frame.models.get(&placement.key) {
                 let distance = eye.distance(placement.position);
                 if view.sphere_visible(

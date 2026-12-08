@@ -46,6 +46,14 @@ cargo run --release -p oh-tools --bin s3inspect -- texture "путь к уста
 
 `texture` экспортирует DDS-ресурс с указанным TGI в PNG для локального просмотра. `--mip` выбирает уровень, по умолчанию используется уровень 0. Держи PNG из установленных пакетов вне репозитория.
 
+## Просмотр участка
+
+```powershell
+cargo run --release -p oh-tools --bin viewer -- --lot demo:courtyard
+```
+
+Демо открывается без установки игры. [Управление, свой участок и снимок](docs/viewer-lot.md).
+
 ## Документы
 
 - [Архитектура](docs/architecture.md)
