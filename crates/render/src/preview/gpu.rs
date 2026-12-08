@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
 use super::{
-    view::{CameraView, Instance, FOV_Y},
+    view::{BillboardInstance, CameraView, Instance, InstanceTransform, FOV_Y},
     PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
@@ -25,6 +25,8 @@ const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
     vertex_attr_array![3 => Float32x4, 4 => Float32x2];
+const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
+    vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 
 /// Orbit controls around a model's bounds.
 #[derive(Debug)]
@@ -135,31 +137,92 @@ pub struct GpuImage(BindGroup);
 /// One uploaded static reflection probe, shared across meshes and detail levels.
 pub struct GpuCube(BindGroup);
 
-/// Reusable vertex buffer for the instance transforms in one frame.
+/// Reusable instance transform buffer with optional billboard attributes.
 pub struct InstanceBuffer {
     buffer: Buffer,
+    billboards: Option<Buffer>,
     capacity: usize,
 }
 
 impl InstanceBuffer {
-    /// Allocates room for up to the given number of instances.
+    /// Allocates only instance transforms for the given capacity.
     pub fn new(device: &Device, capacity: usize) -> Result<Self> {
-        let size = (capacity.max(1) as u64)
-            .checked_mul(std::mem::size_of::<Instance>() as u64)
-            .filter(|&size| size <= device.limits().max_buffer_size)
-            .ok_or_else(|| anyhow::anyhow!("instance buffer exceeds the GPU limit"))?;
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("Lot instance transforms"),
+        let size = Self::allocation_bytes(capacity, false)?;
+        let buffer = Self::allocate(device, "Lot instance transforms", size)?;
+        Ok(Self {
+            buffer,
+            billboards: None,
+            capacity,
+        })
+    }
+
+    /// Allocates transforms and authored atlas frame selections for the given capacity.
+    pub fn new_with_billboards(device: &Device, capacity: usize) -> Result<Self> {
+        let mut buffer = Self::new(device, capacity)?;
+        buffer.enable_billboards(device)?;
+        Ok(buffer)
+    }
+
+    /// Returns the checked GPU buffer reservation for the specified capacity.
+    pub fn allocation_bytes(capacity: usize, billboards: bool) -> Result<u64> {
+        let count = u64::try_from(capacity.max(1))?;
+        let billboard_stride = if billboards {
+            std::mem::size_of::<BillboardInstance>()
+        } else {
+            0
+        };
+        let stride = std::mem::size_of::<InstanceTransform>() + billboard_stride;
+        count
+            .checked_mul(stride as u64)
+            .context("instance buffer size overflow")
+    }
+
+    /// Allocates billboard attributes on demand without replacing the transform buffer.
+    pub fn enable_billboards(&mut self, device: &Device) -> Result<()> {
+        if self.billboards.is_none() {
+            let size = Self::allocation_bytes(self.capacity, true)? - self.buffer.size();
+            self.billboards = Some(Self::allocate(
+                device,
+                "Lot instance billboard frames",
+                size,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn allocate(device: &Device, label: &str, size: u64) -> Result<Buffer> {
+        ensure!(
+            size <= device.limits().max_buffer_size,
+            "instance buffer exceeds the GPU limit"
+        );
+        Ok(device.create_buffer(&BufferDescriptor {
+            label: Some(label),
             size,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        Ok(Self { buffer, capacity })
+        }))
     }
 
-    /// Returns the number of bytes reserved by the buffer.
+    /// Returns whether this buffer includes inputs for atlas frame selection.
+    pub fn supports_billboards(&self) -> bool {
+        self.billboards.is_some()
+    }
+
+    /// Releases optional atlas data while retaining the transform stream.
+    pub fn disable_billboards(&mut self) {
+        self.billboards = None;
+    }
+
+    /// Returns the number of bytes reserved by both instance buffers.
     pub fn bytes(&self) -> u64 {
-        self.buffer.size()
+        self.buffer.size() + self.billboards.as_ref().map_or(0, Buffer::size)
+    }
+
+    fn bind_billboards(&self, pass: &mut RenderPass<'_>, pipeline: &RenderPipeline) {
+        if let Some(buffer) = &self.billboards {
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(2, buffer.slice(..));
+        }
     }
 
     fn write(
@@ -179,11 +242,36 @@ impl InstanceBuffer {
                     && batch.instances.end as usize <= transforms.len()),
             "invalid instance batch range"
         );
-        if !transforms.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(transforms));
+        write_instance_stream(queue, &self.buffer, transforms, |instance| {
+            &instance.transform
+        })?;
+        if let Some(buffer) = &self.billboards {
+            write_instance_stream(queue, buffer, transforms, |instance| &instance.billboard)?;
         }
         Ok(())
     }
+}
+
+fn write_instance_stream<T: bytemuck::Pod>(
+    queue: &Queue,
+    buffer: &Buffer,
+    transforms: &[Instance],
+    field: impl Fn(&Instance) -> &T,
+) -> Result<()> {
+    let stride = std::mem::size_of::<T>();
+    let Some(size) = BufferSize::new(transforms.len() as u64 * stride as u64) else {
+        return Ok(());
+    };
+    let mut staging = queue
+        .write_buffer_with(buffer, 0, size)
+        .context("cannot stage instance data")?;
+    for (index, instance) in transforms.iter().enumerate() {
+        let start = index * stride;
+        staging
+            .slice(start..start + stride)
+            .copy_from_slice(bytemuck::bytes_of(field(instance)));
+    }
+    Ok(())
 }
 
 /// One mesh and a contiguous range of its transforms in the frame.
@@ -222,6 +310,7 @@ impl RenderTarget {
 /// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
     filled: RenderPipeline,
+    filled_billboards: RenderPipeline,
     wire: RenderPipeline,
     mirrors: MirrorPipeline,
     matrix: Buffer,
@@ -333,6 +422,15 @@ impl PreviewRenderer {
             &shader,
             PrimitiveTopology::TriangleList,
             "surface",
+            false,
+        );
+        let filled_billboards = pipeline(
+            device,
+            &layout,
+            &shader,
+            PrimitiveTopology::TriangleList,
+            "surface",
+            true,
         );
         let wire = pipeline(
             device,
@@ -340,15 +438,17 @@ impl PreviewRenderer {
             &shader,
             PrimitiveTopology::LineList,
             "wire",
+            false,
         );
         let identity = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Preview identity transform"),
-            contents: bytemuck::bytes_of(&Instance::IDENTITY),
+            contents: bytemuck::bytes_of(&Instance::IDENTITY.transform),
             usage: BufferUsages::VERTEX,
         });
         let mirrors = MirrorPipeline::new(device, &view_layout, &shader);
         Self {
             filled,
+            filled_billboards,
             wire,
             mirrors,
             matrix,
@@ -647,6 +747,7 @@ impl PreviewRenderer {
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
                     pass.set_pipeline(&self.filled);
+                    buffer.bind_billboards(&mut pass, &self.filled_billboards);
                     for batch in batches {
                         self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
                     }
@@ -803,6 +904,7 @@ impl MirrorPipeline {
             shader,
             PrimitiveTopology::TriangleList,
             "mirror_surface",
+            false,
         );
         Self {
             pipeline,
@@ -914,15 +1016,16 @@ fn pipeline(
     shader: &ShaderModule,
     topology: PrimitiveTopology,
     fragment: &str,
+    billboards: bool,
 ) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some("vertex"),
+            entry_point: Some(vertex_entry(billboards)),
             compilation_options: Default::default(),
-            buffers: &vertex_layouts(),
+            buffers: &vertex_layouts(billboards),
         },
         primitive: PrimitiveState {
             topology,
@@ -947,7 +1050,15 @@ fn pipeline(
     })
 }
 
-fn vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 2] {
+fn vertex_entry(billboards: bool) -> &'static str {
+    if billboards {
+        "billboard_vertex"
+    } else {
+        "vertex"
+    }
+}
+
+fn vertex_layouts(billboards: bool) -> [Option<VertexBufferLayout<'static>>; 3] {
     [
         Some(VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -955,9 +1066,14 @@ fn vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 2] {
             attributes: &ATTRIBUTES,
         }),
         Some(VertexBufferLayout {
-            array_stride: std::mem::size_of::<Instance>() as u64,
+            array_stride: std::mem::size_of::<InstanceTransform>() as u64,
             step_mode: VertexStepMode::Instance,
             attributes: &INSTANCE_ATTRIBUTES,
+        }),
+        billboards.then_some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<BillboardInstance>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &BILLBOARD_ATTRIBUTES,
         }),
     ]
 }
@@ -994,4 +1110,25 @@ fn material_binding(
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 960);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 2560);
+        let instance = Instance::new([1.0, 2.0, 3.0], 2.0, 0.4);
+        let framed =
+            instance.with_billboard_frames([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], 0.0, 0.6);
+        assert!(!instance.uses_billboard_frames());
+        assert!(framed.uses_billboard_frames());
+        assert_eq!(
+            bytemuck::bytes_of(&instance.transform),
+            bytemuck::bytes_of(&framed.transform),
+        );
+        Ok(())
+    }
 }

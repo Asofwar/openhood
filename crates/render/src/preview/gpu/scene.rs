@@ -3,8 +3,8 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    vertex_layouts, CameraView, GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-    PreviewRenderer, RenderTarget, COLOR, DEPTH,
+    vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh, Instance, InstanceBatch,
+    InstanceBuffer, PreviewRenderer, RenderTarget, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 
@@ -13,7 +13,7 @@ mod probe_mips;
 mod resources;
 mod timing;
 pub use probe::SceneProbe;
-use resources::{LightParameters, Resources};
+use resources::{LightParameters, MaterialPipelines, Resources};
 use timing::FrameQueries;
 pub use timing::{PendingSceneTiming, SceneTimes};
 
@@ -184,9 +184,13 @@ impl SceneRenderer {
                     timestamp_writes: queries.as_ref().map(|queries| queries.writes(index)),
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.resources.depth);
                 pass.set_bind_group(0, &shadow.bind, &[]);
-                draw_batches(preview, &mut pass, scene, BatchPass::Material);
+                draw_batches(
+                    preview,
+                    &mut pass,
+                    scene,
+                    BatchPass::Material(&self.resources.depth),
+                );
             }
         }
         queue.write_buffer(
@@ -211,10 +215,14 @@ impl SceneRenderer {
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
             );
-            pass.set_pipeline(&self.resources.color);
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);
-            draw_batches(preview, &mut pass, scene, BatchPass::Material);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Material(&self.resources.color),
+            );
             draw_batches(
                 preview,
                 &mut pass,
@@ -279,7 +287,7 @@ fn color_pass<'a>(
 
 #[derive(Clone, Copy)]
 enum BatchPass<'a> {
-    Material,
+    Material(&'a MaterialPipelines),
     Mirror(Option<&'a GpuCube>),
 }
 
@@ -290,9 +298,12 @@ fn draw_batches(
     batch_pass: BatchPass<'_>,
 ) {
     let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances| match batch_pass {
-        BatchPass::Material => preview.draw_solid(pass, mesh, parts, instances),
+        BatchPass::Material(_) => preview.draw_solid(pass, mesh, parts, instances),
         BatchPass::Mirror(probe) => preview.draw_mirrors(pass, mesh, parts, instances, probe),
     };
+    if let BatchPass::Material(pipelines) = batch_pass {
+        pass.set_pipeline(&pipelines.regular);
+    }
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
@@ -301,6 +312,9 @@ fn draw_batches(
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+        if let BatchPass::Material(pipelines) = batch_pass {
+            objects.buffer.bind_billboards(pass, &pipelines.billboards);
+        }
         for batch in objects.batches {
             draw(pass, batch.mesh, None, batch.instances.clone());
         }

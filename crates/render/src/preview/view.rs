@@ -97,6 +97,11 @@ impl CameraView {
         self.eye
     }
 
+    /// Returns the camera's normalized world-space forward direction.
+    pub fn direction(&self) -> [f32; 3] {
+        self.direction.to_array()
+    }
+
     /// Tests a world-space bounding sphere against the six view planes.
     pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
         let point = Vec3::from_array(center).extend(1.);
@@ -108,29 +113,81 @@ impl CameraView {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
+    pub(super) transform: InstanceTransform,
+    pub(super) billboard: BillboardInstance,
+    has_billboard_frames: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct BillboardInstance {
+    primary_uv: [f32; 4],
+    secondary_uv: [f32; 4],
+    blend_and_depth: [f32; 2],
+}
+
 impl Instance {
     pub(super) const IDENTITY: Self = Self {
-        position_scale: [0., 0., 0., 1.],
-        sin_cos: [0., 1.],
+        transform: InstanceTransform {
+            position_scale: [0., 0., 0., 1.],
+            sin_cos: [0., 1.],
+        },
+        billboard: BillboardInstance {
+            primary_uv: [0., 0., 1., 1.],
+            secondary_uv: [0., 0., 1., 1.],
+            blend_and_depth: [0., 0.3],
+        },
+        has_billboard_frames: 0,
     };
 
     /// Builds a transform around the model's authored origin.
     pub fn new([x, y, z]: [f32; 3], scale: f32, yaw: f32) -> Self {
         let (sin, cos) = yaw.sin_cos();
         Self {
-            position_scale: [x, y, z, scale],
-            sin_cos: [sin, cos],
+            transform: InstanceTransform {
+                position_scale: [x, y, z, scale],
+                sin_cos: [sin, cos],
+            },
+            ..Self::IDENTITY
         }
+    }
+
+    /// Remaps a billboard's unit UVs to two rectangles of one authored atlas.
+    ///
+    /// Rectangles use [u_min, v_min, u_max, v_max]. Color uses the secondary
+    /// weight, and depth uses the primary rectangle and its alpha threshold.
+    pub fn with_billboard_frames(
+        mut self,
+        primary: [f32; 4],
+        secondary: [f32; 4],
+        secondary_weight: f32,
+        depth_alpha_threshold: f32,
+    ) -> Self {
+        self.billboard = BillboardInstance {
+            primary_uv: primary,
+            secondary_uv: secondary,
+            blend_and_depth: [secondary_weight, depth_alpha_threshold],
+        };
+        self.has_billboard_frames = 1;
+        self
+    }
+
+    /// Returns whether authored atlas coordinates were assigned to this instance.
+    pub fn uses_billboard_frames(&self) -> bool {
+        self.has_billboard_frames != 0
     }
 
     /// Applies the same transform used by the vertex shader.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
-        let [sin, cos] = self.sin_cos;
-        let [dx, dy, dz, scale] = self.position_scale;
+        let [sin, cos] = self.transform.sin_cos;
+        let [dx, dy, dz, scale] = self.transform.position_scale;
         [
             dx + scale * (cos * x + sin * z),
             dy + scale * y,

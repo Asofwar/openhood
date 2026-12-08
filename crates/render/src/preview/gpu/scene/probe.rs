@@ -269,10 +269,14 @@ impl SceneRenderer {
                 clear,
                 None,
             );
-            pass.set_pipeline(&self.resources.probe_color);
             pass.set_bind_group(0, &face.camera, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);
-            draw_batches(preview, &mut pass, scene, BatchPass::Material);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Material(&self.resources.probe_color),
+            );
         }
         encoder.copy_texture_to_buffer(
             probe.texture.as_image_copy(),

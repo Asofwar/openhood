@@ -431,6 +431,7 @@ fn prepare_open_lot(
     })
     .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
+    objects.set_world_heading(world_heading.unwrap_or_default());
     objects.apply_placement_diffuse(&object_appearance.diffuse);
     let mut object_gpu =
         LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;

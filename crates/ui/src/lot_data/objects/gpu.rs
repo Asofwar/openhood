@@ -59,7 +59,7 @@ impl LotObjectGpu {
     /// Reserves instance space inside the given total GPU payload budget.
     pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
         let capacity = capacity as usize;
-        let bytes = capacity.max(1) as u64 * std::mem::size_of::<Instance>() as u64;
+        let bytes = InstanceBuffer::allocation_bytes(capacity, false)?;
         ensure!(
             bytes <= budget,
             "instance buffer exceeds the lot object budget"
@@ -134,10 +134,13 @@ impl LotObjectGpu {
         frame: &ObjectFrame,
     ) -> Result<PreparedObjectDraw<'_>> {
         let (device, queue) = gpu;
+        let transform_bytes = InstanceBuffer::allocation_bytes(self.capacity, false)?;
+        let billboard_bytes =
+            InstanceBuffer::allocation_bytes(self.capacity, true)? - transform_bytes;
         let mut stats = ObjectDrawStats::default();
         let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
         let mut chosen_images = BTreeSet::new();
-        let mut planned_bytes = self.fixed_bytes();
+        let mut planned_bytes = self.fixed_bytes() - self.buffer.bytes() + transform_bytes;
         let mut new_bytes = 0;
         self.transforms.clear();
         for group in &frame.groups {
@@ -182,9 +185,31 @@ impl LotObjectGpu {
             plan.insert(key, (start..self.transforms.len() as u32, group));
             stats.omitted_by_budget += group.instances.len() - count;
         }
-        if self.resident_bytes() + new_bytes > self.budget {
+        // An optional atlas stream cannot displace a drawable mesh or texture.
+        let has_billboards = self.buffer.supports_billboards();
+        let need_billboards = (has_billboards
+            || self.transforms.iter().any(Instance::uses_billboard_frames))
+            && billboard_bytes <= device.limits().max_buffer_size
+            && planned_bytes.saturating_add(billboard_bytes) <= self.budget;
+        if !need_billboards {
+            self.buffer.disable_billboards();
+        }
+        let new_buffer_bytes = if need_billboards && !has_billboards {
+            billboard_bytes
+        } else {
+            0
+        };
+        if self
+            .resident_bytes()
+            .saturating_add(new_bytes)
+            .saturating_add(new_buffer_bytes)
+            > self.budget
+        {
             self.meshes.retain(|key, _| plan.contains_key(key));
             self.images.retain(|key, _| chosen_images.contains(key));
+        }
+        if new_buffer_bytes > 0 {
+            self.buffer.enable_billboards(device)?;
         }
         for key in chosen_images {
             self.images.entry(key).or_insert_with(|| {

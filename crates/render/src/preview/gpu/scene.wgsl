@@ -55,7 +55,7 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
 
 @fragment
 fn shadow_caster(input: VertexOutput) {
-    if textureSample(diffuse, diffuse_sampler, input.uv).a < 0.3 {
+    if textureSample(diffuse, diffuse_sampler, input.uv).a < input.billboard.y {
         discard;
     }
 }

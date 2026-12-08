@@ -1,4 +1,4 @@
-use super::{vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
+use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
 use wgpu::*;
 
 #[repr(C)]
@@ -17,10 +17,15 @@ pub(super) struct ShadowView {
     pub bind: BindGroup,
 }
 
+pub(super) struct MaterialPipelines {
+    pub regular: RenderPipeline,
+    pub billboards: RenderPipeline,
+}
+
 pub(super) struct Resources {
-    pub color: RenderPipeline,
-    pub probe_color: RenderPipeline,
-    pub depth: RenderPipeline,
+    pub color: MaterialPipelines,
+    pub probe_color: MaterialPipelines,
+    pub depth: MaterialPipelines,
     pub shadow_views: [ShadowView; CASCADES],
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
@@ -157,9 +162,9 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
-        let color = scene_pipeline(device, &color_layout, &shader, "shaded_scene", false);
-        let probe_color = scene_pipeline(device, &color_layout, &shader, "shaded_probe", false);
-        let depth = scene_pipeline(device, &depth_layout, &shader, "shadow_caster", true);
+        let color = scene_pipelines(device, &color_layout, &shader, "shaded_scene", false);
+        let probe_color = scene_pipelines(device, &color_layout, &shader, "shaded_probe", false);
+        let depth = scene_pipelines(device, &depth_layout, &shader, "shadow_caster", true);
         Self {
             color,
             probe_color,
@@ -180,12 +185,26 @@ fn uniform(device: &Device, label: &str, size: u64) -> Buffer {
     })
 }
 
+fn scene_pipelines(
+    device: &Device,
+    layout: &PipelineLayout,
+    shader: &ShaderModule,
+    entry: &str,
+    depth_only: bool,
+) -> MaterialPipelines {
+    MaterialPipelines {
+        regular: scene_pipeline(device, layout, shader, entry, depth_only, false),
+        billboards: scene_pipeline(device, layout, shader, entry, depth_only, true),
+    }
+}
+
 fn scene_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,
     entry: &str,
     depth_only: bool,
+    billboards: bool,
 ) -> RenderPipeline {
     let color = [Some(COLOR.into())];
     let (format, targets, bias) = if depth_only {
@@ -206,9 +225,9 @@ fn scene_pipeline(
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some("vertex"),
+            entry_point: Some(vertex_entry(billboards)),
             compilation_options: Default::default(),
-            buffers: &vertex_layouts(),
+            buffers: &vertex_layouts(billboards),
         },
         primitive: PrimitiveState::default(),
         depth_stencil: Some(DepthStencilState {

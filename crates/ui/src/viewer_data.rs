@@ -9,6 +9,8 @@ use oh_render::preview::{
 };
 use oh_vfs::Vfs;
 
+use crate::lot_data::installed::vegetation;
+
 pub(crate) mod object_recipe;
 
 /// One model search result.
@@ -111,6 +113,7 @@ pub(crate) struct ColorLod {
     pub colors: Vec<Vec<Tgi>>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
+    pub vertical_billboard: Option<vegetation::VerticalBillboard>,
 }
 
 /// Resolves and decodes the installed default specular cubemap within the given byte budget.
@@ -197,7 +200,7 @@ pub(crate) fn load_geometry(
     let mut last_error = None;
     for model in models {
         if model.type_id == types::SPT2 {
-            match crate::lot_data::installed::vegetation::load(vfs, model) {
+            match vegetation::load(vfs, model) {
                 Ok(lod) if seen_lods.insert(lod.key) => {
                     if lods.is_empty() {
                         selected_model = model;
@@ -276,6 +279,7 @@ pub(crate) fn load_geometry(
                 colors,
                 placement_diffuse,
                 mirror_parts,
+                vertical_billboard: None,
             });
         }) {
             last_error = Some(error);

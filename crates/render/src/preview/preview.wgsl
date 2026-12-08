@@ -3,6 +3,8 @@ struct VertexOutput {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
+    @location(3) secondary_uv: vec2<f32>,
+    @location(4) @interpolate(flat) billboard: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -13,13 +15,45 @@ fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
 }
 
+fn transform_vertex(
+    position: vec3<f32>, normal: vec3<f32>, position_scale: vec4<f32>, sin_cos: vec2<f32>,
+    uv: vec2<f32>, secondary_uv: vec2<f32>, billboard: vec2<f32>,
+) -> VertexOutput {
+    let world = position_scale.xyz + position_scale.w * rotate_y(position, sin_cos);
+    return VertexOutput(
+        view_projection * vec4<f32>(world, 1.0),
+        rotate_y(normal, sin_cos),
+        uv,
+        world,
+        secondary_uv,
+        billboard,
+    );
+}
+
 @vertex
 fn vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
 ) -> VertexOutput {
-    let world = position_scale.xyz + position_scale.w * rotate_y(position, sin_cos);
-    return VertexOutput(view_projection * vec4<f32>(world, 1.0), rotate_y(normal, sin_cos), uv, world);
+    return transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+}
+
+@vertex
+fn billboard_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(5) primary_uv: vec4<f32>, @location(6) secondary_uv: vec4<f32>,
+    @location(7) billboard: vec2<f32>,
+) -> VertexOutput {
+    return transform_vertex(
+        position,
+        normal,
+        position_scale,
+        sin_cos,
+        mix(primary_uv.xy, primary_uv.zw, uv),
+        mix(secondary_uv.xy, secondary_uv.zw, uv),
+        billboard,
+    );
 }
 
 @fragment
@@ -31,10 +65,21 @@ fn shade(input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32) ->
     return shade_oriented(input, front, light, visibility, 1.0);
 }
 
+fn sample_diffuse(input: VertexOutput) -> vec4<f32> {
+    let primary = textureSample(diffuse, diffuse_sampler, input.uv);
+    let dx = dpdx(input.secondary_uv);
+    let dy = dpdy(input.secondary_uv);
+    if input.billboard.x > 0.0 {
+        let secondary = textureSampleGrad(diffuse, diffuse_sampler, input.secondary_uv, dx, dy);
+        return mix(primary, secondary, input.billboard.x);
+    }
+    return primary;
+}
+
 fn shade_oriented(
     input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32, handedness: f32,
 ) -> vec4<f32> {
-    let color = textureSample(diffuse, diffuse_sampler, input.uv);
+    let color = sample_diffuse(input);
     let face_normal = handedness * cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let visible_normal = select(-normal, normal, front);

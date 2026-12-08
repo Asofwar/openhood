@@ -8,13 +8,16 @@ use std::{
 use glam::{Mat4, Vec3};
 use oh_assets::{AssetServer, LoadedAsset};
 use oh_dbpf::{PackageWriter, Tgi};
-use oh_formats::types;
-use oh_render::preview::{wgpu, CameraView, PreviewRenderer, RenderTarget};
+use oh_formats::{rcol::Mesh, types};
+use oh_render::preview::{
+    prepare_mesh, wgpu, CameraView, Instance, InstanceBatch, InstanceBuffer, PixelLayout,
+    PreparedTexture, PreviewRenderer, RenderTarget,
+};
 use oh_tools::{
     lot_data::objects::{open_assets, LotObjectGpu, LotObjects, ObjectFrame, ObjectStatus},
     viewer_data::TextureOptions,
 };
-use oh_vfs::{Source, Vfs};
+use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{AssetKey, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, TerrainSpec};
 
 #[test]
@@ -186,6 +189,117 @@ fn gpu_draws_repeated_objects_in_two_batches_under_budget() -> anyhow::Result<()
     assert_eq!(partial.draw_calls, 1);
     assert!(partial.omitted_by_budget > 0);
     assert!(partial.resident_bytes <= 1100);
+    assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn gpu_billboard_samples_both_cells_from_one_atlas() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let renderer = PreviewRenderer::new(&device, &queue);
+    let target = RenderTarget::new(&device, [32, 32]);
+    let quad = prepare_mesh(&Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 4],
+        uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Mesh::default()
+    })?;
+    let mut row = [255, 0, 0, 255].repeat(8);
+    row.extend([0, 0, 255, 255].repeat(8));
+    let atlas = renderer.upload_images(
+        &device,
+        &queue,
+        &[PreparedTexture {
+            size: [16, 4],
+            row_pitch: 64,
+            layout: PixelLayout::Rgba8,
+            data: row.repeat(4),
+        }],
+    );
+    let mesh = renderer.upload(&device, &quad, &atlas, &[Some(0)])?;
+    let buffer = InstanceBuffer::new_with_billboards(&device, 1)?;
+    let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.08, 10.])?;
+    let primary = [0.0, 0.0, 0.5, 1.0];
+    let secondary = [0.5, 0.0, 1.0, 1.0];
+    for weight in [0., 0.5, 1.] {
+        let transform =
+            Instance::new([0.; 3], 1., 0.).with_billboard_frames(primary, secondary, weight, 0.3);
+        let draws = renderer.draw_instances(
+            &device,
+            &queue,
+            &target,
+            &camera,
+            (&buffer, &[transform]),
+            &[InstanceBatch {
+                mesh: &mesh,
+                instances: 0..1,
+            }],
+        )?;
+        assert_eq!(draws, 1);
+        let [red, green, blue, _] =
+            support::read_texture(&device, &queue, target.color.texture())?[16 * 32 + 16];
+        assert!(green < 5);
+        if weight == 0.5 {
+            assert!(red > 120 && red.abs_diff(blue) <= 1, "{red} / {blue}");
+        } else if weight == 0. {
+            assert!(red > 120 && blue < 5, "{red} / {blue}");
+        } else {
+            assert!(blue > 120 && red < 5, "{red} / {blue}");
+        }
+    }
+    assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an installed game and a local wgpu adapter"]
+fn installed_tree_keeps_its_first_frame_if_the_blend_exceeds_budget() -> anyhow::Result<()> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR").expect("set OPENHOOD_GAME_DIR");
+    let install = GameInstall::discover(std::path::Path::new(&root))?;
+    let server = open_assets(
+        Vfs::new(install.sources().to_vec())?,
+        1,
+        8 * 1024 * 1024,
+        0,
+        TextureOptions {
+            bc: false,
+            max_dimension: 512,
+        },
+    )?;
+    let mut lot = lot();
+    lot.objects.truncate(1);
+    let tree = &mut lot.objects[0];
+    tree.model = AssetKey("319E4F1D:00000000:000000000000046B".parse()?);
+    let [x, y, z] = tree.position;
+    let view = CameraView::look_at([x, y + 1., z + 6.], [x, y + 1., z], 1., [0.08, 40.])?;
+    let mut objects = LotObjects::new(&lot, 32.)?;
+    let frame = ready(&mut objects, &server, &view);
+    assert!(frame.groups[0].instances[0]
+        .transform
+        .uses_billboard_frames());
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let renderer = PreviewRenderer::new(&device, &queue);
+    let target = RenderTarget::new(&device, [64, 64]);
+    let gpu = (&device, &queue);
+    let full = LotObjectGpu::new(&device, 1, 8 * 1024 * 1024)?
+        .draw(gpu, &renderer, &target, &view, &frame)?;
+    assert_eq!((full.instances, full.omitted_by_budget), (1, 0));
+    let extra =
+        InstanceBuffer::allocation_bytes(1, true)? - InstanceBuffer::allocation_bytes(1, false)?;
+    let budget = full.resident_bytes - extra;
+    let base =
+        LotObjectGpu::new(&device, 1, budget)?.draw(gpu, &renderer, &target, &view, &frame)?;
+    assert_eq!((base.instances, base.omitted_by_budget), (1, 0));
+    assert_eq!(base.resident_bytes, budget);
     assert!(pollster::block_on(validation.pop()).is_none());
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use oh_assets::{
     catalog::{Catalog, Localization},
     AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
@@ -120,6 +120,10 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
                     + lod
+                        .vertical_billboard
+                        .as_ref()
+                        .map_or(0, |atlas| std::mem::size_of_val(atlas.frames.as_slice()))
+                    + lod
                         .colors
                         .iter()
                         .map(|keys| std::mem::size_of_val(keys.as_slice()))
@@ -167,6 +171,7 @@ struct Placement {
     key: Tgi,
     position: Vec3,
     scale: f32,
+    yaw: f32,
     transform: Instance,
     lod: Option<usize>,
     diffuse: Option<Tgi>,
@@ -278,6 +283,7 @@ pub struct LotObjects {
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
+    world_heading: f32,
 }
 
 impl LotObjects {
@@ -293,6 +299,7 @@ impl LotObjects {
             models: BTreeMap::new(),
             images: BTreeMap::new(),
             lod_distance,
+            world_heading: 0.,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -302,6 +309,10 @@ impl LotObjects {
         for placement in &mut self.placements {
             placement.diffuse = materials.get(&placement.id).copied();
         }
+    }
+
+    pub(super) fn set_world_heading(&mut self, heading: f32) {
+        self.world_heading = heading;
     }
 
     pub(super) fn release_probe_resources(&mut self) {
@@ -342,6 +353,7 @@ impl LotObjects {
                 key: object.model.0,
                 position,
                 scale: object.scale,
+                yaw: object.yaw,
                 transform: Instance::new(position.to_array(), object.scale, object.yaw),
                 lod: None,
                 diffuse: None,
@@ -371,9 +383,12 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
+        let direction =
+            Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
         self.update_visible(
             server,
             Vec3::from_array(view.eye()),
+            Some(direction.to_array()),
             levels,
             now,
             |center, radius| view.sphere_visible(center, radius),
@@ -390,6 +405,7 @@ impl LotObjects {
             server,
             Vec3::from_array(views[0].eye()),
             None,
+            None,
             Instant::now(),
             |center, radius| views.iter().any(|view| view.sphere_visible(center, radius)),
         )
@@ -399,6 +415,7 @@ impl LotObjects {
         &mut self,
         server: &AssetServer,
         eye: Vec3,
+        world_direction: Option<[f32; 3]>,
         levels: Option<&[u32]>,
         now: Instant,
         sphere_visible: impl Fn([f32; 3], f32) -> bool,
@@ -459,13 +476,21 @@ impl LotObjects {
                         distance / placement.scale,
                         self.lod_distance,
                     );
-                    let transform = if model.lods[lod].key.type_id == types::SPT2 {
+                    let transform = if let Some(atlas) = &model.lods[lod].vertical_billboard {
                         let view = eye - placement.position;
-                        Instance::new(
+                        let facing = Instance::new(
                             placement.position.to_array(),
                             placement.scale,
                             view.x.atan2(view.z),
-                        )
+                        );
+                        match world_direction {
+                            Some(direction) => atlas.instance(
+                                facing,
+                                direction,
+                                placement.yaw + self.world_heading,
+                            ),
+                            None => facing,
+                        }
                     } else {
                         placement.transform
                     };
