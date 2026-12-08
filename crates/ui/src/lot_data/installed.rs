@@ -34,6 +34,7 @@ pub(super) struct CatalogParts {
     pub world_ground: Option<world_ground::WorldGround>,
     pub object_appearance: ObjectAppearance,
     pub finishes: finishes::Bindings,
+    pub ground_floors: finishes::GroundFloorGeometry,
 }
 
 /// Reads a residential lot directly from its world package.
@@ -111,13 +112,21 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         Ok(_) => {}
         Err(error) => issues.push(format!("World lot walls: {error:#}")),
     }
-    match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
-        Ok(skipped) if skipped > 0 => issues.push(format!(
-            "Skipped {skipped} ground floor cells with mixed finishes, partial coverage or nonplanar heights"
-        )),
-        Ok(_) => {}
-        Err(error) => issues.push(format!("World lot ground floors: {error:#}")),
-    }
+    let ground_floors = match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
+        Ok(geometry) => {
+            if geometry.omitted > 0 {
+                issues.push(format!(
+                    "Skipped {} ground floor cells without supported floor geometry",
+                    geometry.omitted
+                ));
+            }
+            geometry
+        }
+        Err(error) => {
+            issues.push(format!("World lot ground floors: {error:#}"));
+            finishes::GroundFloorGeometry::default()
+        }
+    };
     let finishes = match finishes::inspect(&package, key, &spec) {
         Ok(bindings) => {
             issues.push(format!(
@@ -178,6 +187,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
             world_ground,
             object_appearance: object_recipes,
             finishes,
+            ground_floors,
         },
     })
 }
@@ -186,11 +196,13 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
 pub(super) struct SurfaceAppearance {
     pub recipes: BTreeMap<Tgi, Recipe>,
     pub walls: BTreeMap<u32, [u32; 2]>,
+    pub floors: BTreeMap<u32, super::structures::FloorDetail>,
 }
 
 pub(super) fn apply_surface_finishes(
     spec: &mut LotSpec,
     bindings: finishes::Bindings,
+    ground_floors: finishes::GroundFloorGeometry,
 ) -> SurfaceAppearance {
     let mut appearance = SurfaceAppearance::default();
     let mut materials = BTreeMap::new();
@@ -199,6 +211,7 @@ pub(super) fn apply_surface_finishes(
         .values()
         .copied()
         .chain(bindings.walls.values().flatten().flatten().copied())
+        .chain(bindings.floor_faces.values().flatten().flatten().copied())
         .collect();
     for (ordinal, (key, recipe)) in bindings.recipes {
         if !used.contains(&ordinal) {
@@ -220,6 +233,30 @@ pub(super) fn apply_surface_finishes(
             .and_then(|id| materials.get(id))
         {
             floor.material = *material;
+        }
+        let elevations = ground_floors.sloped.get(&floor.id).copied();
+        let sectors = ground_floors.mixed.get(&floor.id).map(|mask| {
+            let ids = bindings
+                .floor_faces
+                .get(&floor.id)
+                .copied()
+                .unwrap_or([None; 4]);
+            std::array::from_fn(|i| {
+                mask[i].then(|| {
+                    ids[i]
+                        .and_then(|id| materials.get(&id).copied())
+                        .unwrap_or(floor.material)
+                })
+            })
+        });
+        if elevations.is_some() || sectors.is_some() {
+            appearance.floors.insert(
+                floor.id,
+                super::structures::FloorDetail {
+                    elevations,
+                    sectors,
+                },
+            );
         }
     }
     for wall in &spec.walls {

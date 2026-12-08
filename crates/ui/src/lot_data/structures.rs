@@ -155,7 +155,7 @@ impl Structures {
 
 /// Builds wall surfaces, floors and roofs once from validated lot coordinates.
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
-    prepare_structures_with_details(lot, &[], &BTreeMap::new())
+    prepare_structures_with_details(lot, &[], &BTreeMap::new(), &BTreeMap::new())
 }
 
 pub(super) type RoofWallFace = ([[f32; 3]; 3], [[f32; 2]; 3]);
@@ -166,10 +166,19 @@ pub(super) struct RoofWalls {
     pub faces: Vec<RoofWallFace>,
 }
 
+#[derive(Default)]
+pub(super) struct FloorDetail {
+    /// Absolute elevations at NW, SW, SE and NE.
+    pub elevations: Option<[f32; 4]>,
+    /// Painted sectors adjacent to the north, east, south and west edges.
+    pub sectors: Option<[Option<u32>; 4]>,
+}
+
 pub(super) fn prepare_structures_with_details(
     lot: &LotSpec,
     roof_walls: &[RoofWalls],
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
+    floor_details: &BTreeMap<u32, FloorDetail>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -242,27 +251,49 @@ pub(super) fn prepare_structures_with_details(
         }
     }
     for floor in &lot.floors {
-        let first = mesh.indices.len();
-        horizontal_faces(
-            &mut mesh,
-            floor.bounds,
-            lot.cell_size,
-            elevations[&floor.level],
-            RoofShape::Flat,
-        );
-        push_part(
-            &mut mesh,
-            &mut parts,
-            first,
-            StructurePart {
-                kind: StructureKind::Floor,
-                id: floor.id,
-                level: floor.level,
-                material: floor.material,
-                cut_plane: None,
-                facing: None,
-            },
-        );
+        let elevation = elevations[&floor.level];
+        let detail = floor_details.get(&floor.id);
+        let heights = detail
+            .and_then(|detail| detail.elevations)
+            .unwrap_or([elevation; 4]);
+        let sectors = detail.and_then(|detail| detail.sectors);
+        let min = grid_point(floor.bounds.min, lot.cell_size);
+        let max = grid_point(floor.bounds.max, lot.cell_size);
+        let uv = [[0., 0.], [0., 1.], [1., 1.], [1., 0.]];
+        let positions = std::array::from_fn::<_, 4, _>(|i| {
+            xyz(min + (max - min) * Vec2::from_array(uv[i]), heights[i])
+        });
+        let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material| {
+            let first = mesh.indices.len();
+            push_face(&mut mesh, positions, uv);
+            push_part(
+                &mut mesh,
+                &mut parts,
+                first,
+                StructurePart {
+                    kind: StructureKind::Floor,
+                    id: floor.id,
+                    level: floor.level,
+                    material,
+                    cut_plane: None,
+                    facing: None,
+                },
+            );
+        };
+        if let Some(sectors) = sectors {
+            let center = (positions[0] + positions[2]) * 0.5;
+            for ([a, b], material) in [[3, 0], [2, 3], [1, 2], [0, 1]].into_iter().zip(sectors) {
+                if let Some(material) = material {
+                    face(
+                        &[positions[a], positions[b], center],
+                        &[uv[a], uv[b], [0.5, 0.5]],
+                        material,
+                    );
+                }
+            }
+        } else {
+            face(&positions, &uv, floor.material);
+        }
     }
     for roof in &lot.roofs {
         let first = mesh.indices.len();
@@ -506,9 +537,13 @@ mod tests {
         let lot = crate::lot_data::demo::courtyard();
         let wall = &lot.walls[0];
         let materials = [lot.materials[0].id, lot.materials[1].id];
-        let structures =
-            prepare_structures_with_details(&lot, &[], &BTreeMap::from([(wall.id, materials)]))?
-                .unwrap();
+        let structures = prepare_structures_with_details(
+            &lot,
+            &[],
+            &BTreeMap::from([(wall.id, materials)]),
+            &BTreeMap::new(),
+        )?
+        .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
         let end = grid_point(wall.to, lot.cell_size);
         let normal = (end - start).perp().normalize();
@@ -529,6 +564,43 @@ mod tests {
                 .collect();
             assert_eq!(drawn, [material]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_planar_floor_draws_only_its_painted_sectors() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.floors.truncate(1);
+        let floor = &lot.floors[0];
+        let structures = prepare_structures_with_details(
+            &lot,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                floor.id,
+                FloorDetail {
+                    elevations: Some([0., 1., 1., 0.]),
+                    sectors: Some([Some(floor.material), None, None, None]),
+                },
+            )]),
+        )?
+        .unwrap();
+        let index = structures
+            .parts()
+            .iter()
+            .position(|part| part.kind == StructureKind::Floor)
+            .unwrap();
+        let mesh = structures.mesh();
+        let triangle = mesh.parts[index].clone();
+        assert_eq!(triangle.len(), 3);
+        let vertices: Vec<_> = triangle
+            .map(|index| mesh.vertices[mesh.triangles[index as usize] as usize].position)
+            .collect();
+        let min = grid_point(floor.bounds.min, lot.cell_size);
+        let max = grid_point(floor.bounds.max, lot.cell_size);
+        assert!(vertices.contains(&[min.x, 0., min.y]));
+        assert!(vertices.contains(&[max.x, 0., min.y]));
+        assert!(vertices.contains(&[(min.x + max.x) * 0.5, 0.5, (min.y + max.y) * 0.5]));
         Ok(())
     }
 }

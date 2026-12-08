@@ -27,13 +27,22 @@ fn key(lot: Tgi, (type_id, group): (u32, u32)) -> Tgi {
     }
 }
 
-/// Adds whole cells on the ground plane where the pattern grid records a finish.
+/// Geometry that differs from the ordinary full four-corner flat floor.
+#[derive(Default)]
+pub(in crate::lot_data) struct GroundFloorGeometry {
+    pub omitted: usize,
+    pub sloped: BTreeMap<u32, [f32; 4]>,
+    /// Covered triangles in source order: north, east, south, west.
+    pub mixed: BTreeMap<u32, [bool; 4]>,
+}
+
+/// Adds ground cells covered by a verified planar set of floor triangles.
 pub(super) fn add_ground_floors(
     package: &Package,
     lot: Tgi,
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
-) -> Result<usize> {
+) -> Result<GroundFloorGeometry> {
     let pattern_data = resource(package, key(lot, FLOOR_PATTERNS))?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
     let flag_data = resource(package, key(lot, FLOOR_FLAGS))?;
@@ -53,7 +62,7 @@ pub(super) fn add_ground_floors(
         .find(|level| level.id == 0)
         .context("missing ground floor level")?
         .elevation;
-    let mut omitted = 0;
+    let mut geometry = GroundFloorGeometry::default();
     for z in 0..spec.size[1] {
         for x in 0..spec.size[0] {
             let pieces = patterns
@@ -62,19 +71,32 @@ pub(super) fn add_ground_floors(
             if pieces == [0; 4] {
                 continue;
             }
-            let corners = [[x, z], [x + 1, z], [x, z + 1], [x + 1, z + 1]];
-            if pieces != [pieces[0]; 4]
-                || !palette.contains_key(&pieces[0])
+            let corners = [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]];
+            let [Some(nw), Some(sw), Some(se), Some(ne)] =
+                corners.map(|[x, z]| heights.sample(0, x, z))
+            else {
+                geometry.omitted += 1;
+                continue;
+            };
+            if pieces
+                .iter()
+                .any(|id| *id != 0 && !palette.contains_key(id))
                 || flags.sample(0, x, z) != Some(u8::MAX)
-                || corners
-                    .into_iter()
-                    .any(|[x, z]| heights.sample(0, x, z) != Some(elevation))
+                || f64::from(nw) + f64::from(se) != f64::from(sw) + f64::from(ne)
             {
-                omitted += 1;
+                geometry.omitted += 1;
                 continue;
             }
+            let id = u32::try_from(spec.floors.len())?;
+            let corners = [nw, sw, se, ne];
+            if corners != [elevation; 4] {
+                geometry.sloped.insert(id, corners);
+            }
+            if pieces != [pieces[0]; 4] {
+                geometry.mixed.insert(id, pieces.map(|index| index != 0));
+            }
             spec.floors.push(FloorSpec {
-                id: u32::try_from(spec.floors.len())?,
+                id,
                 level: 0,
                 bounds: GridRect {
                     min: [x, z],
@@ -84,7 +106,7 @@ pub(super) fn add_ground_floors(
             });
         }
     }
-    Ok(omitted)
+    Ok(geometry)
 }
 
 #[derive(Default)]
@@ -94,6 +116,7 @@ pub(in crate::lot_data) struct Bindings {
     pub recipes: BTreeMap<u16, (Tgi, Recipe)>,
     pub walls: BTreeMap<u32, [Option<u16>; 2]>,
     pub floors: BTreeMap<u32, u16>,
+    pub floor_faces: BTreeMap<u32, [Option<u16>; 4]>,
 }
 
 /// Resolves the visible building surfaces to their stored diffuse programs.
@@ -172,20 +195,25 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
         lot::parse_floor_finish_palette(&resource(package, key(lot, FLOOR_PALETTE))?)?;
     let pattern_data = resource(package, key(lot, FLOOR_PATTERNS))?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
-    let mut floors: BTreeMap<_, _> = spec
-        .floors
-        .iter()
-        .filter_map(|floor| {
-            let [x, z] = floor.bounds.min;
-            let ids = patterns.sample(floor.level, x, z)?;
-            if ids != [ids[0]; 4] {
-                return None;
+    let floor_program = |id| {
+        let [_, first, second, preset] = floor_palette.get(&id)?.key_ordinals;
+        (is_program(first) && is_program(second) && is_preset(preset)).then_some(first)
+    };
+    let mut floors = BTreeMap::new();
+    let mut floor_faces = BTreeMap::new();
+    for floor in &spec.floors {
+        let [x, z] = floor.bounds.min;
+        let Some(ids) = patterns.sample(floor.level, x, z) else {
+            continue;
+        };
+        if ids == [ids[0]; 4] {
+            if let Some(ordinal) = floor_program(ids[0]) {
+                floors.insert(floor.id, ordinal);
             }
-            let [_, first, second, preset] = floor_palette.get(&ids[0])?.key_ordinals;
-            (is_program(first) && is_program(second) && is_preset(preset))
-                .then_some((floor.id, first))
-        })
-        .collect();
+        } else if floor.level == 0 {
+            floor_faces.insert(floor.id, ids.map(floor_program));
+        }
+    }
 
     let fabrics: BTreeMap<_, _> = programs
         .iter()
@@ -198,6 +226,7 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
         .values()
         .flat_map(|sides| sides.iter().flatten())
         .chain(floors.values())
+        .chain(floor_faces.values().flatten().flatten())
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -226,12 +255,19 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
         sides.iter().any(Option::is_some)
     });
     floors.retain(|_, id| recipes.contains_key(id));
+    floor_faces.retain(|_, faces| {
+        for face in faces.iter_mut() {
+            *face = face.filter(|id| recipes.contains_key(id));
+        }
+        faces.iter().any(Option::is_some)
+    });
     Ok(Bindings {
         wall_sides: walls.values().flatten().flatten().count(),
-        floor_cells: floors.len(),
+        floor_cells: floors.len() + floor_faces.len(),
         recipes,
         walls,
         floors,
+        floor_faces,
     })
 }
 

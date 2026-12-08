@@ -244,7 +244,7 @@ fn prepare_open_lot(
     let mut finishes = installed::SurfaceAppearance::default();
     if let Some(parts) = installed_parts {
         object_appearance = parts.object_appearance;
-        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes);
+        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
         if let Some(ground) = parts.world_ground {
             match installed::world_ground::baked_color(&vfs, &ground, lot.size, dimensions) {
                 Ok(image) => world_color = Some(image),
@@ -309,17 +309,18 @@ fn prepare_open_lot(
         &image,
         &vec![Some(0); terrain.mesh.parts.len()],
     )?;
-    let structures = prepare_structures_with_details(&lot, &roof_walls, &finishes.walls)?
-        .map(|structures| -> Result<_> {
-            let (mesh, issues) = structures.upload(device, queue, preview, load_texture)?;
-            structure_issues.extend(
-                issues
-                    .into_iter()
-                    .map(|(id, err)| format!("Surface material {id}: {err}")),
-            );
-            Ok((structures, mesh))
-        })
-        .transpose()?;
+    let structures =
+        prepare_structures_with_details(&lot, &roof_walls, &finishes.walls, &finishes.floors)?
+            .map(|structures| -> Result<_> {
+                let (mesh, issues) = structures.upload(device, queue, preview, load_texture)?;
+                structure_issues.extend(
+                    issues
+                        .into_iter()
+                        .map(|(id, err)| format!("Surface material {id}: {err}")),
+                );
+                Ok((structures, mesh))
+            })
+            .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.apply_placement_diffuse(&object_appearance.diffuse);
     let object_gpu = LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
