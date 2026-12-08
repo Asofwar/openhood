@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::Arc,
 };
 
 use anyhow::{ensure, Result};
 use oh_render::preview::{
-    wgpu, CameraView, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget, SceneInstances,
+    wgpu, CameraView, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
+    PreviewRenderer, RenderTarget, SceneInstances,
 };
 
 use super::{BatchKey, ObjectFrame, ObjectGroup, TextureFrame};
@@ -31,6 +32,7 @@ pub struct LotObjectGpu {
     transforms: Vec<Instance>,
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
     images: BTreeMap<TextureFrame, (GpuImage, u64)>,
+    reflection_probe: Option<(Arc<GpuCube>, u64)>,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -69,7 +71,25 @@ impl LotObjectGpu {
             transforms: Vec::new(),
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
+            reflection_probe: None,
         })
+    }
+
+    pub(in crate::lot_data) fn set_reflection_probe(
+        &mut self,
+        probe: Arc<GpuCube>,
+        bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.resident_bytes().saturating_add(bytes) <= self.budget,
+            "DefaultSpecProbe exceeds the lot object budget"
+        );
+        self.reflection_probe = Some((probe, bytes));
+        Ok(())
+    }
+
+    pub(in crate::lot_data) fn has_reflection_probe(&self) -> bool {
+        self.reflection_probe.is_some()
     }
 
     /// Updates the working set within budget and draws visible groups in one pass.
@@ -105,7 +125,7 @@ impl LotObjectGpu {
         let mut stats = ObjectDrawStats::default();
         let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
         let mut chosen_images = BTreeSet::new();
-        let mut planned_bytes = self.buffer.bytes();
+        let mut planned_bytes = self.fixed_bytes();
         let mut new_bytes = 0;
         self.transforms.clear();
         for group in &frame.groups {
@@ -184,7 +204,15 @@ impl LotObjectGpu {
                 })
                 .collect();
             let materials = renderer.bind_images(slots);
-            let mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
+            let mut mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
+            if !lod.mirror_parts.is_empty() {
+                mesh.set_mirror_parts(
+                    &lod.mirror_parts,
+                    self.reflection_probe
+                        .as_ref()
+                        .map(|(probe, _)| Arc::clone(probe)),
+                )?;
+            }
             self.meshes
                 .insert(key.clone(), (mesh, lod.mesh.buffer_bytes() as u64));
             stats.mesh_uploads += 1;
@@ -208,8 +236,16 @@ impl LotObjectGpu {
     }
 
     fn resident_bytes(&self) -> u64 {
-        self.buffer.bytes()
+        self.fixed_bytes()
             + self.meshes.values().map(|(_, bytes)| bytes).sum::<u64>()
             + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
+    }
+
+    fn fixed_bytes(&self) -> u64 {
+        self.buffer.bytes()
+            + self
+                .reflection_probe
+                .as_ref()
+                .map_or(0, |(_, bytes)| *bytes)
     }
 }

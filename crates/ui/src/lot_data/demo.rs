@@ -376,7 +376,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),
             mesh: prepare_mesh(&mesh)?,
             placement_diffuse: vec![false; palette.len()],
-            omitted_reflections: false,
+            mirror_parts: Vec::new(),
             colors: palette
                 .iter()
                 .map(|&color| vec![key(types::DDS, color)])

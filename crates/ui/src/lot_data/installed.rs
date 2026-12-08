@@ -30,6 +30,7 @@ pub struct InstalledLot {
 }
 
 pub(super) struct CatalogParts {
+    pub heading: f32,
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
     pub upper_edges: Vec<roofs::UpperEdge>,
@@ -183,6 +184,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         spec,
         issues,
         catalog: CatalogParts {
+            heading: descriptor.heading,
             roof,
             attachments,
             upper_edges,

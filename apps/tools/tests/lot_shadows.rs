@@ -6,8 +6,9 @@ use oh_render::{
     character_material::Compositor,
     preview::{
         camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Influence, Instance,
-        InstanceBatch, InstanceBuffer, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
-        SceneLight, SceneRenderer, SkinningPipeline, StaticBatch,
+        InstanceBatch, InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer,
+        RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneRenderer, SkinningPipeline,
+        StaticBatch,
     },
 };
 use oh_tools::lot_data::{
@@ -22,6 +23,83 @@ use oh_world::lot::{
 const SIZE: u32 = 384;
 const CLIP: [f32; 2] = [0.5, 80.];
 const LIGHT: [f32; 3] = [1., 1., 0.];
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn flat_mirror_samples_the_cube_in_world_axes() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let cube = preview.upload_cube(
+        &device,
+        &queue,
+        &PreparedCube {
+            faces: [red, [0; 4], [0; 4], [0; 4], green, [0; 4]].map(|color| {
+                vec![PreparedTexture {
+                    size: [1, 1],
+                    row_pitch: 4,
+                    layout: PixelLayout::Rgba8,
+                    data: color.to_vec(),
+                }]
+            }),
+        },
+    )?;
+    let mesh = prepare_mesh(&Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 4],
+        uvs: vec![[0., 0.]; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    })?;
+    let mut mesh = preview.upload(&device, &mesh, &preview.bind_images([]), &[None])?;
+    mesh.set_mirror_parts(&[0], Some(cube))?;
+    let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., CLIP)?;
+    for (yaw, expected) in [(0., green), (std::f32::consts::FRAC_PI_2, red)] {
+        renderer.draw_with_probe_yaw(
+            (&device, &queue),
+            &preview,
+            &target,
+            (&camera, yaw),
+            &SceneBatches {
+                surfaces: &[StaticBatch {
+                    mesh: &mesh,
+                    parts: None,
+                }],
+                objects: None,
+            },
+            SceneLight {
+                shadows: false,
+                ..Default::default()
+            },
+        )?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        assert_eq!(pixels[16 * 33 + 16], expected);
+    }
+    let instances = InstanceBuffer::new(&device, 1)?;
+    preview.draw_instances(
+        &device,
+        &queue,
+        &target,
+        &camera,
+        (&instances, &[Instance::new([0.; 3], 1., 0.)]),
+        &[InstanceBatch {
+            mesh: &mesh,
+            instances: 0..1,
+        }],
+    )?;
+    let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+    assert_eq!(pixels[16 * 33 + 16], green);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error.into());
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]

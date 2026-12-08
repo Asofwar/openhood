@@ -116,7 +116,16 @@ impl<'a> Texture<'a> {
 
     /// Decodes one mip of the first face as tightly packed RGBA8 for previews.
     pub fn to_rgba8(&self, mip: usize) -> Result<Vec<u8>, Error> {
-        let level = self.mips().get(mip).ok_or(Error::Mip(mip))?;
+        self.to_rgba8_face(0, mip)
+    }
+
+    /// Decodes a mip of the face at the given zero-based storage ordinal as tightly packed RGBA8.
+    pub fn to_rgba8_face(&self, face: usize, mip: usize) -> Result<Vec<u8>, Error> {
+        let level = self
+            .face_mips(face)
+            .ok_or(Error::Face(face))?
+            .get(mip)
+            .ok_or(Error::Mip(mip))?;
         let width = level.width as usize;
         let height = level.height as usize;
         let size = width
@@ -186,6 +195,9 @@ pub enum Error {
         /// Maximum number of levels down to one pixel.
         max: u32,
     },
+    /// The caller selected a nonexistent face.
+    #[error("face {0} does not exist")]
+    Face(usize),
     /// The caller selected a nonexistent mip.
     #[error("mip {0} does not exist")]
     Mip(usize),

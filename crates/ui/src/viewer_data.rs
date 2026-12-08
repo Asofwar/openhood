@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{ensure, Context, Result};
 use oh_assets::catalog::{visit_model_lods, Catalog};
 use oh_dbpf::Tgi;
-use oh_formats::{rcol, types};
+use oh_formats::{rcol, texture, types};
 use oh_render::preview::{
-    prepare_mesh, prepare_texture, PixelLayout, PreparedMesh, PreparedTexture,
+    prepare_mesh, prepare_texture, PixelLayout, PreparedCube, PreparedMesh, PreparedTexture,
 };
 use oh_vfs::Vfs;
 
@@ -31,6 +31,8 @@ pub struct PreviewLod {
     pub id: u32,
     pub mesh: PreparedMesh,
     pub materials: Vec<Option<usize>>,
+    /// Draw range indices that sample an environment probe instead of a diffuse texture.
+    pub mirror_parts: Vec<usize>,
 }
 
 /// Device texture capabilities used to prepare compatible byte buffers.
@@ -96,6 +98,7 @@ pub fn load_preview(
             id: lod.id,
             mesh: lod.mesh,
             materials,
+            mirror_parts: lod.mirror_parts,
         });
     }
     Ok(preview)
@@ -107,7 +110,60 @@ pub(crate) struct ColorLod {
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub placement_diffuse: Vec<bool>,
-    pub omitted_reflections: bool,
+    pub mirror_parts: Vec<usize>,
+}
+
+/// Resolves and decodes the installed default specular cubemap within the given byte budget.
+pub fn load_default_specular_probe(
+    vfs: &Vfs,
+    max_dimension: u32,
+    budget: u64,
+) -> Result<(PreparedCube, u64)> {
+    let key = Tgi {
+        type_id: types::DDS,
+        group: 0,
+        instance: 0x63e8_ea4e_fee3_e05d,
+    };
+    let resource = vfs.get(&key).context("missing DefaultSpecProbe DDS")?;
+    let data = vfs.read(&resource)?;
+    let source = texture::parse(&data)?;
+    ensure!(
+        source.face_count() == 6,
+        "DefaultSpecProbe needs six DDS faces"
+    );
+    let mut byte_count = 0u64;
+    for mip in source.mips() {
+        let (width, height) = mip.dimensions();
+        ensure!(
+            width == height && width <= max_dimension,
+            "invalid DefaultSpecProbe dimensions"
+        );
+        let level = (u64::from(width) * u64::from(height))
+            .checked_mul(6 * 4)
+            .context("DefaultSpecProbe size overflow")?;
+        byte_count = byte_count
+            .checked_add(level)
+            .context("DefaultSpecProbe size overflow")?;
+    }
+    ensure!(
+        byte_count < budget,
+        "DefaultSpecProbe exceeds the texture budget"
+    );
+    let mut faces = std::array::from_fn(|_| Vec::with_capacity(source.mips().len()));
+    for (ordinal, face) in faces.iter_mut().enumerate() {
+        for (level, mip) in source.mips().iter().enumerate() {
+            let (width, height) = mip.dimensions();
+            face.push(PreparedTexture {
+                size: [width, height],
+                row_pitch: width
+                    .checked_mul(4)
+                    .context("DefaultSpecProbe row overflow")?,
+                layout: PixelLayout::Rgba8,
+                data: source.to_rgba8_face(ordinal, level)?,
+            });
+        }
+    }
+    Ok((PreparedCube { faces }, byte_count))
 }
 
 pub(crate) fn load_geometry(
@@ -157,23 +213,13 @@ pub(crate) fn load_geometry(
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
             }
-            let Ok(mut mesh) = prepare_mesh(&lod.mesh) else {
+            let Ok(mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
             let is_mirror = |index| lod.mesh.part_shader(index) == Some(rcol::FLAT_MIRROR_SHADER);
-            let mut omitted_reflections = false;
-            for (index, part) in mesh.parts.iter_mut().enumerate() {
-                if is_mirror(index) && part.start != part.end {
-                    part.end = part.start;
-                    omitted_reflections = true;
-                }
-            }
-            if omitted_reflections && mesh.parts.iter().all(std::ops::Range::is_empty) {
-                last_error = Some(anyhow::anyhow!(
-                    "FlatMirror reflection probe is unavailable"
-                ));
-                return;
-            }
+            let mirror_parts = (0..mesh.parts.len())
+                .filter(|&index| is_mirror(index))
+                .collect();
             if lods.is_empty() {
                 selected_model = model;
             }
@@ -229,7 +275,7 @@ pub(crate) fn load_geometry(
                 mesh,
                 colors,
                 placement_diffuse,
-                omitted_reflections,
+                mirror_parts,
             });
         }) {
             last_error = Some(error);

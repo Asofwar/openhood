@@ -11,8 +11,13 @@ use eframe::{egui, egui_wgpu};
 use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, LoadedAsset};
 use oh_dbpf::Tgi;
 use oh_formats::{stbl, types};
-use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
-use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
+use oh_render::preview::{
+    wgpu, GpuCube, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex,
+};
+use oh_tools::viewer_data::{
+    catalog_items, load_default_specular_probe, load_preview, parse_key, ModelPreview,
+    TextureOptions,
+};
 use oh_ui::native::{ensure_viewport, paint_viewport};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
@@ -570,7 +575,7 @@ fn open_catalog(
         let mut assets = AssetServer::new(Vfs::new(Vec::new())?, workers, budget)?;
         assets.register(move |_, key| {
             anyhow::ensure!(key == demo::KEY, "demo model {key} does not exist");
-            upload(&gpu, &renderer, demo::cube(options.bc)?)
+            upload(&gpu, &renderer, demo::cube(options.bc)?, None)
         })?;
         let rows = vec![SearchRow::new(demo::NAME.into(), demo::KEY.to_string())];
         return Ok(Bootstrap { rows, assets });
@@ -587,11 +592,20 @@ fn open_catalog(
         .map(|item| SearchRow::new(item.name, item.key.to_string()))
         .collect();
     let localization = catalog.localization();
-    let mut assets = AssetServer::new(vfs, workers, budget)?;
+    let (probe, probe_bytes) =
+        load_default_specular_probe(&vfs, options.max_dimension, budget as u64)
+            .and_then(|(cube, bytes)| {
+                Ok((
+                    Some(renderer.upload_cube(&gpu.device, &gpu.queue, &cube)?),
+                    bytes as usize,
+                ))
+            })
+            .unwrap_or((None, 0));
+    let mut assets = AssetServer::new(vfs, workers, budget - probe_bytes)?;
     assets.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
         let model = load_preview(vfs, &catalog, key, options)?;
-        upload(&gpu, &renderer, model)
+        upload(&gpu, &renderer, model, probe.as_ref())
     })?;
     Ok(Bootstrap { rows, assets })
 }
@@ -600,6 +614,7 @@ fn upload(
     gpu: &egui_wgpu::RenderState,
     renderer: &PreviewRenderer,
     model: ModelPreview,
+    probe: Option<&Arc<GpuCube>>,
 ) -> Result<LoadedAsset<Loaded>> {
     let mut bytes: usize = model.images.iter().map(|image| image.data.len()).sum();
     let materials = renderer.upload_images(&gpu.device, &gpu.queue, &model.images);
@@ -608,7 +623,10 @@ fn upload(
     for lod in model.lods {
         bytes += lod.mesh.vertices.len() * std::mem::size_of::<Vertex>()
             + (lod.mesh.triangles.len() + lod.mesh.lines.len()) * std::mem::size_of::<u32>();
-        let mesh = renderer.upload(&gpu.device, &lod.mesh, &materials, &lod.materials)?;
+        let mut mesh = renderer.upload(&gpu.device, &lod.mesh, &materials, &lod.materials)?;
+        if !lod.mirror_parts.is_empty() {
+            mesh.set_mirror_parts(&lod.mirror_parts, probe.cloned())?;
+        }
         lods.push(LodView {
             mesh,
             vertices: lod.mesh.vertices.len(),

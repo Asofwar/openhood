@@ -118,6 +118,7 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
+                    + std::mem::size_of_val(lod.mirror_parts.as_slice())
                     + lod
                         .colors
                         .iter()
@@ -251,7 +252,11 @@ impl ObjectFrame {
     pub(super) fn omitted_reflections(&self) -> impl Iterator<Item = u32> + '_ {
         self.groups
             .iter()
-            .filter(|group| self.models[&group.key].lods[group.lod_index].omitted_reflections)
+            .filter(|group| {
+                !self.models[&group.key].lods[group.lod_index]
+                    .mirror_parts
+                    .is_empty()
+            })
             .flat_map(|group| group.instances.iter().map(|instance| instance.id))
     }
 

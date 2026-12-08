@@ -6,7 +6,7 @@ use wgpu::{util::DeviceExt, *};
 
 use super::{
     view::{CameraView, Instance, FOV_Y},
-    PixelLayout, PreparedMesh, PreparedTexture, Vertex,
+    PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
@@ -85,11 +85,33 @@ pub struct GpuMesh {
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
     draws: Vec<std::ops::Range<u32>>,
+    mirrors: Option<MirrorParts>,
     center: Vec3,
     radius: f32,
 }
 
+struct MirrorParts {
+    ordinals: Vec<usize>,
+    cube: Option<Arc<GpuCube>>,
+}
+
 impl GpuMesh {
+    /// Marks authored mirror parts and attaches an optional shared reflection probe.
+    ///
+    /// The marked parts are omitted from solid color and shadow drawing when the probe
+    /// is unavailable. A probe adds color drawing only. Triangle ordinals stay intact.
+    pub fn set_mirror_parts(&mut self, parts: &[usize], cube: Option<Arc<GpuCube>>) -> Result<()> {
+        ensure!(
+            parts.iter().all(|&part| part < self.draws.len()),
+            "unknown mirror part"
+        );
+        let mut ordinals = parts.to_vec();
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        self.mirrors = (!ordinals.is_empty()).then_some(MirrorParts { ordinals, cube });
+        Ok(())
+    }
+
     /// Returns the world-space eye used to draw this mesh at the given viewport size.
     pub fn camera_eye(&self, camera: &OrbitCamera, [width, height]: [u32; 2]) -> [f32; 3] {
         camera
@@ -109,6 +131,9 @@ pub struct GpuMaterials {
 
 /// One uploaded color image that can be shared across models or detail levels.
 pub struct GpuImage(BindGroup);
+
+/// One uploaded static reflection probe, shared across meshes and detail levels.
+pub struct GpuCube(BindGroup);
 
 /// Reusable vertex buffer for the instance transforms in one frame.
 pub struct InstanceBuffer {
@@ -194,16 +219,25 @@ impl RenderTarget {
     }
 }
 
-/// Two wgpu draw pipelines that share geometry and texture bindings.
+/// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
     filled: RenderPipeline,
     wire: RenderPipeline,
+    mirrors: MirrorPipeline,
     matrix: Buffer,
     view: BindGroup,
     material_layout: BindGroupLayout,
     sampler: Sampler,
     neutral: BindGroup,
     identity: Buffer,
+}
+
+struct MirrorPipeline {
+    pipeline: RenderPipeline,
+    cube_layout: BindGroupLayout,
+    sampler: Sampler,
+    camera_buffer: Buffer,
+    camera: BindGroup,
 }
 
 enum Draw<'a> {
@@ -311,9 +345,11 @@ impl PreviewRenderer {
             contents: bytemuck::bytes_of(&Instance::IDENTITY),
             usage: BufferUsages::VERTEX,
         });
+        let mirrors = MirrorPipeline::new(device, &view_layout, &shader);
         Self {
             filled,
             wire,
+            mirrors,
             matrix,
             view,
             material_layout,
@@ -321,6 +357,16 @@ impl PreviewRenderer {
             neutral,
             identity,
         }
+    }
+
+    /// Uploads every authored face and mip of a static RGB reflection probe.
+    pub fn upload_cube(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        cube: &PreparedCube,
+    ) -> Result<Arc<GpuCube>> {
+        self.mirrors.upload(device, queue, cube)
     }
 
     /// Uploads the images shared by all LODs.
@@ -473,6 +519,7 @@ impl PreviewRenderer {
             materials: materials.clone(),
             part_images: part_images.to_vec(),
             draws: mesh.parts.clone(),
+            mirrors: None,
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -546,7 +593,7 @@ impl PreviewRenderer {
         view: &CameraView,
         draw: Draw<'_>,
     ) {
-        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&view.matrix));
+        self.write_camera(queue, view, 0.0);
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Preview commands"),
         });
@@ -593,6 +640,7 @@ impl PreviewRenderer {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
                     self.draw_solid(&mut pass, mesh, parts, 0..1);
+                    self.draw_mirrors(&mut pass, mesh, parts, 0..1);
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -600,10 +648,50 @@ impl PreviewRenderer {
                     for batch in batches {
                         self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
                     }
+                    for batch in batches {
+                        self.draw_mirrors(&mut pass, batch.mesh, None, batch.instances.clone());
+                    }
                 }
             }
         }
         queue.submit([encoder.finish()]);
+    }
+
+    fn write_camera(&self, queue: &Queue, view: &CameraView, probe_yaw: f32) {
+        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&view.matrix));
+        let [x, y, z] = view.eye();
+        queue.write_buffer(
+            &self.mirrors.camera_buffer,
+            0,
+            bytemuck::bytes_of(&[x, y, z, probe_yaw]),
+        );
+    }
+
+    fn draw_mirrors(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        parts: Option<&[usize]>,
+        instances: std::ops::Range<u32>,
+    ) {
+        let Some(MirrorParts {
+            ordinals,
+            cube: Some(cube),
+        }) = &mesh.mirrors
+        else {
+            return;
+        };
+        pass.set_pipeline(&self.mirrors.pipeline);
+        pass.set_bind_group(0, &self.view, &[]);
+        pass.set_bind_group(1, &cube.0, &[]);
+        pass.set_bind_group(2, &self.mirrors.camera, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for &part in ordinals {
+            if parts.is_none_or(|parts| parts.contains(&part)) {
+                pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+            }
+        }
     }
 
     fn draw_solid(
@@ -616,6 +704,13 @@ impl PreviewRenderer {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         let draw_part = |part: usize| {
+            if mesh
+                .mirrors
+                .as_ref()
+                .is_some_and(|mirrors| mirrors.ordinals.binary_search(&part).is_ok())
+            {
+                return;
+            }
             let binding = mesh.part_images[part]
                 .map(|index| &mesh.materials.bindings[index])
                 .unwrap_or(&self.neutral);
@@ -627,6 +722,177 @@ impl PreviewRenderer {
         } else {
             (0..mesh.draws.len()).for_each(draw_part);
         }
+    }
+}
+
+impl MirrorPipeline {
+    fn new(device: &Device, view_layout: &BindGroupLayout, shader: &ShaderModule) -> Self {
+        let cube_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview mirror cube layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Preview mirror sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let camera_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview mirror camera layout"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(16),
+                },
+                count: None,
+            }],
+        });
+        let camera_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("Preview mirror camera"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Preview mirror camera"),
+            layout: &camera_layout,
+            entries: &[BindGroupEntry {
+                binding: 3,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Preview mirror pipeline layout"),
+            bind_group_layouts: &[Some(view_layout), Some(&cube_layout), Some(&camera_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = pipeline(
+            device,
+            &layout,
+            shader,
+            PrimitiveTopology::TriangleList,
+            "mirror_surface",
+        );
+        Self {
+            pipeline,
+            cube_layout,
+            sampler,
+            camera_buffer,
+            camera,
+        }
+    }
+
+    fn upload(&self, device: &Device, queue: &Queue, cube: &PreparedCube) -> Result<Arc<GpuCube>> {
+        let mip_count = cube.faces[0].len();
+        let size = cube.faces[0].first().map_or(0, |mip| mip.size[0]);
+        let limits = device.limits();
+        ensure!(
+            size > 0
+                && size <= limits.max_texture_dimension_2d
+                && limits.max_texture_array_layers >= 6
+                && mip_count <= (u32::BITS - size.leading_zeros()) as usize,
+            "invalid reflection probe dimensions or mip count"
+        );
+        for face in &cube.faces {
+            ensure!(
+                face.len() == mip_count,
+                "inconsistent reflection probe mip counts"
+            );
+            for (index, mip) in face.iter().enumerate() {
+                let side = (size >> index).max(1);
+                let packed_size = u64::from(side) * u64::from(side) * 4;
+                ensure!(
+                    mip.layout == PixelLayout::Rgba8
+                        && mip.size == [side; 2]
+                        && u64::from(mip.row_pitch) == u64::from(side) * 4
+                        && mip.data.len() as u64 == packed_size,
+                    "invalid reflection probe mip payload"
+                );
+            }
+        }
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("Static reflection probe"),
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: mip_count as u32,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        for (face, levels) in cube.faces.iter().enumerate() {
+            for (level, mip) in levels.iter().enumerate() {
+                queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: face as u32,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    &mip.data,
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mip.row_pitch),
+                        rows_per_image: None,
+                    },
+                    Extent3d {
+                        width: mip.size[0],
+                        height: mip.size[1],
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        let view = texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let binding = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Static reflection probe"),
+            layout: &self.cube_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        Ok(Arc::new(GpuCube(binding)))
     }
 }
 

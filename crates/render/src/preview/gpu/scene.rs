@@ -91,6 +91,23 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         light: SceneLight,
     ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_probe_yaw(gpu, preview, target, (camera, 0.0), scene, light)
+    }
+
+    /// Draws a scene whose local axes are rotated from the static probe's world axes.
+    ///
+    /// Supply the local-to-world Y rotation in radians. Positions and the camera stay
+    /// in the same scene space; only the final reflection direction is rotated.
+    pub fn draw_with_probe_yaw(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw): (&CameraView, f32),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
         let (device, queue) = gpu;
         let direction = Vec3::from_array(light.toward_light)
             .try_normalize()
@@ -156,7 +173,7 @@ impl SceneRenderer {
                 });
                 pass.set_pipeline(&self.resources.depth);
                 pass.set_bind_group(0, &shadow.bind, &[]);
-                draw_batches(preview, &mut pass, scene);
+                draw_batches(preview, &mut pass, scene, false);
             }
         }
         queue.write_buffer(
@@ -164,7 +181,7 @@ impl SceneRenderer {
             0,
             bytemuck::bytes_of(&params),
         );
-        queue.write_buffer(&preview.matrix, 0, bytemuck::bytes_of(&camera.matrix));
+        preview.write_camera(queue, camera, probe_yaw);
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Lot color"),
@@ -198,7 +215,8 @@ impl SceneRenderer {
             pass.set_pipeline(&self.resources.color);
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);
-            draw_batches(preview, &mut pass, scene);
+            draw_batches(preview, &mut pass, scene, false);
+            draw_batches(preview, &mut pass, scene, true);
         }
         let timing = queries.map(|queries| queries.resolve(device, queue, &mut encoder));
         queue.submit([encoder.finish()]);
@@ -206,17 +224,27 @@ impl SceneRenderer {
     }
 }
 
-fn draw_batches(preview: &PreviewRenderer, pass: &mut RenderPass<'_>, scene: &SceneBatches<'_>) {
+fn draw_batches(
+    preview: &PreviewRenderer,
+    pass: &mut RenderPass<'_>,
+    scene: &SceneBatches<'_>,
+    mirrors: bool,
+) {
+    let draw = if mirrors {
+        PreviewRenderer::draw_mirrors
+    } else {
+        PreviewRenderer::draw_solid
+    };
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            preview.draw_solid(pass, batch.mesh, batch.parts, 0..1);
+            draw(preview, pass, batch.mesh, batch.parts, 0..1);
         }
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
         for batch in objects.batches {
-            preview.draw_solid(pass, batch.mesh, None, batch.instances.clone());
+            draw(preview, pass, batch.mesh, None, batch.instances.clone());
         }
     }
 }

@@ -20,7 +20,7 @@ use super::{
     prepare_terrain,
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
-use crate::viewer_data::{decode_image, TextureOptions};
+use crate::viewer_data::{decode_image, load_default_specular_probe, TextureOptions};
 
 /// Free-movement camera shared by the interactive viewer and reproducible routes.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +119,7 @@ pub struct OpenLot {
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
+    probe_yaw: f32,
     structure_issues: Vec<String>,
     expected_missing: Option<u32>,
     visible_parts: Vec<usize>,
@@ -242,10 +243,12 @@ fn prepare_open_lot(
     let mut structure_issues = Vec::new();
     let mut roof_walls = Vec::new();
     let mut roof_atlas = None;
+    let mut world_heading = None;
     let mut world_color = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     if let Some(parts) = installed_parts {
+        world_heading = Some(parts.heading);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
         if let Some(ground) = parts.world_ground {
@@ -374,7 +377,18 @@ fn prepare_open_lot(
             .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.apply_placement_diffuse(&object_appearance.diffuse);
-    let object_gpu = LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
+    let mut object_gpu =
+        LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
+    if world_heading.is_some() {
+        let result = (|| -> Result<()> {
+            let (input, bytes) = load_default_specular_probe(assets.vfs(), limit, budget as u64)?;
+            let probe = preview.upload_cube(device, queue, &input)?;
+            object_gpu.set_reflection_probe(probe, bytes)
+        })();
+        if let Err(error) = result {
+            structure_issues.push(format!("DefaultSpecProbe: {error:#}"));
+        }
+    }
     let [width, depth] = lot.size.map(|size| size as f32 * lot.cell_size);
     let extent = width.max(depth);
     let elevation = lot
@@ -414,6 +428,7 @@ fn prepare_open_lot(
         objects,
         assets,
         object_gpu,
+        probe_yaw: world_heading.unwrap_or_default(),
         structure_issues,
         expected_missing,
         visible_parts: Vec::new(),
@@ -509,12 +524,13 @@ impl OpenLot {
             }
         }
         let frame = self.objects.update_levels(&self.assets, camera, selected);
+        let has_reflection_probe = self.object_gpu.has_reflection_probe();
         let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-        let timing = renderer.draw(
+        let timing = renderer.draw_with_probe_yaw(
             gpu,
             preview,
             target,
-            camera,
+            (camera, self.probe_yaw),
             &SceneBatches {
                 surfaces: &surfaces,
                 objects: Some(prepared.scene_instances()),
@@ -537,11 +553,13 @@ impl OpenLot {
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
-        status.issues.extend(
-            frame
-                .omitted_reflections()
-                .map(|id| format!("Object {id}: FlatMirror reflection probe is unavailable")),
-        );
+        if !has_reflection_probe {
+            status.issues.extend(
+                frame
+                    .omitted_reflections()
+                    .map(|id| format!("Object {id}: FlatMirror reflection probe is unavailable")),
+            );
+        }
         for (id, state) in frame.objects {
             match state {
                 ObjectStatus::Loading => status.loading += 1,

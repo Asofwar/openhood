@@ -195,6 +195,8 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             !issue.starts_with("Close world ground material: ")
                 && !issue.starts_with("World ground material: ")
                 && !issue.starts_with("Local lot paint: ")
+                && !issue.starts_with("DefaultSpecProbe: ")
+                && !issue.contains("FlatMirror reflection probe is unavailable")
         }),
         "{:?}",
         status.issues

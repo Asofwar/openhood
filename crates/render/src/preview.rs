@@ -8,9 +8,9 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer, OrbitCamera,
-    PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
-    SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
+    GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer,
+    OrbitCamera, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
+    SceneLight, SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings};
 pub use view::{CameraView, Instance};
@@ -149,6 +149,13 @@ pub struct PreparedTexture {
     pub row_pitch: u32,
     pub layout: PixelLayout,
     pub data: Vec<u8>,
+}
+
+/// A square reflection probe with six authored, largest-first RGBA8 mip chains.
+#[derive(Debug)]
+pub struct PreparedCube {
+    /// Face order is +X, -X, +Y, -Y, +Z, -Z, as in a complete DDS cubemap.
+    pub faces: [Vec<PreparedTexture>; 6],
 }
 
 /// Preserves the original BC1/BC3 payload when supported by the adapter.
