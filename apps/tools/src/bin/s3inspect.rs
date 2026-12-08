@@ -25,6 +25,8 @@ mod cas_presets;
 mod lot_links;
 #[path = "s3inspect/motion_formats.rs"]
 mod motion_formats;
+#[path = "s3inspect/native_api.rs"]
+mod native_api;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -68,6 +70,15 @@ enum Command {
     },
     /// Summarize one package or recursively scan a directory of packages.
     Stats { path: PathBuf },
+    /// Report native imports and base-library references from managed assemblies.
+    NativeApi {
+        game_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "md")]
+        format: native_api::Format,
+        /// Generate ScriptCore specification templates in a new or empty directory.
+        #[arg(long, value_name = "DIR")]
+        templates: Option<PathBuf>,
+    },
     /// List the managed assemblies from the installation's Game/Bin packages.
     Assemblies {
         /// Installation root. Defaults to OPENHOOD_GAME_DIR.
@@ -211,6 +222,11 @@ fn main() -> Result<()> {
             type_id,
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
+        Command::NativeApi {
+            game_dir,
+            format,
+            templates,
+        } => native_api::run(&game_dir, format, templates.as_deref(), &mut output),
         Command::Assemblies { game_dir, extract } => {
             let game_dir = game_dir
                 .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))

@@ -1,5 +1,3 @@
-mod metadata;
-
 const BLOCK_SIZE: usize = 512;
 
 /// A malformed S3SA resource or an invalid managed image.
@@ -87,7 +85,7 @@ pub fn parse(mut data: &[u8]) -> Result<ScriptAssembly, Error> {
         return Err(Error::Invalid("S3SA block data size"));
     }
     let image = decode(table, &blocks, payload);
-    let metadata = metadata::read(&image)?;
+    let metadata = crate::clr::read_module(&image)?;
     Ok(ScriptAssembly {
         version,
         game_version,

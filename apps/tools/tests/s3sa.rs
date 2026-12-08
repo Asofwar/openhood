@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use assert_cmd::Command;
 use oh_dbpf::{Package, PackageWriter, Tgi};
-use oh_formats::{s3sa, types};
+use oh_formats::{clr, s3sa, types};
 use predicates::{prelude::*, str::contains};
 use proptest::prelude::*;
 
@@ -111,6 +111,109 @@ fn inventories_in_memory_and_extracts_only_when_requested() -> anyhow::Result<()
 }
 
 #[test]
+fn native_api_reports_both_import_kinds_marshaling_and_library_references() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("Game/Bin");
+    fs::create_dir_all(&bin)?;
+    let image = native_fixture();
+    let parsed = clr::inventory(&image)?;
+    assert_eq!(parsed.declared_types, ["Fixture.Native"]);
+    assert_eq!(parsed.references, ["mscorlib"]);
+    assert_eq!(parsed.native_methods.len(), 2);
+    assert_eq!(
+        parsed.native_methods[0].module.as_deref(),
+        Some("test_native")
+    );
+    assert_eq!(
+        parsed.native_methods[0].entry_point.as_deref(),
+        Some("native_fn")
+    );
+    assert_eq!(parsed.native_methods[0].signature, "int32(string)");
+    assert_eq!(parsed.native_methods[0].pinvoke_flags, Some(0x0202));
+    assert_eq!(
+        parsed.native_methods[0].parameters[0].marshal.as_deref(),
+        Some(&[0x14][..])
+    );
+    assert!(parsed.native_methods[1].internal_call);
+    assert_eq!(parsed.library_references.len(), 2);
+    assert_eq!(parsed.library_references[1].class, "System.Object");
+    assert_eq!(
+        parsed.library_references[1].member.as_deref(),
+        Some(".ctor")
+    );
+    let mut writer = PackageWriter::new();
+    writer.add(KEY, &wrap(2, &image), true)?;
+    fs::write(bin.join("fixture.package"), writer.finish()?)?;
+    let templates = dir.path().join("templates");
+    let output = command()
+        .arg("native-api")
+        .arg(dir.path())
+        .args(["--format", "json", "--templates"])
+        .arg(&templates)
+        .assert()
+        .success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    assert_eq!(json["assemblies"][0]["counts"]["pinvoke"], 1);
+    assert_eq!(json["assemblies"][0]["counts"]["internal_call"], 1);
+    assert_eq!(
+        json["assemblies"][0]["native_methods"][0]["parameters"][0]["marshal"],
+        "14"
+    );
+    assert!(fs::read_to_string(templates.join("Fixture.Native.md"))?.contains("## Назначение"));
+    command()
+        .arg("native-api")
+        .arg(dir.path())
+        .arg("--templates")
+        .arg(&templates)
+        .assert()
+        .failure();
+    command()
+        .arg("native-api")
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(contains("Base-library references").and(contains("native_fn")));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
+fn installed_native_api_matches_known_counts() -> anyhow::Result<()> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR"))?;
+    let output = command()
+        .arg("native-api")
+        .arg(root)
+        .args(["--format", "json"])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    let assemblies = report["assemblies"].as_array().unwrap();
+    assert_eq!(assemblies.len(), 10);
+    let scriptcore = assemblies
+        .iter()
+        .find(|assembly| assembly["name"] == "ScriptCore")
+        .unwrap();
+    let counts = &scriptcore["counts"];
+    let engine: u64 = counts["by_module"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "Sims3Common" | "Sims3Common.dll"))
+        .map(|(_, count)| count.as_u64().unwrap())
+        .sum();
+    assert_eq!(counts["pinvoke"], 1930);
+    assert_eq!(engine, 1786);
+    assert_eq!(counts["internal_call"], 2);
+    assert!(scriptcore["library_references"].as_array().unwrap().len() > 100);
+    println!(
+        "Scanned {} assemblies. ScriptCore P/Invoke: 1930; Sims3Common: {engine}.",
+        assemblies.len()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
 fn installed_game_bin_contains_ten_managed_assemblies() -> anyhow::Result<()> {
     let root = std::env::var_os("OPENHOOD_GAME_DIR")
@@ -196,6 +299,76 @@ fn pe_image(wide: bool) -> Vec<u8> {
     pe
 }
 
+fn native_fixture() -> Vec<u8> {
+    let mut image = pe_image(false);
+    let mut strings = vec![0];
+    let mut add = |s: &str| {
+        let index = strings.len() as u16;
+        strings.extend(s.bytes());
+        strings.push(0);
+        index
+    };
+    let module = add("Fixture.dll");
+    let class = add("Native");
+    let namespace = add("Fixture");
+    let assembly = add("ScriptCore");
+    let pinvoke = add("Invoke");
+    let internal = add("Internal");
+    let argument = add("text");
+    let entry = add("native_fn");
+    let library = add("test_native");
+    let mscorlib = add("mscorlib");
+    let system = add("System");
+    let object = add("Object");
+    let ctor = add(".ctor");
+    let blobs = [0, 4, 0, 1, 8, 0x0e, 3, 0, 0, 1, 3, 0x20, 0, 1, 1, 0x14];
+    let valid_ids = [0, 1, 2, 6, 8, 10, 13, 26, 28, 32, 35];
+    let valid: u64 = valid_ids.iter().map(|id| 1u64 << id).sum();
+    let mut tables = vec![0; 24];
+    tables[4] = 2;
+    tables[7] = 1;
+    tables[8..16].copy_from_slice(&valid.to_le_bytes());
+    for id in valid_ids {
+        tables.extend((if id == 6 { 2u32 } else { 1u32 }).to_le_bytes());
+    }
+    // A pair of u16s also encodes a four-byte column when its value fits.
+    for row in [
+        &[0, module, 0, 0, 0][..],
+        &[6, object, system],
+        &[0, 0, class, namespace, 5, 1, 1],
+        &[0, 0, 0x80, 0x2016, pinvoke, 1, 1],
+        &[0, 0, 0x1000, 0x16, internal, 6, 2],
+        &[0x2000, 1, argument],
+        &[9, ctor, 10],
+        &[3, 14],
+        &[library],
+        &[0x0202, 3, entry, 1],
+        &[0, 0, 1, 0, 0, 0, 0, 0, 0, assembly, 0],
+        &[2, 0, 0, 0, 0, 0, 0, mscorlib, 0, 0],
+    ] {
+        tables.extend(row.iter().flat_map(|value| value.to_le_bytes()));
+    }
+    let root = 0x260;
+    image[root + 32..].fill(0);
+    half(&mut image, root + 30, 3);
+    let mut header = root + 32;
+    let mut offset = 80;
+    for (name, bytes) in [
+        (b"#~\0".as_slice(), tables.as_slice()),
+        (b"#Strings\0", strings.as_slice()),
+        (b"#Blob\0", &blobs),
+    ] {
+        word(&mut image, header, offset as u32);
+        word(&mut image, header + 4, bytes.len() as u32);
+        image[header + 8..header + 8 + name.len()].copy_from_slice(name);
+        image[root + offset..root + offset + bytes.len()].copy_from_slice(bytes);
+        header += 8 + name.len().next_multiple_of(4);
+        offset += bytes.len().next_multiple_of(4);
+    }
+    word(&mut image, 0x200 + 12, offset as u32);
+    image
+}
+
 fn wrap(version: u8, image: &[u8]) -> Vec<u8> {
     let mut resource = vec![version];
     if version > 1 {
@@ -236,11 +409,13 @@ proptest! {
         edits in prop::collection::vec((any::<usize>(), any::<u8>()), 0..20),
     ) {
         let _ = s3sa::parse(&input);
-        let mut image = pe_image(false);
+        let _ = clr::inventory(&input);
+        let mut image = native_fixture();
         let len = image.len();
         for (offset, value) in edits {
             image[offset % len] = value;
         }
         let _ = s3sa::parse(&wrap(2, &image));
+        let _ = clr::inventory(&image);
     }
 }

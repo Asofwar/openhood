@@ -8,6 +8,8 @@ pub mod casp;
 pub mod character_materials;
 /// Named animation channels and encoded keyframes.
 pub mod clip;
+/// ECMA-335 metadata from managed PE images.
+pub mod clr;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
