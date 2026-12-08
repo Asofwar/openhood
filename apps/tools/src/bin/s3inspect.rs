@@ -19,6 +19,8 @@ mod cas_parts;
 mod cas_presets;
 #[path = "s3inspect/lot_links.rs"]
 mod lot_links;
+#[path = "s3inspect/motion_formats.rs"]
+mod motion_formats;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -143,6 +145,14 @@ enum Command {
         #[arg(long)]
         issues: bool,
     },
+    /// Inventory public skeleton and clip header layouts without exporting data.
+    MotionFormats {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Optional user-data root containing Mods and installed content.
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+    },
     /// Decode one texture from the installation and export a local PNG preview.
     Texture {
         game_dir: PathBuf,
@@ -230,6 +240,10 @@ fn main() -> Result<()> {
         } => {
             let install = discover_install(game_dir, user_dir.as_deref())?;
             lot_links::run(install.sources(), issues, &mut output)
+        }
+        Command::MotionFormats { game_dir, user_dir } => {
+            let vfs = open_vfs(game_dir, user_dir.as_deref(), None)?;
+            motion_formats::run(&vfs, &mut output)
         }
         Command::Texture {
             game_dir,
