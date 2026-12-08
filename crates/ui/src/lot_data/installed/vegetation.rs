@@ -1,6 +1,7 @@
 use std::f32::consts::TAU;
 
 use anyhow::{ensure, Context, Result};
+use glam::Vec3;
 use oh_dbpf::Tgi;
 use oh_formats::{rcol::Mesh, speedtree};
 use oh_render::preview::{prepare_mesh, Instance};
@@ -10,9 +11,30 @@ use crate::viewer_data::ColorLod;
 
 pub(crate) struct VerticalBillboard {
     pub(crate) frames: Vec<[[f32; 2]; 4]>,
+    bounds: [[f32; 3]; 2],
 }
 
 impl VerticalBillboard {
+    /// Bounds of the tree at its authored orientation and instance scale.
+    pub(crate) fn culling_bounds(&self, position: Vec3, yaw: f32, scale: f32) -> [[f32; 3]; 2] {
+        let [min, max] = self.bounds.map(Vec3::from_array);
+        let center = (min * 0.5 + max * 0.5) * scale;
+        let half = (max - min) * (0.5 * scale);
+        let (sin, cos) = yaw.sin_cos();
+        let center = position
+            + Vec3::new(
+                cos * center.x + sin * center.z,
+                center.y,
+                cos * center.z - sin * center.x,
+            );
+        let half = Vec3::new(
+            cos.abs() * half.x + sin.abs() * half.z,
+            half.y,
+            cos.abs() * half.z + sin.abs() * half.x,
+        );
+        [(center - half).to_array(), (center + half).to_array()]
+    }
+
     pub(crate) fn instance(
         &self,
         transform: Instance,
@@ -87,7 +109,8 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
     let entry = vfs
         .get(&model)
         .with_context(|| format!("missing SpeedTree metadata {model}"))?;
-    let [[left, base, _], [right, top, _]] = speedtree::bounds(&vfs.read(&entry)?, model)?;
+    let bounds = speedtree::bounds(&vfs.read(&entry)?, model)?;
+    let [[left, base, _], [right, top, _]] = bounds;
     let mesh = prepare_mesh(&Mesh {
         positions: vec![
             [right, top, 0.],
@@ -109,6 +132,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         mirror_parts: Vec::new(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,
+            bounds,
         }),
     })
 }
@@ -120,9 +144,22 @@ mod tests {
     use oh_vfs::{GameInstall, Vfs};
 
     #[test]
+    fn culling_bounds_rotate_an_asymmetric_box_at_the_authored_scale() {
+        let billboard = VerticalBillboard {
+            frames: vec![[[0.; 2]; 4]],
+            bounds: [[-2., -1., 3.], [4., 5., 8.]],
+        };
+        let [lower, upper] =
+            billboard.culling_bounds(Vec3::new(10., 20., 30.), std::f32::consts::FRAC_PI_2, 2.);
+        assert!(Vec3::from_array(lower).abs_diff_eq(Vec3::new(16., 18., 22.), 1e-5));
+        assert!(Vec3::from_array(upper).abs_diff_eq(Vec3::new(26., 30., 34.), 1e-5));
+    }
+
+    #[test]
     fn vertical_frames_follow_camera_azimuth_and_instance_yaw() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]; 7],
+            bounds: [[-1.; 3], [1.; 3]],
         };
         let sector = std::f32::consts::TAU / 7.;
         let check = |direction, yaw, expected, fraction: f32| {
@@ -143,6 +180,7 @@ mod tests {
     fn one_frame_selects_the_same_rectangle_twice() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            bounds: [[-1.; 3], [1.; 3]],
         };
         assert_eq!(billboard.frame_selection([0., 0., 1.], 0.), (0, 0, 0.25));
     }
@@ -189,12 +227,17 @@ mod tests {
         }
         let tree = load(&vfs, tree_key)?;
         assert_eq!(tree.mesh.triangles.len(), 6);
+        let prepared = tree
+            .vertical_billboard
+            .as_ref()
+            .context("missing prepared tree atlas")?;
+        assert_eq!(prepared.frames, atlas.frames);
+        let tree_metadata = vfs
+            .get(&tree_key)
+            .context("missing installed tree metadata")?;
         assert_eq!(
-            tree.vertical_billboard
-                .as_ref()
-                .context("missing prepared tree atlas")?
-                .frames,
-            atlas.frames
+            prepared.bounds,
+            speedtree::bounds(&vfs.read(&tree_metadata)?, tree_key)?
         );
         assert_eq!(
             tree.colors,

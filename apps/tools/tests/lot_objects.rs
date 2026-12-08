@@ -275,6 +275,7 @@ fn installed_tree_keeps_its_first_frame_if_the_blend_exceeds_budget() -> anyhow:
     lot.objects.truncate(1);
     let tree = &mut lot.objects[0];
     tree.model = AssetKey("319E4F1D:00000000:000000000000046B".parse()?);
+    let tree_id = tree.id;
     let [x, y, z] = tree.position;
     let view = CameraView::look_at([x, y + 1., z + 6.], [x, y + 1., z], 1., [0.08, 40.])?;
     let mut objects = LotObjects::new(&lot, 32.)?;
@@ -282,6 +283,16 @@ fn installed_tree_keeps_its_first_frame_if_the_blend_exceeds_budget() -> anyhow:
     assert!(frame.groups[0].instances[0]
         .transform
         .uses_billboard_frames());
+    let off_axis = CameraView::look_at(
+        [x + 20., y + 7., z - 12.],
+        [x + 20., y + 7., z],
+        1.,
+        [0.08, 80.],
+    )?;
+    assert_eq!(
+        objects.update(&server, &off_axis).objects[&tree_id],
+        ObjectStatus::Hidden
+    );
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;

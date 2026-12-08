@@ -102,6 +102,17 @@ impl CameraView {
         self.direction.to_array()
     }
 
+    /// Tests a world-space axis-aligned box, given its minimum and maximum corners.
+    pub fn aabb_visible(&self, [min, max]: [[f32; 3]; 2]) -> bool {
+        let min = Vec3::from_array(min);
+        let max = Vec3::from_array(max);
+        self.planes.iter().all(|plane| {
+            let toward_inside = plane.truncate().cmpge(Vec3::ZERO);
+            let positive_vertex = Vec3::select(toward_inside, max, min);
+            plane.dot(positive_vertex.extend(1.0)) >= 0.0
+        })
+    }
+
     /// Tests a world-space bounding sphere against the six view planes.
     pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
         let point = Vec3::from_array(center).extend(1.);
@@ -193,5 +204,31 @@ impl Instance {
             dy + scale * y,
             dz + scale * (cos * z - sin * x),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_accepts_inside_and_intersecting_boxes() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        assert!(camera.aabb_visible([[-0.5, -0.5, -5.0], [0.5, 0.5, -4.0]]));
+        assert!(camera.aabb_visible([[1.5, -0.5, -5.0], [2.5, 0.5, -4.0]]));
+        assert!(!camera.aabb_visible([[-0.5, -0.5, -22.0], [0.5, 0.5, -21.0]]));
+        Ok(())
+    }
+
+    #[test]
+    fn box_rejects_a_tall_tree_outside_the_side_plane() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        let bounds = [[4.0, -8.0, -5.0], [4.5, 8.0, -4.0]];
+        let [min, max] = bounds.map(Vec3::from_array);
+        let center = (min + max) * 0.5;
+        let radius = ((max - min) * 0.5).length();
+        assert!(camera.sphere_visible(center.to_array(), radius));
+        assert!(!camera.aabb_visible(bounds));
+        Ok(())
     }
 }

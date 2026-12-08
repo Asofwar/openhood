@@ -177,6 +177,20 @@ struct Placement {
     diffuse: Option<Tgi>,
 }
 
+enum CullVolume {
+    Sphere([f32; 3], f32),
+    Bounds([[f32; 3]; 2]),
+}
+
+impl CullVolume {
+    fn visible(&self, view: &CameraView) -> bool {
+        match *self {
+            Self::Sphere(center, radius) => view.sphere_visible(center, radius),
+            Self::Bounds(bounds) => view.aabb_visible(bounds),
+        }
+    }
+}
+
 /// Visibility and load state keyed by the authored instance ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectStatus {
@@ -391,7 +405,7 @@ impl LotObjects {
             Some(direction.to_array()),
             levels,
             now,
-            |center, radius| view.sphere_visible(center, radius),
+            |volume| volume.visible(view),
         )
     }
 
@@ -407,7 +421,7 @@ impl LotObjects {
             None,
             None,
             Instant::now(),
-            |center, radius| views.iter().any(|view| view.sphere_visible(center, radius)),
+            |volume| views.iter().any(|view| volume.visible(view)),
         )
     }
 
@@ -418,7 +432,7 @@ impl LotObjects {
         world_direction: Option<[f32; 3]>,
         levels: Option<&[u32]>,
         now: Instant,
-        sphere_visible: impl Fn([f32; 3], f32) -> bool,
+        visible: impl Fn(CullVolume) -> bool,
     ) -> ObjectFrame {
         let mut frame = ObjectFrame {
             groups: Vec::new(),
@@ -466,10 +480,22 @@ impl LotObjects {
             }
             let status = if let Some(model) = frame.models.get(&placement.key) {
                 let distance = eye.distance(placement.position);
-                if sphere_visible(
-                    placement.position.to_array(),
-                    model.radius * placement.scale,
-                ) {
+                let atlas = match model.lods.as_slice() {
+                    [lod] => lod.vertical_billboard.as_ref(),
+                    _ => None,
+                };
+                let volume = match atlas {
+                    Some(atlas) => CullVolume::Bounds(atlas.culling_bounds(
+                        placement.position,
+                        placement.yaw,
+                        placement.scale,
+                    )),
+                    None => CullVolume::Sphere(
+                        placement.position.to_array(),
+                        model.radius * placement.scale,
+                    ),
+                };
+                if visible(volume) {
                     let lod = select_lod(
                         placement.lod,
                         model.lods.len(),
