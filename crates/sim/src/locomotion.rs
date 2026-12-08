@@ -9,7 +9,7 @@ use crate::navigation::{Location, Navigation, Route, RouteError};
 mod feet;
 use feet::{Foot, Leg};
 
-const TICKS_PER_SECOND: u64 = 60;
+pub(crate) const TICKS_PER_SECOND: u64 = 60;
 const DT: f32 = 1. / TICKS_PER_SECOND as f32;
 const WALK_SPEED: f32 = 1.25;
 const STAIR_SPEED: f32 = 0.85;
