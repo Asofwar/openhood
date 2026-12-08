@@ -7,7 +7,9 @@ use oh_formats::{
     types,
 };
 use oh_render::preview::{prepare_mesh, PixelLayout, PreparedTexture};
-use oh_sim::navigation::{Agent, Direction, Footprint, Location, Navigation, Transition};
+use oh_sim::navigation::{
+    Agent, Direction, Footprint, Location, Navigation, Transition, TransitionSurface,
+};
 use oh_vfs::Vfs;
 use oh_world::lot::{
     AssetKey, Axis, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, Opening,
@@ -249,6 +251,11 @@ pub fn courtyard_navigation(lot: &LotSpec) -> Result<Navigation> {
         to: Location::new(2, to.to_array()),
         direction: Direction::Both,
         through: Some(stair.id),
+        surface: TransitionSurface::Stairs {
+            treads: 12,
+            landing: offset,
+            width: 2. * STAIR_HALF_WIDTH * stair.scale,
+        },
     };
     let footprints: Vec<_> = lot
         .objects

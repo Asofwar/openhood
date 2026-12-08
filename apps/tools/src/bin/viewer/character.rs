@@ -32,7 +32,7 @@ use oh_ui::{character as panel, viewer};
 use oh_vfs::{Source, Vfs};
 
 #[path = "character_demo.rs"]
-mod demo;
+pub(super) mod demo;
 
 #[derive(Clone)]
 struct Edits {

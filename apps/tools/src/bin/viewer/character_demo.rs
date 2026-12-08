@@ -7,8 +7,15 @@ use oh_assets::{
     morphs::Binding,
 };
 use oh_dbpf::{PackageWriter, Tgi};
-use oh_formats::{casp, types};
-use oh_render::preview::{Influence, PixelLayout, PreparedTexture};
+use oh_formats::{
+    casp,
+    rcol::{Mesh, MeshPart},
+    types,
+};
+use oh_render::preview::{
+    prepare_mesh, wgpu, GpuMesh, Influence, PixelLayout, PreparedTexture, PreviewRenderer,
+    Skinning, SkinningPipeline,
+};
 
 const HEAD: Tgi = key(types::CASP, 1);
 const HAIR: Tgi = key(types::CASP, 2);
@@ -325,6 +332,56 @@ pub fn skin(skeleton: &Skeleton) -> Result<BTreeMap<Tgi, Vec<Influence>>> {
             Ok((part, influences))
         })
         .collect()
+}
+
+pub fn for_lot(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    rig: &Skeleton,
+) -> Result<(GpuMesh, SkinningPipeline, Skinning)> {
+    let mut mesh = Mesh::default();
+    let mut images = Vec::new();
+    let mut influences = Vec::new();
+    let weights = skin(rig)?;
+    for (part, _, shape) in shapes()
+        .into_iter()
+        .filter(|(part, _, _)| matches!(*part, HEAD | HAIR | COVERALL))
+    {
+        let base = u32::try_from(mesh.positions.len())?;
+        for (position, normal, uv) in shape.vertices {
+            mesh.positions.push(position);
+            mesh.normals.push(normal);
+            mesh.uvs.push(uv);
+        }
+        let start = mesh.indices.len();
+        mesh.indices.extend(
+            shape
+                .indices
+                .into_iter()
+                .map(|index| base + u32::from(index)),
+        );
+        mesh.parts.push(MeshPart {
+            name: 0,
+            indices: start..mesh.indices.len(),
+            flags: 0,
+            materials: vec![],
+            textures: vec![],
+        });
+        images.push(preview.upload_image(device, queue, &texture(part)));
+        influences.extend_from_slice(&weights[&part]);
+    }
+    let pipeline = SkinningPipeline::new(device)?;
+    let materials = preview.bind_images(&images);
+    let draws: Vec<_> = (0..images.len()).map(Some).collect();
+    let (mesh, skin) = pipeline.upload(
+        device,
+        preview,
+        &prepare_mesh(&mesh)?,
+        (&materials, &draws),
+        &influences,
+        rig.joints().len(),
+    )?;
+    Ok((mesh, pipeline, skin))
 }
 
 fn ring_joints(part: Tgi, x: f32, y: f32) -> (u32, u32, f32) {
