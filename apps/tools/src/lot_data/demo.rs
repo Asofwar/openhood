@@ -18,6 +18,9 @@ use oh_world::lot::{
 
 use crate::viewer_data::{ColorLod, TextureOptions};
 
+/// Authored Courtyard actions and targets.
+pub mod actions;
+
 /// Built-in preset name used by the lot viewer.
 pub const PRESET: &str = "demo:courtyard";
 /// Display name of the built-in lot.

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "duration": 0.85,
+  "tracks": [
+    {"joint":10,"translation":[{"time":0,"value":[0,0.9,0]},{"time":0.85,"value":[0,0.82,0.02]}]},
+    {"joint":20,"rotation":[{"time":0,"value":[0,0,0,1]},{"time":0.85,"value":[0.21644,0,0,0.976296]}]},
+    {"joint":50,"rotation":[{"time":0,"value":[0,0,0,1]},{"time":0.85,"value":[-0.539,0,-0.09,0.837]}]},
+    {"joint":60,"rotation":[{"time":0,"value":[0,0,0,1]},{"time":0.85,"value":[-0.516,0,0.112,0.849]}]},
+    {"joint":51,"rotation":[{"time":0,"value":[0,0,0,1]},{"time":0.85,"value":[-0.258819,0,0,0.965926]}]},
+    {"joint":61,"rotation":[{"time":0,"value":[0,0,0,1]},{"time":0.85,"value":[-0.34202,0,0,0.939693]}]}
+  ]
+}

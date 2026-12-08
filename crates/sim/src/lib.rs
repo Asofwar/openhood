@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Fixed-tick interactions, queues and reservations.
+pub mod interactions;
 /// Fixed-step route following and foot placement.
 pub mod locomotion;
 /// Route finding over authored lot geometry.

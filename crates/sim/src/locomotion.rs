@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use oh_anim::{demo, Clip, Playback, Pose, Skeleton, Transform};
 
 use crate::navigation::{Location, Navigation, Route, RouteError};
@@ -17,6 +17,25 @@ const ACCEL: f32 = 3.5;
 const DECEL: f32 = 4.;
 const CYCLE_DISTANCE: f32 = 0.93;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+#[derive(Default)]
+pub(crate) struct TickClock(u64);
+
+impl TickClock {
+    pub(crate) fn steps(&mut self, elapsed: Duration) -> Result<u64> {
+        ensure!(
+            elapsed <= Duration::from_secs(1),
+            "simulation update exceeds one second"
+        );
+        let units = self.0 + elapsed.as_nanos() as u64 * TICKS_PER_SECOND;
+        self.0 = units % NANOS_PER_SECOND;
+        Ok(units / NANOS_PER_SECOND)
+    }
+
+    pub(crate) fn alpha(&self) -> f32 {
+        self.0 as f32 / NANOS_PER_SECOND as f32
+    }
+}
 
 /// State of the fixed-step movement controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +83,25 @@ struct Path {
     progress: f32,
 }
 
+struct Gesture {
+    clip: Clip,
+    duration: u16,
+    tick: u16,
+    cancelled: Option<u8>,
+    offset: Vec3,
+}
+
+impl Gesture {
+    fn progress(&self) -> f32 {
+        let ramp = (f32::from(self.duration) * 0.24).max(1.);
+        (f32::from(self.tick.min(self.duration - self.tick)) / ramp).clamp(0., 1.)
+    }
+
+    fn weight(&self) -> f32 {
+        (4. * self.progress()).min(1.) * self.cancelled.map_or(1., |ticks| f32::from(ticks) / 12.)
+    }
+}
+
 impl Path {
     fn new(route: Route) -> Option<Self> {
         let points = route.waypoints();
@@ -108,9 +146,11 @@ pub struct Walker {
     goal: Vec<Location>,
     replan_on_landing: bool,
     obstacle_revision: u64,
-    remainder: u64,
+    clock: TickClock,
     weight: f32,
     idle_clock: f32,
+    aim: Option<f32>,
+    gesture: Option<Gesture>,
 }
 
 impl Walker {
@@ -156,9 +196,11 @@ impl Walker {
             goal: Vec::new(),
             replan_on_landing: false,
             obstacle_revision: nav.obstacle_revision(),
-            remainder: 0,
+            clock: TickClock::default(),
             weight: 0.,
             idle_clock: 0.,
+            aim: None,
+            gesture: None,
         };
         actor.animate(nav)?;
         actor.previous.pose = actor.current.pose.clone();
@@ -177,7 +219,8 @@ impl Walker {
 
     /// Indicates motion or a pose transition that still needs simulation ticks.
     pub fn needs_ticks(&self) -> bool {
-        self.current.speed > 0.
+        self.gesture.is_some()
+            || self.current.speed > 0.
             || self.weight > 0.
             || (self.path.is_some() && !self.goal.is_empty() && self.current.failure.is_none())
     }
@@ -208,21 +251,18 @@ impl Walker {
 
     /// Advances integer 60 Hz ticks from presentation time without accumulating floating-point drift.
     pub fn advance(&mut self, nav: &Navigation, elapsed: Duration) -> Result<()> {
-        ensure!(
-            elapsed <= Duration::from_secs(1),
-            "locomotion update exceeds one second"
-        );
-        let units = self.remainder + elapsed.as_nanos() as u64 * TICKS_PER_SECOND;
-        for _ in 0..units / NANOS_PER_SECOND {
+        for _ in 0..self.clock.steps(elapsed)? {
             self.tick(nav)?;
         }
-        self.remainder = units % NANOS_PER_SECOND;
         Ok(())
     }
 
     /// Interpolates the two most recent samples for GPU skinning.
     pub fn frame(&self) -> Result<WalkFrame> {
-        let alpha = self.remainder as f32 / NANOS_PER_SECOND as f32;
+        self.frame_at(self.clock.alpha())
+    }
+
+    pub(crate) fn frame_at(&self, alpha: f32) -> Result<WalkFrame> {
         Ok(WalkFrame {
             position: self.previous.position.lerp(self.current.position, alpha),
             yaw: self.previous.yaw + angle_delta(self.current.yaw, self.previous.yaw) * alpha,
@@ -230,6 +270,40 @@ impl Walker {
                 .skeleton
                 .evaluate(&blend(&self.previous.pose, &self.current.pose, alpha))?,
         })
+    }
+
+    pub(crate) fn play_gesture(
+        &mut self,
+        motion: demo::Motion,
+        duration: u16,
+        facing: Vec2,
+        anchor: Option<Vec3>,
+    ) -> Result<()> {
+        let position = Vec2::new(self.current.position.x, self.current.position.z);
+        let direction = facing - position;
+        if let Some(unit) = direction.try_normalize() {
+            self.aim = Some(unit.x.atan2(unit.y));
+        }
+        self.gesture = Some(Gesture {
+            clip: demo::clip(&self.skeleton, motion)?,
+            duration,
+            tick: 0,
+            cancelled: None,
+            offset: anchor.map_or(Vec3::ZERO, |point| {
+                point - Vec3::new(position.x, 0., position.y)
+            }),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn cancel_gesture(&mut self) {
+        if let Some(gesture) = &mut self.gesture {
+            gesture.cancelled.get_or_insert(12);
+        }
+    }
+
+    pub(crate) fn gesture_active(&self) -> bool {
+        self.gesture.is_some()
     }
 
     fn plan(&mut self, nav: &Navigation) -> Result<(), RouteError> {
@@ -310,6 +384,8 @@ impl Walker {
                     (old_speed + speed) * 0.5 * DT
                 };
                 traveled = self.follow(nav, distance);
+            } else if let Some(yaw) = self.aim {
+                self.current.yaw += angle_delta(yaw, self.current.yaw).clamp(-9. * DT, 9. * DT);
             }
         }
         self.current.speed = if traveled > 0. && self.path.is_some() {
@@ -343,6 +419,16 @@ impl Walker {
             self.path = None;
         }
         self.idle_clock = (self.idle_clock + DT).rem_euclid(self.idle.duration());
+        if let Some(gesture) = &mut self.gesture {
+            if let Some(ticks) = &mut gesture.cancelled {
+                *ticks -= 1;
+            } else {
+                gesture.tick += 1;
+            }
+            if gesture.cancelled == Some(0) || gesture.tick == gesture.duration {
+                self.gesture = None;
+            }
+        }
         self.animate(nav)
     }
 
@@ -397,6 +483,18 @@ impl Walker {
             Playback::Loop,
         )?;
         let mut local = blend(&idle, &walk, self.weight);
+        if let Some(gesture) = &self.gesture {
+            let phase = gesture.progress();
+            let gesture_pose = gesture.clip.sample(
+                &self.skeleton,
+                phase * gesture.clip.duration(),
+                Playback::Clamp,
+            )?;
+            local = blend(&idle, &gesture_pose, gesture.weight());
+            let root = self.skeleton.slot(1).context("missing Courtyard origin")?;
+            let offset = gesture.offset * phase * gesture.weight();
+            local[root].translation += Quat::from_rotation_y(-self.current.yaw) * offset;
+        }
         self.current.feet = feet::place(nav, self, &mut local)?;
         self.current.pose = self.skeleton.evaluate(&local)?;
         for (leg, contact) in self.legs.iter().zip(&mut self.current.feet) {

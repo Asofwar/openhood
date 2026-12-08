@@ -13,6 +13,7 @@ use oh_render::preview::{
     SkinningPipeline,
 };
 use oh_sim::{
+    interactions::{Event, EventKind, InteractionScene, Outcome, Phase},
     locomotion::{WalkState, Walker},
     navigation::Navigation,
 };
@@ -24,6 +25,7 @@ use oh_tools::lot_data::{
 use oh_ui::viewer;
 
 use super::{character, ensure_viewport, paint_viewport};
+use demo::actions::{self, ACTOR, REST, WATER};
 
 type OpenRequest = (u64, String);
 type OpenResult = (u64, Result<OpenLot>);
@@ -73,11 +75,12 @@ pub(super) struct LotApp {
 
 struct WalkDemo {
     nav: Navigation,
-    actor: Walker,
+    scene: InteractionScene,
     pipeline: SkinningPipeline,
     skin: Skinning,
     palette: Vec<Mat4>,
     last_frame: f64,
+    last_result: Option<Event>,
 }
 
 impl WalkDemo {
@@ -87,34 +90,49 @@ impl WalkDemo {
         preview: &PreviewRenderer,
         now: f64,
     ) -> Result<Self> {
-        let nav = demo::courtyard_navigation(&demo::courtyard())?;
-        let actor = Self::start(&nav)?;
-        let (mesh, pipeline, skin) = character::demo::for_lot(gpu, preview, actor.skeleton())?;
+        let courtyard = demo::courtyard();
+        let nav = demo::courtyard_navigation(&courtyard)?;
+        let scene = actions::scene(&courtyard, &nav)?;
+        let rig = scene
+            .walker(ACTOR)
+            .context("Courtyard actor is missing")?
+            .skeleton();
+        let (mesh, pipeline, skin) = character::demo::for_lot(gpu, preview, rig)?;
         let mut demo = Self {
             nav,
-            actor,
+            scene,
             pipeline,
             skin,
             palette: Vec::new(),
             last_frame: now,
+            last_result: None,
         };
         demo.update(gpu, now)?;
         lot.set_character(mesh);
         Ok(demo)
     }
 
-    fn start(nav: &Navigation) -> Result<Walker> {
+    fn replay(&mut self, now: f64) -> Result<()> {
         let [start, target] = demo::NAVIGATION_ROUTE;
-        let mut actor = Walker::courtyard(nav, start)?;
-        actor.set_goal(nav, &[target])?;
-        Ok(actor)
+        let actor = Walker::courtyard(&self.nav, start)?;
+        self.scene.reset_walker(ACTOR, actor)?;
+        self.scene.walk_to(&self.nav, ACTOR, &[target])?;
+        self.last_result = None;
+        self.last_frame = now;
+        Ok(())
     }
 
     fn update(&mut self, (device, queue): (&wgpu::Device, &wgpu::Queue), now: f64) -> Result<Vec3> {
         let elapsed = Duration::from_secs_f64((now - self.last_frame).clamp(0., 0.25));
         self.last_frame = now;
-        self.actor.advance(&self.nav, elapsed)?;
-        let frame = self.actor.frame()?;
+        self.scene
+            .advance(&self.nav, elapsed, oh_script::evaluate)?;
+        for event in self.scene.take_events() {
+            if matches!(event.kind, EventKind::Finished(_)) {
+                self.last_result = Some(event);
+            }
+        }
+        let frame = self.scene.frame(ACTOR)?;
         let model = Mat4::from_translation(frame.position) * Mat4::from_rotation_y(frame.yaw);
         self.palette.clear();
         self.palette
@@ -343,41 +361,114 @@ impl LotApp {
 
     fn walk_controls(&mut self, ui: &mut egui::Ui) {
         let now = ui.input(|input| input.time);
-        if let Some(walk) = &mut self.walker {
-            ui.horizontal(|ui| {
-                if ui.button("Replay walk").clicked() {
-                    match WalkDemo::start(&walk.nav) {
-                        Ok(actor) => {
-                            walk.actor = actor;
-                            walk.last_frame = now;
-                        }
-                        Err(error) => self.open_error = Some(format!("{error:#}")),
-                    }
+        let busy = self
+            .walker
+            .as_ref()
+            .is_some_and(|walk| walk.scene.phase(ACTOR).is_some() || walk.scene.queued(ACTOR) > 0);
+        let action = ui
+            .horizontal(|ui| {
+                let rest = ui.button("Rest on bench").clicked();
+                let water = ui.button("Water plants").clicked();
+                if rest {
+                    Some(REST)
+                } else if water {
+                    Some(WATER)
+                } else {
+                    None
                 }
-                if ui
-                    .add_enabled(walk.actor.needs_ticks(), egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    walk.actor.stop();
-                }
-            });
-            ui.checkbox(&mut self.follow_walker, "Follow walker");
-            let sample = walk.actor.current();
-            let label = match sample.state {
-                WalkState::Idle => "Standing",
-                WalkState::Starting => "Starting",
-                WalkState::Walking => "Walking",
-                WalkState::Stopping => "Stopping",
-                WalkState::Blocked => "Route blocked",
-            };
-            ui.label(format!("{label} · Level {}", sample.level));
-        } else if ui.button("Walk Courtyard").clicked() {
+            })
+            .inner;
+        let (replay, stop) = ui
+            .horizontal(|ui| {
+                let label = if self.walker.is_some() {
+                    "Replay walk"
+                } else {
+                    "Walk Courtyard"
+                };
+                let available = self
+                    .walker
+                    .as_ref()
+                    .is_some_and(|walk| walk.scene.needs_ticks());
+                (
+                    ui.add_enabled(!busy, egui::Button::new(label)).clicked(),
+                    ui.add_enabled(available, egui::Button::new("Stop"))
+                        .clicked(),
+                )
+            })
+            .inner;
+        if (replay || action.is_some()) && self.walker.is_none() {
             if let Some(lot) = &mut self.loaded {
                 match WalkDemo::new(lot, (&self.gpu.device, &self.gpu.queue), &self.preview, now) {
                     Ok(walk) => self.walker = Some(walk),
                     Err(error) => self.open_error = Some(format!("{error:#}")),
                 }
             }
+        }
+        if let Some(walk) = &mut self.walker {
+            let result = if replay {
+                walk.replay(now)
+            } else if let Some((action, target)) = action {
+                if !walk.scene.needs_ticks() {
+                    walk.last_frame = now;
+                }
+                walk.last_result = None;
+                walk.scene.enqueue(ACTOR, action, target).map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                self.open_error = Some(format!("{error:#}"));
+            }
+            if stop {
+                walk.scene.stop(ACTOR);
+            }
+            ui.checkbox(&mut self.follow_walker, "Follow walker");
+            if let Some(actor) = walk.scene.walker(ACTOR) {
+                let sample = actor.current();
+                let label = match walk.scene.phase(ACTOR) {
+                    Some((_, Phase::Approaching)) => "Approaching",
+                    Some((_, Phase::Executing)) => "Interacting",
+                    None => match sample.state {
+                        WalkState::Idle => "Standing",
+                        WalkState::Starting => "Starting",
+                        WalkState::Walking => "Walking",
+                        WalkState::Stopping => "Stopping",
+                        WalkState::Blocked => "Route blocked",
+                    },
+                };
+                ui.label(format!("{label} · Level {}", sample.level));
+            }
+            let pending = walk.scene.queued(ACTOR);
+            if pending > 0 {
+                ui.label(format!("{pending} queued"));
+            }
+            if let Some(Event {
+                kind: EventKind::Finished(outcome),
+                action,
+                detail,
+                ..
+            }) = &walk.last_result
+            {
+                let name = if *action == REST.0 {
+                    "Rest on bench"
+                } else {
+                    "Water plants"
+                };
+                let result = match outcome {
+                    Outcome::Completed => "completed",
+                    Outcome::Cancelled => "cancelled",
+                    _ => "failed",
+                };
+                ui.label(format!("{name} · {result}"));
+                if let Some(detail) = detail {
+                    ui.label(detail);
+                }
+            }
+            ui.label(format!(
+                "Energy {} · Plant care {}",
+                walk.scene.energy(ACTOR).unwrap_or_default(),
+                walk.scene.care(WATER.1).unwrap_or_default()
+            ));
         }
     }
 
@@ -403,15 +494,15 @@ impl LotApp {
                 ui.input(|input| input.time),
             ) {
                 Ok(position) => {
-                    if walk.actor.needs_ticks() {
+                    if walk.scene.needs_ticks() {
                         ui.ctx().request_repaint();
                     }
-                    if self.follow_walker {
+                    if let Some(actor) = walk.scene.walker(ACTOR).filter(|_| self.follow_walker) {
                         *camera = LotCamera::facing(
                             position + Vec3::new(3.2, 2.4, 3.4),
                             position + Vec3::Y,
                         );
-                        self.options.view = BuildingView::Cutaway(walk.actor.current().level);
+                        self.options.view = BuildingView::Cutaway(actor.current().level);
                         self.options.roofs = RoofVisibility::Hidden;
                     }
                 }
