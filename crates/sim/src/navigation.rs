@@ -57,6 +57,17 @@ pub enum Direction {
     Both,
 }
 
+/// Walking surface between transition landings.
+#[derive(Clone, Copy, Debug)]
+pub enum TransitionSurface {
+    Ramp,
+    Stairs {
+        treads: u16,
+        landing: f32,
+        width: f32,
+    },
+}
+
 /// A straight authored stair or ramp connection between two supported points.
 #[derive(Clone, Copy, Debug)]
 pub struct Transition {
@@ -66,6 +77,8 @@ pub struct Transition {
     pub direction: Direction,
     /// Footprint of the stair or ramp itself, ignored only along its connector.
     pub through: Option<u32>,
+    /// Support beneath the feet between landings.
+    pub surface: TransitionSurface,
 }
 
 /// Axis-aligned world-space footprint of an obstacle on one level.
@@ -168,6 +181,7 @@ struct Link {
     id: Option<u32>,
     access: u8,
     through: Option<u32>,
+    surface: TransitionSurface,
     from: Waypoint,
     to: Waypoint,
     from_node: usize,
@@ -187,9 +201,53 @@ pub struct Navigation {
     links: Vec<Link>,
     departures: BTreeMap<usize, Vec<usize>>,
     obstacles: BTreeMap<u32, Footprint>,
+    revision: u64,
 }
 
 impl Navigation {
+    /// Removes short lattice detours while preserving supported lines and exact transition endpoints.
+    pub(crate) fn smooth_route(&self, route: Route) -> Route {
+        let original = route.waypoints();
+        let mut points = vec![original[0]];
+        let mut start = 0;
+        while start + 1 < original.len() {
+            let a = original[start];
+            let mut best = start + 1;
+            if let Some(level) = self.level(a.level) {
+                let candidates = original.iter().enumerate().skip(start + 1).take(16);
+                for (index, &b) in candidates {
+                    if b.transition.is_some() || a.level != b.level {
+                        break;
+                    }
+                    if index == start + 1 {
+                        continue;
+                    }
+                    let line = Segment(a.xz(), b.xz());
+                    let start_support = self.support(level, a.xz());
+                    let end_support = self.support(level, b.xz());
+                    if self.static_connection(level, a.xz(), b.xz(), start_support, end_support)
+                        != CLEAR
+                        || self.obstructed(a.level, line)
+                    {
+                        continue;
+                    }
+                    let samples = (2. * a.xz().distance(b.xz()) / self.spacing).ceil() as u32;
+                    if (1..samples).all(|sample| {
+                        let f = sample as f32 / samples as f32;
+                        let expected = a.position[1] + (b.position[1] - a.position[1]) * f;
+                        self.support(level, a.xz().lerp(b.xz(), f))
+                            .is_some_and(|support| (support.height - expected).abs() <= 0.025)
+                    }) {
+                        best = index;
+                    }
+                }
+            }
+            points.push(original[best]);
+            start = best;
+        }
+        Route(points)
+    }
+
     /// Builds the static graph from a validated lot plus authored transitions and footprints.
     pub fn build(
         lot: &LotSpec,
@@ -275,6 +333,7 @@ impl Navigation {
             links: Vec::new(),
             departures: BTreeMap::new(),
             obstacles: BTreeMap::new(),
+            revision: 0,
         };
         for index in 0..count {
             nav.nodes[index].support = nav.support(index / area, nav.point(index));
@@ -316,6 +375,7 @@ impl Navigation {
                 transition.to,
                 CLEAR,
                 transition.through,
+                transition.surface,
             );
             if !added
                 || (matches!(transition.direction, Direction::Both)
@@ -325,6 +385,7 @@ impl Navigation {
                         transition.from,
                         CLEAR,
                         transition.through,
+                        transition.surface,
                     ))
             {
                 return Err(BuildError::Transition(transition.id));
@@ -363,11 +424,107 @@ impl Navigation {
             Some(rect) => self.obstacles.insert(id, rect),
             None => self.obstacles.remove(&id),
         };
+        self.revision = self.revision.wrapping_add(1);
         Ok(old
             .into_iter()
             .chain(footprint)
             .map(|rect| self.refresh(rect))
             .sum())
+    }
+
+    /// Changes whenever an obstacle is added, moved or removed.
+    pub fn obstacle_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Physical floor or terrain height below a point, including terrain too steep to navigate.
+    pub fn surface_height(&self, location: Location) -> Option<f32> {
+        let level = self.level(location.level)?;
+        let point = Vec2::from_array(location.xz);
+        if !point.is_finite() || !point.cmpge(Vec2::ZERO).all() || !point.cmple(self.extent()).all()
+        {
+            return None;
+        }
+        let [x, z] = (point / self.lot.cell_size).to_array().map(|n| n as usize);
+        let [width, depth] = self.lot.size.map(|n| n as usize);
+        if self.levels[level].floor[z.min(depth - 1) * width + x.min(width - 1)] {
+            Some(self.levels[level].elevation)
+        } else if level == self.ground {
+            geometry::terrain(&self.lot, point, f32::INFINITY)
+        } else {
+            None
+        }
+    }
+
+    /// Ramp or stair tread beneath a foot on the given transition, in world coordinates.
+    pub fn transition_height(&self, id: u32, xz: [f32; 2]) -> Option<f32> {
+        let point = Vec2::from_array(xz);
+        let (low, high, surface) = self.transition_surface(id)?;
+        let axis = high.xz() - low.xz();
+        let length = axis.length();
+        let unit = axis.try_normalize()?;
+        let delta = point - low.xz();
+        let along = delta.dot(unit);
+        if !point.is_finite() || !(-0.5..=length + 0.5).contains(&along) {
+            return None;
+        }
+        let t = along.clamp(0., length);
+        let fraction = match surface {
+            TransitionSurface::Ramp => t / length,
+            TransitionSurface::Stairs {
+                treads,
+                landing,
+                width,
+            } => {
+                if delta.perp_dot(unit).abs() > width * 0.5 {
+                    return None;
+                }
+                let treads = f32::from(treads);
+                (((t - landing).max(0.) * treads / (length - 2. * landing))
+                    .ceil()
+                    .min(treads))
+                    / treads
+            }
+        };
+        Some(low.position[1] + (high.position[1] - low.position[1]) * fraction)
+    }
+
+    pub(crate) fn tread_anchor(&self, id: u32, point: Vec2) -> Option<Vec2> {
+        let (
+            low,
+            high,
+            TransitionSurface::Stairs {
+                treads,
+                landing,
+                width,
+            },
+        ) = self.transition_surface(id)?
+        else {
+            return None;
+        };
+        let axis = high.xz() - low.xz();
+        let unit = axis.normalize();
+        let delta = point - low.xz();
+        let along = delta.dot(unit);
+        let span = axis.length() - 2. * landing;
+        if !((landing..landing + span).contains(&along) && delta.perp_dot(unit).abs() <= width / 2.)
+        {
+            return Some(point);
+        }
+        let depth = span / f32::from(treads);
+        let tread = ((along - landing) / depth).floor();
+        // Leave room for the toe before the next riser.
+        Some(point + unit * (landing + (tread + 0.33) * depth - along))
+    }
+
+    fn transition_surface(&self, id: u32) -> Option<(Waypoint, Waypoint, TransitionSurface)> {
+        let link = self.links.iter().find(|link| link.id == Some(id))?;
+        let (low, high) = if link.from.position[1] <= link.to.position[1] {
+            (link.from, link.to)
+        } else {
+            (link.to, link.from)
+        };
+        Some((low, high, link.surface))
     }
 
     /// Checks the route suffix beginning at the given waypoint against the current obstacles.
@@ -452,8 +609,8 @@ impl Navigation {
             let access =
                 self.static_connection(level, a_point, b_point, Some(a_support), Some(b_support));
             if access != NO_EDGE {
-                self.add_link(None, a, b, access, None);
-                self.add_link(None, b, a, access, None);
+                self.add_link(None, a, b, access, None, TransitionSurface::Ramp);
+                self.add_link(None, b, a, access, None, TransitionSurface::Ramp);
             }
         }
     }
@@ -465,6 +622,7 @@ impl Navigation {
         to: Location,
         access: u8,
         through: Option<u32>,
+        surface: TransitionSurface,
     ) -> bool {
         let attach = |location: Location| {
             let (level, point, support) = self.endpoint(location).ok()??;
@@ -477,6 +635,27 @@ impl Navigation {
         let (Some((from, from_node)), Some((to, to_node))) = (attach(from), attach(to)) else {
             return false;
         };
+        if id.is_some() {
+            let length = from.xz().distance(to.xz());
+            let valid = match surface {
+                TransitionSurface::Ramp => length > 0.,
+                TransitionSurface::Stairs {
+                    treads,
+                    landing,
+                    width,
+                } => {
+                    treads > 0
+                        && landing.is_finite()
+                        && landing >= 0.
+                        && length > 2. * landing
+                        && width.is_finite()
+                        && width >= 2. * self.agent.radius
+                }
+            };
+            if !valid {
+                return false;
+            }
+        }
         if id.is_some()
             && [from_node / self.area, to_node / self.area]
                 .into_iter()
@@ -492,6 +671,7 @@ impl Navigation {
             id,
             access,
             through,
+            surface,
             from,
             to,
             from_node,

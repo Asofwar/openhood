@@ -224,6 +224,7 @@ fn world_matrices(
 }
 
 /// Evaluated transforms in skeleton file order.
+#[derive(Clone)]
 pub struct Pose {
     local: Vec<Transform>,
     world: Vec<Mat4>,

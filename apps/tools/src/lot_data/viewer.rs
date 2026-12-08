@@ -103,6 +103,8 @@ pub struct OpenLot {
     pub title: String,
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
+    pub is_demo: bool,
+    character: Option<GpuMesh>,
     terrain: GpuMesh,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
@@ -220,6 +222,8 @@ pub fn open_lot(
         title,
         levels,
         start,
+        is_demo,
+        character: None,
         terrain,
         structures,
         objects,
@@ -233,6 +237,11 @@ pub fn open_lot(
 }
 
 impl OpenLot {
+    /// Adds a character vertex stream already transformed into lot coordinates.
+    pub fn set_character(&mut self, mesh: GpuMesh) {
+        self.character = Some(mesh);
+    }
+
     /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
     pub fn draw(
         &mut self,
@@ -247,26 +256,25 @@ impl OpenLot {
             mesh: &self.terrain,
             parts: None,
         };
-        let terrain_only = [terrain()];
-        let building;
-        let surfaces = if let Some((structures, mesh)) = &self.structures {
+        let mut surfaces: [_; 3] = std::array::from_fn(|_| terrain());
+        let mut count = 1;
+        if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
                 camera.eye(),
                 options.view,
                 options.roofs,
                 &mut self.visible_parts,
             )?;
-            building = [
-                terrain(),
-                StaticBatch {
-                    mesh,
-                    parts: Some(&self.visible_parts),
-                },
-            ];
-            &building[..]
-        } else {
-            &terrain_only[..]
-        };
+            surfaces[count] = StaticBatch {
+                mesh,
+                parts: Some(&self.visible_parts),
+            };
+            count += 1;
+        }
+        if let Some(mesh) = &self.character {
+            surfaces[count] = StaticBatch { mesh, parts: None };
+            count += 1;
+        }
         let selected = match options.view {
             BuildingView::Exterior => None,
             BuildingView::Cutaway(level) => {
@@ -294,7 +302,7 @@ impl OpenLot {
             target,
             camera,
             &SceneBatches {
-                surfaces,
+                surfaces: &surfaces[..count],
                 objects: Some(prepared.scene_instances()),
             },
             options.light,

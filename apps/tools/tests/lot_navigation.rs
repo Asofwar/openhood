@@ -11,6 +11,7 @@ const STAIRS: Transition = Transition {
     to: Location::new(2, [15.2, 7.7]),
     direction: Direction::Forward,
     through: None,
+    surface: oh_sim::navigation::TransitionSurface::Ramp,
 };
 
 #[test]

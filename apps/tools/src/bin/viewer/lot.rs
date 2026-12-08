@@ -7,8 +7,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use eframe::{egui, egui_wgpu};
+use glam::{Mat4, Vec3};
 use oh_render::preview::{
-    CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer, Skinning,
+    SkinningPipeline,
+};
+use oh_sim::{
+    locomotion::{WalkState, Walker},
+    navigation::Navigation,
 };
 use oh_tools::lot_data::{
     demo,
@@ -17,7 +23,7 @@ use oh_tools::lot_data::{
 };
 use oh_ui::viewer;
 
-use super::{ensure_viewport, paint_viewport};
+use super::{character, ensure_viewport, paint_viewport};
 
 type OpenRequest = (u64, String);
 type OpenResult = (u64, Result<OpenLot>);
@@ -61,6 +67,62 @@ pub(super) struct LotApp {
     preview: Arc<PreviewRenderer>,
     renderer: SceneRenderer,
     target: Option<(RenderTarget, egui::TextureId)>,
+    walker: Option<WalkDemo>,
+    follow_walker: bool,
+}
+
+struct WalkDemo {
+    nav: Navigation,
+    actor: Walker,
+    pipeline: SkinningPipeline,
+    skin: Skinning,
+    palette: Vec<Mat4>,
+    last_frame: f64,
+}
+
+impl WalkDemo {
+    fn new(
+        lot: &mut OpenLot,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        now: f64,
+    ) -> Result<Self> {
+        let nav = demo::courtyard_navigation(&demo::courtyard())?;
+        let actor = Self::start(&nav)?;
+        let (mesh, pipeline, skin) = character::demo::for_lot(gpu, preview, actor.skeleton())?;
+        let mut demo = Self {
+            nav,
+            actor,
+            pipeline,
+            skin,
+            palette: Vec::new(),
+            last_frame: now,
+        };
+        demo.update(gpu, now)?;
+        lot.set_character(mesh);
+        Ok(demo)
+    }
+
+    fn start(nav: &Navigation) -> Result<Walker> {
+        let [start, target] = demo::NAVIGATION_ROUTE;
+        let mut actor = Walker::courtyard(nav, start)?;
+        actor.set_goal(nav, &[target])?;
+        Ok(actor)
+    }
+
+    fn update(&mut self, (device, queue): (&wgpu::Device, &wgpu::Queue), now: f64) -> Result<Vec3> {
+        let elapsed = Duration::from_secs_f64((now - self.last_frame).clamp(0., 0.25));
+        self.last_frame = now;
+        self.actor.advance(&self.nav, elapsed)?;
+        let frame = self.actor.frame()?;
+        let model = Mat4::from_translation(frame.position) * Mat4::from_rotation_y(frame.yaw);
+        self.palette.clear();
+        self.palette
+            .extend(frame.pose.skinning().iter().map(|matrix| model * *matrix));
+        self.pipeline
+            .dispatch(device, queue, &self.skin, &self.palette)?;
+        Ok(frame.position)
+    }
 }
 
 impl LotApp {
@@ -124,6 +186,8 @@ impl LotApp {
             preview,
             renderer,
             target: None,
+            walker: None,
+            follow_walker: true,
         };
         app.request();
         Ok(app)
@@ -152,6 +216,7 @@ impl LotApp {
             }
             match result {
                 Ok(lot) => {
+                    self.walker = None;
                     self.camera = Some(lot.start);
                     self.loaded = Some(lot);
                     self.frame_status = LotFrameStatus::default();
@@ -218,6 +283,9 @@ impl LotApp {
                     }
                 });
             ui.checkbox(&mut self.options.light.shadows, "Shadows");
+            if lot.is_demo {
+                self.walk_controls(ui);
+            }
             ui.add_space(12.);
             ui.separator();
             ui.add_space(10.);
@@ -273,6 +341,46 @@ impl LotApp {
         }
     }
 
+    fn walk_controls(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|input| input.time);
+        if let Some(walk) = &mut self.walker {
+            ui.horizontal(|ui| {
+                if ui.button("Replay walk").clicked() {
+                    match WalkDemo::start(&walk.nav) {
+                        Ok(actor) => {
+                            walk.actor = actor;
+                            walk.last_frame = now;
+                        }
+                        Err(error) => self.open_error = Some(format!("{error:#}")),
+                    }
+                }
+                if ui
+                    .add_enabled(walk.actor.needs_ticks(), egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    walk.actor.stop();
+                }
+            });
+            ui.checkbox(&mut self.follow_walker, "Follow walker");
+            let sample = walk.actor.current();
+            let label = match sample.state {
+                WalkState::Idle => "Standing",
+                WalkState::Starting => "Starting",
+                WalkState::Walking => "Walking",
+                WalkState::Stopping => "Stopping",
+                WalkState::Blocked => "Route blocked",
+            };
+            ui.label(format!("{label} · Level {}", sample.level));
+        } else if ui.button("Walk Courtyard").clicked() {
+            if let Some(lot) = &mut self.loaded {
+                match WalkDemo::new(lot, (&self.gpu.device, &self.gpu.queue), &self.preview, now) {
+                    Ok(walk) => self.walker = Some(walk),
+                    Err(error) => self.open_error = Some(format!("{error:#}")),
+                }
+            }
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let (Some(lot), Some(camera)) = (&mut self.loaded, &mut self.camera) else {
             let pending = self.latest.pending.is_some();
@@ -289,6 +397,30 @@ impl LotApp {
             egui::Sense::click_and_drag(),
         );
         camera_input(ui, &response, camera);
+        if let Some(walk) = &mut self.walker {
+            match walk.update(
+                (&self.gpu.device, &self.gpu.queue),
+                ui.input(|input| input.time),
+            ) {
+                Ok(position) => {
+                    if walk.actor.needs_ticks() {
+                        ui.ctx().request_repaint();
+                    }
+                    if self.follow_walker {
+                        *camera = LotCamera::facing(
+                            position + Vec3::new(3.2, 2.4, 3.4),
+                            position + Vec3::Y,
+                        );
+                        self.options.view = BuildingView::Cutaway(walk.actor.current().level);
+                        self.options.roofs = RoofVisibility::Hidden;
+                    }
+                }
+                Err(error) => {
+                    viewer::viewport_message(ui, &format!("{error:#}"), false);
+                    return;
+                }
+            }
+        }
         ensure_viewport(ui, &self.gpu, &mut self.target, rect);
         let Some((target, id)) = &self.target else {
             return;

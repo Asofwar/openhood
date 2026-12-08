@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 glam = "0.30"
+oh-anim = { path = "../anim" }
 oh-world = { path = "../world" }
 thiserror = "2"
 
