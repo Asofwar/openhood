@@ -13,6 +13,8 @@ use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::{stbl, texture, types};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "s3inspect/assemblies.rs"]
+mod assemblies;
 #[path = "s3inspect/audio_formats.rs"]
 mod audio_formats;
 #[path = "s3inspect/cas_parts.rs"]
@@ -66,6 +68,14 @@ enum Command {
     },
     /// Summarize one package or recursively scan a directory of packages.
     Stats { path: PathBuf },
+    /// List the managed assemblies from the installation's Game/Bin packages.
+    Assemblies {
+        /// Installation root. Defaults to OPENHOOD_GAME_DIR.
+        game_dir: Option<PathBuf>,
+        /// Write assemblies to this directory for local debugging. Never commit them.
+        #[arg(long, value_name = "DIR")]
+        extract: Option<PathBuf>,
+    },
     /// Compare cold and cached VFS startup for an installed game.
     VfsStats {
         /// Installation root. Defaults to OPENHOOD_GAME_DIR.
@@ -201,6 +211,12 @@ fn main() -> Result<()> {
             type_id,
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
+        Command::Assemblies { game_dir, extract } => {
+            let game_dir = game_dir
+                .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
+                .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
+            assemblies::run(&game_dir, extract.as_deref(), &mut output)
+        }
         Command::VfsStats {
             game_dir,
             user_dir,

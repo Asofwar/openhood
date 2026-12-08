@@ -22,6 +22,8 @@ pub mod objd;
 pub mod rcol;
 /// Character and object skeleton bone tables.
 pub mod rig;
+/// Block-encoded managed assemblies and their PE/CLI metadata.
+pub mod s3sa;
 
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
