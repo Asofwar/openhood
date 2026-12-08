@@ -2274,6 +2274,7 @@ dependencies = [
  "glam",
  "oh-dbpf",
  "oh-formats",
+ "pollster",
  "wgpu",
 ]
 
@@ -2299,6 +2300,7 @@ dependencies = [
  "eframe",
  "glam",
  "image",
+ "oh-anim",
  "oh-assets",
  "oh-dbpf",
  "oh-formats",

@@ -5,9 +5,9 @@ use oh_formats::rcol::Mesh;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBatch,
-        InstanceBuffer, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
-        SceneRenderer, StaticBatch,
+        camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Influence, Instance,
+        InstanceBatch, InstanceBuffer, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
+        SceneLight, SceneRenderer, SkinningPipeline, StaticBatch,
     },
 };
 use oh_tools::lot_data::{
@@ -22,6 +22,103 @@ use oh_world::lot::{
 const SIZE: u32 = 384;
 const CLIP: [f32; 2] = [0.5, 80.];
 const LIGHT: [f32; 3] = [1., 1., 0.];
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn skinned_geometry_moves_together_in_lot_color_and_shadows() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let skinning = SkinningPipeline::new(&device)?;
+    let target = RenderTarget::new(&device, [SIZE; 2]);
+    let lot = lot();
+    let terrain = prepare_terrain(&lot, 8, |_| unreachable!())?;
+    let color = terrain.paint(&device, &queue, &Compositor::new(&device, 1024), [1, 1])?;
+    let ground = preview.upload(
+        &device,
+        &terrain.mesh,
+        &preview.bind_terrain_color(&device, color),
+        &vec![Some(0); terrain.mesh.parts.len()],
+    )?;
+    let plate = |shift| Mesh {
+        positions: [[10., 2., 8.], [10., 2., 10.], [12., 2., 10.], [12., 2., 8.]]
+            .map(|[x, y, z]| [x + shift, y, z])
+            .into(),
+        normals: vec![[0., 1., 0.]; 4],
+        uvs: vec![[0., 0.]; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    };
+    let materials = preview.bind_images([]);
+    let (mesh, skin) = skinning.upload(
+        &device,
+        &preview,
+        &prepare_mesh(&plate(0.))?,
+        (&materials, &[None]),
+        &[Influence::new([0; 4], [1., 0., 0., 0.], 1)?; 4],
+        1,
+    )?;
+    let eye = [6., 16., 27.];
+    let at = [13., 0., 12.];
+    let view = CameraView::look_at(eye, at, 1., CLIP)?;
+    let draw = |mesh: &oh_render::preview::GpuMesh, shadows| {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &view,
+            &SceneBatches {
+                surfaces: &[
+                    StaticBatch {
+                        mesh: &ground,
+                        parts: None,
+                    },
+                    StaticBatch { mesh, parts: None },
+                ],
+                objects: None,
+            },
+            SceneLight {
+                toward_light: LIGHT,
+                shadows,
+                timestamps: false,
+            },
+        )?;
+        support::read_texture(&device, &queue, target.color.texture())
+    };
+    let mut rest = None;
+    for shift in [0., 4., 0.] {
+        skinning.dispatch(
+            &device,
+            &queue,
+            &skin,
+            &[Mat4::from_translation(Vec3::X * shift)],
+        )?;
+        let reference =
+            preview.upload(&device, &prepare_mesh(&plate(shift))?, &materials, &[None])?;
+        let color = draw(&mesh, false)?;
+        let shadowed = draw(&mesh, true)?;
+        assert!(
+            color == draw(&reference, false)?,
+            "color pass differs from CPU geometry"
+        );
+        assert!(
+            shadowed == draw(&reference, true)?,
+            "shadow pass differs from CPU geometry"
+        );
+        let point = [9. + shift, 0., 9.];
+        assert!(sample(&color, eye, at, point) > sample(&shadowed, eye, at, point) + 20);
+        if let Some(rest) = &rest {
+            assert_eq!(&shadowed == rest, shift == 0.);
+        } else {
+            rest = Some(shadowed);
+        }
+    }
+    assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]

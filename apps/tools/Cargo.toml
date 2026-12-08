@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
+oh-anim = { path = "../../crates/anim" }
 oh-assets = { path = "../../crates/assets" }
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-formats = { path = "../../crates/formats" }
