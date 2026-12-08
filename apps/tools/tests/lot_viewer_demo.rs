@@ -134,10 +134,10 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             &camera,
             &options,
         )?;
-        if status.pending_resources == 0 && status.loading == 0 {
+        if status.pending_resources == 0 && status.loading == 0 && status.used_exterior_probe {
             break status;
         }
-        assert!(std::time::Instant::now() < deadline);
+        assert!(std::time::Instant::now() < deadline, "{:?}", status.issues);
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     let texture_issues = status
@@ -196,6 +196,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("World ground material: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("DefaultSpecProbe: ")
+                && !issue.starts_with("Exterior reflection probe: ")
                 && !issue.contains("FlatMirror reflection probe is unavailable")
         }),
         "{:?}",

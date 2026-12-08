@@ -33,6 +33,7 @@ pub struct LotObjectGpu {
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
     images: BTreeMap<TextureFrame, (GpuImage, u64)>,
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
+    scene_probe_bytes: u64,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -72,6 +73,7 @@ impl LotObjectGpu {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             reflection_probe: None,
+            scene_probe_bytes: 0,
         })
     }
 
@@ -90,6 +92,16 @@ impl LotObjectGpu {
 
     pub(in crate::lot_data) fn has_reflection_probe(&self) -> bool {
         self.reflection_probe.is_some()
+    }
+
+    pub(in crate::lot_data) fn reserve_scene_probe(&mut self, bytes: u64) -> Result<()> {
+        let other_bytes = self.resident_bytes() - self.scene_probe_bytes;
+        ensure!(
+            other_bytes.saturating_add(bytes) <= self.budget,
+            "exterior reflection probe exceeds the lot object budget"
+        );
+        self.scene_probe_bytes = bytes;
+        Ok(())
     }
 
     /// Updates the working set within budget and draws visible groups in one pass.
@@ -243,6 +255,7 @@ impl LotObjectGpu {
 
     fn fixed_bytes(&self) -> u64 {
         self.buffer.bytes()
+            + self.scene_probe_bytes
             + self
                 .reflection_probe
                 .as_ref()

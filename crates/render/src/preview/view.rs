@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
 
@@ -47,6 +47,37 @@ impl CameraView {
         };
         let matrix =
             Mat4::perspective_rh(FOV_Y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
+        Self::from_projection(eye, direction, aspect, [near, far], matrix)
+    }
+
+    pub(super) fn cube_faces(eye: Vec3, world_yaw: f32, [near, far]: [f32; 2]) -> [Self; 6] {
+        // Viewed from inside, WebGPU cube faces use a left-handed camera.
+        // In DDS face order, the vertical faces have their own up axes.
+        let world_to_local = Quat::from_rotation_y(-world_yaw);
+        let projection = Mat4::perspective_lh(std::f32::consts::FRAC_PI_2, 1.0, near, far);
+        [
+            (Vec3::X, Vec3::Y),
+            (Vec3::NEG_X, Vec3::Y),
+            (Vec3::Y, Vec3::NEG_Z),
+            (Vec3::NEG_Y, Vec3::Z),
+            (Vec3::Z, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::Y),
+        ]
+        .map(|(forward, up)| {
+            let forward = world_to_local * forward;
+            let up = world_to_local * up;
+            let matrix = projection * Mat4::look_to_lh(eye, forward, up);
+            Self::from_projection(eye, forward, 1.0, [near, far], matrix)
+        })
+    }
+
+    fn from_projection(
+        eye: Vec3,
+        direction: Vec3,
+        aspect: f32,
+        depths: [f32; 2],
+        matrix: Mat4,
+    ) -> Self {
         let rows = matrix.transpose();
         let [x, y, z, w] = [rows.x_axis, rows.y_axis, rows.z_axis, rows.w_axis];
         let planes =
@@ -56,7 +87,7 @@ impl CameraView {
             matrix: matrix.to_cols_array_2d(),
             direction,
             aspect,
-            depths: [near, far],
+            depths,
             planes,
         }
     }

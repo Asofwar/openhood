@@ -3,13 +3,15 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    vertex_layouts, CameraView, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget, COLOR, DEPTH,
+    vertex_layouts, CameraView, GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
+    PreviewRenderer, RenderTarget, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 
+mod probe;
 mod resources;
 mod timing;
+pub use probe::SceneProbe;
 use resources::{LightParameters, Resources};
 use timing::FrameQueries;
 pub use timing::{PendingSceneTiming, SceneTimes};
@@ -107,24 +109,34 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         light: SceneLight,
     ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_probe(
+            gpu,
+            preview,
+            target,
+            (camera, probe_yaw, None),
+            scene,
+            light,
+        )
+    }
+
+    /// Draws the scene with a captured exterior probe when available.
+    ///
+    /// A probe with no successful capture leaves each mesh's static fallback active.
+    pub fn draw_with_probe(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe): (&CameraView, f32, Option<&SceneProbe>),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
         let (device, queue) = gpu;
         let direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
-        for batch in scene.surfaces {
-            ensure!(
-                batch
-                    .parts
-                    .is_none_or(|parts| parts.iter().all(|&part| part < batch.mesh.draws.len())),
-                "unknown lot surface part"
-            );
-        }
-        if let Some(objects) = &scene.objects {
-            objects
-                .buffer
-                .write(queue, objects.transforms, objects.batches)?;
-        }
+        prepare_batches(queue, scene)?;
         let cascades = if light.shadows {
             camera_cascades(camera, light.toward_light, self.settings)?
         } else {
@@ -173,7 +185,7 @@ impl SceneRenderer {
                 });
                 pass.set_pipeline(&self.resources.depth);
                 pass.set_bind_group(0, &shadow.bind, &[]);
-                draw_batches(preview, &mut pass, scene, false);
+                draw_batches(preview, &mut pass, scene, BatchPass::Material);
             }
         }
         queue.write_buffer(
@@ -183,40 +195,31 @@ impl SceneRenderer {
         );
         preview.write_camera(queue, camera, probe_yaw);
         {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Lot color"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &target.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color {
-                            r: 0.09,
-                            g: 0.11,
-                            b: 0.14,
-                            a: 1.,
-                        }),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(Operations {
-                        load: LoadOp::Clear(1.),
-                        store: StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: queries
+            let mut pass = color_pass(
+                &mut encoder,
+                &target.color,
+                &target.depth,
+                "Lot color",
+                Color {
+                    r: 0.09,
+                    g: 0.11,
+                    b: 0.14,
+                    a: 1.0,
+                },
+                queries
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
-                ..Default::default()
-            });
+            );
             pass.set_pipeline(&self.resources.color);
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);
-            draw_batches(preview, &mut pass, scene, false);
-            draw_batches(preview, &mut pass, scene, true);
+            draw_batches(preview, &mut pass, scene, BatchPass::Material);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Mirror(probe.and_then(SceneProbe::captured_cube)),
+            );
         }
         let timing = queries.map(|queries| queries.resolve(device, queue, &mut encoder));
         queue.submit([encoder.finish()]);
@@ -224,27 +227,81 @@ impl SceneRenderer {
     }
 }
 
+fn prepare_batches(queue: &Queue, scene: &SceneBatches<'_>) -> Result<()> {
+    for batch in scene.surfaces {
+        ensure!(
+            batch
+                .parts
+                .is_none_or(|parts| parts.iter().all(|&part| part < batch.mesh.draws.len())),
+            "unknown lot surface part"
+        );
+    }
+    if let Some(objects) = &scene.objects {
+        objects
+            .buffer
+            .write(queue, objects.transforms, objects.batches)?;
+    }
+    Ok(())
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    color: &TextureView,
+    depth: &TextureView,
+    label: &str,
+    clear: Color,
+    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+) -> RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(clear),
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(1.0),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BatchPass<'a> {
+    Material,
+    Mirror(Option<&'a GpuCube>),
+}
+
 fn draw_batches(
     preview: &PreviewRenderer,
     pass: &mut RenderPass<'_>,
     scene: &SceneBatches<'_>,
-    mirrors: bool,
+    batch_pass: BatchPass<'_>,
 ) {
-    let draw = if mirrors {
-        PreviewRenderer::draw_mirrors
-    } else {
-        PreviewRenderer::draw_solid
+    let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances| match batch_pass {
+        BatchPass::Material => preview.draw_solid(pass, mesh, parts, instances),
+        BatchPass::Mirror(probe) => preview.draw_mirrors(pass, mesh, parts, instances, probe),
     };
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            draw(preview, pass, batch.mesh, batch.parts, 0..1);
+            draw(pass, batch.mesh, batch.parts, 0..1);
         }
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
         for batch in objects.batches {
-            draw(preview, pass, batch.mesh, None, batch.instances.clone());
+            draw(pass, batch.mesh, None, batch.instances.clone());
         }
     }
 }

@@ -304,6 +304,11 @@ impl LotObjects {
         }
     }
 
+    pub(super) fn release_probe_resources(&mut self) {
+        self.models.clear();
+        self.images.clear();
+    }
+
     pub(crate) fn set_neighborhood_lots<'a>(
         &mut self,
         lots: impl Iterator<Item = (&'a LotSpec, Vec3)>,
@@ -366,7 +371,38 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
-        let eye = Vec3::from_array(view.eye());
+        self.update_visible(
+            server,
+            Vec3::from_array(view.eye()),
+            levels,
+            now,
+            |center, radius| view.sphere_visible(center, radius),
+        )
+    }
+
+    /// Groups all authored levels visible from the six faces of a shared probe origin.
+    pub(super) fn update_probe(
+        &mut self,
+        server: &AssetServer,
+        views: &[CameraView; 6],
+    ) -> ObjectFrame {
+        self.update_visible(
+            server,
+            Vec3::from_array(views[0].eye()),
+            None,
+            Instant::now(),
+            |center, radius| views.iter().any(|view| view.sphere_visible(center, radius)),
+        )
+    }
+
+    fn update_visible(
+        &mut self,
+        server: &AssetServer,
+        eye: Vec3,
+        levels: Option<&[u32]>,
+        now: Instant,
+        sphere_visible: impl Fn([f32; 3], f32) -> bool,
+    ) -> ObjectFrame {
         let mut frame = ObjectFrame {
             groups: Vec::new(),
             objects: BTreeMap::new(),
@@ -413,7 +449,7 @@ impl LotObjects {
             }
             let status = if let Some(model) = frame.models.get(&placement.key) {
                 let distance = eye.distance(placement.position);
-                if view.sphere_visible(
+                if sphere_visible(
                     placement.position.to_array(),
                     model.radius * placement.scale,
                 ) {

@@ -14,8 +14,8 @@ use crate::gpu_texture::{image, upload};
 mod scene;
 mod skinning;
 pub use scene::{
-    PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneTimes,
-    StaticBatch,
+    PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
+    SceneTimes, StaticBatch,
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 
@@ -226,6 +226,7 @@ pub struct PreviewRenderer {
     mirrors: MirrorPipeline,
     matrix: Buffer,
     view: BindGroup,
+    view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
     sampler: Sampler,
     neutral: BindGroup,
@@ -352,6 +353,7 @@ impl PreviewRenderer {
             mirrors,
             matrix,
             view,
+            view_layout,
             material_layout,
             sampler,
             neutral,
@@ -640,7 +642,7 @@ impl PreviewRenderer {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
                     self.draw_solid(&mut pass, mesh, parts, 0..1);
-                    self.draw_mirrors(&mut pass, mesh, parts, 0..1);
+                    self.draw_mirrors(&mut pass, mesh, parts, 0..1, None);
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -649,7 +651,13 @@ impl PreviewRenderer {
                         self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
                     }
                     for batch in batches {
-                        self.draw_mirrors(&mut pass, batch.mesh, None, batch.instances.clone());
+                        self.draw_mirrors(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            batch.instances.clone(),
+                            None,
+                        );
                     }
                 }
             }
@@ -673,12 +681,12 @@ impl PreviewRenderer {
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
         instances: std::ops::Range<u32>,
+        probe: Option<&GpuCube>,
     ) {
-        let Some(MirrorParts {
-            ordinals,
-            cube: Some(cube),
-        }) = &mesh.mirrors
-        else {
+        let Some(mirrors) = &mesh.mirrors else {
+            return;
+        };
+        let Some(cube) = probe.or(mirrors.cube.as_deref()) else {
             return;
         };
         pass.set_pipeline(&self.mirrors.pipeline);
@@ -687,7 +695,7 @@ impl PreviewRenderer {
         pass.set_bind_group(2, &self.mirrors.camera, &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        for &part in ordinals {
+        for &part in &mirrors.ordinals {
             if parts.is_none_or(|parts| parts.contains(&part)) {
                 pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
             }
@@ -874,6 +882,10 @@ impl MirrorPipeline {
                 );
             }
         }
+        Ok(Arc::new(self.bind_cube(device, &texture)))
+    }
+
+    fn bind_cube(&self, device: &Device, texture: &Texture) -> GpuCube {
         let view = texture.create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::Cube),
             ..Default::default()
@@ -892,7 +904,7 @@ impl MirrorPipeline {
                 },
             ],
         });
-        Ok(Arc::new(GpuCube(binding)))
+        GpuCube(binding)
     }
 }
 

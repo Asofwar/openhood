@@ -19,6 +19,7 @@ pub(super) struct ShadowView {
 
 pub(super) struct Resources {
     pub color: RenderPipeline,
+    pub probe_color: RenderPipeline,
     pub depth: RenderPipeline,
     pub shadow_views: [ShadowView; CASCADES],
     pub lighting_buffer: Buffer,
@@ -156,10 +157,12 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
-        let color = scene_pipeline(device, &color_layout, &shader, false);
-        let depth = scene_pipeline(device, &depth_layout, &shader, true);
+        let color = scene_pipeline(device, &color_layout, &shader, "shaded_scene", false);
+        let probe_color = scene_pipeline(device, &color_layout, &shader, "shaded_probe", false);
+        let depth = scene_pipeline(device, &depth_layout, &shader, "shadow_caster", true);
         Self {
             color,
+            probe_color,
             depth,
             shadow_views,
             lighting_buffer,
@@ -181,12 +184,12 @@ fn scene_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,
+    entry: &str,
     depth_only: bool,
 ) -> RenderPipeline {
     let color = [Some(COLOR.into())];
-    let (entry, format, targets, bias) = if depth_only {
+    let (format, targets, bias) = if depth_only {
         (
-            "shadow_caster",
             SHADOW_FORMAT,
             &[][..],
             DepthBiasState {
@@ -196,7 +199,7 @@ fn scene_pipeline(
             },
         )
     } else {
-        ("shaded_scene", DEPTH, &color[..], DepthBiasState::default())
+        (DEPTH, &color[..], DepthBiasState::default())
     };
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(entry),

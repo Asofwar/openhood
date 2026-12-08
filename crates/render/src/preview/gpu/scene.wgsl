@@ -48,6 +48,12 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
 }
 
 @fragment
+fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Cubemap faces use left-handed views, which reverse winding on screen.
+    return shade_oriented(input, !front, sunlight.toward_light.xyz, 1.0, -1.0);
+}
+
+@fragment
 fn shadow_caster(input: VertexOutput) {
     if textureSample(diffuse, diffuse_sampler, input.uv).a < 0.3 {
         discard;

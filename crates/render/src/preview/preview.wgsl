@@ -28,8 +28,14 @@ fn surface(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
 }
 
 fn shade(input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32) -> vec4<f32> {
+    return shade_oriented(input, front, light, visibility, 1.0);
+}
+
+fn shade_oriented(
+    input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32, handedness: f32,
+) -> vec4<f32> {
     let color = textureSample(diffuse, diffuse_sampler, input.uv);
-    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let face_normal = handedness * cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let visible_normal = select(-normal, normal, front);
     let illumination = 0.42 + 0.58 * max(0.0, dot(visible_normal, light)) * visibility;

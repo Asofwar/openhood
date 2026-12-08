@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -7,7 +10,7 @@ use oh_render::{
     character_material::Compositor,
     preview::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches,
-        SceneLight, SceneRenderer, StaticBatch,
+        SceneLight, SceneProbe, SceneRenderer, StaticBatch,
     },
     terrain::{self, Paint},
 };
@@ -21,6 +24,22 @@ use super::{
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
 use crate::viewer_data::{decode_image, load_default_specular_probe, TextureOptions};
+
+const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
+
+struct ExteriorProbe {
+    target: SceneProbe,
+    objects: LotObjects,
+    captured: Option<Instant>,
+}
+
+impl ExteriorProbe {
+    fn until_capture(&self) -> Duration {
+        self.captured.map_or(Duration::ZERO, |captured| {
+            EXTERIOR_PROBE_INTERVAL.saturating_sub(captured.elapsed())
+        })
+    }
+}
 
 /// Free-movement camera shared by the interactive viewer and reproducible routes.
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +121,8 @@ pub struct LotFrameStatus {
     pub over_budget: usize,
     pub pending_resources: usize,
     pub next_animation_frame: Option<std::time::Duration>,
+    /// Whether this frame samples a captured exterior probe.
+    pub used_exterior_probe: bool,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -120,6 +141,7 @@ pub struct OpenLot {
     assets: AssetServer,
     object_gpu: LotObjectGpu,
     probe_yaw: f32,
+    exterior_probe: Option<ExteriorProbe>,
     structure_issues: Vec<String>,
     expected_missing: Option<u32>,
     visible_parts: Vec<usize>,
@@ -379,6 +401,7 @@ fn prepare_open_lot(
     objects.apply_placement_diffuse(&object_appearance.diffuse);
     let mut object_gpu =
         LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
+    let mut exterior_probe = None;
     if world_heading.is_some() {
         let result = (|| -> Result<()> {
             let (input, bytes) = load_default_specular_probe(assets.vfs(), limit, budget as u64)?;
@@ -387,6 +410,21 @@ fn prepare_open_lot(
         })();
         if let Err(error) = result {
             structure_issues.push(format!("DefaultSpecProbe: {error:#}"));
+        }
+        let result = (|| -> Result<ExteriorProbe> {
+            let mut objects = LotObjects::new(&lot, 32.)?;
+            objects.apply_placement_diffuse(&object_appearance.diffuse);
+            let target = SceneProbe::new(device, preview, 64)?;
+            object_gpu.reserve_scene_probe(target.resident_bytes())?;
+            Ok(ExteriorProbe {
+                target,
+                objects,
+                captured: None,
+            })
+        })();
+        match result {
+            Ok(probe) => exterior_probe = Some(probe),
+            Err(error) => structure_issues.push(format!("Exterior reflection probe: {error:#}")),
         }
     }
     let [width, depth] = lot.size.map(|size| size as f32 * lot.cell_size);
@@ -429,6 +467,7 @@ fn prepare_open_lot(
         assets,
         object_gpu,
         probe_yaw: world_heading.unwrap_or_default(),
+        exterior_probe,
         structure_issues,
         expected_missing,
         visible_parts: Vec::new(),
@@ -523,14 +562,85 @@ impl OpenLot {
                 surfaces.push(StaticBatch { mesh, parts: None });
             }
         }
+        let exterior = matches!(options.view, BuildingView::Exterior);
+        if !exterior {
+            if let Some(probe) = &mut self.exterior_probe {
+                probe.objects.release_probe_resources();
+            }
+        }
+        if let Some(probe) = self
+            .exterior_probe
+            .as_mut()
+            .filter(|probe| exterior && probe.until_capture().is_zero())
+        {
+            let result = (|| -> Result<()> {
+                let views = SceneProbe::views(camera, self.probe_yaw)?;
+                let frame = probe.objects.update_probe(&self.assets, &views);
+                if frame
+                    .objects
+                    .values()
+                    .any(|state| matches!(state, ObjectStatus::Loading))
+                {
+                    return Ok(());
+                }
+                let mut visible_parts = Vec::new();
+                let mut capture_surfaces = vec![StaticBatch {
+                    mesh: &self.terrain,
+                    parts: None,
+                }];
+                if let Some((structures, mesh)) = &self.structures {
+                    structures.visible_parts(
+                        views[0].eye(),
+                        BuildingView::Exterior,
+                        RoofVisibility::Always,
+                        &mut visible_parts,
+                    )?;
+                    capture_surfaces.push(StaticBatch {
+                        mesh,
+                        parts: Some(&visible_parts),
+                    });
+                }
+                capture_surfaces.extend(self.characters.values().filter_map(|(mesh, visible)| {
+                    visible.then_some(StaticBatch { mesh, parts: None })
+                }));
+                let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
+                renderer.capture_probe(
+                    gpu,
+                    preview,
+                    &probe.target,
+                    (camera, self.probe_yaw),
+                    &SceneBatches {
+                        surfaces: &capture_surfaces,
+                        objects: Some(prepared.scene_instances()),
+                    },
+                    options.light,
+                )?;
+                probe.captured = Some(Instant::now());
+                probe.objects.release_probe_resources();
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Exterior reflection probe: {error:#}"));
+                self.exterior_probe = None;
+                self.object_gpu.reserve_scene_probe(0)?;
+            }
+        }
+        let exterior_probe = self.exterior_probe.as_ref().filter(|_| exterior);
+        let captured_probe = exterior_probe
+            .filter(|probe| probe.captured.is_some())
+            .map(|probe| &probe.target);
+        let probe_redraw =
+            exterior_probe.map(|probe| probe.until_capture().max(Duration::from_millis(16)));
         let frame = self.objects.update_levels(&self.assets, camera, selected);
-        let has_reflection_probe = self.object_gpu.has_reflection_probe();
+        let has_reflection_probe =
+            captured_probe.is_some() || self.object_gpu.has_reflection_probe();
         let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-        let timing = renderer.draw_with_probe_yaw(
+        let timing = renderer.draw_with_probe(
             gpu,
             preview,
             target,
-            (camera, self.probe_yaw),
+            (camera, self.probe_yaw, captured_probe),
             &SceneBatches {
                 surfaces: &surfaces,
                 objects: Some(prepared.scene_instances()),
@@ -549,7 +659,12 @@ impl OpenLot {
             batches: prepared.stats.batches,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: self.assets.metrics().pending,
-            next_animation_frame: frame.next_animation_frame(),
+            next_animation_frame: frame
+                .next_animation_frame()
+                .into_iter()
+                .chain(probe_redraw)
+                .min(),
+            used_exterior_probe: captured_probe.is_some(),
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
