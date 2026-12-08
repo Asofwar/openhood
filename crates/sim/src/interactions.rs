@@ -10,6 +10,7 @@ use oh_anim::demo::Motion;
 use oh_world::action::{Change, Snapshot, STATE_MAX};
 
 use crate::{
+    clock::{GameClock, GameSpeed},
     locomotion::{TickClock, WalkFrame, Walker},
     navigation::{Location, Navigation, RouteError},
     needs::{self, Decision, NeedEvent, NeedEventKind, NeedValues, NeedsProfile},
@@ -156,6 +157,7 @@ pub struct InteractionScene {
     tick_order: Vec<u32>,
     world: World,
     clock: TickClock,
+    calendar: Option<GameClock>,
     next_ticket: Ticket,
 }
 
@@ -186,6 +188,7 @@ impl InteractionScene {
                 tick: 0,
             },
             clock: TickClock::default(),
+            calendar: None,
             next_ticket: 1,
         })
     }
@@ -413,20 +416,47 @@ impl InteractionScene {
         self.world.audio_events.drain(..)
     }
 
-    /// Indicates that movement, animation or queued work still needs ticks.
+    /// Indicates that the calendar or scene activity needs more fixed ticks.
     pub fn needs_ticks(&self) -> bool {
+        if let Some(calendar) = self.calendar() {
+            return calendar.speed() != GameSpeed::Paused;
+        }
         self.actors.values().any(|actor| {
             actor.active.is_some() || !actor.pending.is_empty() || actor.walker.needs_ticks()
         })
     }
 
+    /// Installs a game calendar for future simulation ticks.
+    pub fn set_calendar(&mut self, calendar: GameClock) {
+        self.calendar = Some(calendar);
+    }
+
+    /// Returns the current game calendar, when installed.
+    pub fn calendar(&self) -> Option<&GameClock> {
+        self.calendar.as_ref()
+    }
+
+    /// Allows the host to change speed, schedule future work and drain calendar events.
+    pub fn calendar_mut(&mut self) -> Option<&mut GameClock> {
+        self.calendar.as_mut()
+    }
+
+    fn paused(&self) -> bool {
+        self.calendar()
+            .is_some_and(|clock| clock.speed() == GameSpeed::Paused)
+    }
+
     /// Advances the fixed-step scene and evaluates scripts through the host-provided runtime.
+    /// Paused scenes discard incoming elapsed time while retaining the fractional fixed step.
     pub fn advance<E: Display>(
         &mut self,
         nav: &Navigation,
         elapsed: Duration,
         mut script: impl FnMut(&'static str, Snapshot) -> Result<Change, E>,
     ) -> Result<()> {
+        if self.paused() {
+            return Ok(());
+        }
         for _ in 0..self.clock.steps(elapsed)? {
             self.tick(nav, &mut script)?;
         }
@@ -453,7 +483,14 @@ impl InteractionScene {
         nav: &Navigation,
         mut script: impl FnMut(&'static str, Snapshot) -> Result<Change, E>,
     ) -> Result<()> {
-        self.world.tick = self.world.tick.wrapping_add(1);
+        if self.paused() {
+            return Ok(());
+        }
+        let tick = self.world.tick.wrapping_add(1);
+        if let Some(calendar) = self.calendar.as_mut() {
+            calendar.tick(tick)?;
+        }
+        self.world.tick = tick;
         self.tick_order.clear();
         self.tick_order.extend(self.actors.keys().copied());
         self.tick_order.sort_unstable_by_key(|id| {
