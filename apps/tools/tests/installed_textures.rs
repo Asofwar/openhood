@@ -1,8 +1,12 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
-use oh_dbpf::Package;
-use oh_formats::{texture, types};
-use oh_vfs::GameInstall;
+use anyhow::{Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{casp, character_materials, texture, types};
+use oh_vfs::{GameInstall, Vfs};
 
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
@@ -43,6 +47,108 @@ fn real_game_textures_parse() -> anyhow::Result<()> {
     assert!(parsed > 0);
     assert!(parsed * 100 >= (parsed + failed + placeholders) * 99);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
+fn installed_cas_part_texture_payloads_decode() -> Result<()> {
+    let path = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let mut keys = BTreeSet::new();
+    for resource in vfs.iter_type(types::CASP) {
+        let bytes = vfs.read(&resource)?;
+        let part = casp::parse(&bytes).with_context(|| format!("CASP {}", resource.tgi()))?;
+        for link in part.links {
+            if matches!(
+                link.role,
+                casp::Role::Diffuse
+                    | casp::Role::Specular
+                    | casp::Role::SecondaryDiffuse
+                    | casp::Role::SecondarySpecular
+            ) {
+                keys.extend(link.target);
+            }
+        }
+    }
+
+    let mut totals = BTreeMap::new();
+    let mut textures = 0usize;
+    let mut decoded = 0usize;
+    let mut seen = BTreeSet::new();
+    while let Some(key) = keys.pop_first() {
+        if !seen.insert(key) {
+            continue;
+        }
+        let result = if let Some(entry) = vfs.get(&key) {
+            let bytes = vfs.read(&entry)?;
+            match key.type_id {
+                types::DDS | types::ADS => {
+                    textures += 1;
+                    match texture::parse(&bytes).and_then(|texture| texture.to_rgba8(0)) {
+                        Ok(_) => {
+                            decoded += 1;
+                            "decoded RGBA8"
+                        }
+                        Err(texture::Error::Placeholder) => "placeholder",
+                        Err(error) => return Err(error).with_context(|| format!("texture {key}")),
+                    }
+                }
+                types::IMAG_PNG => {
+                    textures += 1;
+                    if matches!(bytes.as_ref(), [] | [0]) {
+                        "placeholder"
+                    } else {
+                        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                            .with_context(|| format!("texture {key}"))?;
+                        decoded += 1;
+                        "decoded PNG"
+                    }
+                }
+                types::TXTC => {
+                    if matches!(bytes.as_ref(), [] | [0]) {
+                        "recipe placeholder"
+                    } else {
+                        let recipe = character_materials::parse_recipe(&bytes)
+                            .with_context(|| format!("TXTC {key}"))?;
+                        recipe_inputs(&recipe, &BTreeSet::new(), &mut keys);
+                        "recipe"
+                    }
+                }
+                types::TONE => "skin tone metadata",
+                _ => {
+                    textures += 1;
+                    "unknown format"
+                }
+            }
+        } else {
+            "missing"
+        };
+        *totals.entry((key.type_id, result)).or_insert(0usize) += 1;
+    }
+    for ((kind, label), count) in totals {
+        println!("{kind:08X} {label}: {count}");
+    }
+    println!("CASP texture records decoded: {decoded}/{textures}");
+    assert!(textures > 0 && decoded * 100 >= textures * 95);
+    Ok(())
+}
+
+fn recipe_inputs(
+    recipe: &character_materials::Recipe,
+    parent: &BTreeSet<Tgi>,
+    pending: &mut BTreeSet<Tgi>,
+) {
+    let mut embedded = parent.clone();
+    embedded.extend(recipe.embedded.iter().filter_map(|entry| entry.key));
+    let references = recipe
+        .steps
+        .iter()
+        .flat_map(|step| step.references.iter().filter_map(|reference| reference.key));
+    pending.extend(references.filter(|key| !embedded.contains(key)));
+    for entry in &recipe.embedded {
+        recipe_inputs(&entry.recipe, &embedded, pending);
+    }
 }
 
 #[test]
