@@ -18,6 +18,8 @@ pub mod motive_tuning;
 pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.
 pub mod rcol;
+/// Character and object skeleton bone tables.
+pub mod rig;
 
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
