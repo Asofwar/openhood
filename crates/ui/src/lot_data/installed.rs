@@ -170,7 +170,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     for object in &mut spec.objects {
         object.position[1] -= floor_origin;
     }
-    let roof = match roofs::read(&package, key) {
+    let roof = match roofs::read(&package, world, key) {
         Ok(roof) => Some(roof),
         Err(error) => {
             issues.push(format!("World lot roof: {error:#}"));

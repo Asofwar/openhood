@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -20,9 +23,17 @@ pub(crate) struct RoofResources {
     roof: lot::Roof,
     keys: BTreeMap<u16, Tgi>,
     instance: u64,
+    world: PathBuf,
 }
 
-pub(crate) fn read(package: &Package, key: Tgi) -> Result<RoofResources> {
+#[derive(Default)]
+pub(crate) struct Gables {
+    pub walls: Vec<RoofWalls>,
+    pub skipped: usize,
+    pub atlas: Option<(Tgi, Vec<u8>)>,
+}
+
+pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofResources> {
     let roof = lot::parse_roof(&resource(
         package,
         lot::companion_key(key, types::LOT_ROOF),
@@ -33,6 +44,7 @@ pub(crate) fn read(package: &Package, key: Tgi) -> Result<RoofResources> {
         roof,
         keys,
         instance: key.instance,
+        world: world.to_path_buf(),
     })
 }
 
@@ -60,11 +72,10 @@ impl RoofResources {
     pub(in crate::lot_data) fn gable_walls(
         &self,
         world: &mut LotSpec,
-        vfs: &Vfs,
         edges: &[UpperEdge],
-    ) -> Result<(Vec<RoofWalls>, usize)> {
+    ) -> Result<Gables> {
         if edges.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(Gables::default());
         }
         let atlas = Tgi {
             type_id: types::DDS,
@@ -75,15 +86,16 @@ impl RoofResources {
             type_id: types::MODL,
             ..atlas
         };
-        let bytes = read_catalog(vfs, model_key)?;
+        let package =
+            Package::open(&self.world).with_context(|| format!("open {}", self.world.display()))?;
+        let bytes = resource(&package, model_key)?;
         let model = rcol::parse(&bytes)?;
         let lod = model
             .lods()?
             .into_iter()
             .next()
             .context("missing lot distance LOD")?;
-        let mesh = model.decode_lod(&lod, |key| read_catalog(vfs, key).ok())?;
-        ensure!(vfs.get(&atlas).is_some(), "missing lot distance atlas");
+        let mesh = model.decode_lod(&lod, |key| resource(&package, key).ok())?;
         let mut used = vec![false; edges.len()];
         let mut walls = Vec::new();
         let material = world.materials.len() as u32;
@@ -132,14 +144,22 @@ impl RoofResources {
             }
         }
         let skipped = used.iter().filter(|used| !**used).count();
-        if !walls.is_empty() {
+        let atlas = if walls.is_empty() {
+            None
+        } else {
+            let data = resource(&package, atlas)?.into_owned();
             world.materials.push(MaterialSpec {
                 id: material,
                 color: [128, 128, 128, 255],
                 texture: Some(AssetKey(atlas)),
             });
-        }
-        Ok((walls, skipped))
+            Some((atlas, data))
+        };
+        Ok(Gables {
+            walls,
+            skipped,
+            atlas,
+        })
     }
 
     fn surface(

@@ -1,6 +1,6 @@
 mod support;
 
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_render::preview::{
     wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
@@ -23,6 +23,20 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
     let world = std::path::PathBuf::from(root)
         .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let imposter: Tgi = "01661233:00B0C507:6C11001BA64BDAF0".parse()?;
+    let override_dir = tempfile::tempdir()?;
+    let override_path = override_dir.path().join("other-world.package");
+    let mut overrides = PackageWriter::new();
+    for key in [
+        imposter,
+        Tgi {
+            type_id: oh_formats::types::DDS,
+            ..imposter
+        },
+    ] {
+        overrides.add(key, b"unrelated world data", false)?;
+    }
+    std::fs::write(&override_path, overrides.finish()?)?;
     let preset = format!(
         "world:{}#D063545B:00000000:6C11001BA64BDAF0",
         world.display()
@@ -43,7 +57,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let target = RenderTarget::new(&device, [256, 192]);
     let mut lot = open_lot(
         &preset,
-        &[],
+        &[override_path],
         0,
         128 * 1024 * 1024,
         (&device, &queue),
@@ -74,7 +88,6 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let indices = roof_mesh.parts[roof_part].clone();
     assert_eq!(indices.len(), 12);
     let world = Package::open(&world)?;
-    let imposter: Tgi = "01661233:00B0C507:6C11001BA64BDAF0".parse()?;
     assert!(spec.materials.iter().any(|material| {
         material.texture.is_some_and(|texture| {
             texture.0.type_id == oh_formats::types::DDS

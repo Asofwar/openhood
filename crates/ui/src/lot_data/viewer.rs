@@ -20,7 +20,7 @@ use super::{
     prepare_terrain,
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
-use crate::viewer_data::TextureOptions;
+use crate::viewer_data::{decode_image, TextureOptions};
 
 /// Free-movement camera shared by the interactive viewer and reproducible routes.
 #[derive(Clone, Copy, Debug)]
@@ -241,6 +241,7 @@ fn prepare_open_lot(
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
     let mut roof_walls = Vec::new();
+    let mut roof_atlas = None;
     let mut world_color = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
@@ -264,12 +265,14 @@ fn prepare_open_lot(
         structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
         if let Some(roof) = parts.roof {
             structure_issues.extend(roof.apply(&mut lot, &vfs));
-            match roof.gable_walls(&mut lot, &vfs, &parts.upper_edges) {
-                Ok((walls, skipped)) => {
-                    roof_walls = walls;
-                    if skipped > 0 {
+            match roof.gable_walls(&mut lot, &parts.upper_edges) {
+                Ok(gables) => {
+                    roof_walls = gables.walls;
+                    roof_atlas = gables.atlas;
+                    if gables.skipped > 0 {
                         structure_issues.push(format!(
-                            "Skipped {skipped} upper wall edges without matching distance geometry"
+                            "Skipped {} upper wall edges without matching distance geometry",
+                            gables.skipped
                         ));
                     }
                 }
@@ -293,11 +296,18 @@ fn prepare_open_lot(
             object_appearance.recipes,
         )?
     };
-    let load_texture = |key, options| match finishes.recipes.get(&key) {
-        Some(recipe) => {
-            crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
+    let load_texture = |key, options| {
+        if let Some((atlas, bytes)) = &roof_atlas {
+            if key == *atlas {
+                return decode_image(bytes, options);
+            }
         }
-        None => objects::read_image(assets.vfs(), key, options),
+        match finishes.recipes.get(&key) {
+            Some(recipe) => {
+                crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
+            }
+            None => objects::read_image(assets.vfs(), key, options),
+        }
     };
     let terrain_textures = TextureOptions {
         bc: textures.bc && world_color.is_none(),
