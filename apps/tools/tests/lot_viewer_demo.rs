@@ -115,19 +115,59 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     println!("{cut_walls} walls with catalog mask geometry");
     assert_eq!(cut_walls, 10);
     assert_eq!(spec.roofs.len(), 1);
+    const SLOPE_INDICES: u32 = 624 * 6;
+    const TRIM_INDICES: u32 = 100 * 6;
     let (roof_indices, roof_part) = actual_building
         .parts()
         .iter()
         .enumerate()
         .find(|(index, part)| {
-            part.kind == StructureKind::Roof && actual_building.mesh().parts[*index].len() == 4356
+            part.kind == StructureKind::Roof
+                && actual_building.mesh().parts[*index].len()
+                    == (2 * SLOPE_INDICES + TRIM_INDICES) as usize
         })
         .map(|(index, part)| (actual_building.mesh().parts[index].clone(), part))
-        .expect("100 perimeter strips and 624 underside cells");
+        .expect("624 cells on each roof surface and 100 perimeter strips");
     assert_eq!(roof_part.material, spec.roofs[0].material);
     let mesh = actual_building.mesh();
-    let underside_start = roof_indices.start + 612;
-    let strips = roof_indices.start + 12..underside_start;
+    let trim_start = roof_indices.start + SLOPE_INDICES;
+    let underside_start = trim_start + TRIM_INDICES;
+    let slopes = &mesh.triangles[roof_indices.start as usize..trim_start as usize];
+    for (cell, corners) in slopes.as_chunks::<6>().0.iter().enumerate() {
+        let (column, row) = (cell % 26, cell / 26);
+        let (start_x, start_z) = (3.5 + column as f32 * 0.5, 3.5 + row as f32 * 0.5);
+        let [base_u, base_v] = if matches!(column, 12 | 13) {
+            [204.5, 0.5]
+        } else {
+            [0.5, 306.5]
+        };
+        let mut corners_seen = [0; 4];
+        for &index in corners {
+            let vertex = &mesh.vertices[index as usize];
+            let [x, y, z] = vertex.position;
+            let (dx, dz) = ((x - start_x) * 2., (z - start_z) * 2.);
+            assert!([0., 1.].contains(&dx) && [0., 1.].contains(&dz));
+            corners_seen[dx as usize + 2 * dz as usize] += 1;
+            let (u, v) = if column < 13 {
+                (dz, 1. - dx)
+            } else {
+                (1. - dz, dx)
+            };
+            assert_eq!(
+                vertex.uv,
+                [(base_u + 100. * u) / 512., (base_v + 100. * v) / 512.]
+            );
+            assert!((y - (5.15329 - (x - 10.).abs() * 0.3443276)).abs() < 0.0001);
+            assert!(vertex.normal[1] > 0.);
+        }
+        let diagonal = if (column + row) % 2 == 0 {
+            [2, 1, 1, 2]
+        } else {
+            [1, 2, 2, 1]
+        };
+        assert_eq!(corners_seen, diagonal);
+    }
+    let strips = trim_start..underside_start;
     for (strip, quad) in strips.step_by(6).enumerate() {
         let p =
             (0..6).map(|offset| &mesh.vertices[mesh.triangles[quad as usize + offset] as usize]);

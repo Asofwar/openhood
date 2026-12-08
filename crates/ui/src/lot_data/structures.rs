@@ -195,7 +195,7 @@ pub(super) fn prepare_structures_with_details(
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
-    lower_gable: Option<u32>,
+    atlas_gable: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -323,9 +323,10 @@ pub(super) fn prepare_structures_with_details(
     for roof in &lot.roofs {
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
-        if lower_gable == Some(roof.id) {
-            lower_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
+        if atlas_gable == Some(roof.id) {
+            atlas_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
+        } else {
+            horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         }
         push_part(
             &mut mesh,
@@ -520,7 +521,7 @@ fn horizontal_faces(
     }
 }
 
-fn lower_gable_faces(
+fn atlas_gable_faces(
     mesh: &mut Mesh,
     bounds: GridRect,
     cell: f32,
@@ -550,6 +551,46 @@ fn lower_gable_faces(
 
     const STEP: f32 = 0.5;
     const DEPTH: f32 = 0.25;
+    const CELL_CORNERS: [Vec2; 4] = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE];
+    let [width, depth] = ((max - min) / STEP).as_uvec2().to_array();
+    let odd_origin = (((min.x + min.y) / STEP) as i32).rem_euclid(2) == 1;
+    let odd_cell = |x, z| ((x + z) % 2 == 1) ^ odd_origin;
+    let cells = || (0..depth).flat_map(|z| (0..width).map(move |x| (x, z)));
+    let points_at = |x, z| {
+        let corner = min + STEP * Vec2::new(x as f32, z as f32);
+        CELL_CORNERS.map(|offset| {
+            let point = corner + STEP * offset;
+            xyz(point, height(point))
+        })
+    };
+    for (x, z) in cells() {
+        let points = points_at(x, z);
+        let ridge_y = elevation + rise;
+        // The single roof's ridge flag compares each corner with the ridge height.
+        let ridge_tile = points.iter().any(|point| (point.y - ridge_y).abs() < 0.001);
+        let first_texel = if ridge_tile {
+            Vec2::new(204.5, 0.5)
+        } else {
+            Vec2::new(0.5, 306.5)
+        };
+        let downhill_is_negative = Vec2::new(points[0].x, points[0].z).dot(across) < center;
+        let uv = CELL_CORNERS.map(|Vec2 { x, y: z }| {
+            let local = match (axis, downhill_is_negative) {
+                (Axis::Z, true) => Vec2::new(z, 1. - x),
+                (Axis::Z, false) => Vec2::new(1. - z, x),
+                (Axis::X, true) => Vec2::new(1. - x, 1. - z),
+                (Axis::X, false) => Vec2::new(x, z),
+            };
+            ((first_texel + 100. * local) / 512.).to_array()
+        });
+        let corners = if odd_cell(x, z) {
+            [2, 3, 1, 0]
+        } else {
+            [0, 2, 3, 1]
+        };
+        push_face(mesh, &corners.map(|i| points[i]), &corners.map(|i| uv[i]));
+    }
+
     let lo = 408.5 / 512.;
     let hi = 508.5 / 512.;
     let uv = [[lo, lo], [lo, hi], [hi, hi], [hi, lo]];
@@ -575,27 +616,18 @@ fn lower_gable_faces(
         }
     }
 
-    let [width, depth] = ((max - min) / STEP).as_uvec2().to_array();
-    let odd_origin = (((min.x + min.y) / STEP) as i32).rem_euclid(2) == 1;
     let lo = 0.5 / 512.;
     let atlas = [[lo, lo], [hi, lo], [lo, hi], [hi, hi]];
-    for z in 0..depth {
-        for x in 0..width {
-            let corner = min + STEP * Vec2::new(x as f32, z as f32);
-            let points = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE].map(|offset| {
-                let point = corner + STEP * offset;
-                xyz(point, height(point) - DEPTH)
-            });
-            // UVs can differ across the shared diagonal, so each triangle has its own corners.
-            let odd = ((x + z) % 2 == 1) ^ odd_origin;
-            let (triangles, coordinates) = if odd {
-                ([[0, 1, 2], [1, 3, 2]], [[0, 3, 2], [0, 1, 3]])
-            } else {
-                ([[1, 3, 0], [3, 2, 0]], [[0, 1, 2], [1, 3, 2]])
-            };
-            for (triangle, uv) in triangles.into_iter().zip(coordinates) {
-                push_face(mesh, &triangle.map(|i| points[i]), &uv.map(|i| atlas[i]));
-            }
+    for (x, z) in cells() {
+        let points = points_at(x, z).map(|point| point - Vec3::Y * DEPTH);
+        // UVs can differ across the shared diagonal, so each triangle has its own corners.
+        let (triangles, coordinates) = if odd_cell(x, z) {
+            ([[0, 1, 2], [1, 3, 2]], [[0, 3, 2], [0, 1, 3]])
+        } else {
+            ([[1, 3, 0], [3, 2, 0]], [[0, 1, 2], [1, 3, 2]])
+        };
+        for (triangle, uv) in triangles.into_iter().zip(coordinates) {
+            push_face(mesh, &triangle.map(|i| points[i]), &uv.map(|i| atlas[i]));
         }
     }
 }
@@ -634,6 +666,41 @@ fn push_face(mesh: &mut Mesh, positions: &[Vec3], uv: &[[f32; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_atlas_orients_both_sides_of_an_x_axis_ridge() {
+        let mut mesh = Mesh::default();
+        atlas_gable_faces(
+            &mut mesh,
+            GridRect {
+                min: [1, 1],
+                max: [3, 5],
+            },
+            1.,
+            3.,
+            RoofShape::GableSurface {
+                axis: Axis::X,
+                rise: 1.,
+                overhang: 0.5,
+            },
+        );
+        for (row, expected) in [
+            (0, [100.5, 406.5]),
+            (4, [304.5, 100.5]),
+            (5, [204.5, 0.5]),
+            (9, [0.5, 306.5]),
+        ] {
+            let first = 4 * 6 * row;
+            let index = (first..first + 4)
+                .find(|&i| {
+                    let [x, _, z] = mesh.positions[i];
+                    x == 0.5 && z == 0.5 + row as f32 * 0.5
+                })
+                .unwrap();
+            assert_eq!(mesh.uvs[index], expected.map(|texel| texel / 512.));
+            assert!(mesh.normals[index][1] > 0.);
+        }
+    }
 
     #[test]
     fn a_textured_wall_uses_only_the_material_on_the_viewed_side() -> Result<()> {
