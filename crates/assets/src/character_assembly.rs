@@ -104,6 +104,9 @@ pub struct CharacterMesh {
     pub normals: Option<Vec<[f32; 3]>>,
     pub uv_channels: Vec<Vec<[f32; 2]>>,
     pub vertex_ids: Option<Vec<u32>>,
+    pub bone_hashes: Vec<u32>,
+    pub bone_indices: Option<Vec<[u8; 4]>>,
+    pub bone_weights: Option<Vec<[f32; 4]>>,
     pub indices: Vec<u32>,
     pub material: Option<MeshMaterial>,
     pub bounds: Bounds,
@@ -378,6 +381,15 @@ fn decode_mesh(vfs: &Vfs, key: Tgi) -> Result<(CharacterMesh, usize)> {
             .as_ref()
             .map_or(0, |v| v.capacity() * size_of::<u32>())
         + source.indices.capacity() * size_of::<u32>()
+        + source.bone_hashes.capacity() * size_of::<u32>()
+        + source
+            .bone_indices
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<[u8; 4]>())
+        + source
+            .bone_weights
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<[f32; 4]>())
         + material.as_ref().map_or(0, |m| {
             m.parameters.capacity() + m.textures.capacity() * size_of::<rcol::TextureBinding>()
         });
@@ -388,6 +400,9 @@ fn decode_mesh(vfs: &Vfs, key: Tgi) -> Result<(CharacterMesh, usize)> {
             normals: source.normals,
             uv_channels: source.uv_channels,
             vertex_ids: source.vertex_ids,
+            bone_hashes: source.bone_hashes,
+            bone_indices: source.bone_indices,
+            bone_weights: source.bone_weights,
             indices: source.indices,
             material,
             bounds,

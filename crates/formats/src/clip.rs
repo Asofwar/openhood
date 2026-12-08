@@ -1,0 +1,279 @@
+use std::collections::BTreeMap;
+
+/// Failure decoding an animation section, its directory, or its keys.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("truncated {0}")]
+    Truncated(&'static str),
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+    #[error("unknown clip section signature")]
+    Signature,
+    #[error("unsupported clip section version {0}")]
+    Version(u32),
+    #[error("unsupported channel encoding {0:#06x}")]
+    Channel(u16),
+    #[error("indexed float {0} is outside the table")]
+    FloatIndex(u16),
+}
+
+/// One keyed value at an integer frame, with sparse samples allowed.
+#[derive(Debug)]
+pub struct Key<T> {
+    pub frame: u16,
+    pub value: T,
+}
+
+/// Values decoded from a single channel.
+#[derive(Debug)]
+pub enum Values {
+    Translation(Vec<Key<[f32; 3]>>),
+    /// XYZW quaternion components.
+    Rotation(Vec<Key<[f32; 4]>>),
+    Scalar(Vec<Key<f32>>),
+    /// The resource declares a rule of this type without frame data.
+    Unkeyed(u16),
+}
+
+/// A channel's target hash and values.
+#[derive(Debug)]
+pub struct Channel {
+    pub joint: u32,
+    pub values: Values,
+}
+
+/// Animation name, frame timing and decoded channels.
+#[derive(Debug)]
+pub struct Clip<'a> {
+    pub name: &'a str,
+    pub seconds_per_frame: f32,
+    pub frame_count: u16,
+    pub channels: Vec<Channel>,
+}
+
+/// Reads the name from the section directory without decoding frame data.
+pub fn name(data: &[u8]) -> Result<&str, Error> {
+    section_name(section(data)?)
+}
+
+/// Decodes the version 2 pose and scalar channels from a CLIP resource.
+pub fn parse(data: &[u8]) -> Result<Clip<'_>, Error> {
+    let section = section(data)?;
+    let name = section_name(section)?;
+    let seconds_per_frame = float(section, 16, "frame duration")?;
+    if seconds_per_frame <= 0. {
+        return Err(Error::Invalid("frame duration"));
+    }
+    let frame_count = half(section, 20, "frame count")?;
+    let count = word(section, 24, "channel count")? as usize;
+    let float_count = word(section, 28, "indexed float count")? as usize;
+    let directory = word(section, 32, "channel directory offset")? as usize;
+    let payload = word(section, 36, "frame data offset")? as usize;
+    let rules = records(section, directory, count, 20, "channel directory")?;
+    let floats = records(section, payload, float_count, 4, "indexed float table")?;
+    if directory < 48 || directory + rules.len() > payload {
+        return Err(Error::Invalid("channel directory range"));
+    }
+    let frames_start = payload + floats.len();
+    let mut channels = Vec::with_capacity(count);
+    let mut channel_ranges = BTreeMap::new();
+    for rule in rules.chunks_exact(20) {
+        let joint = word(rule, 4, "channel target")?;
+        let encoding = half(rule, 18, "channel encoding")?;
+        let count = half(rule, 16, "key count")? as usize;
+        let values = match (encoding, count) {
+            (0x010b | 0x020c | 0x0211 | 0x0709, 0) => Values::Unkeyed(encoding),
+            (0x0103 | 0x0112 | 0x0214 | 0x0705, _) => {
+                let offset = word(rule, 0, "channel key offset")? as usize;
+                let stride = match encoding {
+                    0x0103 => 10,
+                    0x0112 => 8,
+                    0x0214 => 12,
+                    _ => 6,
+                };
+                let bytes = records(section, offset, count, stride, "channel keys")?;
+                if offset < frames_start {
+                    return Err(Error::Invalid("channel key offset"));
+                }
+                let end = offset + bytes.len();
+                if !bytes.is_empty() {
+                    if channel_ranges
+                        .range(..=offset)
+                        .next_back()
+                        .is_some_and(|(_, &last_end)| last_end > offset)
+                        || channel_ranges.range(offset..end).next().is_some()
+                    {
+                        return Err(Error::Invalid("overlapping channel keys"));
+                    }
+                    channel_ranges.insert(offset, end);
+                }
+                let bias = float(rule, 8, "channel bias")?;
+                let scale = float(rule, 12, "channel scale")?;
+                decode_channel(encoding, bytes, stride, floats, bias, scale)?
+            }
+            _ => return Err(Error::Channel(encoding)),
+        };
+        channels.push(Channel { joint, values });
+    }
+    Ok(Clip {
+        name,
+        seconds_per_frame,
+        frame_count,
+        channels,
+    })
+}
+
+fn decode_channel(
+    encoding: u16,
+    bytes: &[u8],
+    stride: usize,
+    floats: &[u8],
+    bias: f32,
+    scale: f32,
+) -> Result<Values, Error> {
+    let decode = |signs: u16, index: usize, value: f32| {
+        let signed = if signs & (1 << index) == 0 {
+            value
+        } else {
+            -value
+        };
+        let decoded = signed * scale + bias;
+        if decoded.is_finite() {
+            Ok(decoded)
+        } else {
+            Err(Error::Invalid("decoded key value"))
+        }
+    };
+    match encoding {
+        0x0103 => Ok(Values::Translation(keys(bytes, stride, |frame, signs| {
+            let mut values = [0.; 3];
+            for (i, value) in values.iter_mut().enumerate() {
+                let index = half(frame, 4 + i * 2, "indexed component")?;
+                let component = float(floats, usize::from(index) * 4, "indexed component")
+                    .map_err(|error| match error {
+                        Error::Truncated(_) => Error::FloatIndex(index),
+                        _ => error,
+                    })?;
+                *value = decode(signs, i, component)?;
+            }
+            Ok(values)
+        })?)),
+        0x0112 => Ok(Values::Translation(keys(bytes, stride, |frame, signs| {
+            let packed = word(frame, 4, "packed translation")?;
+            let mut values = [0.; 3];
+            for (i, value) in values.iter_mut().enumerate() {
+                let component = ((packed >> (i * 10)) & 1023) as f32 / 1023.;
+                *value = decode(signs, i, component)?;
+            }
+            Ok(values)
+        })?)),
+        0x0214 => Ok(Values::Rotation(keys(bytes, stride, |frame, signs| {
+            let mut values = [0.; 4];
+            for (i, value) in values.iter_mut().enumerate() {
+                let component =
+                    f32::from(half(frame, 4 + i * 2, "packed rotation")? & 4095) / 4095.;
+                *value = decode(signs, i, component)?;
+            }
+            Ok(values)
+        })?)),
+        0x0705 => Ok(Values::Scalar(keys(bytes, stride, |frame, signs| {
+            let component = f32::from(half(frame, 4, "packed scalar")?) / 65535.;
+            decode(signs, 0, component)
+        })?)),
+        _ => Err(Error::Channel(encoding)),
+    }
+}
+
+fn keys<T>(
+    data: &[u8],
+    stride: usize,
+    decode: impl Fn(&[u8], u16) -> Result<T, Error>,
+) -> Result<Vec<Key<T>>, Error> {
+    let mut previous = None;
+    data.chunks_exact(stride)
+        .map(|bytes| {
+            let frame = half(bytes, 0, "key frame index")?;
+            if previous.is_some_and(|last| last >= frame) {
+                return Err(Error::Invalid("key frame order"));
+            }
+            previous = Some(frame);
+            let signs = half(bytes, 2, "key signs")?;
+            Ok(Key {
+                frame,
+                value: decode(bytes, signs)?,
+            })
+        })
+        .collect()
+}
+
+fn section(data: &[u8]) -> Result<&[u8], Error> {
+    let size = word(data, 8, "clip section size")? as usize;
+    let start = 12usize
+        .checked_add(word(data, 12, "clip section offset")? as usize)
+        .ok_or(Error::Invalid("clip section offset"))?;
+    if start < 40 {
+        return Err(Error::Invalid("clip section offset"));
+    }
+    let section = records(data, start, size, 1, "clip section")?;
+    if !section.starts_with(b"_pilC3S_") && !section.starts_with(b"_S3Clip_") {
+        return Err(Error::Signature);
+    }
+    let version = word(section, 8, "section version")?;
+    if version != 2 {
+        return Err(Error::Version(version));
+    }
+    Ok(section)
+}
+
+fn section_name(section: &[u8]) -> Result<&str, Error> {
+    let start = word(section, 40, "clip name offset")? as usize;
+    let source = word(section, 44, "source name offset")? as usize;
+    let tail = section
+        .get(start..source)
+        .filter(|_| start >= 48)
+        .ok_or(Error::Invalid("clip name range"))?;
+    let end = tail
+        .iter()
+        .position(|&byte| byte == 0)
+        .filter(|&end| end != 0)
+        .ok_or(Error::Invalid("clip name terminator"))?;
+    std::str::from_utf8(&tail[..end]).map_err(|_| Error::Invalid("clip name encoding"))
+}
+
+fn records<'a>(
+    data: &'a [u8],
+    start: usize,
+    count: usize,
+    width: usize,
+    field: &'static str,
+) -> Result<&'a [u8], Error> {
+    let len = count.checked_mul(width).ok_or(Error::Truncated(field))?;
+    data.get(start..)
+        .and_then(|tail| tail.get(..len))
+        .ok_or(Error::Truncated(field))
+}
+
+fn word(data: &[u8], offset: usize, field: &'static str) -> Result<u32, Error> {
+    let word = data
+        .get(offset..)
+        .and_then(|tail| tail.first_chunk())
+        .ok_or(Error::Truncated(field))?;
+    Ok(u32::from_le_bytes(*word))
+}
+
+fn half(data: &[u8], offset: usize, field: &'static str) -> Result<u16, Error> {
+    let word = data
+        .get(offset..)
+        .and_then(|tail| tail.first_chunk())
+        .ok_or(Error::Truncated(field))?;
+    Ok(u16::from_le_bytes(*word))
+}
+
+fn float(data: &[u8], offset: usize, field: &'static str) -> Result<f32, Error> {
+    let value = f32::from_bits(word(data, offset, field)?);
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Error::Invalid(field))
+    }
+}

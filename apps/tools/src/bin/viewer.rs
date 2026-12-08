@@ -16,6 +16,8 @@ use oh_ui::native::{ensure_viewport, paint_viewport};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
 
+#[path = "viewer/animation.rs"]
+mod animation;
 #[path = "viewer/character.rs"]
 mod character;
 #[path = "viewer/demo.rs"]
@@ -46,6 +48,9 @@ struct Args {
     /// Open demo:workshop, demo:field-kit or an authored JSON preset.
     #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo"])]
     character: Option<String>,
+    /// Play an installed animation by its embedded name on the base adult outfit.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["demo", "find", "character", "lot"])]
+    clip: Option<String>,
     /// Open demo:courtyard or an authored JSON lot.
     #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
     lot: Option<String>,
@@ -229,6 +234,8 @@ fn main() -> Result<()> {
     }
     let title = if args.lot.is_some() {
         "OpenHood Lot Viewer"
+    } else if args.clip.is_some() {
+        "OpenHood Animation Viewer"
     } else if args.character.is_some() {
         "OpenHood Character Viewer"
     } else {
@@ -237,21 +244,26 @@ fn main() -> Result<()> {
     eframe::run_native(
         title,
         options,
-        Box::new(move |cc| match (&args.lot, &args.character) {
-            (Some(preset), _) => Ok(Box::new(lot::LotApp::new(
-                cc,
-                preset.clone(),
-                args.lot_assets,
-                locale,
-                args.cache_mib,
-                args.character_demo,
-            )?)),
-            (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
-                cc,
-                preset.clone(),
-                args.cache_mib,
-            )?)),
-            (None, None) => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
+        Box::new(move |cc| {
+            if let Some(name) = &args.clip {
+                return Ok(Box::new(animation::AnimationApp::new(cc, &args, name)?));
+            }
+            match (&args.lot, &args.character) {
+                (Some(preset), _) => Ok(Box::new(lot::LotApp::new(
+                    cc,
+                    preset.clone(),
+                    args.lot_assets,
+                    locale,
+                    args.cache_mib,
+                    args.character_demo,
+                )?)),
+                (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
+                    cc,
+                    preset.clone(),
+                    args.cache_mib,
+                )?)),
+                (None, None) => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
+            }
         }),
     )
     .map_err(|error| anyhow!("{error}"))
