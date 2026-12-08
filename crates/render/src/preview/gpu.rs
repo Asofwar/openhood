@@ -113,6 +113,19 @@ impl GpuMesh {
         self.terrain_paint.as_ref().is_some_and(|paint| paint.world)
     }
 
+    /// Selects which source chunks use their nearby color layers for subsequent draws.
+    ///
+    /// Bit order is the same as the nearby chunk list supplied to the upload.
+    pub fn set_world_terrain_near_chunks(&self, queue: &Queue, near_chunks: u8) {
+        if let Some(lod) = self
+            .terrain_paint
+            .as_ref()
+            .and_then(|paint| paint.lod.as_ref())
+        {
+            lod.set_near_chunks(queue, near_chunks);
+        }
+    }
+
     /// Marks authored mirror parts and attaches an optional shared reflection probe.
     ///
     /// The marked parts are omitted from solid color and shadow drawing when the probe
@@ -595,7 +608,7 @@ impl PreviewRenderer {
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            None,
+            (None, None),
             budget,
         )?;
         mesh.terrain_paint = Some(paint);
@@ -619,7 +632,30 @@ impl PreviewRenderer {
             &self.terrain_paint_layout,
             layers,
             mask_size,
-            Some(world),
+            (Some(world), None),
+            budget,
+        )?);
+        Ok(())
+    }
+
+    /// Attaches the nearby layer textures and distant composites for the same world chunks.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_lod_paint(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (near, far): (&WorldTerrainPaint<'_>, &WorldTerrainPaint<'_>),
+        budget: usize,
+    ) -> Result<()> {
+        mesh.terrain_paint = Some(terrain_paint::upload(
+            gpu,
+            &self.terrain_paint_layout,
+            layers,
+            mask_size,
+            (Some(near), Some(far)),
             budget,
         )?);
         Ok(())

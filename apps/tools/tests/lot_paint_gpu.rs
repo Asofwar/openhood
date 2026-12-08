@@ -324,3 +324,118 @@ fn live_world_composite_samples_authored_mips_in_chunk_coordinates() -> anyhow::
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn world_terrain_selects_near_and_far_per_chunk() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let base = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+
+    let near_colors = [[255, 0, 0, 255], [0, 255, 0, 255]].map(|color| {
+        [4, 2, 1]
+            .into_iter()
+            .map(|side| solid_texture(side, color))
+            .collect()
+    });
+    let far_colors =
+        [[0, 0, 255, 255], [255, 255, 0, 255]].map(|color| vec![solid_texture(2, color)]);
+    let masks = [[0, 128, 128, 128].repeat(256 * 256)];
+    let origin = [252.0, 16.0];
+    let axes = [[1.0, 0.0], [0.0, 1.0]];
+    let near = WorldTerrainPaint {
+        origin,
+        axes,
+        detail: 1.0,
+        colors: &near_colors,
+        chunks: &[
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[0],
+                masks: &masks,
+            },
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[1],
+                masks: &masks,
+            },
+        ],
+    };
+    let far = WorldTerrainPaint {
+        origin,
+        axes,
+        detail: 1.0,
+        colors: &far_colors,
+        chunks: &[
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[1],
+                masks: &[],
+            },
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[0],
+                masks: &[],
+            },
+        ],
+    };
+    preview.set_world_terrain_lod_paint(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        (&near, &far),
+        2 * 1024 * 1024,
+    )?;
+
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: false,
+        timestamps: false,
+    };
+    let mut pixels_by_mask = [[[0; 4]; 2]; 2];
+    for (near_mask, pixels) in [0b01, 0b10].into_iter().zip(&mut pixels_by_mask) {
+        mesh.set_world_terrain_near_chunks(&queue, near_mask);
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch {
+                mesh: &mesh,
+                parts: None,
+            }],
+            objects: None,
+        };
+        for (x, center) in [2.0, 6.0].into_iter().zip(pixels) {
+            let camera = CameraView::look_at([x, 1.0, 4.0], [x, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+            renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+            let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+            *center = pixels[48 * 97 + 48];
+        }
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("world terrain LOD GPU validation: {error}");
+    }
+    let colors = pixels_by_mask.map(|pair| pair.map(|[r, g, b, _]| [r > 192, g > 192, b > 192]));
+    assert_eq!(
+        colors,
+        [
+            [[true, false, false], [true, true, false]],
+            [[false, false, true], [false, true, false]],
+        ],
+        "expected near red and far yellow, then far blue and near green, got {pixels_by_mask:?}"
+    );
+    Ok(())
+}

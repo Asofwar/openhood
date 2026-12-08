@@ -21,6 +21,7 @@ use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
     demo, installed,
+    installed::{terrain_lod::TerrainLod, world_ground::CameraPaint},
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
@@ -33,6 +34,36 @@ struct ExteriorProbe {
     target: SceneProbe,
     objects: LotObjects,
     requested_at: Option<Instant>,
+}
+
+struct WorldTerrainSelection {
+    settings: TerrainLod,
+    origin: [f32; 2],
+    axes: [[f32; 2]; 2],
+    origin_y: f32,
+    origins: Vec<[u32; 2]>,
+    current: Option<u8>,
+}
+
+impl WorldTerrainSelection {
+    fn near_chunks(&self, camera: &CameraView) -> u8 {
+        let [x, _, z] = camera.target();
+        let world_target = std::array::from_fn(|axis| {
+            self.origin[axis] + x * self.axes[0][axis] + z * self.axes[1][axis]
+        });
+        let eye_y = self.origin_y + camera.eye()[1];
+        self.settings
+            .near_chunks(world_target, eye_y, &self.origins)
+    }
+
+    fn update(&mut self, queue: &wgpu::Queue, terrain: &GpuMesh, camera: &CameraView) -> u8 {
+        let mask = self.near_chunks(camera);
+        if self.current != Some(mask) {
+            terrain.set_world_terrain_near_chunks(queue, mask);
+            self.current = Some(mask);
+        }
+        mask
+    }
 }
 
 impl ExteriorProbe {
@@ -49,16 +80,24 @@ pub struct LotCamera {
     pub eye: Vec3,
     yaw: f32,
     pitch: f32,
+    focus_distance: f32,
 }
 
 impl LotCamera {
     /// Sets an eye and a point to look toward.
     pub fn facing(eye: Vec3, target: Vec3) -> Self {
-        let direction = (target - eye).normalize_or_zero();
+        let offset = target - eye;
+        let direction = offset.normalize_or_zero();
+        let distance = offset.length();
         Self {
             eye,
             yaw: direction.x.atan2(direction.z),
             pitch: direction.y.asin().clamp(-1.5, 1.5),
+            focus_distance: if distance.is_finite() && distance > 0. {
+                distance
+            } else {
+                1.
+            },
         }
     }
 
@@ -82,9 +121,17 @@ impl LotCamera {
 
     /// Builds the scene projection for the viewport.
     pub fn view(self, size: [u32; 2]) -> Result<CameraView> {
+        let direction = self.direction();
+        let target = self.eye + direction * self.focus_distance;
+        // A very small focus offset may round to zero after movement.
+        let target = if target == self.eye {
+            self.eye + direction
+        } else {
+            target
+        };
         CameraView::look_at(
             self.eye.to_array(),
-            (self.eye + self.direction()).to_array(),
+            target.to_array(),
             size[0] as f32 / size[1] as f32,
             [0.08, 2_000.],
         )
@@ -125,6 +172,8 @@ pub struct LotFrameStatus {
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
     pub used_exterior_probe: bool,
+    /// Nearby world chunks in source order when both terrain representations are available.
+    pub world_terrain_near_chunks: Option<u8>,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -139,6 +188,7 @@ pub struct OpenLot {
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
+    world_terrain_selection: Option<WorldTerrainSelection>,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
     assets: AssetServer,
@@ -273,6 +323,7 @@ fn prepare_open_lot(
     let mut atlas_gable = None;
     let mut roof_atlas = None;
     let mut world_heading = None;
+    let mut world_origin_y = None;
     let mut world_color = None;
     let mut world_ground = None;
     let mut object_appearance = installed::ObjectAppearance::default();
@@ -280,6 +331,7 @@ fn prepare_open_lot(
     let mut wall_cutaways = BTreeMap::new();
     if let Some(parts) = installed_parts {
         world_heading = Some(parts.heading);
+        world_origin_y = Some(parts.origin_y);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
         if let Some(ground) = parts.world_ground {
@@ -384,6 +436,7 @@ fn prepare_open_lot(
             &vec![Some(0); terrain.mesh.parts.len()],
         )
     };
+    let mut world_terrain_selection = None;
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
             let paint_budget = budget
@@ -412,41 +465,64 @@ fn prepare_open_lot(
                 },
             )?;
             let mut mesh = upload_terrain(color)?;
-            if let Some(ground) = &world_ground {
-                let mut attach = |paint: installed::world_ground::CameraPaint| {
-                    let chunks: Vec<_> = paint
-                        .chunks
-                        .iter()
-                        .map(|chunk| WorldTerrainChunk {
-                            origin: chunk.origin,
-                            layers: &chunk.layers,
-                            masks: &chunk.masks,
-                        })
-                        .collect();
-                    let world = WorldTerrainPaint {
-                        origin: paint.origin,
-                        axes: paint.axes,
-                        detail: paint.detail,
-                        colors: &paint.colors,
-                        chunks: &chunks,
-                    };
-                    preview.set_world_terrain_paint(
-                        gpu,
-                        &mut mesh,
-                        &layers,
-                        mask_size,
-                        &world,
-                        paint_budget,
-                    )
+            if let Some((ground, origin_y)) = world_ground.as_ref().zip(world_origin_y) {
+                let mut attach = |paint: &CameraPaint, far: Option<&CameraPaint>| {
+                    let chunks = world_paint_chunks(paint);
+                    let source = world_paint_source(paint, &chunks);
+                    if let Some(far) = far {
+                        let far_chunks = world_paint_chunks(far);
+                        let far = world_paint_source(far, &far_chunks);
+                        preview.set_world_terrain_lod_paint(
+                            gpu,
+                            &mut mesh,
+                            &layers,
+                            mask_size,
+                            (&source, &far),
+                            paint_budget,
+                        )
+                    } else {
+                        preview.set_world_terrain_paint(
+                            gpu,
+                            &mut mesh,
+                            &layers,
+                            mask_size,
+                            &source,
+                            paint_budget,
+                        )
+                    }
                 };
-                let result = installed::world_ground::camera_paint(assets.vfs(), ground, remaining)
-                    .and_then(&mut attach)
+                let close = installed::world_ground::camera_paint(assets.vfs(), ground, remaining);
+                let result = close
+                    .and_then(|near| {
+                        let far_budget = remaining.saturating_sub(world_paint_bytes(&near));
+                        let combined =
+                            installed::world_ground::camera_composite(ground, far_budget)
+                                .and_then(|far| attach(&near, Some(&far)));
+                        match combined {
+                            Ok(()) => {
+                                world_terrain_selection = Some(WorldTerrainSelection {
+                                    settings: TerrainLod::from_user_dir(),
+                                    origin: near.origin,
+                                    axes: near.axes,
+                                    origin_y,
+                                    origins: near.chunks.iter().map(|chunk| chunk.origin).collect(),
+                                    current: None,
+                                });
+                                Ok(())
+                            }
+                            Err(error) => {
+                                structure_issues
+                                    .push(format!("World terrain LOD transition: {error:#}"));
+                                attach(&near, None)
+                            }
+                        }
+                    })
                     .or_else(|close_error| {
                         structure_issues.push(format!(
                             "Close world ground camera sampling: {close_error:#}"
                         ));
                         installed::world_ground::camera_composite(ground, remaining)
-                            .and_then(attach)
+                            .and_then(|far| attach(&far, None))
                     });
                 match result {
                     Ok(()) => return Ok(mesh),
@@ -591,6 +667,7 @@ fn prepare_open_lot(
         scene,
         characters: BTreeMap::new(),
         terrain,
+        world_terrain_selection,
         structures,
         objects,
         assets,
@@ -602,6 +679,47 @@ fn prepare_open_lot(
         visible_parts: Vec::new(),
         visible_levels: Vec::new(),
     })
+}
+
+fn world_paint_chunks(paint: &CameraPaint) -> Vec<WorldTerrainChunk<'_>> {
+    paint
+        .chunks
+        .iter()
+        .map(|chunk| WorldTerrainChunk {
+            origin: chunk.origin,
+            layers: &chunk.layers,
+            masks: &chunk.masks,
+        })
+        .collect()
+}
+
+fn world_paint_source<'a>(
+    paint: &'a CameraPaint,
+    chunks: &'a [WorldTerrainChunk<'a>],
+) -> WorldTerrainPaint<'a> {
+    WorldTerrainPaint {
+        origin: paint.origin,
+        axes: paint.axes,
+        detail: paint.detail,
+        colors: &paint.colors,
+        chunks,
+    }
+}
+
+fn world_paint_bytes(paint: &CameraPaint) -> usize {
+    let colors: usize = paint
+        .colors
+        .iter()
+        .flatten()
+        .map(|image| image.data.len())
+        .sum();
+    colors
+        + paint
+            .chunks
+            .iter()
+            .flat_map(|chunk| &chunk.masks)
+            .map(Vec::len)
+            .sum::<usize>()
 }
 
 fn read_live_paint(
@@ -701,6 +819,10 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        let world_terrain_near_chunks = self
+            .world_terrain_selection
+            .as_mut()
+            .map(|selection| selection.update(gpu.1, &self.terrain, camera));
         let terrain = StaticBatch {
             mesh: &self.terrain,
             parts: None,
@@ -848,6 +970,7 @@ impl OpenLot {
             options.light,
         )?;
         let mut status = LotFrameStatus {
+            world_terrain_near_chunks,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
             authored_diffuse: frame
@@ -899,5 +1022,47 @@ impl OpenLot {
                 .map(|(key, error)| format!("Image {key}: {error}")),
         );
         Ok((status, timing))
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    #[test]
+    fn focus_point_follows_short_camera_movement() -> Result<()> {
+        let eye = Vec3::new(2., 4., 8.);
+        let target = Vec3::new(2., 4., 20.);
+        let mut camera = LotCamera::facing(eye, target);
+        assert_eq!(camera.view([120, 80])?.target(), target.to_array());
+
+        camera.walk(0., 1., 0., 0.25);
+        camera.dolly(0.5);
+        let offset = Vec3::new(0., 0.25, 0.5);
+        assert_eq!(
+            camera.view([120, 80])?.target(),
+            (target + offset).to_array()
+        );
+
+        let coincident = LotCamera::facing(eye, eye).view([120, 80])?;
+        assert_eq!(coincident.target(), (eye + Vec3::Z).to_array());
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_selection_uses_rotated_world_target_and_world_eye_height() -> Result<()> {
+        let selection = WorldTerrainSelection {
+            settings: TerrainLod::default(),
+            origin: [1010., 1041.],
+            axes: [[0., -1.], [1., 0.]],
+            origin_y: 45.888_916,
+            origins: vec![[1024, 768], [1024, 1024]],
+            current: None,
+        };
+        let target = [17., 0., 14.];
+        let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
+        assert_eq!(selection.near_chunks(&camera(554.)?), 0b10);
+        assert_eq!(selection.near_chunks(&camera(575.)?), 0);
+        Ok(())
     }
 }

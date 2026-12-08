@@ -1,0 +1,172 @@
+use std::{env, fs, path::PathBuf};
+
+const CHUNK_METRES: f32 = 256.0;
+const NEAR_RADIUS_METRES: f32 = 181.119_34;
+const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
+const MAX_CHUNKS: usize = 4;
+
+/// Ordinary world terrain settings. The native property defaults are mode 0 and boost 0.
+#[derive(Clone, Copy, Default)]
+pub(in crate::lot_data) struct TerrainLod {
+    advanced_rendering_off: bool,
+    boost: bool,
+}
+
+impl TerrainLod {
+    pub(in crate::lot_data) fn from_user_dir() -> Self {
+        let Some(root) = env::var_os("OPENHOOD_USER_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Self::default();
+        };
+        let options = fs::read_to_string(root.join("Options.ini")).unwrap_or_default();
+        let device_config = fs::read_to_string(root.join("DeviceConfig.log")).unwrap_or_default();
+        Self::from_settings(&options, &device_config)
+    }
+
+    fn from_settings(options: &str, device_config: &str) -> Self {
+        let mut settings = Self::default();
+        let defaults = device_config
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !line.eq_ignore_ascii_case("=== Default Options ==="))
+            .skip(1)
+            .take_while(|line| !line.starts_with("==="));
+        for line in defaults {
+            if let Some((key, value)) = line.split_once(char::is_whitespace) {
+                settings.set_option(key, value);
+            }
+        }
+
+        let mut in_options = true;
+        for line in options
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+        {
+            if let Some(section) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                in_options = section.trim().eq_ignore_ascii_case("options");
+            } else if in_options {
+                if let Some((key, value)) = line.split_once('=') {
+                    settings.set_option(key.trim(), value);
+                }
+            }
+        }
+        settings
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) {
+        let value = value.split([';', '#']).next().unwrap_or_default().trim();
+        if key.eq_ignore_ascii_case("AdvancedRendering") {
+            match value {
+                "0" => self.advanced_rendering_off = true,
+                "1" => self.advanced_rendering_off = false,
+                _ => {}
+            }
+        } else if key.eq_ignore_ascii_case("TerrainQuality") {
+            match value {
+                "1" => self.boost = false,
+                "2" | "3" => self.boost = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns a bit for each source chunk that requests the native close material.
+    pub(in crate::lot_data) fn near_chunks(
+        self,
+        anchor: [f32; 2],
+        eye_y: f32,
+        origins: &[[u32; 2]],
+    ) -> u8 {
+        if self.advanced_rendering_off
+            || !eye_y.is_finite()
+            || eye_y > MAX_NEAR_EYE_HEIGHT
+            || !anchor.into_iter().all(f32::is_finite)
+        {
+            return 0;
+        }
+        let [x, z] = anchor.map(snap);
+        let radius = if self.boost { 3.0 } else { 1.0 } * NEAR_RADIUS_METRES;
+        let mut near = 0;
+        for (ordinal, &[origin_x, origin_z]) in origins.iter().take(MAX_CHUNKS).enumerate() {
+            let distance = (x - origin_x as f32).abs().max((z - origin_z as f32).abs());
+            if distance < radius {
+                near |= 1 << ordinal;
+            }
+        }
+        near
+    }
+}
+
+fn snap(metres: f32) -> f32 {
+    // The native grid rounds half-chunk offsets toward positive infinity.
+    // Compute in f64 so a nearby f32 position does not round to the tie before floor.
+    let side = f64::from(CHUNK_METRES);
+    ((f64::from(metres) / side + 0.5).floor() * side) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGINS: [[u32; 2]; 4] = [[1024, 768], [1024, 1024], [1536, 1536], [1792, 1792]];
+
+    #[test]
+    fn selects_native_ranges_for_the_three_terrain_qualities() {
+        for (quality, expected) in [(1, 0b0010), (2, 0b0111), (3, 0b0111)] {
+            let lod = TerrainLod::from_settings(&format!("TerrainQuality={quality}"), "");
+            assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), expected);
+        }
+    }
+
+    #[test]
+    fn checks_height_and_caps_the_mask_in_source_order() {
+        let lod = TerrainLod::default();
+        assert_eq!(lod.near_chunks([1024.0; 2], 600.0, &ORIGINS), 0b0010);
+        assert_eq!(lod.near_chunks([1024.0; 2], 600.01, &ORIGINS), 0);
+        assert_eq!(lod.near_chunks([1024.0; 2], f32::NAN, &ORIGINS), 0);
+        assert_eq!(lod.near_chunks([f32::INFINITY, 0.0], 50.0, &ORIGINS), 0);
+        assert_eq!(lod.near_chunks([1024.0; 2], 50.0, &[[1024; 2]; 12]), 0b1111);
+        let inside = NEAR_RADIUS_METRES.floor() as u32;
+        assert_eq!(
+            lod.near_chunks([0.0; 2], 50.0, &[[inside; 2], [inside + 1; 2]]),
+            1
+        );
+    }
+
+    #[test]
+    fn rounds_both_positive_and_negative_half_chunks_toward_positive_infinity() {
+        assert_eq!(snap(128.0_f32.next_down()), 0.0);
+        assert_eq!(snap(128.0), 256.0);
+        assert_eq!(snap((-128.0_f32).next_down()), -256.0);
+        assert_eq!(snap(-128.0), 0.0);
+        assert_eq!(snap(-384.0), -256.0);
+    }
+
+    #[test]
+    fn reads_options_over_device_defaults_per_key() {
+        let device = "=== Options ===\nTerrainQuality 1\nAdvancedRendering 1\n\
+                      === Default Options ===\nTerrainQuality 3\nAdvancedRendering 0\n\
+                      === Other ===\nTerrainQuality 1\nAdvancedRendering 1\n";
+        let defaults = TerrainLod::from_settings("", device);
+        assert!(defaults.advanced_rendering_off);
+        assert!(defaults.boost);
+        assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0);
+
+        let options = "\u{feff}[OPTIONS]\nadvancedrendering=0\nAdvancedRendering = 1 ; saved\n\
+                       TerrainQuality=invalid\n[other]\nTerrainQuality=1";
+        let overridden = TerrainLod::from_settings(options, device);
+        assert!(!overridden.advanced_rendering_off);
+        assert!(overridden.boost);
+
+        let fallback = TerrainLod::from_settings("", "=== Options ===\nAdvancedRendering 0");
+        assert!(!fallback.advanced_rendering_off);
+        assert!(!fallback.boost);
+    }
+}

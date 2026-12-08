@@ -88,6 +88,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             .issues
             .iter()
             .all(|issue| !issue.starts_with("World ground camera sampling:")));
+        assert_eq!(status.world_terrain_near_chunks, None);
     }
     let mut lot = open_lot(
         &preset,
@@ -331,6 +332,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         assert!(std::time::Instant::now() < deadline, "{:?}", status.issues);
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
+    assert!(status.world_terrain_near_chunks.is_some());
     let texture_issues = status
         .issues
         .iter()
@@ -387,6 +389,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("World ground material: ")
                 && !issue.starts_with("World ground camera sampling: ")
                 && !issue.starts_with("Close world ground camera sampling: ")
+                && !issue.starts_with("World terrain LOD transition: ")
                 && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("Local paint camera sampling: ")
@@ -410,6 +413,22 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(remainder.is_empty());
     let background = &pixels[0];
     assert!(pixels.iter().filter(|pixel| *pixel != background).count() > 500);
+    let [x, _, z] = camera.eye();
+    let high_camera = CameraView::look_at(
+        [x, 575., z],
+        camera.target(),
+        target.size[0] as f32 / target.size[1] as f32,
+        [0.08, 2_000.],
+    )?;
+    let (high, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &high_camera,
+        &options,
+    )?;
+    assert_eq!(high.world_terrain_near_chunks, Some(0));
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())
 }

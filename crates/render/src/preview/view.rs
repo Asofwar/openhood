@@ -6,6 +6,7 @@ pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
+    target: [f32; 3],
     pub(super) matrix: [[f32; 4]; 4],
     pub(super) direction: Vec3,
     pub(super) aspect: f32,
@@ -47,7 +48,7 @@ impl CameraView {
         };
         let matrix =
             Mat4::perspective_rh(FOV_Y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
-        Self::from_projection(eye, direction, aspect, [near, far], matrix)
+        Self::from_projection(eye, target, direction, aspect, [near, far], matrix)
     }
 
     pub(super) fn cube_faces(eye: Vec3, world_yaw: f32, [near, far]: [f32; 2]) -> [Self; 6] {
@@ -67,12 +68,13 @@ impl CameraView {
             let forward = world_to_local * forward;
             let up = world_to_local * up;
             let matrix = projection * Mat4::look_to_lh(eye, forward, up);
-            Self::from_projection(eye, forward, 1.0, [near, far], matrix)
+            Self::from_projection(eye, eye + forward, forward, 1.0, [near, far], matrix)
         })
     }
 
     fn from_projection(
         eye: Vec3,
+        target: Vec3,
         direction: Vec3,
         aspect: f32,
         depths: [f32; 2],
@@ -84,6 +86,7 @@ impl CameraView {
             [w + x, w - x, w + y, w - y, z, w - z].map(|plane| plane / plane.truncate().length());
         Self {
             eye: eye.to_array(),
+            target: target.to_array(),
             matrix: matrix.to_cols_array_2d(),
             direction,
             aspect,
@@ -95,6 +98,11 @@ impl CameraView {
     /// Returns the position used to measure distance and select detail.
     pub fn eye(&self) -> [f32; 3] {
         self.eye
+    }
+
+    /// Returns the world-space focus point of the view.
+    pub fn target(&self) -> [f32; 3] {
+        self.target
     }
 
     /// Returns the camera's normalized world-space forward direction.
@@ -210,6 +218,15 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perspective_retains_the_original_non_unit_target() -> Result<()> {
+        let eye = [2., 4., 8.];
+        let target = [7., 1., -3.];
+        let camera = CameraView::look_at(eye, target, 1., [0.1, 100.])?;
+        assert_eq!(camera.target(), target);
+        Ok(())
+    }
 
     #[test]
     fn view_accepts_inside_and_intersecting_boxes() -> Result<()> {

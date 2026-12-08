@@ -21,6 +21,7 @@ pub(super) mod openings;
 pub(super) mod paint_mip;
 pub(super) mod roofs;
 mod rooms;
+pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 pub mod world_ground;
 
@@ -60,6 +61,7 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub heading: f32,
+    pub origin_y: f32,
     pub rooms: Option<rooms::RoomMembership>,
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
@@ -230,6 +232,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         issues,
         catalog: CatalogParts {
             heading: descriptor.heading,
+            origin_y: descriptor.origin[1],
             rooms,
             roof,
             attachments,

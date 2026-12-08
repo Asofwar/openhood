@@ -70,12 +70,14 @@ struct WorldPaint {
     transform: vec4<f32>,
     shape: vec4<f32>,
     chunks: array<WorldPaintChunk, 4>,
+    far_layers: vec4<u32>,
 }
 
 @group(3) @binding(5) var world_paint_colors: texture_2d_array<f32>;
 @group(3) @binding(6) var world_paint_masks: texture_2d_array<f32>;
 @group(3) @binding(7) var<uniform> world_paint: WorldPaint;
 @group(3) @binding(8) var world_composite_sampler: sampler;
+@group(3) @binding(9) var world_far_colors: texture_2d_array<f32>;
 
 fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
     let world = world_paint.transform.xy
@@ -91,6 +93,13 @@ fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
         if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(256.0)) {
             let chunk_uv = local / 256.0;
             if chunk.info.z == 0u {
+                let far_layer = world_paint.far_layers[index];
+                if far_layer != 0xffffffffu {
+                    return textureSampleGrad(
+                        world_far_colors, world_composite_sampler, chunk_uv, far_layer,
+                        composite_dx, composite_dy,
+                    ).rgb;
+                }
                 return textureSampleGrad(
                     world_paint_colors, world_composite_sampler, chunk_uv, chunk.colors_first.x,
                     composite_dx, composite_dy,

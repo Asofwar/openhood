@@ -38,6 +38,20 @@ pub(super) struct WorldTerrainGpu {
     pub(super) colors: TextureView,
     pub(super) masks: TextureView,
     pub(super) params: Buffer,
+    pub(super) far_colors: TextureView,
+    pub(super) lod: Option<WorldTerrainLod>,
+}
+
+pub(super) struct WorldTerrainLod {
+    params: Buffer,
+    baseline: Parameters,
+}
+
+impl WorldTerrainLod {
+    pub(super) fn set_near_chunks(&self, queue: &Queue, near_mask: u8) {
+        let params = self.baseline.with_near_chunks(near_mask);
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+    }
 }
 
 #[repr(C, align(16))]
@@ -46,6 +60,18 @@ struct Parameters {
     transform: [f32; 4],
     shape: [f32; 4],
     chunks: [[[u32; 4]; 3]; MAX_CHUNKS],
+    far_layers: [u32; MAX_CHUNKS],
+}
+
+impl Parameters {
+    fn with_near_chunks(mut self, near_mask: u8) -> Self {
+        for (index, (far, chunk)) in self.far_layers.iter().zip(&mut self.chunks).enumerate() {
+            if *far != u32::MAX && near_mask & (1 << index) == 0 {
+                chunk[0][2] = 0;
+            }
+        }
+        self
+    }
 }
 
 pub(super) struct ColorArrayPlan {
@@ -53,6 +79,17 @@ pub(super) struct ColorArrayPlan {
     layer_count: u32,
     mip_count: u32,
     pub(super) bytes: usize,
+}
+
+impl ColorArrayPlan {
+    fn dummy() -> Self {
+        Self {
+            size: [1, 1],
+            layer_count: 1,
+            mip_count: 1,
+            bytes: 4,
+        }
+    }
 }
 
 pub(super) fn plan_colors<'a>(
@@ -118,11 +155,13 @@ struct WorldUploadPlan {
     mask_side: u32,
     mask_count: u32,
     parameters: Parameters,
+    far_colors: ColorArrayPlan,
 }
 
 fn plan_world(
     limits: &Limits,
     source: Option<&WorldTerrainPaint<'_>>,
+    far: Option<&WorldTerrainPaint<'_>>,
     budget: usize,
 ) -> Result<WorldUploadPlan> {
     ensure!(
@@ -130,25 +169,65 @@ fn plan_world(
             && PARAMETER_BYTES as u64 <= limits.max_uniform_buffer_binding_size,
         "world terrain parameters exceed GPU limits"
     );
+    let mut plan = plan_source(limits, source)?;
+    if let Some(far) = far {
+        let near = source.context("combined world terrain needs a near source")?;
+        let far_plan = plan_source(limits, Some(far))?;
+        ensure!(
+            plan.mask_side == MASK_SIDE && far_plan.mask_side == 1,
+            "combined world terrain needs near blend layers and far composites"
+        );
+        ensure!(
+            near.origin == far.origin && near.axes == far.axes,
+            "near and far world terrain transforms differ"
+        );
+        ensure!(
+            near.chunks.len() == far.chunks.len(),
+            "near and far world terrain chunk origins differ"
+        );
+        for (index, chunk) in near.chunks.iter().enumerate() {
+            let far_index = far
+                .chunks
+                .iter()
+                .position(|part| part.origin == chunk.origin)
+                .context("near and far world terrain chunk origins differ")?;
+            plan.parameters.far_layers[index] = far_plan.parameters.chunks[far_index][1][0];
+        }
+        plan.far_colors = far_plan.colors;
+    }
+    let bytes_per_mask = if plan.mask_side == MASK_SIDE {
+        MASK_BYTES
+    } else {
+        4
+    };
+    let bytes = bytes_per_mask
+        .checked_mul(usize::try_from(plan.mask_count)?)
+        .and_then(|bytes| bytes.checked_add(plan.colors.bytes))
+        .and_then(|bytes| bytes.checked_add(plan.far_colors.bytes))
+        .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
+        .context("world terrain size overflow")?;
+    ensure!(
+        bytes <= budget,
+        "world terrain textures exceed the GPU budget"
+    );
+    Ok(plan)
+}
+
+fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Result<WorldUploadPlan> {
     let Some(source) = source else {
         ensure!(
             limits.max_texture_dimension_2d >= 1 && limits.max_texture_array_layers >= 1,
             "inactive world terrain textures exceed GPU limits"
         );
-        ensure!(
-            PARAMETER_BYTES + 8 <= budget,
-            "inactive world terrain textures exceed the GPU budget"
-        );
         return Ok(WorldUploadPlan {
-            colors: ColorArrayPlan {
-                size: [1, 1],
-                layer_count: 1,
-                mip_count: 1,
-                bytes: 4,
-            },
+            colors: ColorArrayPlan::dummy(),
             mask_side: 1,
             mask_count: 1,
-            parameters: Parameters::zeroed(),
+            parameters: Parameters {
+                far_layers: [u32::MAX; MAX_CHUNKS],
+                ..Parameters::zeroed()
+            },
+            far_colors: ColorArrayPlan::dummy(),
         });
     };
     ensure!(
@@ -186,9 +265,10 @@ fn plan_world(
             source.chunks.len() as f32,
         ],
         chunks: [[[0; 4]; 3]; MAX_CHUNKS],
+        far_layers: [u32::MAX; MAX_CHUNKS],
     };
     let mut mask_count = 0;
-    for (chunk, record) in source.chunks.iter().zip(&mut parameters.chunks) {
+    for (index, (chunk, record)) in source.chunks.iter().zip(&mut parameters.chunks).enumerate() {
         let layer_count = chunk.layers.len();
         ensure!(
             (1..=MAX_LAYERS).contains(&layer_count)
@@ -201,6 +281,12 @@ fn plan_world(
                 .iter()
                 .all(|&side| side.checked_add(MASK_SIDE).is_some()),
             "world terrain chunk origin overflow"
+        );
+        ensure!(
+            !source.chunks[..index]
+                .iter()
+                .any(|other| other.origin == chunk.origin),
+            "duplicate world terrain chunk origin"
         );
         let blend_layers = if composite {
             ensure!(
@@ -227,21 +313,12 @@ fn plan_world(
         mask_count <= limits.max_texture_array_layers,
         "world terrain mask array exceeds GPU limits"
     );
-    let bytes_per_mask = if composite { 4 } else { MASK_BYTES };
-    let bytes = bytes_per_mask
-        .checked_mul(usize::try_from(mask_count)?)
-        .and_then(|bytes| bytes.checked_add(colors.bytes))
-        .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
-        .context("world terrain size overflow")?;
-    ensure!(
-        bytes <= budget,
-        "world terrain textures exceed the GPU budget"
-    );
     Ok(WorldUploadPlan {
         colors,
         mask_side,
         mask_count,
         parameters,
+        far_colors: ColorArrayPlan::dummy(),
     })
 }
 
@@ -344,15 +421,23 @@ pub(super) fn upload(
     device: &Device,
     queue: &Queue,
     source: Option<&WorldTerrainPaint<'_>>,
+    far: Option<&WorldTerrainPaint<'_>>,
     budget: usize,
 ) -> Result<WorldTerrainGpu> {
-    let plan = plan_world(&device.limits(), source, budget)?;
+    let plan = plan_world(&device.limits(), source, far, budget)?;
     let colors = upload_colors(
         device,
         queue,
         &plan.colors,
         source
             .into_iter()
+            .flat_map(|paint| paint.colors.iter().map(Vec::as_slice)),
+    );
+    let far_colors = upload_colors(
+        device,
+        queue,
+        &plan.far_colors,
+        far.into_iter()
             .flat_map(|paint| paint.colors.iter().map(Vec::as_slice)),
     );
     let mask_size = [plan.mask_side; 2];
@@ -374,12 +459,18 @@ pub(super) fn upload(
     let params = device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("World terrain parameters"),
         contents: bytemuck::bytes_of(&plan.parameters),
-        usage: BufferUsages::UNIFORM,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    });
+    let lod = far.map(|_| WorldTerrainLod {
+        params: params.clone(),
+        baseline: plan.parameters,
     });
     Ok(WorldTerrainGpu {
         colors,
         masks: array_view(&masks),
         params,
+        far_colors,
+        lod,
     })
 }
 
@@ -390,12 +481,14 @@ mod tests {
     #[test]
     fn reserves_inactive_bindings_and_the_fixed_shader_parameter_layout() -> Result<()> {
         let limits = Limits::default();
-        assert_eq!(PARAMETER_BYTES, 224);
-        let plan = plan_world(&limits, None, 232)?;
+        assert_eq!(PARAMETER_BYTES, 240);
+        assert_eq!(std::mem::offset_of!(Parameters, far_layers), 224);
+        let plan = plan_world(&limits, None, None, 252)?;
         assert_eq!(plan.colors.size, [1, 1]);
         assert_eq!(plan.mask_count, 1);
         assert_eq!(plan.parameters.shape[3], 0.);
-        assert!(plan_world(&limits, None, 231).is_err());
+        assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
+        assert!(plan_world(&limits, None, None, 251).is_err());
         Ok(())
     }
 
@@ -427,15 +520,16 @@ mod tests {
             max_texture_dimension_2d: 4,
             ..Limits::default()
         };
-        let budget = PARAMETER_BYTES + 64 + 4;
-        let plan = plan_world(&limits, Some(&source), budget)?;
+        let budget = PARAMETER_BYTES + 64 + 8;
+        let plan = plan_world(&limits, Some(&source), None, budget)?;
         assert_eq!((plan.mask_side, plan.mask_count), (1, 1));
         assert_eq!(plan.parameters.shape[3], 1.);
         assert_eq!(
             plan.parameters.chunks[0],
             [[256, 512, 0, 0], [1, 0, 0, 0], [0; 4]]
         );
-        assert!(plan_world(&limits, Some(&source), budget - 1).is_err());
+        assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
+        assert!(plan_world(&limits, Some(&source), None, budget - 1).is_err());
         let invalid_chunks = [WorldTerrainChunk {
             origin: [256, 512],
             layers: &[0, 1],
@@ -445,7 +539,7 @@ mod tests {
             chunks: &invalid_chunks,
             ..source
         };
-        assert!(plan_world(&limits, Some(&invalid), budget).is_err());
+        assert!(plan_world(&limits, Some(&invalid), None, budget).is_err());
         Ok(())
     }
 
@@ -474,8 +568,8 @@ mod tests {
             chunks: &chunks,
         };
         let limits = Limits::default();
-        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES;
-        let plan = plan_world(&limits, Some(&source), budget)?;
+        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES + 4;
+        let plan = plan_world(&limits, Some(&source), None, budget)?;
         assert_eq!(plan.mask_count, 3);
         assert_eq!(plan.parameters.transform, [10., 20., 1., 0.]);
         assert_eq!(plan.parameters.shape, [0., 1., 0.5, 2.]);
@@ -484,7 +578,7 @@ mod tests {
             [[0, 256, 5, 0], [2, 1, 4, 3], [0, 0, 0, 0]]
         );
         assert_eq!(plan.parameters.chunks[1][0], [256, 256, 1, 2]);
-        assert!(plan_world(&limits, Some(&source), budget - 1).is_err());
+        assert!(plan_world(&limits, Some(&source), None, budget - 1).is_err());
 
         let invalid_chunks = [WorldTerrainChunk {
             origin: [256, 256],
@@ -495,7 +589,85 @@ mod tests {
             chunks: &invalid_chunks,
             ..source
         };
-        assert!(plan_world(&limits, Some(&invalid_indices), budget).is_err());
+        assert!(plan_world(&limits, Some(&invalid_indices), None, budget).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn combines_independent_color_shapes_and_switches_chunks_by_near_order() -> Result<()> {
+        let near_colors = [vec![color_texel()]];
+        let far_colors: Vec<_> = (0..2)
+            .map(|_| {
+                vec![PreparedTexture {
+                    size: [4, 2],
+                    row_pitch: 16,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![0; 32],
+                }]
+            })
+            .collect();
+        let mask = [vec![0; MASK_BYTES]];
+        let near_chunks = [
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[0],
+                masks: &mask,
+            },
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[0],
+                masks: &mask,
+            },
+        ];
+        let mut far_chunks = [
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[0],
+                masks: &[],
+            },
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[1],
+                masks: &[],
+            },
+        ];
+        let near = WorldTerrainPaint {
+            origin: [10., 20.],
+            axes: [[1., 0.], [0., 1.]],
+            detail: 0.5,
+            colors: &near_colors,
+            chunks: &near_chunks,
+        };
+        let far = WorldTerrainPaint {
+            detail: 1.,
+            colors: &far_colors,
+            chunks: &far_chunks,
+            ..near
+        };
+        let limits = Limits::default();
+        let budget = PARAMETER_BYTES + 4 + 64 + 2 * MASK_BYTES;
+        let plan = plan_world(&limits, Some(&near), Some(&far), budget)?;
+        assert_eq!(plan.colors.size, [1, 1]);
+        assert_eq!(plan.far_colors.size, [4, 2]);
+        assert_eq!(plan.parameters.far_layers, [1, 0, u32::MAX, u32::MAX]);
+        assert_eq!(plan.parameters.chunks[1][0], [256, 0, 1, 1]);
+        let selected = plan.parameters.with_near_chunks(0b01);
+        assert_eq!(selected.chunks[0][0], [0, 0, 1, 0]);
+        assert_eq!(selected.chunks[1][0], [256, 0, 0, 1]);
+        assert!(plan_world(&limits, Some(&near), Some(&far), budget - 1).is_err());
+        let far = {
+            let origin = far_chunks[0].origin;
+            far_chunks[1].origin = origin;
+            WorldTerrainPaint {
+                colors: &far_colors,
+                chunks: &far_chunks,
+                ..near
+            }
+        };
+        let error = plan_world(&limits, Some(&near), Some(&far), budget)
+            .err()
+            .context("expected duplicate chunk origin to be rejected")?;
+        assert_eq!(error.to_string(), "duplicate world terrain chunk origin");
         Ok(())
     }
 
