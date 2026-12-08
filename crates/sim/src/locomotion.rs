@@ -300,10 +300,7 @@ impl Walker {
         anchor: Option<Vec3>,
     ) -> Result<()> {
         let position = Vec2::new(self.current.position.x, self.current.position.z);
-        let direction = facing - position;
-        if let Some(unit) = direction.try_normalize() {
-            self.aim = Some(unit.x.atan2(unit.y));
-        }
+        self.face_toward(facing);
         self.gesture = Some(Gesture {
             clip: demo::clip(&self.skeleton, motion)?,
             duration,
@@ -314,6 +311,13 @@ impl Walker {
             }),
         });
         Ok(())
+    }
+
+    pub(crate) fn face_toward(&mut self, facing: Vec2) {
+        let position = Vec2::new(self.current.position.x, self.current.position.z);
+        if let Some(unit) = (facing - position).try_normalize() {
+            self.aim = Some(unit.x.atan2(unit.y));
+        }
     }
 
     pub(crate) fn cancel_gesture(&mut self) {

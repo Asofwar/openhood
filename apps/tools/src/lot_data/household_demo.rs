@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use oh_formats::motive_tuning::{parse_motives, MotiveTuning, KEY};
 use oh_sim::{
     attendance::{AttendanceEvent, AttendanceKind, Schedule},
@@ -7,12 +7,45 @@ use oh_sim::{
     interactions::{EventKind, Outcome},
     locomotion::Walker,
     navigation::{Location, Navigation},
+    social::{SocialAction, SocialEvent, SocialOutcome},
 };
 use oh_vfs::Vfs;
 
 use super::demo::{self, actions};
 
 const MEMBERS: [u32; 2] = [actions::ACTOR, 2];
+
+/// Replays two authored reciprocal requests and returns the resulting relationship events.
+pub fn replay_social() -> Result<Vec<SocialEvent>> {
+    let mut session = HouseholdSession::new(None)?;
+    let [first, second] = MEMBERS;
+    session.household.set_selected_autonomy(false)?;
+    let greet = session
+        .household
+        .enqueue_social_selected(second, SocialAction::Greet)?;
+    session.household.select(second)?;
+    session.household.set_selected_autonomy(false)?;
+    let disagree = session
+        .household
+        .enqueue_social_selected(first, SocialAction::Disagree)?;
+    let mut events = Vec::new();
+    for _ in 0..1_200 {
+        session.tick()?;
+        events.extend(session.household.scene_mut().take_social_events());
+        if events.len() == 2 {
+            ensure!(
+                events[0].ticket == greet
+                    && events[1].ticket == disagree
+                    && events
+                        .iter()
+                        .all(|event| event.outcome == SocialOutcome::Completed),
+                "unexpected social result"
+            );
+            return Ok(events);
+        }
+    }
+    anyhow::bail!("social scenario timed out")
+}
 
 /// Whether local settings were available to the household at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
