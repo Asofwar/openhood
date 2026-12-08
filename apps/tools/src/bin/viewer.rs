@@ -60,6 +60,9 @@ struct Args {
     /// Open demo:courtyard, an authored JSON lot or world:<path>#<LDES key>.
     #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
     lot: Option<String>,
+    /// Use the original clear-noon light direction for a supported installed world lot.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "verify_character", "trace_household", "trace_social"])]
+    lot_clear_noon: bool,
     /// Supply an optional authored package or package directory for the lot.
     #[arg(long, requires = "lot", value_name = "PATH")]
     lot_assets: Vec<PathBuf>,
@@ -110,6 +113,14 @@ fn parse_character_key(value: &str) -> std::result::Result<Tgi, String> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.lot_clear_noon {
+        anyhow::ensure!(
+            args.lot
+                .as_deref()
+                .is_some_and(|source| source.trim_start().starts_with("world:")),
+            "--lot-clear-noon requires --lot world:<path>#<LDES key>"
+        );
+    }
     if args.trace_social {
         use oh_tools::lot_data::{demo::PRESET, household_demo::replay_social};
         anyhow::ensure!(
@@ -270,6 +281,7 @@ fn main() -> Result<()> {
                     locale,
                     args.cache_mib,
                     args.character_demo,
+                    args.lot_clear_noon,
                 )?)),
                 (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                     cc,
@@ -646,4 +658,45 @@ fn upload(
             .collect(),
     };
     Ok(LoadedAsset::new(loaded, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn clear_noon_requires_visual_lot_mode() {
+        let without_lot = Args::try_parse_from(["viewer", "--lot-clear-noon"]);
+        assert!(matches!(
+            without_lot,
+            Err(error) if error.kind() == ErrorKind::MissingRequiredArgument
+        ));
+
+        let visual_lot = Args::try_parse_from([
+            "viewer",
+            "--lot",
+            "world:Sunset Valley.world#D063545B:00000000:6C11001BA64BDAF0",
+            "--lot-clear-noon",
+        ])
+        .unwrap();
+        assert!(visual_lot.lot_clear_noon);
+
+        for nonvisual in [
+            "--trace-route",
+            "--trace-needs",
+            "--verify-character",
+            "--trace-household",
+            "--trace-social",
+        ] {
+            let result = Args::try_parse_from([
+                "viewer",
+                "--lot",
+                "demo:courtyard",
+                "--lot-clear-noon",
+                nonvisual,
+            ]);
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::ArgumentConflict));
+        }
+    }
 }

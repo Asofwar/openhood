@@ -134,6 +134,7 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
+    world_source: Option<PathBuf>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
@@ -163,6 +164,7 @@ pub fn open_lot(
     let mut issues = Vec::new();
     let mut mounts = Vec::new();
     let mut installed_parts = None;
+    let mut world_source = None;
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -172,6 +174,7 @@ pub fn open_lot(
             .rsplit_once('#')
             .context("expected world:<path>#<LDES key>")?;
         let world = Path::new(world);
+        world_source = Some(world.to_path_buf());
         let imported = installed::read_lot(world, key.parse()?)?;
         scene.replace(imported.spec)?;
         issues = imported.issues;
@@ -218,6 +221,7 @@ pub fn open_lot(
         preview,
     )?;
     lot.structure_issues.extend(issues);
+    lot.world_source = world_source;
     Ok(lot)
 }
 
@@ -489,6 +493,7 @@ fn prepare_open_lot(
         None
     };
     Ok(OpenLot {
+        world_source: None,
         title,
         levels,
         start,
@@ -510,6 +515,14 @@ fn prepare_open_lot(
 }
 
 impl OpenLot {
+    /// Computes the installed clear-noon sun direction in the lot coordinate frame.
+    pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
+        let world = self
+            .world_source
+            .as_deref()
+            .context("clear-noon lighting requires an installed world lot")?;
+        installed::clear_noon_direction(world, self.probe_yaw)
+    }
     /// Returns the prepared building and its camera-dependent visibility metadata.
     pub fn structures(&self) -> Option<&Structures> {
         self.structures.as_ref().map(|(structures, _)| structures)

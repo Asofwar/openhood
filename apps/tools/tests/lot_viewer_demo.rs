@@ -63,6 +63,11 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         (&device, &queue),
         &preview,
     )?;
+    let noon_direction = lot.clear_noon_direction()?;
+    let [x, y, z] = noon_direction;
+    assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
+    assert!((y - 0.946_189).abs() < 1e-5, "noon light Y: {y}");
+    assert!((z - 0.304_099).abs() < 1e-5, "noon light Z: {z}");
     let spec = lot.simulation_lot().unwrap();
     assert_eq!(spec.size, [20, 30]);
     assert_eq!(
@@ -269,7 +274,10 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let options = LotFrameOptions {
         view: BuildingView::Exterior,
         roofs: RoofVisibility::ExteriorOnly,
-        light: SceneLight::default(),
+        light: SceneLight {
+            toward_light: noon_direction,
+            ..SceneLight::default()
+        },
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {
@@ -440,6 +448,7 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
         (&device, &queue),
         &preview,
     )?;
+    assert!(lot.clear_noon_direction().is_err());
     let camera = lot.start.view(target.size)?;
     let mut options = LotFrameOptions {
         view: BuildingView::Exterior,

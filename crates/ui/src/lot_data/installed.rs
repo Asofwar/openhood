@@ -14,6 +14,7 @@ use oh_world::lot::{
 };
 
 mod attachments;
+mod daylight;
 pub(super) mod finishes;
 pub(super) mod lot_paint;
 pub(super) mod openings;
@@ -22,6 +23,33 @@ pub(super) mod roofs;
 mod rooms;
 pub(crate) mod vegetation;
 pub mod world_ground;
+
+pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3]> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|path| !path.is_empty())
+        .context("set OPENHOOD_GAME_DIR for the installed clear-noon light")?;
+    let root = Path::new(&root);
+    let expected = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let expected = expected
+        .canonicalize()
+        .with_context(|| format!("resolve {}", expected.display()))?;
+    let world = world
+        .canonicalize()
+        .with_context(|| format!("resolve {}", world.display()))?;
+    ensure!(
+        world == expected,
+        "clear-noon lighting is verified for the installed Sunset Valley world"
+    );
+    let package = Package::open(&world).with_context(|| format!("open {}", world.display()))?;
+    ensure!(
+        !package
+            .entries()
+            .iter()
+            .any(|entry| entry.tgi.type_id == 0x1f88_6ead),
+        "installed world embeds INI overrides for the base environment"
+    );
+    daylight::clear_noon(root, heading)
+}
 
 /// Parts of a residential lot that can be loaded without running game code.
 pub struct InstalledLot {

@@ -31,7 +31,12 @@ use demo::actions::{ACTOR, REST, WATER};
 use oh_ui::{lot_data::output::LotAudio, native::lot_camera_input};
 
 type OpenRequest = (u64, String);
-type OpenResult = (u64, Result<OpenLot>);
+type OpenResult = (u64, Result<OpenedLot>);
+
+struct OpenedLot {
+    lot: OpenLot,
+    clear_noon_direction: Option<[f32; 3]>,
+}
 
 #[derive(Default)]
 struct LatestOpen {
@@ -77,6 +82,7 @@ pub(super) struct LotApp {
     autonomy: bool,
     volume: f32,
     start_character: bool,
+    clear_noon: bool,
 }
 
 struct WalkDemo {
@@ -179,6 +185,7 @@ impl LotApp {
         locale: u8,
         cache_mib: usize,
         start_character: bool,
+        clear_noon: bool,
     ) -> Result<Self> {
         let gpu = cc
             .wgpu_render_state
@@ -206,7 +213,17 @@ impl LotApp {
                         budget,
                         (&device, &queue),
                         &worker_preview,
-                    );
+                    )
+                    .and_then(|lot| {
+                        let clear_noon_direction = clear_noon
+                            .then(|| lot.clear_noon_direction())
+                            .transpose()
+                            .context("Cannot use clear-noon lighting")?;
+                        Ok(OpenedLot {
+                            lot,
+                            clear_noon_direction,
+                        })
+                    });
                     if outgoing.send((id, result)).is_err() {
                         break;
                     }
@@ -238,6 +255,7 @@ impl LotApp {
             autonomy: false,
             volume: 0.65,
             start_character,
+            clear_noon,
         };
         app.request();
         Ok(app)
@@ -265,7 +283,10 @@ impl LotApp {
                 continue;
             }
             match result {
-                Ok(mut lot) => {
+                Ok(OpenedLot {
+                    mut lot,
+                    clear_noon_direction,
+                }) => {
                     self.walker = None;
                     self.autonomy = self.start_character && lot.is_demo;
                     self.open_error = None;
@@ -285,6 +306,8 @@ impl LotApp {
                     self.loaded = Some(lot);
                     self.frame_status = LotFrameStatus::default();
                     self.options.view = BuildingView::Exterior;
+                    self.options.light.toward_light =
+                        clear_noon_direction.unwrap_or_else(|| SceneLight::default().toward_light);
                     self.render_error = None;
                 }
                 Err(error) => self.open_error = Some(format!("{error:#}")),
@@ -308,7 +331,7 @@ impl LotApp {
             if ui.button("Open").clicked() || enter {
                 self.request();
             }
-            if ui.button("Open demo").clicked() {
+            if !self.clear_noon && ui.button("Open demo").clicked() {
                 self.source = demo::PRESET.into();
                 self.request();
             }
@@ -346,6 +369,9 @@ impl LotApp {
                     }
                 });
             ui.checkbox(&mut self.options.light.shadows, "Shadows");
+            if self.clear_noon {
+                ui.label("Sun: clear noon");
+            }
             if lot.is_demo {
                 self.walk_controls(ui);
             }
