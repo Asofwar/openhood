@@ -12,7 +12,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, StaticBatch,
-        TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, WorldTerrainChunk,
+        TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldTerrainChunk,
         WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
@@ -175,6 +175,7 @@ pub struct LotFrameStatus {
     pub batches: usize,
     pub over_budget: usize,
     pub pending_resources: usize,
+    /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
     pub used_exterior_probe: bool,
@@ -1032,15 +1033,53 @@ impl OpenLot {
                 exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
             }
         });
-        let frame = self.objects.update_levels(&self.assets, camera, selected);
+        let shadow_frustum =
+            world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
+        let (casters, frame) = self.objects.update_with_terrain_shadow(
+            &self.assets,
+            camera,
+            shadow_frustum.as_ref(),
+            selected,
+            Instant::now(),
+        );
+        let shadow_redraw = casters.as_ref().and_then(|casters| {
+            let loading = casters
+                .objects
+                .values()
+                .any(|status| matches!(status, ObjectStatus::Loading));
+            casters
+                .next_animation_frame()
+                .into_iter()
+                .chain(loading.then_some(Duration::from_millis(32)))
+                .min()
+        });
         let has_reflection_probe =
             captured_probe.is_some() || self.object_gpu.has_reflection_probe();
-        let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-        let timing = renderer.draw_with_terrain_shadow(
+        let (prepared, prepared_casters) =
+            self.object_gpu
+                .prepare_with_terrain_shadow(gpu, preview, &frame, casters.as_ref())?;
+        let terrain_shadow = world_shadow
+            .zip(prepared_casters)
+            .map(|(shadow, casters)| {
+                // Submit before uploading the main camera's instances into the shared buffers.
+                renderer.prepare_terrain_shadow(
+                    gpu,
+                    preview,
+                    shadow,
+                    &SceneBatches {
+                        surfaces: &surfaces,
+                        objects: Some(casters.scene_instances()),
+                    },
+                    options.light.timestamps,
+                )
+            })
+            .transpose()?;
+        let used_world_terrain_shadow = terrain_shadow.is_some();
+        let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
             target,
-            (camera, self.probe_yaw, captured_probe, world_shadow),
+            (camera, self.probe_yaw, captured_probe, terrain_shadow),
             &SceneBatches {
                 surfaces: &surfaces,
                 objects: Some(prepared.scene_instances()),
@@ -1049,7 +1088,7 @@ impl OpenLot {
         )?;
         let mut status = LotFrameStatus {
             world_terrain_near_chunks,
-            used_world_terrain_shadow: world_shadow.is_some(),
+            used_world_terrain_shadow,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
             authored_diffuse: frame
@@ -1065,6 +1104,7 @@ impl OpenLot {
                 .next_animation_frame()
                 .into_iter()
                 .chain(probe_redraw)
+                .chain(shadow_redraw)
                 .min(),
             used_exterior_probe: captured_probe.is_some(),
             issues: self.structure_issues.clone(),

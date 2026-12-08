@@ -7,10 +7,11 @@ use std::{
 use anyhow::{ensure, Result};
 use oh_render::preview::{
     wgpu, CameraView, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-    PreviewRenderer, RenderTarget, SceneInstances,
+    PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
-use super::{BatchKey, ObjectFrame, ObjectGroup, TextureFrame};
+use super::{BatchKey, ObjectFrame, TextureFrame};
+use crate::viewer_data::ColorLod;
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct LotObjectGpu {
     capacity: usize,
     buffer: InstanceBuffer,
     transforms: Vec<Instance>,
+    shadow_transforms: Vec<Instance>,
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
     images: BTreeMap<TextureFrame, (GpuImage, u64)>,
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
@@ -55,6 +57,76 @@ impl PreparedObjectDraw<'_> {
     }
 }
 
+#[derive(Default)]
+struct DrawPlan {
+    batches: BTreeMap<BatchKey, Range<u32>>,
+    stats: ObjectDrawStats,
+}
+
+struct CachePlan<'a> {
+    meshes: BTreeMap<BatchKey, &'a ColorLod>,
+    images: BTreeMap<TextureFrame, &'a PreparedTexture>,
+    bytes: u64,
+}
+
+impl<'a> CachePlan<'a> {
+    fn draw(
+        &mut self,
+        frame: &'a ObjectFrame,
+        (capacity, budget): (usize, u64),
+        transforms: &mut Vec<Instance>,
+    ) -> DrawPlan {
+        let mut plan = DrawPlan::default();
+        for group in &frame.groups {
+            let count = group.instances.len().min(capacity - transforms.len());
+            if count == 0 {
+                plan.stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            let model = &frame.models[&group.key];
+            let lod = &model.lods[group.lod_index];
+            let key = group.batch_key(model);
+            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
+            let mesh_bytes = if self.meshes.contains_key(&key) {
+                0
+            } else {
+                lod.mesh.buffer_bytes() as u64
+            };
+            let images_bytes: u64 = image_keys
+                .iter()
+                .filter(|key| !self.images.contains_key(*key))
+                .map(|&key| frame.image(key).data.len() as u64)
+                .sum();
+            let bytes = self
+                .bytes
+                .saturating_add(mesh_bytes)
+                .saturating_add(images_bytes);
+            if bytes > budget {
+                plan.stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            self.bytes = bytes;
+            self.meshes.entry(key.clone()).or_insert(lod);
+            for image in image_keys {
+                self.images
+                    .entry(image)
+                    .or_insert_with(|| frame.image(image));
+            }
+            let start = transforms.len() as u32;
+            transforms.extend(
+                group
+                    .instances
+                    .iter()
+                    .take(count)
+                    .map(|instance| instance.transform),
+            );
+            plan.batches.insert(key, start..transforms.len() as u32);
+            plan.stats.omitted_by_budget += group.instances.len() - count;
+        }
+        plan
+    }
+}
+
 impl LotObjectGpu {
     /// Reserves instance space inside the given total GPU payload budget.
     pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
@@ -70,6 +142,7 @@ impl LotObjectGpu {
             capacity,
             buffer,
             transforms: Vec::new(),
+            shadow_transforms: Vec::new(),
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             reflection_probe: None,
@@ -133,64 +206,49 @@ impl LotObjectGpu {
         renderer: &PreviewRenderer,
         frame: &ObjectFrame,
     ) -> Result<PreparedObjectDraw<'_>> {
+        let (draw, _) = self.prepare_with_terrain_shadow(gpu, renderer, frame, None)?;
+        Ok(draw)
+    }
+
+    pub(in crate::lot_data) fn prepare_with_terrain_shadow(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        renderer: &PreviewRenderer,
+        frame: &ObjectFrame,
+        shadow: Option<&ObjectFrame>,
+    ) -> Result<(PreparedObjectDraw<'_>, Option<PreparedObjectDraw<'_>>)> {
         let (device, queue) = gpu;
         let transform_bytes = InstanceBuffer::allocation_bytes(self.capacity, false)?;
         let billboard_bytes =
             InstanceBuffer::allocation_bytes(self.capacity, true)? - transform_bytes;
-        let mut stats = ObjectDrawStats::default();
-        let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
-        let mut chosen_images = BTreeSet::new();
-        let mut planned_bytes = self.fixed_bytes() - self.buffer.bytes() + transform_bytes;
-        let mut new_bytes = 0;
+        let mut shared = CachePlan {
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            bytes: self.fixed_bytes() - self.buffer.bytes() + transform_bytes,
+        };
         self.transforms.clear();
-        for group in &frame.groups {
-            let count = group
-                .instances
-                .len()
-                .min(self.capacity - self.transforms.len());
-            if count == 0 {
-                stats.omitted_by_budget += group.instances.len();
-                continue;
-            }
-            let model = &frame.models[&group.key];
-            let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
-            let mesh_bytes = model.lods[group.lod_index].mesh.buffer_bytes() as u64;
-            let images_bytes = image_keys
-                .difference(&chosen_images)
-                .map(|&key| frame.image(key).data.len() as u64)
-                .sum::<u64>();
-            if planned_bytes + mesh_bytes + images_bytes > self.budget {
-                stats.omitted_by_budget += group.instances.len();
-                continue;
-            }
-            planned_bytes += mesh_bytes + images_bytes;
-            if !self.meshes.contains_key(&key) {
-                new_bytes += mesh_bytes;
-            }
-            new_bytes += image_keys
-                .difference(&chosen_images)
-                .filter(|key| !self.images.contains_key(key))
-                .map(|&key| frame.image(key).data.len() as u64)
-                .sum::<u64>();
-            chosen_images.extend(image_keys);
-            let start = self.transforms.len() as u32;
-            self.transforms.extend(
-                group
-                    .instances
-                    .iter()
-                    .take(count)
-                    .map(|instance| instance.transform),
-            );
-            plan.insert(key, (start..self.transforms.len() as u32, group));
-            stats.omitted_by_budget += group.instances.len() - count;
-        }
-        // An optional atlas stream cannot displace a drawable mesh or texture.
+        self.shadow_transforms.clear();
+        let limits = (self.capacity, self.budget);
+        let mut main = shared.draw(frame, limits, &mut self.transforms);
+        // Main-view atlas frames have priority over additional shadow casters.
         let has_billboards = self.buffer.supports_billboards();
-        let need_billboards = (has_billboards
+        let fits_billboards = |bytes: u64| {
+            billboard_bytes <= device.limits().max_buffer_size
+                && bytes.saturating_add(billboard_bytes) <= self.budget
+        };
+        let main_billboards = (has_billboards
             || self.transforms.iter().any(Instance::uses_billboard_frames))
-            && billboard_bytes <= device.limits().max_buffer_size
-            && planned_bytes.saturating_add(billboard_bytes) <= self.budget;
+            && fits_billboards(shared.bytes);
+        if main_billboards {
+            shared.bytes += billboard_bytes;
+        }
+        let shadow = shadow.map(|frame| shared.draw(frame, limits, &mut self.shadow_transforms));
+        let need_billboards = main_billboards
+            || (self
+                .shadow_transforms
+                .iter()
+                .any(Instance::uses_billboard_frames)
+                && fits_billboards(shared.bytes));
         if !need_billboards {
             self.buffer.disable_billboards();
         }
@@ -199,33 +257,44 @@ impl LotObjectGpu {
         } else {
             0
         };
+        let new_mesh_bytes: u64 = shared
+            .meshes
+            .iter()
+            .filter(|(key, _)| !self.meshes.contains_key(*key))
+            .map(|(_, lod)| lod.mesh.buffer_bytes() as u64)
+            .sum();
+        let new_image_bytes: u64 = shared
+            .images
+            .iter()
+            .filter(|(key, _)| !self.images.contains_key(*key))
+            .map(|(_, image)| image.data.len() as u64)
+            .sum();
         if self
             .resident_bytes()
-            .saturating_add(new_bytes)
+            .saturating_add(new_mesh_bytes)
+            .saturating_add(new_image_bytes)
             .saturating_add(new_buffer_bytes)
             > self.budget
         {
-            self.meshes.retain(|key, _| plan.contains_key(key));
-            self.images.retain(|key, _| chosen_images.contains(key));
+            self.meshes.retain(|key, _| shared.meshes.contains_key(key));
+            self.images.retain(|key, _| shared.images.contains_key(key));
         }
         if new_buffer_bytes > 0 {
             self.buffer.enable_billboards(device)?;
         }
-        for key in chosen_images {
+        for (key, data) in shared.images {
             self.images.entry(key).or_insert_with(|| {
-                let data = frame.image(key);
-                stats.texture_uploads += 1;
+                main.stats.texture_uploads += 1;
                 (
                     renderer.upload_image(device, queue, data),
                     data.data.len() as u64,
                 )
             });
         }
-        for (key, (_, group)) in &plan {
-            if self.meshes.contains_key(key) {
+        for (key, lod) in shared.meshes {
+            if self.meshes.contains_key(&key) {
                 continue;
             }
-            let lod = &frame.models[&group.key].lods[group.lod_index];
             let mut slots = Vec::new();
             let mut indices = BTreeMap::new();
             let assignments: Vec<_> = key
@@ -251,25 +320,37 @@ impl LotObjectGpu {
                 )?;
             }
             self.meshes
-                .insert(key.clone(), (mesh, lod.mesh.buffer_bytes() as u64));
-            stats.mesh_uploads += 1;
+                .insert(key, (mesh, lod.mesh.buffer_bytes() as u64));
+            main.stats.mesh_uploads += 1;
         }
-        let batches: Vec<_> = plan
+        Ok((
+            self.finish_draw(main, &self.transforms),
+            shadow.map(|plan| self.finish_draw(plan, &self.shadow_transforms)),
+        ))
+    }
+
+    fn finish_draw<'a>(
+        &'a self,
+        plan: DrawPlan,
+        transforms: &'a [Instance],
+    ) -> PreparedObjectDraw<'a> {
+        let DrawPlan { batches, mut stats } = plan;
+        let batches: Vec<_> = batches
             .into_iter()
-            .map(|(key, (instances, _))| InstanceBatch {
+            .map(|(key, instances)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
             })
             .collect();
-        stats.instances = self.transforms.len();
+        stats.instances = transforms.len();
         stats.batches = batches.len();
         stats.resident_bytes = self.resident_bytes();
-        Ok(PreparedObjectDraw {
+        PreparedObjectDraw {
             buffer: &self.buffer,
-            transforms: &self.transforms,
+            transforms,
             batches,
             stats,
-        })
+        }
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -285,5 +366,80 @@ impl LotObjectGpu {
                 .reflection_probe
                 .as_ref()
                 .map_or(0, |(_, bytes)| *bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use oh_assets::AssetServer;
+    use oh_vfs::Vfs;
+
+    use super::*;
+    use crate::{
+        lot_data::{demo, objects::LotObjects},
+        viewer_data::TextureOptions,
+    };
+
+    #[test]
+    fn camera_budget_reuses_shared_casters_and_skips_additional_meshes() -> Result<()> {
+        let assets = demo::open_assets(
+            Vfs::new(Vec::new())?,
+            1,
+            8 * 1024 * 1024,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 64,
+            },
+        )?;
+        let camera = CameraView::look_at([5., 3., 12.], [5., 3., 5.], 1., [0.1, 40.])?;
+        let load_frame = |model| -> Result<ObjectFrame> {
+            let mut lot = demo::courtyard();
+            lot.objects
+                .retain(|object| object.model.0.instance == model);
+            lot.objects.truncate(1);
+            lot.objects[0].position = [5., 0., 5.];
+            wait_for_draw(&assets, LotObjects::new(&lot, 32.)?, &camera)
+        };
+        let main_frame = load_frame(1)?;
+        let extra_caster = load_frame(2)?;
+        let mut cache = CachePlan {
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            bytes: 0,
+        };
+        let mut camera_transforms = Vec::new();
+        let main = cache.draw(&main_frame, (1, u64::MAX), &mut camera_transforms);
+        let budget = cache.bytes;
+        let mut caster_transforms = Vec::new();
+        let shared = cache.draw(&main_frame, (1, budget), &mut caster_transforms);
+        assert_eq!(shared.stats.omitted_by_budget, 0);
+        assert_eq!(caster_transforms.len(), 1);
+        caster_transforms.clear();
+        let shadow = cache.draw(&extra_caster, (1, budget), &mut caster_transforms);
+        assert_eq!(shadow.stats.omitted_by_budget, 1);
+        assert!(caster_transforms.is_empty());
+        assert_eq!(camera_transforms.len(), 1);
+        assert_eq!(main.stats.omitted_by_budget, 0);
+        assert_eq!(cache.meshes.len(), 1);
+        Ok(())
+    }
+
+    fn wait_for_draw(
+        assets: &AssetServer,
+        mut objects: LotObjects,
+        camera: &CameraView,
+    ) -> Result<ObjectFrame> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = objects.update(assets, camera);
+            if !frame.groups.is_empty() {
+                return Ok(frame);
+            }
+            ensure!(Instant::now() < deadline, "demo object did not load");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

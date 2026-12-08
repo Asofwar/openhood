@@ -36,6 +36,7 @@ pub(super) struct Resources {
     pub color: MaterialPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
+    pub terrain_depth: MaterialPipelines,
     pub shadow_views: [ShadowView; CASCADES],
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
@@ -104,7 +105,7 @@ impl Resources {
             &color_layout,
             &shader,
             "shaded_scene",
-            false,
+            None,
             Some((&terrain_layout, "shaded_terrain_scene")),
         );
         let probe_color = scene_pipelines(
@@ -112,14 +113,38 @@ impl Resources {
             &color_layout,
             &shader,
             "shaded_probe",
-            false,
+            None,
             Some((&terrain_layout, "shaded_terrain_probe")),
         );
-        let depth = scene_pipelines(device, &depth_layout, &shader, "shadow_caster", true, None);
+        let depth = scene_pipelines(
+            device,
+            &depth_layout,
+            &shader,
+            "shadow_caster",
+            Some(DepthBiasState {
+                constant: 2,
+                slope_scale: 2.,
+                clamp: 0.,
+            }),
+            None,
+        );
+        let terrain_depth = scene_pipelines(
+            device,
+            &depth_layout,
+            &shader,
+            "shadow_caster",
+            Some(DepthBiasState {
+                constant: 0,
+                slope_scale: 1.,
+                clamp: 0.,
+            }),
+            None,
+        );
         Self {
             color,
             probe_color,
             depth,
+            terrain_depth,
             shadow_views,
             lighting_buffer,
             lighting,
@@ -284,7 +309,7 @@ fn scene_pipelines(
     layout: &PipelineLayout,
     shader: &ShaderModule,
     entry: &str,
-    depth_only: bool,
+    shadow_bias: Option<DepthBiasState>,
     terrain: Option<(&PipelineLayout, &str)>,
 ) -> MaterialPipelines {
     MaterialPipelines {
@@ -293,7 +318,7 @@ fn scene_pipelines(
             layout,
             shader,
             (entry, vertex_entry(false)),
-            depth_only,
+            shadow_bias,
             false,
         ),
         billboards: scene_pipeline(
@@ -301,7 +326,7 @@ fn scene_pipelines(
             layout,
             shader,
             (entry, vertex_entry(true)),
-            depth_only,
+            shadow_bias,
             true,
         ),
         terrain: terrain.map(|(layout, entry)| {
@@ -310,7 +335,7 @@ fn scene_pipelines(
                 layout,
                 shader,
                 (entry, "terrain_vertex"),
-                false,
+                None,
                 false,
             )
         }),
@@ -322,20 +347,12 @@ fn scene_pipeline(
     layout: &PipelineLayout,
     shader: &ShaderModule,
     (entry, vertex): (&str, &str),
-    depth_only: bool,
+    shadow_bias: Option<DepthBiasState>,
     billboards: bool,
 ) -> RenderPipeline {
     let color = [Some(COLOR.into())];
-    let (format, targets, bias) = if depth_only {
-        (
-            SHADOW_FORMAT,
-            &[][..],
-            DepthBiasState {
-                constant: 2,
-                slope_scale: 2.,
-                clamp: 0.,
-            },
-        )
+    let (format, targets, bias) = if let Some(bias) = shadow_bias {
+        (SHADOW_FORMAT, &[][..], bias)
     } else {
         (DEPTH, &color[..], DepthBiasState::default())
     };

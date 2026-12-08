@@ -2,9 +2,10 @@ mod support;
 
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, PixelLayout, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch, TerrainPaintLayer,
-        TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        wgpu, CameraView, CascadeSettings, Instance, InstanceBatch, InstanceBuffer, PixelLayout,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+        SceneRenderer, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
+        WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -664,6 +665,139 @@ fn far_world_light_map_alpha_takes_over_at_the_terrain_shadow_edge() -> anyhow::
         "expected full, partial and baked-only visibility, got {interior:?}, {transition:?}, {exterior:?}"
     );
     for pixel in [interior, transition, exterior] {
+        assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        ..Default::default()
+    }))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            max_distance: 0.05,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let images = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let receiver = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let mut receiver = preview.upload(&device, &receiver, &images, &[Some(0)])?;
+    let world = WorldTerrainPaint {
+        origin: [64.0, 64.0],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &[vec![solid_texture(2, [192, 192, 192, 255])]],
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    let light_maps = WorldTerrainLightMaps {
+        radius: 16.0,
+        colors: &[vec![solid_texture(2, [0, 0, 0, 255])]],
+        origins: &[[0, 0]],
+    };
+    preview.set_world_terrain_sources(
+        gpu,
+        &mut receiver,
+        &[],
+        [0; 2],
+        (&world, None, Some(&light_maps)),
+        4096,
+    )?;
+
+    let caster = TerrainGrid::new([1; 2], 4.0, &[0.0; 4])?.mesh(1)?;
+    let caster = preview.upload(&device, &caster, &images, &[Some(0)])?;
+    let instances = InstanceBuffer::new(&device, 1)?;
+    let batches = [InstanceBatch {
+        mesh: &caster,
+        instances: 0..1,
+    }];
+    let color_scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &receiver,
+            parts: None,
+        }],
+        objects: Some(SceneInstances {
+            buffer: &instances,
+            transforms: &[Instance::new([100.0, 2.0, 2.0], 1., 0.)],
+            batches: &batches,
+        }),
+    };
+    // The color pass overwrites the same GPU instance slot with an offscreen transform.
+    let depth_scene = SceneBatches {
+        surfaces: &[],
+        objects: Some(SceneInstances {
+            buffer: &instances,
+            transforms: &[Instance::new([2.0, 2.0, 2.0], 1., 0.)],
+            batches: &batches,
+        }),
+    };
+    let frame = TerrainShadowFrame {
+        projection: [
+            [0.0625, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.0625, 0.0],
+            [0.0, 0.0625, 0.0, 0.0],
+            [-0.25, -0.25, 0.5, 1.0],
+        ],
+        resolution: 1024,
+    };
+    let camera = CameraView::look_at([4.0, 12.0, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: true,
+        timestamps,
+    };
+    let render = |casters: &SceneBatches<'_>| -> anyhow::Result<[[u8; 4]; 2]> {
+        let shadow = renderer.prepare_terrain_shadow(gpu, &preview, frame, casters, timestamps)?;
+        let timing = renderer.draw_with_prepared_terrain_shadow(
+            gpu,
+            &preview,
+            &target,
+            (&camera, 0., None, Some(shadow)),
+            &color_scene,
+            light,
+        )?;
+        assert_eq!(timing.is_some(), timestamps);
+        if let Some(timing) = timing {
+            let times = timing.read(&device)?;
+            assert_eq!(times.shadow_passes_ns.len(), 1);
+            assert!(times.shadow_passes_ns[0].is_finite() && times.color_pass_ns.is_finite());
+        }
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        // Sample the center and a point outside the caster but inside the receiver.
+        Ok([pixels[48 * 97 + 48], pixels[48 * 97 + 16]])
+    };
+
+    let [shadowed, lit_edge] = render(&depth_scene)?;
+    let [lit_center, cleared_edge] = render(&SceneBatches::default())?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("prepared terrain shadow GPU validation: {error}");
+    }
+    assert!(
+        lit_center[0] > 160 && lit_center[0] > shadowed[0].saturating_add(32),
+        "expected the depth-only caster to darken the center, got {shadowed:?} and {lit_center:?}"
+    );
+    assert_eq!(lit_edge, cleared_edge, "the caster must leave the edge lit");
+    assert_eq!(lit_center, cleared_edge, "the empty depth map must be lit");
+    for pixel in [shadowed, lit_center] {
         assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);
     }
     Ok(())

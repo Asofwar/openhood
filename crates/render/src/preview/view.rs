@@ -3,6 +3,49 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
 
+/// Six world-space clipping planes for a WGPU view-projection matrix.
+pub struct ViewFrustum {
+    planes: [Vec4; 6],
+}
+
+impl ViewFrustum {
+    /// Extracts normalized planes from a column-major zero-to-one clip matrix.
+    pub fn from_projection(projection: [[f32; 4]; 4]) -> Option<Self> {
+        let matrix = Mat4::from_cols_array_2d(&projection);
+        let determinant = matrix.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let rows = matrix.transpose();
+        let [x, y, z, w] = [rows.x_axis, rows.y_axis, rows.z_axis, rows.w_axis];
+        let mut planes = [w + x, w - x, w + y, w - y, z, w - z];
+        for plane in &mut planes {
+            *plane /= plane.truncate().length();
+            if !plane.is_finite() {
+                return None;
+            }
+        }
+        Some(Self { planes })
+    }
+
+    /// Tests a world-space axis-aligned box, given its minimum and maximum corners.
+    pub fn aabb_visible(&self, [min, max]: [[f32; 3]; 2]) -> bool {
+        let min = Vec3::from_array(min);
+        let max = Vec3::from_array(max);
+        self.planes.iter().all(|plane| {
+            let toward_inside = plane.truncate().cmpge(Vec3::ZERO);
+            let positive_vertex = Vec3::select(toward_inside, max, min);
+            plane.dot(positive_vertex.extend(1.0)) >= 0.0
+        })
+    }
+
+    /// Tests a world-space bounding sphere against the six clipping planes.
+    pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
+        let point = Vec3::from_array(center).extend(1.);
+        self.planes.iter().all(|plane| plane.dot(point) >= -radius)
+    }
+}
+
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
@@ -11,7 +54,7 @@ pub struct CameraView {
     pub(super) direction: Vec3,
     pub(super) aspect: f32,
     pub(super) depths: [f32; 2],
-    planes: [Vec4; 6],
+    frustum: Option<ViewFrustum>,
 }
 
 impl CameraView {
@@ -80,18 +123,15 @@ impl CameraView {
         depths: [f32; 2],
         matrix: Mat4,
     ) -> Self {
-        let rows = matrix.transpose();
-        let [x, y, z, w] = [rows.x_axis, rows.y_axis, rows.z_axis, rows.w_axis];
-        let planes =
-            [w + x, w - x, w + y, w - y, z, w - z].map(|plane| plane / plane.truncate().length());
+        let matrix = matrix.to_cols_array_2d();
         Self {
             eye: eye.to_array(),
             target: target.to_array(),
-            matrix: matrix.to_cols_array_2d(),
+            matrix,
             direction,
             aspect,
             depths,
-            planes,
+            frustum: ViewFrustum::from_projection(matrix),
         }
     }
 
@@ -111,20 +151,17 @@ impl CameraView {
     }
 
     /// Tests a world-space axis-aligned box, given its minimum and maximum corners.
-    pub fn aabb_visible(&self, [min, max]: [[f32; 3]; 2]) -> bool {
-        let min = Vec3::from_array(min);
-        let max = Vec3::from_array(max);
-        self.planes.iter().all(|plane| {
-            let toward_inside = plane.truncate().cmpge(Vec3::ZERO);
-            let positive_vertex = Vec3::select(toward_inside, max, min);
-            plane.dot(positive_vertex.extend(1.0)) >= 0.0
-        })
+    pub fn aabb_visible(&self, bounds: [[f32; 3]; 2]) -> bool {
+        self.frustum
+            .as_ref()
+            .is_some_and(|frustum| frustum.aabb_visible(bounds))
     }
 
     /// Tests a world-space bounding sphere against the six view planes.
     pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
-        let point = Vec3::from_array(center).extend(1.);
-        self.planes.iter().all(|plane| plane.dot(point) >= -radius)
+        self.frustum
+            .as_ref()
+            .is_some_and(|frustum| frustum.sphere_visible(center, radius))
     }
 }
 
@@ -246,6 +283,27 @@ mod tests {
         let radius = ((max - min) * 0.5).length();
         assert!(camera.sphere_visible(center.to_array(), radius));
         assert!(!camera.aabb_visible(bounds));
+        Ok(())
+    }
+
+    #[test]
+    fn orthographic_frustum_checks_wgpu_near_plane_and_off_camera_casters() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        let light_view =
+            Mat4::look_at_rh(Vec3::new(8.0, 0.0, 0.0), Vec3::X * 8.0 - Vec3::Z, Vec3::Y);
+        let projection = Mat4::orthographic_rh(-2.0, 2.0, -2.0, 2.0, 1.0, 20.0) * light_view;
+        let shadow = ViewFrustum::from_projection(projection.to_cols_array_2d()).unwrap();
+        let caster = [[7.5, -0.5, -5.0], [8.5, 0.5, -4.0]];
+
+        assert!(!camera.aabb_visible(caster));
+        assert!(shadow.aabb_visible(caster));
+        assert!(shadow.sphere_visible([10.125, 0.0, -5.0], 0.25));
+        assert!(!shadow.sphere_visible([10.125, 0.0, -5.0], 0.0625));
+        assert!(!shadow.aabb_visible([[7.0, -0.5, -0.875], [9.0, 0.5, -0.5]]));
+        assert!(shadow.aabb_visible([[7.0, -0.5, -1.25], [9.0, 0.5, -0.75]]));
+        assert!(!shadow.sphere_visible([8.0, 0.0, -21.0], 0.25));
+        assert!(ViewFrustum::from_projection([[0.0; 4]; 4]).is_none());
+        assert!(ViewFrustum::from_projection([[f32::NAN; 4]; 4]).is_none());
         Ok(())
     }
 }

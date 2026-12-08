@@ -58,8 +58,9 @@ fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
     let blend = clamp(8.0 * max(edge.x, edge.y) - 3.0, 0.0, 1.0);
     var dynamic_visibility = 1.0;
     if all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) && clip.z >= 0.0 && clip.z <= 1.0 {
+        // Move the constant normalized caster bias to the comparison.
         dynamic_visibility = textureSampleCompareLevel(
-            terrain_shadow_map, terrain_shadow_sampler, uv, clip.z,
+            terrain_shadow_map, terrain_shadow_sampler, uv, clip.z - 1.0e-5,
         );
     }
     return min(mix(dynamic_visibility, 1.0, blend), 1.0 + blend * baked_delta);

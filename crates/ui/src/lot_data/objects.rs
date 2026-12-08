@@ -12,7 +12,7 @@ use oh_assets::{
 };
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
-use oh_render::preview::{CameraView, Instance, PreparedTexture};
+use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 
@@ -187,6 +187,13 @@ impl CullVolume {
         match *self {
             Self::Sphere(center, radius) => view.sphere_visible(center, radius),
             Self::Bounds(bounds) => view.aabb_visible(bounds),
+        }
+    }
+
+    fn visible_in(&self, frustum: &ViewFrustum) -> bool {
+        match *self {
+            Self::Sphere(center, radius) => frustum.sphere_visible(center, radius),
+            Self::Bounds(bounds) => frustum.aabb_visible(bounds),
         }
     }
 }
@@ -397,16 +404,47 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
+        self.update_with_terrain_shadow(server, view, None, levels, now)
+            .1
+    }
+
+    /// Updates light-visible and main-visible batches with one image request lifetime.
+    pub(super) fn update_with_terrain_shadow(
+        &mut self,
+        server: &AssetServer,
+        view: &CameraView,
+        frustum: Option<&ViewFrustum>,
+        levels: Option<&[u32]>,
+        now: Instant,
+    ) -> (Option<ObjectFrame>, ObjectFrame) {
+        let eye = Vec3::from_array(view.eye());
         let direction =
             Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
-        self.update_visible(
+        let shadow = frustum.map(|frustum| {
+            self.update_visible(
+                server,
+                eye,
+                Some(direction.to_array()),
+                levels,
+                now,
+                |volume| volume.visible_in(frustum),
+            )
+        });
+        let (frame, main_images) = self.update_visible(
             server,
-            Vec3::from_array(view.eye()),
+            eye,
             Some(direction.to_array()),
             levels,
             now,
             |volume| volume.visible(view),
-        )
+        );
+        self.images.retain(|key, _| {
+            main_images.contains(key)
+                || shadow
+                    .as_ref()
+                    .is_some_and(|(_, images)| images.contains(key))
+        });
+        (shadow.map(|(frame, _)| frame), frame)
     }
 
     /// Groups all authored levels visible from the six faces of a shared probe origin.
@@ -415,14 +453,16 @@ impl LotObjects {
         server: &AssetServer,
         views: &[CameraView; 6],
     ) -> ObjectFrame {
-        self.update_visible(
+        let (frame, active_images) = self.update_visible(
             server,
             Vec3::from_array(views[0].eye()),
             None,
             None,
             Instant::now(),
             |volume| views.iter().any(|view| volume.visible(view)),
-        )
+        );
+        self.images.retain(|key, _| active_images.contains(key));
+        frame
     }
 
     fn update_visible(
@@ -433,7 +473,7 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
         visible: impl Fn(CullVolume) -> bool,
-    ) -> ObjectFrame {
+    ) -> (ObjectFrame, BTreeSet<Tgi>) {
         let mut frame = ObjectFrame {
             groups: Vec::new(),
             objects: BTreeMap::new(),
@@ -596,8 +636,7 @@ impl LotObjects {
         frame
             .groups
             .sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        self.images.retain(|key, _| active_images.contains(key));
-        frame
+        (frame, active_images)
     }
 
     fn accept_group(

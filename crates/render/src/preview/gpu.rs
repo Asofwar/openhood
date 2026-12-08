@@ -16,8 +16,8 @@ mod skinning;
 mod terrain_paint;
 mod world_terrain;
 pub use scene::{
-    PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
-    SceneTimes, StaticBatch, TerrainShadowFrame,
+    PendingSceneTiming, PreparedTerrainShadow, SceneBatches, SceneInstances, SceneLight,
+    SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;

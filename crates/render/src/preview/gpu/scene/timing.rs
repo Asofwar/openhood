@@ -10,13 +10,43 @@ pub struct SceneTimes {
 
 /// Timestamp readback submitted with a scene frame.
 pub struct PendingSceneTiming {
+    frame: TimestampReadback,
+    terrain_shadow: Option<TimestampReadback>,
+}
+
+pub(super) struct TimestampReadback {
     buffer: Buffer,
     period: f64,
 }
 
 impl PendingSceneTiming {
+    pub(super) fn new(frame: TimestampReadback, terrain_shadow: Option<TimestampReadback>) -> Self {
+        Self {
+            frame,
+            terrain_shadow,
+        }
+    }
+
     /// Waits for this measurement and reads the individual pass durations.
     pub fn read(self, device: &Device) -> Result<SceneTimes> {
+        let mut times = self.frame.read(device)?;
+        let color_pass_ns = times.pop().context("missing camera pass timing")?;
+        if let Some(shadow) = self.terrain_shadow {
+            let time = shadow
+                .read(device)?
+                .pop()
+                .context("missing terrain shadow pass timing")?;
+            times.push(time);
+        }
+        Ok(SceneTimes {
+            shadow_passes_ns: times,
+            color_pass_ns,
+        })
+    }
+}
+
+impl TimestampReadback {
+    fn read(self, device: &Device) -> Result<Vec<f64>> {
         let (send, receive) = std::sync::mpsc::channel();
         let slice = self.buffer.slice(..);
         slice.map_async(MapMode::Read, move |result| {
@@ -26,7 +56,7 @@ impl PendingSceneTiming {
         receive.recv_timeout(std::time::Duration::from_secs(5))??;
         let mapped = slice.get_mapped_range()?;
         let (pairs, _) = mapped.as_chunks::<16>();
-        let mut times: Vec<_> = pairs
+        Ok(pairs
             .iter()
             .map(|bytes| {
                 let (values, _) = bytes.as_chunks::<8>();
@@ -34,12 +64,7 @@ impl PendingSceneTiming {
                 let end = u64::from_le_bytes(values[1]);
                 end.wrapping_sub(start) as f64 * self.period
             })
-            .collect();
-        let color_pass_ns = times.pop().context("missing camera pass timing")?;
-        Ok(SceneTimes {
-            shadow_passes_ns: times,
-            color_pass_ns,
-        })
+            .collect())
     }
 }
 
@@ -73,7 +98,7 @@ impl FrameQueries {
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-    ) -> PendingSceneTiming {
+    ) -> TimestampReadback {
         let size = u64::from(self.count) * 8;
         let resolved = device.create_buffer(&BufferDescriptor {
             label: Some("Lot timestamps resolved"),
@@ -89,7 +114,7 @@ impl FrameQueries {
         });
         encoder.resolve_query_set(&self.queries, 0..self.count, &resolved, 0);
         encoder.copy_buffer_to_buffer(&resolved, 0, &buffer, 0, size);
-        PendingSceneTiming {
+        TimestampReadback {
             buffer,
             period: f64::from(queue.get_timestamp_period()),
         }

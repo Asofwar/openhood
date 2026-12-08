@@ -9,13 +9,13 @@ mod view;
 
 pub use gpu::{
     GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer,
-    OrbitCamera, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
-    SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
-    TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainPaint,
+    OrbitCamera, PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
+    SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning,
+    SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
+    WorldTerrainLightMaps, WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
-pub use view::{CameraView, Instance};
+pub use view::{CameraView, Instance, ViewFrustum};
 pub use wgpu;
 
 /// Interleaved position, surface normal and UV.
