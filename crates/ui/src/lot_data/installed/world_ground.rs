@@ -338,7 +338,7 @@ fn read_detail(vfs: &Vfs) -> Result<f32> {
     Ok(2. * 128. / 255.)
 }
 
-fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec4 {
+pub(super) fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec4 {
     let axis = |t: f32, size: u32| {
         let p = t.rem_euclid(1.) * size as f32 - 0.5;
         let low = p.floor();
@@ -361,7 +361,7 @@ fn sample_diffuse(image: &PreparedTexture, uv: Vec2, linear: &[f32; 256]) -> Vec
         .lerp(at(x0, z1).lerp(at(x1, z1), x), z)
 }
 
-fn srgb_to_linear(byte: u8) -> f32 {
+pub(super) fn srgb_to_linear(byte: u8) -> f32 {
     let s = f32::from(byte) / 255.;
     if s <= 0.04045 {
         s / 12.92
@@ -464,7 +464,7 @@ fn baked_color_key(chunk_x: u32, chunk_z: u32) -> Tgi {
     }
 }
 
-fn linear_to_srgb(linear: f32) -> u8 {
+pub(super) fn linear_to_srgb(linear: f32) -> u8 {
     let srgb = if linear <= 0.0031308 {
         linear * 12.92
     } else {

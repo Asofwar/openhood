@@ -56,7 +56,7 @@ impl TerrainPreview<'_> {
         )
     }
 
-    pub(crate) fn paint_on(
+    fn paint_on(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -64,15 +64,7 @@ impl TerrainPreview<'_> {
         output_size: [u32; 2],
         base: &PreparedTexture,
     ) -> Result<ComposedTexture> {
-        let layers: Vec<_> = self
-            .layers
-            .iter()
-            .map(|&(id, size, coverage)| PaintLayer {
-                image: &self.images[&id],
-                coverage,
-                size,
-            })
-            .collect();
+        let layers = self.paint_layers();
         terrain::paint(
             device,
             queue,
@@ -83,6 +75,17 @@ impl TerrainPreview<'_> {
                 layers: &layers,
             },
         )
+    }
+
+    fn paint_layers(&self) -> Vec<PaintLayer<'_>> {
+        self.layers
+            .iter()
+            .map(|&(id, size, coverage)| PaintLayer {
+                image: &self.images[&id],
+                coverage,
+                size,
+            })
+            .collect()
     }
 }
 

@@ -15,6 +15,7 @@ use oh_world::lot::{
 
 mod attachments;
 pub(super) mod finishes;
+pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod roofs;
 pub(crate) mod vegetation;

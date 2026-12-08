@@ -9,6 +9,7 @@ use oh_render::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches,
         SceneLight, SceneRenderer, StaticBatch,
     },
+    terrain::{self, Paint},
 };
 use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
@@ -292,13 +293,17 @@ fn prepare_open_lot(
             object_appearance.recipes,
         )?
     };
-    let load_texture = |key| match finishes.recipes.get(&key) {
+    let load_texture = |key, options| match finishes.recipes.get(&key) {
         Some(recipe) => {
-            crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, textures)
+            crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
         }
-        None => objects::read_image(assets.vfs(), key, textures),
+        None => objects::read_image(assets.vfs(), key, options),
     };
-    let terrain = prepare_terrain(&lot, 16, load_texture)?;
+    let terrain_textures = TextureOptions {
+        bc: textures.bc && world_color.is_none(),
+        ..textures
+    };
+    let terrain = prepare_terrain(&lot, 16, |key| load_texture(key, terrain_textures))?;
     structure_issues.extend(
         terrain
             .texture_errors
@@ -307,7 +312,26 @@ fn prepare_open_lot(
     );
     let compositor = Compositor::new(device, budget);
     let painted = match &world_color {
-        Some(image) => terrain.paint_on(device, queue, &compositor, dimensions, image)?,
+        Some(image) => {
+            let composed = installed::lot_paint::compose(&terrain.paint_layers(), lot.size, image);
+            let base = match &composed {
+                Ok(base) => base,
+                Err(error) => {
+                    structure_issues.push(format!("Local lot paint: {error:#}"));
+                    image
+                }
+            };
+            terrain::paint(
+                device,
+                queue,
+                &compositor,
+                &Paint {
+                    output_size: dimensions,
+                    base,
+                    layers: &[],
+                },
+            )?
+        }
         None => terrain.paint(device, queue, &compositor, dimensions)?,
     };
     let image = preview.bind_terrain_color(device, painted);
@@ -320,7 +344,8 @@ fn prepare_open_lot(
     let structures =
         prepare_structures_with_details(&lot, &roof_walls, &finishes.walls, &finishes.floors)?
             .map(|structures| -> Result<_> {
-                let (mesh, issues) = structures.upload(device, queue, preview, load_texture)?;
+                let (mesh, issues) =
+                    structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
                 structure_issues.extend(
                     issues
                         .into_iter()
