@@ -20,6 +20,7 @@ pub(super) struct ShadowView {
 pub(super) struct MaterialPipelines {
     pub regular: RenderPipeline,
     pub billboards: RenderPipeline,
+    pub terrain: Option<RenderPipeline>,
 }
 
 pub(super) struct Resources {
@@ -157,14 +158,38 @@ impl Resources {
             ],
             immediate_size: 0,
         });
+        let terrain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Lot terrain color pipeline layout"),
+            bind_group_layouts: &[
+                Some(&view_layout),
+                Some(&preview.material_layout),
+                Some(&scene_layout),
+                Some(&preview.terrain_paint_layout),
+            ],
+            immediate_size: 0,
+        });
         let depth_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Lot shadow pipeline layout"),
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
-        let color = scene_pipelines(device, &color_layout, &shader, "shaded_scene", false);
-        let probe_color = scene_pipelines(device, &color_layout, &shader, "shaded_probe", false);
-        let depth = scene_pipelines(device, &depth_layout, &shader, "shadow_caster", true);
+        let color = scene_pipelines(
+            device,
+            &color_layout,
+            &shader,
+            "shaded_scene",
+            false,
+            Some((&terrain_layout, "shaded_terrain_scene")),
+        );
+        let probe_color = scene_pipelines(
+            device,
+            &color_layout,
+            &shader,
+            "shaded_probe",
+            false,
+            Some((&terrain_layout, "shaded_terrain_probe")),
+        );
+        let depth = scene_pipelines(device, &depth_layout, &shader, "shadow_caster", true, None);
         Self {
             color,
             probe_color,
@@ -191,10 +216,13 @@ fn scene_pipelines(
     shader: &ShaderModule,
     entry: &str,
     depth_only: bool,
+    terrain: Option<(&PipelineLayout, &str)>,
 ) -> MaterialPipelines {
     MaterialPipelines {
         regular: scene_pipeline(device, layout, shader, entry, depth_only, false),
         billboards: scene_pipeline(device, layout, shader, entry, depth_only, true),
+        terrain: terrain
+            .map(|(layout, entry)| scene_pipeline(device, layout, shader, entry, false, false)),
     }
 }
 

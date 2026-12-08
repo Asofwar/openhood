@@ -307,7 +307,24 @@ fn draw_batches(
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
+            let terrain = if let BatchPass::Material(pipelines) = batch_pass {
+                batch
+                    .mesh
+                    .terrain_paint
+                    .as_ref()
+                    .zip(pipelines.terrain.as_ref())
+                    .map(|(paint, pipeline)| (paint, pipeline, &pipelines.regular))
+            } else {
+                None
+            };
+            if let Some((paint, pipeline, _)) = terrain {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(3, &paint.binding, &[]);
+            }
             draw(pass, batch.mesh, batch.parts, 0..1);
+            if let Some((_, _, regular)) = terrain {
+                pass.set_pipeline(regular);
+            }
         }
     }
     if let Some(objects) = &scene.objects {

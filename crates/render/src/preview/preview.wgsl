@@ -79,7 +79,13 @@ fn sample_diffuse(input: VertexOutput) -> vec4<f32> {
 fn shade_oriented(
     input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32, handedness: f32,
 ) -> vec4<f32> {
-    let color = sample_diffuse(input);
+    return shade_material(input, sample_diffuse(input), front, light, visibility, handedness);
+}
+
+fn shade_material(
+    input: VertexOutput, color: vec4<f32>, front: bool, light: vec3<f32>,
+    visibility: f32, handedness: f32,
+) -> vec4<f32> {
     let face_normal = handedness * cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let visible_normal = select(-normal, normal, front);

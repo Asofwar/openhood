@@ -13,11 +13,13 @@ use crate::gpu_texture::{image, upload};
 
 mod scene;
 mod skinning;
+mod terrain_paint;
 pub use scene::{
     PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
     SceneTimes, StaticBatch,
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
+pub use terrain_paint::TerrainPaintLayer;
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -88,6 +90,7 @@ pub struct GpuMesh {
     part_images: Vec<Option<usize>>,
     draws: Vec<std::ops::Range<u32>>,
     mirrors: Option<MirrorParts>,
+    terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     center: Vec3,
     radius: f32,
 }
@@ -98,6 +101,11 @@ struct MirrorParts {
 }
 
 impl GpuMesh {
+    /// Returns whether scene draws use a live terrain paint material on this mesh.
+    pub fn has_terrain_paint(&self) -> bool {
+        self.terrain_paint.is_some()
+    }
+
     /// Marks authored mirror parts and attaches an optional shared reflection probe.
     ///
     /// The marked parts are omitted from solid color and shadow drawing when the probe
@@ -317,6 +325,7 @@ pub struct PreviewRenderer {
     view: BindGroup,
     view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
+    terrain_paint_layout: BindGroupLayout,
     sampler: Sampler,
     neutral: BindGroup,
     identity: Buffer,
@@ -455,6 +464,7 @@ impl PreviewRenderer {
             view,
             view_layout,
             material_layout,
+            terrain_paint_layout: terrain_paint::layout(device),
             sampler,
             neutral,
             identity,
@@ -561,6 +571,30 @@ impl PreviewRenderer {
         }
     }
 
+    /// Attaches installed paint mip chains and masks to a static terrain mesh.
+    ///
+    /// Scene color and reflection-probe draws composite the paint over the existing
+    /// base material. The shadow pass continues to use the base material alone.
+    pub fn set_terrain_paint(
+        &self,
+        (device, queue): (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        budget: usize,
+    ) -> Result<()> {
+        let paint = terrain_paint::upload(
+            device,
+            queue,
+            &self.terrain_paint_layout,
+            layers,
+            mask_size,
+            budget,
+        )?;
+        mesh.terrain_paint = Some(paint);
+        Ok(())
+    }
+
     /// Uploads one LOD and associates its draw ranges with existing images.
     pub fn upload(
         &self,
@@ -622,6 +656,7 @@ impl PreviewRenderer {
             part_images: part_images.to_vec(),
             draws: mesh.parts.clone(),
             mirrors: None,
+            terrain_paint: None,
             center: mesh.center.into(),
             radius: mesh.radius,
         })

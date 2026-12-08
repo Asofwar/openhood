@@ -63,6 +63,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         (&device, &queue),
         &preview,
     )?;
+    assert!(lot.uses_live_terrain_paint());
     let noon_direction = lot.clear_noon_direction()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
@@ -351,6 +352,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("World ground material: ")
                 && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
+                && !issue.starts_with("Local paint camera sampling: ")
                 && !issue.starts_with("DefaultSpecProbe: ")
                 && !issue.starts_with("Exterior reflection probe: ")
                 && !issue.contains("FlatMirror reflection probe is unavailable")
@@ -449,6 +451,7 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
         &preview,
     )?;
     assert!(lot.clear_noon_direction().is_err());
+    assert!(!lot.uses_live_terrain_paint());
     let camera = lot.start.view(target.size)?;
     let mut options = LotFrameOptions {
         view: BuildingView::Exterior,
