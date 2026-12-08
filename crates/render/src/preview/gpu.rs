@@ -100,6 +100,17 @@ pub struct GpuMesh {
 struct MirrorParts {
     ordinals: Vec<usize>,
     cube: Option<Arc<GpuCube>>,
+    mode: MirrorMode,
+}
+
+/// Color variants of the original FlatMirror material.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MirrorMode {
+    /// Preserve the reflection probe's RGB color.
+    #[default]
+    Sharp,
+    /// Convert the reflection probe's color to grayscale.
+    Exterior,
 }
 
 impl GpuMesh {
@@ -133,11 +144,21 @@ impl GpuMesh {
         }
     }
 
+    /// Marks authored mirror parts using the Sharp color mode.
+    pub fn set_mirror_parts(&mut self, parts: &[usize], cube: Option<Arc<GpuCube>>) -> Result<()> {
+        self.set_mirror_parts_with_mode(parts, cube, MirrorMode::Sharp)
+    }
+
     /// Marks authored mirror parts and attaches an optional shared reflection probe.
     ///
     /// The marked parts are omitted from solid color and shadow drawing when the probe
     /// is unavailable. A probe adds color drawing only. Triangle ordinals stay intact.
-    pub fn set_mirror_parts(&mut self, parts: &[usize], cube: Option<Arc<GpuCube>>) -> Result<()> {
+    pub fn set_mirror_parts_with_mode(
+        &mut self,
+        parts: &[usize],
+        cube: Option<Arc<GpuCube>>,
+        mode: MirrorMode,
+    ) -> Result<()> {
         ensure!(
             parts.iter().all(|&part| part < self.draws.len()),
             "unknown mirror part"
@@ -145,7 +166,11 @@ impl GpuMesh {
         let mut ordinals = parts.to_vec();
         ordinals.sort_unstable();
         ordinals.dedup();
-        self.mirrors = (!ordinals.is_empty()).then_some(MirrorParts { ordinals, cube });
+        self.mirrors = (!ordinals.is_empty()).then_some(MirrorParts {
+            ordinals,
+            cube,
+            mode,
+        });
         Ok(())
     }
 
@@ -359,7 +384,8 @@ pub struct PreviewRenderer {
 }
 
 struct MirrorPipeline {
-    pipeline: RenderPipeline,
+    sharp: RenderPipeline,
+    exterior: RenderPipeline,
     cube_layout: BindGroupLayout,
     sampler: Sampler,
     camera_buffer: Buffer,
@@ -916,7 +942,10 @@ impl PreviewRenderer {
         let Some(cube) = probe.or(mirrors.cube.as_deref()) else {
             return;
         };
-        pass.set_pipeline(&self.mirrors.pipeline);
+        pass.set_pipeline(match mirrors.mode {
+            MirrorMode::Sharp => &self.mirrors.sharp,
+            MirrorMode::Exterior => &self.mirrors.exterior,
+        });
         pass.set_bind_group(0, &self.view, &[]);
         pass.set_bind_group(1, &cube.0, &[]);
         pass.set_bind_group(2, &self.mirrors.camera, &[]);
@@ -1024,16 +1053,19 @@ impl MirrorPipeline {
             bind_group_layouts: &[Some(view_layout), Some(&cube_layout), Some(&camera_layout)],
             immediate_size: 0,
         });
-        let pipeline = pipeline(
-            device,
-            &layout,
-            shader,
-            PrimitiveTopology::TriangleList,
-            "mirror_surface",
-            false,
-        );
+        let mirror_pipeline = |fragment| {
+            pipeline(
+                device,
+                &layout,
+                shader,
+                PrimitiveTopology::TriangleList,
+                fragment,
+                false,
+            )
+        };
         Self {
-            pipeline,
+            sharp: mirror_pipeline("mirror_surface"),
+            exterior: mirror_pipeline("mirror_surface_exterior"),
             cube_layout,
             sampler,
             camera_buffer,

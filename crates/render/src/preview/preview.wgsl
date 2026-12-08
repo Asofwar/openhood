@@ -113,13 +113,23 @@ fn wire() -> @location(0) vec4<f32> {
 @group(1) @binding(3) var mirror_sampler: sampler;
 @group(2) @binding(3) var<uniform> mirror_eye_and_yaw: vec4<f32>;
 
-@fragment
-fn mirror_surface(input: VertexOutput) -> @location(0) vec4<f32> {
+fn sample_mirror(input: VertexOutput) -> vec3<f32> {
     let face_normal = cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let direction = reflect(normalize(input.world - mirror_eye_and_yaw.xyz), normal);
     let yaw = mirror_eye_and_yaw.w;
     let probe_direction = rotate_y(direction, vec2(sin(yaw), cos(yaw)));
     // The installed fallback probe stores RGB directly, without an sRGB sampler decode.
-    return vec4(textureSample(mirror_probe, mirror_sampler, probe_direction).rgb, 1.0);
+    return textureSample(mirror_probe, mirror_sampler, probe_direction).rgb;
+}
+
+@fragment
+fn mirror_surface(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4(sample_mirror(input), 1.0);
+}
+
+@fragment
+fn mirror_surface_exterior(input: VertexOutput) -> @location(0) vec4<f32> {
+    let luma = dot(sample_mirror(input), vec3(0.21, 0.67, 0.12));
+    return vec4(vec3(luma), 1.0);
 }

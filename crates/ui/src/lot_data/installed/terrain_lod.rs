@@ -5,7 +5,7 @@ const NEAR_RADIUS_METRES: f32 = 181.119_34;
 const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
 const MAX_CHUNKS: usize = 4;
 
-/// Ordinary world terrain and shadow settings.
+/// Installed rendering options used by world terrain, shadows and mirrors.
 #[derive(Clone, Copy, Default)]
 pub(in crate::lot_data) struct TerrainLod {
     advanced_rendering_off: bool,
@@ -91,6 +91,11 @@ impl TerrainLod {
         } else {
             2048
         }
+    }
+
+    /// Disabling Advanced Rendering forces the installed minimum shader tier.
+    pub(in crate::lot_data) fn force_minspec_shaders(self) -> bool {
+        self.advanced_rendering_off
     }
 
     /// Returns a bit for each source chunk that requests the native close material.
@@ -191,18 +196,24 @@ mod tests {
                       === Default Options ===\nTerrainQuality 3\nAdvancedRendering 0\n\
                       === Other ===\nTerrainQuality 1\nAdvancedRendering 1\n";
         let defaults = TerrainLod::from_settings("", device);
-        assert!(defaults.advanced_rendering_off);
+        assert!(defaults.force_minspec_shaders());
         assert!(defaults.boost);
         assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0);
 
         let options = "\u{feff}[OPTIONS]\nadvancedrendering=0\nAdvancedRendering = 1 ; saved\n\
                        TerrainQuality=invalid\n[other]\nTerrainQuality=1";
         let overridden = TerrainLod::from_settings(options, device);
-        assert!(!overridden.advanced_rendering_off);
+        assert!(!overridden.force_minspec_shaders());
         assert!(overridden.boost);
 
         let fallback = TerrainLod::from_settings("", "=== Options ===\nAdvancedRendering 0");
-        assert!(!fallback.advanced_rendering_off);
+        assert!(!fallback.force_minspec_shaders());
         assert!(!fallback.boost);
+
+        let forced = TerrainLod::from_settings(
+            "[options]\nAdvancedRendering = 0",
+            "=== Default Options ===\nAdvancedRendering 1",
+        );
+        assert!(forced.force_minspec_shaders());
     }
 }

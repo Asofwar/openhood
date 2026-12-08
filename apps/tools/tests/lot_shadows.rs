@@ -6,9 +6,9 @@ use oh_render::{
     character_material::Compositor,
     preview::{
         camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Influence, Instance,
-        InstanceBatch, InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
-        SkinningPipeline, StaticBatch,
+        InstanceBatch, InstanceBuffer, MirrorMode, PixelLayout, PreparedCube, PreparedTexture,
+        PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
+        SceneRenderer, SkinningPipeline, StaticBatch,
     },
 };
 use oh_tools::lot_data::{
@@ -168,11 +168,12 @@ fn flat_mirror_samples_the_cube_in_world_axes() -> anyhow::Result<()> {
     let target = RenderTarget::new(&device, [33; 2]);
     let red = [255, 0, 0, 255];
     let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
     let cube = preview.upload_cube(
         &device,
         &queue,
         &PreparedCube {
-            faces: [red, [0; 4], [0; 4], [0; 4], green, [0; 4]].map(|color| {
+            faces: [red, blue, [0; 4], [0; 4], green, [0; 4]].map(|color| {
                 vec![PreparedTexture {
                     size: [1, 1],
                     row_pitch: 4,
@@ -190,29 +191,46 @@ fn flat_mirror_samples_the_cube_in_world_axes() -> anyhow::Result<()> {
         ..Default::default()
     })?;
     let mut mesh = preview.upload(&device, &mesh, &preview.bind_images([]), &[None])?;
-    mesh.set_mirror_parts(&[0], Some(cube))?;
     let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., CLIP)?;
-    for (yaw, expected) in [(0., green), (std::f32::consts::FRAC_PI_2, red)] {
-        renderer.draw_with_probe_yaw(
-            (&device, &queue),
-            &preview,
-            &target,
-            (&camera, yaw),
-            &SceneBatches {
-                surfaces: &[StaticBatch {
-                    mesh: &mesh,
-                    parts: None,
-                }],
-                objects: None,
-            },
-            SceneLight {
-                shadows: false,
-                ..Default::default()
-            },
-        )?;
-        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
-        assert_eq!(pixels[16 * 33 + 16], expected);
+    let quarter_turn = std::f32::consts::FRAC_PI_2;
+    for (mode, grayscale) in [(MirrorMode::Sharp, false), (MirrorMode::Exterior, true)] {
+        mesh.set_mirror_parts_with_mode(&[0], Some(cube.clone()), mode)?;
+        for (yaw, rgb, weight) in [
+            (0., green, 0.67_f32),
+            (quarter_turn, red, 0.21),
+            (-quarter_turn, blue, 0.12),
+        ] {
+            renderer.draw_with_probe_yaw(
+                (&device, &queue),
+                &preview,
+                &target,
+                (&camera, yaw),
+                &SceneBatches {
+                    surfaces: &[StaticBatch {
+                        mesh: &mesh,
+                        parts: None,
+                    }],
+                    objects: None,
+                },
+                SceneLight {
+                    shadows: false,
+                    ..Default::default()
+                },
+            )?;
+            let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+            let pixel = pixels[16 * 33 + 16];
+            if grayscale {
+                // Rgba8Unorm stores the shader output directly.
+                let gray = (weight * 255.).round() as u8;
+                assert_eq!(pixel[..3], [pixel[0]; 3]);
+                assert_eq!(pixel[3], 255);
+                assert!(pixel[0].abs_diff(gray) <= 1, "yaw {yaw}: {pixel:?}");
+            } else {
+                assert_eq!(pixel, rgb);
+            }
+        }
     }
+    mesh.set_mirror_parts(&[0], Some(cube))?;
     let instances = InstanceBuffer::new(&device, 1)?;
     preview.draw_instances(
         &device,

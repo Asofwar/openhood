@@ -8,7 +8,7 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer,
+    GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer, MirrorMode,
     OrbitCamera, PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
     SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning,
     SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,

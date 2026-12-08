@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Result};
 use oh_render::preview::{
     wgpu, CameraView, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-    PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
+    MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
 use super::{BatchKey, ObjectFrame, TextureFrame};
@@ -35,6 +35,7 @@ pub struct LotObjectGpu {
     meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
     images: BTreeMap<TextureFrame, (GpuImage, u64)>,
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
+    mirror_mode: MirrorMode,
     scene_probe_bytes: u64,
 }
 
@@ -146,8 +147,14 @@ impl LotObjectGpu {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             reflection_probe: None,
+            mirror_mode: MirrorMode::Sharp,
             scene_probe_bytes: 0,
         })
+    }
+
+    pub(in crate::lot_data) fn with_mirror_mode(mut self, mode: MirrorMode) -> Self {
+        self.mirror_mode = mode;
+        self
     }
 
     pub(in crate::lot_data) fn set_reflection_probe(
@@ -312,11 +319,12 @@ impl LotObjectGpu {
             let materials = renderer.bind_images(slots);
             let mut mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
             if !lod.mirror_parts.is_empty() {
-                mesh.set_mirror_parts(
+                mesh.set_mirror_parts_with_mode(
                     &lod.mirror_parts,
                     self.reflection_probe
                         .as_ref()
                         .map(|(probe, _)| Arc::clone(probe)),
+                    self.mirror_mode,
                 )?;
             }
             self.meshes

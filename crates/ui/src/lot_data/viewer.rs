@@ -10,10 +10,10 @@ use oh_assets::AssetServer;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GpuMesh, PendingSceneTiming, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, StaticBatch,
-        TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldTerrainChunk,
-        WorldTerrainLightMaps, WorldTerrainPaint,
+        wgpu, CameraView, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
+        PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
+        StaticBatch, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -339,6 +339,9 @@ fn prepare_open_lot(
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
+    let installed_settings = installed_parts
+        .as_ref()
+        .map(|_| TerrainLod::from_user_dir());
     if let Some(parts) = installed_parts {
         world_heading = Some(parts.heading);
         world_origin_y = Some(parts.origin_y);
@@ -447,7 +450,6 @@ fn prepare_open_lot(
         )
     };
     let mut world_terrain_selection = None;
-    let terrain_settings = world_ground.as_ref().map(|_| TerrainLod::from_user_dir());
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
             let paint_budget = budget
@@ -479,7 +481,7 @@ fn prepare_open_lot(
             if let Some(((ground, origin_y), settings)) = world_ground
                 .as_ref()
                 .zip(world_origin_y)
-                .zip(terrain_settings)
+                .zip(installed_settings)
             {
                 let mut attach =
                     |paint: &CameraPaint, far: Option<&CameraPaint>, issues: &mut Vec<String>| {
@@ -648,8 +650,14 @@ fn prepare_open_lot(
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.apply_placement_diffuse(&object_appearance.diffuse);
+    let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
+        MirrorMode::Exterior
+    } else {
+        MirrorMode::Sharp
+    };
     let mut object_gpu =
-        LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
+        LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?
+            .with_mirror_mode(mirror_mode);
     let mut exterior_probe = None;
     if world_heading.is_some() {
         let result = (|| -> Result<()> {
@@ -703,7 +711,7 @@ fn prepare_open_lot(
     } else {
         None
     };
-    let world_terrain_shadow = terrain_settings
+    let world_terrain_shadow = installed_settings
         .filter(|_| terrain.has_world_terrain_light_maps())
         .map(|settings| WorldTerrainShadow {
             camera: TerrainShadowCamera::default(),
