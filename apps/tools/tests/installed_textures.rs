@@ -14,7 +14,7 @@ fn real_game_textures_parse() -> anyhow::Result<()> {
     let Some(path) = std::env::var_os("OPENHOOD_GAME_DIR") else {
         return Ok(());
     };
-    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let install = GameInstall::discover_with_user_content(&PathBuf::from(path), None)?;
     let mut formats = BTreeMap::new();
     let mut errors = BTreeMap::new();
     let mut placeholders = 0usize;
@@ -53,7 +53,7 @@ fn real_game_textures_parse() -> anyhow::Result<()> {
 #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
 fn installed_cas_part_texture_payloads_decode() -> Result<()> {
     let path = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
-    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let install = GameInstall::discover_with_user_content(&PathBuf::from(path), None)?;
     let vfs = Vfs::new(install.sources().to_vec())?;
     let mut keys = BTreeSet::new();
     for resource in vfs.iter_type(types::CASP) {
@@ -162,7 +162,7 @@ fn installed_packages_probe_rle_texture_candidates() -> anyhow::Result<()> {
     const TGA_IMAGE: u32 = 0x2F7D_0006;
     const RLE2: u32 = 0x3453_CF95;
     const RLES: u32 = 0xBA85_6C78;
-    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let install = GameInstall::discover_with_user_content(&PathBuf::from(path), None)?;
     let mut inspected = 0usize;
     let mut candidates = BTreeMap::new();
     for source in install.sources() {

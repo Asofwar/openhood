@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use glam::{Affine3A, Mat4, Quat, Vec3};
-use oh_formats::rig::Rig;
+use oh_formats::{morphs::BoneDelta, rig::Rig};
 use serde::{Deserialize, Serialize};
 
 /// Local translation in metres, XYZW rotation, and positive per-axis scale.
@@ -202,6 +202,33 @@ impl Skeleton {
     /// Evaluates the skeleton's rest pose.
     pub fn rest_pose(&self) -> Result<Pose> {
         self.evaluate_owned(self.joints.iter().map(|joint| joint.rest).collect())
+    }
+
+    /// Evaluates weighted local bone changes against the original inverse bind palette.
+    pub fn bone_morph_pose<'a>(
+        &self,
+        adjustments: impl IntoIterator<Item = (&'a BoneDelta, f32)>,
+    ) -> Result<Pose> {
+        let mut local: Vec<_> = self.joints.iter().map(|joint| joint.rest).collect();
+        for (delta, weight) in adjustments {
+            ensure!(weight.is_finite(), "non-finite bone morph weight");
+            if weight == 0. {
+                continue;
+            }
+            let slot = self
+                .slot(delta.hash)
+                .with_context(|| format!("missing morph bone {:08X}", delta.hash))?;
+            let transform = &mut local[slot];
+            transform.translation += Vec3::from_array(delta.translation) * weight;
+            transform.scale += Vec3::from_array(delta.scale) * weight;
+            // The four stored components are offsets from the local bind quaternion.
+            transform.rotation += Quat::from_array(delta.rotation) * weight;
+        }
+        // BOND can reflect a joint. The world evaluator rejects singular matrices.
+        for transform in &mut local {
+            transform.rotation = unit_rotation(transform.rotation)?;
+        }
+        self.evaluate_owned(local).context("validate morphed pose")
     }
 
     /// Evaluates local transforms in joint order into world and skinning matrices.

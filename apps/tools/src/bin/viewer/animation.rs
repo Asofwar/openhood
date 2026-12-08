@@ -42,10 +42,7 @@ impl AnimationApp {
             .clone()
             .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
             .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
-        let mut install = GameInstall::discover(&root)?;
-        if let Some(user_dir) = &args.user_dir {
-            install = install.with_user_content(user_dir)?;
-        }
+        let install = GameInstall::discover_with_user_content(&root, args.user_dir.as_deref())?;
         let vfs = Vfs::new(install.sources().to_vec())?;
         let skeleton = animation_data::adult_skeleton(&vfs)?;
         let (_, clip) = animation_data::load_clip(&vfs, &skeleton, name)?;

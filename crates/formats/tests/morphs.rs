@@ -3,7 +3,7 @@ use oh_formats::{morphs, types};
 use proptest::prelude::*;
 
 #[test]
-fn geometry_tracks_signed_global_offsets_ids_and_optional_channels() {
+fn geometry_tracks_signed_offsets_against_each_level_base() {
     let bytes = geometry();
     let geometry = morphs::parse_geometry(&bytes).unwrap();
     let levels = &geometry.regions[0].levels;
@@ -55,6 +55,31 @@ fn named_blends_resolve_the_inline_geometry_and_indexed_keys() {
     );
 }
 
+#[test]
+fn bone_deltas_read_untagged_version_one_chunk() {
+    let mut bond = Vec::new();
+    words(&mut bond, &[3, 1, 0, 0, 1]);
+    bond.extend(10u64.to_le_bytes());
+    words(&mut bond, &[types::BONE_DELTA, 7, 44, 52, 1, 1, 42]);
+    bond.extend(
+        [0.25f32, -0.5, 0., 0., 0.125, 0., 0., 0., 0., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let deltas = morphs::parse_bone_deltas(&bond).unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].hash, 42);
+    assert_eq!(deltas[0].translation, [0.25, -0.5, 0.]);
+    assert_eq!(deltas[0].scale, [0., 0.125, 0.]);
+    assert_eq!(deltas[0].rotation, [0.; 4]);
+    for end in 0..bond.len() {
+        assert!(morphs::parse_bone_deltas(&bond[..end]).is_err());
+    }
+    let mut invalid = bond;
+    invalid[56..60].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(morphs::parse_bone_deltas(&invalid).is_err());
+}
+
 fn geometry() -> Vec<u8> {
     let mut bytes = b"BGEO".to_vec();
     words(&mut bytes, &[0x300, 1, 4, 5, 3, 8, 12, 44, 100, 110]);
@@ -62,7 +87,7 @@ fn geometry() -> Vec<u8> {
         &mut bytes,
         &[0x1048, 4, 101, 4, 2, 301, 1, 1, 0, 0, 0, 0, 0, 0],
     );
-    bytes.extend([3i16, 0, 6, -3, 9].into_iter().flat_map(i16::to_le_bytes));
+    bytes.extend([3i16, 0, 6, -3, 1].into_iter().flat_map(i16::to_le_bytes));
     for vector in [[1000i16, -1000, 0], [0, 500, 0], [-2000, 0, 0]] {
         bytes.extend(
             vector
@@ -115,5 +140,6 @@ proptest! {
         let _ = morphs::parse_geometry(&bytes);
         let _ = morphs::parse_blend(&bytes);
         let _ = morphs::parse_unit(&bytes);
+        let _ = morphs::parse_bone_deltas(&bytes);
     }
 }

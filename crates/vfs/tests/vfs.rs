@@ -130,6 +130,10 @@ fn discovers_addons_and_applies_mod_config_priorities() {
         &[(KEY, b"ep10", false)],
     );
     package(
+        &root.join("Mods/Overrides/not-user-content.package"),
+        &[(KEY, b"wrong root", false)],
+    );
+    package(
         &user.join("Mods/Packages/normal.package"),
         &[(KEY, b"normal", false)],
     );
@@ -141,6 +145,10 @@ fn discovers_addons_and_applies_mod_config_priorities() {
         &user.join("Mods/Overrides/high.package"),
         &[(KEY, b"override", false)],
     );
+    package(
+        &user.join("DCCache/custom.dbc"),
+        &[(OTHER, b"store", false)],
+    );
     fs::write(user.join("Mods/Resource.cfg"), "Priority 500\nPackedFile Packages/*.package\nPriority 1000\nPackedFile \"Overrides/*.package\"\n").unwrap();
 
     let base = GameInstall::discover(&root).unwrap();
@@ -148,8 +156,12 @@ fn discovers_addons_and_applies_mod_config_priorities() {
     assert_eq!(vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(), b"ep10");
     let install = base.with_user_content(&user).unwrap();
     let vfs = Vfs::with_cache(install.sources().to_vec(), &temp.path().join("full-index")).unwrap();
-    assert_eq!(vfs.package_counts().values().sum::<usize>(), 5);
-    assert!(vfs.get(&OTHER).is_none());
+    assert_eq!(vfs.package_counts().values().sum::<usize>(), 6);
+    let store = vfs.get(&OTHER).unwrap();
+    assert_eq!(vfs.read(&store).unwrap().as_ref(), b"store");
+    let (path, product) = vfs.source(&store).unwrap();
+    assert!(path.ends_with("DCCache/custom.dbc"));
+    assert_eq!(product, "DCCache");
     assert_eq!(
         vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(),
         b"override"

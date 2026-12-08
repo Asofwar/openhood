@@ -13,6 +13,8 @@ pub mod catalog;
 pub mod character;
 /// Assembly and diagnostics for static, independently authored characters.
 pub mod character_assembly;
+/// Loads a selected outfit from installed character presets.
+pub mod game_character;
 /// Resource resolution and neutral-mesh deformation for authored characters.
 pub mod morphs;
 /// Read-only checks of the resource graph behind packaged presets.

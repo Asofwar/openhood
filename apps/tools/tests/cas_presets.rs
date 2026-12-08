@@ -46,6 +46,7 @@ fn audits_complete_missing_and_unsupported_preset_graphs() -> anyhow::Result<()>
     assert_eq!(report(missing).missing_direct, 1);
     assert_eq!(report(missing).problems[0].key, absent);
     assert_eq!(report(missing).problems[0].issue, Issue::Missing);
+    assert_eq!(report(missing).problems[0].referrers, [missing]);
     assert!(!report(bad_version).read);
     assert!(report(bad_outfit).read);
     assert!(matches!(

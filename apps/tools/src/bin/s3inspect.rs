@@ -311,12 +311,7 @@ fn discover_install(game_dir: Option<PathBuf>, user_dir: Option<&Path>) -> Resul
     let game_dir = game_dir
         .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
         .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
-    let install = GameInstall::discover(&game_dir)?;
-    if let Some(user_dir) = user_dir {
-        install.with_user_content(user_dir)
-    } else {
-        Ok(install)
-    }
+    GameInstall::discover_with_user_content(&game_dir, user_dir)
 }
 
 fn open_vfs(

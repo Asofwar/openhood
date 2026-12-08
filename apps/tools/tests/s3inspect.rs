@@ -162,6 +162,7 @@ fn vfs_stats_reports_installed_packages_and_uses_a_cache() {
     inspect()
         .arg("vfs-stats")
         .env("OPENHOOD_GAME_DIR", &root)
+        .env_remove("OPENHOOD_USER_DIR")
         .arg("--cache")
         .arg(&cache)
         .assert()
@@ -173,6 +174,43 @@ fn vfs_stats_reports_installed_packages_and_uses_a_cache() {
                 .and(predicate::str::contains("Cached index:")),
         );
     assert!(cache.is_file());
+}
+
+#[test]
+fn vfs_stats_uses_the_configured_user_data_and_prefers_the_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    let base = root.join("GameData");
+    let from_env = temp.path().join("environment");
+    let store = from_env.join("DCCache");
+    let from_flag = temp.path().join("explicit");
+    let library = from_flag.join("Library");
+    for folder in [&base, &store, &library] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fixture(&base.join("FullBuild0.package"));
+    fixture(&store.join("custom.dbc"));
+    fixture(&library.join("lot.package"));
+    inspect()
+        .args(["vfs-stats", "--cache"])
+        .arg(temp.path().join("index"))
+        .env("OPENHOOD_GAME_DIR", &root)
+        .env("OPENHOOD_USER_DIR", &from_env)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DCCache: 1"));
+    inspect()
+        .args(["vfs-stats", "--cache"])
+        .arg(temp.path().join("index"))
+        .arg("--user-dir")
+        .arg(&from_flag)
+        .env("OPENHOOD_GAME_DIR", &root)
+        .env("OPENHOOD_USER_DIR", &from_env)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Library: 1").and(predicate::str::contains("DCCache").not()),
+        );
 }
 
 fn entry_name(tgi: &str) -> String {

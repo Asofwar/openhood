@@ -3,7 +3,7 @@ use oh_anim::{Clip, Skeleton};
 use oh_assets::{
     animation,
     character::{CharacterSpec, PartSelection},
-    character_assembly::CharacterScene,
+    character_assembly::{CharacterMesh, CharacterScene},
 };
 use oh_dbpf::Tgi;
 use oh_formats::{
@@ -27,8 +27,17 @@ const ADULT_OUTFIT: Tgi = Tgi {
 
 /// Reads the installed base adult rig using its resource key.
 pub fn adult_skeleton(vfs: &Vfs) -> Result<Skeleton> {
-    let bytes = vfs.read(&vfs.get(&ADULT_RIG).context("base adult RIG missing")?)?;
-    Skeleton::from_rig(&rig::parse(&bytes)?)
+    load_skeleton(vfs, ADULT_RIG)
+}
+
+/// Reads a mounted rig and converts its rest transforms into an animation skeleton.
+pub fn load_skeleton(vfs: &Vfs, key: Tgi) -> Result<Skeleton> {
+    let read = || -> Result<Skeleton> {
+        let entry = vfs.get(&key).context("missing RIG")?;
+        let bytes = vfs.read(&entry)?;
+        Skeleton::from_rig(&rig::parse(&bytes)?)
+    };
+    read().with_context(|| format!("load skeleton {key}"))
 }
 
 /// Builds a part selection from the base adult outfit's installed SIMO slots.
@@ -66,10 +75,8 @@ pub fn prepare_skin(
     ensure!(scene.usable, "incomplete adult outfit: {:?}", scene.issues);
     let mut mesh = Mesh::default();
     let mut weights = Vec::new();
-    let joint_count = skeleton.joints().len();
     for part in scene.parts.iter().flat_map(|part| part.meshes()) {
         let base = u32::try_from(mesh.positions.len())?;
-        let count = part.positions.len();
         mesh.positions.extend_from_slice(&part.positions);
         match &part.normals {
             Some(normals) => mesh.normals.extend_from_slice(normals),
@@ -93,40 +100,52 @@ pub fn prepare_skin(
             materials: vec![],
             textures: vec![],
         });
-        match (&part.bone_indices, &part.bone_weights) {
-            (Some(indices), Some(values)) => {
-                ensure!(
-                    indices.len() == count && values.len() == count,
-                    "invalid skin vertex count"
-                );
-                let palette = part
-                    .bone_hashes
-                    .iter()
-                    .map(|&hash| {
-                        let slot = skeleton.slot(hash).with_context(|| {
-                            format!("GEOM {} references missing bone {hash:08X}", part.key)
-                        })?;
-                        Ok(u32::try_from(slot)?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                for (&indices, &values) in indices.iter().zip(values) {
-                    let mut slots = [0; 4];
-                    for i in 0..4 {
-                        if values[i] != 0. {
-                            slots[i] = *palette
-                                .get(usize::from(indices[i]))
-                                .context("invalid palette index")?;
-                        }
-                    }
-                    weights.push(Influence::new(slots, values, joint_count)?);
-                }
-            }
-            (None, None) => weights.resize(
-                weights.len() + count,
-                Influence::new([0; 4], [0.; 4], joint_count)?,
-            ),
-            _ => anyhow::bail!("GEOM {} has incomplete skin attributes", part.key),
-        }
+        append_influences(&mut weights, part, skeleton)?;
     }
     Ok((prepare_mesh(&mesh)?, weights))
+}
+
+/// Appends one mesh's skinning influences in its vertex order.
+pub fn append_influences(
+    weights: &mut Vec<Influence>,
+    part: &CharacterMesh,
+    skeleton: &Skeleton,
+) -> Result<()> {
+    let count = part.positions.len();
+    let joint_count = skeleton.joints().len();
+    match (&part.bone_indices, &part.bone_weights) {
+        (Some(indices), Some(values)) => {
+            ensure!(
+                indices.len() == count && values.len() == count,
+                "invalid skin vertex count"
+            );
+            let palette = part
+                .bone_hashes
+                .iter()
+                .map(|&hash| {
+                    let slot = skeleton.slot(hash).with_context(|| {
+                        format!("GEOM {} references missing bone {hash:08X}", part.key)
+                    })?;
+                    Ok(u32::try_from(slot)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (&indices, &values) in indices.iter().zip(values) {
+                let mut slots = [0; 4];
+                for i in 0..4 {
+                    if values[i] != 0. {
+                        slots[i] = *palette
+                            .get(usize::from(indices[i]))
+                            .context("invalid palette index")?;
+                    }
+                }
+                weights.push(Influence::new(slots, values, joint_count)?);
+            }
+        }
+        (None, None) => weights.resize(
+            weights.len() + count,
+            Influence::new([0; 4], [0.; 4], joint_count)?,
+        ),
+        _ => anyhow::bail!("GEOM {} has incomplete skin attributes", part.key),
+    }
+    Ok(())
 }

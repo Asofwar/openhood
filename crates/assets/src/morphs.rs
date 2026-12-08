@@ -28,6 +28,7 @@ pub enum MorphProblem {
     UnknownControl,
     MissingLink,
     MissingResource { resource: Tgi },
+    Placeholder { resource: Tgi },
     Unreadable { resource: Tgi, reason: String },
     UnsupportedTarget { resource: Tgi },
     CyclicLink { resource: Tgi },
@@ -55,6 +56,90 @@ pub struct DeformedMesh<'a> {
 pub struct DeformedCharacter<'a> {
     pub meshes: Vec<DeformedMesh<'a>>,
     pub issues: Vec<MorphIssue>,
+}
+
+/// An applicable local bone adjustment with its combined outfit and blend weight.
+#[derive(Debug)]
+pub struct WeightedBoneDelta {
+    pub delta: format::BoneDelta,
+    pub weight: f32,
+}
+
+/// Resolved bone operations and any unavailable links in the active morphs.
+#[derive(Debug, Default)]
+pub struct BoneMorphs {
+    pub adjustments: Vec<WeightedBoneDelta>,
+    pub issues: Vec<MorphIssue>,
+}
+
+pub(crate) fn outfit_bone_morphs(
+    vfs: &Vfs,
+    outfit: &oh_formats::sim_presets::Outfit,
+) -> BoneMorphs {
+    let appearance = &outfit.appearance;
+    let species = match appearance.species {
+        Some(0x10000) => 0x100,
+        species => species.unwrap_or_default() & 0xcf00,
+    };
+    let applicability = species | appearance.age | appearance.gender;
+    let mut result = BoneMorphs::default();
+    for (index, control) in outfit.face_blends.iter().enumerate() {
+        let Some(key) = control.key.filter(|key| {
+            control.weight != 0. && matches!(key.type_id, types::FACE | types::PET_BLEND)
+        }) else {
+            continue;
+        };
+        let name = format!("face_{index}");
+        let blend = match read(vfs, key, format::parse_blend) {
+            Ok(blend) => blend,
+            Err(problem) => {
+                result.issues.push(issue(&name, None, problem));
+                continue;
+            }
+        };
+        for reference in blend.regions.into_iter().flat_map(|region| region.bones) {
+            let weight = control.weight * reference.amount;
+            let Some(target) = reference
+                .target
+                .filter(|_| weight != 0. && applicable(applicability, reference.applicability))
+            else {
+                continue;
+            };
+            let keys = match target.type_id {
+                types::BONE_DELTA => vec![target],
+                types::VPXY => match read(vfs, target, objd::parse_vpxy_references) {
+                    Ok(links) => links
+                        .into_iter()
+                        .map(|link| link.key)
+                        .filter(|key| key.type_id == types::BONE_DELTA)
+                        .collect(),
+                    Err(problem) => {
+                        result.issues.push(issue(&name, None, problem));
+                        continue;
+                    }
+                },
+                _ => {
+                    result.issues.push(issue(
+                        &name,
+                        None,
+                        MorphProblem::UnsupportedTarget { resource: target },
+                    ));
+                    continue;
+                }
+            };
+            for key in keys {
+                match read(vfs, key, format::parse_bone_deltas) {
+                    Ok(deltas) => result.adjustments.extend(
+                        deltas
+                            .into_iter()
+                            .map(|delta| WeightedBoneDelta { delta, weight }),
+                    ),
+                    Err(problem) => result.issues.push(issue(&name, None, problem)),
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Resolves the named controls and evaluates each mesh afresh from neutral vertices.
@@ -126,8 +211,27 @@ pub fn deform<'a>(
                     .filter(|region| applicable(part.applicability, region.applicability))
                     .filter_map(|region| region.levels.get(usize::from(part.lod.unwrap_or(0))))
                     .collect::<Vec<_>>();
+                if !levels.iter().any(|level| level.has_deltas()) {
+                    continue;
+                }
+                let mut matched = false;
+                let mut first_mismatch = None;
                 for mesh in &mut meshes {
-                    if let Some(problem) = apply(mesh, key, &levels, weight * multiplier)? {
+                    match apply(mesh, key, &levels, weight * multiplier)? {
+                        Some(problem @ MorphProblem::IncompatibleMesh { .. }) => {
+                            first_mismatch.get_or_insert(problem);
+                        }
+                        problem => {
+                            matched = true;
+                            if let Some(problem) = problem {
+                                result.issues.push(issue(name, Some(part.key), problem));
+                            }
+                        }
+                    }
+                }
+                // A BGEO region can target a subset of the selected GEOM meshes.
+                if !matched {
+                    if let Some(problem) = first_mismatch {
                         result.issues.push(issue(name, Some(part.key), problem));
                     }
                 }
@@ -326,7 +430,7 @@ impl Resolver<'_> {
     }
 }
 
-fn read<T, E: std::fmt::Display>(
+fn read<T, E: std::error::Error + 'static>(
     vfs: &Vfs,
     key: Tgi,
     parse: impl FnOnce(&[u8]) -> Result<T, E>,
@@ -339,5 +443,14 @@ fn read<T, E: std::fmt::Display>(
         reason,
     };
     let bytes = vfs.read(&entry).map_err(|e| error(e.to_string()))?;
-    parse(&bytes).map_err(|e| error(e.to_string()))
+    parse(&bytes).map_err(|e| {
+        if matches!(
+            (&e as &dyn std::error::Error).downcast_ref(),
+            Some(format::Error::Placeholder)
+        ) {
+            MorphProblem::Placeholder { resource: key }
+        } else {
+            error(e.to_string())
+        }
+    })
 }

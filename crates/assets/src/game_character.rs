@@ -1,0 +1,389 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{
+    casp,
+    character_materials::{
+        parse_complate, parse_pattern_paint, parse_tone, Complate, PatternColor, PatternPaint, Tone,
+    },
+    sim_presets, types,
+};
+use oh_vfs::Vfs;
+
+use crate::{
+    animation::name_instance,
+    character::{CharacterSpec, PartSelection},
+    character_assembly::CharacterScene,
+    morphs::{self, Binding, BoneMorphs, DeformedCharacter},
+};
+
+mod eyes;
+mod pelt;
+pub use eyes::{EyePaint, EyeTint, FaceLayer};
+pub use pelt::{AnimalBody, Hair, PetCoat};
+
+const BODY_MORPHS: [(&str, casp::Role); 3] = [
+    ("body_fat", casp::Role::Fat),
+    ("body_fit", casp::Role::Fit),
+    ("body_thin", casp::Role::Thin),
+];
+
+/// Image and fabric inputs for a supported clothing color composition.
+pub struct Clothing {
+    pub mask: Tgi,
+    pub multiplier: Tgi,
+    pub overlay: Option<Tgi>,
+    pub stencils: Vec<Tgi>,
+    pub fabrics: [Option<ClothingFabric>; 4],
+}
+
+/// One resolved fabric behind an outer RGBA clothing mask.
+pub struct ClothingFabric {
+    pub paint: PatternPaint,
+    pub tiling: [f32; 2],
+}
+
+/// Resolves available color operations and image keys from installed clothing templates.
+pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
+    let Some(slots) = material.clothing_patterns() else {
+        return Ok(None);
+    };
+    let (Some(mask), Some(multiplier)) = (material.texture("Mask"), material.texture("Multiplier"))
+    else {
+        return Ok(None);
+    };
+    let is_hat = material.name == "HairUniversal";
+    let overlay = (!is_hat).then(|| material.texture("Overlay")).flatten();
+    let Some(stencils) = material.clothing_stencils() else {
+        return Ok(None);
+    };
+    // HairUniversal draws hat stencils before the multiplier.
+    if is_hat && !stencils.is_empty() {
+        return Ok(None);
+    }
+    let image_available = |key: Tgi| key.type_id == types::DDS && vfs.get(&key).is_some();
+    if ![Some(mask), Some(multiplier), overlay]
+        .into_iter()
+        .flatten()
+        .chain(stencils.iter().copied())
+        .all(image_available)
+    {
+        return Ok(None);
+    }
+    let rotation = material
+        .values
+        .get("Rotation")
+        .map_or(Ok(0.0), |value| value.trim().parse::<f32>())
+        .ok();
+    let mut fabrics = [None, None, None, None];
+    for (output, slot) in fabrics.iter_mut().zip(slots) {
+        let Some(slot) = slot else {
+            continue;
+        };
+        let Some(template) = slot.pattern.template.and_then(|key| vfs.get(&key)) else {
+            return Ok(None);
+        };
+        let template = vfs.read(&template)?;
+        let Some(paint) = parse_pattern_paint(&template, slot.pattern)? else {
+            return Ok(None);
+        };
+        if paint
+            .mask
+            .is_some_and(|key| !image_available(key) || rotation != Some(0.))
+            || paint.layers.iter().any(|&(_, color)| {
+                matches!(color, PatternColor::Hsv { image, .. } if !image_available(image))
+            })
+        {
+            return Ok(None);
+        }
+        *output = Some(ClothingFabric {
+            paint,
+            tiling: slot.tiling,
+        });
+    }
+    Ok(Some(Clothing {
+        mask,
+        multiplier,
+        overlay,
+        stencils,
+        fabrics,
+    }))
+}
+
+/// An installed outfit with validated geometry selections and its original appearance.
+pub struct GameCharacter {
+    pub outfit_key: Tgi,
+    pub outfit: sim_presets::Outfit,
+    pub spec: CharacterSpec,
+    /// CASP references resolved through the stock part family for geometry.
+    pub geometry_aliases: BTreeMap<Tgi, Tgi>,
+    pub materials: BTreeMap<Tgi, Vec<Complate>>,
+    /// Embedded material records whose association to the geometry could not be confirmed.
+    pub material_issues: Vec<Tgi>,
+}
+
+impl GameCharacter {
+    /// Resolves the stock rig family from an outfit's age and species fields.
+    pub fn rig_key(&self) -> Option<Tgi> {
+        let appearance = &self.outfit.appearance;
+        outfit_rig_key(appearance.species?, appearance.age)
+    }
+
+    /// Resolves the outfit's weighted bone adjustments through FACE and VPXY.
+    pub fn bone_morphs(&self, vfs: &Vfs) -> BoneMorphs {
+        morphs::outfit_bone_morphs(vfs, &self.outfit)
+    }
+
+    /// Reads the tone resource referenced by the outfit, when one is present.
+    pub fn skin_tone(&self, vfs: &Vfs) -> Result<Option<Tone>> {
+        self.outfit
+            .appearance
+            .skin_tone
+            .map(|key| {
+                let bytes = read(vfs, key)?;
+                parse_tone(&bytes).with_context(|| format!("read tone {key}"))
+            })
+            .transpose()
+    }
+
+    /// Applies the outfit's stored body controls and facial blend links to its meshes.
+    pub fn deform<'a>(
+        &self,
+        vfs: &Vfs,
+        scene: &'a CharacterScene,
+    ) -> Result<DeformedCharacter<'a>> {
+        let mut spec = self.spec.clone();
+        let mut bindings: BTreeMap<_, _> = BODY_MORPHS
+            .into_iter()
+            .map(|(name, role)| (name.to_owned(), Binding::PartRole(role)))
+            .collect();
+        if let Some(face) = scene
+            .parts
+            .iter()
+            .find(|part| part.category == casp::Category(3))
+        {
+            for (i, blend) in self.outfit.face_blends.iter().enumerate() {
+                let Some(source) = blend.key.filter(|_| blend.weight != 0.) else {
+                    continue;
+                };
+                let name = format!("face_{i}");
+                spec.morphs.insert(name.clone(), blend.weight);
+                bindings.insert(
+                    name,
+                    Binding::Resource {
+                        part: face.key,
+                        source,
+                    },
+                );
+            }
+        }
+        morphs::deform(vfs, scene, &spec, &bindings)
+    }
+}
+
+fn outfit_rig_key(species: u32, age: u32) -> Option<Tgi> {
+    let name = match (species, age) {
+        (0x10000, 0x02) => "puRig",
+        (0x10000, 0x04) => "cuRig",
+        (0x10000, 0x08 | 0x10 | 0x20 | 0x40) => "auRig",
+        (0x100, 0x20) => "auRig",
+        (0x200, 0x20 | 0x40) => "ahRig",
+        (0x300, 0x20 | 0x40) => "acRig",
+        (0x400, 0x20 | 0x40) => "adRig",
+        (0x500, 0x20 | 0x40) => "alRig",
+        _ => return None,
+    };
+    Some(Tgi {
+        type_id: types::RIG,
+        group: 0,
+        instance: name_instance(name),
+    })
+}
+
+/// Opens an explicit SIMO or the first Everyday outfit of a SIME.
+pub fn load(vfs: &Vfs, preset: Tgi) -> Result<GameCharacter> {
+    let outfit_key = match preset.type_id {
+        types::SIME => {
+            let bytes = read(vfs, preset)?;
+            let categories = sim_presets::parse_sime_outfits(&bytes)
+                .with_context(|| format!("read outfits for {preset}"))?;
+            categories
+                .iter()
+                .find(|set| set.category == sim_presets::EVERYDAY_OUTFIT)
+                .and_then(|set| set.outfits.first().copied())
+                .with_context(|| format!("{preset} has no Everyday outfit"))?
+        }
+        types::SIMO => preset,
+        _ => anyhow::bail!("{preset} is not a SIME or SIMO resource"),
+    };
+    let bytes = read(vfs, outfit_key)?;
+    let outfit =
+        sim_presets::parse_simo(&bytes).with_context(|| format!("read outfit {outfit_key}"))?;
+    let mut geometry_aliases = BTreeMap::new();
+    let mut parts = Vec::new();
+    let mut materials: BTreeMap<Tgi, Vec<Complate>> = BTreeMap::new();
+    let mut material_issues = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, slot) in outfit.parts.iter().enumerate() {
+        let Some(key) = slot.key else {
+            continue;
+        };
+        ensure!(
+            key.type_id == types::CASP,
+            "outfit {outfit_key} lists {key} as a CASP"
+        );
+        let geometry = resolve_geometry_part(vfs, key, slot.category)?;
+        if geometry != key {
+            geometry_aliases.insert(key, geometry);
+        }
+        if seen.insert(geometry) {
+            parts.push(PartSelection {
+                key: geometry,
+                material_variant: None,
+            });
+        }
+        let embedded = outfit
+            .xml
+            .get(index)
+            .filter(|_| outfit.xml.len() == outfit.parts.len())
+            .map(|preset| parse_complate(&preset.xml_utf16le));
+        if slot.category == Some(23) {
+            match eyes::resolve_preset(vfs, geometry, embedded) {
+                Ok(Some(material)) => materials.entry(geometry).or_default().push(material),
+                Ok(None) | Err(_) => material_issues.push(geometry),
+            }
+        } else if let Some(preset) = embedded {
+            match preset {
+                Ok(Some(material))
+                    if matches_casp(vfs, geometry, &material)
+                        || matches_material_inputs(vfs, geometry, &material) =>
+                {
+                    materials.entry(geometry).or_default().push(material);
+                }
+                // The coat resolver validates pet layer aliases and reports missing inputs.
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) if matches!(slot.category, Some(53 | 54)) => {}
+                Ok(Some(_)) | Err(_) => material_issues.push(geometry),
+            }
+        }
+    }
+    let weights = outfit.appearance.body_weights.unwrap_or_default();
+    let morphs = BODY_MORPHS
+        .into_iter()
+        .zip(weights)
+        .filter(|(_, weight)| *weight != 0.)
+        .map(|((name, _), weight)| (name.to_owned(), weight))
+        .collect();
+    let spec = CharacterSpec::new(parts, morphs)?;
+    Ok(GameCharacter {
+        outfit_key,
+        outfit,
+        spec,
+        geometry_aliases,
+        materials,
+        material_issues,
+    })
+}
+
+fn matches_casp(vfs: &Vfs, part: Tgi, material: &Complate) -> bool {
+    let Some(expected) = material.values.get("daeFileName") else {
+        return false;
+    };
+    let Ok(bytes) = read(vfs, part) else {
+        return false;
+    };
+    let Ok(part) = casp::parse(&bytes) else {
+        return false;
+    };
+    let name = part
+        .name_utf16be
+        .chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16(&name).is_ok_and(|name| name.eq_ignore_ascii_case(expected))
+}
+
+fn matches_material_inputs(vfs: &Vfs, key: Tgi, input: &Complate) -> bool {
+    let anchors: &[&str] = match input.name.as_str() {
+        "CasRgbMask" | "CasRgbaMask" | "Glasses" => &["Multiplier", "Mask"],
+        "HairUniversal" => &["Diffuse Map", "Control Map"],
+        "CasOverlayMultiTintable" => &["Face Overlay", "Mask"],
+        "CasSkinOverlayTintable" => &["Face Overlay"],
+        _ => return false,
+    };
+    let Ok(bytes) = read(vfs, key) else {
+        return false;
+    };
+    let Ok(part) = casp::parse(&bytes) else {
+        return false;
+    };
+    part.presets.iter().any(|preset| {
+        let Ok(Some(reference)) = parse_complate(preset.xml_utf16le) else {
+            return false;
+        };
+        input.name == reference.name
+            && input.template.is_some()
+            && input.template == reference.template
+            && anchors.iter().all(|name| {
+                input.texture(name).is_some_and(|texture| {
+                    texture.type_id == types::DDS
+                        && texture.instance != 0
+                        && reference.texture(name) == Some(texture)
+                })
+            })
+    })
+}
+
+fn resolve_geometry_part(vfs: &Vfs, key: Tgi, category: Option<u32>) -> Result<Tgi> {
+    const STOCK_CAS_FAMILY: u32 = 0x4800_0000;
+    let Some(category) = category else {
+        return Ok(key);
+    };
+    if key.group & 0xff00_0000 != STOCK_CAS_FAMILY
+        || key.group == STOCK_CAS_FAMILY
+        || vfs.get(&key).is_some()
+    {
+        return Ok(key);
+    }
+    let base = Tgi {
+        group: STOCK_CAS_FAMILY,
+        ..key
+    };
+    let Some(resource) = vfs.get(&base) else {
+        return Ok(key);
+    };
+    let data = vfs
+        .read(&resource)
+        .with_context(|| format!("read CASP {base} for {key}"))?;
+    let part = casp::parse(&data).with_context(|| format!("read CASP {base} for {key}"))?;
+    Ok(if part.category.0 == category {
+        base
+    } else {
+        key
+    })
+}
+
+fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
+    let entry = vfs.get(&key).with_context(|| format!("missing {key}"))?;
+    vfs.read(&entry).with_context(|| format!("read {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outfit_rig_keys_use_age_species_and_full_instance_hash() {
+        let adult = outfit_rig_key(0x10000, 0x20).unwrap();
+        assert_eq!(adult, "8EAF13DE:00000000:D057FCC534C1BCBB".parse().unwrap());
+        assert_eq!(outfit_rig_key(0x100, 0x20), Some(adult));
+        assert_ne!(outfit_rig_key(0x10000, 0x04), Some(adult));
+        assert_ne!(outfit_rig_key(0x400, 0x40), outfit_rig_key(0x500, 0x40));
+        assert_eq!(outfit_rig_key(0, 0x20), None);
+        assert_eq!(outfit_rig_key(0x200, 0x01), None);
+    }
+}

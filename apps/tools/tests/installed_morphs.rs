@@ -12,6 +12,7 @@ struct Totals {
     indexed: usize,
     parsed: usize,
     with_geometry: usize,
+    with_bone_deltas: usize,
     with_missing: usize,
     with_undecoded: usize,
     errors: BTreeMap<String, usize>,
@@ -22,6 +23,7 @@ struct Totals {
 struct Node {
     links: Vec<Tgi>,
     geometry: bool,
+    bone_deltas: bool,
     error: Option<String>,
 }
 
@@ -34,6 +36,7 @@ fn measure_installed_morph_paths() -> anyhow::Result<()> {
     let mut graph = BTreeMap::new();
     for kind in [
         types::BGEO,
+        types::BONE_DELTA,
         types::FACE,
         types::BLEND_INFO,
         types::PET_BLEND,
@@ -51,6 +54,7 @@ fn measure_installed_morph_paths() -> anyhow::Result<()> {
                 stats.parsed += 1;
             }
             let (mut geometry, mut missing, mut broken) = (false, false, false);
+            let mut bone_deltas = false;
             let mut visiting = vec![key];
             let mut seen = BTreeSet::new();
             while let Some(key) = visiting.pop() {
@@ -64,15 +68,20 @@ fn measure_installed_morph_paths() -> anyhow::Result<()> {
                 }
                 let node = graph.entry(key).or_insert_with(|| load(&vfs, key));
                 geometry |= node.geometry;
+                bone_deltas |= node.bone_deltas;
                 broken |= node.error.is_some();
                 visiting.extend(&node.links);
             }
             stats.with_geometry += usize::from(geometry);
+            stats.with_bone_deltas += usize::from(bone_deltas);
             stats.with_missing += usize::from(missing);
             stats.with_undecoded += usize::from(broken);
         }
         println!("{kind:08X} {stats:?}");
         assert_eq!(stats.indexed, vfs.iter_type(kind).count());
+        if kind == types::BONE_DELTA {
+            assert_eq!(stats.indexed, stats.parsed, "{stats:?}");
+        }
         if stats.indexed > 0 {
             assert!(stats.parsed > 0, "kind {kind:08X} has no parsed records");
         }
@@ -97,6 +106,9 @@ fn read_node(vfs: &Vfs, key: Tgi) -> anyhow::Result<Node> {
         types::BGEO => {
             morphs::parse_geometry(&bytes)?;
             node.geometry = true;
+        }
+        types::BONE_DELTA => {
+            node.bone_deltas = !morphs::parse_bone_deltas(&bytes)?.is_empty();
         }
         types::FACE | types::BLEND_INFO | types::PET_BLEND => {
             let blend = morphs::parse_blend(&bytes)?;

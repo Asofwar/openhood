@@ -2,6 +2,13 @@ use oh_dbpf::Tgi;
 
 use crate::rcol::{self, reader::Reader};
 
+mod complate;
+mod pattern;
+mod pelt;
+pub use complate::{parse_complate, Complate, Pattern, PatternSlot};
+pub use pattern::{parse_pattern_paint, PatternColor, PatternPaint};
+pub use pelt::{MarkingPlacement, PeltPaint};
+
 /// Unconfirmed layout, unsupported property encoding or invalid reference.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -164,6 +171,39 @@ pub struct Tone {
     pub subsurface_ramp: Option<Tgi>,
     pub maps: Vec<ToneMaps>,
     pub dominant: bool,
+}
+
+/// Texture regions in a TONE record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum SkinRegion {
+    Scalp = 2,
+    Face = 4,
+    Body = 8,
+}
+
+impl Tone {
+    /// Selects the most specific entry covering the outfit's age, gender and species.
+    pub fn maps_for(
+        &self,
+        region: SkinRegion,
+        age: u32,
+        gender: u32,
+        species: u32,
+    ) -> Option<&ToneMaps> {
+        const AGE_MASK: u32 = 0x7f;
+        const GENDER_MASK: u32 = 0x3000;
+        const SPECIES_MASK: u32 = 0x0001_0f00;
+        self.maps
+            .iter()
+            .filter(|map| {
+                map.region == region as u32
+                    && map.applicability & AGE_MASK & age != 0
+                    && map.applicability & GENDER_MASK & gender != 0
+                    && map.applicability & SPECIES_MASK == species
+            })
+            .min_by_key(|map| (map.applicability & (AGE_MASK | GENDER_MASK)).count_ones())
+    }
 }
 
 /// Reads the ramp and texture reference slots of PC skin tone versions 4 and 6.

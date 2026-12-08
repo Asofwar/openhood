@@ -61,6 +61,50 @@ fn tone_preserves_ramp_and_texture_slots() {
 }
 
 #[test]
+fn skin_region_selects_species_and_most_specific_age_gender_mask() {
+    use material::{SkinRegion, Tone, ToneMaps};
+
+    let entry = |region: SkinRegion, applicability| ToneMaps {
+        applicability,
+        region: region as u32,
+        keys: [None; 7],
+    };
+    let tone = Tone {
+        version: 6,
+        ramp: None,
+        subsurface_ramp: None,
+        maps: vec![
+            entry(SkinRegion::Body, 0x13078),
+            entry(SkinRegion::Body, 0x11020),
+            entry(SkinRegion::Face, 0x11020),
+            entry(SkinRegion::Body, 0x0327f),
+        ],
+        dominant: false,
+    };
+    assert_eq!(
+        tone.maps_for(SkinRegion::Body, 0x20, 0x1000, 0x10000)
+            .unwrap()
+            .applicability,
+        0x11020
+    );
+    assert_eq!(
+        tone.maps_for(SkinRegion::Body, 0x20, 0x2000, 0x10000)
+            .unwrap()
+            .applicability,
+        0x13078
+    );
+    assert_eq!(
+        tone.maps_for(SkinRegion::Body, 0x20, 0x1000, 0x200)
+            .unwrap()
+            .applicability,
+        0x0327f
+    );
+    assert!(tone
+        .maps_for(SkinRegion::Face, 0x20, 0x2000, 0x10000)
+        .is_none());
+}
+
+#[test]
 fn embedded_recipe_reads_references_from_its_parent_table() {
     let mut child = Vec::new();
     words(&mut child, &[8, 0]);
@@ -105,5 +149,8 @@ proptest! {
     fn malformed_material_resources_do_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..384)) {
         let _ = material::parse_recipe(&bytes);
         let _ = material::parse_tone(&bytes);
+        let _ = material::parse_complate(&bytes);
+        let pattern = material::Pattern { template: None, values: Default::default() };
+        let _ = material::parse_pattern_paint(&bytes, &pattern);
     }
 }

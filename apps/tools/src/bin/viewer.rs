@@ -9,7 +9,8 @@ use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use eframe::{egui, egui_wgpu};
 use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, LoadedAsset};
-use oh_formats::stbl;
+use oh_dbpf::Tgi;
+use oh_formats::{stbl, types};
 use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
 use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
 use oh_ui::native::{ensure_viewport, paint_viewport};
@@ -26,7 +27,7 @@ mod demo;
 mod lot;
 
 #[derive(Parser)]
-#[command(about = "Preview catalog objects, authored characters, and lots")]
+#[command(about = "Preview catalog objects, characters, and lots")]
 struct Args {
     /// Installation directory, or set OPENHOOD_GAME_DIR.
     game_dir: Option<PathBuf>,
@@ -36,7 +37,7 @@ struct Args {
     /// Localization locale used for searching.
     #[arg(long, default_value = "en-US")]
     lang: String,
-    /// Optional user-data root with Mods and installed content.
+    /// Optional user-data root. Defaults to OPENHOOD_USER_DIR.
     #[arg(long)]
     user_dir: Option<PathBuf>,
     /// Maximum retained model payload in MiB.
@@ -45,9 +46,9 @@ struct Args {
     /// Show a generated cube without an installation.
     #[arg(long, conflicts_with_all = ["game_dir", "find", "user_dir"])]
     demo: bool,
-    /// Open demo:workshop, demo:field-kit or an authored JSON preset.
-    #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo"])]
-    character: Option<String>,
+    /// Open an installed SIME or SIMO by TGI.
+    #[arg(long, value_name = "PRESET", value_parser = parse_character_key, conflicts_with_all = ["find", "demo"])]
+    character: Option<Tgi>,
     /// Play an installed animation by its embedded name on the base adult outfit.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["demo", "find", "character", "lot"])]
     clip: Option<String>,
@@ -92,6 +93,14 @@ struct Args {
     /// Write a save slot at the end of the household trace.
     #[arg(long, requires = "trace_household", value_name = "PATH")]
     save_slot: Option<PathBuf>,
+}
+
+fn parse_character_key(value: &str) -> std::result::Result<Tgi, String> {
+    let key = value.parse::<Tgi>().map_err(|error| error.to_string())?;
+    if !matches!(key.type_id, types::SIME | types::SIMO) {
+        return Err("expected a SIME or SIMO TGI".into());
+    }
+    Ok(key)
 }
 
 fn main() -> Result<()> {
@@ -259,7 +268,9 @@ fn main() -> Result<()> {
                 )?)),
                 (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                     cc,
-                    preset.clone(),
+                    *preset,
+                    args.game_dir.clone(),
+                    args.user_dir.clone(),
                     args.cache_mib,
                 )?)),
                 (None, None) => Ok(Box::new(ViewerApp::new(cc, args, locale)?)),
@@ -568,10 +579,7 @@ fn open_catalog(
         .game_dir
         .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
         .context("Provide GAME_DIR, set OPENHOOD_GAME_DIR or launch with --demo")?;
-    let mut install = GameInstall::discover(&root)?;
-    if let Some(user_dir) = args.user_dir {
-        install = install.with_user_content(&user_dir)?;
-    }
+    let install = GameInstall::discover_with_user_content(&root, args.user_dir.as_deref())?;
     let vfs = Vfs::new(install.sources().to_vec())?;
     let catalog = Catalog::new(&vfs, locale)?;
     let rows = catalog_items(&vfs, &catalog)?
