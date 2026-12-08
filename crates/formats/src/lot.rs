@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod placements;
+pub mod room_grid;
 pub mod world_ground;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,

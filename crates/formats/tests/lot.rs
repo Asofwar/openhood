@@ -287,6 +287,8 @@ proptest! {
         let _ = lot::parse_terrain_layers(&bytes);
         let _ = lot::parse_terrain_mask(&bytes);
         let _ = lot::parse_height_grid(&bytes);
+        let _ = lot::room_grid::parse(&bytes);
+        let _ = lot::room_grid::parse_index(&bytes);
         let _ = lot::parse_floor_flags(&bytes);
         let _ = lot::parse_floor_patterns(&bytes);
         let _ = lot::parse_wall_finish_palette(&bytes);

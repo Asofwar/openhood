@@ -287,6 +287,9 @@ fn prepare_open_lot(
             }
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
+        if let Some(rooms) = parts.rooms {
+            rooms.assign(&mut lot);
+        }
         structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
         if let Some(roof) = parts.roof {
             structure_issues.extend(roof.apply(&mut lot, &vfs));

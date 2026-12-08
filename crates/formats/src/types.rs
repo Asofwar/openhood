@@ -61,6 +61,7 @@ resource_types! {
     WORLD_HEIGHTMAP = 0x2AD1_95F2 => "World heightmap",
     IMAG_PNG = 0x2F7D_0004 => "IMAG",
     LOT_WALL = 0x312E_7545 => "Lot walls",
+    ROOM_INDEX = 0x0551_2255 => "Lot room index",
     OBJD = 0x319E_4F1D => "OBJD",
     WORLD_TERRAIN_PAINT = 0x3D86_32D0 => "World terrain paint",
     LOT_OBJECTS = 0x4D1A_5589 => "Lot object placements",

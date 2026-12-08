@@ -19,6 +19,7 @@ pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod paint_mip;
 pub(super) mod roofs;
+mod rooms;
 pub(crate) mod vegetation;
 pub mod world_ground;
 
@@ -31,6 +32,7 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub heading: f32,
+    pub rooms: Option<rooms::RoomMembership>,
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
     pub upper_edges: Vec<roofs::UpperEdge>,
@@ -172,6 +174,13 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     for object in &mut spec.objects {
         object.position[1] -= floor_origin;
     }
+    let rooms = match rooms::read(&package, key, &mut spec) {
+        Ok(rooms) => Some(rooms),
+        Err(error) => {
+            issues.push(format!("World lot rooms: {error:#}"));
+            None
+        }
+    };
     let roof = match roofs::read(&package, world, key) {
         Ok(roof) => Some(roof),
         Err(error) => {
@@ -185,6 +194,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         issues,
         catalog: CatalogParts {
             heading: descriptor.heading,
+            rooms,
             roof,
             attachments,
             upper_edges,

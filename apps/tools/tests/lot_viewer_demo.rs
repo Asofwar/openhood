@@ -65,6 +65,25 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     )?;
     let spec = lot.simulation_lot().unwrap();
     assert_eq!(spec.size, [20, 30]);
+    assert_eq!(
+        spec.rooms
+            .iter()
+            .map(|room| (room.id, room.level))
+            .collect::<Vec<_>>(),
+        [(1, 0), (2, 0), (3, 0)]
+    );
+    assert_eq!(spec.rooms[0].bounds.min, [10, 9]);
+    assert_eq!(spec.rooms[0].bounds.max, [16, 15]);
+    assert_eq!(spec.rooms[1].bounds.min, [13, 4]);
+    assert_eq!(spec.rooms[1].bounds.max, [16, 9]);
+    for (object, room) in [(15, 2), (37, 1)] {
+        let mirror = spec
+            .objects
+            .iter()
+            .find(|placement| placement.id == object)
+            .unwrap();
+        assert_eq!((mirror.level, mirror.room), (0, Some(room)));
+    }
     assert_eq!(spec.objects.len(), 58);
     let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
     assert_eq!(ground, 177);
@@ -194,6 +213,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         status.issues.iter().all(|issue| {
             !issue.starts_with("Close world ground material: ")
                 && !issue.starts_with("World ground material: ")
+                && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("DefaultSpecProbe: ")
                 && !issue.starts_with("Exterior reflection probe: ")
