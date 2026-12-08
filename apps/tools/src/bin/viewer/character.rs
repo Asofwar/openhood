@@ -1,6 +1,6 @@
 use std::{
-    collections::BTreeMap,
-    path::Path,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Weak},
     thread,
     time::Duration,
@@ -8,138 +8,46 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
-use oh_anim::{demo as motion, Clip, Playback, Pose, Skeleton};
 use oh_assets::{
-    character::CharacterSpec,
     character_assembly as assembly,
-    morphs::{self, Binding},
+    game_character::{self, EyeTint, GameCharacter, Hair},
+    morphs::MorphProblem,
     AssetServer, Metrics,
 };
 use oh_dbpf::Tgi;
 use oh_formats::{
     casp,
+    character_materials::{Complate, PatternColor, SkinRegion, Tone},
     rcol::{self, Mesh, MeshPart},
     types,
 };
 use oh_render::{
-    character_material::{ComposedMaterial, Compositor, Layer, Map, MaterialSlot, Recipe},
+    character_material::{
+        apply_animal_body, apply_eye_mask, apply_hair, paint_pelt, prepare_fabric,
+        prepare_skin_tone, prepare_solid_eye, ComposedMaterial, Compositor, Fabric, FabricColor,
+        Layer, Map, Marking, MaterialSlot, PeltLayer, Recipe,
+    },
     preview::{
-        prepare_mesh, prepare_texture, wgpu, GpuMesh, Influence, OrbitCamera, PreparedTexture,
-        PreviewRenderer, RenderTarget, Skinning, SkinningPipeline,
+        prepare_mesh, prepare_texture, wgpu, GpuMesh, OrbitCamera, PreparedTexture,
+        PreviewRenderer, RenderTarget, SkinningPipeline,
     },
 };
+use oh_tools::animation_data;
 use oh_ui::{character as panel, viewer};
-use oh_vfs::{Source, Vfs};
-
-pub(super) use oh_ui::character_demo as demo;
-
-#[derive(Clone)]
-struct Edits {
-    preset: usize,
-    outfit: usize,
-    weights: Vec<(String, f32)>,
-    makeup: bool,
-}
-
-impl Edits {
-    fn demo(index: usize) -> Self {
-        let controls = demo::Controls::preset(index);
-        Self {
-            preset: index,
-            outfit: controls.outfit,
-            weights: demo::WEIGHTS
-                .into_iter()
-                .map(str::to_owned)
-                .zip(controls.weights)
-                .collect(),
-            makeup: controls.makeup,
-        }
-    }
-}
+use oh_vfs::{GameInstall, Vfs};
 
 struct Opened {
-    name: String,
-    demo: bool,
-    makeup: bool,
-    edit: Edits,
+    labels: Vec<String>,
+    selected: usize,
 }
 
 struct Rendered {
     mesh: GpuMesh,
-    skin: Option<Skinning>,
-    sampled: Option<(usize, f32)>,
     parts: Vec<String>,
     warnings: Vec<String>,
     materials: String,
     metrics: Metrics,
 }
-
-const MOTIONS: [&str; 4] = ["Rest", "Idle", "Walk", "Sit"];
-
-struct DemoMotion {
-    pipeline: SkinningPipeline,
-    skeleton: Skeleton,
-    rest: Pose,
-    clips: [Clip; 3],
-    influences: BTreeMap<Tgi, Vec<Influence>>,
-}
-
-impl DemoMotion {
-    fn new(device: &wgpu::Device) -> Result<Self> {
-        let skeleton = motion::skeleton()?;
-        let clips = [
-            motion::clip(&skeleton, motion::Motion::Idle)?,
-            motion::clip(&skeleton, motion::Motion::Walk)?,
-            motion::clip(&skeleton, motion::Motion::Sit)?,
-        ];
-        Ok(Self {
-            pipeline: SkinningPipeline::new(device)?,
-            rest: skeleton.rest_pose()?,
-            influences: demo::skin(&skeleton)?,
-            skeleton,
-            clips,
-        })
-    }
-
-    fn frame(
-        &self,
-        gpu: &egui_wgpu::RenderState,
-        model: &mut Rendered,
-        selection: usize,
-        elapsed: f32,
-    ) -> Result<bool> {
-        let Some(skin) = &model.skin else {
-            return Ok(false);
-        };
-        let clip = selection.checked_sub(1).map(|index| &self.clips[index]);
-        let repeat = selection == 1 || selection == 2;
-        let time = clip.map_or(0., |clip| {
-            elapsed.min(if repeat {
-                f32::INFINITY
-            } else {
-                clip.duration()
-            })
-        });
-        if model.sampled != Some((selection, time)) {
-            let sampled = clip
-                .map(|clip| {
-                    let playback = if repeat {
-                        Playback::Loop
-                    } else {
-                        Playback::Clamp
-                    };
-                    clip.sample(&self.skeleton, time, playback)
-                })
-                .transpose()?;
-            let pose = sampled.as_ref().unwrap_or(&self.rest);
-            self.pipeline
-                .dispatch(&gpu.device, &gpu.queue, skin, pose.skinning())?;
-            model.sampled = Some((selection, time));
-        }
-        Ok(clip.is_some_and(|clip| repeat || time < clip.duration()))
-    }
-}
-
 enum Event {
     Opened(Opened),
     Failed(String),
@@ -151,13 +59,10 @@ pub(super) struct CharacterApp {
     renderer: Arc<PreviewRenderer>,
     camera: OrbitCamera,
     target: Option<(RenderTarget, egui::TextureId)>,
-    commands: mpsc::Sender<(u64, Edits)>,
+    commands: mpsc::Sender<(u64, usize)>,
     events: mpsc::Receiver<Event>,
     opened: Option<Opened>,
     model: Option<Box<Rendered>>,
-    motion: Option<Arc<DemoMotion>>,
-    motion_choice: usize,
-    motion_start: f64,
     revision: u64,
     loading: bool,
     status: String,
@@ -166,7 +71,9 @@ pub(super) struct CharacterApp {
 impl CharacterApp {
     pub(super) fn new(
         cc: &eframe::CreationContext<'_>,
-        preset: String,
+        preset: Tgi,
+        game_dir: Option<PathBuf>,
+        user_dir: Option<PathBuf>,
         budget_mib: usize,
     ) -> Result<Self> {
         let gpu = cc
@@ -174,11 +81,6 @@ impl CharacterApp {
             .clone()
             .context("wgpu is unavailable")?;
         let renderer = Arc::new(PreviewRenderer::new(&gpu.device, &gpu.queue));
-        let motion = preset
-            .starts_with("demo:")
-            .then(|| DemoMotion::new(&gpu.device).map(Arc::new))
-            .transpose()?;
-        let worker_motion = motion.clone();
         let (commands, requests) = mpsc::channel();
         let (events, received) = mpsc::channel();
         let (context, worker_gpu, worker_renderer) =
@@ -191,7 +93,13 @@ impl CharacterApp {
                     context.request_repaint();
                     result.is_ok()
                 };
-                match Session::open(&preset, budget_mib, &worker_gpu.device, worker_motion) {
+                match Session::open(
+                    preset,
+                    game_dir,
+                    user_dir.as_deref(),
+                    budget_mib,
+                    &worker_gpu.device,
+                ) {
                     Ok((session, opened)) => {
                         if notify(Event::Opened(opened)) {
                             session.run(requests, &worker_gpu, &worker_renderer, &notify);
@@ -212,9 +120,6 @@ impl CharacterApp {
             target: None,
             opened: None,
             model: None,
-            motion,
-            motion_choice: 0,
-            motion_start: 0.,
             revision: 0,
             loading: true,
             status: "Opening character…".into(),
@@ -224,10 +129,7 @@ impl CharacterApp {
     fn request(&mut self) {
         if let Some(opened) = &self.opened {
             self.revision += 1;
-            self.loading = self
-                .commands
-                .send((self.revision, opened.edit.clone()))
-                .is_ok();
+            self.loading = self.commands.send((self.revision, opened.selected)).is_ok();
             self.status = if self.loading {
                 "Updating preview…"
             } else {
@@ -252,7 +154,7 @@ impl CharacterApp {
                     self.loading = false;
                     match result {
                         Ok(model) => {
-                            self.status = "Preview ready".into();
+                            self.status = "Partial appearance".into();
                             self.model = Some(model);
                         }
                         Err(error) => self.status = format!("{error:#}"),
@@ -281,13 +183,12 @@ impl eframe::App for CharacterApp {
             .frame(viewer::panel_frame())
             .show(ui, |ui| {
                 if let Some(opened) = &mut self.opened {
-                    let labels = if opened.demo {
-                        &demo::PRESETS[..]
-                    } else {
-                        &[opened.name.as_str()]
-                    };
-                    if let Some(choice) = panel::presets(ui, labels, opened.edit.preset) {
-                        opened.edit = Edits::demo(choice);
+                    let labels: Vec<_> = opened.labels.iter().map(String::as_str).collect();
+                    let choice = egui::ScrollArea::vertical()
+                        .show(ui, |ui| panel::presets(ui, &labels, opened.selected))
+                        .inner;
+                    if let Some(choice) = choice {
+                        opened.selected = choice;
                         self.request();
                     }
                 }
@@ -303,34 +204,6 @@ impl eframe::App for CharacterApp {
             .frame(viewer::panel_frame())
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(opened) = &mut self.opened {
-                        if panel::edit(
-                            ui,
-                            panel::Controls {
-                                outfit: opened
-                                    .demo
-                                    .then_some((&demo::OUTFITS, &mut opened.edit.outfit)),
-                                weights: &mut opened.edit.weights,
-                                makeup: opened.makeup.then_some(&mut opened.edit.makeup),
-                            },
-                        ) {
-                            self.request();
-                        }
-                    }
-                    if self.motion.is_some() {
-                        let old = self.motion_choice;
-                        egui::ComboBox::from_label("Motion")
-                            .selected_text(MOTIONS[self.motion_choice])
-                            .show_ui(ui, |ui| {
-                                for (index, label) in MOTIONS.into_iter().enumerate() {
-                                    ui.selectable_value(&mut self.motion_choice, index, label);
-                                }
-                            });
-                        if self.motion_choice != old {
-                            self.motion_start = ui.input(|input| input.time);
-                        }
-                    }
-                    ui.add_space(16.);
                     if let Some(model) = &self.model {
                         panel::details(
                             ui,
@@ -357,16 +230,7 @@ impl eframe::App for CharacterApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                if let Some(model) = &mut self.model {
-                    if let Some(motion) = &self.motion {
-                        let elapsed =
-                            (ui.input(|input| input.time) - self.motion_start).max(0.) as f32;
-                        match motion.frame(&self.gpu, model, self.motion_choice, elapsed) {
-                            Ok(true) => ui.ctx().request_repaint(),
-                            Ok(false) => {}
-                            Err(error) => self.status = format!("{error:#}"),
-                        }
-                    }
+                if let Some(model) = &self.model {
                     super::draw_viewport(
                         ui,
                         &self.gpu,
@@ -385,109 +249,61 @@ impl eframe::App for CharacterApp {
 
 struct Session {
     assets: AssetServer,
-    base: Option<CharacterSpec>,
-    face_sources: BTreeMap<String, Tgi>,
-    makeup: Option<PreparedTexture>,
+    installed: Vec<Tgi>,
     compositor: Compositor,
-    materials: BTreeMap<(MaterialSlot, bool), Weak<ComposedMaterial>>,
-    motion: Option<Arc<DemoMotion>>,
-    _demo_files: Option<tempfile::TempDir>,
+    skinning: Result<SkinningPipeline>,
+    materials: BTreeMap<(MaterialSlot, Tgi), Weak<ComposedMaterial>>,
+}
+
+struct SurfaceInputs<'a> {
+    tone: Option<&'a Tone>,
+    coat: Option<&'a PreparedTexture>,
+    skin: BTreeMap<SkinRegion, PreparedTexture>,
 }
 
 impl Session {
     fn open(
-        preset: &str,
+        key: Tgi,
+        game_dir: Option<PathBuf>,
+        user_dir: Option<&Path>,
         budget: usize,
         device: &wgpu::Device,
-        motion: Option<Arc<DemoMotion>>,
     ) -> Result<(Self, Opened)> {
-        let (demo_files, package, base, face_sources, makeup, opened) = if let Some(name) =
-            preset.strip_prefix("demo:")
-        {
-            let index = match name {
-                "workshop" => 0,
-                "field-kit" => 1,
-                _ => anyhow::bail!("Unknown demo preset {name}"),
-            };
-            let (dir, path) = demo::package()?;
-            (
-                Some(dir),
-                path,
-                None,
-                BTreeMap::new(),
-                None,
-                Opened {
-                    name: demo::PRESETS[index].into(),
-                    demo: true,
-                    makeup: true,
-                    edit: Edits::demo(index),
-                },
-            )
-        } else {
-            let path = Path::new(preset);
-            let spec = CharacterSpec::from_json(
-                &std::fs::read(path).with_context(|| format!("Open preset {}", path.display()))?,
-            )?;
-            let face_sources = face_sources(&path.with_extension("morphs.json"))?;
-            let makeup = optional(&path.with_extension("makeup.dds"))?
-                .map(|bytes| {
-                    prepare_texture(
-                        &bytes,
-                        device
-                            .features()
-                            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-                    )
-                })
-                .transpose()?;
-            let opened = Opened {
-                name: path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into(),
-                demo: false,
-                makeup: makeup.is_some(),
-                edit: Edits {
-                    preset: 0,
-                    outfit: 0,
-                    weights: spec
-                        .morphs
-                        .iter()
-                        .map(|(name, &value)| (name.clone(), value))
-                        .collect(),
-                    makeup: makeup.is_some(),
-                },
-            };
-            (
-                None,
-                path.with_extension("package"),
-                Some(spec),
-                face_sources,
-                makeup,
-                opened,
-            )
-        };
         ensure!(
-            package.is_file(),
-            "Missing character package {}",
-            package.display()
+            matches!(key.type_id, types::SIME | types::SIMO),
+            "expected a SIME or SIMO TGI"
         );
+        let game_dir = game_dir
+            .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))
+            .context("provide GAME_DIR or set OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover_with_user_content(&game_dir, user_dir)?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        ensure!(vfs.get(&key).is_some(), "missing character preset {key}");
+        let mut installed: Vec<_> = vfs.iter_type(types::SIME).map(|row| row.tgi()).collect();
+        if key.type_id == types::SIMO {
+            installed.insert(0, key);
+        }
+        let selection = installed
+            .iter()
+            .position(|preset| *preset == key)
+            .context("missing installed preset selection")?;
+        let labels = installed.iter().map(ToString::to_string).collect();
         let bytes = budget
             .checked_mul(1024 * 1024)
             .context("character budget is too large")?;
-        let vfs = Vfs::new(vec![Source::new(package, 0)])?;
         let mut assets = AssetServer::new(vfs, 2, bytes / 2)?;
         assembly::register(&mut assets)?;
+        let opened = Opened {
+            labels,
+            selected: selection,
+        };
         Ok((
             Self {
                 assets,
-                base,
-                face_sources,
-                makeup,
+                installed,
                 compositor: Compositor::new(device, bytes - bytes / 2),
+                skinning: SkinningPipeline::new(device),
                 materials: BTreeMap::new(),
-                motion,
-                _demo_files: demo_files,
             },
             opened,
         ))
@@ -495,19 +311,16 @@ impl Session {
 
     fn run(
         mut self,
-        inbox: mpsc::Receiver<(u64, Edits)>,
+        inbox: mpsc::Receiver<(u64, usize)>,
         gpu: &egui_wgpu::RenderState,
         renderer: &PreviewRenderer,
         notify: &impl Fn(Event) -> bool,
     ) {
         let mut next = inbox.recv().ok();
-        while let Some((revision, edit)) = next.take() {
-            let (revision, edit) = inbox.try_iter().last().unwrap_or((revision, edit));
-            let setup = self.spec(&edit).and_then(|spec| {
-                let request = assembly::request(&self.assets, &spec, 0)?;
-                Ok((spec, request))
-            });
-            let (spec, request) = match setup {
+        while let Some((revision, index)) = next.take() {
+            let (revision, index) = inbox.try_iter().last().unwrap_or((revision, index));
+            let setup = self.prepare(index);
+            let (game, request) = match setup {
                 Ok(pair) => pair,
                 Err(error) => {
                     if !notify(Event::Built(revision, Err(error))) {
@@ -527,9 +340,7 @@ impl Session {
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
                 if let Some(scene) = request.scene() {
-                    let result = self
-                        .build(gpu, renderer, &scene, &spec, edit.makeup)
-                        .map(Box::new);
+                    let result = self.build(gpu, renderer, &scene, &game).map(Box::new);
                     if !notify(Event::Built(revision, result)) {
                         return;
                     }
@@ -548,86 +359,112 @@ impl Session {
         }
     }
 
-    fn spec(&self, edit: &Edits) -> Result<CharacterSpec> {
-        match &self.base {
-            Some(base) => {
-                CharacterSpec::new(base.parts.clone(), edit.weights.iter().cloned().collect())
-            }
-            None => demo::Controls {
-                preset: edit.preset,
-                outfit: edit.outfit,
-                weights: [edit.weights[0].1, edit.weights[1].1],
-                makeup: edit.makeup,
-            }
-            .spec(),
-        }
+    fn prepare(&self, index: usize) -> Result<(GameCharacter, assembly::CharacterRequest)> {
+        let key = *self
+            .installed
+            .get(index)
+            .context("missing installed preset selection")?;
+        let game = game_character::load(self.assets.vfs(), key)?;
+        let request = assembly::request_installed(&self.assets, &game.spec)?;
+        Ok((game, request))
     }
-
     fn build(
         &mut self,
         gpu: &egui_wgpu::RenderState,
         renderer: &PreviewRenderer,
         scene: &assembly::CharacterScene,
-        spec: &CharacterSpec,
-        makeup: bool,
+        game: &GameCharacter,
     ) -> Result<Rendered> {
         let mut warnings = scene
             .issues
             .iter()
             .map(assembly_message)
             .collect::<Vec<_>>();
-        let demo = self.base.is_none();
-        let mut bindings = if demo {
-            demo::bindings()
-        } else {
-            body_bindings()
-        };
-        if let Some(part) = scene
-            .parts
-            .iter()
-            .find(|part| part.category == casp::Category(3))
-        {
-            for (name, &source) in &self.face_sources {
-                bindings.insert(
-                    name.clone(),
-                    Binding::Resource {
-                        part: part.key,
-                        source,
-                    },
-                );
-            }
-        }
-        let deformed = morphs::deform(self.assets.vfs(), scene, spec, &bindings)?;
+        let deformed = game.deform(self.assets.vfs(), scene)?;
+        let bone_morphs = game.bone_morphs(self.assets.vfs());
         warnings.extend(
             deformed
                 .issues
                 .iter()
-                .filter(|issue| !matches!(issue.problem, morphs::MorphProblem::NoDelta { .. }))
+                .chain(&bone_morphs.issues)
+                .filter(|issue| !matches!(issue.problem, MorphProblem::NoDelta { .. }))
                 .map(|issue| format!("{} · {:?}", issue.control, issue.problem)),
         );
+        let mut posed = None;
+        if !bone_morphs.adjustments.is_empty() {
+            let evaluate = || -> Result<_> {
+                let key = game.rig_key().context("no rig for outfit")?;
+                let skeleton = animation_data::load_skeleton(self.assets.vfs(), key)?;
+                let pose = skeleton.bone_morph_pose(
+                    bone_morphs
+                        .adjustments
+                        .iter()
+                        .map(|row| (&row.delta, row.weight)),
+                )?;
+                Ok((skeleton, pose))
+            };
+            match evaluate() {
+                Ok(result) => posed = Some(result),
+                Err(error) => warnings.push(format!("Bone morphs · {error:#}")),
+            }
+        }
+        warnings.insert(0, "Some appearance operations are unsupported".into());
+        let tone = match game.skin_tone(self.assets.vfs()) {
+            Ok(tone) => tone,
+            Err(error) => {
+                warnings.push(format!("Skin tone · {error:#}"));
+                None
+            }
+        };
+        let coat = match self.prepare_pelt(game, &mut warnings) {
+            Ok(coat) => coat,
+            Err(error) => {
+                warnings.push(format!("Coat · {error:#}"));
+                None
+            }
+        };
+        let mut surface = SurfaceInputs {
+            tone: tone.as_ref(),
+            coat: coat.as_ref(),
+            skin: BTreeMap::new(),
+        };
+        let missing = game
+            .outfit
+            .parts
+            .iter()
+            .flat_map(|slot| slot.material_pairs.iter().flatten().flatten())
+            .filter(|key| self.assets.vfs().get(key).is_none())
+            .count();
+        if missing > 0 {
+            warnings.push(format!("{missing} outfit material references unavailable"));
+        }
+        if !game.material_issues.is_empty() {
+            warnings.push(format!(
+                "{} outfit material presets could not be matched to parts",
+                game.material_issues.len()
+            ));
+        }
         let mut mesh = Mesh::default();
         let mut influences = Vec::new();
         let mut slots = Vec::new();
         let mut maps = BTreeMap::new();
         let mut parts = Vec::new();
         for part in &scene.parts {
-            let name = if demo {
-                demo::label(part.key).unwrap_or("Part").to_owned()
-            } else {
-                format!(
-                    "{} · {:016X}",
-                    part.category.name().unwrap_or("Part"),
-                    part.key.instance
-                )
-            };
+            let name = format!(
+                "{} · {:016X}",
+                part.category.name().unwrap_or("Part"),
+                part.key.instance
+            );
             parts.push(name.clone());
+            if matches!(part.category.0, 23 | 53 | 54) && part.meshes().next().is_none() {
+                continue;
+            }
             let slot = MaterialSlot {
                 part: part.key,
                 variant: part.material_variant,
                 map: Map::Color,
             };
-            let makeup = makeup && part.category == casp::Category(3);
-            match self.color_map(gpu, part, slot, makeup) {
+            match self.color_map(gpu, part, slot, game, &mut surface) {
                 Ok(Some(map)) => {
                     maps.insert(slot, map);
                 }
@@ -635,16 +472,13 @@ impl Session {
                 Err(error) => warnings.push(format!("{name} material · {error:#}")),
             }
             for layer in deformed.meshes.iter().filter(|mesh| mesh.part == part.key) {
-                if let Some(motion) = &self.motion {
-                    let weights = motion
-                        .influences
-                        .get(&part.key)
-                        .context("missing mannequin weights")?;
-                    ensure!(
-                        weights.len() == layer.positions.len(),
-                        "mannequin weights do not match geometry"
-                    );
-                    influences.extend_from_slice(weights);
+                if let Some((skeleton, _)) = &posed {
+                    if let Err(error) =
+                        animation_data::append_influences(&mut influences, layer.source, skeleton)
+                    {
+                        warnings.push(format!("Bone morphs · {error:#}"));
+                        posed = None;
+                    }
                 }
                 let base = u32::try_from(mesh.positions.len())?;
                 let start = mesh.indices.len();
@@ -686,13 +520,6 @@ impl Session {
         if !scene.usable {
             warnings.insert(0, "Required geometry is incomplete".into());
         }
-        if !scene
-            .parts
-            .iter()
-            .any(|part| part.category == casp::Category(1))
-        {
-            warnings.push("Hair is optional and absent".into());
-        }
         let prepared = prepare_mesh(&mesh)?;
         let count = maps.len();
         let (materials, draws) = renderer.bind_character_colors(
@@ -700,27 +527,44 @@ impl Session {
             &maps.into_values().collect::<Vec<_>>(),
             &slots,
         )?;
-        let (mesh, skin) = if let Some(motion) = &self.motion {
-            let (mesh, skin) = motion.pipeline.upload(
-                &gpu.device,
-                renderer,
-                &prepared,
-                (&materials, &draws),
-                &influences,
-                motion.skeleton.joints().len(),
-            )?;
-            (mesh, Some(skin))
+        let mut used_bone_pose = false;
+        let mesh = if let Some((skeleton, pose)) = posed {
+            let skin = || -> Result<GpuMesh> {
+                let pipeline = self
+                    .skinning
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                let (mesh, skin) = pipeline.upload(
+                    &gpu.device,
+                    renderer,
+                    &prepared,
+                    (&materials, &draws),
+                    &influences,
+                    skeleton.joints().len(),
+                )?;
+                pipeline.dispatch(&gpu.device, &gpu.queue, &skin, pose.skinning())?;
+                Ok(mesh)
+            };
+            match skin() {
+                Ok(mesh) => {
+                    used_bone_pose = true;
+                    mesh
+                }
+                Err(error) => {
+                    warnings.push(format!("Bone morphs · {error:#}"));
+                    renderer.upload(&gpu.device, &prepared, &materials, &draws)?
+                }
+            }
         } else {
-            (
-                renderer.upload(&gpu.device, &prepared, &materials, &draws)?,
-                None,
-            )
+            renderer.upload(&gpu.device, &prepared, &materials, &draws)?
         };
-        let materials = format!("{count} color maps");
+        let materials = if used_bone_pose {
+            format!("{count} color maps · Bone pose applied")
+        } else {
+            format!("{count} color maps")
+        };
         Ok(Rendered {
             mesh,
-            skin,
-            sampled: None,
             parts,
             warnings,
             materials,
@@ -728,21 +572,109 @@ impl Session {
         })
     }
 
+    fn prepare_pelt(
+        &self,
+        game: &GameCharacter,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<PreparedTexture>> {
+        let coat = game.pet_coat(self.assets.vfs())?;
+        if !coat.unavailable.is_empty() {
+            warnings.push(format!(
+                "{} coat layers unavailable",
+                coat.unavailable.len()
+            ));
+        }
+        if coat.layers.is_empty() {
+            return Ok(None);
+        }
+        let keys = coat
+            .layers
+            .iter()
+            .flat_map(|layer| {
+                [
+                    Some(layer.mask),
+                    layer.marking.map(|marking| marking.border),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<BTreeSet<_>>();
+        let images = keys
+            .into_iter()
+            .map(|key| Ok((key, self.read_texture_format(key, false)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let layers: Vec<_> = coat
+            .layers
+            .iter()
+            .map(|layer| PeltLayer {
+                mask: &images[&layer.mask],
+                colors: layer.colors,
+                opacity: layer.opacity,
+                marking: layer.marking.map(|placement| Marking {
+                    border: &images[&placement.border],
+                    center: placement.center,
+                    scale: placement.scale,
+                    rotation: placement.rotation,
+                }),
+            })
+            .collect();
+        Ok(Some(paint_pelt(&layers)?))
+    }
+
     fn color_map(
         &mut self,
         gpu: &egui_wgpu::RenderState,
         part: &assembly::ScenePart,
         slot: MaterialSlot,
-        makeup: bool,
+        game: &GameCharacter,
+        surface: &mut SurfaceInputs<'_>,
     ) -> Result<Option<Arc<ComposedMaterial>>> {
-        if let Some(color) = self.materials.get(&(slot, makeup)).and_then(Weak::upgrade) {
+        let cache_key = (slot, game.outfit_key);
+        if let Some(color) = self.materials.get(&cache_key).and_then(Weak::upgrade) {
             return Ok(Some(color));
         }
-        let base = if self.base.is_none() {
-            demo::texture(part.key)
-        } else {
-            let key = part
-                .material_links()
+        if let Some(tone) = surface.tone {
+            if let Some(color) = self.skin_color(gpu, game, tone, part, slot, &mut surface.skin)? {
+                let color = Arc::new(color);
+                self.materials.insert(cache_key, Arc::downgrade(&color));
+                return Ok(Some(color));
+            }
+        }
+        let base = match game.human_hair(self.assets.vfs(), part.key) {
+            Some(hair) => Some(self.prepare_hair(&hair)?),
+            None => self.pet_surface(game, part, surface.coat)?,
+        };
+        if let Some(base) = base {
+            let color = Arc::new(self.compositor.compose(
+                &gpu.device,
+                &gpu.queue,
+                &Recipe {
+                    slot,
+                    base: &base,
+                    layers: &[],
+                },
+            )?);
+            self.materials.insert(cache_key, Arc::downgrade(&color));
+            return Ok(Some(color));
+        }
+        let preset = game
+            .materials
+            .get(&part.key)
+            .and_then(|presets| presets.first());
+        let base_key = preset.and_then(|preset| {
+            ["Diffuse Map", "Multiplier", "Face Diffuse Map"]
+                .into_iter()
+                .find_map(|name| preset.texture(name).filter(|key| key.type_id == types::DDS))
+        });
+        let overlay_key = preset
+            .and_then(|preset| {
+                preset
+                    .texture("Overlay")
+                    .filter(|key| key.type_id == types::DDS)
+            })
+            .filter(|key| Some(*key) != base_key && base_key.is_some());
+        let key = base_key.or_else(|| {
+            part.material_links()
                 .iter()
                 .find_map(|link| {
                     (link.role == casp::Role::Diffuse)
@@ -762,31 +694,15 @@ impl Session {
                             })
                             .map(|binding| binding.texture)
                     })
-                });
-            let Some(key) = key else { return Ok(None) };
-            let resource = self
-                .assets
-                .vfs()
-                .get(&key)
-                .with_context(|| format!("Missing DDS {key}"))?;
-            let bytes = self.assets.vfs().read(&resource)?;
-            prepare_texture(
-                &bytes,
-                gpu.device
-                    .features()
-                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-            )?
-        };
-        let demo_makeup = (self.base.is_none() && makeup)
-            .then(|| demo::makeup(part.key))
-            .flatten();
-        let overlay = if !makeup {
-            None
-        } else {
-            demo_makeup.as_ref().or(self.makeup.as_ref())
-        };
+                })
+        });
+        let Some(key) = key else { return Ok(None) };
+        let base = self.read_texture(gpu, key)?;
+        let overlay = overlay_key
+            .map(|key| self.read_texture(gpu, key))
+            .transpose()?;
         let layers = [Layer {
-            image: overlay,
+            image: overlay.as_ref(),
             mask: None,
             opacity: 1.,
         }];
@@ -799,9 +715,258 @@ impl Session {
                 layers: &layers,
             },
         )?);
-        self.materials
-            .insert((slot, makeup), Arc::downgrade(&color));
+        self.materials.insert(cache_key, Arc::downgrade(&color));
         Ok(Some(color))
+    }
+
+    fn pet_surface(
+        &self,
+        game: &GameCharacter,
+        part: &assembly::ScenePart,
+        coat: Option<&PreparedTexture>,
+    ) -> Result<Option<PreparedTexture>> {
+        let vfs = self.assets.vfs();
+        let read = |key| self.read_texture_format(key, false);
+        if matches!(part.category.0, 48..=50 | 55) {
+            if let Some(hair) = game.animal_hair(vfs, part.key) {
+                return Ok(Some(self.prepare_hair(&hair)?));
+            }
+        }
+        if let Some(coat) = coat {
+            if matches!(part.category.0, 47..=49) {
+                if let Some(body) = game.animal_body(vfs, part.key)? {
+                    let overlay = body.overlay.map(read).transpose()?;
+                    let mut color =
+                        apply_animal_body(coat, &read(body.multiplier)?, overlay.as_ref())?;
+                    if part.category.0 == 47 {
+                        for eye in game.eye_paints(vfs)? {
+                            if let EyeTint::Masked {
+                                mask,
+                                colors,
+                                opacity,
+                            } = eye.tint
+                            {
+                                apply_eye_mask(
+                                    &mut color,
+                                    &read(eye.overlay)?,
+                                    &read(mask)?,
+                                    colors,
+                                    opacity,
+                                )?;
+                            }
+                        }
+                    }
+                    return Ok(Some(color));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn skin_color(
+        &self,
+        gpu: &egui_wgpu::RenderState,
+        game: &GameCharacter,
+        tone: &Tone,
+        part: &assembly::ScenePart,
+        slot: MaterialSlot,
+        composed_skin: &mut BTreeMap<SkinRegion, PreparedTexture>,
+    ) -> Result<Option<ComposedMaterial>> {
+        // Human skin UVs share the Body atlas between clothes, shoes and base body.
+        // Pet markings use a different pipeline.
+        let look = &game.outfit.appearance;
+        let Some(position) = look
+            .skin_tone_position
+            .filter(|_| look.species == Some(0x10000))
+        else {
+            return Ok(None);
+        };
+        let region = match part.category.0 {
+            2 => SkinRegion::Scalp,
+            3 => SkinRegion::Face,
+            4..=7 => SkinRegion::Body,
+            _ => return Ok(None),
+        };
+        let base = match composed_skin.entry(region) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let maps = tone
+                    .maps_for(region, look.age, look.gender, 0x10000)
+                    .with_context(|| format!("missing {region:?} skin textures"))?;
+                let light = maps.keys[2].context("missing light skin detail")?;
+                let dark = maps.keys[1].context("missing dark skin detail")?;
+                let read = |key| self.read_texture_format(key, false);
+                let ramp = read(tone.ramp.context("missing skin tone ramp")?)?;
+                let dark = (position > 0. && light != dark)
+                    .then(|| read(dark))
+                    .transpose()?;
+                let overlay = maps.keys[4]
+                    .filter(|key| key.type_id == types::DDS)
+                    .map(read)
+                    .transpose()?;
+                entry.insert(prepare_skin_tone(
+                    &ramp,
+                    &read(light)?,
+                    dark.as_ref(),
+                    overlay.as_ref(),
+                    position,
+                )?)
+            }
+        };
+        let preset = game
+            .materials
+            .get(&part.key)
+            .and_then(|presets| presets.first());
+        let fabric = preset
+            .map(|preset| self.clothing_fabric(preset))
+            .transpose()?
+            .flatten();
+        let overlays = ["Multiplier", "Overlay"]
+            .into_iter()
+            .filter(|_| fabric.is_none())
+            .map(|name| {
+                preset
+                    .and_then(|preset| preset.texture(name))
+                    .filter(|key| key.type_id == types::DDS)
+                    .map(|key| self.read_texture(gpu, key))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut eyes = Vec::new();
+        if region == SkinRegion::Face {
+            for eye in game.eye_paints(self.assets.vfs())? {
+                if let EyeTint::Solid(color) = eye.tint {
+                    eyes.push(prepare_solid_eye(
+                        &self.read_texture_format(eye.overlay, false)?,
+                        color,
+                    )?);
+                }
+            }
+        }
+        let hair = game
+            .human_hair_overlays(self.assets.vfs(), region)
+            .map(|hair| self.prepare_hair(&hair))
+            .collect::<Result<Vec<_>>>()?;
+        let layers = overlays
+            .iter()
+            .map(|image| Layer {
+                image: image.as_ref(),
+                mask: None,
+                opacity: 1.,
+            })
+            .chain(fabric.as_ref().map(|image| Layer {
+                image: Some(image),
+                mask: None,
+                opacity: 1.,
+            }))
+            .chain(hair.iter().chain(&eyes).map(|image| Layer {
+                image: Some(image),
+                mask: None,
+                opacity: 1.,
+            }))
+            .collect::<Vec<_>>();
+        Ok(Some(self.compositor.compose(
+            &gpu.device,
+            &gpu.queue,
+            &Recipe {
+                slot,
+                base,
+                layers: &layers,
+            },
+        )?))
+    }
+
+    fn clothing_fabric(&self, material: &Complate) -> Result<Option<PreparedTexture>> {
+        let Some(clothing) = game_character::clothing(self.assets.vfs(), material)? else {
+            return Ok(None);
+        };
+        let rgba = |key| self.read_texture_format(key, false);
+        let image_keys: BTreeSet<_> = clothing
+            .fabrics
+            .iter()
+            .flatten()
+            .flat_map(|fabric| {
+                fabric
+                    .paint
+                    .mask
+                    .into_iter()
+                    .chain(
+                        fabric
+                            .paint
+                            .layers
+                            .iter()
+                            .filter_map(|(_, paint)| match paint {
+                                PatternColor::Hsv { image, .. } => Some(*image),
+                                PatternColor::Solid(_) => None,
+                            }),
+                    )
+            })
+            .collect();
+        let images = image_keys
+            .into_iter()
+            .map(|key| Ok((key, rgba(key)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let layers: [Vec<_>; 4] = std::array::from_fn(|index| {
+            clothing.fabrics[index]
+                .iter()
+                .flat_map(|fabric| &fabric.paint.layers)
+                .map(|&(channel, paint)| {
+                    let paint = match paint {
+                        PatternColor::Solid(rgb) => FabricColor::Solid(rgb),
+                        PatternColor::Hsv { image, shift } => FabricColor::Hsv {
+                            image: &images[&image],
+                            shift,
+                        },
+                    };
+                    (channel, paint)
+                })
+                .collect()
+        });
+        let fabrics = std::array::from_fn(|index| {
+            clothing.fabrics[index].as_ref().map(|fabric| Fabric {
+                base: fabric.paint.base,
+                mask: fabric.paint.mask.map(|key| &images[&key]),
+                layers: &layers[index],
+                tiling: fabric.tiling,
+            })
+        });
+        Ok(Some(prepare_fabric(
+            &rgba(clothing.mask)?,
+            &rgba(clothing.multiplier)?,
+            clothing.overlay.map(rgba).transpose()?.as_ref(),
+            &clothing
+                .stencils
+                .into_iter()
+                .map(rgba)
+                .collect::<Result<Vec<_>>>()?,
+            fabrics,
+        )?))
+    }
+
+    fn prepare_hair(&self, hair: &Hair) -> Result<PreparedTexture> {
+        apply_hair(
+            &self.read_texture_format(hair.diffuse, false)?,
+            &self.read_texture_format(hair.control, false)?,
+            hair.colors,
+        )
+    }
+
+    fn read_texture(&self, gpu: &egui_wgpu::RenderState, key: Tgi) -> Result<PreparedTexture> {
+        self.read_texture_format(
+            key,
+            gpu.device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        )
+    }
+
+    fn read_texture_format(&self, key: Tgi, compressed: bool) -> Result<PreparedTexture> {
+        let vfs = self.assets.vfs();
+        let resource = vfs
+            .get(&key)
+            .with_context(|| format!("missing DDS {key}"))?;
+        let bytes = vfs.read(&resource)?;
+        prepare_texture(&bytes, compressed)
     }
 }
 
@@ -840,35 +1005,4 @@ fn assembly_message(issue: &assembly::AssemblyIssue) -> String {
             format!("Missing {}", category.name().unwrap_or("required part"))
         }
     }
-}
-
-fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
-    }
-}
-
-fn face_sources(path: &Path) -> Result<BTreeMap<String, Tgi>> {
-    let Some(bytes) = optional(path)? else {
-        return Ok(BTreeMap::new());
-    };
-    let keys: BTreeMap<String, String> =
-        serde_json::from_slice(&bytes).with_context(|| format!("Read {}", path.display()))?;
-    keys.into_iter()
-        .map(|(name, key)| Ok((name, key.parse()?)))
-        .collect()
-}
-
-fn body_bindings() -> BTreeMap<String, Binding> {
-    [
-        ("body_fat", casp::Role::Fat),
-        ("body_fit", casp::Role::Fit),
-        ("body_thin", casp::Role::Thin),
-        ("body_special", casp::Role::Special),
-    ]
-    .into_iter()
-    .map(|(name, role)| (name.to_owned(), Binding::PartRole(role)))
-    .collect()
 }

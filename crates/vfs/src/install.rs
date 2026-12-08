@@ -46,7 +46,21 @@ impl GameInstall {
                 install.add_layer(&path, label, -9_000 + order as i32 * 8)?;
             }
         }
-        install.with_user_content(&root)
+        Ok(install)
+    }
+
+    /// Discovers installed content and mounts an explicit user-data directory.
+    /// The caller's path takes precedence over `OPENHOOD_USER_DIR`.
+    pub fn discover_with_user_content(root: &Path, user_dir: Option<&Path>) -> Result<Self> {
+        let install = Self::discover(root)?;
+        let configured = std::env::var_os("OPENHOOD_USER_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(user_dir) = user_dir.or(configured.as_deref()) {
+            install.with_user_content(user_dir)
+        } else {
+            Ok(install)
+        }
     }
 
     /// Adds a user-data directory explicitly supplied by the caller.

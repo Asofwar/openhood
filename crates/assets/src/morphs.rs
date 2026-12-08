@@ -57,6 +57,90 @@ pub struct DeformedCharacter<'a> {
     pub issues: Vec<MorphIssue>,
 }
 
+/// An applicable local bone adjustment with its combined outfit and blend weight.
+#[derive(Debug)]
+pub struct WeightedBoneDelta {
+    pub delta: format::BoneDelta,
+    pub weight: f32,
+}
+
+/// Resolved bone operations and any unavailable links in the active morphs.
+#[derive(Debug, Default)]
+pub struct BoneMorphs {
+    pub adjustments: Vec<WeightedBoneDelta>,
+    pub issues: Vec<MorphIssue>,
+}
+
+pub(crate) fn outfit_bone_morphs(
+    vfs: &Vfs,
+    outfit: &oh_formats::sim_presets::Outfit,
+) -> BoneMorphs {
+    let appearance = &outfit.appearance;
+    let species = match appearance.species {
+        Some(0x10000) => 0x100,
+        species => species.unwrap_or_default() & 0xcf00,
+    };
+    let applicability = species | appearance.age | appearance.gender;
+    let mut result = BoneMorphs::default();
+    for (index, control) in outfit.face_blends.iter().enumerate() {
+        let Some(key) = control.key.filter(|key| {
+            control.weight != 0. && matches!(key.type_id, types::FACE | types::PET_BLEND)
+        }) else {
+            continue;
+        };
+        let name = format!("face_{index}");
+        let blend = match read(vfs, key, format::parse_blend) {
+            Ok(blend) => blend,
+            Err(problem) => {
+                result.issues.push(issue(&name, None, problem));
+                continue;
+            }
+        };
+        for reference in blend.regions.into_iter().flat_map(|region| region.bones) {
+            let weight = control.weight * reference.amount;
+            let Some(target) = reference
+                .target
+                .filter(|_| weight != 0. && applicable(applicability, reference.applicability))
+            else {
+                continue;
+            };
+            let keys = match target.type_id {
+                types::BONE_DELTA => vec![target],
+                types::VPXY => match read(vfs, target, objd::parse_vpxy_references) {
+                    Ok(links) => links
+                        .into_iter()
+                        .map(|link| link.key)
+                        .filter(|key| key.type_id == types::BONE_DELTA)
+                        .collect(),
+                    Err(problem) => {
+                        result.issues.push(issue(&name, None, problem));
+                        continue;
+                    }
+                },
+                _ => {
+                    result.issues.push(issue(
+                        &name,
+                        None,
+                        MorphProblem::UnsupportedTarget { resource: target },
+                    ));
+                    continue;
+                }
+            };
+            for key in keys {
+                match read(vfs, key, format::parse_bone_deltas) {
+                    Ok(deltas) => result.adjustments.extend(
+                        deltas
+                            .into_iter()
+                            .map(|delta| WeightedBoneDelta { delta, weight }),
+                    ),
+                    Err(problem) => result.issues.push(issue(&name, None, problem)),
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Resolves the named controls and evaluates each mesh afresh from neutral vertices.
 pub fn deform<'a>(
     vfs: &Vfs,

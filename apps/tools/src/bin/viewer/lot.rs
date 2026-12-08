@@ -25,7 +25,7 @@ use oh_tools::lot_data::{
 };
 use oh_ui::viewer;
 
-use super::{character, ensure_viewport, paint_viewport};
+use super::{ensure_viewport, paint_viewport};
 use demo::actions::{ACTOR, REST, WATER};
 
 use oh_ui::{lot_data::output::LotAudio, native::lot_camera_input};
@@ -106,7 +106,7 @@ impl WalkDemo {
             .walker(ACTOR)
             .context("Courtyard actor is missing")?
             .skeleton();
-        let (mesh, pipeline, skin) = character::demo::for_lot(gpu, preview, rig)?;
+        let (mesh, pipeline, skin) = oh_ui::character_demo::for_lot(gpu, preview, rig)?;
         let mut demo = Self {
             session,
             pipeline,

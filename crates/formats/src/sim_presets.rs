@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use oh_dbpf::Tgi;
+
+use crate::types;
 
 /// Failure while reading a dependency-bearing record.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +28,16 @@ pub struct Definition {
     pub dependencies: Vec<Tgi>,
 }
 
+/// Value of the Everyday category in a definition's outfit map.
+pub const EVERYDAY_OUTFIT: u32 = 2;
+
+/// A selected outfit category and its SIMO keys in serialized order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutfitCategory {
+    pub category: u32,
+    pub outfits: Vec<Tgi>,
+}
+
 /// An ordered CAS part slot and the pairs of material resources assigned to it.
 #[derive(Debug)]
 pub struct OutfitPart {
@@ -36,12 +50,61 @@ pub struct OutfitPart {
 #[derive(Debug)]
 pub struct Outfit {
     pub version: u32,
+    pub appearance: Appearance,
     pub parts: Vec<OutfitPart>,
+    pub face_blends: Vec<FaceBlend>,
+    pub xml: Vec<OutfitXml>,
     pub dependencies: Vec<Tgi>,
+}
+
+/// The fixed appearance fields in an outfit header.
+#[derive(Debug)]
+pub struct Appearance {
+    pub age: u32,
+    pub gender: u32,
+    pub species: Option<u32>,
+    /// Slider values for the heavy, fit and thin body blends respectively.
+    pub body_weights: Option<[f32; 3]>,
+    pub skin_tone: Option<Tgi>,
+    pub skin_tone_position: Option<f32>,
+    pub hair_tone: Option<Tgi>,
+    /// The three ARGB color words stored by newer outfit versions.
+    pub hair_colors: Option<[u32; 3]>,
+    pub muscle: Option<f32>,
+    pub breast: Option<f32>,
+    pub fur_map: Option<Tgi>,
+}
+
+/// A weighted facial appearance resource referenced by the outfit.
+#[derive(Debug)]
+pub struct FaceBlend {
+    pub key: Option<Tgi>,
+    pub weight: f32,
+}
+
+/// A version 15 or later embedded UTF-16LE material preset.
+#[derive(Debug)]
+pub struct OutfitXml {
+    /// Raw prefix byte. The stock samples observed so far all have a zero marker.
+    pub marker: u8,
+    pub xml_utf16le: Vec<u8>,
 }
 
 /// Reads the IGT directory of a version 3 or 4 definition without decoding its payload.
 pub fn parse_sime(data: &[u8]) -> Result<Definition, Error> {
+    let (version, mut table, _) = sime_header(data)?;
+    let count = table.0.len() / 16;
+    let mut dependencies = Vec::new();
+    for _ in 0..count {
+        dependencies.extend(table.igt()?);
+    }
+    Ok(Definition {
+        version,
+        dependencies,
+    })
+}
+
+fn sime_header(data: &[u8]) -> Result<(u16, Reader<'_>, Reader<'_>), Error> {
     let mut reader = Reader(data, "SIME directory");
     let version = reader.short()?;
     if !matches!(version, 3 | 4) {
@@ -51,16 +114,105 @@ pub fn parse_sime(data: &[u8]) -> Result<Definition, Error> {
         });
     }
     let count = usize::from(reader.short()?);
-    let mut table = Reader(reader.take(count * 16)?, "SIME key table");
-    let mut dependencies = Vec::new();
-    for _ in 0..count {
-        dependencies.extend(table.igt()?);
+    let table = Reader(reader.take(count * 16)?, "SIME key table");
+    reader.skip(2)?; // Reserved.
+    let mut body = Reader(reader.0, "SIME properties");
+    body.take(4)?; // Check that the filename offset fits in the header.
+    Ok((version, table, Reader(reader.0, "SIME properties")))
+}
+
+/// Reads the SIME category map and resolves its 32-bit indices into the original IGT table.
+pub fn parse_sime_outfits(data: &[u8]) -> Result<Vec<OutfitCategory>, Error> {
+    // Property directory tags encode both the field identity and its stored type.
+    const OUTFIT_MAP: u32 = 0xa7a4_9cef;
+    const MAP_COUNT: u32 = 0x899c_9a6d;
+    const CATEGORY: u32 = 0x50ae_d9e7;
+    const INDICES: u32 = 0xb013_af73;
+    const CHILD_TAG: u32 = 0xfff7_5a95;
+
+    let (_, mut table, mut body) = sime_header(data)?;
+    let keys = (0..table.0.len() / 16)
+        .map(|_| table.igt())
+        .collect::<Result<Vec<_>, _>>()?;
+    let end = body.count()?;
+    let properties = Properties::read(body.take(end)?)?;
+    let map = Properties::read(properties.value(OUTFIT_MAP)?)?;
+    let mut count = Reader(map.value(MAP_COUNT)?, "SIME outfit category count");
+    let count = count.word()?;
+    if count as usize > map.offsets.len() {
+        return Err(Error::Invalid("SIME outfit category count"));
     }
-    reader.skip(6)?; // Reserved word and offset before the opaque property data.
-    Ok(Definition {
-        version,
-        dependencies,
-    })
+    let mut categories = Vec::new();
+    for index in 0..count {
+        let child = Properties::read(map.value(CHILD_TAG ^ index)?)?;
+        let category = Reader(child.value(CATEGORY)?, "SIME outfit category").word()?;
+        let mut indices = Reader(child.value(INDICES)?, "SIME outfit indices");
+        let count = indices.count()?;
+        if count > indices.0.len() / 4 {
+            return Err(Error::Truncated("SIME outfit indices"));
+        }
+        let mut outfits = Vec::new();
+        for _ in 0..count {
+            let index = indices.count()?;
+            let key = keys
+                .get(index)
+                .copied()
+                .flatten()
+                .filter(|key| key.type_id == types::SIMO)
+                .ok_or(Error::Invalid("SIME outfit key index"))?;
+            outfits.push(key);
+        }
+        categories.push(OutfitCategory { category, outfits });
+    }
+    Ok(categories)
+}
+
+struct Properties<'a> {
+    data: &'a [u8],
+    offsets: BTreeMap<u32, usize>,
+}
+
+impl<'a> Properties<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut header = Reader(bytes, "SIME property stream");
+        if !matches!(header.short()?, 1 | 2) {
+            return Err(Error::Invalid("SIME property stream version"));
+        }
+        let start = header.count()?;
+        let directory = bytes
+            .get(start..)
+            .filter(|_| start >= 6)
+            .ok_or(Error::Invalid("SIME property directory offset"))?;
+        let mut directory = Reader(directory, "SIME property directory");
+        let count = directory.short()?;
+        let mut offsets = BTreeMap::new();
+        for _ in 0..count {
+            let key = directory.word()?;
+            let offset = directory.count()?;
+            if !(6..=start).contains(&offset) || offsets.insert(key, offset).is_some() {
+                return Err(Error::Invalid("SIME property entry"));
+            }
+        }
+        Ok(Self {
+            data: &bytes[..start],
+            offsets,
+        })
+    }
+
+    fn value(&self, key: u32) -> Result<&'a [u8], Error> {
+        let &start = self
+            .offsets
+            .get(&key)
+            .ok_or(Error::Invalid("missing SIME outfit property"))?;
+        let end = self
+            .offsets
+            .values()
+            .copied()
+            .filter(|&offset| offset > start)
+            .min()
+            .unwrap_or(self.data.len());
+        Ok(&self.data[start..end])
+    }
 }
 
 /// Reads version 7 through 21 outfit slots and their declared dependencies.
@@ -78,10 +230,15 @@ pub fn parse_simo(data: &[u8]) -> Result<Outfit, Error> {
 }
 
 fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
-    body.skip(24)?;
+    body.skip(12)?;
+    let age = body.word()?;
+    let gender = body.word()?;
+    body.skip(4)?;
+    let skin_tone = body.igt()?;
+    let hair_tone = body.igt()?;
     let mut dependencies = Vec::new();
-    dependencies.extend(body.igt()?);
-    dependencies.extend(body.igt()?);
+    dependencies.extend(skin_tone);
+    dependencies.extend(hair_tone);
     body.skip(8)?;
     let mut parts = Vec::new();
     for _ in 0..body.byte()? {
@@ -106,7 +263,22 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     }
     Ok(Outfit {
         version: 7,
+        appearance: Appearance {
+            age,
+            gender,
+            species: None,
+            body_weights: None,
+            skin_tone,
+            skin_tone_position: None,
+            hair_tone,
+            hair_colors: None,
+            muscle: None,
+            breast: None,
+            fur_map: None,
+        },
         parts,
+        face_blends: Vec::new(),
+        xml: Vec::new(),
         dependencies,
     })
 }
@@ -128,13 +300,9 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
         .collect::<Result<Vec<_>, _>>()?;
     let mut dependencies: Vec<_> = keys.iter().copied().flatten().collect();
     let mut body = Reader(body, "SIMO body");
-    skip_preset_fields(&mut body, version)?;
-    indexed(&mut body, &keys, wide, "skin tone")?;
-    if version == 8 {
-        indexed(&mut body, &keys, false, "hair tone")?;
-    }
-    body.skip(4)?; // Tone slider.
-    dependencies.extend(read_detail_fields(&mut body, version)?);
+    let xml = read_outfit_prefix(&mut body, version)?;
+    let appearance = read_appearance(&mut body, version, &keys)?;
+    dependencies.extend(appearance.fur_map);
 
     let mut parts = Vec::new();
     for _ in 0..body.byte()? {
@@ -156,9 +324,12 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     if body.byte()? != 0 {
         return Err(Error::Invalid("SIMO separator"));
     }
+    let mut face_blends = Vec::new();
     for _ in 0..body.byte()? {
-        indexed(&mut body, &keys, wide, "face part")?;
-        body.skip(4)?; // Weight.
+        face_blends.push(FaceBlend {
+            key: indexed(&mut body, &keys, wide, "face part")?,
+            weight: body.float("SIMO face weight")?,
+        });
     }
     if version < 10 {
         body.skip(4)?;
@@ -168,21 +339,27 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     }
     Ok(Outfit {
         version,
+        appearance,
         parts,
+        face_blends,
+        xml,
         dependencies,
     })
 }
 
-fn skip_preset_fields(body: &mut Reader<'_>, version: u32) -> Result<(), Error> {
+fn read_outfit_prefix(body: &mut Reader<'_>, version: u32) -> Result<Vec<OutfitXml>, Error> {
+    let mut presets = Vec::new();
     if version >= 15 {
         for _ in 0..body.count()? {
-            body.skip(1)?;
+            let slot = body.byte()?;
             let units = body.count()?;
-            body.skip(
-                units
-                    .checked_mul(2)
-                    .ok_or(Error::Invalid("SIMO XML preset length"))?,
-            )?;
+            let len = units
+                .checked_mul(2)
+                .ok_or(Error::Invalid("SIMO XML preset length"))?;
+            presets.push(OutfitXml {
+                marker: slot,
+                xml_utf16le: body.take(len)?.to_vec(),
+            });
         }
     } else if version >= 9 {
         let words = body.count()?;
@@ -195,27 +372,67 @@ fn skip_preset_fields(body: &mut Reader<'_>, version: u32) -> Result<(), Error> 
     if version >= 14 {
         body.skip(8)?;
     }
-    body.skip(if version >= 9 { 32 } else { 24 })
+    Ok(presets)
 }
 
-fn read_detail_fields(body: &mut Reader<'_>, version: u32) -> Result<Option<Tgi>, Error> {
+fn read_appearance(
+    body: &mut Reader<'_>,
+    version: u32,
+    keys: &[Option<Tgi>],
+) -> Result<Appearance, Error> {
+    let body_weights = [
+        body.float("SIMO body weight")?,
+        body.float("SIMO fitness")?,
+        body.float("SIMO body weight")?,
+    ];
+    if version >= 9 {
+        body.skip(4)?;
+    }
+    let age = body.word()?;
+    let gender = body.word()?;
+    let species = body.word()?;
+    if version >= 9 {
+        body.skip(4)?;
+    }
+    let skin_tone = indexed(body, keys, version >= 21, "skin tone")?;
+    let hair_tone = (version == 8)
+        .then(|| indexed(body, keys, false, "hair tone"))
+        .transpose()?
+        .flatten();
+    let skin_tone_position = body.float("SIMO skin tone position")?;
+    let mut appearance = Appearance {
+        age,
+        gender,
+        species: Some(species),
+        body_weights: Some(body_weights),
+        skin_tone,
+        skin_tone_position: Some(skin_tone_position),
+        hair_tone,
+        hair_colors: None,
+        muscle: None,
+        breast: None,
+        fur_map: None,
+    };
     match version {
         8 => body.skip(4)?,
         9..=13 => body.skip(1)?,
         _ => {
             if version >= 17 {
-                body.skip(if version >= 18 { 8 } else { 4 })?;
+                appearance.muscle = Some(body.float("SIMO muscle weight")?);
             }
-            body.skip(12)?; // Hair color words.
+            if version >= 18 {
+                appearance.breast = Some(body.float("SIMO breast weight")?);
+            }
+            appearance.hair_colors = Some([body.word()?, body.word()?, body.word()?]);
             if version >= 19 {
                 body.skip(8)?;
             }
             if version >= 20 {
-                return body.tgi();
+                appearance.fur_map = body.tgi()?;
             }
         }
     }
-    Ok(None)
+    Ok(appearance)
 }
 
 fn indexed(
@@ -267,6 +484,14 @@ impl<'a> Reader<'a> {
     }
     fn word(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+    fn float(&mut self, field: &'static str) -> Result<f32, Error> {
+        let float = f32::from_bits(self.word()?);
+        if float.is_finite() {
+            Ok(float)
+        } else {
+            Err(Error::Invalid(field))
+        }
     }
     fn count(&mut self) -> Result<usize, Error> {
         Ok(self.word()? as usize)

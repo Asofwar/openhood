@@ -21,6 +21,8 @@ pub enum Issue {
 pub struct Problem {
     pub key: Tgi,
     pub issue: Issue,
+    /// Directly referencing records reachable from the audited root.
+    pub referrers: Vec<Tgi>,
 }
 
 /// Compatibility report for one unique definition, outfit, or bin entry.
@@ -72,10 +74,23 @@ fn audit(vfs: &Vfs, cache: &mut HashMap<Tgi, Node>, key: Tgi) -> Report {
             problems.push(Problem {
                 key: next,
                 issue: issue.clone(),
+                referrers: Vec::new(),
             });
         }
     }
     problems.sort_unstable_by_key(|problem| problem.key);
+    if !problems.is_empty() {
+        for parent in &visited {
+            for target in &cache[parent].links {
+                if let Ok(index) = problems.binary_search_by_key(target, |problem| problem.key) {
+                    problems[index].referrers.push(*parent);
+                }
+            }
+        }
+        for problem in &mut problems {
+            problem.referrers.sort_unstable();
+        }
+    }
     let root = &cache[&key];
     let missing_direct = root
         .links

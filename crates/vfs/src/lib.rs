@@ -88,6 +88,7 @@ impl Stamp {
 
 struct File {
     path: PathBuf,
+    label: String,
     stamp: Stamp,
     priority: i32,
     package: OnceLock<Package>,
@@ -187,6 +188,15 @@ impl Vfs {
             .map(|index| self.rows[index])
     }
 
+    /// Returns the winning package path and source label for an indexed resource.
+    pub fn source(&self, resource: &ResourceRef) -> Option<(&Path, &str)> {
+        if self.get(&resource.tgi) != Some(*resource) {
+            return None;
+        }
+        let file = self.files.get(resource.package as usize)?;
+        Some((&file.path, &file.label))
+    }
+
     /// Reads the winning resource, borrowing uncompressed data when possible.
     ///
     /// References are valid for the VFS that issued them.
@@ -282,6 +292,7 @@ fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usiz
         files.push(File {
             stamp: Stamp::read(&path)?,
             path,
+            label: sources[source_id].label.clone(),
             priority,
             package: OnceLock::new(),
         });

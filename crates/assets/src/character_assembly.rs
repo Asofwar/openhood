@@ -22,6 +22,19 @@ pub fn register(server: &mut AssetServer) -> Result<()> {
 
 /// Queues the selected parts. Each worker resolves a part without waiting on other workers.
 pub fn request(server: &AssetServer, spec: &CharacterSpec, lod: u8) -> Result<CharacterRequest> {
+    request_parts(server, spec, Some(lod))
+}
+
+/// Queues an installed outfit at the highest available detail per part.
+pub fn request_installed(server: &AssetServer, spec: &CharacterSpec) -> Result<CharacterRequest> {
+    request_parts(server, spec, None)
+}
+
+fn request_parts(
+    server: &AssetServer,
+    spec: &CharacterSpec,
+    lod: Option<u8>,
+) -> Result<CharacterRequest> {
     spec.validate()?;
     Ok(CharacterRequest {
         lod,
@@ -35,7 +48,7 @@ pub fn request(server: &AssetServer, spec: &CharacterSpec, lod: u8) -> Result<Ch
 
 /// An in-flight request that pins the shared parts to the cache.
 pub struct CharacterRequest {
-    lod: u8,
+    lod: Option<u8>,
     parts: Vec<(PartSelection, Handle<Part>)>,
 }
 
@@ -58,7 +71,7 @@ impl CharacterRequest {
                 }
             }
         }
-        Some(combine(candidates, issues))
+        Some(combine(candidates, issues, self.lod.is_some()))
     }
 }
 
@@ -435,12 +448,17 @@ fn draw_layer(category: casp::Category) -> Option<u8> {
 fn select(
     selection: &PartSelection,
     part: AssetRef<Part>,
-    requested: u8,
+    requested: Option<u8>,
     issues: &mut Vec<AssemblyIssue>,
 ) -> Option<ScenePart> {
     let key = selection.key;
     issues.extend(part.issues.iter().cloned());
-    if draw_layer(part.category).is_none() {
+    let installed = requested.is_none();
+    if !(if installed {
+        part.category.name().is_some()
+    } else {
+        draw_layer(part.category).is_some()
+    }) {
         issues.push(AssemblyIssue::UnsupportedCategory {
             part: key,
             category: part.category,
@@ -453,23 +471,31 @@ fn select(
         let level = level?;
         complete(indices).then_some((level, indices.as_slice()))
     });
-    let nearest =
-        tagged.min_by_key(|(level, _)| (level.abs_diff(requested), std::cmp::Reverse(*level)));
+    let nearest = tagged.min_by_key(|(level, _)| {
+        requested.map_or((0, *level), |requested| {
+            (level.abs_diff(requested), u8::MAX - level)
+        })
+    });
     let (lod, specific) =
         nearest.map_or((None, &[][..]), |(level, indices)| (Some(level), indices));
-    if !complete(common) || (common.is_empty() && specific.is_empty()) {
+    // Installed overlay parts can reference a VPXY with no GEOM entries.
+    // A failed proxy or mesh still records a resource error above.
+    let material_only = installed && part.levels.is_empty() && part.issues.is_empty();
+    if !complete(common) || (!material_only && common.is_empty() && specific.is_empty()) {
         issues.push(AssemblyIssue::PartUnavailable {
             part: key,
             reason: "no complete drawable detail level".into(),
         });
         return None;
     }
-    if lod != Some(requested) && part.levels.keys().any(Option::is_some) {
-        issues.push(AssemblyIssue::LodFallback {
-            part: key,
-            requested,
-            selected: lod,
-        });
+    if let Some(requested) = requested {
+        if lod != Some(requested) && part.levels.keys().any(Option::is_some) {
+            issues.push(AssemblyIssue::LodFallback {
+                part: key,
+                requested,
+                selected: lod,
+            });
+        }
     }
     let mut seen = BTreeSet::new();
     let mut mesh_indices: Vec<_> = common
@@ -504,7 +530,11 @@ fn select(
     })
 }
 
-fn combine(mut parts: Vec<ScenePart>, mut issues: Vec<AssemblyIssue>) -> CharacterScene {
+fn combine(
+    mut parts: Vec<ScenePart>,
+    mut issues: Vec<AssemblyIssue>,
+    authored: bool,
+) -> CharacterScene {
     let mut winners = BTreeMap::new();
     // Exclusive slots use the last valid selection. Accessories may be layered.
     for part in &parts {
@@ -527,15 +557,23 @@ fn combine(mut parts: Vec<ScenePart>, mut issues: Vec<AssemblyIssue>) -> Charact
         _ => true,
     });
     parts.sort_by(|left, right| {
-        (draw_layer(left.category), left.data.overlay_priority)
-            .cmp(&(draw_layer(right.category), right.data.overlay_priority))
+        (
+            draw_layer(left.category).unwrap_or(7),
+            left.data.overlay_priority,
+        )
+            .cmp(&(
+                draw_layer(right.category).unwrap_or(7),
+                right.data.overlay_priority,
+            ))
             .then_with(|| left.data.sort_priority.total_cmp(&right.data.sort_priority))
     });
     let mut usable = true;
-    for category in [FACE, TOP, BOTTOM] {
-        if !winners.contains_key(&category) {
-            issues.push(AssemblyIssue::MissingRequired { category });
-            usable = false;
+    if authored {
+        for category in [FACE, TOP, BOTTOM] {
+            if !winners.contains_key(&category) {
+                issues.push(AssemblyIssue::MissingRequired { category });
+                usable = false;
+            }
         }
     }
     let mut bounds: Option<Bounds> = None;
@@ -561,6 +599,6 @@ fn combine(mut parts: Vec<ScenePart>, mut issues: Vec<AssemblyIssue>) -> Charact
         parts,
         bounds,
         issues,
-        usable,
+        usable: usable && bounds.is_some(),
     }
 }

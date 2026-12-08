@@ -1,6 +1,9 @@
 use oh_dbpf::Tgi;
 
-use crate::rcol::{self, reader::Reader};
+use crate::{
+    rcol::{self, reader::Reader},
+    types,
+};
 
 /// A structural error or an unconfirmed morph format version.
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +16,62 @@ pub enum Error {
     Placeholder,
     #[error(transparent)]
     Input(#[from] rcol::Error),
+}
+
+/// One BOND adjustment addressed by the rig's stored bone hash.
+#[derive(Debug, PartialEq)]
+pub struct BoneDelta {
+    pub hash: u32,
+    pub translation: [f32; 3],
+    pub scale: [f32; 3],
+    /// Offsets to the local bind quaternion in XYZW order.
+    pub rotation: [f32; 4],
+}
+
+/// Decodes the untagged version-one BOND block from its RCOL container.
+pub fn parse_bone_deltas(data: &[u8]) -> Result<Vec<BoneDelta>, Error> {
+    let container = rcol::parse(data)?;
+    let mut blocks = container
+        .chunks
+        .iter()
+        .filter(|block| block.tgi.type_id == types::BONE_DELTA);
+    let block = blocks.next().ok_or(Error::Invalid("BOND chunk"))?;
+    if blocks.next().is_some() {
+        return Err(Error::Invalid("multiple BOND chunks"));
+    }
+    let mut reader = Reader::new(block.data, "BOND chunk");
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: "BOND",
+            version,
+        });
+    }
+    let count = reader.count()?;
+    if count.checked_mul(44) != Some(reader.remaining().len()) {
+        return Err(Error::Invalid("BOND adjustment table size"));
+    }
+    (0..count)
+        .map(|_| {
+            Ok(BoneDelta {
+                hash: reader.word()?,
+                translation: bone_components(&mut reader)?,
+                scale: bone_components(&mut reader)?,
+                rotation: bone_components(&mut reader)?,
+            })
+        })
+        .collect()
+}
+
+fn bone_components<const N: usize>(reader: &mut Reader<'_>) -> Result<[f32; N], Error> {
+    let mut values = [0.; N];
+    for value in &mut values {
+        *value = f32::from_bits(reader.word()?);
+        if !value.is_finite() {
+            return Err(Error::Invalid("nonfinite BOND component"));
+        }
+    }
+    Ok(values)
 }
 
 /// Optional position and normal contributions for one source vertex ID.
@@ -96,6 +155,7 @@ pub fn parse_geometry(data: &[u8]) -> Result<Geometry, Error> {
             let first_vertex = regions.word()?;
             let vertex_count = regions.word()?;
             let level_vectors = regions.count()?;
+            let vector_base = vector_total as i64;
             vector_total = vector_total
                 .checked_add(level_vectors)
                 .filter(|&count| count <= vector_count)
@@ -112,13 +172,17 @@ pub fn parse_geometry(data: &[u8]) -> Result<Geometry, Error> {
             for (index, word) in flags.chunks_exact(2).enumerate() {
                 let word = i16::from_le_bytes([word[0], word[1]]);
                 cursor += i64::from(word >> 2);
+                let vector_index = vector_base + cursor;
                 let position = if word & 1 != 0 {
-                    Some(vector(vectors, cursor)?)
+                    Some(vector(vectors, vector_index)?)
                 } else {
                     None
                 };
                 let normal = if word & 2 != 0 {
-                    Some(vector(vectors, cursor + i64::from(position.is_some()))?)
+                    Some(vector(
+                        vectors,
+                        vector_index + i64::from(position.is_some()),
+                    )?)
                 } else {
                     None
                 };
