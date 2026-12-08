@@ -1,3 +1,20 @@
 //! Audio playback and mixing.
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+mod device;
+mod mixer;
+mod pcm;
+mod synth;
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub use device::{DeviceError, Output};
+pub use mixer::{Bank, Command, Listener, MixError, Mixer, MixerStats, Sound};
+pub use pcm::{Clip, PcmError};
+pub use synth::demo_bank;
+
+/// Native rate of the authored audio bank and internal stereo mixer.
+pub const SAMPLE_RATE: u32 = 48_000;
+/// Mixer frames per fixed 60 Hz simulation tick.
+pub const FRAMES_PER_TICK: u64 = 800;

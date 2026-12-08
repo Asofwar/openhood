@@ -8,9 +8,9 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuImage, GpuMaterials, GpuMesh, InstanceBatch, InstanceBuffer, InstanceSubmission,
+    GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer, InstanceSubmission,
     OrbitCamera, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
-    SceneLight, SceneRenderer, SceneTimes, StaticBatch,
+    SceneLight, SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings};
 pub use view::{CameraView, Instance};

@@ -1,5 +1,27 @@
-use oh_world::lot::{LotScene, LotSpec, ObjectSpec, RoomSpec};
+use oh_world::lot::{CharacterFrame, LotScene, LotSpec, ObjectSpec, RoomSpec};
 use serde_json::{json, Value};
+
+#[test]
+fn character_snapshot_validates_updates_and_clears_on_lot_replacement() {
+    let spec = serde_json::to_vec(&fixture()).unwrap();
+    let frame = |tick, x| CharacterFrame {
+        id: 1,
+        tick,
+        level: 1,
+        position: [x, 0.0, 0.0],
+        palette: vec![[0.0; 16]],
+    };
+    let mut scene = LotScene::default();
+    assert!(scene.publish_character(frame(0, 0.0)).is_err());
+    scene.replace_json(&spec).unwrap();
+    scene.publish_character(frame(2, 1.0)).unwrap();
+    scene.publish_character(frame(2, 1.5)).unwrap();
+    assert!(scene.publish_character(frame(1, 0.0)).is_err());
+    assert!(scene.publish_character(frame(3, f32::NAN)).is_err());
+    assert_eq!(scene.character(1).unwrap().position[0], 1.5);
+    scene.replace_json(&spec).unwrap();
+    assert!(scene.character(1).is_none());
+}
 
 fn fixture() -> Value {
     json!({

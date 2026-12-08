@@ -28,10 +28,14 @@ clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
+oh-anim = { path = "../../crates/anim" }
 oh-assets = { path = "../../crates/assets" }
+oh-audio = { path = "../../crates/audio" }
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }
+oh-script = { path = "../../crates/script" }
+oh-sim = { path = "../../crates/sim" }
 oh-ui = { path = "../../crates/ui" }
 oh-vfs = { path = "../../crates/vfs" }
 oh-world = { path = "../../crates/world" }
@@ -45,6 +49,7 @@ walkdir = "2"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

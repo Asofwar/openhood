@@ -51,12 +51,79 @@ struct Args {
     /// Supply an optional authored package or package directory for the lot.
     #[arg(long, requires = "lot", value_name = "PATH")]
     lot_assets: Vec<PathBuf>,
+    /// Print the authored Courtyard route without opening a window.
+    #[arg(long, requires = "lot")]
+    trace_route: bool,
+    /// Print Courtyard's fixed-tick needs decisions and results without opening a window.
+    #[arg(long, requires = "lot", conflicts_with = "trace_route")]
+    trace_needs: bool,
+    /// Start Courtyard with its character and autonomous needs enabled.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "verify_character"])]
+    character_demo: bool,
+    /// Replay the Courtyard character scenario and print diagnostics without opening a window.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs"])]
+    verify_character: bool,
 }
 
 fn main() -> Result<()> {
     #[cfg(feature = "profiling")]
     let _tracy = tracy_client::Client::start();
     let args = Args::parse();
+    if args.character_demo || args.verify_character {
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(oh_tools::lot_data::demo::PRESET),
+            "the character demo requires demo:courtyard"
+        );
+    }
+    if args.verify_character {
+        for line in oh_tools::lot_data::character_demo::verify()?.lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if args.trace_needs {
+        use oh_tools::lot_data::demo::{self as courtyard, actions};
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(courtyard::PRESET),
+            "the needs trace requires demo:courtyard"
+        );
+        let lot = courtyard::courtyard();
+        let nav = courtyard::courtyard_navigation(&lot)?;
+        let mut scene = actions::scene(&lot, &nav)?;
+        scene.configure_needs(actions::ACTOR, actions::needs_profile()?, true)?;
+        for _ in 0..1_200 {
+            scene.tick(&nav, oh_script::evaluate)?;
+            scene.take_events();
+            for event in scene.take_need_events() {
+                println!(
+                    "tick={:04} actor={} energy_milli={} engagement_milli={} {:?}",
+                    event.tick,
+                    event.actor,
+                    event.values.energy_milli,
+                    event.values.engagement_milli,
+                    event.kind
+                );
+            }
+        }
+        return Ok(());
+    }
+    if args.trace_route {
+        use oh_tools::lot_data::demo as courtyard;
+        anyhow::ensure!(
+            args.lot.as_deref() == Some(courtyard::PRESET),
+            "the route trace requires demo:courtyard"
+        );
+        let nav = courtyard::courtyard_navigation(&courtyard::courtyard())?;
+        let [start, goal] = courtyard::NAVIGATION_ROUTE;
+        for point in nav.route(start, &[goal])?.waypoints() {
+            let [x, y, z] = point.position;
+            let arrival = point
+                .transition
+                .map_or_else(String::new, |id| format!(" via {id}"));
+            println!("level {} ({x:.3}, {y:.3}, {z:.3}){arrival}", point.level);
+        }
+        return Ok(());
+    }
     let locale = stbl::locale_id(&args.lang).context("unsupported localization locale")?;
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -91,6 +158,7 @@ fn main() -> Result<()> {
                 args.lot_assets,
                 locale,
                 args.cache_mib,
+                args.character_demo,
             )?)),
             (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                 cc,

@@ -12,10 +12,12 @@ use crate::character_material::{ComposedMaterial, ComposedTexture, Map, Material
 use crate::gpu_texture::{image, upload};
 
 mod scene;
+mod skinning;
 pub use scene::{
     PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneTimes,
     StaticBatch,
 };
+pub use skinning::{Influence, Skinning, SkinningPipeline};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -446,6 +448,17 @@ impl PreviewRenderer {
         materials: &GpuMaterials,
         part_images: &[Option<usize>],
     ) -> Result<GpuMesh> {
+        self.upload_mesh(device, mesh, materials, part_images, BufferUsages::VERTEX)
+    }
+
+    fn upload_mesh(
+        &self,
+        device: &Device,
+        mesh: &PreparedMesh,
+        materials: &GpuMaterials,
+        part_images: &[Option<usize>],
+        vertex_usage: BufferUsages,
+    ) -> Result<GpuMesh> {
         ensure!(
             part_images.len() == mesh.parts.len()
                 && part_images
@@ -468,7 +481,7 @@ impl PreviewRenderer {
         let vertex = buffer(
             "Preview vertices",
             bytemuck::cast_slice(&mesh.vertices),
-            BufferUsages::VERTEX,
+            vertex_usage,
         )?;
         let triangles = buffer(
             "Preview triangles",

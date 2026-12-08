@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "joints": [
+    {"id":1,"name":"origin"},
+    {"id":10,"name":"pelvis","parent":1,"rest":{"translation":[0,0.9,0]}},
+    {"id":20,"name":"chest","parent":10,"rest":{"translation":[0,0.37,0]}},
+    {"id":21,"name":"head","parent":20,"rest":{"translation":[0,0.26,0]}},
+    {"id":30,"name":"left_upper_leg","parent":10,"rest":{"translation":[0.13,-0.02,0]}},
+    {"id":31,"name":"left_shin","parent":30,"rest":{"translation":[0,-0.42,0]}},
+    {"id":32,"name":"left_foot","parent":31,"rest":{"translation":[0,-0.39,0]}},
+    {"id":40,"name":"right_upper_leg","parent":10,"rest":{"translation":[-0.13,-0.02,0]}},
+    {"id":41,"name":"right_shin","parent":40,"rest":{"translation":[0,-0.42,0]}},
+    {"id":42,"name":"right_foot","parent":41,"rest":{"translation":[0,-0.39,0]}},
+    {"id":50,"name":"left_upper_arm","parent":20,"rest":{"translation":[0.25,0.1,0]}},
+    {"id":51,"name":"left_forearm","parent":50,"rest":{"translation":[0,-0.27,0]}},
+    {"id":52,"name":"left_hand","parent":51,"rest":{"translation":[0,-0.23,0]}},
+    {"id":60,"name":"right_upper_arm","parent":20,"rest":{"translation":[-0.25,0.1,0]}},
+    {"id":61,"name":"right_forearm","parent":60,"rest":{"translation":[0,-0.27,0]}},
+    {"id":62,"name":"right_hand","parent":61,"rest":{"translation":[0,-0.23,0]}}
+  ]
+}

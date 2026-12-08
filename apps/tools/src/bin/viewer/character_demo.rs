@@ -1,13 +1,21 @@
 use std::{collections::BTreeMap, f32::consts::TAU, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use oh_anim::Skeleton;
 use oh_assets::{
     character::{CharacterSpec, PartSelection},
     morphs::Binding,
 };
 use oh_dbpf::{PackageWriter, Tgi};
-use oh_formats::{casp, types};
-use oh_render::preview::{PixelLayout, PreparedTexture};
+use oh_formats::{
+    casp,
+    rcol::{Mesh, MeshPart},
+    types,
+};
+use oh_render::preview::{
+    prepare_mesh, wgpu, GpuMesh, Influence, PixelLayout, PreparedTexture, PreviewRenderer,
+    Skinning, SkinningPipeline,
+};
 
 const HEAD: Tgi = key(types::CASP, 1);
 const HAIR: Tgi = key(types::CASP, 2);
@@ -300,9 +308,116 @@ fn shapes() -> [(Tgi, u32, Shape); 5] {
     ]
 }
 
+pub fn skin(skeleton: &Skeleton) -> Result<BTreeMap<Tgi, Vec<Influence>>> {
+    shapes()
+        .into_iter()
+        .map(|(part, _, shape)| {
+            let mut influences = Vec::with_capacity(shape.vertices.len());
+            for ring in shape.vertices.as_chunks::<RING_VERTICES>().0 {
+                let [x, y, _] = ring[0].0;
+                let (lower, upper, blend) = ring_joints(part, x, y);
+                let slot = |joint| -> Result<u32> {
+                    Ok(skeleton
+                        .slot(joint)
+                        .context("missing mannequin joint")?
+                        .try_into()?)
+                };
+                let influence = Influence::new(
+                    [slot(lower)?, slot(upper)?, 0, 0],
+                    [1. - blend, blend, 0., 0.],
+                    skeleton.joints().len(),
+                )?;
+                influences.extend(std::iter::repeat_n(influence, RING_VERTICES));
+            }
+            Ok((part, influences))
+        })
+        .collect()
+}
+
+pub fn for_lot(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    rig: &Skeleton,
+) -> Result<(GpuMesh, SkinningPipeline, Skinning)> {
+    let mut mesh = Mesh::default();
+    let mut images = Vec::new();
+    let mut influences = Vec::new();
+    let weights = skin(rig)?;
+    for (part, _, shape) in shapes()
+        .into_iter()
+        .filter(|(part, _, _)| matches!(*part, HEAD | HAIR | COVERALL))
+    {
+        let base = u32::try_from(mesh.positions.len())?;
+        for (position, normal, uv) in shape.vertices {
+            mesh.positions.push(position);
+            mesh.normals.push(normal);
+            mesh.uvs.push(uv);
+        }
+        let start = mesh.indices.len();
+        mesh.indices.extend(
+            shape
+                .indices
+                .into_iter()
+                .map(|index| base + u32::from(index)),
+        );
+        mesh.parts.push(MeshPart {
+            name: 0,
+            indices: start..mesh.indices.len(),
+            flags: 0,
+            materials: vec![],
+            textures: vec![],
+        });
+        images.push(preview.upload_image(device, queue, &texture(part)));
+        influences.extend_from_slice(&weights[&part]);
+    }
+    let pipeline = SkinningPipeline::new(device)?;
+    let materials = preview.bind_images(&images);
+    let draws: Vec<_> = (0..images.len()).map(Some).collect();
+    let (mesh, skin) = pipeline.upload(
+        device,
+        preview,
+        &prepare_mesh(&mesh)?,
+        (&materials, &draws),
+        &influences,
+        rig.joints().len(),
+    )?;
+    Ok((mesh, pipeline, skin))
+}
+
+fn ring_joints(part: Tgi, x: f32, y: f32) -> (u32, u32, f32) {
+    let blend = |start: f32, end: f32| ((y - start) / (end - start)).clamp(0., 1.);
+    if matches!(part, HEAD | HAIR) {
+        (21, 21, 0.)
+    } else if x.abs() > 0.3 {
+        let arm = if x > 0. { 50 } else { 60 };
+        if y < 1.0 {
+            (arm + 2, arm + 1, blend(0.77, 1.0))
+        } else if y < 1.36 {
+            (arm + 1, arm, blend(1.0, 1.36))
+        } else {
+            (arm, 20, blend(1.36, 1.52))
+        }
+    } else if x != 0. {
+        let leg = if x > 0. { 30 } else { 40 };
+        if y < 0.21 {
+            (leg + 2, leg + 1, blend(0.10, 0.21))
+        } else if y < 0.63 {
+            (leg + 1, leg, blend(0.42, 0.63))
+        } else {
+            (leg, 10, blend(0.73, 0.92))
+        }
+    } else if y >= 1.54 {
+        (20, 21, blend(1.54, 1.62))
+    } else {
+        (10, 20, blend(0.99, 1.35))
+    }
+}
+
+const RING_VERTICES: usize = 17;
+
 impl Shape {
     fn rings(&mut self, x: f32, z: f32, rings: &[(f32, f32, f32)]) {
-        const STEPS: u16 = 16;
+        const STEPS: u16 = RING_VERTICES as u16 - 1;
         let begin = self.vertices.len() as u16;
         for (row, &(y, width, depth)) in rings.iter().enumerate() {
             let low = rings[row.saturating_sub(1)];
@@ -473,6 +588,11 @@ mod tests {
         assert_ne!(wider[&COVERALL], workshop[&COVERALL]);
         assert_eq!(wider[&HEAD], workshop[&HEAD]);
         assert_eq!(render(Controls::preset(0))?, workshop);
+        let rig = oh_anim::demo::skeleton()?;
+        let skin = skin(&rig)?;
+        for (part, vertices) in workshop.iter().chain(&field) {
+            assert_eq!(skin[part].len(), vertices.len());
+        }
         assert_eq!(assets.metrics().loads, 5);
         Ok(())
     }

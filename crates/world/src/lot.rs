@@ -1,4 +1,6 @@
-use anyhow::Result;
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Context, Result};
 use bevy_ecs::{component::Component, entity::Entity, world::World};
 
 mod spec;
@@ -17,11 +19,22 @@ pub struct Lot {
     pub levels: Vec<LevelSpec>,
 }
 
+/// Render snapshot of a live character. Skin matrices are in world coordinates.
+#[derive(Component)]
+pub struct CharacterFrame {
+    pub id: u32,
+    pub tick: u64,
+    pub level: u32,
+    pub position: [f32; 3],
+    pub palette: Vec<[f32; 16]>,
+}
+
 /// Owns the ECS state of one independently authored lot.
 #[derive(Default)]
 pub struct LotScene {
     world: World,
     root: Option<Entity>,
+    characters: BTreeMap<u32, Entity>,
 }
 
 impl LotScene {
@@ -43,6 +56,47 @@ impl LotScene {
     /// Borrows the ECS state for read-only inspection.
     pub fn world(&self) -> &World {
         &self.world
+    }
+
+    /// Publishes one character snapshot atomically. A later interpolation of the same tick is allowed.
+    pub fn publish_character(&mut self, frame: CharacterFrame) -> Result<()> {
+        let lot = self
+            .root
+            .and_then(|root| self.world.get::<Lot>(root))
+            .context("no open lot")?;
+        let valid_level = if lot.levels.is_empty() {
+            frame.level == 0
+        } else {
+            lot.levels.iter().any(|level| level.id == frame.level)
+        };
+        ensure!(
+            frame.id > 0
+                && valid_level
+                && !frame.palette.is_empty()
+                && frame
+                    .position
+                    .iter()
+                    .chain(frame.palette.iter().flatten())
+                    .all(|value| value.is_finite()),
+            "invalid character snapshot"
+        );
+        if let Some(&entity) = self.characters.get(&frame.id) {
+            let previous = self
+                .world
+                .get::<CharacterFrame>(entity)
+                .context("missing character snapshot")?;
+            ensure!(frame.tick >= previous.tick, "stale character snapshot");
+            self.world.entity_mut(entity).insert(frame);
+        } else {
+            self.characters
+                .insert(frame.id, self.world.spawn(frame).id());
+        }
+        Ok(())
+    }
+
+    /// Returns the published pose of a character by its stable actor ID.
+    pub fn character(&self, id: u32) -> Option<&CharacterFrame> {
+        self.world.get(*self.characters.get(&id)?)
     }
 
     /// Exports the active scene with stable author IDs and no Bevy entity handles.
@@ -97,6 +151,7 @@ impl LotScene {
         Self {
             world,
             root: Some(root),
+            characters: BTreeMap::new(),
         }
     }
 }

@@ -1,5 +1,5 @@
-use anyhow::Result;
-use glam::Vec3;
+use anyhow::{Context, Result};
+use glam::{Vec2, Vec3};
 use oh_assets::AssetServer;
 use oh_dbpf::Tgi;
 use oh_formats::{
@@ -7,6 +7,9 @@ use oh_formats::{
     types,
 };
 use oh_render::preview::{prepare_mesh, PixelLayout, PreparedTexture};
+use oh_sim::navigation::{
+    Agent, Direction, Footprint, Location, Navigation, Transition, TransitionSurface,
+};
 use oh_vfs::Vfs;
 use oh_world::lot::{
     AssetKey, Axis, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, Opening,
@@ -15,11 +18,19 @@ use oh_world::lot::{
 
 use crate::viewer_data::{ColorLod, TextureOptions};
 
+/// Authored Courtyard actions and targets.
+pub mod actions;
+
 /// Built-in preset name used by the lot viewer.
 pub const PRESET: &str = "demo:courtyard";
 /// Display name of the built-in lot.
 pub const NAME: &str = "Courtyard Studio";
+/// Start and approach points of the authored entrance-to-gallery route.
+pub const NAVIGATION_ROUTE: [Location; 2] =
+    [Location::new(1, [12., 15.]), Location::new(2, [12., 7.])];
 const GROUP: u32 = 0x4f48_0007;
+const STAIR_LENGTH: f32 = 3.6;
+const STAIR_HALF_WIDTH: f32 = 0.51;
 pub(super) const MISSING_MODEL: Tgi = key(types::MLOD, 999);
 
 const fn key(type_id: u32, instance: u64) -> Tgi {
@@ -221,6 +232,72 @@ pub fn courtyard() -> LotSpec {
     }
 }
 
+/// Builds navigation using Courtyard's authored stairs and scaled object footprints.
+pub fn courtyard_navigation(lot: &LotSpec) -> Result<Navigation> {
+    let agent = Agent::default();
+    let stair = lot
+        .objects
+        .iter()
+        .find(|object| object.model.0 == key(types::MLOD, 4))
+        .context("Courtyard stair placement is missing")?;
+    let position = |object: &ObjectSpec, local: Vec2| {
+        let (sin, cos) = object.yaw.sin_cos();
+        Vec2::new(object.position[0], object.position[2])
+            + object.scale * Vec2::new(cos * local.x + sin * local.y, cos * local.y - sin * local.x)
+    };
+    let offset = agent.radius + agent.spacing * 0.75;
+    let from = position(stair, Vec2::new(0., -offset / stair.scale));
+    let to = position(stair, Vec2::new(0., STAIR_LENGTH + offset / stair.scale));
+    let stairs = Transition {
+        id: stair.id,
+        from: Location::new(stair.level, from.to_array()),
+        to: Location::new(2, to.to_array()),
+        direction: Direction::Both,
+        through: Some(stair.id),
+        surface: TransitionSurface::Stairs {
+            treads: 12,
+            landing: offset,
+            width: 2. * STAIR_HALF_WIDTH * stair.scale,
+        },
+    };
+    let footprints: Vec<_> = lot
+        .objects
+        .iter()
+        .filter_map(|object| {
+            let model = object.model.0;
+            if model != key(types::MLOD, model.instance) {
+                return None;
+            }
+            let (half, center) = match model.instance {
+                1 => (Vec2::splat(0.14), Vec2::ZERO),
+                2 => (Vec2::new(0.8, 0.36), Vec2::ZERO),
+                3 => (Vec2::new(0.96, 0.32), Vec2::ZERO),
+                4 => (
+                    Vec2::new(STAIR_HALF_WIDTH, STAIR_LENGTH / 2.),
+                    Vec2::new(0., STAIR_LENGTH / 2.),
+                ),
+                _ => return None,
+            };
+            let center = position(object, center);
+            let (sin, cos) = object.yaw.sin_cos();
+            let extent = object.scale
+                * Vec2::new(
+                    cos.abs() * half.x + sin.abs() * half.y,
+                    sin.abs() * half.x + cos.abs() * half.y,
+                );
+            Some((
+                object.id,
+                Footprint {
+                    level: object.level,
+                    min: (center - extent).to_array(),
+                    max: (center + extent).to_array(),
+                },
+            ))
+        })
+        .collect();
+    Ok(Navigation::build(lot, agent, &[stairs], &footprints)?)
+}
+
 pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
     if resource.group != GROUP
         || resource.type_id != types::MLOD
@@ -261,16 +338,17 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
                     cuboid(&mut mesh, [-0.96, 0.43, -0.32], [0.96, 0.55, 0.32]);
                     cuboid(&mut mesh, [-0.95, 0.6, 0.23], [0.95, 0.91, 0.3]);
                 }
-                (4, 0) => cuboid(&mut mesh, [-0.48, 0.03, 0.], [0.48, 0.15, 3.6]),
+                (4, 0) => cuboid(&mut mesh, [-0.48, 0.03, 0.], [0.48, 0.15, STAIR_LENGTH]),
                 (4, 1) => {
                     let steps = if id == 0 { 12 } else { 6 };
                     for step in 0..steps {
-                        let z = 3.6 * step as f32 / steps as f32;
+                        let depth = STAIR_LENGTH / steps as f32;
+                        let z = depth * step as f32;
                         let height = 3. * (step + 1) as f32 / steps as f32;
                         cuboid(
                             &mut mesh,
-                            [-0.51, 0., z],
-                            [0.51, height, z + 3.6 / steps as f32],
+                            [-STAIR_HALF_WIDTH, 0., z],
+                            [STAIR_HALF_WIDTH, height, z + depth],
                         );
                     }
                 }

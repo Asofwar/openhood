@@ -7,17 +7,30 @@ use std::{
 
 use anyhow::{Context, Result};
 use eframe::{egui, egui_wgpu};
+use glam::{Mat4, Vec3};
 use oh_render::preview::{
-    CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer, Skinning,
+    SkinningPipeline,
+};
+use oh_sim::{
+    interactions::{Event, EventKind, Outcome, Phase},
+    locomotion::{WalkState, Walker},
+    needs::{Decision, Need, NeedEventKind},
 };
 use oh_tools::lot_data::{
+    character_demo::{AudioCounts, CourtyardSession},
     demo,
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
 };
 use oh_ui::viewer;
 
-use super::{ensure_viewport, paint_viewport};
+use super::{character, ensure_viewport, paint_viewport};
+use demo::actions::{ACTOR, REST, WATER};
+
+#[path = "lot_audio.rs"]
+mod lot_audio;
+use lot_audio::LotAudio;
 
 type OpenRequest = (u64, String);
 type OpenResult = (u64, Result<OpenLot>);
@@ -61,6 +74,103 @@ pub(super) struct LotApp {
     preview: Arc<PreviewRenderer>,
     renderer: SceneRenderer,
     target: Option<(RenderTarget, egui::TextureId)>,
+    walker: Option<WalkDemo>,
+    follow_walker: bool,
+    autonomy: bool,
+    volume: f32,
+    start_character: bool,
+}
+
+struct WalkDemo {
+    session: CourtyardSession,
+    pipeline: SkinningPipeline,
+    skin: Skinning,
+    palette: Vec<Mat4>,
+    last_frame: f64,
+    last_result: Option<Event>,
+    decision: Option<Decision>,
+    audio: LotAudio,
+    audio_counts: AudioCounts,
+}
+
+impl WalkDemo {
+    fn new(
+        lot: &mut OpenLot,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        now: f64,
+        autonomous: bool,
+    ) -> Result<Self> {
+        let courtyard = lot.simulation_lot().context("missing ECS lot")?;
+        let session = CourtyardSession::new(&courtyard, autonomous)?;
+        let rig = session
+            .interactions
+            .walker(ACTOR)
+            .context("Courtyard actor is missing")?
+            .skeleton();
+        let (mesh, pipeline, skin) = character::demo::for_lot(gpu, preview, rig)?;
+        let mut demo = Self {
+            session,
+            pipeline,
+            skin,
+            palette: Vec::new(),
+            last_frame: now,
+            last_result: None,
+            decision: None,
+            audio: LotAudio::new(),
+            audio_counts: AudioCounts::default(),
+        };
+        demo.update(lot, gpu, now)?;
+        lot.set_character(mesh);
+        Ok(demo)
+    }
+
+    fn replay(&mut self, now: f64) -> Result<()> {
+        let [start, target] = demo::NAVIGATION_ROUTE;
+        let actor = Walker::courtyard(&self.session.nav, start)?;
+        self.session.interactions.reset_walker(ACTOR, actor)?;
+        self.session
+            .interactions
+            .walk_to(&self.session.nav, ACTOR, &[target])?;
+        self.last_result = None;
+        self.last_frame = now;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        lot: &mut OpenLot,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        now: f64,
+    ) -> Result<Vec3> {
+        let elapsed = Duration::from_secs_f64((now - self.last_frame).clamp(0., 0.25));
+        self.last_frame = now;
+        self.session.advance(elapsed)?;
+        let counts = &mut self.audio_counts;
+        self.audio.publish(
+            self.session
+                .interactions
+                .take_audio_events()
+                .inspect(|event| counts.observe(*event)),
+        );
+        for event in self.session.interactions.take_need_events() {
+            if let NeedEventKind::Decision(decision) = event.kind {
+                self.decision = Some(decision);
+            }
+        }
+        for event in self.session.interactions.take_events() {
+            if matches!(event.kind, EventKind::Finished(_)) {
+                self.last_result = Some(event);
+            }
+        }
+        let frame = lot.publish_character(self.session.capture()?)?;
+        self.palette.clear();
+        self.palette
+            .extend(frame.palette.iter().map(Mat4::from_cols_array));
+        self.pipeline
+            .dispatch(device, queue, &self.skin, &self.palette)?;
+        Ok(Vec3::from_array(frame.position))
+    }
 }
 
 impl LotApp {
@@ -70,6 +180,7 @@ impl LotApp {
         sources: Vec<PathBuf>,
         locale: u8,
         cache_mib: usize,
+        start_character: bool,
     ) -> Result<Self> {
         let gpu = cc
             .wgpu_render_state
@@ -125,6 +236,11 @@ impl LotApp {
             preview,
             renderer,
             target: None,
+            walker: None,
+            follow_walker: true,
+            autonomy: false,
+            volume: 0.65,
+            start_character,
         };
         app.request();
         Ok(app)
@@ -146,18 +262,32 @@ impl LotApp {
         }
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, now: f64) {
         for (id, result) in self.results.try_iter() {
             if !self.latest.accept(id) {
                 continue;
             }
             match result {
-                Ok(lot) => {
+                Ok(mut lot) => {
+                    self.walker = None;
+                    self.autonomy = self.start_character && lot.is_demo;
+                    self.open_error = None;
+                    if self.autonomy {
+                        match WalkDemo::new(
+                            &mut lot,
+                            (&self.gpu.device, &self.gpu.queue),
+                            &self.preview,
+                            now,
+                            true,
+                        ) {
+                            Ok(walker) => self.walker = Some(walker),
+                            Err(error) => self.open_error = Some(format!("{error:#}")),
+                        }
+                    }
                     self.camera = Some(lot.start);
                     self.loaded = Some(lot);
                     self.frame_status = LotFrameStatus::default();
                     self.options.view = BuildingView::Exterior;
-                    self.open_error = None;
                     self.render_error = None;
                 }
                 Err(error) => self.open_error = Some(format!("{error:#}")),
@@ -219,6 +349,9 @@ impl LotApp {
                     }
                 });
             ui.checkbox(&mut self.options.light.shadows, "Shadows");
+            if lot.is_demo {
+                self.walk_controls(ui);
+            }
             ui.add_space(12.);
             ui.separator();
             ui.add_space(10.);
@@ -274,6 +407,158 @@ impl LotApp {
         }
     }
 
+    fn walk_controls(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|input| input.time);
+        let busy = self.walker.as_ref().is_some_and(|walk| {
+            let scene = &walk.session.interactions;
+            scene.phase(ACTOR).is_some() || scene.queued(ACTOR) > 0
+        });
+        let action = ui
+            .horizontal(|ui| {
+                let rest = ui.button("Rest on bench").clicked();
+                let water = ui.button("Water plants").clicked();
+                if rest {
+                    Some(REST)
+                } else if water {
+                    Some(WATER)
+                } else {
+                    None
+                }
+            })
+            .inner;
+        let (replay, stop) = ui
+            .horizontal(|ui| {
+                let label = if self.walker.is_some() {
+                    "Replay walk"
+                } else {
+                    "Walk Courtyard"
+                };
+                let available = self
+                    .walker
+                    .as_ref()
+                    .is_some_and(|walk| walk.session.interactions.needs_ticks());
+                (
+                    ui.add_enabled(!busy, egui::Button::new(label)).clicked(),
+                    ui.add_enabled(available, egui::Button::new("Stop"))
+                        .clicked(),
+                )
+            })
+            .inner;
+        let autonomy_changed = ui.checkbox(&mut self.autonomy, "Autonomy").changed();
+        if (replay || action.is_some() || self.autonomy) && self.walker.is_none() {
+            if let Some(lot) = &mut self.loaded {
+                match WalkDemo::new(
+                    lot,
+                    (&self.gpu.device, &self.gpu.queue),
+                    &self.preview,
+                    now,
+                    self.autonomy,
+                ) {
+                    Ok(walk) => self.walker = Some(walk),
+                    Err(error) => self.open_error = Some(format!("{error:#}")),
+                }
+            }
+        }
+        if let Some(walk) = &mut self.walker {
+            if !walk.audio.available() {
+                ui.label("Audio output unavailable");
+            }
+            ui.add(egui::Slider::new(&mut self.volume, 0. ..=1.).text("Volume"));
+            if autonomy_changed {
+                if let Err(error) = walk.session.interactions.set_autonomy(ACTOR, self.autonomy) {
+                    self.open_error = Some(format!("{error:#}"));
+                }
+                walk.decision = None;
+            }
+            let result = if replay {
+                walk.replay(now)
+            } else if let Some((action, target)) = action {
+                walk.last_result = None;
+                walk.session
+                    .interactions
+                    .enqueue(ACTOR, action, target)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                self.open_error = Some(format!("{error:#}"));
+            }
+            let scene = &mut walk.session.interactions;
+            if stop {
+                scene.stop(ACTOR);
+            }
+            ui.checkbox(&mut self.follow_walker, "Follow walker");
+            if let Some(actor) = scene.walker(ACTOR) {
+                let sample = actor.current();
+                let label = match scene.phase(ACTOR) {
+                    Some((_, Phase::Approaching)) => "Approaching",
+                    Some((_, Phase::Executing)) => "Interacting",
+                    None => match sample.state {
+                        WalkState::Idle => "Standing",
+                        WalkState::Starting => "Starting",
+                        WalkState::Walking => "Walking",
+                        WalkState::Stopping => "Stopping",
+                        WalkState::Blocked => "Route blocked",
+                    },
+                };
+                ui.label(format!("{label} · Level {}", sample.level));
+                if let Some(route) = actor.route_progress() {
+                    ui.label(format!(
+                        "Route {}/{} · {:.1} m remaining",
+                        route.segment, route.segments, route.remaining_m
+                    ));
+                }
+            }
+            let pending = scene.queued(ACTOR);
+            if pending > 0 {
+                ui.label(format!("{pending} queued"));
+            }
+            if let Some(Event {
+                kind: EventKind::Finished(outcome),
+                action,
+                detail,
+                ..
+            }) = &walk.last_result
+            {
+                let name = action_name(*action);
+                let result = match outcome {
+                    Outcome::Completed => "completed",
+                    Outcome::Cancelled => "cancelled",
+                    _ => "failed",
+                };
+                ui.label(format!("{name} · {result}"));
+                if let Some(detail) = detail {
+                    ui.label(detail);
+                }
+            }
+            if let Some(values) = scene.need_values(ACTOR) {
+                ui.label(format!(
+                    "Energy {:.1} · Engagement {:.1}",
+                    f64::from(values.energy_milli) / 1000.,
+                    f64::from(values.engagement_milli) / 1000.
+                ));
+            }
+            ui.label(format!(
+                "Plant care {}",
+                scene.care(WATER.1).unwrap_or_default()
+            ));
+            if let Some(decision) = walk.decision {
+                ui.label(decision_label(decision));
+            }
+            let sound = walk.audio_counts;
+            ui.collapsing("Simulation diagnostics", |ui| {
+                ui.label(format!("Tick {}", scene.tick_index()));
+                ui.label(format!("Queue {pending} waiting"));
+                if let Some((ticket, phase)) = scene.phase(ACTOR) {
+                    ui.label(format!("Request {ticket} · {phase:?}"));
+                }
+                ui.label(format!("{} footfalls · {} bench", sound.steps, sound.bench));
+                ui.label(format!("{} watering · {} stops", sound.water, sound.stops));
+            });
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let (Some(lot), Some(camera)) = (&mut self.loaded, &mut self.camera) else {
             let pending = self.latest.pending.is_some();
@@ -290,6 +575,40 @@ impl LotApp {
             egui::Sense::click_and_drag(),
         );
         camera_input(ui, &response, camera);
+        if let Some(walk) = &mut self.walker {
+            walk.audio.volume(self.volume);
+            match walk.update(
+                lot,
+                (&self.gpu.device, &self.gpu.queue),
+                ui.input(|input| input.time),
+            ) {
+                Ok(position) => {
+                    if walk.session.interactions.needs_ticks() {
+                        ui.ctx().request_repaint();
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                    if let Some(actor) = walk
+                        .session
+                        .interactions
+                        .walker(ACTOR)
+                        .filter(|_| self.follow_walker)
+                    {
+                        *camera = LotCamera::facing(
+                            position + Vec3::new(3.2, 2.4, 3.4),
+                            position + Vec3::Y,
+                        );
+                        self.options.view = BuildingView::Cutaway(actor.current().level);
+                        self.options.roofs = RoofVisibility::Hidden;
+                    }
+                    walk.audio.listener(camera);
+                }
+                Err(error) => {
+                    viewer::viewport_message(ui, &format!("{error:#}"), false);
+                    return;
+                }
+            }
+        }
         ensure_viewport(ui, &self.gpu, &mut self.target, rect);
         let Some((target, id)) = &self.target else {
             return;
@@ -336,7 +655,7 @@ impl LotApp {
 
 impl eframe::App for LotApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.receive(ui.input(|input| input.time));
         egui::Panel::top("lot-title")
             .resizable(false)
             .frame(viewer::panel_frame())
@@ -351,6 +670,44 @@ impl eframe::App for LotApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui));
+    }
+}
+
+fn action_name(action: u32) -> &'static str {
+    if action == REST.0 {
+        "Rest on bench"
+    } else {
+        "Water plants"
+    }
+}
+
+fn decision_label(decision: Decision) -> String {
+    match decision {
+        Decision::Selected(choice) => {
+            let need = match choice.need {
+                Need::Energy => "Low energy",
+                Need::Engagement => "Low engagement",
+            };
+            format!(
+                "{need} · {} ({:.1} m)",
+                action_name(choice.action),
+                f64::from(choice.distance_mm) / 1000.
+            )
+        }
+        Decision::Satisfied => "Needs satisfied".into(),
+        Decision::Unavailable(counts) => {
+            let reasons: Vec<_> = [
+                (counts.missing > 0, "missing"),
+                (counts.busy > 0, "busy"),
+                (counts.unreachable > 0, "unreachable"),
+                (counts.too_far > 0, "too far"),
+            ]
+            .into_iter()
+            .filter_map(|(present, label)| present.then_some(label))
+            .collect();
+            format!("Waiting · {}", reasons.join(", "))
+        }
+        Decision::Player { action, .. } => format!("Player command · {}", action_name(action)),
     }
 }
 

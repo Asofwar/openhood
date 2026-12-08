@@ -15,5 +15,8 @@ oh-dbpf = { path = "../dbpf" }
 oh-formats = { path = "../formats" }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
+[dev-dependencies]
+pollster = "1"
+
 [lints]
 workspace = true

@@ -11,7 +11,7 @@ use oh_render::{
     },
 };
 use oh_vfs::{Source, Vfs};
-use oh_world::lot::{LevelSpec, LotScene};
+use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
     demo,
@@ -68,6 +68,11 @@ impl LotCamera {
         )
     }
 
+    /// World direction toward the right edge of the view.
+    pub fn right(&self) -> Vec3 {
+        self.direction().cross(Vec3::Y).normalize_or_zero()
+    }
+
     fn direction(self) -> Vec3 {
         Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
@@ -109,6 +114,9 @@ pub struct OpenLot {
     pub title: String,
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
+    pub is_demo: bool,
+    scene: LotScene,
+    character: Option<GpuMesh>,
     terrain: GpuMesh,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
@@ -229,6 +237,9 @@ pub fn open_lot(
         title,
         levels,
         start,
+        is_demo,
+        scene,
+        character: None,
         terrain,
         structures,
         objects,
@@ -242,6 +253,24 @@ pub fn open_lot(
 }
 
 impl OpenLot {
+    /// Reads the same ECS lot used to prepare terrain and other render assets.
+    pub fn simulation_lot(&mut self) -> Option<LotSpec> {
+        self.scene.snapshot()
+    }
+
+    /// Publishes a simulation frame and returns the same snapshot for GPU upload.
+    pub fn publish_character(&mut self, snapshot: CharacterFrame) -> Result<&CharacterFrame> {
+        let id = snapshot.id;
+        self.scene.publish_character(snapshot)?;
+        self.scene
+            .character(id)
+            .context("missing published character snapshot")
+    }
+    /// Adds a character vertex stream already transformed into lot coordinates.
+    pub fn set_character(&mut self, mesh: GpuMesh) {
+        self.character = Some(mesh);
+    }
+
     /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
     pub fn draw(
         &mut self,
@@ -259,26 +288,25 @@ impl OpenLot {
             mesh: &self.terrain,
             parts: None,
         };
-        let terrain_only = [terrain()];
-        let building;
-        let surfaces = if let Some((structures, mesh)) = &self.structures {
+        let mut surfaces: [_; 3] = std::array::from_fn(|_| terrain());
+        let mut count = 1;
+        if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
                 camera.eye(),
                 options.view,
                 options.roofs,
                 &mut self.visible_parts,
             )?;
-            building = [
-                terrain(),
-                StaticBatch {
-                    mesh,
-                    parts: Some(&self.visible_parts),
-                },
-            ];
-            &building[..]
-        } else {
-            &terrain_only[..]
-        };
+            surfaces[count] = StaticBatch {
+                mesh,
+                parts: Some(&self.visible_parts),
+            };
+            count += 1;
+        }
+        if let Some(mesh) = &self.character {
+            surfaces[count] = StaticBatch { mesh, parts: None };
+            count += 1;
+        }
         let selected = match options.view {
             BuildingView::Exterior => None,
             BuildingView::Cutaway(level) => {
@@ -309,7 +337,7 @@ impl OpenLot {
             target,
             camera,
             &SceneBatches {
-                surfaces,
+                surfaces: &surfaces[..count],
                 objects: Some(instances),
             },
             options.light,
