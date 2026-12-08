@@ -1,6 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use wgpu::{util::DeviceExt, *};
 
+use super::world_terrain::{self, ColorArrayPlan, WorldTerrainPaint};
 use super::{PixelLayout, PreparedTexture};
 
 const CHANNELS: usize = 4;
@@ -16,6 +17,7 @@ pub struct TerrainPaintLayer<'a> {
 
 pub(super) struct TerrainPaintGpu {
     pub(super) binding: BindGroup,
+    pub(super) world: bool,
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
@@ -46,17 +48,26 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
                     min_binding_size: BufferSize::new(PARAMETER_BYTES as u64),
                 },
             ),
+            entry(5, texture(TextureViewDimension::D2Array)),
+            entry(6, texture(TextureViewDimension::D2Array)),
+            entry(
+                7,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(world_terrain::PARAMETER_BYTES as u64),
+                },
+            ),
         ],
     })
 }
 
 struct UploadPlan {
-    color_size: [u32; 2],
-    mip_count: u32,
-    layer_count: u32,
+    colors: ColorArrayPlan,
     mask_size: [u32; 2],
     mask_pitch: u32,
     mask_bytes: usize,
+    bytes: usize,
 }
 
 fn plan(
@@ -64,15 +75,10 @@ fn plan(
     layers: &[TerrainPaintLayer<'_>],
     [mask_width, mask_height]: [u32; 2],
     budget: usize,
+    fallback: &[PreparedTexture],
 ) -> Result<UploadPlan> {
     ensure!(
-        (1..=CHANNELS).contains(&layers.len()),
-        "expected one to four terrain paint layers"
-    );
-    let layer_count = u32::try_from(layers.len())?;
-    ensure!(
-        layer_count <= limits.max_texture_array_layers
-            && PARAMETER_BYTES as u64 <= limits.max_buffer_size,
+        layers.len() <= CHANNELS && PARAMETER_BYTES as u64 <= limits.max_buffer_size,
         "terrain paint resources exceed GPU limits"
     );
     let max_size = limits.max_texture_dimension_2d;
@@ -100,59 +106,31 @@ fn plan(
     let mask_bytes = area(mask_pitch, mask_size[1])?;
     let coverage_bytes = area(mask_width, mask_height)?;
 
-    let base = layers[0]
-        .mips
-        .first()
-        .context("terrain paint has no color mip levels")?;
-    let color_size = base.size;
-    ensure!(
-        size_supported(color_size),
-        "invalid terrain paint color size"
-    );
-    let mip_count = u32::try_from(layers[0].mips.len())?;
-    let max_mips = u32::BITS - color_size[0].max(color_size[1]).leading_zeros();
-    ensure!(mip_count <= max_mips, "too many terrain paint mip levels");
-
-    let mut bytes = mask_bytes
-        .checked_add(PARAMETER_BYTES)
-        .context("terrain paint size overflow")?;
     for layer in layers {
         ensure!(
             layer.coverage.len() == coverage_bytes,
             "terrain paint coverage does not match the mask size"
         );
-        ensure!(
-            layer.mips.len() == layers[0].mips.len(),
-            "terrain paint mip counts differ between layers"
-        );
-        for (level, mip) in (0..mip_count).zip(layer.mips) {
-            let size = color_size.map(|side| (side >> level).max(1));
-            let pitch = size[0]
-                .checked_mul(4)
-                .context("terrain paint color pitch overflow")?;
-            ensure!(
-                mip.layout == PixelLayout::Rgba8
-                    && mip.size == size
-                    && mip.row_pitch == pitch
-                    && mip.data.len() == area(pitch, size[1])?,
-                "invalid terrain paint color mip shape or payload"
-            );
-            bytes = bytes
-                .checked_add(mip.data.len())
-                .context("terrain paint size overflow")?;
-        }
     }
+    let colors = if layers.is_empty() {
+        world_terrain::plan_colors(limits, std::iter::once(fallback), false)?
+    } else {
+        world_terrain::plan_colors(limits, layers.iter().map(|layer| layer.mips), false)?
+    };
+    let bytes = mask_bytes
+        .checked_add(PARAMETER_BYTES)
+        .and_then(|bytes| bytes.checked_add(colors.bytes))
+        .context("terrain paint size overflow")?;
     ensure!(
         bytes <= budget,
         "terrain paint textures exceed the GPU budget"
     );
     Ok(UploadPlan {
-        color_size,
-        mip_count,
-        layer_count,
+        colors,
         mask_size,
         mask_pitch,
         mask_bytes,
+        bytes,
     })
 }
 
@@ -180,14 +158,26 @@ fn pack_mask(
 }
 
 pub(super) fn upload(
-    device: &Device,
-    queue: &Queue,
+    (device, queue): (&Device, &Queue),
     layout: &BindGroupLayout,
     layers: &[TerrainPaintLayer<'_>],
     mask_size: [u32; 2],
+    world: Option<&WorldTerrainPaint<'_>>,
     budget: usize,
 ) -> Result<TerrainPaintGpu> {
-    let plan = plan(&device.limits(), layers, mask_size, budget)?;
+    ensure!(
+        !layers.is_empty() || world.is_some(),
+        "terrain paint has no layers"
+    );
+    let fallback = [PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![0; 4],
+    }];
+    let mask_size = if layers.is_empty() { [1; 2] } else { mask_size };
+    let plan = plan(&device.limits(), layers, mask_size, budget, &fallback)?;
+    let world_paint = world_terrain::upload(device, queue, world, budget - plan.bytes)?;
     let mask = PreparedTexture {
         size: plan.mask_size,
         row_pitch: plan.mask_pitch,
@@ -197,52 +187,21 @@ pub(super) fn upload(
     let mask = crate::gpu_texture::upload(device, queue, &mask, false);
     let mask_view = mask.create_view(&TextureViewDescriptor::default());
 
-    let [width, height] = plan.color_size;
-    let colors = device.create_texture(&TextureDescriptor {
-        label: Some("Terrain paint colors"),
-        size: Extent3d {
-            width,
-            height,
-            depth_or_array_layers: plan.layer_count,
-        },
-        mip_level_count: plan.mip_count,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8UnormSrgb,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (layer, data) in (0..plan.layer_count).zip(layers) {
-        for (level, mip) in (0..plan.mip_count).zip(data.mips) {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &colors,
-                    mip_level: level,
-                    origin: Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
-                    },
-                    aspect: TextureAspect::All,
-                },
-                &mip.data,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(mip.row_pitch),
-                    rows_per_image: None,
-                },
-                Extent3d {
-                    width: mip.size[0],
-                    height: mip.size[1],
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-    }
-    let colors_view = colors.create_view(&TextureViewDescriptor {
-        dimension: Some(TextureViewDimension::D2Array),
-        ..Default::default()
-    });
+    let colors_view = if layers.is_empty() {
+        world_terrain::upload_colors(
+            device,
+            queue,
+            &plan.colors,
+            std::iter::once(fallback.as_slice()),
+        )
+    } else {
+        world_terrain::upload_colors(
+            device,
+            queue,
+            &plan.colors,
+            layers.iter().map(|layer| layer.mips),
+        )
+    };
 
     let colors_sampler = device.create_sampler(&SamplerDescriptor {
         label: Some("Terrain paint color sampler"),
@@ -264,7 +223,7 @@ pub(super) fn upload(
     let parameters = [
         4. / plan.mask_size[0] as f32,
         4. / plan.mask_size[1] as f32,
-        plan.layer_count as f32,
+        layers.len() as f32,
         0.,
     ];
     let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
@@ -282,9 +241,15 @@ pub(super) fn upload(
             entry(2, BindingResource::TextureView(&mask_view)),
             entry(3, BindingResource::Sampler(&mask_sampler)),
             entry(4, parameters.as_entire_binding()),
+            entry(5, BindingResource::TextureView(&world_paint.colors)),
+            entry(6, BindingResource::TextureView(&world_paint.masks)),
+            entry(7, world_paint.params.as_entire_binding()),
         ],
     });
-    Ok(TerrainPaintGpu { binding })
+    Ok(TerrainPaintGpu {
+        binding,
+        world: world.is_some(),
+    })
 }
 
 #[cfg(test)]
@@ -310,10 +275,10 @@ mod tests {
         };
         let limits = Limits::default();
         let budget = 2 * (32 + 8) + 4 * 2 * 4 + 16;
-        let upload = plan(&limits, &[layer(), layer()], [3, 2], budget)?;
+        let upload = plan(&limits, &[layer(), layer()], [3, 2], budget, &[])?;
         assert_eq!(upload.mask_size, [4, 2]);
         assert_eq!(upload.mask_bytes, 32);
-        assert!(plan(&limits, &[layer(), layer()], [3, 2], budget - 1).is_err());
+        assert!(plan(&limits, &[layer(), layer()], [3, 2], budget - 1, &[]).is_err());
         assert!(plan(
             &limits,
             &[
@@ -325,6 +290,7 @@ mod tests {
             ],
             [3, 2],
             budget,
+            &[],
         )
         .is_err());
         Ok(())

@@ -64,6 +64,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         &preview,
     )?;
     assert!(lot.uses_live_terrain_paint());
+    assert!(lot.uses_live_world_terrain_paint());
     let noon_direction = lot.clear_noon_direction()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
@@ -350,6 +351,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         status.issues.iter().all(|issue| {
             !issue.starts_with("Close world ground material: ")
                 && !issue.starts_with("World ground material: ")
+                && !issue.starts_with("World ground camera sampling: ")
                 && !issue.starts_with("World lot rooms: ")
                 && !issue.starts_with("Local lot paint: ")
                 && !issue.starts_with("Local paint camera sampling: ")
@@ -452,6 +454,7 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
     )?;
     assert!(lot.clear_noon_direction().is_err());
     assert!(!lot.uses_live_terrain_paint());
+    assert!(!lot.uses_live_world_terrain_paint());
     let camera = lot.start.view(target.size)?;
     let mut options = LotFrameOptions {
         view: BuildingView::Exterior,

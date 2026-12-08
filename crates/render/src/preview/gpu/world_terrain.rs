@@ -1,0 +1,453 @@
+use anyhow::{ensure, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use wgpu::{util::DeviceExt, *};
+
+use super::{PixelLayout, PreparedTexture};
+
+const MAX_CHUNKS: usize = 4;
+const MAX_LAYERS: usize = 8;
+const MASK_SIDE: u32 = 256;
+const MASK_BYTES: usize = (MASK_SIDE * MASK_SIDE * 4) as usize;
+pub(super) const PARAMETER_BYTES: usize = std::mem::size_of::<Parameters>();
+
+/// Authored close-terrain colors and packed weights for the world under the lot.
+pub struct WorldTerrainPaint<'a> {
+    /// Lot origin in world X and Z coordinates.
+    pub origin: [f32; 2],
+    /// World XZ displacements of the lot's local X and Z axes.
+    pub axes: [[f32; 2]; 2],
+    /// Uniform multiplier from the installed terrain detail texture.
+    pub detail: f32,
+    /// Shared RGBA8 color images, each stored as a largest-first authored mip chain.
+    pub colors: &'a [Vec<PreparedTexture>],
+    /// Native world chunks intersecting the lot.
+    pub chunks: &'a [WorldTerrainChunk<'a>],
+}
+
+/// The color indices and packed blend weights of one native terrain chunk.
+pub struct WorldTerrainChunk<'a> {
+    /// Native chunk origin in world X and Z coordinates.
+    pub origin: [u32; 2],
+    /// Global color indices in blend order for this chunk.
+    pub layers: &'a [u32],
+    /// Consecutive groups of four signed blend weights in 256 × 256 RGBA8Snorm blocks.
+    pub masks: &'a [Vec<u8>],
+}
+
+pub(super) struct WorldTerrainGpu {
+    pub(super) colors: TextureView,
+    pub(super) masks: TextureView,
+    pub(super) params: Buffer,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Parameters {
+    transform: [f32; 4],
+    shape: [f32; 4],
+    chunks: [[[u32; 4]; 3]; MAX_CHUNKS],
+}
+
+pub(super) struct ColorArrayPlan {
+    size: [u32; 2],
+    layer_count: u32,
+    mip_count: u32,
+    pub(super) bytes: usize,
+}
+
+pub(super) fn plan_colors<'a>(
+    limits: &Limits,
+    mut colors: impl ExactSizeIterator<Item = &'a [PreparedTexture]>,
+    full_chain: bool,
+) -> Result<ColorArrayPlan> {
+    let layer_count = u32::try_from(colors.len())?;
+    ensure!(
+        (1..=limits.max_texture_array_layers).contains(&layer_count),
+        "terrain color array layer count exceeds GPU limits"
+    );
+    let first = colors.next().context("terrain colors are missing")?;
+    let size = first
+        .first()
+        .context("terrain color has no mip levels")?
+        .size;
+    ensure!(
+        size.into_iter()
+            .all(|side| (1..=limits.max_texture_dimension_2d).contains(&side)),
+        "invalid terrain color size"
+    );
+    let mip_count = u32::try_from(first.len())?;
+    let max_mips = u32::BITS - size[0].max(size[1]).leading_zeros();
+    ensure!(
+        mip_count <= max_mips && (!full_chain || mip_count == max_mips),
+        "invalid terrain color mip count"
+    );
+    let mut bytes = 0usize;
+    for color in std::iter::once(first).chain(colors) {
+        ensure!(
+            color.len() == first.len(),
+            "terrain color mip counts differ"
+        );
+        for (level, mip) in (0..mip_count).zip(color) {
+            let [width, height] = size.map(|side| (side >> level).max(1));
+            let pitch = width
+                .checked_mul(4)
+                .context("terrain color pitch overflow")?;
+            let length = usize::try_from(u64::from(pitch) * u64::from(height))?;
+            ensure!(
+                mip.layout == PixelLayout::Rgba8
+                    && mip.size == [width, height]
+                    && mip.row_pitch == pitch
+                    && mip.data.len() == length,
+                "invalid terrain color mip shape or payload"
+            );
+            bytes = bytes
+                .checked_add(length)
+                .context("terrain color size overflow")?;
+        }
+    }
+    Ok(ColorArrayPlan {
+        size,
+        layer_count,
+        mip_count,
+        bytes,
+    })
+}
+
+struct WorldUploadPlan {
+    colors: ColorArrayPlan,
+    mask_count: u32,
+    parameters: Parameters,
+}
+
+fn plan_world(
+    limits: &Limits,
+    source: Option<&WorldTerrainPaint<'_>>,
+    budget: usize,
+) -> Result<WorldUploadPlan> {
+    ensure!(
+        PARAMETER_BYTES as u64 <= limits.max_buffer_size
+            && PARAMETER_BYTES as u64 <= limits.max_uniform_buffer_binding_size,
+        "world terrain parameters exceed GPU limits"
+    );
+    let Some(source) = source else {
+        ensure!(
+            limits.max_texture_dimension_2d >= 1 && limits.max_texture_array_layers >= 1,
+            "inactive world terrain textures exceed GPU limits"
+        );
+        ensure!(
+            PARAMETER_BYTES + 8 <= budget,
+            "inactive world terrain textures exceed the GPU budget"
+        );
+        return Ok(WorldUploadPlan {
+            colors: ColorArrayPlan {
+                size: [1, 1],
+                layer_count: 1,
+                mip_count: 1,
+                bytes: 4,
+            },
+            mask_count: 1,
+            parameters: Parameters::zeroed(),
+        });
+    };
+    ensure!(
+        (1..=MAX_CHUNKS).contains(&source.chunks.len()),
+        "expected one to four world terrain chunks"
+    );
+    ensure!(
+        source
+            .origin
+            .iter()
+            .chain(source.axes.iter().flatten())
+            .all(|value| value.is_finite())
+            && source.detail.is_finite()
+            && source.detail >= 0.,
+        "invalid world terrain transform or detail"
+    );
+    ensure!(
+        MASK_SIDE <= limits.max_texture_dimension_2d,
+        "world terrain mask dimensions exceed GPU limits"
+    );
+    let colors = plan_colors(limits, source.colors.iter().map(Vec::as_slice), true)?;
+    let mut parameters = Parameters {
+        transform: [
+            source.origin[0],
+            source.origin[1],
+            source.axes[0][0],
+            source.axes[0][1],
+        ],
+        shape: [
+            source.axes[1][0],
+            source.axes[1][1],
+            source.detail,
+            source.chunks.len() as f32,
+        ],
+        chunks: [[[0; 4]; 3]; MAX_CHUNKS],
+    };
+    let mut mask_count = 0;
+    for (chunk, record) in source.chunks.iter().zip(&mut parameters.chunks) {
+        let layer_count = chunk.layers.len();
+        ensure!(
+            (1..=MAX_LAYERS).contains(&layer_count)
+                && chunk.layers.iter().all(|&layer| layer < colors.layer_count),
+            "invalid world terrain color layer indices"
+        );
+        ensure!(
+            chunk
+                .origin
+                .iter()
+                .all(|&side| side.checked_add(MASK_SIDE).is_some()),
+            "world terrain chunk origin overflow"
+        );
+        ensure!(
+            chunk.masks.len() == layer_count.div_ceil(4)
+                && chunk.masks.iter().all(|mask| mask.len() == MASK_BYTES),
+            "invalid world terrain chunk mask count or payload"
+        );
+        record[0] = [
+            chunk.origin[0],
+            chunk.origin[1],
+            u32::try_from(layer_count)?,
+            mask_count,
+        ];
+        for (index, &layer) in chunk.layers.iter().enumerate() {
+            record[1 + index / 4][index % 4] = layer;
+        }
+        mask_count += u32::try_from(chunk.masks.len())?;
+    }
+    ensure!(
+        mask_count <= limits.max_texture_array_layers,
+        "world terrain mask array exceeds GPU limits"
+    );
+    let bytes = MASK_BYTES
+        .checked_mul(usize::try_from(mask_count)?)
+        .and_then(|bytes| bytes.checked_add(colors.bytes))
+        .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
+        .context("world terrain size overflow")?;
+    ensure!(
+        bytes <= budget,
+        "world terrain textures exceed the GPU budget"
+    );
+    Ok(WorldUploadPlan {
+        colors,
+        mask_count,
+        parameters,
+    })
+}
+
+fn array_texture(
+    device: &Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    layers: u32,
+    mips: u32,
+    format: TextureFormat,
+) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn array_view(texture: &Texture) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+fn write_slice(
+    queue: &Queue,
+    texture: &Texture,
+    level: u32,
+    layer: u32,
+    [width, height]: [u32; 2],
+    row_pitch: u32,
+    bytes: &[u8],
+) {
+    queue.write_texture(
+        TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: Origin3d {
+                x: 0,
+                y: 0,
+                z: layer,
+            },
+            aspect: TextureAspect::All,
+        },
+        bytes,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row_pitch),
+            rows_per_image: None,
+        },
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+pub(super) fn upload_colors<'a>(
+    device: &Device,
+    queue: &Queue,
+    plan: &ColorArrayPlan,
+    colors: impl Iterator<Item = &'a [PreparedTexture]>,
+) -> TextureView {
+    let texture = array_texture(
+        device,
+        "Terrain paint colors",
+        plan.size,
+        plan.layer_count,
+        plan.mip_count,
+        TextureFormat::Rgba8UnormSrgb,
+    );
+    for (layer, chain) in (0..plan.layer_count).zip(colors) {
+        for (level, mip) in (0..plan.mip_count).zip(chain) {
+            write_slice(
+                queue,
+                &texture,
+                level,
+                layer,
+                mip.size,
+                mip.row_pitch,
+                &mip.data,
+            );
+        }
+    }
+    array_view(&texture)
+}
+
+pub(super) fn upload(
+    device: &Device,
+    queue: &Queue,
+    source: Option<&WorldTerrainPaint<'_>>,
+    budget: usize,
+) -> Result<WorldTerrainGpu> {
+    let plan = plan_world(&device.limits(), source, budget)?;
+    let colors = upload_colors(
+        device,
+        queue,
+        &plan.colors,
+        source
+            .into_iter()
+            .flat_map(|paint| paint.colors.iter().map(Vec::as_slice)),
+    );
+    let mask_size = if source.is_some() {
+        [MASK_SIDE; 2]
+    } else {
+        [1, 1]
+    };
+    let masks = array_texture(
+        device,
+        "World terrain masks",
+        mask_size,
+        plan.mask_count,
+        1,
+        TextureFormat::Rgba8Snorm,
+    );
+    let blocks = source
+        .into_iter()
+        .flat_map(|paint| paint.chunks.iter().flat_map(|chunk| chunk.masks));
+    for (layer, mask) in (0..plan.mask_count).zip(blocks) {
+        write_slice(queue, &masks, 0, layer, mask_size, mask_size[0] * 4, mask);
+    }
+    // The shader ignores both placeholder textures when the chunk count is zero.
+    let params = device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("World terrain parameters"),
+        contents: bytemuck::bytes_of(&plan.parameters),
+        usage: BufferUsages::UNIFORM,
+    });
+    Ok(WorldTerrainGpu {
+        colors,
+        masks: array_view(&masks),
+        params,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserves_inactive_bindings_and_the_fixed_shader_parameter_layout() -> Result<()> {
+        let limits = Limits::default();
+        assert_eq!(PARAMETER_BYTES, 224);
+        let plan = plan_world(&limits, None, 232)?;
+        assert_eq!(plan.colors.size, [1, 1]);
+        assert_eq!(plan.mask_count, 1);
+        assert_eq!(plan.parameters.shape[3], 0.);
+        assert!(plan_world(&limits, None, 231).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn plans_packed_masks_and_preserves_the_source_layer_order() -> Result<()> {
+        let colors: Vec<_> = (0..5).map(|_| vec![color_texel()]).collect();
+        let layers = [2, 1, 4, 3, 0];
+        let masks = [vec![0; MASK_BYTES], vec![0; MASK_BYTES]];
+        let chunks = [
+            WorldTerrainChunk {
+                origin: [0, 256],
+                layers: &layers,
+                masks: &masks,
+            },
+            WorldTerrainChunk {
+                origin: [256, 256],
+                layers: &[3],
+                masks: &masks[..1],
+            },
+        ];
+        let source = WorldTerrainPaint {
+            origin: [10., 20.],
+            axes: [[1., 0.], [0., 1.]],
+            detail: 0.5,
+            colors: &colors,
+            chunks: &chunks,
+        };
+        let limits = Limits::default();
+        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES;
+        let plan = plan_world(&limits, Some(&source), budget)?;
+        assert_eq!(plan.mask_count, 3);
+        assert_eq!(plan.parameters.transform, [10., 20., 1., 0.]);
+        assert_eq!(plan.parameters.shape, [0., 1., 0.5, 2.]);
+        assert_eq!(
+            plan.parameters.chunks[0],
+            [[0, 256, 5, 0], [2, 1, 4, 3], [0, 0, 0, 0]]
+        );
+        assert_eq!(plan.parameters.chunks[1][0], [256, 256, 1, 2]);
+        assert!(plan_world(&limits, Some(&source), budget - 1).is_err());
+
+        let invalid_chunks = [WorldTerrainChunk {
+            origin: [256, 256],
+            layers: &[5],
+            masks: &masks[..1],
+        }];
+        let invalid_indices = WorldTerrainPaint {
+            chunks: &invalid_chunks,
+            ..source
+        };
+        assert!(plan_world(&limits, Some(&invalid_indices), budget).is_err());
+        Ok(())
+    }
+
+    fn color_texel() -> PreparedTexture {
+        PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![0; 4],
+        }
+    }
+}

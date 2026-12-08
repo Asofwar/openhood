@@ -4,6 +4,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, PixelLayout, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch, TerrainPaintLayer,
+        WorldTerrainChunk, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -97,6 +98,113 @@ fn live_lot_paint_selects_authored_mips_from_screen_footprint() -> anyhow::Resul
     assert!(
         far[2] > 192 && far[0] < 64 && far[1] < 64,
         "far view should be blue from mip 4 or 5, got {far:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn live_world_paint_selects_authored_mips_and_blends_the_matching_chunk() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let fallback = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+
+    let colors = [
+        (0..=8)
+            .map(|level| {
+                let rgba = match level {
+                    0 => [255, 0, 0, 255],
+                    4 | 5 => [0, 0, 255, 255],
+                    _ => [0, 255, 0, 255],
+                };
+                solid_texture(256 >> level, rgba)
+            })
+            .collect(),
+        (0..=8)
+            .map(|level| solid_texture(256 >> level, [0, 255, 0, 95]))
+            .collect(),
+    ];
+    let left_mask = [[0, 128, 128, 128].repeat(256 * 256)];
+    let right_mask = [[0, (-40_i8) as u8, 128, 128].repeat(256 * 256)];
+    let world = WorldTerrainPaint {
+        origin: [252.0, 16.0],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &colors,
+        chunks: &[
+            WorldTerrainChunk {
+                origin: [0, 0],
+                layers: &[0, 1],
+                masks: &left_mask,
+            },
+            WorldTerrainChunk {
+                origin: [256, 0],
+                layers: &[0, 1],
+                masks: &right_mask,
+            },
+        ],
+    };
+    preview.set_world_terrain_paint(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        &world,
+        4 * 1024 * 1024,
+    )?;
+
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: false,
+        timestamps: false,
+    };
+    let render_center = |x, height| -> anyhow::Result<[u8; 4]> {
+        let camera = CameraView::look_at([x, height, 4.0], [x, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[48 * 97 + 48])
+    };
+
+    let near = render_center(2.0, 1.0)?;
+    let far = render_center(2.0, 80.0)?;
+    let adjacent = render_center(6.0, 1.0)?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("world paint GPU validation: {error}");
+    }
+    assert!(
+        near[0] > 192 && near[1] < 64 && near[2] < 64,
+        "near view should sample the red base mip in the left chunk, got {near:?}"
+    );
+    assert!(
+        far[2] > 192 && far[0] < 64 && far[1] < 64,
+        "far view should sample the blue authored mips in the same chunk, got {far:?}"
+    );
+    // The right chunk uses 4 * (95/255 - 40/127), or about 23% green in linear space.
+    assert!(
+        adjacent[0] > 160 && (80..175).contains(&adjacent[1]) && adjacent[2] < 64,
+        "right chunk should partially blend green using signed mask and diffuse alpha, got {adjacent:?}"
     );
     Ok(())
 }

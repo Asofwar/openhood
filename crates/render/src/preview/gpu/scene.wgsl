@@ -59,6 +59,56 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
 @group(3) @binding(3) var terrain_mask_sampler: sampler;
 @group(3) @binding(4) var<uniform> terrain_params: vec4<f32>;
 
+struct WorldPaintChunk {
+    // World origin, source layer count, and first mask array layer.
+    info: vec4<u32>,
+    colors_first: vec4<u32>,
+    colors_second: vec4<u32>,
+}
+
+struct WorldPaint {
+    transform: vec4<f32>,
+    shape: vec4<f32>,
+    chunks: array<WorldPaintChunk, 4>,
+}
+
+@group(3) @binding(5) var world_paint_colors: texture_2d_array<f32>;
+@group(3) @binding(6) var world_paint_masks: texture_2d_array<f32>;
+@group(3) @binding(7) var<uniform> world_paint: WorldPaint;
+
+fn sample_world_paint(lot: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+    let world = world_paint.transform.xy
+        + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
+    let uv = world * 0.125;
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    for (var index = 0u; index < u32(world_paint.shape.w); index += 1u) {
+        let chunk = world_paint.chunks[index];
+        let local = world - vec2<f32>(chunk.info.xy);
+        if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(256.0)) {
+            let mask_uv = local / 256.0;
+            var color = vec3<f32>(0.0);
+            for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
+                let slot = layer % 4u;
+                let mask = textureSampleLevel(
+                    world_paint_masks, terrain_mask_sampler, mask_uv, chunk.info.w + layer / 4u, 0.0,
+                )[slot];
+                if mask > -1.0 {
+                    let color_index = select(
+                        chunk.colors_first[slot], chunk.colors_second[slot], layer >= 4u,
+                    );
+                    let source = textureSampleGrad(
+                        world_paint_colors, terrain_color_sampler, uv, color_index, dx, dy,
+                    );
+                    color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
+                }
+            }
+            return color * world_paint.shape.z;
+        }
+    }
+    return base;
+}
+
 fn sample_terrain_paint(input: VertexOutput) -> vec4<f32> {
     let meters = input.world.xz;
     let color_uv = meters * 0.125;
@@ -66,6 +116,7 @@ fn sample_terrain_paint(input: VertexOutput) -> vec4<f32> {
     let dy = dpdy(color_uv);
     let weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
     let base = textureSample(diffuse, diffuse_sampler, input.uv);
+    let world_color = sample_world_paint(meters, base.rgb);
     var weighted_color = vec3<f32>(0.0);
     for (var layer = 0u; layer < u32(terrain_params.z); layer += 1u) {
         let weight = weights[layer];
@@ -77,7 +128,7 @@ fn sample_terrain_paint(input: VertexOutput) -> vec4<f32> {
         }
     }
     let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
-    return vec4(min(weighted_color + base.rgb * (1.0 - coverage), vec3(1.0)), base.a);
+    return vec4(min(weighted_color + world_color * (1.0 - coverage), vec3(1.0)), base.a);
 }
 
 @fragment

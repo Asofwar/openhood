@@ -16,6 +16,8 @@ use super::paint_mip::{self, MipBlend};
 use crate::viewer_data::{decode_image, TextureOptions};
 
 const CHUNK: u32 = 256;
+const CAMERA_CHUNKS: usize = 4;
+const PACKED_MASK_BYTES: usize = CHUNK as usize * CHUNK as usize * 4;
 const SUNSET_VALLEY_TILE_SCALE: f32 = 8.;
 const TERRAIN_DETAIL: Tgi = Tgi {
     type_id: types::DDS,
@@ -36,6 +38,30 @@ pub struct WorldGround {
     pub mask_size: [u32; 2],
     /// Base and painted layers in compositing order.
     pub layers: Vec<GroundLayer>,
+}
+
+/// Installed world paint data for camera-dependent sampling.
+pub struct CameraPaint {
+    /// World X/Z of lot corner (0, 0).
+    pub origin: [f32; 2],
+    /// World X/Z direction of each lot axis.
+    pub axes: [[f32; 2]; 2],
+    /// Validated uniform detail multiplier for Sunset Valley.
+    pub detail: f32,
+    /// Authored mip chains indexed by the chunk layer lists.
+    pub colors: Vec<Vec<PreparedTexture>>,
+    /// Native chunks touching the lot footprint.
+    pub chunks: Vec<CameraPaintChunk>,
+}
+
+/// A native paint chunk with ordered color indices and groups of four signed masks.
+pub struct CameraPaintChunk {
+    /// World X/Z of the chunk's minimum corner, in metres.
+    pub origin: [u32; 2],
+    /// Color array indices in native blend order.
+    pub layers: Vec<u32>,
+    /// Tightly packed 256 by 256 RGBA planes containing signed bytes.
+    pub masks: Vec<Vec<u8>>,
 }
 
 /// One diffuse texture and coverage plane from a world's terrain paint.
@@ -135,66 +161,22 @@ pub fn close_color(
             .all(|side| (1..=4096).contains(&side)),
         "invalid world terrain color output dimensions"
     );
-    let world = &ground.world;
-    ensure_sunset_valley_settings(world)?;
-    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
-    let bytes = super::resource(&package, key(world_ground::TEXTURES))?;
-    let (table, records) = world_ground::parse_chunk_table(&bytes)?;
-    ensure!(
-        table.size == [2048; 2],
-        "unsupported Sunset Valley terrain dimensions"
-    );
-
-    let start = UVec2::from_array(ground.mask_origin);
-    let size = UVec2::from_array(ground.mask_size);
-    let world_size = UVec2::from_array(table.size);
-    ensure!(
-        start.cmplt(world_size).all()
-            && size.cmpgt(UVec2::ZERO).all()
-            && size.cmple(world_size - start).all(),
-        "invalid world terrain footprint"
-    );
-    let end = start + size - UVec2::ONE;
-    let mut chunks = BTreeMap::new();
+    let CloseWorld {
+        textures, chunks, ..
+    } = read_close_world(ground, None)?;
     let mut images = BTreeMap::new();
-    for z in start.y / CHUNK..=end.y / CHUNK {
-        for x in start.x / CHUNK..=end.x / CHUNK {
-            let chunk_origin = [x * CHUNK, z * CHUNK];
-            let mut matches = records.iter().filter(|chunk| chunk.origin == chunk_origin);
-            let record = matches.next().context("world terrain chunk missing")?;
-            ensure!(
-                matches.next().is_none()
-                    && record.size == [CHUNK; 2]
-                    && record.layers.first() == Some(&0)
-                    && record.layers.len() <= 8,
-                "unsupported world terrain chunk bounds or paint order"
-            );
-            let masks = record
-                .layers
-                .chunks(4)
-                .enumerate()
-                .map(|(index, layers)| read_mask(&package, x, z, index, layers.len()))
-                .collect::<Result<_>>()?;
-            for &ordinal in record.layers {
-                if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
-                    let image = paint_mip::read_world(
-                        vfs,
-                        table.textures[usize::from(ordinal)],
-                        lot_size,
-                        output_size,
-                        SUNSET_VALLEY_TILE_SCALE,
-                        ground.lot_axes,
-                    )?;
-                    entry.insert(image);
-                }
+    for chunk in chunks.values() {
+        for &ordinal in &chunk.layers {
+            if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
+                entry.insert(paint_mip::read_world(
+                    vfs,
+                    textures[usize::from(ordinal)],
+                    lot_size,
+                    output_size,
+                    SUNSET_VALLEY_TILE_SCALE,
+                    ground.lot_axes,
+                )?);
             }
-            chunks.insert(
-                (x, z),
-                CloseChunk {
-                    layers: record.layers,
-                    masks,
-                },
-            );
         }
     }
     let detail = read_detail(vfs)?;
@@ -236,9 +218,145 @@ pub fn close_color(
     })
 }
 
-struct CloseChunk<'a> {
-    layers: &'a [u8],
+/// Reads the source color mip chains and signed world masks within the given payload budget.
+pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<CameraPaint> {
+    let CloseWorld {
+        textures,
+        chunks,
+        mask_bytes,
+    } = read_close_world(ground, Some(budget))?;
+    let detail = read_detail(vfs)?;
+    let mut remaining = budget - mask_bytes;
+    let mut colors = Vec::new();
+    let mut color_indices = BTreeMap::new();
+    let mut camera_chunks = Vec::with_capacity(chunks.len());
+    for ((x, z), chunk) in chunks {
+        let mut layers = Vec::with_capacity(chunk.layers.len());
+        for &ordinal in &chunk.layers {
+            let key = textures[usize::from(ordinal)];
+            let index = match color_indices.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let mips = paint_mip::read_chain(vfs, key, remaining)?;
+                    let bytes = mips.iter().map(|mip| mip.data.len()).sum();
+                    remaining = remaining
+                        .checked_sub(bytes)
+                        .context("world terrain colors exceed the budget")?;
+                    let index = u32::try_from(colors.len())?;
+                    colors.push(mips);
+                    *entry.insert(index)
+                }
+            };
+            layers.push(index);
+        }
+        let masks = chunk
+            .masks
+            .into_iter()
+            .zip(layers.chunks(4))
+            .map(|(mask, group)| mask.into_rgba(group.len()))
+            .collect();
+        camera_chunks.push(CameraPaintChunk {
+            origin: [x * CHUNK, z * CHUNK],
+            layers,
+            masks,
+        });
+    }
+    Ok(CameraPaint {
+        origin: ground.lot_origin,
+        axes: ground.lot_axes,
+        detail,
+        colors,
+        chunks: camera_chunks,
+    })
+}
+
+struct CloseWorld {
+    textures: Vec<Tgi>,
+    chunks: BTreeMap<(u32, u32), CloseChunk>,
+    mask_bytes: usize,
+}
+
+struct CloseChunk {
+    layers: Vec<u8>,
     masks: Vec<PackedMask>,
+}
+
+fn read_close_world(ground: &WorldGround, camera_budget: Option<usize>) -> Result<CloseWorld> {
+    let world = &ground.world;
+    ensure_sunset_valley_settings(world)?;
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let bytes = super::resource(&package, key(world_ground::TEXTURES))?;
+    let (table, records) = world_ground::parse_chunk_table(&bytes)?;
+    ensure!(
+        table.size == [2048; 2],
+        "unsupported Sunset Valley terrain dimensions"
+    );
+
+    let start = UVec2::from_array(ground.mask_origin);
+    let size = UVec2::from_array(ground.mask_size);
+    let world_size = UVec2::from_array(table.size);
+    ensure!(
+        start.cmplt(world_size).all()
+            && size.cmpgt(UVec2::ZERO).all()
+            && size.cmple(world_size - start).all(),
+        "invalid world terrain footprint"
+    );
+    let first = start / CHUNK;
+    let last = (start + size - UVec2::ONE) / CHUNK;
+    let counts = last - first + UVec2::ONE;
+    let chunk_count = (counts.x * counts.y) as usize;
+    if camera_budget.is_some() {
+        ensure!(
+            chunk_count <= CAMERA_CHUNKS,
+            "camera world terrain footprint exceeds the chunk limit"
+        );
+    }
+
+    let mut selected = Vec::with_capacity(chunk_count);
+    let mut mask_bytes = 0;
+    for z in first.y..=last.y {
+        for x in first.x..=last.x {
+            let origin = [x * CHUNK, z * CHUNK];
+            let mut matches = records.iter().filter(|chunk| chunk.origin == origin);
+            let record = matches.next().context("world terrain chunk missing")?;
+            ensure!(
+                matches.next().is_none()
+                    && record.size == [CHUNK; 2]
+                    && record.layers.first() == Some(&0)
+                    && record.layers.len() <= 8,
+                "unsupported world terrain chunk bounds or paint order"
+            );
+            mask_bytes += record.layers.len().div_ceil(4) * PACKED_MASK_BYTES;
+            selected.push((x, z, record.layers));
+        }
+    }
+    if let Some(budget) = camera_budget {
+        ensure!(
+            mask_bytes <= budget,
+            "world terrain masks exceed the budget"
+        );
+    }
+
+    let mut chunks = BTreeMap::new();
+    for (x, z, layers) in selected {
+        let masks = layers
+            .chunks(4)
+            .enumerate()
+            .map(|(index, group)| read_mask(&package, x, z, index, group.len()))
+            .collect::<Result<_>>()?;
+        chunks.insert(
+            (x, z),
+            CloseChunk {
+                layers: layers.to_vec(),
+                masks,
+            },
+        );
+    }
+    Ok(CloseWorld {
+        textures: table.textures,
+        chunks,
+        mask_bytes,
+    })
 }
 
 struct PackedMask {
@@ -248,6 +366,33 @@ struct PackedMask {
 }
 
 impl PackedMask {
+    fn into_rgba(self, required: usize) -> Vec<u8> {
+        let row_bytes = CHUNK as usize * 4;
+        if self.channels == 4 && self.pitch == row_bytes {
+            let mut rgba = self.data;
+            if required < 4 {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel[required..].fill(128);
+                }
+            }
+            return rgba;
+        }
+        let mut rgba = vec![128; PACKED_MASK_BYTES];
+        for (src, dst) in self
+            .data
+            .chunks_exact(self.pitch)
+            .zip(rgba.chunks_exact_mut(row_bytes))
+        {
+            for (src, dst) in src
+                .chunks_exact(self.channels)
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                dst[..required].copy_from_slice(&src[..required]);
+            }
+        }
+        rgba
+    }
+
     fn sample(&self, local: Vec2, channel: usize) -> f32 {
         let last = Vec2::splat((CHUNK - 1) as f32);
         let p = (local - Vec2::splat(0.5)).clamp(Vec2::ZERO, last);
@@ -558,6 +703,24 @@ mod tests {
     }
 
     #[test]
+    fn camera_masks_strip_row_padding_and_fill_unused_signed_channels() {
+        let pitch = CHUNK as usize * 2 + 4;
+        let mut data = vec![0; pitch * CHUNK as usize];
+        data[..4].copy_from_slice(&[255, 127, 3, 200]);
+        data[pitch..pitch + 2].copy_from_slice(&[254, 64]);
+        let rgba = PackedMask {
+            data,
+            pitch,
+            channels: 2,
+        }
+        .into_rgba(2);
+        assert_eq!(rgba.len(), PACKED_MASK_BYTES);
+        assert_eq!(&rgba[..8], &[255, 127, 128, 128, 3, 200, 128, 128]);
+        let second_row = CHUNK as usize * 4;
+        assert_eq!(&rgba[second_row..second_row + 4], &[254, 64, 128, 128]);
+    }
+
+    #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
     fn installed_color_crosses_the_world_chunk_boundary() -> Result<()> {
         let game = PathBuf::from(
@@ -666,6 +829,34 @@ mod tests {
         assert!((mask.sample(Vec2::new(90.5, 255.5), 1) - expected).abs() < 0.001);
 
         let size = [160, 240];
+        let paint = camera_paint(&vfs, &ground, 40 * 1024 * 1024)?;
+        assert_eq!(paint.chunks.len(), 2);
+        assert_eq!(paint.colors.len(), 6);
+        assert_eq!(paint.origin, ground.lot_origin);
+        assert_eq!(paint.axes, ground.lot_axes);
+        for mips in &paint.colors {
+            assert_eq!(mips.len(), 11);
+            assert_eq!(mips[0].size, [1024; 2]);
+            assert_eq!(mips[10].size, [1; 2]);
+        }
+        for (chunk, z) in paint.chunks.iter().zip([3, 4]) {
+            assert_eq!(chunk.origin, [1024, z * CHUNK]);
+            assert_eq!(chunk.layers, [0, 1, 2, 3, 4, 5]);
+            assert_eq!(chunk.masks.len(), 2);
+            assert_eq!(chunk.masks[0].len(), PACKED_MASK_BYTES);
+            assert_eq!(chunk.masks[1].len(), PACKED_MASK_BYTES);
+            let native = read_mask(&package, 4, z, 1, 2)?;
+            for (packed, native) in chunk.masks[1]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(native.data.as_chunks::<2>().0)
+            {
+                assert_eq!(packed, &[native[0], native[1], 128, 128]);
+            }
+        }
+        assert!(camera_paint(&vfs, &ground, 4 * PACKED_MASK_BYTES - 1).is_err());
+
         let close = close_color(&vfs, &ground, description.dimensions, size)?;
         let baked = baked_color(&ground, description.dimensions, size)?;
         assert_eq!(close.size, size);

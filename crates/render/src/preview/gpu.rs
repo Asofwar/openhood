@@ -14,12 +14,14 @@ use crate::gpu_texture::{image, upload};
 mod scene;
 mod skinning;
 mod terrain_paint;
+mod world_terrain;
 pub use scene::{
     PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
     SceneTimes, StaticBatch,
 };
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;
+pub use world_terrain::{WorldTerrainChunk, WorldTerrainPaint};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -104,6 +106,11 @@ impl GpuMesh {
     /// Returns whether scene draws use a live terrain paint material on this mesh.
     pub fn has_terrain_paint(&self) -> bool {
         self.terrain_paint.is_some()
+    }
+
+    /// Returns whether scene draws also use the live world ground beneath local paint.
+    pub fn has_world_terrain_paint(&self) -> bool {
+        self.terrain_paint.as_ref().is_some_and(|paint| paint.world)
     }
 
     /// Marks authored mirror parts and attaches an optional shared reflection probe.
@@ -577,21 +584,44 @@ impl PreviewRenderer {
     /// base material. The shadow pass continues to use the base material alone.
     pub fn set_terrain_paint(
         &self,
-        (device, queue): (&Device, &Queue),
+        gpu: (&Device, &Queue),
         mesh: &mut GpuMesh,
         layers: &[TerrainPaintLayer<'_>],
         mask_size: [u32; 2],
         budget: usize,
     ) -> Result<()> {
         let paint = terrain_paint::upload(
-            device,
-            queue,
+            gpu,
             &self.terrain_paint_layout,
             layers,
             mask_size,
+            None,
             budget,
         )?;
         mesh.terrain_paint = Some(paint);
+        Ok(())
+    }
+
+    /// Attaches source world ground mips and their signed masks beneath any local paint.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_paint(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        world: &WorldTerrainPaint<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.terrain_paint = Some(terrain_paint::upload(
+            gpu,
+            &self.terrain_paint_layout,
+            layers,
+            mask_size,
+            Some(world),
+            budget,
+        )?);
         Ok(())
     }
 

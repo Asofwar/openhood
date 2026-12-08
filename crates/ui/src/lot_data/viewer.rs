@@ -12,7 +12,7 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, PendingSceneTiming, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, StaticBatch,
-        TerrainPaintLayer,
+        TerrainPaintLayer, WorldTerrainChunk, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -274,6 +274,7 @@ fn prepare_open_lot(
     let mut roof_atlas = None;
     let mut world_heading = None;
     let mut world_color = None;
+    let mut world_ground = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
@@ -293,6 +294,7 @@ fn prepare_open_lot(
                 Ok(image) => world_color = Some(image),
                 Err(error) => structure_issues.push(format!("World ground material: {error:#}")),
             }
+            world_ground = Some(ground);
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         if let Some(rooms) = parts.rooms {
@@ -382,47 +384,82 @@ fn prepare_open_lot(
             &vec![Some(0); terrain.mesh.parts.len()],
         )
     };
-    let live_terrain = world_color
-        .as_ref()
-        .filter(|_| !lot.terrain.layers.is_empty())
-        .and_then(|base| {
-            let result = (|| {
-                let paint_budget = budget
-                    .checked_sub(base.data.len())
-                    .context("world ground leaves no budget for local paint")?;
-                let (mask_size, mips) = read_live_paint(assets.vfs(), &lot, paint_budget)?;
-                let layers: Vec<_> = lot
-                    .terrain
-                    .layers
-                    .iter()
-                    .zip(&mips)
-                    .map(|(layer, mips)| TerrainPaintLayer {
-                        mips,
-                        coverage: &layer.coverage,
-                    })
-                    .collect();
-                let color = terrain::paint(
-                    device,
-                    queue,
-                    &compositor,
-                    &Paint {
-                        output_size: dimensions,
-                        base,
-                        layers: &[],
-                    },
-                )?;
-                let mut mesh = upload_terrain(color)?;
-                preview.set_terrain_paint(gpu, &mut mesh, &layers, mask_size, paint_budget)?;
-                Ok::<_, anyhow::Error>(mesh)
-            })();
-            match result {
-                Ok(mesh) => Some(mesh),
-                Err(error) => {
-                    structure_issues.push(format!("Local paint camera sampling: {error:#}"));
-                    None
+    let live_terrain = world_color.as_ref().and_then(|base| {
+        let result = (|| {
+            let paint_budget = budget
+                .checked_sub(base.data.len())
+                .context("world ground leaves no budget for camera paint")?;
+            let mut remaining = paint_budget;
+            let (mask_size, mips) = read_live_paint(assets.vfs(), &lot, &mut remaining)?;
+            let layers: Vec<_> = lot
+                .terrain
+                .layers
+                .iter()
+                .zip(&mips)
+                .map(|(layer, mips)| TerrainPaintLayer {
+                    mips,
+                    coverage: &layer.coverage,
+                })
+                .collect();
+            let color = terrain::paint(
+                device,
+                queue,
+                &compositor,
+                &Paint {
+                    output_size: dimensions,
+                    base,
+                    layers: &[],
+                },
+            )?;
+            let mut mesh = upload_terrain(color)?;
+            if let Some(ground) = &world_ground {
+                let result = installed::world_ground::camera_paint(assets.vfs(), ground, remaining)
+                    .and_then(|paint| {
+                        let chunks: Vec<_> = paint
+                            .chunks
+                            .iter()
+                            .map(|chunk| WorldTerrainChunk {
+                                origin: chunk.origin,
+                                layers: &chunk.layers,
+                                masks: &chunk.masks,
+                            })
+                            .collect();
+                        let world = WorldTerrainPaint {
+                            origin: paint.origin,
+                            axes: paint.axes,
+                            detail: paint.detail,
+                            colors: &paint.colors,
+                            chunks: &chunks,
+                        };
+                        preview.set_world_terrain_paint(
+                            gpu,
+                            &mut mesh,
+                            &layers,
+                            mask_size,
+                            &world,
+                            paint_budget,
+                        )
+                    });
+                match result {
+                    Ok(()) => return Ok(mesh),
+                    Err(error) => {
+                        structure_issues.push(format!("World ground camera sampling: {error:#}"))
+                    }
                 }
             }
-        });
+            if !layers.is_empty() {
+                preview.set_terrain_paint(gpu, &mut mesh, &layers, mask_size, paint_budget)?;
+            }
+            Ok::<_, anyhow::Error>(mesh)
+        })();
+        match result {
+            Ok(mesh) => Some(mesh),
+            Err(error) => {
+                structure_issues.push(format!("Local paint camera sampling: {error:#}"));
+                None
+            }
+        }
+    });
     let terrain = match (&world_color, live_terrain) {
         (_, Some(mesh)) => mesh,
         (Some(image), None) => {
@@ -562,9 +599,12 @@ fn prepare_open_lot(
 fn read_live_paint(
     vfs: &Vfs,
     lot: &LotSpec,
-    mut budget: usize,
+    budget: &mut usize,
 ) -> Result<([u32; 2], Vec<Vec<PreparedTexture>>)> {
     let layers = &lot.terrain.layers;
+    if layers.is_empty() {
+        return Ok(([0; 2], Vec::new()));
+    }
     ensure!(
         (1..=4).contains(&layers.len()) && lot.cell_size == 1.0,
         "expected one group of local paint layers on a metre grid"
@@ -582,17 +622,22 @@ fn read_live_paint(
             .find(|material| material.id == layer.material)
             .and_then(|material| material.texture)
             .context("missing local paint texture")?;
-        let chain = installed::paint_mip::read_chain(vfs, key.0, budget)?;
-        budget -= chain.iter().map(|image| image.data.len()).sum::<usize>();
+        let chain = installed::paint_mip::read_chain(vfs, key.0, *budget)?;
+        *budget -= chain.iter().map(|image| image.data.len()).sum::<usize>();
         mips.push(chain);
     }
     Ok((mask_size, mips))
 }
 
 impl OpenLot {
-    /// Whether local paint samples its installed mip chains in the current camera.
+    /// Whether terrain samples installed paint mip chains in the current camera.
     pub fn uses_live_terrain_paint(&self) -> bool {
         self.terrain.has_terrain_paint()
+    }
+
+    /// Whether the installed world ground samples its original mip chains in the viewport.
+    pub fn uses_live_world_terrain_paint(&self) -> bool {
+        self.terrain.has_world_terrain_paint()
     }
 
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
