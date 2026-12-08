@@ -22,7 +22,9 @@ use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
     demo, installed,
-    installed::{terrain_lod::TerrainLod, world_ground::CameraPaint},
+    installed::{
+        camera_profile::InstalledCameraProfile, terrain_lod::TerrainLod, world_ground::CameraPaint,
+    },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
@@ -87,6 +89,7 @@ pub struct LotCamera {
     yaw: f32,
     pitch: f32,
     focus_distance: f32,
+    installed_profile: Option<InstalledCameraProfile>,
 }
 
 impl LotCamera {
@@ -104,6 +107,7 @@ impl LotCamera {
             } else {
                 1.
             },
+            installed_profile: None,
         }
     }
 
@@ -139,7 +143,9 @@ impl LotCamera {
             self.eye.to_array(),
             target.to_array(),
             size[0] as f32 / size[1] as f32,
-            [0.08, 2_000.],
+            self.installed_profile.map_or([0.08, 2_000.], |profile| {
+                profile.clipping_planes(self.focus_distance)
+            }),
         )
     }
 
@@ -342,6 +348,18 @@ fn prepare_open_lot(
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
+    let installed_camera = installed_settings
+        .and_then(TerrainLod::draw_distance)
+        .zip(std::env::var_os("OPENHOOD_GAME_DIR").filter(|path| !path.is_empty()))
+        .and_then(|(quality, root)| {
+            match InstalledCameraProfile::load(Path::new(&root), quality) {
+                Ok(profile) => Some(profile),
+                Err(error) => {
+                    structure_issues.push(format!("World camera profile: {error:#}"));
+                    None
+                }
+            }
+        });
     if let Some(parts) = installed_parts {
         world_heading = Some(parts.heading);
         world_origin_y = Some(parts.origin_y);
@@ -697,10 +715,11 @@ fn prepare_open_lot(
         elevation + (extent * 0.08).min(0.75),
         depth * 0.5,
     );
-    let start = LotCamera::facing(
+    let mut start = LotCamera::facing(
         center + Vec3::new(extent * 0.69, extent * 0.63, extent * 0.9),
         center,
     );
+    start.installed_profile = installed_camera;
     let mut levels = lot.levels;
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.id.cmp(&b.id)));
     let expected_missing = if is_demo {
@@ -1155,6 +1174,23 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {
+        let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z * 150.);
+        camera.installed_profile = Some(InstalledCameraProfile {
+            distances: [0.25, 0.75, 200., 3_000.],
+            exponent: 2.0,
+            zoom_close: 100.,
+            zoom_distant: 200.,
+        });
+        let view = camera.view([120, 80])?;
+        assert!(!view.sphere_visible([0., 0., 0.2], 0.));
+        assert!(view.sphere_visible([0., 0., 0.4], 0.));
+        assert!(view.sphere_visible([0., 0., 890.], 0.));
+        assert!(!view.sphere_visible([0., 0., 910.], 0.));
+        Ok(())
+    }
 
     #[test]
     fn focus_point_follows_short_camera_movement() -> Result<()> {

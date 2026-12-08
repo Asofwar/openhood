@@ -14,6 +14,7 @@ use oh_world::lot::{
 };
 
 mod attachments;
+pub(super) mod camera_profile;
 mod daylight;
 pub(super) mod finishes;
 pub(super) mod lot_paint;

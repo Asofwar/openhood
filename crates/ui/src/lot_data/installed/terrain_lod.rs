@@ -5,12 +5,21 @@ const NEAR_RADIUS_METRES: f32 = 181.119_34;
 const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
 const MAX_CHUNKS: usize = 4;
 
+/// The three Draw Distance settings stored in an installed game profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::lot_data) enum DrawDistance {
+    Low,
+    Medium,
+    High,
+}
+
 /// Installed rendering options used by world terrain, shadows and mirrors.
 #[derive(Clone, Copy, Default)]
 pub(in crate::lot_data) struct TerrainLod {
     advanced_rendering_off: bool,
     boost: bool,
     small_shadow_map: bool,
+    draw_distance: Option<DrawDistance>,
 }
 
 impl TerrainLod {
@@ -81,7 +90,19 @@ impl TerrainLod {
                 "3" => self.small_shadow_map = false,
                 _ => {}
             }
+        } else if key.eq_ignore_ascii_case("DrawDistance") {
+            self.draw_distance = Some(match value {
+                "1" => DrawDistance::Low,
+                "2" => DrawDistance::Medium,
+                "3" => DrawDistance::High,
+                _ => return,
+            });
         }
+    }
+
+    /// Returns the saved Draw Distance or the valid device default, when available.
+    pub(in crate::lot_data) fn draw_distance(self) -> Option<DrawDistance> {
+        self.draw_distance
     }
 
     /// Returns the native shadow-map side length for the installed lighting quality.
@@ -188,6 +209,35 @@ mod tests {
             assert_eq!(settings.shadow_map_resolution(), expected);
         }
         assert_eq!(TerrainLod::default().shadow_map_resolution(), 2048);
+    }
+
+    #[test]
+    fn reads_draw_distance_from_saved_options_and_device_defaults() {
+        let device = "\u{feff}=== Options ===\nDrawDistance 1\n\
+                      === DEFAULT OPTIONS ===\nDRAWdistance 2\n\
+                      === Other ===\nDrawDistance 3";
+        for (options, expected) in [
+            ("", DrawDistance::Medium),
+            (
+                "\u{feff}[OPTIONS]\nDrawDistance=1\nDRAWdistance = 3 ; saved",
+                DrawDistance::High,
+            ),
+            ("drawdistance=1 # saved\nDrawDistance=4", DrawDistance::Low),
+            (
+                "[Options]\nDrawDistance=invalid\n[Other]\nDrawDistance=3",
+                DrawDistance::Medium,
+            ),
+        ] {
+            assert_eq!(
+                TerrainLod::from_settings(options, device).draw_distance(),
+                Some(expected)
+            );
+        }
+        assert_eq!(TerrainLod::default().draw_distance(), None);
+        assert_eq!(
+            TerrainLod::from_settings("DrawDistance=0", "").draw_distance(),
+            None
+        );
     }
 
     #[test]
