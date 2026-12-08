@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, str::FromStr};
 
 use anyhow::{ensure, Context, Result};
 
@@ -8,6 +8,130 @@ pub(in crate::lot_data) fn clear_noon(root: &Path, heading: f32) -> Result<[f32;
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     clear_noon_direction(&source, heading).with_context(|| format!("parse {}", path.display()))
+}
+
+/// Reads the clear-noon fog track and direction-independent horizon color.
+///
+/// Returns the configured distance start, end and curve, followed by normalized RGB.
+pub(in crate::lot_data) fn clear_noon_fog(root: &Path) -> Result<([f32; 3], [f32; 3])> {
+    let ini = root.join("GameData/Shared/NonPackaged/Ini");
+    let read = |name| {
+        let path = ini.join(name);
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+    };
+    let fog = noon_fog_values(&read("Sky_ClearLight.ini")?).context("parse Sky_ClearLight.ini")?;
+    let horizon = noon_horizon(&read("Sky_ClearSky.ini")?).context("parse Sky_ClearSky.ini")?;
+    Ok((fog, horizon))
+}
+
+fn noon_fog_values(source: &str) -> Result<[f32; 3]> {
+    noon_track::<f32>(source, "FogDistance", ["start", "end", "curve"], |values| {
+        let [start, end, curve] = values;
+        values.iter().all(|value| value.is_finite()) && start >= 0. && end > start && curve > 0.
+    })
+}
+
+fn noon_horizon(source: &str) -> Result<[f32; 3]> {
+    let channels = ["red", "green", "blue"];
+    let light = noon_track::<u8>(source, "HorizonLight", channels, |_| true)?;
+    let dark = noon_track::<u8>(source, "HorizonDark", channels, |_| true)?;
+    ensure!(
+        light == dark,
+        "noon horizon colors depend on the light direction"
+    );
+    Ok(light.map(|byte| f32::from(byte) / 255.))
+}
+
+fn noon_track<T: Copy + FromStr + PartialEq>(
+    source: &str,
+    prefix: &str,
+    keys: [&str; 3],
+    valid: impl Fn([T; 3]) -> bool,
+) -> Result<[T; 3]> {
+    const NOON: f64 = 12.;
+
+    let mut lines = source
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(value, _)| value))
+        .map(|line| {
+            line.split_once([';', '#'])
+                .map_or(line, |(value, _)| value)
+                .trim()
+        })
+        .peekable();
+    let names = ["timeOfDay", keys[0], keys[1], keys[2]];
+    let mut track = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let section = section.trim();
+        if !section
+            .get(..prefix.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+            || !section.get(prefix.len()..).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            continue;
+        }
+
+        let mut fields = [None; 4];
+        while let Some(line) = lines.next_if(|line| !line.starts_with('[')) {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if let Some(index) = names
+                .iter()
+                .position(|name| key.trim().eq_ignore_ascii_case(name))
+            {
+                ensure!(fields[index].is_none(), "duplicate {key} in [{section}]");
+                fields[index] = Some(value.trim());
+            }
+        }
+        let field = |index: usize| {
+            fields[index].with_context(|| format!("missing {} in [{section}]", names[index]))
+        };
+        let time = field(0)?
+            .parse::<f64>()
+            .with_context(|| format!("invalid timeOfDay in [{section}]"))?;
+        ensure!(
+            (0. ..=24.).contains(&time),
+            "invalid timeOfDay in [{section}]"
+        );
+        let component = |index: usize| {
+            field(index)?
+                .parse::<T>()
+                .ok()
+                .with_context(|| format!("invalid {} in [{section}]", names[index]))
+        };
+        let values = [component(1)?, component(2)?, component(3)?];
+        ensure!(valid(values), "invalid track values in [{section}]");
+        track.push((time, values));
+    }
+
+    track.sort_unstable_by(|(first, _), (second, _)| first.total_cmp(second));
+    ensure!(
+        track.windows(2).all(|pair| pair[0].0 != pair[1].0),
+        "duplicate timeOfDay in {prefix}"
+    );
+    let index = track.partition_point(|(time, _)| *time < NOON);
+    let &(time, after) = track
+        .get(index)
+        .with_context(|| format!("{prefix} does not cover noon"))?;
+    if time == NOON {
+        return Ok(after);
+    }
+    ensure!(index > 0, "{prefix} does not cover noon");
+    ensure!(
+        track[index - 1].1 == after,
+        "{prefix} values change across noon"
+    );
+    Ok(after)
 }
 
 fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
@@ -98,6 +222,67 @@ fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FOG: &str = "\u{feff}
+[FogDistance6] ; before noon
+start = 14
+end = 880
+curve = 0.5
+timeOfDay = 9.5
+[Extra]
+timeOfDay = invalid
+[FogDistance6] // repeated ordinal, later time
+Start = 14
+end = 880
+curve = 0.5
+TIMEOFDAY = 13
+    ";
+
+    const HORIZON: &str = "
+[HorizonDark1]
+timeOfDay = 12
+red = 45
+green = 67
+blue = 89
+[HorizonLight1]
+timeOfDay = 14
+red = 45
+green = 67
+blue = 89
+[HorizonLight2]
+timeOfDay = 11
+red = 45
+green = 67
+blue = 89
+    ";
+
+    #[test]
+    fn reads_matching_noon_brackets_and_normalizes_the_horizon_bytes() -> Result<()> {
+        assert_eq!(noon_fog_values(FOG)?, [14., 880., 0.5]);
+        assert_eq!(
+            noon_horizon(HORIZON)?,
+            [45u8, 67, 89].map(|byte| f32::from(byte) / 255.)
+        );
+        let exact = FOG
+            .replace("TIMEOFDAY = 13", "TIMEOFDAY = 12")
+            .replace("start = 14", "start = 21");
+        assert_eq!(noon_fog_values(&exact)?, [14., 880., 0.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_noon_tracks_and_invalid_components() {
+        let changing = FOG.replace("Start = 14", "Start = 16");
+        let duplicate = FOG.replace("TIMEOFDAY = 13", "TIMEOFDAY = 9.5");
+        let invalid = FOG.replace("curve = 0.5", "curve = NaN");
+        let no_bracket = FOG.replace("TIMEOFDAY = 13", "TIMEOFDAY = 11");
+        for source in [changing, duplicate, invalid, no_bracket] {
+            assert!(noon_fog_values(&source).is_err());
+        }
+        let directional = HORIZON.replacen("green = 67", "green = 66", 1);
+        assert!(noon_horizon(&directional).is_err());
+        assert!(noon_horizon(&HORIZON.replace("green = 67", "green = 256")).is_err());
+    }
 
     const SKY: &str = "\u{feff}; synthetic sky settings
 [Other]

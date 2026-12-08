@@ -9,6 +9,7 @@ use super::{
     InstanceBuffer, PreviewRenderer, RenderTarget, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
+use crate::preview::TerrainFog;
 
 mod probe;
 mod probe_mips;
@@ -310,6 +311,9 @@ impl SceneRenderer {
         } else {
             None
         };
+        let [terrain_fog_parameters, terrain_fog_color] = camera
+            .terrain_fog()
+            .map_or([[0.; 4]; 2], TerrainFog::uniforms);
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -325,6 +329,8 @@ impl SceneRenderer {
                 .extend(u32::from(terrain.is_some()) as f32)
                 .to_array(),
             terrain_projection: terrain.map_or([[0.; 4]; 4], |(frame, _)| frame.projection),
+            terrain_fog_parameters,
+            terrain_fog_color,
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -556,22 +562,31 @@ fn draw_batches(
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            let terrain = if let BatchPass::Material(pipelines) = batch_pass {
-                batch
+            let restore = if let BatchPass::Material(pipelines) = batch_pass {
+                if let Some((paint, pipeline)) = batch
                     .mesh
                     .terrain_paint
                     .as_ref()
                     .zip(pipelines.terrain.as_ref())
-                    .map(|(paint, pipeline)| (paint, pipeline, &pipelines.regular))
+                {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(3, &paint.binding, &[]);
+                    Some(&pipelines.regular)
+                } else if let Some(pipeline) = pipelines
+                    .baked_terrain_fog
+                    .as_ref()
+                    .filter(|_| batch.mesh.is_terrain && batch.mesh.terrain_paint.is_none())
+                {
+                    pass.set_pipeline(pipeline);
+                    Some(&pipelines.regular)
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            if let Some((paint, pipeline, _)) = terrain {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(3, &paint.binding, &[]);
-            }
             draw(pass, batch.mesh, batch.parts, 0..1);
-            if let Some((_, _, regular)) = terrain {
+            if let Some(regular) = restore {
                 pass.set_pipeline(regular);
             }
         }

@@ -121,7 +121,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(lot.uses_live_terrain_paint());
     assert!(lot.uses_live_world_terrain_paint());
     assert!(lot.has_world_terrain_light_maps());
-    let noon_direction = lot.clear_noon_direction()?;
+    let noon_direction = lot.configure_clear_noon_lighting()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
     assert!((y - 0.946_189).abs() < 1e-5, "noon light Y: {y}");
@@ -338,6 +338,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .iter()
         .all(|layer| layer.coverage_size == Some([81, 121])));
     let camera = lot.start.view(target.size)?;
+    println!("clear-noon terrain fog: {:?}", camera.terrain_fog());
     let options = LotFrameOptions {
         view: BuildingView::Exterior,
         roofs: RoofVisibility::ExteriorOnly,

@@ -6,6 +6,8 @@ struct SceneLight {
     blend_starts: vec4<f32>,
     camera_eye: vec4<f32>,
     terrain_projection: mat4x4<f32>,
+    terrain_fog_parameters: vec4<f32>,
+    terrain_fog_color: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -77,6 +79,40 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     return shade_oriented(input, !front, sunlight.toward_light.xyz, 1.0, -1.0);
 }
 
+fn terrain_fog_weight(eye_distance: f32) -> f32 {
+    let fog = sunlight.terrain_fog_parameters;
+    if fog.w == 0.0 {
+        return 0.0;
+    }
+    return pow(clamp((eye_distance - fog.x) / (fog.y - fog.x), 0.0, 1.0), fog.z);
+}
+
+fn encode_terrain_fog(lit: vec3<f32>, weight: f32) -> vec4<f32> {
+    if weight > 0.0 {
+        return encode_lighting(mix(lit, sunlight.terrain_fog_color.rgb, weight));
+    }
+    return encode_lighting(lit);
+}
+
+@vertex
+fn terrain_fog_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+) -> VertexOutput {
+    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    output.terrain_fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, output.world));
+    return output;
+}
+
+@fragment
+fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let lit = shade_material_linear(
+        input, sample_diffuse(input), front, sunlight.toward_light.xyz,
+        light_visibility(input.world), 1.0, vec3(0.0),
+    );
+    return encode_terrain_fog(lit, input.terrain_fog);
+}
+
 @group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
 @group(3) @binding(1) var terrain_color_sampler: sampler;
 @group(3) @binding(2) var terrain_masks: texture_2d<f32>;
@@ -112,7 +148,9 @@ fn terrain_vertex(
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
 ) -> VertexOutput {
     var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
-    output.far_light_weight = world_paint.light_params.x - distance(sunlight.camera_eye.xyz, output.world);
+    let eye_distance = distance(sunlight.camera_eye.xyz, output.world);
+    output.far_light_weight = world_paint.light_params.x - eye_distance;
+    output.terrain_fog = terrain_fog_weight(eye_distance);
     return output;
 }
 
@@ -223,10 +261,11 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
     let visibility = light_visibility(input.world);
     let use_far_light = sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
     let terrain = sample_terrain_paint(input, use_far_light, visibility);
-    return shade_material_attenuated(
+    let lit = shade_material_linear(
         input, terrain.color, front, sunlight.toward_light.xyz,
         visibility, 1.0, terrain.direct_subtraction,
     );
+    return encode_terrain_fog(lit, input.terrain_fog);
 }
 
 @fragment

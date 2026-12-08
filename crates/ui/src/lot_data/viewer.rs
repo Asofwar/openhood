@@ -12,8 +12,8 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
-        StaticBatch, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
+        StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame,
+        ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -90,6 +90,13 @@ pub struct LotCamera {
     pitch: f32,
     focus_distance: f32,
     projection: LotProjection,
+    clear_noon_fog: Option<ClearNoonFog>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClearNoonFog {
+    authored: [f32; 3],
+    horizon: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +121,7 @@ impl LotCamera {
                 1.
             },
             projection: LotProjection::Preview,
+            clear_noon_fog: None,
         }
     }
 
@@ -151,15 +159,25 @@ impl LotCamera {
         let preview_depths = [0.08, 2_000.];
         match self.projection {
             LotProjection::Preview => CameraView::look_at(eye, target, aspect, preview_depths),
-            LotProjection::Installed(profile) => CameraView::look_at_with_horizontal_fov(
-                eye,
-                target,
-                aspect,
-                profile.map_or(preview_depths, |profile| {
-                    profile.clipping_planes(self.focus_distance)
-                }),
-                45_f32.to_radians(),
-            ),
+            LotProjection::Installed(profile) => {
+                let view = CameraView::look_at_with_horizontal_fov(
+                    eye,
+                    target,
+                    aspect,
+                    profile.map_or(preview_depths, |profile| {
+                        profile.clipping_planes(self.focus_distance)
+                    }),
+                    45_f32.to_radians(),
+                )?;
+                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
+                    let parameters = profile
+                        .fog_parameters(fog.authored, self.focus_distance)
+                        .context("invalid clear-noon terrain fog at this focus distance")?;
+                    Ok(view.with_terrain_fog(TerrainFog::new(parameters, fog.horizon)?))
+                } else {
+                    Ok(view)
+                }
+            }
         }
     }
 
@@ -214,6 +232,7 @@ pub struct OpenLot {
     pub start: LotCamera,
     pub is_demo: bool,
     world_source: Option<PathBuf>,
+    terrain_world_min_y: Option<f32>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
@@ -481,6 +500,14 @@ fn prepare_open_lot(
             &vec![Some(0); terrain.mesh.parts.len()],
         )
     };
+    let terrain_world_min_y = world_origin_y.and_then(|origin_y| {
+        terrain
+            .mesh
+            .vertices
+            .iter()
+            .map(|vertex| origin_y + vertex.position[1])
+            .min_by(f32::total_cmp)
+    });
     let mut world_terrain_selection = None;
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
@@ -623,7 +650,7 @@ fn prepare_open_lot(
             }
         }
     });
-    let terrain = match (&world_color, live_terrain) {
+    let mut terrain = match (&world_color, live_terrain) {
         (_, Some(mesh)) => mesh,
         (Some(image), None) => {
             let blends = lot
@@ -660,6 +687,7 @@ fn prepare_open_lot(
         }
         (None, None) => upload_terrain(terrain.paint(device, queue, &compositor, dimensions)?)?,
     };
+    terrain.mark_as_terrain();
     let structures = prepare_structures_with_details(
         &lot,
         &roof_walls,
@@ -754,6 +782,7 @@ fn prepare_open_lot(
         });
     Ok(OpenLot {
         world_source: None,
+        terrain_world_min_y,
         title,
         levels,
         start,
@@ -873,6 +902,43 @@ impl OpenLot {
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         installed::clear_noon_direction(world, self.probe_yaw)
+    }
+
+    /// Enables the installed clear-noon terrain atmosphere and returns the sun direction.
+    pub fn configure_clear_noon_lighting(&mut self) -> Result<[f32; 3]> {
+        let world = self
+            .world_source
+            .as_deref()
+            .context("clear-noon lighting requires an installed world lot")?;
+        let (root, package) = installed::clear_noon_world(world)?;
+        let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        let fog = (|| -> Result<ClearNoonFog> {
+            let LotProjection::Installed(Some(profile)) = self.start.projection else {
+                anyhow::bail!("DrawDistance profile is unavailable");
+            };
+            let minimum_height = self
+                .terrain_world_min_y
+                .context("world-space terrain heights are unavailable")?;
+            ensure!(
+                minimum_height >= installed::sea_level(&package)?,
+                "terrain crosses the sea level"
+            );
+            let (authored, horizon) = installed::daylight::clear_noon_fog(&root)?;
+            let parameters = profile
+                .fog_parameters(authored, self.start.focus_distance)
+                .context("DrawDistance fog properties are unavailable")?;
+            TerrainFog::new(parameters, horizon)?;
+            Ok(ClearNoonFog { authored, horizon })
+        })();
+        self.start.clear_noon_fog = match fog {
+            Ok(fog) => Some(fog),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon terrain fog: {error:#}"));
+                None
+            }
+        };
+        Ok(direction)
     }
     /// Returns the prepared building and its camera-dependent visibility metadata.
     pub fn structures(&self) -> Option<&Structures> {
@@ -1199,6 +1265,7 @@ mod camera_tests {
             exponent: 2.0,
             zoom_close: 100.,
             zoom_distant: 200.,
+            fog: None,
         }));
         let view = camera.view([120, 80])?;
         assert!(!view.sphere_visible([0., 0., 0.2], 0.));

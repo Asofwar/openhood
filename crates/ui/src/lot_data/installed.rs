@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -15,7 +15,7 @@ use oh_world::lot::{
 
 mod attachments;
 pub(super) mod camera_profile;
-mod daylight;
+pub(super) mod daylight;
 pub(super) mod finishes;
 pub(super) mod lot_paint;
 pub(super) mod openings;
@@ -27,10 +27,15 @@ pub(crate) mod vegetation;
 pub mod world_ground;
 
 pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3]> {
+    let (root, _) = clear_noon_world(world)?;
+    daylight::clear_noon(&root, heading)
+}
+
+pub(super) fn clear_noon_world(world: &Path) -> Result<(PathBuf, Package)> {
     let root = std::env::var_os("OPENHOOD_GAME_DIR")
         .filter(|path| !path.is_empty())
         .context("set OPENHOOD_GAME_DIR for the installed clear-noon light")?;
-    let root = Path::new(&root);
+    let root = PathBuf::from(root);
     let expected = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
     let expected = expected
         .canonicalize()
@@ -50,7 +55,30 @@ pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3
             .any(|entry| entry.tgi.type_id == 0x1f88_6ead),
         "installed world embeds INI overrides for the base environment"
     );
-    daylight::clear_noon(root, heading)
+    Ok((root, package))
+}
+
+pub(super) fn sea_level(package: &Package) -> Result<f32> {
+    let data = resource(
+        package,
+        Tgi {
+            type_id: 0xb074_ace6,
+            group: 0,
+            instance: 1,
+        },
+    )?;
+    let header: [u8; 6] = data
+        .get(..6)
+        .context("truncated sea level resource")?
+        .try_into()?;
+    let [version_lo, version_hi, a, b, c, d] = header;
+    ensure!(
+        u16::from_le_bytes([version_lo, version_hi]) == 3,
+        "unsupported sea level resource version"
+    );
+    let height = f32::from_le_bytes([a, b, c, d]);
+    ensure!(height.is_finite(), "nonfinite sea level");
+    Ok(height)
 }
 
 /// Parts of a residential lot that can be loaded without running game code.

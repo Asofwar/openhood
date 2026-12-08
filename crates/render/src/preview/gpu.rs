@@ -93,6 +93,7 @@ pub struct GpuMesh {
     draws: Vec<std::ops::Range<u32>>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
+    is_terrain: bool,
     center: Vec3,
     radius: f32,
 }
@@ -114,6 +115,11 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    /// Marks a ground surface so its baked color can receive terrain fog.
+    pub fn mark_as_terrain(&mut self) {
+        self.is_terrain = true;
+    }
+
     /// Returns whether scene draws use a live terrain paint material on this mesh.
     pub fn has_terrain_paint(&self) -> bool {
         self.terrain_paint.is_some()
@@ -774,6 +780,7 @@ impl PreviewRenderer {
             draws: mesh.parts.clone(),
             mirrors: None,
             terrain_paint: None,
+            is_terrain: false,
             center: mesh.center.into(),
             radius: mesh.radius,
         })

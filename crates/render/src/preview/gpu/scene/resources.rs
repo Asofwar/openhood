@@ -13,6 +13,8 @@ pub(super) struct LightParameters {
     pub blend_starts: [f32; 4],
     pub camera_eye: [f32; 4],
     pub terrain_projection: [[f32; 4]; 4],
+    pub terrain_fog_parameters: [f32; 4],
+    pub terrain_fog_color: [f32; 4],
 }
 
 pub(super) struct ShadowView {
@@ -30,6 +32,7 @@ pub(super) struct MaterialPipelines {
     pub regular: RenderPipeline,
     pub billboards: RenderPipeline,
     pub terrain: Option<RenderPipeline>,
+    pub baked_terrain_fog: Option<RenderPipeline>,
 }
 
 pub(super) struct Resources {
@@ -100,14 +103,24 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
-        let color = scene_pipelines(
-            device,
-            &color_layout,
-            &shader,
-            "shaded_scene",
-            None,
-            Some((&terrain_layout, "shaded_terrain_scene")),
-        );
+        let color = MaterialPipelines {
+            baked_terrain_fog: Some(scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
+                None,
+                false,
+            )),
+            ..scene_pipelines(
+                device,
+                &color_layout,
+                &shader,
+                "shaded_scene",
+                None,
+                Some((&terrain_layout, "shaded_terrain_scene")),
+            )
+        };
         let probe_color = scene_pipelines(
             device,
             &color_layout,
@@ -339,6 +352,7 @@ fn scene_pipelines(
                 false,
             )
         }),
+        baked_terrain_fog: None,
     }
 }
 

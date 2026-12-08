@@ -2,10 +2,10 @@ mod support;
 
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, Instance, InstanceBatch, InstanceBuffer, PixelLayout,
-        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
-        SceneRenderer, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
-        WorldTerrainLightMaps, WorldTerrainPaint,
+        wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
+        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
+        SceneLight, SceneRenderer, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -17,6 +17,105 @@ fn solid_texture(side: u32, rgba: [u8; 4]) -> PreparedTexture {
         layout: PixelLayout::Rgba8,
         data: rgba.repeat((side * side) as usize),
     }
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn terrain_fog_blends_vertex_weights_after_paint_and_before_gamma() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let terrain = TerrainGrid::new([1; 2], 4.0, &[0.0; 4])?.mesh(1)?;
+    let fallback = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+    let world = WorldTerrainPaint {
+        origin: [64.; 2],
+        axes: [[1., 0.], [0., 1.]],
+        detail: 1.,
+        colors: &[vec![solid_texture(2, [0, 0, 255, 255])]],
+        chunks: &[WorldTerrainChunk {
+            origin: [0; 2],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    let gpu = (&device, &queue);
+    let budget = 2 * 1024 * 1024;
+    preview.set_world_terrain_paint(gpu, &mut mesh, &[], [0; 2], &world, budget)?;
+
+    let view = || CameraView::look_at([2., 6., 2.], [2., 0., 2.], 1., [0.1, 100.]);
+    let fogged = view()?.with_terrain_fog(TerrainFog::new([0., 10., 2.], [1., 0., 0.])?);
+    let render = |mesh: &GpuMesh, camera: &CameraView| -> anyhow::Result<[u8; 4]> {
+        renderer.draw(
+            gpu,
+            &preview,
+            &target,
+            camera,
+            &SceneBatches {
+                surfaces: &[StaticBatch { mesh, parts: None }],
+                objects: None,
+            },
+            SceneLight {
+                toward_light: [0., 1., 0.],
+                shadows: false,
+                timestamps: false,
+            },
+        )?;
+        Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+    // All four vertices are sqrt(44) from the eye, so they each contribute 0.44 fog.
+    let encode = |linear: f32| (linear.powf(1. / 2.2) * 255.).round() as u8;
+    let check = |pixel: [u8; 4], expected: [u8; 4]| {
+        assert!(
+            pixel
+                .into_iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "expected {expected:?}, got {pixel:?}"
+        );
+    };
+    check(
+        render(&mesh, &fogged)?,
+        [encode(0.44), 0, encode(0.56), 255],
+    );
+    assert_eq!(render(&mesh, &view()?)?, [0, 0, 255, 255]);
+
+    preview.set_world_terrain_paint(
+        gpu,
+        &mut mesh,
+        &[TerrainPaintLayer {
+            mips: &[solid_texture(1, [0, 255, 0, 255])],
+            coverage: &[255],
+        }],
+        [1; 2],
+        &world,
+        budget,
+    )?;
+    check(
+        render(&mesh, &fogged)?,
+        [encode(0.44), encode(0.56), 0, 255],
+    );
+
+    let mut baked = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+    assert_eq!(render(&baked, &fogged)?, [255, 0, 255, 255]);
+    baked.mark_as_terrain();
+    check(render(&baked, &fogged)?, [255, 0, encode(0.56), 255]);
+    assert_eq!(render(&baked, &view()?)?, [255, 0, 255, 255]);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("terrain fog GPU validation: {error}");
+    }
+    Ok(())
 }
 
 #[test]

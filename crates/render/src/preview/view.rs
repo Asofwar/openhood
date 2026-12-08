@@ -46,6 +46,40 @@ impl ViewFrustum {
     }
 }
 
+/// Distance curve and horizon color for fog on the terrain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainFog {
+    parameters: [f32; 3],
+    horizon: [f32; 3],
+}
+
+impl TerrainFog {
+    /// Creates fog from near and far distances, a positive curve exponent, and RGB in 0–1.
+    pub fn new([start, end, curve]: [f32; 3], horizon: [f32; 3]) -> Result<Self> {
+        ensure!(
+            [start, end, curve].into_iter().all(f32::is_finite)
+                && start >= 0.
+                && end > start
+                && curve > 0.,
+            "invalid terrain fog distances or curve"
+        );
+        ensure!(
+            horizon.iter().all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid terrain fog horizon color"
+        );
+        Ok(Self {
+            parameters: [start, end, curve],
+            horizon,
+        })
+    }
+
+    pub(super) fn uniforms(self) -> [[f32; 4]; 2] {
+        let [start, end, curve] = self.parameters;
+        let [r, g, b] = self.horizon;
+        [[start, end, curve, 1.], [r, g, b, 0.]]
+    }
+}
+
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
@@ -56,6 +90,7 @@ pub struct CameraView {
     pub(super) fov_y: f32,
     pub(super) depths: [f32; 2],
     frustum: Option<ViewFrustum>,
+    terrain_fog: Option<TerrainFog>,
 }
 
 impl CameraView {
@@ -175,7 +210,19 @@ impl CameraView {
             fov_y,
             depths,
             frustum: ViewFrustum::from_projection(matrix),
+            terrain_fog: None,
         }
+    }
+
+    /// Enables terrain fog in the main color pass for this camera.
+    pub fn with_terrain_fog(mut self, fog: TerrainFog) -> Self {
+        self.terrain_fog = Some(fog);
+        self
+    }
+
+    /// Returns the fog settings carried by this camera.
+    pub fn terrain_fog(&self) -> Option<TerrainFog> {
+        self.terrain_fog
     }
 
     /// Returns the position used to measure distance and select detail.
@@ -298,6 +345,28 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_fog_requires_valid_distances_curve_and_color() -> Result<()> {
+        let parameters = [0., 200., 1.25];
+        let horizon = [0.5, 0., 1.];
+        for invalid in [
+            [-1., 200., 1.25],
+            [200., 200., 1.25],
+            [0., f32::INFINITY, 1.25],
+            [0., 200., 0.],
+        ] {
+            assert!(TerrainFog::new(invalid, horizon).is_err());
+        }
+        assert!(TerrainFog::new(parameters, [0.5, 0., 1.5]).is_err());
+        assert!(TerrainFog::new(parameters, [0.5, f32::NAN, 1.]).is_err());
+        let fog = TerrainFog::new(parameters, horizon)?;
+        let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 100.])?;
+        assert_eq!(camera.terrain_fog(), None);
+        assert_eq!(camera.with_terrain_fog(fog).terrain_fog(), Some(fog));
+        assert_eq!(fog.uniforms(), [[0., 200., 1.25, 1.], [0.5, 0., 1., 0.]]);
+        Ok(())
+    }
 
     #[test]
     fn perspective_retains_the_original_non_unit_target() -> Result<()> {

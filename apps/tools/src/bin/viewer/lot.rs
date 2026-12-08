@@ -214,9 +214,9 @@ impl LotApp {
                         (&device, &queue),
                         &worker_preview,
                     )
-                    .and_then(|lot| {
+                    .and_then(|mut lot| {
                         let clear_noon_direction = clear_noon
-                            .then(|| lot.clear_noon_direction())
+                            .then(|| lot.configure_clear_noon_lighting())
                             .transpose()
                             .context("Cannot use clear-noon lighting")?;
                         Ok(OpenedLot {
@@ -370,7 +370,7 @@ impl LotApp {
                 });
             ui.checkbox(&mut self.options.light.shadows, "Shadows");
             if self.clear_noon {
-                ui.label("Sun: clear noon");
+                ui.label("Clear noon");
             }
             if lot.is_demo {
                 self.walk_controls(ui);
