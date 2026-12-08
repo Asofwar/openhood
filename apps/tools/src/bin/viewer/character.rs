@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
+use oh_anim::{demo as motion, Clip, Playback, Pose, Skeleton};
 use oh_assets::{
     character::CharacterSpec,
     character_assembly as assembly,
@@ -23,8 +24,8 @@ use oh_formats::{
 use oh_render::{
     character_material::{ComposedMaterial, Compositor, Layer, Map, MaterialSlot, Recipe},
     preview::{
-        prepare_mesh, prepare_texture, wgpu, GpuMesh, OrbitCamera, PreparedTexture,
-        PreviewRenderer, RenderTarget,
+        prepare_mesh, prepare_texture, wgpu, GpuMesh, Influence, OrbitCamera, PreparedTexture,
+        PreviewRenderer, RenderTarget, Skinning, SkinningPipeline,
     },
 };
 use oh_ui::{character as panel, viewer};
@@ -66,10 +67,78 @@ struct Opened {
 
 struct Rendered {
     mesh: GpuMesh,
+    skin: Option<Skinning>,
+    sampled: Option<(usize, f32)>,
     parts: Vec<String>,
     warnings: Vec<String>,
     materials: String,
     metrics: Metrics,
+}
+
+const MOTIONS: [&str; 4] = ["Rest", "Idle", "Walk", "Sit"];
+
+struct DemoMotion {
+    pipeline: SkinningPipeline,
+    skeleton: Skeleton,
+    rest: Pose,
+    clips: [Clip; 3],
+    influences: BTreeMap<Tgi, Vec<Influence>>,
+}
+
+impl DemoMotion {
+    fn new(device: &wgpu::Device) -> Result<Self> {
+        let skeleton = motion::skeleton()?;
+        let clips = [
+            motion::clip(&skeleton, motion::Motion::Idle)?,
+            motion::clip(&skeleton, motion::Motion::Walk)?,
+            motion::clip(&skeleton, motion::Motion::Sit)?,
+        ];
+        Ok(Self {
+            pipeline: SkinningPipeline::new(device)?,
+            rest: skeleton.rest_pose()?,
+            influences: demo::skin(&skeleton)?,
+            skeleton,
+            clips,
+        })
+    }
+
+    fn frame(
+        &self,
+        gpu: &egui_wgpu::RenderState,
+        model: &mut Rendered,
+        selection: usize,
+        elapsed: f32,
+    ) -> Result<bool> {
+        let Some(skin) = &model.skin else {
+            return Ok(false);
+        };
+        let clip = selection.checked_sub(1).map(|index| &self.clips[index]);
+        let repeat = selection == 1 || selection == 2;
+        let time = clip.map_or(0., |clip| {
+            elapsed.min(if repeat {
+                f32::INFINITY
+            } else {
+                clip.duration()
+            })
+        });
+        if model.sampled != Some((selection, time)) {
+            let sampled = clip
+                .map(|clip| {
+                    let playback = if repeat {
+                        Playback::Loop
+                    } else {
+                        Playback::Clamp
+                    };
+                    clip.sample(&self.skeleton, time, playback)
+                })
+                .transpose()?;
+            let pose = sampled.as_ref().unwrap_or(&self.rest);
+            self.pipeline
+                .dispatch(&gpu.device, &gpu.queue, skin, pose.skinning())?;
+            model.sampled = Some((selection, time));
+        }
+        Ok(clip.is_some_and(|clip| repeat || time < clip.duration()))
+    }
 }
 
 enum Event {
@@ -87,6 +156,9 @@ pub(super) struct CharacterApp {
     events: mpsc::Receiver<Event>,
     opened: Option<Opened>,
     model: Option<Box<Rendered>>,
+    motion: Option<Arc<DemoMotion>>,
+    motion_choice: usize,
+    motion_start: f64,
     revision: u64,
     loading: bool,
     status: String,
@@ -103,6 +175,11 @@ impl CharacterApp {
             .clone()
             .context("wgpu is unavailable")?;
         let renderer = Arc::new(PreviewRenderer::new(&gpu.device, &gpu.queue));
+        let motion = preset
+            .starts_with("demo:")
+            .then(|| DemoMotion::new(&gpu.device).map(Arc::new))
+            .transpose()?;
+        let worker_motion = motion.clone();
         let (commands, requests) = mpsc::channel();
         let (events, received) = mpsc::channel();
         let (context, worker_gpu, worker_renderer) =
@@ -115,7 +192,7 @@ impl CharacterApp {
                     context.request_repaint();
                     result.is_ok()
                 };
-                match Session::open(&preset, budget_mib, &worker_gpu.device) {
+                match Session::open(&preset, budget_mib, &worker_gpu.device, worker_motion) {
                     Ok((session, opened)) => {
                         if notify(Event::Opened(opened)) {
                             session.run(requests, &worker_gpu, &worker_renderer, &notify);
@@ -136,6 +213,9 @@ impl CharacterApp {
             target: None,
             opened: None,
             model: None,
+            motion,
+            motion_choice: 0,
+            motion_start: 0.,
             revision: 0,
             loading: true,
             status: "Opening character…".into(),
@@ -238,6 +318,19 @@ impl eframe::App for CharacterApp {
                             self.request();
                         }
                     }
+                    if self.motion.is_some() {
+                        let old = self.motion_choice;
+                        egui::ComboBox::from_label("Motion")
+                            .selected_text(MOTIONS[self.motion_choice])
+                            .show_ui(ui, |ui| {
+                                for (index, label) in MOTIONS.into_iter().enumerate() {
+                                    ui.selectable_value(&mut self.motion_choice, index, label);
+                                }
+                            });
+                        if self.motion_choice != old {
+                            self.motion_start = ui.input(|input| input.time);
+                        }
+                    }
                     ui.add_space(16.);
                     if let Some(model) = &self.model {
                         panel::details(
@@ -265,7 +358,16 @@ impl eframe::App for CharacterApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                if let Some(model) = &self.model {
+                if let Some(model) = &mut self.model {
+                    if let Some(motion) = &self.motion {
+                        let elapsed =
+                            (ui.input(|input| input.time) - self.motion_start).max(0.) as f32;
+                        match motion.frame(&self.gpu, model, self.motion_choice, elapsed) {
+                            Ok(true) => ui.ctx().request_repaint(),
+                            Ok(false) => {}
+                            Err(error) => self.status = format!("{error:#}"),
+                        }
+                    }
                     super::draw_viewport(
                         ui,
                         &self.gpu,
@@ -289,11 +391,17 @@ struct Session {
     makeup: Option<PreparedTexture>,
     compositor: Compositor,
     materials: BTreeMap<(MaterialSlot, bool), Weak<ComposedMaterial>>,
+    motion: Option<Arc<DemoMotion>>,
     _demo_files: Option<tempfile::TempDir>,
 }
 
 impl Session {
-    fn open(preset: &str, budget: usize, device: &wgpu::Device) -> Result<(Self, Opened)> {
+    fn open(
+        preset: &str,
+        budget: usize,
+        device: &wgpu::Device,
+        motion: Option<Arc<DemoMotion>>,
+    ) -> Result<(Self, Opened)> {
         let (demo_files, package, base, face_sources, makeup, opened) = if let Some(name) =
             preset.strip_prefix("demo:")
         {
@@ -379,6 +487,7 @@ impl Session {
                 makeup,
                 compositor: Compositor::new(device, bytes - bytes / 2),
                 materials: BTreeMap::new(),
+                motion,
                 _demo_files: demo_files,
             },
             opened,
@@ -498,6 +607,7 @@ impl Session {
                 .map(|issue| format!("{} · {:?}", issue.control, issue.problem)),
         );
         let mut mesh = Mesh::default();
+        let mut influences = Vec::new();
         let mut slots = Vec::new();
         let mut maps = BTreeMap::new();
         let mut parts = Vec::new();
@@ -526,6 +636,17 @@ impl Session {
                 Err(error) => warnings.push(format!("{name} material · {error:#}")),
             }
             for layer in deformed.meshes.iter().filter(|mesh| mesh.part == part.key) {
+                if let Some(motion) = &self.motion {
+                    let weights = motion
+                        .influences
+                        .get(&part.key)
+                        .context("missing mannequin weights")?;
+                    ensure!(
+                        weights.len() == layer.positions.len(),
+                        "mannequin weights do not match geometry"
+                    );
+                    influences.extend_from_slice(weights);
+                }
                 let base = u32::try_from(mesh.positions.len())?;
                 let start = mesh.indices.len();
                 mesh.positions.extend(layer.positions.iter().copied());
@@ -580,10 +701,27 @@ impl Session {
             &maps.into_values().collect::<Vec<_>>(),
             &slots,
         )?;
-        let mesh = renderer.upload(&gpu.device, &prepared, &materials, &draws)?;
+        let (mesh, skin) = if let Some(motion) = &self.motion {
+            let (mesh, skin) = motion.pipeline.upload(
+                &gpu.device,
+                renderer,
+                &prepared,
+                (&materials, &draws),
+                &influences,
+                motion.skeleton.joints().len(),
+            )?;
+            (mesh, Some(skin))
+        } else {
+            (
+                renderer.upload(&gpu.device, &prepared, &materials, &draws)?,
+                None,
+            )
+        };
         let materials = format!("{count} color maps");
         Ok(Rendered {
             mesh,
+            skin,
+            sampled: None,
             parts,
             warnings,
             materials,
