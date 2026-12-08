@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Work and school schedules, presence and completed attendance.
+pub mod attendance;
 /// Game calendar and ordered schedule events.
 pub mod clock;
 /// A playable family and command routing for its selected member.

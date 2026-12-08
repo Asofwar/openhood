@@ -10,11 +10,16 @@ use oh_anim::demo::Motion;
 use oh_world::action::{Change, Snapshot, STATE_MAX};
 
 use crate::{
+    attendance::Presence,
     clock::{GameClock, GameSpeed},
     locomotion::{TickClock, WalkFrame, Walker},
     navigation::{Location, Navigation, RouteError},
     needs::{self, Decision, NeedEvent, NeedEventKind, NeedValues, NeedsProfile},
 };
+
+mod work_school;
+use work_school::Commitment;
+pub use work_school::{AttendanceRecord, AttendanceSnapshot};
 
 /// Stable identifier of a submitted request, unique within one scene.
 pub type Ticket = u64;
@@ -139,6 +144,7 @@ struct Actor {
     needs: Option<needs::Runtime>,
     active: Option<Active>,
     pending: VecDeque<Request>,
+    commitment: Option<Commitment>,
 }
 
 struct World {
@@ -158,6 +164,7 @@ pub struct InteractionScene {
     world: World,
     clock: TickClock,
     calendar: Option<GameClock>,
+    attendance_events: Vec<AttendanceRecord>,
     next_ticket: Ticket,
 }
 
@@ -189,6 +196,7 @@ impl InteractionScene {
             },
             clock: TickClock::default(),
             calendar: None,
+            attendance_events: Vec::new(),
             next_ticket: 1,
         })
     }
@@ -207,6 +215,7 @@ impl InteractionScene {
                 needs: None,
                 active: None,
                 pending: VecDeque::new(),
+                commitment: None,
             },
         );
         Ok(())
@@ -247,6 +256,7 @@ impl InteractionScene {
             "unknown action or target"
         );
         let actor = self.actors.get_mut(&actor).context("unknown actor")?;
+        ensure!(!actor.away(), "actor is away from the lot");
         ensure!(actor.pending.len() < 64, "interaction queue is full");
         let ticket = allocate(&mut self.next_ticket)?;
         if let Some(active) = &mut actor.active {
@@ -363,14 +373,18 @@ impl InteractionScene {
         self.world.targets.get(&target).map(|target| target.care)
     }
 
-    /// Gives the host access to movement when no scripted action is controlling it.
+    /// Gives the host access to movement for an actor currently on the lot.
     pub fn walker(&self, actor: u32) -> Option<&Walker> {
-        self.actors.get(&actor).map(|actor| &actor.walker)
+        self.actors
+            .get(&actor)
+            .filter(|actor| !actor.away())
+            .map(|actor| &actor.walker)
     }
 
     /// Repositions a free actor while preserving its interaction state and needs.
     pub fn reset_walker(&mut self, id: u32, walker: Walker) -> Result<()> {
         let actor = self.actors.get_mut(&id).context("unknown actor")?;
+        ensure!(!actor.away(), "actor is away from the lot");
         ensure!(
             actor.active.is_none() && actor.pending.is_empty(),
             "actor is executing an action"
@@ -382,6 +396,7 @@ impl InteractionScene {
     /// Starts an ordinary walk when no action is queued for the actor.
     pub fn walk_to(&mut self, nav: &Navigation, actor: u32, goals: &[Location]) -> Result<()> {
         let actor = self.actors.get_mut(&actor).context("unknown actor")?;
+        ensure!(!actor.away(), "actor is away from the lot");
         ensure!(
             actor.active.is_none() && actor.pending.is_empty(),
             "actor is executing an action"
@@ -426,9 +441,14 @@ impl InteractionScene {
         })
     }
 
-    /// Installs a game calendar for future simulation ticks.
-    pub fn set_calendar(&mut self, calendar: GameClock) {
+    /// Installs a game calendar before attendance schedules are configured.
+    pub fn set_calendar(&mut self, calendar: GameClock) -> Result<()> {
+        ensure!(
+            self.actors.values().all(|actor| actor.commitment.is_none()),
+            "cannot replace the calendar while actors have schedules"
+        );
         self.calendar = Some(calendar);
+        Ok(())
     }
 
     /// Returns the current game calendar, when installed.
@@ -488,11 +508,20 @@ impl InteractionScene {
         }
         let tick = self.world.tick.wrapping_add(1);
         if let Some(calendar) = self.calendar.as_mut() {
+            let previous_minute = calendar.minute();
             calendar.tick(tick)?;
+            let minute = calendar.minute();
+            if minute != previous_minute {
+                self.advance_attendance(nav, minute)?;
+            }
         }
         self.world.tick = tick;
         self.tick_order.clear();
-        self.tick_order.extend(self.actors.keys().copied());
+        self.tick_order.extend(
+            self.actors
+                .iter()
+                .filter_map(|(&id, actor)| (!actor.away()).then_some(id)),
+        );
         self.tick_order.sort_unstable_by_key(|id| {
             let player_waiting = self.actors[id]
                 .pending
@@ -594,11 +623,13 @@ fn consider_needs(
     id: u32,
     actor: &mut Actor,
 ) -> Result<()> {
+    let waiting = actor.presence() == Presence::Waiting;
     let Some(runtime) = actor.needs.as_mut() else {
         return Ok(());
     };
     runtime.decay(&mut actor.values);
-    if actor.active.is_some() || !actor.pending.is_empty() || actor.walker.needs_ticks() {
+    if waiting || actor.active.is_some() || !actor.pending.is_empty() || actor.walker.needs_ticks()
+    {
         return Ok(());
     }
     let at = actor.walker.current();

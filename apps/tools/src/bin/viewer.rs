@@ -94,8 +94,15 @@ fn main() -> Result<()> {
         for day in session.run_days(2)? {
             for member in day.members {
                 println!(
-                    "day={} actor={} rests={} waters={}",
-                    day.day, member.actor, member.rests, member.waters
+                    "day={} actor={} rests={} waters={} returns={} late_departures={} missed={} credit={}",
+                    day.day,
+                    member.actor,
+                    member.rests,
+                    member.waters,
+                    member.returns,
+                    member.late_departures,
+                    member.missed,
+                    member.credit
                 );
             }
         }
