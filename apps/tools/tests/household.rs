@@ -94,12 +94,18 @@ fn both_members_satisfy_needs_over_two_game_days() -> anyhow::Result<()> {
     let mut session = HouseholdSession::new(None)?;
     let summary = session.run_days(2)?;
     assert_eq!(summary.len(), 2);
-    for day in summary {
+    for day in &summary {
         assert!(day
             .members
             .iter()
             .all(|member| member.rests > 0 && member.waters > 0));
+        assert!(day
+            .members
+            .iter()
+            .all(|member| member.returns + member.missed == 1));
     }
+    assert_eq!(summary[0].members[1].missed, 1);
+    assert!(summary[1].members.iter().all(|member| member.returns == 1));
     Ok(())
 }
 

@@ -26,7 +26,7 @@ fn calendar_keeps_fixed_steps_and_orders_events_through_midnight() -> anyhow::Re
         clock.schedule(1_441, 2)?;
         assert!(clock.schedule(1_440, 3).is_err());
         assert!(clock.schedule(1_439, 1).is_err());
-        scene.set_calendar(clock);
+        scene.set_calendar(clock)?;
 
         assert!(scene.needs_ticks());
         scene.advance(&nav, Duration::from_millis(955), oh_script::evaluate)?;

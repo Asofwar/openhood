@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use oh_formats::motive_tuning::{parse_motives, MotiveTuning, KEY};
 use oh_sim::{
+    attendance::{AttendanceEvent, AttendanceKind, Schedule},
     clock::{CalendarEventKind, GameClock, GameSpeed},
     household::Household,
     interactions::{EventKind, Outcome},
@@ -37,6 +38,10 @@ pub struct MemberActions {
     pub actor: u32,
     pub rests: u32,
     pub waters: u32,
+    pub late_departures: u32,
+    pub returns: u32,
+    pub missed: u32,
+    pub credit: u64,
 }
 
 /// Activity recorded between two consecutive day boundaries.
@@ -70,7 +75,25 @@ impl HouseholdSession {
             profile.override_initial(energy, engagement)?;
             scene.configure_needs(actor, profile, true)?;
         }
-        scene.set_calendar(GameClock::new(0));
+        scene.set_calendar(GameClock::new(0))?;
+        for (actor, kind, start, end, credit, x) in [
+            (
+                actions::ACTOR,
+                AttendanceKind::Work,
+                9 * 60,
+                17 * 60,
+                80,
+                12.,
+            ),
+            (2, AttendanceKind::School, 8 * 60, 15 * 60, 10, 13.),
+        ] {
+            scene.configure_attendance(
+                &nav,
+                actor,
+                Schedule::weekdays(kind, start, start + 30, end, credit)?,
+                Location::new(1, [x, 15.]),
+            )?;
+        }
         Ok(Self {
             household: Household::new(1, MEMBERS, actions::ACTOR, scene)?,
             tuning: TuningReport {
@@ -126,6 +149,23 @@ impl HouseholdSession {
             }
             scene.take_need_events();
             scene.take_audio_events().for_each(drop);
+            for record in scene.take_attendance_events() {
+                if let Some(member) = members
+                    .iter_mut()
+                    .find(|member| member.actor == record.actor)
+                {
+                    match record.event {
+                        AttendanceEvent::Departed { late } => {
+                            member.late_departures += u32::from(late)
+                        }
+                        AttendanceEvent::Returned { credit } => {
+                            member.returns += 1;
+                            member.credit += u64::from(credit);
+                        }
+                        AttendanceEvent::Missed => member.missed += 1,
+                    }
+                }
+            }
             let clock = scene.calendar_mut().context("missing household calendar")?;
             for event in clock.take_events() {
                 if event.kind == CalendarEventKind::DayStarted {
