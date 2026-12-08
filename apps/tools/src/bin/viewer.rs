@@ -12,6 +12,7 @@ use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, Loa
 use oh_formats::stbl;
 use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
 use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
+use oh_ui::native::{ensure_viewport, paint_viewport};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
 
@@ -455,50 +456,6 @@ fn draw_viewport(
             egui::Color32::from_rgb(149, 168, 190),
         );
     }
-}
-
-fn ensure_viewport(
-    ui: &egui::Ui,
-    gpu: &egui_wgpu::RenderState,
-    viewport: &mut Option<(RenderTarget, egui::TextureId)>,
-    rect: egui::Rect,
-) {
-    let pixels = ui.ctx().pixels_per_point();
-    let limit = gpu.device.limits().max_texture_dimension_2d;
-    let size = [rect.width(), rect.height()]
-        .map(|points| ((points * pixels).round() as u32).clamp(1, limit));
-    if viewport
-        .as_ref()
-        .is_none_or(|(target, _)| target.size != size)
-    {
-        let target = RenderTarget::new(&gpu.device, size);
-        let mut egui_renderer = gpu.renderer.write();
-        let id = if let Some((_, id)) = viewport {
-            egui_renderer.update_egui_texture_from_wgpu_texture(
-                &gpu.device,
-                &target.color,
-                wgpu::FilterMode::Linear,
-                *id,
-            );
-            *id
-        } else {
-            egui_renderer.register_native_texture(
-                &gpu.device,
-                &target.color,
-                wgpu::FilterMode::Linear,
-            )
-        };
-        *viewport = Some((target, id));
-    }
-}
-
-fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, id: egui::TextureId) {
-    ui.painter().image(
-        id,
-        rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        egui::Color32::WHITE,
-    );
 }
 
 impl eframe::App for ViewerApp {

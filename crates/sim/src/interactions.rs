@@ -129,10 +129,20 @@ pub struct Event {
     pub detail: Option<String>,
 }
 
+/// An action request addressed to an object or another actor.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-enum RequestAction {
+pub enum RequestAction {
     Object(u32),
     Social(SocialAction),
+}
+
+/// The public queue entry used to display and cancel a request by ticket.
+pub struct RequestSnapshot {
+    pub ticket: Ticket,
+    pub action: RequestAction,
+    pub target: u32,
+    pub phase: Option<Phase>,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -347,6 +357,31 @@ impl InteractionScene {
             .map_or(0, |entry| entry.pending.len())
     }
 
+    /// Returns the running request first, followed by the queued requests in order.
+    pub fn requests(&self, id: u32) -> impl Iterator<Item = RequestSnapshot> + '_ {
+        let snapshot = |request: &Request, phase| RequestSnapshot {
+            ticket: request.ticket,
+            action: request.action,
+            target: request.target,
+            phase,
+            cancelled: request.cancelled,
+        };
+        self.actors.get(&id).into_iter().flat_map(move |actor| {
+            actor
+                .active
+                .iter()
+                .map(move |active| {
+                    snapshot(&active.request, self.phase(id).map(|(_, phase)| phase))
+                })
+                .chain(
+                    actor
+                        .pending
+                        .iter()
+                        .map(move |request| snapshot(request, None)),
+                )
+        })
+    }
+
     /// Reads the actor's bounded energy.
     pub fn energy(&self, actor: u32) -> Option<u8> {
         self.actors.get(&actor).map(Actor::energy)
@@ -385,6 +420,11 @@ impl InteractionScene {
             .context("actor has no needs policy")?;
         runtime.set_automatic(enabled);
         Ok(())
+    }
+
+    /// Returns whether this actor can start actions by themselves.
+    pub fn autonomy(&self, actor: u32) -> Option<bool> {
+        Some(self.actors.get(&actor)?.needs.as_ref()?.automatic)
     }
 
     /// Returns exact fixed-point needs for a managed actor.

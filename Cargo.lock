@@ -2569,7 +2569,24 @@ dependencies = [
 name = "oh-ui"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
+ "eframe",
  "egui",
+ "glam",
+ "image",
+ "oh-anim",
+ "oh-assets",
+ "oh-audio",
+ "oh-dbpf",
+ "oh-formats",
+ "oh-render",
+ "oh-save",
+ "oh-script",
+ "oh-sim",
+ "oh-vfs",
+ "oh-world",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -2618,6 +2635,17 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "openhood"
 version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "glam",
+ "oh-anim",
+ "oh-render",
+ "oh-sim",
+ "oh-ui",
+ "oh-vfs",
+]
 
 [[package]]
 name = "option-ext"

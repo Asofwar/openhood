@@ -107,12 +107,22 @@ struct HouseholdSave {
 }
 
 impl HouseholdSession {
-    /// Creates the household once from a winning VFS resource, or authored defaults.
-    pub fn new(vfs: Option<&Vfs>) -> Result<Self> {
-        Self::build(demo::courtyard(), vfs)
+    /// Returns the authored lot used by this new or restored household.
+    pub fn lot(&self) -> &LotSpec {
+        &self.lot
     }
 
-    fn build(lot: LotSpec, vfs: Option<&Vfs>) -> Result<Self> {
+    /// Creates the household once from a winning VFS resource, or authored defaults.
+    pub fn new(vfs: Option<&Vfs>) -> Result<Self> {
+        Self::new_at(vfs, 0)
+    }
+
+    /// Starts the authored household at a chosen calendar minute.
+    pub fn new_at(vfs: Option<&Vfs>, minute: u64) -> Result<Self> {
+        Self::build(demo::courtyard(), vfs, minute)
+    }
+
+    fn build(lot: LotSpec, vfs: Option<&Vfs>, minute: u64) -> Result<Self> {
         let nav = demo::courtyard_navigation(&lot)?;
         let mut scene = actions::scene(&lot, &nav)?;
         scene.add_actor(
@@ -127,7 +137,7 @@ impl HouseholdSession {
             scene.configure_needs(actor, profile, true)?;
             scene.configure_gardening(actor, actions::WATER.0)?;
         }
-        scene.set_calendar(GameClock::new(0))?;
+        scene.set_calendar(GameClock::new(minute))?;
         for (actor, kind, start, end, credit, x) in [
             (
                 actions::ACTOR,
@@ -200,7 +210,7 @@ impl HouseholdSession {
                 && (tuning.status == TuningStatus::Loaded || tuning.fields_applied == 0),
             "invalid tuning source checkpoint"
         );
-        let mut session = Self::build(lot, None)?;
+        let mut session = Self::build(lot, None, 0)?;
         session.household = session
             .household
             .restore_checkpoint(&session.nav, household)?;
