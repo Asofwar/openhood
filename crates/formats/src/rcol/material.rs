@@ -11,6 +11,7 @@ const POS_SCALE: u32 = 0x4876_48e5;
 const POS_OFFSET: u32 = 0x790e_bf2c;
 const BLOOM_FACTOR: u32 = 0x4168_508b;
 const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
+const ALPHA_MASK_THRESHOLD: u32 = 0xe77a_2b60;
 
 #[derive(Default)]
 pub(super) struct Surface {
@@ -18,6 +19,7 @@ pub(super) struct Surface {
     pub(super) bloom_factor: Option<f32>,
     pub(super) diffuse: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
+    pub(super) alpha_threshold: Option<f32>,
 }
 
 pub(super) struct Material {
@@ -150,6 +152,12 @@ impl Material {
                             surface.vertex_color_scale = Some(scale);
                         }
                     }
+                    ALPHA_MASK_THRESHOLD if shader == FULL_BRIGHT_SHADER && words == 1 => {
+                        let threshold = f32::from_le_bytes(value.array()?);
+                        if threshold.is_finite() {
+                            surface.alpha_threshold = Some(threshold);
+                        }
+                    }
                     UV_SCALES if words >= 1 => {
                         let scale = f32::from_le_bytes(value.array()?);
                         if scale.is_finite() && scale != 0.0 {
@@ -279,7 +287,7 @@ mod tests {
         let transform = matd(
             FULL_BRIGHT_SHADER,
             textures[2],
-            Some((BLOOM_FACTOR, 1, &[1.0_f32.to_bits()])),
+            Some((ALPHA_MASK_THRESHOLD, 1, &[1.0_f32.to_bits()])),
         );
         let mut set = b"MTST".to_vec();
         for word in [0_u32, 0, 3, 2, 3, 0, 2, 0] {
@@ -308,6 +316,7 @@ mod tests {
         let variants = Material::load(&graph, 1, 4).unwrap();
         assert_eq!(variants.surface.shader, Some(2));
         assert_eq!(variants.surface.bloom_factor, None);
+        assert_eq!(variants.surface.alpha_threshold, None);
         assert_eq!(variants.materials, [keys[0], keys[2], keys[1], keys[3]]);
         assert_eq!(
             variants.textures,
@@ -418,6 +427,31 @@ mod tests {
             let bytes = matd(shader, EMPTY_KEY, Some((VERTEX_COLOR_SCALE, kind, scale)));
             let surface = Material::default().read_material(&graph, &bytes).unwrap();
             assert_eq!(surface.vertex_color_scale, expected);
+        }
+    }
+
+    #[test]
+    fn reads_authored_full_bright_alpha_threshold_without_clamping() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        let zero = [0];
+        let unclamped = [1.25_f32.to_bits()];
+        for (shader, kind, words, expected) in [
+            (FULL_BRIGHT_SHADER, 1, &zero[..], Some(0.0)),
+            (FULL_BRIGHT_SHADER, 1, &unclamped[..], Some(1.25)),
+            (FULL_BRIGHT_SHADER, 1, &[0, 0], None),
+            (FULL_BRIGHT_SHADER, 2, &zero[..], None),
+            (FULL_BRIGHT_SHADER, 1, &[f32::NAN.to_bits()], None),
+            (FULL_BRIGHT_SHADER, 1, &[f32::INFINITY.to_bits()], None),
+            (FLAT_MIRROR_SHADER, 1, &zero[..], None),
+        ] {
+            let bytes = matd(shader, EMPTY_KEY, Some((ALPHA_MASK_THRESHOLD, kind, words)));
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.alpha_threshold, expected);
         }
     }
 }

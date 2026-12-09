@@ -116,6 +116,8 @@ pub struct FullBrightPart {
     pub tint_scale: [f32; 3],
     /// Authored emission weight used by the bloom pass.
     pub bloom_factor: f32,
+    /// Enables the authored alpha test with a literal threshold when present.
+    pub alpha_threshold: Option<f32>,
 }
 
 struct MirrorParts {
@@ -494,7 +496,7 @@ impl PreviewRenderer {
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(16),
+                        min_binding_size: BufferSize::new(32),
                     },
                     count: None,
                 },
@@ -523,7 +525,7 @@ impl PreviewRenderer {
             mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let no_bloom = material_uniform(device, 0., [1.; 3]);
+        let no_bloom = material_uniform(device, 0., [1.; 3], None);
         let neutral_texture = upload(
             device,
             queue,
@@ -719,7 +721,7 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&factor, &image)| {
                 let (factor, image) = factor.filter(|&factor| factor > 0.).zip(image)?;
-                let params = material_uniform(device, factor, [1.; 3]);
+                let params = material_uniform(device, factor, [1.; 3], None);
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -756,6 +758,7 @@ impl PreviewRenderer {
                         .into_iter()
                         .chain([part.bloom_factor])
                         .all(|value| value.is_finite() && value >= 0.)
+                        && part.alpha_threshold.is_none_or(f32::is_finite)
                 }),
             "invalid mesh FullBright parameters"
         );
@@ -782,7 +785,12 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
-                let params = material_uniform(device, part.bloom_factor, part.tint_scale);
+                let params = material_uniform(
+                    device,
+                    part.bloom_factor,
+                    part.tint_scale,
+                    part.alpha_threshold,
+                );
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -1519,10 +1527,23 @@ fn fullbright_vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 4] {
     ]
 }
 
-fn material_uniform(device: &Device, factor: f32, [r, g, b]: [f32; 3]) -> Buffer {
+fn material_uniform(
+    device: &Device,
+    factor: f32,
+    [r, g, b]: [f32; 3],
+    alpha_threshold: Option<f32>,
+) -> Buffer {
     device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Preview bloom material"),
-        contents: bytemuck::bytes_of(&[factor, r, g, b]),
+        contents: bytemuck::bytes_of(&[
+            [factor, r, g, b],
+            [
+                alpha_threshold.unwrap_or(0.),
+                f32::from(u8::from(alpha_threshold.is_some())),
+                0.,
+                0.,
+            ],
+        ]),
         usage: BufferUsages::UNIFORM,
     })
 }

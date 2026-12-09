@@ -77,10 +77,10 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
     } else {
         0
     };
-    // Each selected material uses one vec4 uniform, including legacy bloom-only parts.
+    // Each selected material uses the shared two-vec4 uniform layout.
     lod.mesh.buffer_bytes() as u64
         + vertex_bytes
-        + parts.count() as u64 * std::mem::size_of::<[f32; 4]>() as u64
+        + parts.count() as u64 * std::mem::size_of::<[f32; 8]>() as u64
 }
 
 impl<'a> CachePlan<'a> {
@@ -345,6 +345,7 @@ impl LotObjectGpu {
                         Some(FullBrightPart {
                             tint_scale: part.tint_scale?,
                             bloom_factor: part.bloom_factor,
+                            alpha_threshold: part.alpha_threshold,
                         })
                     })
                     .collect();
@@ -471,6 +472,7 @@ mod tests {
             texture: authored,
             tint_scale: Some(tint_scale),
             bloom_factor: 0.,
+            alpha_threshold: Some(1.),
         })]
         .into();
         model.lods[0].placement_diffuse[0] = true;
@@ -480,17 +482,17 @@ mod tests {
         assert_eq!(
             animated
                 .fullbright_part(&model.lods[0], 0)
-                .and_then(|part| part.tint_scale),
-            Some(tint_scale)
+                .map(|part| (part.tint_scale, part.alpha_threshold)),
+            Some((Some(tint_scale), Some(1.)))
         );
         assert_eq!(
             mesh_bytes(&model.lods[0], &animated),
-            geometry + 16 + vertex_bytes
+            geometry + 32 + vertex_bytes
         );
         let legacy_part = model.lods[0].fullbright_parts[0].as_mut().unwrap();
         legacy_part.tint_scale = None;
         legacy_part.bloom_factor = 0.5;
-        assert_eq!(mesh_bytes(&model.lods[0], &animated), geometry + 16);
+        assert_eq!(mesh_bytes(&model.lods[0], &animated), geometry + 32);
 
         group.colors[0] = Some(TextureFrame {
             key: fallback,

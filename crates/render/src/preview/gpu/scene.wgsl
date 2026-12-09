@@ -21,11 +21,15 @@ struct SceneLight {
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 @group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
-@group(1) @binding(4) var<uniform> material_bloom: vec4<f32>;
+struct AuthoredMaterial {
+    bloom_and_tint: vec4<f32>,
+    alpha_test: vec4<f32>,
+}
+@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
-    return clamp(alpha * material_bloom.x * 0.5, 0.0, 1.0);
+    return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
 }
 
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
@@ -101,7 +105,7 @@ fn shade_scene_material(
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var bloom_alpha = 0.0;
-    if sunlight.raw_color.y != 0.0 && material_bloom.x > 0.0 {
+    if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
         bloom_alpha = authored_bloom_alpha(alpha);
     }
@@ -129,11 +133,17 @@ fn fullbright_vertex(
 @fragment
 fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
     let color = textureSample(diffuse, material_bloom_sampler, input.uv);
-    // Use the regular preview cutout while the native alpha-test variants are unresolved.
-    if color.a < 0.3 { discard; }
+    let use_cutout = authored_material.alpha_test.y != 0.0;
+    let threshold = select(0.3, authored_material.alpha_test.x, use_cutout);
+    if color.a < threshold { discard; }
     let diffuse_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
-    let lit = diffuse_rgb * input.tint * material_bloom.yzw;
-    return encode_scene_lighting(lit, authored_bloom_alpha(color.a));
+    let lit = diffuse_rgb * input.tint * authored_material.bloom_and_tint.yzw;
+    let bloom = select(
+        authored_bloom_alpha(color.a),
+        clamp(authored_material.bloom_and_tint.x, 0.0, 1.0),
+        use_cutout,
+    );
+    return encode_scene_lighting(lit, bloom);
 }
 
 @fragment

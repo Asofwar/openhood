@@ -191,6 +191,7 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         &[Some(FullBrightPart {
             tint_scale: [0.5, 0.5, 1.0],
             bloom_factor: 0.0,
+            alpha_threshold: None,
         })],
     )?;
     let tinted_surface = SceneBatches {
@@ -214,6 +215,7 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         &[Some(FullBrightPart {
             tint_scale: [1.0; 3],
             bloom_factor: 0.0,
+            alpha_threshold: None,
         })],
     )?;
     let white_surface = SceneBatches {
@@ -355,6 +357,31 @@ fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
     assert_eq!([low[3], high[3]], [255; 2]);
     preview.set_mesh_bloom_factors(&device, &mut mesh, &[None])?;
     assert_eq!(render(&mesh, &bloom_view)?, without_sky);
+
+    let set_fullbright = |mesh: &mut GpuMesh, alpha_threshold| {
+        preview.set_mesh_fullbright(
+            &device,
+            mesh,
+            &[],
+            &[Some(FullBrightPart {
+                tint_scale: [1.0; 3],
+                bloom_factor: 0.5,
+                alpha_threshold,
+            })],
+        )
+    };
+    set_fullbright(&mut mesh, None)?;
+    let ordinary = render(&mesh, &bloom_view)?[center];
+    set_fullbright(&mut mesh, Some(1.0))?;
+    set_fullbright(&mut lower_alpha_mesh, Some(1.0))?;
+    assert_eq!(render(&mesh, &view()?)?[center], ground);
+    assert_eq!(
+        render(&lower_alpha_mesh, &bloom_view)?[center],
+        without_sky[0]
+    );
+    let tested = render(&mesh, &bloom_view)?[center];
+    assert!(tested[2] > ordinary[2], "{ordinary:?} -> {tested:?}");
+    assert_eq!(tested[3], 255);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("bloom GPU validation: {error}");
     }

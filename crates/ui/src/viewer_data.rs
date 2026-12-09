@@ -123,6 +123,7 @@ pub(crate) struct PartFullBright {
     pub texture: Tgi,
     pub tint_scale: Option<[f32; 3]>,
     pub bloom_factor: f32,
+    pub alpha_threshold: Option<f32>,
 }
 
 /// Resolves and decodes the installed default specular cubemap within the given byte budget.
@@ -279,10 +280,15 @@ pub(crate) fn load_geometry(
                     let texture = lod.mesh.part_full_bright_texture(index)?;
                     let bloom_factor = lod.mesh.part_bloom_factor(index).unwrap_or_default();
                     let tint_scale = lod.mesh.part_full_bright_tint(index);
+                    let alpha_threshold = lod
+                        .mesh
+                        .part_full_bright_alpha_threshold(index)
+                        .filter(|value| value.is_finite() && *value != 0.);
                     (tint_scale.is_some() || bloom_factor > 0.).then_some(PartFullBright {
                         texture,
                         tint_scale,
                         bloom_factor,
+                        alpha_threshold,
                     })
                 })
                 .collect();
@@ -477,20 +483,45 @@ mod tests {
                     "{} COLOR0 layout",
                     lod.key
                 );
+                let source = lod.fullbright_parts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, part)| {
+                        part.filter(|part| {
+                            (part.bloom_factor - expected).abs() <= 1e-5
+                                && part.tint_scale == Some([1.; 3])
+                                && part.alpha_threshold == Some(1.)
+                                && lod.colors[index].contains(&part.texture)
+                                && !lod.mesh.parts[index].is_empty()
+                        }).map(|part| part.texture)
+                    })
+                    .with_context(|| format!(
+                        "{model} visual LOD {} has no draw part with BloomFactor {expected} and alpha threshold 1",
+                        lod.id
+                    ))?;
+                let image = read_texture(
+                    &vfs,
+                    source,
+                    TextureOptions {
+                        bc: false,
+                        max_dimension: 4096,
+                    },
+                )
+                .with_context(|| {
+                    format!(
+                        "decode {model} visual LOD {} FullBright source {source}",
+                        lod.id
+                    )
+                })?;
+                assert_eq!(image.layout, PixelLayout::Rgba8);
                 assert!(
-                    lod.fullbright_parts
+                    image
+                        .data
+                        .as_chunks::<4>()
+                        .0
                         .iter()
-                        .enumerate()
-                        .any(|(index, part)| {
-                            part.is_some_and(|part| {
-                                (part.bloom_factor - expected).abs() <= 1e-5
-                                    && part.tint_scale == Some([1.; 3])
-                                    && lod.colors[index].contains(&part.texture)
-                                    && vfs.get(&part.texture).is_some()
-                            }) && !lod.mesh.parts[index].is_empty()
-                        }),
-                    "{} visual LOD {} has no draw part with BloomFactor {expected}",
-                    model,
+                        .any(|pixel| pixel[3] == u8::MAX),
+                    "{model} visual LOD {} source {source} has no texel at alpha threshold 1",
                     lod.id
                 );
             }

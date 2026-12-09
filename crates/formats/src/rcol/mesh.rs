@@ -41,6 +41,8 @@ pub struct FullBrightMaterial {
     pub has_color: bool,
     /// Authored VertexColorScale when the part has a supported COLOR0 declaration.
     pub vertex_color_scale: Option<[f32; 3]>,
+    /// Authored AlphaMaskThreshold, independent of runtime alpha test state.
+    pub alpha_threshold: Option<f32>,
 }
 
 /// Neutral triangle geometry in the source coordinate system.
@@ -92,6 +94,11 @@ impl Mesh {
     /// Returns the first valid diffuse key from the selected FullBright MATD.
     pub fn part_full_bright_texture(&self, index: usize) -> Option<Tgi> {
         self.part_full_bright.get(index)?.as_ref()?.diffuse
+    }
+
+    /// Returns the selected FullBright MATD's authored AlphaMaskThreshold.
+    pub fn part_full_bright_alpha_threshold(&self, index: usize) -> Option<f32> {
+        self.part_full_bright.get(index)?.as_ref()?.alpha_threshold
     }
 
     /// Returns the authored FullBright VertexColorScale for a part with supported COLOR0.
@@ -207,6 +214,7 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 diffuse: material.surface.diffuse,
                 has_color,
                 vertex_color_scale: color.and(material.surface.vertex_color_scale),
+                alpha_threshold: material.surface.alpha_threshold,
             }));
         }
         mesh.parts.push(MeshPart {
@@ -361,6 +369,7 @@ mod tests {
                 diffuse: None,
                 has_color,
                 vertex_color_scale,
+                alpha_threshold: None,
             })
         };
         let mesh = Mesh {
