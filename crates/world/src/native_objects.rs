@@ -138,17 +138,50 @@ impl NativeObjectState {
     }
 }
 
+/// Resolved position and basis of an original placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeWorldPose {
+    /// World XYZ position.
+    pub position: [f32; 3],
+    /// World-space local Y axis.
+    pub up: [f32; 3],
+    x_axis: [f32; 3],
+    z_axis: [f32; 3],
+}
+
+impl NativeWorldPose {
+    /// Maps a point from the object's local coordinates to world coordinates.
+    pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            self.position[axis] + self.x_axis[axis] * x + self.up[axis] * y + self.z_axis[axis] * z
+        })
+    }
+}
+
+type Affine = [[f32; 4]; 3];
+
 /// Owns the native ECS entities for one restored world.
 pub struct NativeObjects {
     world: World,
     by_guid: HashMap<u64, u32>,
     first_handle: u32,
     by_handle: Vec<Entity>,
+    world_poses: Vec<Option<NativeWorldPose>>,
 }
 
 impl NativeObjects {
     /// Validates a complete set of persisted placements, then materializes their native entities.
     pub fn from_saved(objects: impl IntoIterator<Item = NativeObjectState>) -> Result<Self> {
+        Self::from_saved_with_slots(objects, [])
+    }
+
+    /// Materializes saved placements and resolves world poses using verified static slot matrices.
+    ///
+    /// Slot transforms are row-major 3×4 affine matrices indexed by parent GUID and slot hash.
+    pub fn from_saved_with_slots(
+        objects: impl IntoIterator<Item = NativeObjectState>,
+        slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
+    ) -> Result<Self> {
         let objects: Vec<_> = objects.into_iter().collect();
         let mut parents = HashMap::with_capacity(objects.len());
         for object in &objects {
@@ -188,7 +221,7 @@ impl NativeObjects {
                 );
             }
         }
-        validate_parents(&parents)?;
+        let parent_order = parent_first_order(&parents)?;
 
         let count = u32::try_from(objects.len()).context("too many native objects")?;
         let first = {
@@ -209,11 +242,14 @@ impl NativeObjects {
             by_guid.insert(object.guid, handle);
             by_handle.push(world.spawn(object).id());
         }
+        let world_poses =
+            resolve_world_poses(&world, &by_handle, &by_guid, first, parent_order, slots);
         Ok(Self {
             world,
             by_guid,
             first_handle: first,
             by_handle,
+            world_poses,
         })
     }
 
@@ -243,6 +279,12 @@ impl NativeObjects {
         self.world.get(*self.by_handle.get(index)?)
     }
 
+    /// Returns the resolved original world pose, if the placement chain is supported.
+    pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
+        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
+        self.world_poses[index]
+    }
+
     /// Borrows saved placements in their original input order.
     pub fn iter(&self) -> impl Iterator<Item = &NativeObjectState> {
         self.by_handle
@@ -251,9 +293,11 @@ impl NativeObjects {
     }
 }
 
-fn validate_parents(parents: &HashMap<u64, Option<u64>>) -> Result<()> {
+fn parent_first_order(parents: &HashMap<u64, Option<u64>>) -> Result<Vec<u64>> {
     let mut validated = HashSet::with_capacity(parents.len());
     let mut pending = HashSet::new();
+    let mut path = Vec::new();
+    let mut ordered = Vec::with_capacity(parents.len());
     for &guid in parents.keys() {
         let mut next = Some(guid);
         while let Some(current) = next {
@@ -261,13 +305,109 @@ fn validate_parents(parents: &HashMap<u64, Option<u64>>) -> Result<()> {
                 break;
             }
             ensure!(pending.insert(current), "cyclic saved object parent links");
+            path.push(current);
             next = *parents
                 .get(&current)
                 .context("saved object parent is missing")?;
         }
         validated.extend(pending.drain());
+        ordered.extend(path.drain(..).rev());
     }
-    Ok(())
+    Ok(ordered)
+}
+
+fn resolve_world_poses(
+    world: &World,
+    entities: &[Entity],
+    by_guid: &HashMap<u64, u32>,
+    first: u32,
+    parent_order: Vec<u64>,
+    slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
+) -> Vec<Option<NativeWorldPose>> {
+    let mut by_slot = HashMap::new();
+    for (key, matrix) in slots {
+        by_slot
+            .entry(key)
+            .and_modify(|entry| *entry = None)
+            .or_insert_with(|| finite_matrix(&matrix).then_some(matrix));
+    }
+
+    let index_for = |guid: u64| (by_guid[&guid] - first) as usize;
+    let mut matrices = vec![None; entities.len()];
+    for guid in parent_order {
+        let index = index_for(guid);
+        let object: &NativeObjectState = world.get(entities[index]).expect("native object entity");
+        matrices[index] = object
+            .transform
+            .and_then(|local| {
+                let Some(parent) = local.parent else {
+                    return object.world_transform().map(affine);
+                };
+                if parent.flags != [1, 0] {
+                    return None;
+                }
+                let parent_matrix = matrices[index_for(parent.guid)].as_ref()?;
+                let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
+                Some(compose(&compose(parent_matrix, slot), &affine(local)))
+            })
+            .filter(finite_matrix);
+    }
+
+    matrices
+        .into_iter()
+        .map(|matrix| {
+            matrix.map(|matrix| NativeWorldPose {
+                position: std::array::from_fn(|axis| matrix[axis][3]),
+                up: std::array::from_fn(|axis| matrix[axis][1]),
+                x_axis: std::array::from_fn(|axis| matrix[axis][0]),
+                z_axis: std::array::from_fn(|axis| matrix[axis][2]),
+            })
+        })
+        .collect()
+}
+
+fn finite_matrix(matrix: &Affine) -> bool {
+    matrix.iter().flatten().all(|value| value.is_finite())
+}
+
+fn affine(transform: NativeTransform) -> Affine {
+    let [x, y, z, w] = transform.rotation;
+    let [px, py, pz] = transform.position;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+            px,
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+            py,
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+            pz,
+        ],
+    ]
+}
+
+fn compose(parent: &Affine, local: &Affine) -> Affine {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            let value = parent[row][0] * local[0][column]
+                + parent[row][1] * local[1][column]
+                + parent[row][2] * local[2][column];
+            if column == 3 {
+                value + parent[row][3]
+            } else {
+                value
+            }
+        })
+    })
 }
 
 #[cfg(test)]
@@ -370,6 +510,103 @@ mod tests {
         placed.destination_frame = None;
         assert_eq!(placed.world_transform(), None);
         assert_eq!(object(2, Some(1)).world_position(), None);
+    }
+
+    #[test]
+    fn composes_static_slots_in_parent_and_child_order() -> Result<()> {
+        let mut root = object(1, None);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        root.transform.as_mut().unwrap().rotation = [0.0, q, 0.0, q];
+        let mut child = object(2, Some(1));
+        let local = child.transform.as_mut().unwrap();
+        local.parent.as_mut().unwrap().flags = [1, 0];
+        local.position = [0.0, 1.0, 0.0];
+        local.rotation = [q, 0.0, 0.0, q];
+        let mut grandchild = object(3, Some(2));
+        let local = grandchild.transform.as_mut().unwrap();
+        local.parent.as_mut().unwrap().flags = [1, 0];
+        local.position = [0.0, 1.0, 0.0];
+        let mut dynamic = object(4, Some(1));
+        dynamic
+            .transform
+            .as_mut()
+            .unwrap()
+            .parent
+            .as_mut()
+            .unwrap()
+            .flags = [1, 1];
+
+        let slot = [
+            [0.0, -1.0, 0.0, 3.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let offset = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let objects = [grandchild, dynamic, child, root];
+        let world = NativeObjects::from_saved_with_slots(
+            objects.clone(),
+            [((1, 4), slot), ((2, 4), offset)],
+        )?;
+        let assert_vector = |actual: [f32; 3], expected: [f32; 3]| {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+        };
+        let child = world.world_pose(2).context("child pose")?;
+        assert_vector(child.position, [2.0, 4.0, 1.0]);
+        assert_vector(child.up, [1.0, 0.0, 0.0]);
+        assert_vector(child.transform_point([0.0, 1.0, 1.0]), [3.0, 4.0, 0.0]);
+        let grandchild = world.world_pose(3).context("grandchild pose")?;
+        assert_vector(grandchild.position, [3.0, 4.0, 0.0]);
+        assert_vector(grandchild.up, child.up);
+        assert!(world.world_pose(4).is_none());
+        assert!(world.world_pose(999).is_none());
+
+        let unknown = NativeObjects::from_saved(objects.clone())?;
+        assert!(unknown.world_pose(2).is_none());
+        assert!(unknown.world_pose(3).is_none());
+
+        let ambiguous = NativeObjects::from_saved_with_slots(
+            objects.clone(),
+            [((1, 4), slot), ((1, 4), slot), ((2, 4), offset)],
+        )?;
+        assert!(ambiguous.world_pose(2).is_none());
+        assert!(ambiguous.world_pose(3).is_none());
+
+        let mut invalid = slot;
+        invalid[1][2] = f32::NAN;
+        let nonfinite = NativeObjects::from_saved_with_slots(objects, [((1, 4), invalid)])?;
+        assert!(nonfinite.world_pose(2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_deep_static_slot_chains_without_recursion() -> Result<()> {
+        const COUNT: u64 = 16_384;
+        let objects = (1..=COUNT).rev().map(|id| {
+            let mut saved = object(id, id.checked_sub(1).filter(|&parent| parent != 0));
+            let transform = saved.transform.as_mut().unwrap();
+            transform.position = [1.0, 0.0, 0.0];
+            if let Some(parent) = &mut transform.parent {
+                parent.flags = [1, 0];
+            }
+            saved
+        });
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let slots = (1..COUNT).map(|parent| ((parent, 4), identity));
+        let world = NativeObjects::from_saved_with_slots(objects, slots)?;
+        let last = world.world_pose(COUNT).context("deep chain pose")?;
+        assert_eq!(last.position, [COUNT as f32, 0.0, 0.0]);
+        assert_eq!(last.up, [0.0, 1.0, 0.0]);
+        Ok(())
     }
 
     #[test]

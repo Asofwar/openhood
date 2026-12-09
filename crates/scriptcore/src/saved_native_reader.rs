@@ -2,15 +2,11 @@
 
 #[cfg(native_stubs)]
 use crate::saved_world_routing::SavedWorldRouting;
+#[cfg(native_stubs)]
+use std::{collections::BTreeSet, ffi::c_void, sync::OnceLock};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Mutex, PoisonError},
-};
-#[cfg(native_stubs)]
-use std::{
-    collections::{BTreeSet, HashSet},
-    ffi::c_void,
-    sync::OnceLock,
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -78,7 +74,7 @@ struct Reader {
     #[cfg(native_stubs)]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
-    human_spatial: HashSet<u64>,
+    spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     payloads: Vec<Option<SavedPayload>>,
@@ -189,7 +185,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
-            human_spatial: HashSet::new(),
+            spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
             payloads,
@@ -421,13 +417,15 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
 /// Resolves the native position of a saved object.
 #[cfg(native_stubs)]
 pub(crate) fn object_position(guid: u64) -> [f32; 3] {
-    let position = with_object(guid, |object| {
+    let position = (|| {
+        let readers = READERS.lock().ok()?;
+        let world = &readers.active.as_ref()?.world;
+        let object = world.get(world.handle_for_guid(guid)?)?;
         if object.transform.is_none() {
-            Some([0.0; 3])
-        } else {
-            object.world_position()
+            return Some(Some([0.0; 3]));
         }
-    });
+        Some(world.world_pose(guid).map(|pose| pose.position))
+    })();
     match position {
         None => [0.0; 3],
         Some(Some(position)) => position,
@@ -462,9 +460,33 @@ pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
         .map_or(std::ptr::null_mut(), |lookup| lookup(guid, pre_init))
 }
 
+#[cfg(native_stubs)]
+enum SavedSpatialShape {
+    Human,
+    LittleDog([f32; 3]),
+}
+
 /// Associates the original managed Sim species with its staged spatial components.
 #[cfg(native_stubs)]
 pub(super) fn set_human_spatial(guid: u64) -> i32 {
+    set_spatial_shape(guid, SavedSpatialShape::Human)
+}
+
+#[cfg(native_stubs)]
+pub(super) fn set_little_dog_spatial(guid: u64, flags: u32) -> i32 {
+    use oh_formats::species_definitions::{little_dog_box_center, RESOURCE_KEY};
+
+    let Some(center) = crate::resources::read_installed_resource(RESOURCE_KEY)
+        .ok()
+        .and_then(|bytes| little_dog_box_center(&bytes, flags).ok().flatten())
+    else {
+        return 0;
+    };
+    set_spatial_shape(guid, SavedSpatialShape::LittleDog(center))
+}
+
+#[cfg(native_stubs)]
+fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     let Ok(mut readers) = READERS.lock() else {
         return -1;
     };
@@ -481,7 +503,7 @@ pub(super) fn set_human_spatial(guid: u64) -> i32 {
     if !object.spatial.sim || !object.spatial.physics || object.managed_record.is_none() {
         return 0;
     }
-    reader.human_spatial.insert(guid);
+    reader.spatial_shapes.insert(guid, shape);
     1
 }
 
@@ -581,20 +603,23 @@ pub(crate) fn query_in_range(
     }
     QueryCandidates::from_reader(|reader, candidates| {
         for &guid in &reader.spatial_guids {
-            let Some(object) = reader
-                .world
-                .handle_for_guid(guid)
-                .and_then(|handle| reader.world.get(handle))
-            else {
-                continue;
-            };
-            let known_outside = reader.human_spatial.contains(&object.guid)
-                && object.world_transform().is_some_and(|transform| {
-                    !human_in_range(transform.position, transform.rotation, center, radius)
+            let known_outside = reader
+                .spatial_shapes
+                .get(&guid)
+                .zip(reader.world.world_pose(guid))
+                .is_some_and(|(shape, pose)| match shape {
+                    SavedSpatialShape::Human => {
+                        human_in_range(pose.position, pose.up, center, radius) == Some(false)
+                    }
+                    SavedSpatialShape::LittleDog(local) => {
+                        // An unbound native Sim link can still choose the default capsule.
+                        box_in_range(pose.transform_point(*local), center, radius) == Some(false)
+                            && human_in_range(pose.position, pose.up, center, radius) == Some(false)
+                    }
                 });
             if !known_outside {
                 // A matching shape still needs the original spatial insertion state.
-                candidates.uncertain.push(object.guid);
+                candidates.uncertain.push(guid);
             }
         }
     })
@@ -603,21 +628,32 @@ pub(crate) fn query_in_range(
     })
 }
 
-fn human_in_range(position: [f32; 3], rotation: [f32; 4], query: [f32; 3], radius: f32) -> bool {
+fn box_in_range(position: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
+    let [dx, dy, dz]: [f32; 3] = std::array::from_fn(|axis| position[axis] - query[axis]);
+    compare_range(dx * dx + dy * dy + dz * dz, radius)
+}
+
+fn human_in_range(position: [f32; 3], up: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
     const HALF_HEIGHT: f32 = 0.9;
     const CAPSULE_RADIUS: f32 = 0.35;
-    let [x, y, z, w] = rotation;
-    let [px, py, pz] = position;
-    let center = [
-        px + HALF_HEIGHT * (2.0 * (x * y - z * w)),
-        py + HALF_HEIGHT * (1.0 - 2.0 * (x * x + z * z)),
-        pz + HALF_HEIGHT * (2.0 * (y * z + x * w)),
-    ];
+    let center: [f32; 3] = std::array::from_fn(|axis| position[axis] + HALF_HEIGHT * up[axis]);
     let dx = center[0] - query[0];
     let dz = center[2] - query[2];
     let dy = center[1] - query[1];
     let shifted_dy = center[1] - CAPSULE_RADIUS - query[1];
-    dx * dx + dz * dz + (dy * dy).min(shifted_dy * shifted_dy) <= radius * radius
+    if !dy.is_finite() || !shifted_dy.is_finite() {
+        return None;
+    }
+    compare_range(
+        dx * dx + dz * dz + (dy * dy).min(shifted_dy * shifted_dy),
+        radius,
+    )
+}
+
+fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
+    let radius_squared = radius * radius;
+    (distance_squared.is_finite() && radius_squared.is_finite())
+        .then_some(distance_squared <= radius_squared)
 }
 
 #[cfg(test)]
@@ -627,20 +663,52 @@ mod tests {
     use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
     #[test]
+    fn box_query_uses_only_the_shape_center_and_includes_the_boundary() {
+        assert_eq!(
+            box_in_range([1.0, 1.0, 1.0], [2.0, 1.0, 1.0], 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            box_in_range([1.0, 1.0, 1.0], [2.0, 1.25, 1.0], 1.0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn overflow_does_not_exclude_an_unresolved_shape() {
+        assert_eq!(box_in_range([f32::MAX, 0.0, 0.0], [0.0; 3], 5.0), None);
+        assert_eq!(
+            human_in_range([0.0, f32::MAX, 0.0], [0.0, f32::MAX, 0.0], [0.0; 3], 5.0),
+            None
+        );
+        assert_eq!(box_in_range([0.0; 3], [0.0; 3], f32::MAX), None);
+    }
+
+    #[test]
     fn human_query_uses_the_shape_center_and_lower_point() {
-        let upright = [0.0, 0.0, 0.0, 1.0];
+        let upright = [0.0, 1.0, 0.0];
         let base = [25.0, 0.0, 16.0];
-        assert!(human_in_range(base, upright, [26.0, 0.9, 16.0], 1.0));
-        assert!(!human_in_range(base, upright, [26.01, 0.9, 16.0], 1.0));
-        assert!(human_in_range(base, upright, [25.0, 0.5, 16.0], 0.06));
-        assert!(!human_in_range(base, upright, [25.0, 0.0, 16.0], 0.1));
-        let tilted = [
-            0.0,
-            0.0,
-            std::f32::consts::FRAC_1_SQRT_2,
-            std::f32::consts::FRAC_1_SQRT_2,
-        ];
-        assert!(human_in_range(base, tilted, [24.1, 0.0, 16.0], 0.001));
+        assert_eq!(
+            human_in_range(base, upright, [26.0, 0.9, 16.0], 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            human_in_range(base, upright, [26.01, 0.9, 16.0], 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            human_in_range(base, upright, [25.0, 0.5, 16.0], 0.06),
+            Some(true)
+        );
+        assert_eq!(
+            human_in_range(base, upright, [25.0, 0.0, 16.0], 0.1),
+            Some(false)
+        );
+        let tilted = [-1.0, 0.0, 0.0];
+        assert_eq!(
+            human_in_range(base, tilted, [24.1, 0.0, 16.0], 0.001),
+            Some(true)
+        );
     }
 
     #[test]

@@ -61,6 +61,12 @@ pub extern "system" fn oh_save_set_human_spatial(guid: u64) -> i32 {
     saved_native_reader::set_human_spatial(guid)
 }
 
+/// Supplies the original species and age flags for a saved little dog's shape.
+#[no_mangle]
+pub extern "system" fn oh_save_set_little_dog_spatial(guid: u64, flags: u32) -> i32 {
+    saved_native_reader::set_little_dog_spatial(guid, flags)
+}
+
 /// Checks that the current native reader resolved all requested objects.
 #[no_mangle]
 pub extern "system" fn oh_save_can_post_load(handle: u32) -> i32 {

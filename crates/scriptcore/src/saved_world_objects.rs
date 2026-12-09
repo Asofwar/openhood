@@ -40,6 +40,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) catalog: Option<Tgi>,
     pub(crate) preset: Option<Tgi>,
     pub(crate) visual: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) slots: Option<Tgi>,
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
     pub(crate) spatial: NativeSpatialComponents,
@@ -254,6 +256,10 @@ fn join_placement(
         catalog: resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?,
         preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
         visual: resolve_key(keys, prefix.visual_ref).context("saved visual reference")?,
+        #[cfg(native_stubs)]
+        slots: placement
+            .slots_ref
+            .and_then(|ordinal| keys.keys.get(&ordinal).copied()),
         transform: placement.transform,
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,

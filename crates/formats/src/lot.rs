@@ -8,10 +8,13 @@ use crate::{
 };
 
 mod placements;
+mod slots;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
     PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance,
 };
+
+pub use slots::{parse_routing_slots, RoutingSlot, RSLT_TYPE};
 
 /// A malformed or unconfirmed lot payload.
 #[derive(Debug, thiserror::Error)]

@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
 use oh_formats::{lot, save_objects, types};
 use oh_world::native_objects::{
     NativeGroupFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
@@ -207,6 +208,51 @@ fn read_saved_objects(id: u32) -> Result<()> {
     })
 }
 
+type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
+
+fn saved_static_slots(saved: &SavedWorldObjects) -> Vec<StaticSlotMatrix> {
+    let slot_resources: HashMap<u64, Tgi> = saved
+        .objects
+        .iter()
+        .filter_map(|object| {
+            let key = object.slots?;
+            (key.type_id == lot::RSLT_TYPE).then_some((object.guid, key))
+        })
+        .collect();
+    let attached: std::collections::BTreeSet<_> = saved
+        .objects
+        .iter()
+        .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
+        .filter(|parent| parent.flags == [1, 0])
+        .map(|parent| (parent.object_id, parent.slot_hash))
+        .collect();
+    let mut by_resource = HashMap::<Tgi, Option<Vec<lot::RoutingSlot>>>::new();
+    attached
+        .into_iter()
+        .filter_map(|pair @ (parent, name)| {
+            let key = *slot_resources.get(&parent)?;
+            let rows =
+                by_resource
+                    .entry(key)
+                    .or_insert_with(|| {
+                        match save_resource_scope::with_resource(&key, |bytes| {
+                            Ok(lot::parse_routing_slots(bytes)?)
+                        }) {
+                            Ok(Some(rows)) => Some(rows),
+                            Ok(None) => resources::read_installed_resource(key)
+                                .ok()
+                                .and_then(|bytes| lot::parse_routing_slots(&bytes).ok()),
+                            Err(_) => None,
+                        }
+                    });
+            let mut matches = rows.as_ref()?.iter().filter(|row| row.name_hash == name);
+            let row = matches.next()?;
+            // Floor-adjusted routing slots require the live level geometry.
+            (matches.next().is_none() && row.flags & 0x0080_0000 == 0).then_some((pair, row.matrix))
+        })
+        .collect()
+}
+
 fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -298,7 +344,23 @@ fn stage_native_world(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let world = NativeObjects::from_saved(objects)?;
+    let slots = saved_static_slots(&saved);
+    let world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let restored_attachments = world
+        .iter()
+        .filter(|object| {
+            object
+                .transform
+                .is_some_and(|transform| transform.parent.is_some())
+        })
+        .filter(|object| world.world_pose(object.guid).is_some())
+        .count();
+    if restored_attachments != 0 {
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tRestored saved static attachments ({restored_attachments})"
+        );
+    }
     let native_payloads = slot.active_world_native_payloads()?;
     let routing = native_payloads
         .as_ref()

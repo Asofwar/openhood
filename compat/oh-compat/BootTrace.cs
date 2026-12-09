@@ -110,6 +110,9 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_human_spatial", ExactSpelling = true)]
         private static extern int SetSavedHumanSpatial(ulong guid);
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_little_dog_spatial", ExactSpelling = true)]
+        private static extern int SetSavedLittleDogSpatial(ulong guid, uint rawFlags);
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
         private static extern int CanPostLoad(uint nativeReaderHandle);
 
@@ -545,7 +548,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             try
             {
-                RegisterSavedHumanSpatialTargets(gameplay, scope, SetSavedHumanSpatial);
+                RegisterSavedSpatialTargets(gameplay, scope, SetSavedHumanSpatial, SetSavedLittleDogSpatial);
                 VerifySavedProxyLookup(proxies);
                 Stage("verified original pre-initialization proxy lookup");
                 AttachSavedTaskContexts(taskStacks, taskContexts, invalidContext);
@@ -581,8 +584,8 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void RegisterSavedHumanSpatialTargets(Assembly gameplay, SavedProxyScope scope,
-            Func<ulong, int> register)
+        private static void RegisterSavedSpatialTargets(Assembly gameplay, SavedProxyScope scope,
+            Func<ulong, int> registerHuman, Func<ulong, uint, int> registerLittleDog)
         {
             const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             var simType = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
@@ -592,24 +595,42 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The original saved Sim species field is unavailable.");
             uint speciesMask = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "SpeciesMask"));
             uint human = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "Human"));
+            uint littleDog = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "LittleDog"));
 
-            int marked = 0;
+            int markedHumans = 0;
+            int markedLittleDogs = 0;
             foreach (var entry in scope.Proxies)
             {
                 object target = scope.Target.GetValue(entry.Value, null);
                 if (target == null || target.GetType() != simType)
                     continue;
                 object description = descriptionField.GetValue(target);
-                if (description == null || (Convert.ToUInt32(flagsField.GetValue(description)) & speciesMask) != human)
+                if (description == null)
                     continue;
 
-                int status = register(entry.Key);
-                if (status == 1)
-                    ++marked;
-                else if (status != 0)
-                    throw new InvalidOperationException("Unable to register the saved human spatial shape.");
+                uint rawFlags = Convert.ToUInt32(flagsField.GetValue(description));
+                uint species = rawFlags & speciesMask;
+                int status;
+                if (species == human)
+                {
+                    status = registerHuman(entry.Key);
+                    if (status == 1)
+                        ++markedHumans;
+                }
+                else if (species == littleDog)
+                {
+                    status = registerLittleDog(entry.Key, rawFlags);
+                    if (status == 1)
+                        ++markedLittleDogs;
+                }
+                else
+                    continue;
+
+                if (status != 0 && status != 1)
+                    throw new InvalidOperationException("Unable to register the saved Sim spatial shape.");
             }
-            Stage("registered saved human spatial shapes (" + marked + ")");
+            Stage("registered saved human spatial shapes (" + markedHumans + ")");
+            Stage("registered saved little dog spatial shapes (" + markedLittleDogs + ")");
         }
 
         private static void AttachSavedTaskContexts(Dictionary<int, object> taskStacks, Array contexts,

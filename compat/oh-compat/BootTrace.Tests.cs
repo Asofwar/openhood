@@ -52,7 +52,7 @@ public static class BootTraceTests
         }
         VerifySavedSelection(fixture);
         VerifySavedQuery();
-        VerifySavedHumanSpatialTargets(fixture);
+        VerifySavedSpatialTargets(fixture);
         var taskFrames = typeof(BootTrace).GetMethod("GetDiagnosticTaskFrames",
             BindingFlags.Static | BindingFlags.NonPublic);
         Require(taskFrames.Invoke(null, new[] { new object() }) == null,
@@ -164,13 +164,13 @@ public static class BootTraceTests
         public object Target { get; private set; }
     }
 
-    private static void VerifySavedHumanSpatialTargets(Assembly fixture)
+    private static void VerifySavedSpatialTargets(Assembly fixture)
     {
         const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
         var boot = typeof(BootTrace);
-        var register = boot.GetMethod("RegisterSavedHumanSpatialTargets", statics);
-        Require(register != null, "human spatial registration is available");
+        var register = boot.GetMethod("RegisterSavedSpatialTargets", statics);
+        Require(register != null, "human and little dog spatial registration is available");
         var scopeType = boot.GetField("postLoadProxyScope", statics).FieldType;
         var human = new Sim(new Household());
         human.SimDescription.mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.Human
@@ -178,26 +178,47 @@ public static class BootTraceTests
         var noComponent = new Sim(new Household());
         var other = new Sim(new Household());
         other.SimDescription.mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.OtherSpecies;
+        var dog = new Sim(new Household());
+        const uint dogFlags = 0x80002501u;
+        dog.SimDescription.mSimFlags = (Sims3.SimIFace.CAS.CASAgeGenderFlags)dogFlags;
+        var dogWithoutComponent = new Sim(new Household());
+        dogWithoutComponent.SimDescription.mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.LittleDog;
         var proxies = new Dictionary<ulong, object>
         {
             { 1, new QueryProxy(human) },
             { 2, new QueryProxy(other) },
             { 3, new QueryProxy(new object()) },
             { 4, new QueryProxy(noComponent) },
+            { 5, new QueryProxy(dog) },
+            { 6, new QueryProxy(dogWithoutComponent) },
         };
         var scope = Activator.CreateInstance(scopeType, instance, null,
             new object[] { proxies, typeof(QueryProxy).GetProperty("Target") }, null);
-        var submitted = new HashSet<ulong>();
-        Func<ulong, int> mark = guid =>
+        var humans = new HashSet<ulong>();
+        Func<ulong, int> markHuman = guid =>
         {
-            Require(submitted.Add(guid), "one registration per human Sim");
+            Require(humans.Add(guid), "one registration per human Sim");
             return guid == 1 ? 1 : 0;
         };
-        register.Invoke(null, new object[] { fixture, scope, mark });
-        Require(submitted.SetEquals(new[] { 1UL, 4UL }),
-            "species masking registers only exact human Sims, with optional native component eligibility");
-        Require(Rejects(register, new object[] { fixture, scope, new Func<ulong, int>(guid => -1) }),
-            "native registration failure aborts save-scope initialization");
+        var dogs = new Dictionary<ulong, uint>();
+        Func<ulong, uint, int> markDog = (guid, flags) =>
+        {
+            dogs.Add(guid, flags);
+            return guid == 5 ? 1 : 0;
+        };
+        register.Invoke(null, new object[] { fixture, scope, markHuman, markDog });
+        Require(humans.SetEquals(new[] { 1UL, 4UL }), "only human Sims enter human shape registration");
+        Require(dogs.Count == 2 && dogs[5] == dogFlags
+            && dogs[6] == (uint)Sims3.SimIFace.CAS.CASAgeGenderFlags.LittleDog,
+            "little dog registration receives the complete saved flags");
+        var acceptHuman = new Func<ulong, int>(guid => 1);
+        var failHuman = new Func<ulong, int>(guid => -1);
+        var acceptDog = new Func<ulong, uint, int>((guid, flags) => 1);
+        var failDog = new Func<ulong, uint, int>((guid, flags) => -1);
+        Require(Rejects(register, new object[] { fixture, scope, failHuman, acceptDog }),
+            "a human registration failure aborts save-scope initialization");
+        Require(Rejects(register, new object[] { fixture, scope, acceptHuman, failDog }),
+            "a little dog registration failure aborts save-scope initialization");
     }
 
     private static void VerifySavedSelection(Assembly fixture)
@@ -466,6 +487,7 @@ namespace Sims3.SimIFace.CAS
         PersonalFlag = 1,
         Human = 0x100,
         OtherSpecies = 0x200,
+        LittleDog = 0x500,
         SpeciesMask = 0xcf00,
     }
 }

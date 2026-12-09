@@ -37,6 +37,8 @@ pub mod save_objects;
 
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
+/// Native shape parameters by species and age.
+pub mod species_definitions;
 /// Version 2 localization string tables.
 pub mod stbl;
 /// DDS pixel formats, borrowed mip payloads, and RGBA previews.
