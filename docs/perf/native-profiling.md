@@ -38,7 +38,8 @@ if (!$boot.WaitForExit(35000)) { throw 'OpenHood boot timed out' }
 $report = Join-Path $bootDir 'report.md'
 if (!(Select-String -LiteralPath $report -SimpleMatch -Quiet 'Child completed.')) { throw "Check $report" }
 $export = Join-Path $tracy 'tracy-csvexport.exe'
-rtk proxy $export (Join-Path $run 'boot.tracy') > (Join-Path $run 'cpu.csv')
+$csv = Join-Path $run 'cpu.csv'
+rtk proxy $export --sep '|' (Join-Path $run 'boot.tracy') | Set-Content -LiteralPath $csv -Encoding UTF8
 if ($LASTEXITCODE -ne 0) { throw 'Tracy CSV export failed' }
 ```
 
@@ -56,3 +57,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Tracy CSV export failed' }
 На Windows рядом с отчётом о запуске появляется `process-memory.json`. Снимки ограничивают вызов `BootTrace.Run`, внутрь которого входят подключение и завершение записи Tracy. [Поля снимка](mono-profiling.md#как-читать-отчёт)
 
 Для базового прогона P01 нужны [профиль Mono](mono-profiling.md), кадры рендера и 50 игровых часов с активной семьёй из сохранения.
+
+## Сводка профилей
+
+В том же окне PowerShell укажи в `$monoOut` каталог [выгрузки Mono](mono-profiling.md#запуск). Для CSV оставь обычный агрегированный экспорт CPU с разделителем `|` и включительным временем.
+
+```powershell
+$monoOut = 'D:/Profiles/mono-boot'
+$summary = Join-Path $run 'profile-summary.md'
+rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- profile-summary --mono (Join-Path $monoOut 'mono-profile.json') --tracy $csv --memory (Join-Path $monoOut 'process-memory.json') | Set-Content -LiteralPath $summary -Encoding UTF8
+if ($LASTEXITCODE -ne 0) { throw 'Profile summary failed' }
+```
+
+Сводка показывает до 30 методов Mono по собственному времени и до 30 нативных зон по включительному времени. Собственное время Mono исключает записанные вложенные управляемые вызовы и может включать P/Invoke и ожидания. Ожидания планировщика идут отдельно, рядом с паузами GC, снимками памяти и счётчиками качества записи. Для расчёта долей общего времени нужна общая временная шкала с учётом пересечений интервалов. Отчёт из этих команд относится к запуску до индексации мира.

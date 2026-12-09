@@ -166,7 +166,7 @@ pub(crate) struct ProfileReport {
 struct Replay {
     threads: HashMap<usize, ThreadEvents>,
     methods: HashMap<usize, MethodStats>,
-    gc_starts: BTreeMap<u32, u64>,
+    gc_start: Option<u64>,
     gc_stats: BTreeMap<u32, GcStats>,
     allocations: AllocationStats,
     unattributed: AllocationStats,
@@ -439,15 +439,12 @@ impl Replay {
     fn record_gc(&mut self, event: GcEvent) {
         self.capture.replayed_events += 1;
         if event.starting {
-            if self
-                .gc_starts
-                .insert(event.generation, event.elapsed_ns)
-                .is_some()
-            {
+            if self.gc_start.replace(event.elapsed_ns).is_some() {
                 self.capture.repeated_gc_starts += 1;
             }
-        } else if let Some(start) = self.gc_starts.remove(&event.generation) {
+        } else if let Some(start) = self.gc_start.take() {
             let elapsed = event.elapsed_ns.saturating_sub(start);
+            // SGen can report a different generation at restart than at stop.
             let stats = self.gc_stats.entry(event.generation).or_default();
             stats.completed_pauses += 1;
             stats.total_pause_ns += elapsed;
@@ -488,7 +485,7 @@ impl Replay {
     fn report(mut self, names: &BTreeMap<usize, MethodName>) -> ProfileReport {
         self.capture.open_method_frames =
             self.threads.values().map(|thread| thread.stack.len()).sum();
-        self.capture.open_gc_pauses = self.gc_starts.len();
+        self.capture.open_gc_pauses = usize::from(self.gc_start.is_some());
         let mut named_methods = BTreeMap::<_, MethodStats>::new();
         for (method, stats) in self.methods {
             let Some(name) = names.get(&method) else {
@@ -541,6 +538,28 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairs_gc_pauses_when_sgen_changes_the_collection_generation() {
+        let mut replay = Replay::default();
+        for (elapsed_ns, generation, starting) in
+            [(3, 0, true), (16, 1, false), (20, 1, true), (24, 0, false)]
+        {
+            replay.record_gc(GcEvent {
+                elapsed_ns,
+                generation,
+                starting,
+            });
+        }
+        let profile = replay.report(&BTreeMap::new());
+        assert_eq!(profile.gc_by_generation[&1].completed_pauses, 1);
+        assert_eq!(profile.gc_by_generation[&1].total_pause_ns, 13);
+        assert_eq!(profile.gc_by_generation[&0].completed_pauses, 1);
+        assert_eq!(profile.gc_by_generation[&0].total_pause_ns, 4);
+        assert_eq!(profile.capture.repeated_gc_starts, 0);
+        assert_eq!(profile.capture.unmatched_gc_ends, 0);
+        assert_eq!(profile.capture.open_gc_pauses, 0);
+    }
 
     #[test]
     fn replays_nested_and_recursive_calls_with_thread_local_allocation_attribution() {

@@ -18,6 +18,7 @@ path = "src/bin/viewer.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+csv = "1.4"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
