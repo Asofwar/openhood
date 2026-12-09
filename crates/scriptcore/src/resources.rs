@@ -16,6 +16,7 @@ use oh_dbpf::Tgi;
 use oh_formats::{lot, types};
 use types::XML;
 
+use crate::name_guid_lookup::NameGuidLookup;
 use crate::save_resource_scope;
 use oh_vfs::{GameInstall, Vfs};
 
@@ -29,6 +30,7 @@ type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
 
 struct XmlResources {
     vfs: Vfs,
+    name_guids: OnceLock<NameGuidLookup>,
     parser: XmlParser,
     product_flags: u32,
 }
@@ -74,10 +76,32 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
     XML_RESOURCES
         .set(XmlResources {
             vfs,
+            name_guids: OnceLock::new(),
             parser,
             product_flags,
         })
         .map_err(|_| anyhow!("XML lookup already enabled"))
+}
+
+fn installed_name_guids() -> Option<&'static NameGuidLookup> {
+    let resources = XML_RESOURCES.get()?;
+    Some(resources.name_guids.get_or_init(|| {
+        NameGuidLookup::read(&resources.vfs).unwrap_or_else(|error| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot prepare catalog name lookup: {error:#}"
+            );
+            NameGuidLookup::default()
+        })
+    }))
+}
+
+pub(crate) fn guid_by_name(name: Option<&str>) -> u64 {
+    installed_name_guids().map_or(0, |lookup| lookup.by_name(name))
+}
+
+pub(crate) fn guid_by_name_hash(hash: u64) -> u64 {
+    installed_name_guids().map_or(0, |lookup| lookup.by_hash(hash))
 }
 
 pub(super) fn read_installed_resource(key: Tgi) -> Result<Cow<'static, [u8]>> {

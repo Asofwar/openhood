@@ -67,4 +67,5 @@ resource_types! {
     ADS = 0x8FFB_80F6 => "_ADS",
     LDES = 0xD063_545B => "LDES",
     LOT_THUMBNAIL = 0xD84E_7FC6 => "Lot thumbnail medium",
+    NGMP = 0xF3A3_8370 => "NGMP",
 }

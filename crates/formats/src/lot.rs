@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod placements;
+pub mod rooms;
 mod slots;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
@@ -52,6 +53,8 @@ pub struct Description<'a> {
     pub origin: [f32; 3],
     pub heading: f32,
     pub dimensions: [u32; 2],
+    /// Minimum and maximum levels, inclusive.
+    pub level_range: [i32; 2],
     pub class: u32,
     pub subtype: Option<u32>,
     /// Version-specific bytes after the common valuation fields.
@@ -86,7 +89,11 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
     if dimensions.contains(&0) {
         return Err(Error::Invalid("LDES dimensions"));
     }
-    reader.skip(24)?;
+    let level_range = [
+        i32::from_le_bytes(reader.array()?),
+        i32::from_le_bytes(reader.array()?),
+    ];
+    reader.skip(16)?;
     for _ in 0..3 {
         skip_utf16(&mut reader)?;
     }
@@ -102,6 +109,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         origin: [x, y, z],
         heading,
         dimensions,
+        level_range,
         class,
         subtype,
         tail: reader.remaining(),

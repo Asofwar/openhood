@@ -10,7 +10,9 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
+use oh_world::native_objects::{
+    NativeLocation, NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT,
+};
 #[cfg(any(native_stubs, test))]
 use {oh_dbpf::Tgi, oh_formats::save_native::sacs::GraphDefinitions, std::sync::Arc};
 
@@ -73,6 +75,7 @@ struct Reader {
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
     global_object_group: u64,
+    locations: HashMap<u64, SavedPlacedLocation>,
     #[cfg(native_stubs)]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
@@ -88,6 +91,13 @@ struct Reader {
     resolved: BTreeMap<u32, usize>,
     unimplemented: BTreeMap<&'static str, usize>,
     unresolved: UnresolvedPayloads,
+}
+
+/// Resolved position on an ordinary lot, with its room when the grid is available.
+pub(super) struct SavedPlacedLocation {
+    pub(super) lot: u64,
+    pub(super) level: i32,
+    pub(super) room: Option<i16>,
 }
 
 /// Serialized state reconstructed into the service that owns each native type.
@@ -143,6 +153,7 @@ impl SavedNativeReader {
         payloads: Vec<Option<SavedPayload>>,
         global_object_group: u64,
         lots: Vec<SavedLotBinding>,
+        locations: HashMap<u64, SavedPlacedLocation>,
         #[cfg(native_stubs)] routing: Option<SavedWorldRouting>,
     ) -> Result<Self> {
         let mut bindings = Vec::new();
@@ -188,6 +199,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             routing,
             global_object_group,
+            locations,
             #[cfg(native_stubs)]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -512,13 +524,29 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
     -8
 }
 
-/// Returns the original default output for an unplaced saved Location component.
+fn unplaced_location(location: NativeLocation) -> bool {
+    location.flags == 0 && location.x == 0.0 && location.z == 0.0 && location.level == i32::MAX
+}
+
+/// Returns the verified saved lot, level and room in the native output format.
 pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
-    let location = with_object(guid, |object| object.location).flatten()?;
-    if location.flags == 0 && location.x == 0.0 && location.z == 0.0 && location.level == i32::MAX {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let location = object.location?;
+    if unplaced_location(location) {
         return Some((0, location.level, -1));
     }
-    record_unimplemented("Objects_GetLocation");
+    if let Some(placed) = reader.locations.get(&guid) {
+        if let Some(room) = placed.room {
+            return Some((placed.lot, placed.level, i32::from(room)));
+        }
+    }
+    let count = reader
+        .unimplemented
+        .entry("Objects_GetLocation")
+        .or_default();
+    *count = count.saturating_add(1);
     None
 }
 
@@ -669,7 +697,7 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
         return std::ptr::null_mut();
     }
     QueryCandidates::from_reader(|reader, candidates| {
-        if !reader.lot_ids.contains(&lot) {
+        if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
             return;
         }
         for object in reader
@@ -684,8 +712,14 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
                     candidates.uncertain.push(object.guid);
                 }
             } else if object.group == reader.global_object_group && object.location.is_some() {
-                // The global list participates through its runtime Location lot and room.
-                candidates.uncertain.push(object.guid);
+                match reader.locations.get(&object.guid) {
+                    Some(placed) if placed.lot != lot => (),
+                    Some(placed) if room == -1 || placed.room.map(i32::from) == Some(room) => {
+                        candidates.confirmed.push(object.guid);
+                    }
+                    Some(placed) if placed.room.is_some() => (),
+                    _ => candidates.uncertain.push(object.guid),
+                }
             }
         }
     })
@@ -768,7 +802,7 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 mod tests {
     use super::*;
     use oh_dbpf::Tgi;
-    use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+    use oh_world::native_objects::NativeSpatialComponents;
 
     #[test]
     fn box_query_uses_only_the_shape_center_and_includes_the_boundary() {
@@ -822,7 +856,19 @@ mod tests {
     #[test]
     fn exposes_placed_objects_but_rejects_unrestored_native_payloads() -> Result<()> {
         let guid = 0x1234_5678_8765_4321;
-        let fixture = |sacs| {
+        let unplaced = NativeLocation {
+            flags: 0,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        };
+        let placed = NativeLocation {
+            flags: 2,
+            x: 2.5,
+            z: 1.5,
+            level: -2,
+        };
+        let fixture = |sacs, location| {
             NativeObjects::from_saved([NativeObjectState {
                 guid,
                 group: 99,
@@ -839,12 +885,7 @@ mod tests {
                 preset: None,
                 visual: None,
                 managed_record: Some(11),
-                location: Some(NativeLocation {
-                    flags: 0,
-                    x: 0.0,
-                    z: 0.0,
-                    level: i32::MAX,
-                }),
+                location: Some(location),
                 transform: None,
             }])
         };
@@ -853,7 +894,7 @@ mod tests {
             managed_record: 11,
             task_stack_index: 12,
         };
-        let world = fixture(false)?;
+        let world = fixture(false, unplaced)?;
         let reader = SavedNativeReader::mount(
             world,
             [binding],
@@ -864,6 +905,7 @@ mod tests {
             ],
             57,
             vec![],
+            HashMap::new(),
             #[cfg(native_stubs)]
             None,
         )?;
@@ -966,7 +1008,7 @@ mod tests {
             Arc::clone(&graph),
         )?;
         let replacement = SavedNativeReader::mount(
-            fixture(true)?,
+            fixture(true, placed)?,
             [binding],
             vec![
                 Some(SavedPayload::Route(route)),
@@ -974,11 +1016,20 @@ mod tests {
             ],
             59,
             vec![],
+            HashMap::from([(
+                guid,
+                SavedPlacedLocation {
+                    lot: 99,
+                    level: placed.level,
+                    room: Some(-1),
+                },
+            )]),
             #[cfg(native_stubs)]
             None,
         )?;
         let replacement_handle = replacement.handle();
         assert_ne!(replacement_handle, handle);
+        assert_eq!(object_location(guid), Some((99, -2, -1)));
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
         assert!(replacement.unresolved()?.is_empty());
 
@@ -1036,11 +1087,12 @@ mod tests {
             acquire_driver_with(guid, uncached, -2, |_| {
                 drop(replacement);
                 next = Some(SavedNativeReader::mount(
-                    fixture(true)?,
+                    fixture(true, placed)?,
                     [binding],
                     vec![],
                     60,
                     vec![],
+                    HashMap::new(),
                     #[cfg(native_stubs)]
                     None,
                 )?);
@@ -1054,6 +1106,7 @@ mod tests {
         assert!(with_route(other_route, |_| ()).is_none());
         assert!(with_driver(driver, |_| ()).is_none());
         assert!(with_driver(other, |_| ()).is_none());
+        assert_eq!(object_location(guid), None);
         Ok(())
     }
 

@@ -20,6 +20,8 @@ pub mod lot_routing;
 pub mod morphs;
 /// Numerical parameters in the documented Motives XML resource.
 pub mod motive_tuning;
+/// Name hashes mapped to object definition instance IDs.
+pub mod name_guid_map;
 /// Object catalog metadata and model references.
 pub mod objd;
 /// Scenegraph block directories, mesh layout and buffers.

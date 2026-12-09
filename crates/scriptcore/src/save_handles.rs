@@ -21,7 +21,7 @@ use crate::{
     save_stream_bridge,
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
-    saved_native_reader::SavedNativeReader,
+    saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
     saved_world_objects::{self, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     world_load::index_lots,
@@ -253,6 +253,95 @@ fn saved_static_slots(saved: &SavedWorldObjects) -> Vec<StaticSlotMatrix> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct SavedLotFootprint {
+    frame: NativeGroupFrame,
+    dimensions: [u32; 2],
+    level_range: [i32; 2],
+}
+
+impl SavedLotFootprint {
+    fn local_position(self, position: [f32; 3]) -> [f32; 2] {
+        let x = position[0] - self.frame.origin[0];
+        let z = position[2] - self.frame.origin[2];
+        let (sin, cos) = self.frame.heading.sin_cos();
+        [cos * x - sin * z, sin * x + cos * z]
+    }
+
+    fn room(self, world: &oh_dbpf::Package, id: u64, local: [f32; 2], level: i32) -> Option<i16> {
+        let [low, high] = self.level_range;
+        let levels = u32::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
+        let layer = u32::try_from(level.checked_sub(low)?).ok()?;
+        let key = lot::rooms::resource_key(id);
+        let mut entries = world.entries().iter().filter(|entry| entry.tgi == key);
+        let entry = entries.next()?;
+        if entries.next().is_some() {
+            return None;
+        }
+        let bytes = world.read(entry).ok()?;
+        let grid = lot::rooms::parse(&bytes).ok()?;
+        let [width, depth] = self.dimensions;
+        if grid.dimensions() != [width, depth, levels] {
+            return None;
+        }
+        grid.room(local, layer)
+    }
+}
+
+fn saved_lot_at_position(
+    footprints: &HashMap<u64, SavedLotFootprint>,
+    position: [f32; 3],
+    local: [f32; 2],
+) -> Option<(u64, SavedLotFootprint)> {
+    let mut matches = footprints.iter().filter_map(|(&id, &lot)| {
+        let [x, z] = lot.local_position(position);
+        let [width, depth] = lot.dimensions.map(|size| size as f32);
+        ((0.0..=width).contains(&x) && (0.0..=depth).contains(&z)).then_some((id, lot, [x, z]))
+    });
+    let (id, lot, candidate) = matches.next()?;
+    if matches.next().is_some() || candidate != local {
+        return None;
+    }
+    let [width, depth] = lot.dimensions.map(|size| size as f32);
+    let [x, z] = local;
+    (x > 0.0 && z > 0.0 && x < width && z < depth).then_some((id, lot))
+}
+
+fn saved_placed_locations(
+    package: &oh_dbpf::Package,
+    world: &NativeObjects,
+    global_group: u64,
+    footprints: &HashMap<u64, SavedLotFootprint>,
+) -> HashMap<u64, SavedPlacedLocation> {
+    world
+        .iter()
+        .filter(|object| object.group == global_group && object.spatial.sim)
+        .filter_map(|object| {
+            let location = object.location?;
+            if location.flags != 2 || location.level == i32::MAX {
+                return None;
+            }
+            let local = [location.x, location.z];
+            let position = object
+                .world_position()
+                .filter(|position| position[1].is_finite())?;
+            let (lot_id, lot) = saved_lot_at_position(footprints, position, local)?;
+            let [min_level, max_level] = lot.level_range;
+            if !(min_level..=max_level).contains(&location.level) {
+                return None;
+            }
+            Some((
+                object.guid,
+                SavedPlacedLocation {
+                    lot: lot_id,
+                    level: location.level,
+                    room: lot.room(package, lot_id, local, location.level),
+                },
+            ))
+        })
+        .collect()
+}
+
 fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -261,6 +350,7 @@ fn stage_native_world(
     let mut lot_ids = std::collections::BTreeSet::new();
     let mut saved_lots = Vec::new();
     let mut lot_frames = HashMap::new();
+    let mut lot_footprints = HashMap::new();
     for entry in slot
         .active_world()
         .entries()
@@ -278,12 +368,15 @@ fn stage_native_world(
                 origin: description.origin,
                 heading: description.heading,
             };
-            frame
-                .origin
-                .into_iter()
-                .chain([frame.heading])
-                .all(f32::is_finite)
-                .then_some(frame)
+            lot_footprints.insert(
+                id,
+                SavedLotFootprint {
+                    frame,
+                    dimensions: description.dimensions,
+                    level_range: description.level_range,
+                },
+            );
+            Some(frame)
         });
         lot_frames.insert(id, frame);
         // The explicit save path uses the stock normal startup mode, in which lots are editable.
@@ -347,6 +440,16 @@ fn stage_native_world(
         .collect::<Result<Vec<_>>>()?;
     let slots = saved_static_slots(&saved);
     let world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let locations = if lot_footprints.len() == saved_lots.len() {
+        saved_placed_locations(
+            slot.active_world(),
+            &world,
+            global_object_group,
+            &lot_footprints,
+        )
+    } else {
+        HashMap::new()
+    };
     let restored_attachments = world
         .iter()
         .filter(|object| {
@@ -396,6 +499,7 @@ fn stage_native_world(
         payloads,
         global_object_group,
         saved_lots,
+        locations,
         routing,
     )?;
     let _ = writeln!(
@@ -406,4 +510,33 @@ fn stage_native_world(
         handles.bindings().len()
     );
     Ok(handles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_lot_membership_requires_one_matching_rotated_footprint() {
+        let lot = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: [10.0, 0.0, 20.0],
+                heading: std::f32::consts::FRAC_PI_2,
+            },
+            dimensions: [4, 6],
+            level_range: [-2, 1],
+        };
+        let position = [13.0, 0.0, 18.0];
+        let local = lot.local_position(position);
+        assert!((local[0] - 2.0).abs() < 0.0001 && (local[1] - 3.0).abs() < 0.0001);
+        let mut lots = HashMap::from([(42, lot)]);
+        assert_eq!(
+            saved_lot_at_position(&lots, position, local).map(|(id, _)| id),
+            Some(42)
+        );
+        assert!(saved_lot_at_position(&lots, position, [3.0, 2.0]).is_none());
+        assert!(saved_lot_at_position(&lots, lot.frame.origin, [0.0, 0.0]).is_none());
+        lots.insert(43, lot);
+        assert!(saved_lot_at_position(&lots, position, local).is_none());
+    }
 }

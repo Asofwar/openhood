@@ -236,6 +236,14 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::resources::guid_by_name_hash(_arg0)",
+            ),
+            ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByName") => (
+                Scalar("u64"), &[AbiKind::WideString],
+                "crate::resources::guid_by_name(unsafe { crate::wide_path(_arg0) }.as_deref().and_then(std::ffi::OsStr::to_str))",
+            ),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_CreateLoadSaveFileInfo_Impl") => (
                 Scalar("u32"),
                 &[AbiKind::WideString],
