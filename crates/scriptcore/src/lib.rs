@@ -54,6 +54,11 @@ mod save_handles;
 mod save_resource_scope;
 #[cfg(any(native_stubs, test))]
 mod save_slot;
+#[cfg(any(native_stubs, test))]
+mod save_stream;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod save_stream_bridge;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]

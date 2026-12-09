@@ -251,6 +251,62 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::save_handles::load(_arg0)",
             ),
+            // A missing native reader returns the installed loader's invalid object ID.
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadNativeObject") => (
+                Scalar("u32"),
+                &[Scalar("u32"), Scalar("i32")],
+                "u32::MAX",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadInt") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Scalar("i32"), Pointer],
+                "crate::save_stream_bridge::read_int(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadInt64") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_int64(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadFloat") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_float(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadDouble") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_double(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadCharUTF8") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_char(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadStringUTF8") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_string(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_GetSize") => (
+                Scalar("i32"),
+                &[Scalar("u32")],
+                "crate::save_stream_bridge::size(_arg0)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_GetPosition") => (
+                Scalar("i32"),
+                &[Scalar("u32")],
+                "crate::save_stream_bridge::position(_arg0)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_SetPosition") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Scalar("i32"), Scalar("i32")],
+                "crate::save_stream_bridge::seek(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_Close") => (
+                Void,
+                &[Scalar("u32")],
+                "crate::save_stream::close(_arg0);",
+            ),
             ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
                 Scalar("i8"),
                 &[Scalar("u32")],

@@ -6,9 +6,13 @@ use std::{
     sync::Mutex,
 };
 
+use anyhow::{anyhow, ensure, Context, Result};
 use oh_formats::save_objects;
 
-use crate::{resources, save_resource_scope, save_slot::IndexedSaveSlot, world_load::index_lots};
+use crate::{
+    resources, save_resource_scope, save_slot::IndexedSaveSlot, save_stream::SaveStream,
+    save_stream_bridge, world_load::index_lots,
+};
 
 const SLOT_ID: &str = "openhood-explicit-slot";
 
@@ -73,11 +77,7 @@ pub(crate) fn release(id: u32) -> i8 {
     let Ok(mut saves) = SAVES.lock() else {
         return 0;
     };
-    if saves
-        .selected
-        .as_ref()
-        .is_none_or(|(active, _)| *active != id)
-    {
+    if !matches!(&saves.selected, Some((active, _)) if *active == id) {
         return 0;
     }
     saves.selected = None;
@@ -85,88 +85,53 @@ pub(crate) fn release(id: u32) -> i8 {
 }
 
 pub(crate) fn load(id: u32) -> i8 {
-    let Ok(saves) = SAVES.lock() else {
-        return 0;
-    };
-    let Some((active, slot)) = &saves.selected else {
-        return 0;
-    };
-    if *active != id {
-        return 0;
+    if let Err(error) = read_saved_objects(id) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Could not restore the selected save: {error:#}"
+        );
     }
-    let household = match slot.active_household() {
-        Ok(household) => household,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot read active-household metadata: {error:#}"
-            );
-            return 0;
-        }
-    };
+    // The managed probe does not provide active world or native object state.
+    0
+}
+
+fn read_saved_objects(id: u32) -> Result<()> {
+    let saves = SAVES
+        .lock()
+        .map_err(|_| anyhow!("save lock was poisoned"))?;
+    let (_, slot) = saves
+        .selected
+        .as_ref()
+        .filter(|(active, _)| *active == id)
+        .context("invalid selected save handle")?;
+    let household = slot
+        .active_household()
+        .context("read active household metadata")?;
     let lot_key = slot
         .active_lot_key(household.lot_id)
-        .filter(|_| household.household_id != 0 && household.lot_id != 0);
-    let Some(lot_key) = lot_key else {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "The selected save has no resolvable active household and lot references."
-        );
-        return 0;
-    };
+        .filter(|_| household.household_id != 0 && household.lot_id != 0)
+        .context("no active household or matching active lot")?;
     let package = slot.active_world_package();
-    // Keep the handle live until the scoped, native-only reads finish.
-    let checked =
-        save_resource_scope::with_saved_world(package, || resources::read_saved_lot(lot_key));
-    if let Err(error) = checked {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Cannot read the active lot from the saved world: {error:#}"
-        );
-        return 0;
-    }
-    let objects = match slot.active_world_objects() {
-        Ok(objects) => objects,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot open saved script objects: {error:#}"
-            );
-            return 0;
-        }
-    };
-    let graph = match save_objects::parse(&objects) {
-        Ok(graph) => graph,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot index saved script objects: {error}"
-            );
-            return 0;
-        }
-    };
-    let saved_household = match save_objects::household::read_active_household(&graph, household) {
-        Ok(saved_household) => saved_household,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot match active household in saved script objects: {error}"
-            );
-            return 0;
-        }
-    };
+    let objects = slot.active_world_objects()?;
+    let graph = save_objects::parse(&objects).context("index saved script objects")?;
+    let saved_household = save_objects::household::read_active_household(&graph, household)
+        .context("match active household in saved script objects")?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tMatched active household in saved script object graph ({} records, {} classes, {} resource keys, {} members)",
         graph.record_count(),
         graph.class_count(),
         graph.resource_key_count(),
-        saved_household.member_count,
+        saved_household.member_ids.len(),
     );
-    let _ = writeln!(
-        io::stderr().lock(),
-        "Matched the active household, its members and lot in the selected save. Live world and household state were not restored."
-    );
-    // The graph is still persisted data until the managed loader restores it.
-    0
+    let stream = SaveStream::open(objects.into_owned())
+        .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
+    save_resource_scope::with_saved_world(package, || {
+        resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
+        // The stream and mount retain their data throughout managed reentry.
+        drop(saves);
+        let status = save_stream_bridge::read_objects(&stream, household, &saved_household)?;
+        ensure!(status == 1, "managed saved object reader stopped");
+        anyhow::bail!("managed object reader returned before native objects were restored")
+    })
 }

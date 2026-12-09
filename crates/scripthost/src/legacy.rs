@@ -140,10 +140,11 @@ impl ScriptHost {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
-            image.metadata.library_references.iter().any(|reference| {
-                reference.assembly == "System"
-                    && reference.class == "Sims3.Collections.PriorityQueue"
-            })
+            (redirect_imports && image.metadata.name == "ScriptCore")
+                || image.metadata.library_references.iter().any(|reference| {
+                    reference.assembly == "System"
+                        && reference.class == "Sims3.Collections.PriorityQueue"
+                })
         };
         if redirect_imports || images.values().any(needs_rewrite) {
             for image in images.values() {

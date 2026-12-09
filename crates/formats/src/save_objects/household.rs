@@ -17,10 +17,12 @@ const ENUM: u8 = 0x17;
 const MAX_FIELD_DEPTH: usize = 32;
 
 /// Household membership verified in the persisted object graph.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SavedHousehold {
-    /// Number of distinct member descriptions linked to the active household.
-    pub member_count: usize,
+    /// Zero-based record index in the persisted object graph.
+    pub record_index: usize,
+    /// Stable IDs of the distinct linked member descriptions.
+    pub member_ids: Vec<u64>,
 }
 
 /// The selected household could not be identified with verified member links.
@@ -72,9 +74,12 @@ pub fn read_active_household(
         }
     }
     let (index, members) = active_record.ok_or(HouseholdError::Identity)?;
-    let member_count =
+    let member_ids =
         verify_members(graph, &classes, index, members).ok_or(HouseholdError::InvalidRecord)?;
-    Ok(SavedHousehold { member_count })
+    Ok(SavedHousehold {
+        record_index: index,
+        member_ids,
+    })
 }
 
 fn verify_members(
@@ -82,7 +87,7 @@ fn verify_members(
     classes: &[SavedClass<'_>],
     household_index: usize,
     members: u64,
-) -> Option<usize> {
+) -> Option<Vec<u64>> {
     let (class, body) = graph.typed_record(reference_index(members)?)?;
     if classes[class].plain_name() != Some(MEMBERS) {
         return None;
@@ -130,7 +135,9 @@ fn verify_members(
             return None;
         }
     }
-    Some(ids.len())
+    let mut ids: Vec<_> = ids.into_iter().collect();
+    ids.sort_unstable();
+    Some(ids)
 }
 
 fn is_description_list(class: &SavedClass<'_>) -> bool {
@@ -329,7 +336,10 @@ mod tests {
         let graph = super::super::parse(&bytes).unwrap();
         assert_eq!(
             read_active_household(&graph, ACTIVE).unwrap(),
-            SavedHousehold { member_count: 1 }
+            SavedHousehold {
+                record_index: 0,
+                member_ids: vec![71],
+            }
         );
         assert!(read_active_household(
             &graph,

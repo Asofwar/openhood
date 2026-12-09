@@ -1,0 +1,126 @@
+//! Windows x64 marshaling for the original managed save reader.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result as AnyResult};
+use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedHousehold};
+
+use crate::save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE};
+
+type ReadObjects = extern "system" fn(u32, i32, u64, u64, *const u64, i32) -> i32;
+static READ_OBJECTS: OnceLock<ReadObjects> = OnceLock::new();
+const NULL_REFERENCE: i32 = -6;
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocStringLen(source: *const u16, length: u32) -> *mut u16;
+}
+
+/// Registers the managed diagnostic callback for this child process.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_object_reader(callback: Option<ReadObjects>) -> i32 {
+    i32::from(callback.is_some_and(|callback| READ_OBJECTS.set(callback).is_ok()))
+}
+
+pub(super) fn read_objects(
+    stream: &SaveStream,
+    expected: ActiveHousehold,
+    household: &SavedHousehold,
+) -> AnyResult<i32> {
+    let read = READ_OBJECTS
+        .get()
+        .context("managed saved object reader is not registered")?;
+    let record = i32::try_from(household.record_index).context("saved household index")?;
+    let count = i32::try_from(household.member_ids.len()).context("saved household size")?;
+    Ok(read(
+        stream.id(),
+        record,
+        expected.household_id,
+        expected.lot_id,
+        household.member_ids.as_ptr(),
+        count,
+    ))
+}
+
+fn write_value<T>(out: *mut c_void, read: impl FnOnce() -> Result<T, i32>) -> i32 {
+    if out.is_null() {
+        return NULL_REFERENCE;
+    }
+    match read() {
+        Ok(value) => {
+            // The matching P/Invoke declaration supplies a writable out slot of type T.
+            unsafe { out.cast::<T>().write(value) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+pub(super) fn read_int(id: u32, width: i32, out: *mut c_void) -> i32 {
+    if out.is_null() {
+        return NULL_REFERENCE;
+    }
+    unsafe { out.cast::<i32>().write(0) };
+    write_value(out, || {
+        let width = usize::try_from(width).map_err(|_| IO_ERROR)?;
+        let mut bytes = [0; 4];
+        let region = bytes.get_mut(..width).ok_or(IO_ERROR)?;
+        save_stream::read_into(id, region)?;
+        Ok(i32::from_le_bytes(bytes))
+    })
+}
+
+pub(super) fn read_int64(id: u32, out: *mut c_void) -> i32 {
+    write_value(out, || save_stream::read_exact(id).map(i64::from_le_bytes))
+}
+
+pub(super) fn read_float(id: u32, out: *mut c_void) -> i32 {
+    write_value(out, || save_stream::read_exact(id).map(f32::from_le_bytes))
+}
+
+pub(super) fn read_double(id: u32, out: *mut c_void) -> i32 {
+    write_value(out, || save_stream::read_exact(id).map(f64::from_le_bytes))
+}
+
+pub(super) fn read_char(id: u32, out: *mut c_void) -> i32 {
+    write_value(out, || save_stream::read_char_utf8(id))
+}
+
+pub(super) fn read_string(id: u32, out: *mut c_void) -> i32 {
+    if out.is_null() {
+        return NULL_REFERENCE;
+    }
+    // The managed declaration supplies an out BSTR. Initialize it even on failure.
+    let slot = out.cast::<*mut u16>();
+    unsafe { slot.write(std::ptr::null_mut()) };
+    let value = match save_stream::read_utf8(id) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let units = value.encode_utf16().collect::<Vec<_>>();
+    let Ok(length) = u32::try_from(units.len()) else {
+        return OUT_OF_RANGE;
+    };
+    let bstr = unsafe { SysAllocStringLen(units.as_ptr(), length) };
+    if bstr.is_null() {
+        return IO_ERROR;
+    }
+    // Ownership passes to Mono's BSTR marshaler.
+    unsafe { slot.write(bstr) };
+    0
+}
+
+pub(super) fn size(id: u32) -> i32 {
+    save_stream::size(id).unwrap_or_else(std::convert::identity)
+}
+
+pub(super) fn position(id: u32) -> i32 {
+    save_stream::position(id).unwrap_or_else(std::convert::identity)
+}
+
+pub(super) fn seek(id: u32, offset: i32, origin: i32) -> i32 {
+    save_stream::seek(id, offset, origin)
+        .map(|_| 0)
+        .unwrap_or_else(std::convert::identity)
+}

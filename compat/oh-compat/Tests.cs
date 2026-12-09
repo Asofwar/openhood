@@ -13,6 +13,8 @@ internal static class Tests
         OrdersValuesAndKeepsEqualPrioritiesStable();
         MovesOnlyTheLegacyTypeReference();
         InvokesRedirectedMemberReferences();
+        InvokesRedirectedReflection();
+        UsesScalarFieldLookupOnlyInReader();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -20,6 +22,152 @@ internal static class Tests
         Check(AssemblyRewriter.ClearDependencies(), "release dependency metadata");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "register dependency again after clearing");
         AssemblyRewriter.ClearDependencies();
+    }
+
+    private static void InvokesRedirectedReflection()
+    {
+        var shared = CreateReflectionFixture(true);
+        var scriptCore = CreateReflectionFixture(false);
+        Check(AssemblyRewriter.RegisterDependency(shared), "registered SimIFace metadata");
+        var rewritten = AssemblyRewriter.Rewrite(scriptCore);
+        Check(!ReferenceEquals(rewritten, scriptCore), "rewrote reflection internal calls");
+        Check(ReferenceEquals(AssemblyRewriter.Rewrite(rewritten), rewritten), "reflection rewrite is idempotent");
+        AssemblyRewriter.ClearDependencies();
+
+        System.Reflection.Assembly.Load(shared);
+        var reflection = System.Reflection.Assembly.Load(rewritten).GetType("ScriptCore.Reflection");
+        var classify = reflection.GetMethod("Reflection_GetTypeClassification");
+        Check(Equals(classify.Invoke(null, new object[] { typeof(string) }), 1u), "classification forwards type");
+        Check(Equals(classify.Invoke(null, new object[] { typeof(int) }), 0u), "classification uses shared implementation");
+        var assignable = reflection.GetMethod("Reflection_IsTypeAssignableFrom");
+        Check(Equals(assignable.Invoke(null, new object[] { typeof(object), typeof(string) }), true),
+            "assignability forwards arguments");
+        Check(Equals(assignable.Invoke(null, new object[] { typeof(string), typeof(object) }), false),
+            "assignability preserves argument order");
+    }
+
+    private static byte[] CreateReflectionFixture(bool shared)
+    {
+        string assemblyName = shared ? "SimIFace" : "ScriptCore";
+        var version = new Version(1, 0, 0, 0);
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition(assemblyName, version), assemblyName, ModuleKind.Dll))
+        using (var stream = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            if (!shared)
+                module.AssemblyReferences.Add(new AssemblyNameReference("SimIFace", version));
+            var type = new TypeDefinition(shared ? "Sims3.SimIFace" : "ScriptCore",
+                shared ? "ReflectionShared" : "Reflection", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(type);
+
+            foreach (bool classification in new[] { true, false })
+            {
+                var method = new MethodDefinition(classification ? "Reflection_GetTypeClassification"
+                    : "Reflection_IsTypeAssignableFrom", MethodAttributes.Public | MethodAttributes.Static,
+                    classification ? module.TypeSystem.UInt32 : module.TypeSystem.Boolean);
+                type.Methods.Add(method);
+                method.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+                if (!classification)
+                    method.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+                if (!shared)
+                {
+                    method.ImplAttributes = MethodImplAttributes.InternalCall;
+                    continue;
+                }
+                var il = method.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                if (!classification)
+                    il.Emit(OpCodes.Ldarg_1);
+                var target = classification ? typeof(Type).GetMethod("get_IsClass")
+                    : typeof(Type).GetMethod("IsAssignableFrom", new[] { typeof(Type) });
+                il.Emit(OpCodes.Callvirt, module.ImportReference(target));
+                il.Emit(OpCodes.Ret);
+            }
+            fixture.Write(stream);
+            return stream.ToArray();
+        }
+    }
+
+    private static void UsesScalarFieldLookupOnlyInReader()
+    {
+        byte[] rewritten = AssemblyRewriter.Rewrite(CreateScalarFieldFixture());
+        Check(ReferenceEquals(AssemblyRewriter.Rewrite(rewritten), rewritten), "field lookup rewrite is idempotent");
+        using (var stream = new MemoryStream(rewritten))
+        using (var fixture = AssemblyDefinition.ReadAssembly(stream))
+        {
+            var persisted = fixture.MainModule.GetType("ScriptCore.PersistedClass");
+            var writeTarget = (MethodReference)persisted.Methods[1].Body.Instructions[2].Operand;
+            Check(writeTarget.DeclaringType.FullName == "ScriptCore.PersistImports", "writer retains its native lookup");
+        }
+
+        var loaded = System.Reflection.Assembly.Load(rewritten);
+        var fieldType = loaded.GetType("ScriptCore.PersistFastField");
+        var readerType = loaded.GetType("Sims3.SimIFace.FastStreamReader");
+        var persistedType = loaded.GetType("ScriptCore.PersistedClass");
+        var reader = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(readerType);
+        var persistedClass = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(persistedType);
+        var read = persistedType.GetMethod("Read");
+        var offset = fieldType.GetField("mRuntimeFieldHandleOrOffset");
+        var fields = Array.CreateInstance(fieldType, 2);
+        readerType.GetField("Fields").SetValue(reader, fields);
+        read.Invoke(persistedClass, new[] { reader, (object)0 });
+        Check(Equals(offset.GetValue(fields.GetValue(0)), new IntPtr(-1)), "first offset selects scalar read");
+        Check(Equals(offset.GetValue(fields.GetValue(1)), IntPtr.Zero), "other field offsets are untouched");
+
+        readerType.GetField("Fields").SetValue(reader, Array.CreateInstance(fieldType, 0));
+        read.Invoke(persistedClass, new[] { reader, (object)0 });
+    }
+
+    private static byte[] CreateScalarFieldFixture()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(2, 0, 0, 0)), "ScriptCore", ModuleKind.Dll))
+        using (var stream = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var field = new TypeDefinition("ScriptCore", "PersistFastField",
+                TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                module.ImportReference(typeof(ValueType)));
+            field.Fields.Add(new FieldDefinition("mRuntimeFieldHandleOrOffset", FieldAttributes.Public,
+                module.TypeSystem.IntPtr));
+            module.Types.Add(field);
+            var array = new ArrayType(field);
+
+            var reader = new TypeDefinition("Sims3.SimIFace", "FastStreamReader",
+                TypeAttributes.Public, module.TypeSystem.Object);
+            var readerFields = new FieldDefinition("Fields", FieldAttributes.Public, array);
+            reader.Fields.Add(readerFields);
+            module.Types.Add(reader);
+
+            var imports = new TypeDefinition("ScriptCore", "PersistImports",
+                TypeAttributes.Public, module.TypeSystem.Object);
+            var lookup = new MethodDefinition("Serializer_LookupFieldOffsets",
+                MethodAttributes.Public | MethodAttributes.Static, module.TypeSystem.UInt32);
+            lookup.Parameters.Add(new ParameterDefinition(array));
+            lookup.ImplAttributes = MethodImplAttributes.InternalCall;
+            imports.Methods.Add(lookup);
+            module.Types.Add(imports);
+
+            var persisted = new TypeDefinition("ScriptCore", "PersistedClass",
+                TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(persisted);
+            foreach (string name in new[] { "Read", "Write" })
+            {
+                var method = new MethodDefinition(name, MethodAttributes.Public, module.TypeSystem.Void);
+                method.Parameters.Add(new ParameterDefinition(reader));
+                method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
+                persisted.Methods.Add(method);
+                var il = method.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldfld, readerFields);
+                il.Emit(OpCodes.Call, lookup);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+            }
+            fixture.Write(stream);
+            return stream.ToArray();
+        }
     }
 
     private static void OrdersValuesAndKeepsEqualPrioritiesStable()

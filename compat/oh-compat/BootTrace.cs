@@ -1,4 +1,6 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -16,6 +18,13 @@ namespace OpenHood.Compat
         private const int StartupTicks = 8;
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
+        private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static MethodInfo beginLoadObjects;
+        private static Exception savedObjectReadFailure;
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReadSavedObjects(uint streamHandle, int householdRecord,
+            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -36,6 +45,9 @@ namespace OpenHood.Compat
             ExactSpelling = true)]
         [return: MarshalAs(UnmanagedType.I1)]
         private static extern bool ReleaseLoadSaveFileInfo(uint handle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_reader", ExactSpelling = true)]
+        private static extern int EnableSavedObjectReader(IntPtr callback);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
         private static extern int StartProfile();
@@ -94,8 +106,6 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE")))
-                return CheckSelectedSave();
             Construct(scriptCore, "ScriptCore.OnlineFeatures");
             Construct(scriptCore, "ScriptCore.SocialFeatures");
             Construct(scriptCore, "ScriptCore.UIManager");
@@ -112,6 +122,8 @@ namespace OpenHood.Compat
 
             Assembly simInterface = Assembly.Load("SimIFace");
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE")))
+                return CheckSelectedSave(scriptCore);
             bool startupSent = false;
             for (long tick = 0; tick < StartupTicks; ++tick)
             {
@@ -147,8 +159,18 @@ namespace OpenHood.Compat
             return new byte[0];
         }
 
-        private static byte[] CheckSelectedSave()
+        private static byte[] CheckSelectedSave(Assembly scriptCore)
         {
+            Construct(scriptCore, "ScriptCore.StreamHost");
+            Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
+            beginLoadObjects = manager.GetMethod("BeginLoadObjects",
+                BindingFlags.Static | BindingFlags.NonPublic, null,
+                new[] { typeof(uint), typeof(uint) }, null);
+            if (beginLoadObjects == null || beginLoadObjects.ReturnType != typeof(void))
+                throw new MissingMethodException(manager.FullName, "BeginLoadObjects(uint, uint)");
+            if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved object reader.");
+
             Stage("open selected save through LoadSaveManager");
             uint handle = CreateLoadSaveFileInfo("openhood-explicit-slot");
             if (handle == 0)
@@ -158,6 +180,8 @@ namespace OpenHood.Compat
             {
                 if (LoadGame(handle))
                     return new byte[0];
+                if (savedObjectReadFailure != null)
+                    throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 return Encoding.UTF8.GetBytes(
                     "LoadGame did not restore the active family.");
             }
@@ -166,6 +190,76 @@ namespace OpenHood.Compat
                 if (!ReleaseLoadSaveFileInfo(handle))
                     throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
             }
+        }
+
+        private static int ReadObjects(uint streamHandle, int householdRecord, ulong householdId,
+            ulong lotId, IntPtr memberIds, int memberCount)
+        {
+            try
+            {
+                Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
+                // Native object restoration is still unavailable. Zero is an invalid native reader.
+                beginLoadObjects.Invoke(null, new object[] { streamHandle, 0u });
+                VerifyHousehold(householdRecord, householdId, lotId, memberIds, memberCount);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                savedObjectReadFailure = error;
+                return 0;
+            }
+        }
+
+        private static void VerifyHousehold(int record, ulong householdId, ulong lotId,
+            IntPtr memberIds, int memberCount)
+        {
+            var readerField = beginLoadObjects.DeclaringType.GetField("mObjectGroupReader",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (readerField == null)
+                throw new MissingFieldException("ScriptCore.LoadSaveManager", "mObjectGroupReader");
+            object reader = readerField.GetValue(null);
+            if (reader == null)
+                throw new InvalidOperationException("The saved object graph is unavailable.");
+            Type type = reader.GetType();
+            var count = type.GetProperty("Count", typeof(int));
+            var item = type.GetMethod("get_Item", new[] { typeof(int) });
+            if (count == null || item == null || record < 0 || record >= (int)count.GetValue(reader, null))
+                throw new InvalidOperationException("The saved household record is unavailable in the managed reader.");
+
+            object household = item.Invoke(reader, new object[] { record });
+            if (household == null || household.GetType().FullName != "Sims3.Gameplay.CAS.Household"
+                || !Equals(ReadField(household, "mHouseholdId"), householdId)
+                || !Equals(ReadField(household, "mLotId"), lotId))
+                throw new InvalidOperationException("The managed household identity does not match the selected save.");
+
+            object holder = ReadField(household, "mMembers");
+            IList members = ReadField(holder, "mAllSimDescriptions") as IList;
+            if (members == null || members.Count != memberCount)
+                throw new InvalidOperationException("The managed household member count does not match the selected save.");
+            var expected = new HashSet<ulong>();
+            for (int index = 0; index < memberCount; ++index)
+                expected.Add(unchecked((ulong)Marshal.ReadInt64(memberIds, checked(index * sizeof(ulong)))));
+            foreach (object member in members)
+            {
+                object identity = ReadField(member, "mSimDescriptionId");
+                if (!(identity is ulong) || !expected.Remove((ulong)identity)
+                    || !ReferenceEquals(ReadField(member, "mHousehold"), household))
+                    throw new InvalidOperationException("The managed household member links do not match the selected save.");
+            }
+            Stage("verified the saved household and members in the managed object graph");
+        }
+
+        private static object ReadField(object owner, string name)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
+                | BindingFlags.Public | BindingFlags.NonPublic;
+            for (Type type = owner == null ? null : owner.GetType(); type != null; type = type.BaseType)
+            {
+                FieldInfo field = type.GetField(name, flags);
+                if (field != null)
+                    return field.GetValue(owner);
+            }
+            throw new InvalidOperationException("A required managed household field is unavailable: " + name);
         }
 
         private static void WaitForProfile()
