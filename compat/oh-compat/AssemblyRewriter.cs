@@ -1,10 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Sims3.Collections;
+using RuntimeOpCode = System.Reflection.Emit.OpCode;
+using RuntimeOpCodes = System.Reflection.Emit.OpCodes;
+using RuntimeOpCodeType = System.Reflection.Emit.OpCodeType;
+using RuntimeOperandType = System.Reflection.Emit.OperandType;
 
 namespace OpenHood.Compat
 {
@@ -13,6 +18,7 @@ namespace OpenHood.Compat
     {
         private static readonly object sync = new object();
         private static readonly MemoryAssemblyResolver dependencies = new MemoryAssemblyResolver();
+        private static readonly Dictionary<ushort, RuntimeOpCode> cil = GetCilOpcodes();
 
         internal static T WithDependencies<T>(Func<MemoryAssemblyResolver, T> action)
         {
@@ -64,7 +70,8 @@ namespace OpenHood.Compat
 
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
-                if (redirect == null && !reflectionRedirected && !fieldLookupRedirected)
+                bool checksumRedirected = RedirectSavedMethodChecksum(module);
+                if (redirect == null && !reflectionRedirected && !fieldLookupRedirected && !checksumRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -183,6 +190,184 @@ namespace OpenHood.Compat
                 fields.SetValue(first, 0);
             }
             return 0;
+        }
+
+        private static bool RedirectSavedMethodChecksum(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            var tasks = module.GetType("ScriptCore.TaskStateCollection");
+            var control = module.GetType("ScriptCore.TaskControl");
+            if (tasks == null || control == null)
+                return false;
+            bool changed = false;
+            foreach (var read in tasks.Methods.Where(method => method.HasBody && method.Name == "Read"
+                && !method.IsStatic && method.ReturnType.MetadataType == MetadataType.Void
+                && method.Parameters.Count == 2
+                && method.Parameters[0].ParameterType.FullName == "Sims3.SimIFace.FastStreamReader"
+                && method.Parameters[1].ParameterType.FullName == "Sims3.SimIFace.IPersistReader"))
+            {
+                foreach (var instruction in read.Body.Instructions)
+                {
+                    var target = instruction.Operand as MethodDefinition;
+                    if (instruction.OpCode != OpCodes.Call || target == null || target.DeclaringType != control
+                        || target.Name != "GetMethodChecksum" || !target.IsStatic
+                        || target.ReturnType.MetadataType != MetadataType.Boolean || target.Parameters.Count != 2
+                        || target.Parameters[0].ParameterType.FullName != "System.RuntimeMethodHandle"
+                        || target.Parameters[1].ParameterType.FullName != "System.UInt32&")
+                        continue;
+
+                    var checksumAddress = instruction.Previous;
+                    var handleLoad = checksumAddress == null ? null : checksumAddress.Previous;
+                    var entryAddress = handleLoad == null ? null : handleLoad.Previous;
+                    var handleStore = entryAddress == null ? null : entryAddress.Previous;
+                    var handleGetter = handleStore == null ? null : handleStore.Previous;
+                    var methodLoad = handleGetter == null ? null : handleGetter.Previous;
+                    var field = handleLoad == null ? null : handleLoad.Operand as FieldReference;
+                    var stored = handleStore == null ? null : handleStore.Operand as FieldReference;
+                    var getter = handleGetter == null ? null : handleGetter.Operand as MethodReference;
+                    var method = methodLoad == null ? null : methodLoad.Operand as VariableDefinition;
+                    if (!IsLocalAddress(checksumAddress, "System.UInt32")
+                        || field == null || handleLoad.OpCode != OpCodes.Ldfld
+                        || field.FieldType.FullName != "System.RuntimeMethodHandle"
+                        || !IsLocalAddress(entryAddress, field.DeclaringType.FullName)
+                        || stored == null || handleStore.OpCode != OpCodes.Stfld || stored.FullName != field.FullName
+                        || getter == null || handleGetter.OpCode != OpCodes.Callvirt || getter.Parameters.Count != 0
+                        || getter.FullName != "System.RuntimeMethodHandle System.Reflection.MethodBase::get_MethodHandle()"
+                        || method == null || method.VariableType.FullName != "System.Reflection.MethodInfo"
+                        || (methodLoad.OpCode != OpCodes.Ldloc && methodLoad.OpCode != OpCodes.Ldloc_S))
+                        continue;
+
+                    var helper = typeof(AssemblyRewriter).GetMethod("TryGetSavedMethodChecksum");
+                    // Leave initialization of the stock MethodEntry intact for later stack restoration.
+                    entryAddress.OpCode = OpCodes.Ldloc;
+                    entryAddress.Operand = method;
+                    handleLoad.OpCode = OpCodes.Nop;
+                    handleLoad.Operand = null;
+                    instruction.Operand = module.ImportReference(helper);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        private static bool IsLocalAddress(Instruction instruction, string type)
+        {
+            var variable = instruction == null ? null : instruction.Operand as VariableDefinition;
+            return variable != null && variable.VariableType.FullName == type
+                && (instruction.OpCode == OpCodes.Ldloca || instruction.OpCode == OpCodes.Ldloca_S);
+        }
+
+        /// <summary>Computes the legacy checksum for supported managed method bodies.</summary>
+        public static bool TryGetSavedMethodChecksum(System.Reflection.MethodBase method, out uint checksum)
+        {
+            checksum = 0;
+            try
+            {
+                if (method == null)
+                    return false;
+                var body = method.GetMethodBody();
+                return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (BadImageFormatException) { return false; }
+        }
+
+        private static Dictionary<ushort, RuntimeOpCode> GetCilOpcodes()
+        {
+            var codes = new Dictionary<ushort, RuntimeOpCode>();
+            foreach (var field in typeof(RuntimeOpCodes).GetFields(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+            {
+                if (field.FieldType != typeof(RuntimeOpCode))
+                    continue;
+                var opcode = (RuntimeOpCode)field.GetValue(null);
+                if (opcode.OpCodeType != RuntimeOpCodeType.Nternal)
+                    codes[unchecked((ushort)opcode.Value)] = opcode;
+            }
+            return codes;
+        }
+
+        private static bool TryChecksumCil(byte[] il, out uint checksum)
+        {
+            checksum = 0;
+            if (il == null || il.Length == 0)
+                return false;
+
+            uint hash = 0x050c5d1e;
+            for (int offset = 0; offset < il.Length;)
+            {
+                int start = offset;
+                ushort key = il[offset++];
+                if (key == 0xf0)
+                    return false;
+                if (key == 0xfe)
+                {
+                    if (offset == il.Length)
+                        return false;
+                    key = (ushort)(0xfe00 | il[offset++]);
+                }
+                RuntimeOpCode opcode;
+                if (!cil.TryGetValue(key, out opcode))
+                    return false;
+                bool metadataToken;
+                int operandSize = CilOperandSize(opcode.OperandType, il, offset, out metadataToken);
+                if (operandSize < 0 || operandSize > il.Length - offset
+                    || (opcode.OpCodeType == RuntimeOpCodeType.Prefix && operandSize == il.Length - offset))
+                    return false;
+
+                // A final isolated opcode is validated but omitted by the legacy checksum.
+                if (il.Length - start > 1)
+                {
+                    int hashEnd = metadataToken ? offset : offset + operandSize;
+                    for (int at = start; at < hashEnd; ++at)
+                        hash = unchecked(hash * 0x01000193u) ^ il[at];
+                }
+                offset += operandSize;
+            }
+            checksum = hash;
+            return true;
+        }
+
+        private static int CilOperandSize(RuntimeOperandType type, byte[] il, int offset, out bool metadataToken)
+        {
+            metadataToken = false;
+            switch (type)
+            {
+                case RuntimeOperandType.InlineNone:
+                    return 0;
+                case RuntimeOperandType.ShortInlineBrTarget:
+                case RuntimeOperandType.ShortInlineI:
+                case RuntimeOperandType.ShortInlineVar:
+                    return 1;
+                case RuntimeOperandType.InlineVar:
+                    return 2;
+                case RuntimeOperandType.InlineField:
+                case RuntimeOperandType.InlineMethod:
+                case RuntimeOperandType.InlineSig:
+                case RuntimeOperandType.InlineString:
+                case RuntimeOperandType.InlineTok:
+                case RuntimeOperandType.InlineType:
+                    metadataToken = true;
+                    return 4;
+                case RuntimeOperandType.InlineBrTarget:
+                case RuntimeOperandType.InlineI:
+                case RuntimeOperandType.ShortInlineR:
+                    return 4;
+                case RuntimeOperandType.InlineI8:
+                case RuntimeOperandType.InlineR:
+                    return 8;
+                case RuntimeOperandType.InlineSwitch:
+                    int remaining = il.Length - offset;
+                    if (remaining < 4)
+                        return -1;
+                    int count = il[offset] | il[offset + 1] << 8 | il[offset + 2] << 16 | il[offset + 3] << 24;
+                    return count < 0 || count > (remaining - 4) / 4 ? -1 : 4 + 4 * count;
+                default:
+                    return -1;
+            }
         }
 
         /// <summary>Verifies and counts redirected type and member tokens in an already loaded image.</summary>

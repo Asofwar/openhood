@@ -15,6 +15,8 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
+        ChecksumsNormalizedCil();
+        UsesChecksumOnlyInSavedTaskReader();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -22,6 +24,115 @@ internal static class Tests
         Check(AssemblyRewriter.ClearDependencies(), "release dependency metadata");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "register dependency again after clearing");
         AssemblyRewriter.ClearDependencies();
+    }
+
+    private static void ChecksumsNormalizedCil()
+    {
+        var checksum = typeof(AssemblyRewriter).GetMethod("TryChecksumCil",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        CheckChecksum(checksum, new byte[] { 0x72, 1, 2, 3, 4, 0x26, 0x2a }, 0x32ae937e);
+        CheckChecksum(checksum, new byte[] { 0x72, 9, 8, 7, 6, 0x26, 0x2a }, 0x32ae937e);
+        CheckChecksum(checksum, new byte[] { 0x20, 0x78, 0x56, 0x34, 0x12, 0x26, 0x2a }, 0xc5b8f2f8);
+        CheckChecksum(checksum, new byte[] { 0xfe, 0x01, 0x2a }, 0xaeaf568d);
+        CheckChecksum(checksum, new byte[] { 0x45, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x2a },
+            0x91798e5a);
+        CheckChecksum(checksum, new byte[] { 0x2a }, 0x050c5d1e);
+        foreach (var invalid in new[]
+        {
+            new byte[] { 0xf0, 0x2a },
+            new byte[] { 0xff, 0x2a },
+            new byte[] { 0xfe },
+            new byte[] { 0x72, 1, 0x2a },
+            new byte[] { 0x45, 0xff, 0xff, 0xff, 0x7f, 0x2a }
+        })
+        {
+            object[] args = { invalid, 1u };
+            Check(!(bool)checksum.Invoke(null, args) && Equals(args[1], 0u), "malformed method is rejected");
+        }
+    }
+
+    private static void CheckChecksum(System.Reflection.MethodInfo method, byte[] il, uint expected)
+    {
+        object[] args = { il, 0u };
+        Check((bool)method.Invoke(null, args) && Equals(args[1], expected), "legacy checksum matches");
+    }
+
+    private static void UsesChecksumOnlyInSavedTaskReader()
+    {
+        var version = new Version(1, 0, 0, 0);
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", version), "ScriptCore", ModuleKind.Dll))
+        using (var stream = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var control = new TypeDefinition("ScriptCore", "TaskControl", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(control);
+            var original = new MethodDefinition("GetMethodChecksum", MethodAttributes.Public | MethodAttributes.Static,
+                module.TypeSystem.Boolean);
+            var handle = module.ImportReference(typeof(RuntimeMethodHandle));
+            original.Parameters.Add(new ParameterDefinition(handle));
+            original.Parameters.Add(new ParameterDefinition(new ByReferenceType(module.TypeSystem.UInt32)));
+            control.Methods.Add(original);
+            original.Body.GetILProcessor().Emit(OpCodes.Ldc_I4_0);
+            original.Body.GetILProcessor().Emit(OpCodes.Ret);
+
+            var tasks = new TypeDefinition("ScriptCore", "TaskStateCollection", TypeAttributes.Public,
+                module.TypeSystem.Object);
+            module.Types.Add(tasks);
+            var entry = new TypeDefinition("", "MethodEntry", TypeAttributes.NestedPrivate | TypeAttributes.Sealed,
+                module.ImportReference(typeof(ValueType)));
+            tasks.NestedTypes.Add(entry);
+            var entryHandle = new FieldDefinition("handle", FieldAttributes.Public, handle);
+            entry.Fields.Add(entryHandle);
+            var reader = new TypeReference("Sims3.SimIFace", "FastStreamReader", module, module.TypeSystem.CoreLibrary);
+            var persist = new TypeReference("Sims3.SimIFace", "IPersistReader", module, module.TypeSystem.CoreLibrary);
+            var methodHandle = module.ImportReference(typeof(System.Reflection.MethodBase)
+                .GetProperty("MethodHandle").GetGetMethod());
+            foreach (string name in new[] { "Read", "Write" })
+            {
+                var method = new MethodDefinition(name, MethodAttributes.Public, module.TypeSystem.Void);
+                method.Parameters.Add(new ParameterDefinition(reader));
+                method.Parameters.Add(new ParameterDefinition(persist));
+                method.Body.InitLocals = true;
+                var localEntry = new VariableDefinition(entry);
+                var localMethod = new VariableDefinition(module.ImportReference(typeof(System.Reflection.MethodInfo)));
+                var localChecksum = new VariableDefinition(module.TypeSystem.UInt32);
+                method.Body.Variables.Add(localEntry);
+                method.Body.Variables.Add(localMethod);
+                method.Body.Variables.Add(localChecksum);
+                var il = method.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldloca_S, localEntry);
+                il.Emit(OpCodes.Ldloc_S, localMethod);
+                il.Emit(OpCodes.Callvirt, methodHandle);
+                il.Emit(OpCodes.Stfld, entryHandle);
+                il.Emit(OpCodes.Ldloca_S, localEntry);
+                il.Emit(OpCodes.Ldfld, entryHandle);
+                il.Emit(OpCodes.Ldloca_S, localChecksum);
+                il.Emit(OpCodes.Call, original);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+                tasks.Methods.Add(method);
+            }
+            fixture.Write(stream);
+            var input = stream.ToArray();
+            var rewritten = AssemblyRewriter.Rewrite(input);
+            Check(!ReferenceEquals(input, rewritten), "rewrote saved checksum call");
+            Check(ReferenceEquals(rewritten, AssemblyRewriter.Rewrite(rewritten)), "checksum rewrite is idempotent");
+            using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten, false)))
+            {
+                foreach (var method in assembly.MainModule.GetType("ScriptCore.TaskStateCollection").Methods)
+                {
+                    bool isSavedReader = method.Name == "Read";
+                    var call = method.Body.Instructions[7];
+                    var target = (MethodReference)call.Operand;
+                    Check(target.Name == (isSavedReader ? "TryGetSavedMethodChecksum" : "GetMethodChecksum"),
+                        "checksum call site is scoped");
+                    Check(method.Body.Instructions[3].OpCode == OpCodes.Stfld, "retains initialized method handle");
+                    Check(method.Body.Instructions[5].OpCode == (isSavedReader ? OpCodes.Nop : OpCodes.Ldfld),
+                        "uses concrete MethodInfo for the saved call");
+                }
+            }
+        }
     }
 
     private static void InvokesRedirectedReflection()

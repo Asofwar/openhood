@@ -256,6 +256,21 @@ fn native_forwarder(
                 &[Scalar("u32"), Scalar("i32")],
                 "crate::saved_native_reader::load_object(_arg0, _arg1)",
             ),
+            ("ScriptCore.Simulator", "Simulator_GetTaskImpl") => (
+                Pointer,
+                &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::get_task(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Objects", "Objects_IsValid") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "crate::saved_native_reader::object_is_valid(_arg0)",
+            ),
+            ("ScriptCore.ScriptProxy", "ScriptProxy_GetResourceKeyImpl") => (
+                AbiKind::Aggregate(16),
+                &[Scalar("u64")],
+                "NativeAggregate16(crate::saved_native_reader::object_resource_key(_arg0))",
+            ),
             ("ScriptCore.StreamHost", "StreamHost_ReadInt") => (
                 Scalar("i32"),
                 &[Scalar("u32"), Scalar("i32"), Pointer],

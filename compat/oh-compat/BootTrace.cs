@@ -19,13 +19,30 @@ namespace OpenHood.Compat
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static MethodInfo beginLoadObjects;
+        private static MethodInfo endLoadObjects;
         private static Exception savedObjectReadFailure;
+        private static SavedProxyScope postLoadProxyScope;
+
+        private sealed class SavedProxyScope
+        {
+            internal readonly Dictionary<ulong, object> Proxies;
+            internal Exception LookupFailure;
+
+            internal SavedProxyScope(Dictionary<ulong, object> proxies)
+            {
+                Proxies = proxies;
+            }
+        }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
             ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
             IntPtr scriptBindings, int bindingCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -49,6 +66,12 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_reader", ExactSpelling = true)]
         private static extern int EnableSavedObjectReader(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_proxy_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedProxyLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
+        private static extern int CanPostLoad(uint nativeReaderHandle);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
         private static extern int StartProfile();
@@ -172,6 +195,12 @@ namespace OpenHood.Compat
                 new[] { typeof(uint), typeof(uint) }, null);
             if (beginLoadObjects == null || beginLoadObjects.ReturnType != typeof(void))
                 throw new MissingMethodException(manager.FullName, "BeginLoadObjects(uint, uint)");
+            endLoadObjects = manager.GetMethod("EndLoadObjects",
+                BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+            if (endLoadObjects == null || endLoadObjects.ReturnType != typeof(void))
+                throw new MissingMethodException(manager.FullName, "EndLoadObjects()");
+            if (EnableSavedProxyLookup(Marshal.GetFunctionPointerForDelegate(savedProxyLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved proxy lookup.");
             if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
 
@@ -201,18 +230,25 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (nativeReaderHandle != 0)
+                {
+                    Invoke(Assembly.Load("SimIFace"), "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
+                }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
                 beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
                 MethodInfo item;
                 int count;
                 object reader = GetSavedObjectReader(out item, out count);
                 VerifyHousehold(reader, item, count, householdRecord, householdId, lotId, memberIds, memberCount);
+                ReportSavedTaskState();
                 if (nativeReaderHandle != 0)
                 {
                     Stage("bind staged script proxies to the saved managed graph");
-                    object[] proxies = BindSavedProxies(reader, item, count, scriptBindings, bindingCount);
-                    Stage("bound staged script proxies (" + proxies.Length + ")");
-                    GC.KeepAlive(proxies);
+                    Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings, bindingCount);
+                    Stage("bound staged script proxies (" + proxies.Count + ")");
+                    RunSavedObjectsPostLoad(proxies, nativeReaderHandle);
+                    return 2;
                 }
                 return 1;
             }
@@ -220,6 +256,110 @@ namespace OpenHood.Compat
             {
                 savedObjectReadFailure = error;
                 return 0;
+            }
+        }
+
+        private static void ReportSavedTaskState()
+        {
+            var manager = beginLoadObjects.DeclaringType;
+            const BindingFlags statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            var taskStateField = manager.GetField("sTaskStates", statics);
+            if (taskStateField == null)
+                throw new MissingFieldException(manager.FullName, "sTaskStates");
+            object tasks = taskStateField.GetValue(null);
+            if (tasks == null)
+                return;
+            var methods = ReadField(tasks, "mMethodList") as IList;
+            var contexts = ReadField(tasks, "mSavedTaskContexts") as Array;
+            var invalidField = tasks.GetType().GetField("InvalidSavedTaskContext", statics);
+            if (methods == null || contexts == null || invalidField == null)
+                throw new InvalidOperationException("The saved task-state tables cannot be inspected.");
+            object invalid = invalidField.GetValue(null);
+            int validMethods = 0;
+            foreach (object method in methods)
+            {
+                var handle = (RuntimeMethodHandle)ReadField(method, "handle");
+                if (handle.Value != IntPtr.Zero)
+                    ++validMethods;
+            }
+            int retained = 0;
+            int rejected = 0;
+            foreach (object context in contexts)
+            {
+                if (context == null)
+                    continue;
+                if (ReferenceEquals(context, invalid))
+                    ++rejected;
+                else
+                    ++retained;
+            }
+            Stage("read saved task contexts (" + validMethods + " validated methods, "
+                + retained + " retained contexts, " + rejected + " rejected contexts)");
+        }
+
+        private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies, uint nativeReaderHandle)
+        {
+            var scope = new SavedProxyScope(proxies);
+            if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
+                throw new InvalidOperationException("A saved proxy lookup is already in scope.");
+            try
+            {
+                VerifySavedProxyLookup(proxies);
+                Stage("verified original pre-initialization proxy lookup");
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("The staged native world is incomplete for post-load.");
+                Stage("finish saved script objects through LoadSaveManager.EndLoadObjects");
+                endLoadObjects.Invoke(null, null);
+                Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
+                Exception lookupFailure = Volatile.Read(ref scope.LookupFailure);
+                if (lookupFailure != null)
+                    throw new InvalidOperationException("Unable to marshal a staged script proxy.", lookupFailure);
+                ManagedTaskBridge.CheckFailures();
+                ResourceBridge.CheckFailures();
+                Stage("completed managed post-load callbacks");
+            }
+            finally
+            {
+                Volatile.Write(ref postLoadProxyScope, null);
+            }
+        }
+
+        private static void VerifySavedProxyLookup(Dictionary<ulong, object> proxies)
+        {
+            Assembly scriptCore = endLoadObjects.DeclaringType.Assembly;
+            var simulator = scriptCore.GetType("ScriptCore.Simulator", true);
+            var getTask = simulator.GetMethod("Simulator_GetTaskImpl",
+                BindingFlags.Static | BindingFlags.NonPublic, null,
+                new[] { typeof(ulong), typeof(bool) }, null);
+            if (getTask == null)
+                throw new MissingMethodException(simulator.FullName, "Simulator_GetTaskImpl");
+            foreach (var entry in proxies)
+            {
+                if (!ReferenceEquals(entry.Value, getTask.Invoke(null, new object[] { entry.Key, true }))
+                    || getTask.Invoke(null, new object[] { entry.Key, false }) != null)
+                    throw new InvalidOperationException("The staged proxy lookup did not preserve identity and visibility.");
+                return;
+            }
+            throw new InvalidOperationException("No script proxies were bound for the saved world.");
+        }
+
+        private static IntPtr FindSavedProxy(ulong guid, int preInit)
+        {
+            if (preInit == 0)
+                return IntPtr.Zero;
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return IntPtr.Zero;
+            try
+            {
+                object proxy;
+                return scope.Proxies.TryGetValue(guid, out proxy)
+                    ? OpaqueReferenceMarshaler.TransferResult(proxy) : IntPtr.Zero;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return IntPtr.Zero;
             }
         }
 
@@ -270,7 +410,7 @@ namespace OpenHood.Compat
             Stage("verified the saved household and members in the managed object graph");
         }
 
-        private static object[] BindSavedProxies(object reader, MethodInfo item, int count,
+        private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
             IntPtr scriptBindings, int bindingCount)
         {
             const int bindingSize = sizeof(ulong) * 2;
@@ -292,13 +432,13 @@ namespace OpenHood.Compat
             if (guidConstructor == null || bind == null || bind.ReturnType != typeof(bool))
                 throw new MissingMethodException(manager.FullName, "BindLoadedObject(ScriptProxy, uint)");
 
-            var proxies = new object[bindingCount];
-            for (int index = 0; index < proxies.Length; ++index)
+            var proxies = new Dictionary<ulong, object>(bindingCount);
+            for (int index = 0; index < bindingCount; ++index)
             {
                 int offset = index * bindingSize;
                 ulong guid = unchecked((ulong)Marshal.ReadInt64(scriptBindings, offset));
                 ulong record = unchecked((ulong)Marshal.ReadInt64(scriptBindings, offset + sizeof(ulong)));
-                if (guid == 0 || record >= (ulong)count)
+                if (guid == 0 || record >= (ulong)count || proxies.ContainsKey(guid))
                     throw new InvalidOperationException("An invalid script reference occurred after " + index + " bindings.");
                 try
                 {
@@ -310,7 +450,7 @@ namespace OpenHood.Compat
                     if (!(bool)bind.Invoke(null, new object[] { proxy, (uint)record })
                         || !Equals(objectId.GetValue(proxy, null), identity))
                         throw new InvalidOperationException("Stock script binding failed after " + index + " bindings.");
-                    proxies[index] = proxy;
+                    proxies.Add(guid, proxy);
                 }
                 catch (TargetInvocationException)
                 {

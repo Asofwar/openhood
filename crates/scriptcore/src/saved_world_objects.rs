@@ -1,7 +1,7 @@
 //! Exact placement and script links from a selected saved world.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{IndexEntry, Package, Tgi};
@@ -20,7 +20,6 @@ const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 pub(crate) struct SavedWorldObjects {
     pub(crate) groups: Vec<SavedWorldGroup>,
     pub(crate) objects: Vec<SavedWorldObject>,
-    by_ordinal: BTreeMap<u32, u64>,
 }
 
 #[derive(Debug)]
@@ -43,16 +42,17 @@ pub(crate) struct SavedWorldObject {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SavedScriptLink {
-    pub(crate) native_ordinal: u32,
+    pub(crate) task_stack_index: i32,
     pub(crate) managed_record: u32,
 }
 
 impl SavedWorldObjects {
-    /// Lists serialized ordinals and saved GUIDs before runtime allocation.
-    pub(crate) fn ordinals(&self) -> impl ExactSizeIterator<Item = (u32, u64)> + '_ {
-        self.by_ordinal
-            .iter()
-            .map(|(&ordinal, &guid)| (ordinal, guid))
+    pub(crate) fn script_bindings(&self) -> impl Iterator<Item = (u64, i32)> + '_ {
+        self.objects.iter().filter_map(|object| {
+            object
+                .script
+                .map(|script| (object.guid, script.task_stack_index))
+        })
     }
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     let mut group_ids = HashSet::new();
     let mut objects = Vec::new();
     let mut guids = HashSet::new();
-    let mut by_ordinal = BTreeMap::new();
+    let mut task_stack_slots = HashSet::new();
     let mut managed_records = HashSet::new();
     for index in 0..graph.record_count() {
         let Some((class, body)) = graph.typed_record(index) else {
@@ -119,10 +119,9 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
                         ensure!(guids.insert(object.guid), "duplicate saved object GUID");
                         if let Some(script) = object.script {
                             ensure!(
-                                by_ordinal
-                                    .insert(script.native_ordinal, object.guid)
-                                    .is_none(),
-                                "duplicate saved native object ordinal"
+                                script.task_stack_index < 0
+                                    || task_stack_slots.insert(script.task_stack_index),
+                                "duplicate saved task-stack slot"
                             );
                             ensure!(
                                 managed_records.insert(script.managed_record),
@@ -163,11 +162,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         }),
         "saved placements have a dangling parent object"
     );
-    Ok(SavedWorldObjects {
-        groups,
-        objects,
-        by_ordinal,
-    })
+    Ok(SavedWorldObjects { groups, objects })
 }
 
 fn group_id(graph: &SavedObjects<'_>, classes: &[SavedClass<'_>], body: &[u8]) -> Result<u64> {
@@ -214,8 +209,8 @@ fn join_placement(
     );
     let script = if let Some(script) = placement.script {
         ensure!(
-            i32::try_from(script.native_ordinal).is_ok(),
-            "saved native object ordinal is out of range"
+            script.task_stack_index >= -1,
+            "saved task-stack slot is out of range"
         );
         let (class, _) = graph
             .typed_record(script.managed_record as usize)
@@ -225,7 +220,7 @@ fn join_placement(
             "saved managed record type does not match its native script"
         );
         Some(SavedScriptLink {
-            native_ordinal: script.native_ordinal,
+            task_stack_index: script.task_stack_index,
             managed_record: script.managed_record,
         })
     } else {
@@ -372,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_the_native_ordinal_to_the_saved_object() -> Result<()> {
+    fn resolves_the_task_stack_slot_to_the_saved_object() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
         let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP)?, &graph)?;
@@ -381,7 +376,7 @@ mod tests {
         assert_eq!(result.groups[0].origin, ORIGIN);
         assert_eq!(result.groups[0].heading, HEADING);
         assert_eq!(result.objects.len(), 1);
-        assert_eq!(result.ordinals().collect::<Vec<_>>(), [(0, OBJECT)]);
+        assert_eq!(result.script_bindings().collect::<Vec<_>>(), [(OBJECT, 0)]);
         let object = &result.objects[0];
         assert_eq!(object.guid, OBJECT);
         assert_eq!(object.group_id, GROUP);
@@ -392,7 +387,7 @@ mod tests {
         assert_eq!(
             object.script,
             Some(SavedScriptLink {
-                native_ordinal: 0,
+                task_stack_index: 0,
                 managed_record: 2,
             })
         );
@@ -400,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mismatched_managed_types_and_duplicate_ordinals() -> Result<()> {
+    fn rejects_mismatched_managed_types_and_duplicate_stack_slots() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
         for (class, guids, key_group, expected) in [
@@ -414,7 +409,7 @@ mod tests {
                 CLASS,
                 &[OBJECT, OBJECT + 1],
                 LOT_KEYS_GROUP,
-                "duplicate saved native object ordinal",
+                "duplicate saved task-stack slot",
             ),
             (CLASS, &[OBJECT], 0, "missing exact resource key"),
         ] {

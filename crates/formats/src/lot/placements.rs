@@ -82,8 +82,8 @@ pub struct PlacementScript<'a> {
     pub flag: u8,
     /// Zero-based managed object record in OBJS.
     pub managed_record: u32,
-    /// Native ordinal used by the saved object loader.
-    pub native_ordinal: u32,
+    /// Saved task-stack slot, or -1 when the object has no slot.
+    pub task_stack_index: i32,
 }
 
 /// Decoded data and original bytes of one placement record.
@@ -361,7 +361,7 @@ fn read_script<'a>(reader: &mut Reader<'a>) -> Result<Option<PlacementScript<'a>
         class_name,
         flag,
         managed_record: reader.word()?,
-        native_ordinal: reader.word()?,
+        task_stack_index: i32::from_le_bytes(reader.array()?),
     }))
 }
 
@@ -533,7 +533,7 @@ mod tests {
                 class_name: "Fixture.SimpleObject",
                 flag: 1,
                 managed_record: 14,
-                native_ordinal: 9,
+                task_stack_index: 9,
             })
         );
         assert_eq!(found[1].prefix.id, id + 1);

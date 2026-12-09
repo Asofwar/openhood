@@ -154,22 +154,19 @@ fn read_saved_objects(id: u32) -> Result<()> {
             household,
             &saved_household,
         )?;
-        ensure!(status == 1, "managed saved object reader stopped");
-        let reader =
-            native_reader.context("managed household verified without its native world")?;
-        let reads = reader.counts()?;
+        let reader = native_reader.context("selected save has no staged native reader")?;
+        let unresolved = reader.unresolved_count()?;
         ensure!(
-            reads.missing == 0,
-            "saved native objects unresolved during managed load ({} of {})",
-            reads.missing,
-            reads.missing.saturating_add(reads.resolved),
+            unresolved == 0,
+            "unresolved native payload references during managed load ({unresolved})",
         );
+        ensure!(status == 2, "managed object post-load did not finish");
         let _ = writeln!(
             io::stdout().lock(),
-            "BOOT_STAGE\tStaged {} world entities, resolved {} native requests and bound {} script proxies",
-            reader.object_count(), reads.resolved, reader.bindings().len()
+            "BOOT_STAGE\tCompleted saved object post-load with {} staged entities and {} script proxies",
+            reader.object_count(), reader.bindings().len()
         );
-        anyhow::bail!("saved world requires post-load activation")
+        anyhow::bail!("saved world requires task restoration and scene activation")
     })
 }
 
@@ -208,13 +205,13 @@ fn stage_native_world(saved: SavedWorldObjects) -> Result<SavedNativeReader> {
         })
         .collect::<Result<Vec<_>>>()?;
     let world = NativeObjects::from_saved(objects)?;
-    let handles = SavedNativeReader::mount(world, saved.ordinals())?;
+    let handles = SavedNativeReader::mount(world, saved.script_bindings().map(|(guid, _)| guid))?;
     let _ = writeln!(
         io::stdout().lock(),
-        "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} native ordinals)",
+        "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",
         groups.len(),
         saved.objects.len(),
-        saved.ordinals().len()
+        handles.bindings().len()
     );
     Ok(handles)
 }

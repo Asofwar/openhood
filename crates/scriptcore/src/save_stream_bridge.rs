@@ -8,7 +8,7 @@ use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedH
 
 use crate::{
     save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE},
-    saved_native_reader::SavedNativeReader,
+    saved_native_reader::{self, ProxyLookup, SavedNativeReader},
 };
 
 type ReadObjects =
@@ -25,6 +25,18 @@ extern "system" {
 #[no_mangle]
 pub extern "system" fn oh_save_enable_object_reader(callback: Option<ReadObjects>) -> i32 {
     i32::from(callback.is_some_and(|callback| READ_OBJECTS.set(callback).is_ok()))
+}
+
+/// Registers the managed callback that issues staged proxy transfer tokens.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {
+    saved_native_reader::register_proxy_lookup(callback)
+}
+
+/// Checks that the current native reader resolved all requested objects.
+#[no_mangle]
+pub extern "system" fn oh_save_can_post_load(handle: u32) -> i32 {
+    i32::from(saved_native_reader::can_post_load(handle))
 }
 
 pub(super) fn read_objects(
