@@ -52,7 +52,14 @@ pub(crate) fn run() -> Result<()> {
     );
 
     stage("load installed assemblies into Mono")?;
-    let mut host = ScriptHost::new()?;
+    let profile_path = std::env::var_os("OPENHOOD_BOOT_MONO_PROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let mut host = if profile_path.is_some() {
+        ScriptHost::new_profiled()?
+    } else {
+        ScriptHost::new()?
+    };
     for module in [
         "Sims3Common",
         "Sims3Common.dll",
@@ -71,8 +78,19 @@ pub(crate) fn run() -> Result<()> {
     );
 
     stage("enter managed boot")?;
-    let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[])?;
-    let ManagedValue::Bytes(result) = result else {
+    if profile_path.is_some() {
+        host.start_profile()?;
+    }
+    let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[]);
+    if let Some(path) = profile_path {
+        let directory = path.parent().context("locate the Mono profile directory")?;
+        let mut profile = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut profile, &host.finish_profile()?)?;
+        profile
+            .persist_noclobber(&path)
+            .with_context(|| format!("publish {}", path.display()))?;
+    }
+    let ManagedValue::Bytes(result) = result? else {
         anyhow::bail!("expected the managed boot result as UTF-8 bytes");
     };
     if !result.is_empty() {

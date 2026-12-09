@@ -23,6 +23,7 @@ pub(crate) fn run(
     timeout: Duration,
     world: Option<&Path>,
     profile: bool,
+    mono_profile: bool,
 ) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
     let directory = if let Some(path) = output {
@@ -62,6 +63,12 @@ pub(crate) fn run(
         command.env("OPENHOOD_BOOT_PROFILE", "1");
     } else {
         command.env_remove("OPENHOOD_BOOT_PROFILE");
+    }
+    let mono_profile_path = directory.join("mono-profile.json");
+    if mono_profile {
+        command.env("OPENHOOD_BOOT_MONO_PROFILE", &mono_profile_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_MONO_PROFILE");
     }
     #[cfg(windows)]
     {
@@ -112,7 +119,16 @@ pub(crate) fn run(
     println!("{outcome}.");
     println!("Report: {}", report_path.display());
     println!("Native trace: {}", trace_path.display());
-    summary
+    summary?;
+    if mono_profile {
+        ensure!(
+            mono_profile_path.is_file(),
+            "Mono profile was not written. See {}",
+            report_path.display()
+        );
+        println!("Mono profile: {}", mono_profile_path.display());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

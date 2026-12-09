@@ -57,6 +57,26 @@ fn script_boot_reports_configuration_failure_without_opening_the_game() -> anyho
 }
 
 #[test]
+fn requested_mono_profile_fails_when_the_child_writes_no_snapshot() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args([
+            "--script-boot-trace",
+            "--script-boot-mono-profile",
+            "--script-boot-output",
+        ])
+        .arg(&directory)
+        .env_remove("OPENHOOD_GAME_DIR")
+        .output()?;
+    assert!(!output.status.success());
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("set OPENHOOD_GAME_DIR"));
+    assert!(!directory.join("mono-profile.json").exists());
+    Ok(())
+}
+
+#[test]
 fn script_boot_rejects_a_save_path_as_a_world_selection() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("boot");
@@ -142,5 +162,59 @@ fn installed_boot_indexes_the_world_requested_by_original_scripts() -> anyhow::R
         })
         .expect("expected the original code to request world loading");
     assert_eq!(transition.arguments, [serde_json::Value::from(world)]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Steam installation, Mono, oh-compat and generated Rust stubs"]
+fn installed_boot_exports_mono_profile() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args([
+            "--script-boot-trace",
+            "--script-boot-mono-profile",
+            "--script-boot-world",
+            "Sunset Valley.world",
+            "--script-boot-output",
+        ])
+        .arg(&directory)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("Child completed."));
+    assert!(report.contains("Indexed installed world Sunset Valley.world"));
+
+    let snapshot: serde_json::Value =
+        serde_json::from_reader(fs::File::open(directory.join("mono-profile.json"))?)?;
+    let methods = snapshot["methods"].as_array().expect("profile method rows");
+    assert!(methods.iter().any(|row| {
+        row["assembly"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("ScriptCore"))
+            && row["completed_calls"].as_u64().unwrap_or_default() > 0
+            && row["inclusive_elapsed_ns"].as_u64().unwrap_or_default() > 0
+    }));
+    assert!(
+        snapshot["allocations"]["bytes"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+    );
+    assert_eq!(
+        snapshot["capture"]["discarded_events_after_capacity"].as_u64(),
+        Some(0),
+        "startup profile exceeded its capture capacity"
+    );
+    assert!(snapshot["gc_by_generation"]
+        .as_object()
+        .expect("profile GC rows")
+        .values()
+        .any(|row| row["completed_pauses"].as_u64().unwrap_or_default() > 0));
+    assert_eq!(
+        snapshot["capture"]["discarded_gc_events_after_capacity"].as_u64(),
+        Some(0),
+        "startup profile exceeded its GC capture capacity"
+    );
     Ok(())
 }

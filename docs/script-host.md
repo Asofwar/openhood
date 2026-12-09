@@ -72,6 +72,8 @@ rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --noc
 
 Для проверки длительности нативных вызовов и ожиданий планировщика используй [запись запуска через Tracy](perf/native-profiling.md).
 
+Методы, аллокации и паузы GC при запуске доступны в [профиле Mono](perf/mono-profiling.md).
+
 На той же Steam-установке Mono разрешила 1 934 объявления в DLL-заглушку. Из них 1 786 объявлений покрывают 1 783 точки входа `Sims3Common`, ещё 148 относятся к `UTFConnector`. Четыре контрольных вызова из `ScriptCore` вернули значения по умолчанию и появились в журнале, включая `StreamHost_WriteStringUTF8` со встроенным нулём в BSTR. Контрольный вызов `UTFConnector` в журнал не попал. Разрешение импорта подтверждает адрес функции. Поведение всех маршалеров при вызове и игровые операции проверяются отдельно. [Длина BSTR](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-sysstringlen)
 
 ## Планировщик задач и проверка S05

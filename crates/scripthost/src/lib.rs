@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     mpsc::{self, Sender},
-    OnceLock,
+    Arc, OnceLock,
 };
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 #[allow(unsafe_code)]
 mod ffi;
 mod legacy;
+mod profiler;
 pub mod scheduler;
 mod script_time;
 pub mod task_runtime;
@@ -35,7 +36,7 @@ pub enum ManagedValue {
 /// Calls are serialized on its owning thread. Managed code executes with the process's
 /// privileges. Use assemblies from trusted sources and keep Mono loaded until process exit.
 pub struct ScriptHost {
-    requests: Sender<Request>,
+    state: &'static Host,
 }
 
 type Reply<T> = Sender<Result<T>>;
@@ -48,26 +49,64 @@ enum Request {
     Invoke(String, String, Vec<ManagedValue>, Reply<ManagedValue>),
 }
 
-static HOST: OnceLock<Result<Sender<Request>, String>> = OnceLock::new();
+struct Host {
+    requests: Sender<Request>,
+    profiler: Option<Arc<profiler::Profiler>>,
+}
+
+static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
 
 impl ScriptHost {
     /// Initializes or obtains Mono from the root specified by `OPENHOOD_MONO_DIR`.
     pub fn new() -> Result<Self> {
-        let requests = match HOST.get() {
-            Some(requests) => requests,
+        Self::initialize(false)
+    }
+
+    /// Initializes Mono with method, allocation and GC instrumentation for a diagnostic run.
+    /// Call in a fresh process before any other access to Mono.
+    pub fn new_profiled() -> Result<Self> {
+        Self::initialize(true)
+    }
+
+    /// Begins a single profiling window after assembly preparation has completed.
+    pub fn start_profile(&self) -> Result<()> {
+        ensure!(
+            self.profiler()?.start_recording()?,
+            "Mono profiling already started"
+        );
+        Ok(())
+    }
+
+    /// Ends the profiling window and returns its serializable statistics.
+    pub fn finish_profile(&self) -> Result<impl serde::Serialize> {
+        self.profiler()?.finish()
+    }
+
+    fn profiler(&self) -> Result<&Arc<profiler::Profiler>> {
+        self.state
+            .profiler
+            .as_ref()
+            .context("Mono profiling is disabled")
+    }
+
+    fn initialize(profile: bool) -> Result<Self> {
+        let state = match HOST.get() {
+            Some(state) => state,
             None => {
                 let root = std::env::var_os("OPENHOOD_MONO_DIR")
                     .filter(|path| !path.is_empty())
                     .context("set OPENHOOD_MONO_DIR to the Mono installation root")?;
                 let root = std::fs::canonicalize(root).context("locate the Mono installation")?;
-                HOST.get_or_init(|| start(root).map_err(|error| format!("{error:#}")))
+                HOST.get_or_init(|| start(root, profile).map_err(|error| format!("{error:#}")))
             }
         }
         .as_ref()
         .map_err(|error| anyhow!("{error}"))?;
-        Ok(Self {
-            requests: requests.clone(),
-        })
+        ensure!(
+            !profile || state.profiler.is_some(),
+            "Mono already initialized without profiling"
+        );
+        Ok(Self { state })
     }
 
     /// Registers an application image from memory. Framework libraries come from
@@ -132,14 +171,15 @@ impl ScriptHost {
 
     fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T> {
         let (reply, result) = mpsc::channel();
-        self.requests
+        self.state
+            .requests
             .send(build(reply))
             .map_err(|_| anyhow!("Mono hosting thread stopped"))?;
         result.recv().context("Mono hosting thread stopped")?
     }
 }
 
-fn start(root: PathBuf) -> Result<Sender<Request>> {
+fn start(root: PathBuf, profile: bool) -> Result<Host> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")),
         "S03 requires Windows x64"
@@ -147,12 +187,14 @@ fn start(root: PathBuf) -> Result<Sender<Request>> {
     let library = root.join("bin").join("mono-2.0-sgen.dll");
     let assemblies = root.join("lib");
     let config = root.join("etc");
+    let profiler = profile.then(|| Arc::new(profiler::Profiler::new()));
+    let runtime_profiler = profiler.clone();
     let (requests, queue) = mpsc::channel();
     let (ready, initialized) = mpsc::channel();
     std::thread::Builder::new()
         .name("openhood-mono".to_owned())
         .spawn(move || {
-            let runtime = ffi::Runtime::new(&library, &assemblies, &config);
+            let runtime = ffi::Runtime::new(&library, &assemblies, &config, runtime_profiler);
             let engine = runtime.map(|runtime| Engine {
                 runtime,
                 assemblies: BTreeMap::new(),
@@ -176,7 +218,7 @@ fn start(root: PathBuf) -> Result<Sender<Request>> {
     initialized
         .recv()
         .context("Mono initialization thread stopped")??;
-    Ok(requests)
+    Ok(Host { requests, profiler })
 }
 
 struct LoadedAssembly {

@@ -5,6 +5,8 @@
 //! The runtime library and domain stay resident until process exit. The host
 //! creates and uses this wrapper on a single dedicated thread.
 
+mod ffi_profiler;
+
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     marker::PhantomData,
@@ -12,13 +14,16 @@ use std::{
     ptr::{copy_nonoverlapping, null, null_mut, NonNull},
     rc::Rc,
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
 
-use crate::ManagedValue;
+use crate::{profiler::Profiler, ManagedValue};
 
 enum MonoDomain {}
 enum MonoImage {}
@@ -128,7 +133,12 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn new(library: &Path, assemblies: &Path, config: &Path) -> Result<Self> {
+    pub(crate) fn new(
+        library: &Path,
+        assemblies: &Path,
+        config: &Path,
+        profiler: Option<Arc<Profiler>>,
+    ) -> Result<Self> {
         ensure!(library.is_absolute(), "Mono library path must be absolute");
         ensure!(
             assemblies.join("mono/4.5/mscorlib.dll").is_file(),
@@ -145,6 +155,11 @@ impl Runtime {
         // The caller selects an installed native runtime. Its exported entry
         // points are matched against the classic Mono API before initialization.
         let api = unsafe { Api::load(library)? };
+        let profiler = profiler
+            .map(|collector| {
+                ffi_profiler::ProfilerApi::load(&api._library).map(|api| (api, collector))
+            })
+            .transpose()?;
         ensure!(
             !INITIALIZED.swap(true, Ordering::AcqRel),
             "Mono already initialized in this process"
@@ -152,11 +167,16 @@ impl Runtime {
         // Mono's background threads can keep executing DLL code after this
         // wrapper returns or errors. Keep the DLL loaded for process lifetime.
         let api = Box::leak(Box::new(api));
-        let domain = unsafe {
+        unsafe {
             (api.mono_set_dirs)(assemblies.as_ptr(), config.as_ptr());
             (api.mono_config_parse)(null());
-            (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr())
-        };
+        }
+        if let Some((profiler_api, collector)) = profiler {
+            // Allocator instrumentation must be enabled before Mono starts.
+            profiler_api.install(api, collector)?;
+        }
+        let domain =
+            unsafe { (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr()) };
         Ok(Self {
             api,
             domain: NonNull::new(domain).context("Mono could not initialize the root domain")?,

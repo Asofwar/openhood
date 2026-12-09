@@ -46,6 +46,9 @@ struct Args {
     /// Wait up to 10 seconds for a Tracy capture before managed startup.
     #[arg(long, requires = "script_boot_trace")]
     script_boot_profile: bool,
+    /// Write managed method, allocation and garbage collection statistics for startup.
+    #[arg(long, requires = "script_boot_trace")]
+    script_boot_mono_profile: bool,
     #[arg(long, hide = true)]
     script_boot_child: bool,
 }
@@ -65,6 +68,7 @@ fn main() -> Result<()> {
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
             args.script_boot_world.as_deref(),
             args.script_boot_profile,
+            args.script_boot_mono_profile,
         );
     }
     if args.script_boot_child {
