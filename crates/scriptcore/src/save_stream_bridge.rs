@@ -47,6 +47,20 @@ pub extern "system" fn oh_save_enable_proxy_lookup(callback: Option<ProxyLookup>
     saved_native_reader::register_proxy_lookup(callback)
 }
 
+/// Registers the managed callback that returns typed query arrays for saved GUIDs.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_query_lookup(
+    callback: Option<saved_native_reader::QueryLookup>,
+) -> i32 {
+    saved_native_reader::register_query_lookup(callback)
+}
+
+/// Records a confirmed human Sim's spatial shape using its saved identity.
+#[no_mangle]
+pub extern "system" fn oh_save_set_human_spatial(guid: u64) -> i32 {
+    saved_native_reader::set_human_spatial(guid)
+}
+
 /// Checks that the current native reader resolved all requested objects.
 #[no_mangle]
 pub extern "system" fn oh_save_can_post_load(handle: u32) -> i32 {

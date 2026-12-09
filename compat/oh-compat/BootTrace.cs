@@ -20,6 +20,7 @@ namespace OpenHood.Compat
         private const byte EnterNotInWorld = 2;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
+        private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
         private static MethodInfo beginLoadObjects;
         private static MethodInfo endLoadObjects;
         private static Exception savedObjectReadFailure;
@@ -54,12 +55,14 @@ namespace OpenHood.Compat
         private sealed class SavedProxyScope
         {
             internal readonly Dictionary<ulong, object> Proxies;
+            internal readonly PropertyInfo Target;
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
 
-            internal SavedProxyScope(Dictionary<ulong, object> proxies)
+            internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
             {
                 Proxies = proxies;
+                Target = target;
             }
         }
 
@@ -70,6 +73,10 @@ namespace OpenHood.Compat
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LookupSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -96,6 +103,12 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_proxy_lookup", ExactSpelling = true)]
         private static extern int EnableSavedProxyLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedQueryLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_human_spatial", ExactSpelling = true)]
+        private static extern int SetSavedHumanSpatial(ulong guid);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
         private static extern int CanPostLoad(uint nativeReaderHandle);
@@ -243,6 +256,8 @@ namespace OpenHood.Compat
                 throw new MissingMethodException(manager.FullName, "EndLoadObjects()");
             if (EnableSavedProxyLookup(Marshal.GetFunctionPointerForDelegate(savedProxyLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved proxy lookup.");
+            if (EnableSavedQueryLookup(Marshal.GetFunctionPointerForDelegate(savedQueryLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved query lookup.");
             if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
 
@@ -521,11 +536,16 @@ namespace OpenHood.Compat
             Dictionary<int, object> taskStacks, Array taskContexts, object invalidContext,
             uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household)
         {
-            var scope = new SavedProxyScope(proxies);
+            var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
+            var target = proxyType.GetProperty("Target");
+            if (target == null || !target.CanRead)
+                throw new InvalidOperationException("The original script proxy target is unavailable.");
+            var scope = new SavedProxyScope(proxies, target);
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             try
             {
+                RegisterSavedHumanSpatialTargets(gameplay, scope, SetSavedHumanSpatial);
                 VerifySavedProxyLookup(proxies);
                 Stage("verified original pre-initialization proxy lookup");
                 AttachSavedTaskContexts(taskStacks, taskContexts, invalidContext);
@@ -543,15 +563,15 @@ namespace OpenHood.Compat
                 Stage("verified original post-load published the saved world alarm");
                 if (CanPostLoad(nativeReaderHandle) != 1)
                     throw new InvalidOperationException("OnObjectGroupsPostLoad requires unsupported native services.");
-                Exception lookupFailure = Volatile.Read(ref scope.LookupFailure);
-                if (lookupFailure != null)
-                    throw new InvalidOperationException("Unable to marshal a staged script proxy.", lookupFailure);
+                CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
                 Stage("completed managed post-load callbacks");
-                ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
+                var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
+                PublishSavedProxies(scope, new[] { marker });
                 if (SavedTaskResume.Enabled)
                     ProbeSavedMinorPetContinuations(scope, taskStacks);
+                CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
             }
@@ -559,6 +579,37 @@ namespace OpenHood.Compat
             {
                 Volatile.Write(ref postLoadProxyScope, null);
             }
+        }
+
+        private static void RegisterSavedHumanSpatialTargets(Assembly gameplay, SavedProxyScope scope,
+            Func<ulong, int> register)
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var simType = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
+            var descriptionField = simType.GetField("mSimDescription", fields);
+            var flagsField = descriptionField == null ? null : descriptionField.FieldType.GetField("mSimFlags", fields);
+            if (flagsField == null || !flagsField.FieldType.IsEnum)
+                throw new InvalidOperationException("The original saved Sim species field is unavailable.");
+            uint speciesMask = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "SpeciesMask"));
+            uint human = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "Human"));
+
+            int marked = 0;
+            foreach (var entry in scope.Proxies)
+            {
+                object target = scope.Target.GetValue(entry.Value, null);
+                if (target == null || target.GetType() != simType)
+                    continue;
+                object description = descriptionField.GetValue(target);
+                if (description == null || (Convert.ToUInt32(flagsField.GetValue(description)) & speciesMask) != human)
+                    continue;
+
+                int status = register(entry.Key);
+                if (status == 1)
+                    ++marked;
+                else if (status != 0)
+                    throw new InvalidOperationException("Unable to register the saved human spatial shape.");
+            }
+            Stage("registered saved human spatial shapes (" + marked + ")");
         }
 
         private static void AttachSavedTaskContexts(Dictionary<int, object> taskStacks, Array contexts,
@@ -653,7 +704,7 @@ namespace OpenHood.Compat
                 var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
                 actions.Add(entry.Key, (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
             }
-            Volatile.Write(ref scope.Promoted, promoted);
+            PublishSavedProxies(scope, promoted);
             foreach (var action in actions)
                 ManagedTaskBridge.Start(action.Key, action.Value);
             Stage("queued verified saved MinorPet proxies (" + actions.Count + ")");
@@ -727,6 +778,84 @@ namespace OpenHood.Compat
             throw new InvalidOperationException("No script proxies were bound for the saved world.");
         }
 
+        private static void CheckSavedLookupFailure(SavedProxyScope scope)
+        {
+            Exception failure = Volatile.Read(ref scope.LookupFailure);
+            if (failure != null)
+                throw new InvalidOperationException("Unable to resolve an object in the saved proxy registry.", failure);
+        }
+
+        private static void PublishSavedProxies(SavedProxyScope scope, IEnumerable<KeyValuePair<ulong, object>> entries)
+        {
+            Dictionary<ulong, object> current = Volatile.Read(ref scope.Promoted);
+            var snapshot = current == null ? new Dictionary<ulong, object>() : new Dictionary<ulong, object>(current);
+            foreach (var entry in entries)
+                snapshot.Add(entry.Key, entry.Value);
+            Volatile.Write(ref scope.Promoted, snapshot);
+        }
+
+        private static IntPtr FindSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount, out int status)
+        {
+            status = -1;
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return IntPtr.Zero;
+            try
+            {
+                if (count < 0 || count > int.MaxValue / sizeof(ulong) || (count != 0 && ids == IntPtr.Zero)
+                    || confirmedCount < 0 || confirmedCount > count)
+                    throw new InvalidOperationException("Invalid saved query candidate buffer.");
+                if (typeToken == IntPtr.Zero)
+                {
+                    status = 0;
+                    return IntPtr.Zero;
+                }
+                var requestedType = OpaqueReferenceMarshaler.GetInstance(null)
+                    .MarshalNativeToManaged(typeToken) as Type;
+                if (requestedType == null)
+                    throw new InvalidOperationException("Invalid saved query type token.");
+
+                Dictionary<ulong, object> promoted = Volatile.Read(ref scope.Promoted);
+                List<object> matches = null;
+                bool unresolved = false;
+                for (int index = 0; index < count; ++index)
+                {
+                    ulong guid = unchecked((ulong)Marshal.ReadInt64(ids, index * sizeof(ulong)));
+                    object proxy = null;
+                    bool registered = promoted != null && promoted.TryGetValue(guid, out proxy);
+                    if (!registered && !scope.Proxies.TryGetValue(guid, out proxy))
+                        continue;
+                    object target = scope.Target.GetValue(proxy, null);
+                    if (!requestedType.IsInstanceOfType(target))
+                        continue;
+                    if (!registered || index >= confirmedCount)
+                    {
+                        unresolved = true;
+                        continue;
+                    }
+                    if (matches == null)
+                        matches = new List<object>();
+                    matches.Add(target);
+                }
+
+                IntPtr result = IntPtr.Zero;
+                if (matches != null)
+                {
+                    Array array = Array.CreateInstance(requestedType, matches.Count);
+                    for (int index = 0; index < matches.Count; ++index)
+                        array.SetValue(matches[index], index);
+                    result = OpaqueReferenceMarshaler.TransferResult(array);
+                }
+                status = unresolved ? 1 : 0;
+                return result;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return IntPtr.Zero;
+            }
+        }
+
         private static IntPtr FindSavedProxy(ulong guid, int preInit)
         {
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
@@ -796,7 +925,7 @@ namespace OpenHood.Compat
             return household;
         }
 
-        private static void ProbeSavedFamilySelection(Assembly scriptCore, Assembly gameplay,
+        private static KeyValuePair<ulong, object> ProbeSavedFamilySelection(Assembly scriptCore, Assembly gameplay,
             Dictionary<ulong, object> proxies, object household)
         {
             Type markerType = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
@@ -816,14 +945,16 @@ namespace OpenHood.Compat
 
             object markerProxy = null;
             object marker = null;
-            foreach (object proxy in proxies.Values)
+            ulong markerId = 0;
+            foreach (var entry in proxies)
             {
-                object logic = target.GetValue(proxy, null);
+                object logic = target.GetValue(entry.Value, null);
                 if (logic == null || logic.GetType() != markerType)
                     continue;
                 if (markerProxy != null)
                     throw new InvalidOperationException("Multiple saved actor selection markers.");
-                markerProxy = proxy;
+                markerProxy = entry.Value;
+                markerId = entry.Key;
                 marker = logic;
             }
             if (marker == null)
@@ -860,6 +991,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Stock proxy startup did not publish the saved selection (execute type "
                     + kind + ", marker " + markerPublished + ", actor " + actorSelected + ", family " + familyActive + ").");
             Stage("verified original proxy post-load published the saved actor and household");
+            return new KeyValuePair<ulong, object>(markerId, markerProxy);
         }
 
         private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,

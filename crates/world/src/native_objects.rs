@@ -44,6 +44,24 @@ pub struct NativeParent {
     pub flags: [u8; 2],
 }
 
+/// Target world frame of the saved placement group.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeGroupFrame {
+    /// World XYZ origin.
+    pub origin: [f32; 3],
+    /// Heading in radians about positive Y.
+    pub heading: f32,
+}
+
+/// Native components that determine which spatial shape can be restored.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeSpatialComponents {
+    /// The placement contains a native Physics component.
+    pub physics: bool,
+    /// The placement contains a native Sim component.
+    pub sim: bool,
+}
+
 /// Placement state retained on a materialized entity.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct NativeObjectState {
@@ -55,6 +73,10 @@ pub struct NativeObjectState {
     pub group_origin: [f32; 3],
     /// Heading of the saved group coordinate frame.
     pub group_heading: f32,
+    /// Destination frame, if the target group frame is known.
+    pub destination_frame: Option<NativeGroupFrame>,
+    /// Spatial components observed in the original placement record.
+    pub spatial: NativeSpatialComponents,
     /// Exact catalog resource key if the placement stores one.
     pub catalog: Option<Tgi>,
     /// Exact object preset key, when present.
@@ -69,11 +91,59 @@ pub struct NativeObjectState {
     pub location: Option<NativeLocation>,
 }
 
+impl NativeObjectState {
+    /// Resolves the world transform of a detached placement with a known destination.
+    ///
+    /// Attached placements require the parent slot, independently of the group frame.
+    pub fn world_transform(&self) -> Option<NativeTransform> {
+        let mut transform = self.transform?;
+        let destination = self.destination_frame?;
+        if transform.parent.is_some() {
+            return None;
+        }
+        if self.group_origin == destination.origin && self.group_heading == destination.heading {
+            return Some(transform);
+        }
+
+        let delta = destination.heading - self.group_heading;
+        let [x, y, z] =
+            std::array::from_fn(|axis| transform.position[axis] - self.group_origin[axis]);
+        let (sin, cos) = delta.sin_cos();
+        transform.position = [
+            destination.origin[0] + cos * x + sin * z,
+            destination.origin[1] + y,
+            destination.origin[2] - sin * x + cos * z,
+        ];
+
+        let [x, y, z, w] = transform.rotation;
+        let (sin, cos) = (delta * 0.5).sin_cos();
+        transform.rotation = [
+            cos * x + sin * z,
+            cos * y + sin * w,
+            cos * z - sin * x,
+            cos * w - sin * y,
+        ];
+
+        transform
+            .position
+            .into_iter()
+            .chain(transform.rotation)
+            .all(f32::is_finite)
+            .then_some(transform)
+    }
+
+    /// Resolves the world position of a detached placement with a known destination.
+    pub fn world_position(&self) -> Option<[f32; 3]> {
+        self.world_transform().map(|transform| transform.position)
+    }
+}
+
 /// Owns the native ECS entities for one restored world.
 pub struct NativeObjects {
     world: World,
     by_guid: HashMap<u64, u32>,
-    by_handle: HashMap<u32, Entity>,
+    first_handle: u32,
+    by_handle: Vec<Entity>,
 }
 
 impl NativeObjects {
@@ -97,6 +167,16 @@ impl NativeObjects {
                     .all(f32::is_finite),
                 "invalid saved object group frame"
             );
+            if let Some(frame) = object.destination_frame {
+                ensure!(
+                    frame
+                        .origin
+                        .into_iter()
+                        .chain([frame.heading])
+                        .all(f32::is_finite),
+                    "invalid destination object group frame"
+                );
+            }
             if let Some(transform) = object.transform {
                 ensure!(
                     transform
@@ -124,14 +204,15 @@ impl NativeObjects {
 
         let mut world = World::new();
         let mut by_guid = HashMap::with_capacity(objects.len());
-        let mut by_handle = HashMap::with_capacity(objects.len());
+        let mut by_handle = Vec::with_capacity(objects.len());
         for (handle, object) in (first..first + count).zip(objects) {
             by_guid.insert(object.guid, handle);
-            by_handle.insert(handle, world.spawn(object).id());
+            by_handle.push(world.spawn(object).id());
         }
         Ok(Self {
             world,
             by_guid,
+            first_handle: first,
             by_handle,
         })
     }
@@ -158,7 +239,15 @@ impl NativeObjects {
 
     /// Borrows the state of the entity identified by a native handle.
     pub fn get(&self, handle: u32) -> Option<&NativeObjectState> {
-        self.world.get(*self.by_handle.get(&handle)?)
+        let index = handle.checked_sub(self.first_handle)? as usize;
+        self.world.get(*self.by_handle.get(index)?)
+    }
+
+    /// Borrows saved placements in their original input order.
+    pub fn iter(&self) -> impl Iterator<Item = &NativeObjectState> {
+        self.by_handle
+            .iter()
+            .filter_map(|&entity| self.world.get(entity))
     }
 }
 
@@ -191,6 +280,8 @@ mod tests {
             group: 10,
             group_origin: [0.; 3],
             group_heading: 0.,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents::default(),
             catalog: Some(Tgi {
                 type_id: 1,
                 group: 2,
@@ -225,6 +316,7 @@ mod tests {
             .context("parent handle")?;
 
         assert_eq!(scene.len(), 2);
+        assert!(scene.iter().eq([&child, &parent]));
         assert_eq!(scene.world().entities().len(), 2);
         assert_ne!(child_handle, parent_handle);
         assert_ne!(child_handle, 0);
@@ -237,6 +329,47 @@ mod tests {
         assert_eq!(replacement.get(parent_handle), None);
         assert!(replacement.handle_for_guid(guid).is_some());
         Ok(())
+    }
+
+    #[test]
+    fn projects_detached_placements_only_from_known_frames() {
+        let mut placed = object(1, None);
+        placed.group_origin = [10.0, 20.0, 30.0];
+        placed.group_heading = 0.25;
+        placed.transform.as_mut().unwrap().position = [12.0, 22.0, 33.0];
+        placed.destination_frame = Some(NativeGroupFrame {
+            origin: placed.group_origin,
+            heading: placed.group_heading,
+        });
+        assert_eq!(placed.world_transform(), placed.transform);
+
+        placed.destination_frame = Some(NativeGroupFrame {
+            origin: [100.0, 200.0, 300.0],
+            heading: placed.group_heading + std::f32::consts::FRAC_PI_2,
+        });
+        let moved = placed.world_transform().unwrap();
+        assert_eq!(moved.position, [103.0, 202.0, 298.0]);
+        assert_eq!(placed.world_position(), Some(moved.position));
+        let quarter_turn_component = std::f32::consts::FRAC_1_SQRT_2;
+        for (actual, expected) in moved.rotation.into_iter().zip([
+            0.0,
+            quarter_turn_component,
+            0.0,
+            quarter_turn_component,
+        ]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+
+        placed.transform.as_mut().unwrap().rotation =
+            [quarter_turn_component, 0.0, 0.0, quarter_turn_component];
+        let rotated = placed.world_transform().unwrap().rotation;
+        for (actual, expected) in rotated.into_iter().zip([0.5, 0.5, -0.5, 0.5]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+
+        placed.destination_frame = None;
+        assert_eq!(placed.world_transform(), None);
+        assert_eq!(object(2, Some(1)).world_position(), None);
     }
 
     #[test]

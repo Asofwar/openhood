@@ -7,12 +7,14 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
 use oh_formats::save_objects::{SavedClass, SavedObjects};
-use oh_world::native_objects::NativeLocation;
+use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
 const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
+const SIM: u32 = 0x2270_6efa;
+const PHYSICS: u32 = 0x1a8f_eb14;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
 const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 
@@ -40,6 +42,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) visual: Option<Tgi>,
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
+    pub(crate) spatial: NativeSpatialComponents,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -258,6 +261,10 @@ fn join_placement(
             z: location.z,
             level: location.level,
         }),
+        spatial: NativeSpatialComponents {
+            physics: prefix.components.contains(&PHYSICS),
+            sim: prefix.components.contains(&SIM),
+        },
         script,
     })
 }
@@ -325,7 +332,7 @@ mod tests {
         bytes
     }
 
-    fn placement_bytes(class: &str, guids: &[u64]) -> Vec<u8> {
+    fn placement_bytes(class: &str, guids: &[u64], components: &[(u32, u16, &[u8])]) -> Vec<u8> {
         const LOCATION: u32 = 0x4619_22c8;
         let mut bytes = Vec::new();
         for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
@@ -340,8 +347,11 @@ mod tests {
         let mut records = Vec::new();
         for guid in guids {
             records.extend_from_slice(&guid.to_le_bytes());
-            for word in [10, 2, SCRIPT, LOCATION] {
+            for word in [10, 2 + components.len() as u32, SCRIPT, LOCATION] {
                 put_word(&mut records, word);
+            }
+            for &(hash, _, _) in components {
+                put_word(&mut records, hash);
             }
             records.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
             put_word(&mut records, 6);
@@ -353,6 +363,9 @@ mod tests {
             for word in [0, 0, 0, i32::MAX as u32, 0, 0.001_f32.to_bits()] {
                 put_word(&mut records, word);
             }
+            for &(_, _, body) in components {
+                records.extend_from_slice(body);
+            }
         }
         put_word(&mut records, 0);
         put_word(&mut bytes, records.len() as u32);
@@ -361,10 +374,20 @@ mod tests {
         for word in [SCRIPT, 4, 6 << 16, LOCATION, 4, 4 << 16] {
             put_word(&mut bytes, word);
         }
+        for &(hash, version, _) in components {
+            for word in [hash, 4, u32::from(version) << 16] {
+                put_word(&mut bytes, word);
+            }
+        }
         bytes
     }
 
-    fn package(class: &str, guids: &[u64], key_group: u32) -> Result<Package> {
+    fn package(
+        class: &str,
+        guids: &[u64],
+        key_group: u32,
+        components: &[(u32, u16, &[u8])],
+    ) -> Result<Package> {
         let mut writer = PackageWriter::new();
         writer.add(
             Tgi {
@@ -372,7 +395,7 @@ mod tests {
                 group: 0,
                 instance: GROUP,
             },
-            &placement_bytes(class, guids),
+            &placement_bytes(class, guids, components),
             false,
         )?;
         let mut keys = vec![3, 0, 0];
@@ -399,7 +422,7 @@ mod tests {
     fn resolves_the_task_stack_slot_to_the_saved_object() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
-        let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP)?, &graph)?;
+        let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[])?, &graph)?;
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].key.instance, GROUP);
         assert_eq!(result.groups[0].data_record, 1);
@@ -441,6 +464,28 @@ mod tests {
     }
 
     #[test]
+    fn preserves_sim_and_physics_component_presence_from_placements() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let sim = (0x2270_6efa, 0, &[0, 0, 1, 0][..]);
+        let physics = (0x1a8f_eb14, 1, &[0][..]);
+        for (components, expected) in [
+            (&[][..], (false, false)),
+            (&[sim][..], (true, false)),
+            (&[physics][..], (false, true)),
+            (&[sim, physics][..], (true, true)),
+        ] {
+            let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
+            let objects = parse(&package, &graph)?.objects;
+            assert_eq!(
+                (objects[0].spatial.sim, objects[0].spatial.physics),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_mismatched_managed_types_and_duplicate_stack_slots() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
@@ -459,7 +504,7 @@ mod tests {
             ),
             (CLASS, &[OBJECT], 0, "missing exact resource key"),
         ] {
-            let error = parse(&package(class, guids, key_group)?, &graph).unwrap_err();
+            let error = parse(&package(class, guids, key_group, &[])?, &graph).unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         Ok(())

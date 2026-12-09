@@ -261,6 +261,21 @@ fn native_forwarder(
                 &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::get_task(_arg0, _arg1)",
             ),
+            ("ScriptCore.Queries", "Query_GetObjectsInRange") => (
+                Pointer,
+                &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
+                "crate::saved_native_reader::query_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
+            ("ScriptCore.Queries", "Query_GetObjectsOnLot") => (
+                Pointer,
+                &[Pointer, Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::query_on_lot(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetPosition") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
+            ),
             ("ScriptCore.Objects", "Objects_GetLocation") => (
                 Void,
                 &[Scalar("u64"), Pointer, Pointer, Pointer],
@@ -709,7 +724,16 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 .iter()
                 .zip(&import.row.arguments)
                 .enumerate()
-                .map(|(index, (kind, argument))| kind.trace_expression(index, &argument.name))
+                .map(|(index, (kind, argument))| {
+                    if import.row.class == "ScriptCore.Queries"
+                        && import.row.entry_point == "Query_GetObjectsInRange"
+                        && index == 1
+                        && *kind == AbiKind::Aggregate(12)
+                    {
+                        return "crate::native::vector3_argument(_arg1.0)".to_owned();
+                    }
+                    kind.trace_expression(index, &argument.name)
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("|| vec![{args}]")
@@ -788,6 +812,27 @@ mod tests {
             ).count(),
             3
         );
+    }
+
+    #[test]
+    fn recognizes_the_spatial_query_center_as_a_vector() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_GetObjectsInRange",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "ptr"},
+            {"name": "center", "kind": "aggregate:12"},
+            {"name": "radius", "kind": "f32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg1.0)"));
     }
 
     #[test]

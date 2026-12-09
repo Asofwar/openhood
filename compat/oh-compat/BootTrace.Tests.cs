@@ -51,11 +51,153 @@ public static class BootTraceTests
             Marshal.FreeHGlobal(rows);
         }
         VerifySavedSelection(fixture);
+        VerifySavedQuery();
+        VerifySavedHumanSpatialTargets(fixture);
         var taskFrames = typeof(BootTrace).GetMethod("GetDiagnosticTaskFrames",
             BindingFlags.Static | BindingFlags.NonPublic);
         Require(taskFrames.Invoke(null, new[] { new object() }) == null,
             "an unsupported task frame layout is skipped");
         return 0;
+    }
+
+    private static void VerifySavedQuery()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        var type = typeof(BootTrace);
+        var query = type.GetMethod("FindSavedQuery", statics);
+        Require(query != null, "typed query callback is available");
+        var scopeField = type.GetField("postLoadProxyScope", statics);
+        var scopeType = scopeField.FieldType;
+        var first = new DerivedQueryTarget();
+        var second = new QueryTarget();
+        var promoted = new Dictionary<ulong, object>
+        {
+            { ulong.MaxValue, new QueryProxy(first) },
+            { 2, new QueryProxy(second) },
+            { 3, new QueryProxy(new object()) },
+        };
+        var staged = new Dictionary<ulong, object>(promoted)
+        {
+            { 4, new QueryProxy(new QueryTarget()) },
+            { 5, new QueryProxy(new object()) },
+        };
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var scope = Activator.CreateInstance(scopeType, instance, null,
+            new object[] { staged, typeof(QueryProxy).GetProperty("Target") }, null);
+        scopeType.GetField("Promoted", instance).SetValue(scope, promoted);
+        scopeField.SetValue(null, scope);
+        try
+        {
+            int status;
+            var result = InvokeQuery(query, typeof(QueryTarget), 7, out status, 2, 90, ulong.MaxValue, 3, 4, 2, 5);
+            Require(status == 1 && result != null && result.GetType() == typeof(QueryTarget[]),
+                "matching staged entries keep a query unresolved without joining its typed result");
+            Require(result.Length == 3 && ReferenceEquals(result.GetValue(0), second)
+                && ReferenceEquals(result.GetValue(1), first) && ReferenceEquals(result.GetValue(2), second),
+                "query preserves resolved identity, order and duplicate entries");
+
+            result = InvokeQuery(query, typeof(DerivedQueryTarget), 3, out status, 2, 90, ulong.MaxValue, 4, 5);
+            Require(status == 0 && result != null && result.GetType() == typeof(DerivedQueryTarget[])
+                && result.Length == 1 && ReferenceEquals(result.GetValue(0), first),
+                "other types and missing GUIDs do not make the requested type unresolved");
+            result = InvokeQuery(query, typeof(QueryTarget), 2, out status, 2, 2, ulong.MaxValue, 4, 5);
+            Require(status == 1 && result != null && result.GetType() == typeof(QueryTarget[])
+                && result.Length == 2 && ReferenceEquals(result.GetValue(0), second)
+                && ReferenceEquals(result.GetValue(1), second),
+                "typed uncertain rows stay unresolved even when registered and never enter the result");
+            Require(InvokeQuery(query, typeof(QueryTarget), 2, out status, 3, 90, 5) == null && status == 0,
+                "settled queries without typed matches return null");
+            Require(InvokeQuery(query, typeof(QueryTarget), 0, out status, ulong.MaxValue) == null && status == 1,
+                "an uncertain typed match without confirmed results returns null with an unresolved status");
+            Require(InvokeQuery(query, typeof(QueryTarget), 1, out status, 4) == null && status == 1,
+                "a pending target is distinguishable from a settled empty query");
+            Require(InvokeQuery(query, null, 0, out status, 4) == null && status == 0,
+                "a null requested type has no matches");
+            Require(InvokeQuery(query, new object(), 1, out status, 4) == null && status == -1,
+                "an opaque token for an object other than System.Type is rejected");
+            Require(scopeType.GetField("LookupFailure", instance).GetValue(scope) is InvalidOperationException,
+                "callback failure is retained by the saved scope");
+            Require(InvokeQuery(query, typeof(QueryTarget), -1, out status, 4) == null && status == -1,
+                "a negative confirmed count is rejected");
+            Require(InvokeQuery(query, typeof(QueryTarget), 2, out status, 4) == null && status == -1,
+                "a confirmed count beyond the candidate buffer is rejected");
+        }
+        finally
+        {
+            scopeField.SetValue(null, null);
+        }
+    }
+
+    private static Array InvokeQuery(MethodInfo query, object request, int confirmedCount,
+        out int status, params ulong[] ids)
+    {
+        var marshaler = OpaqueReferenceMarshaler.GetInstance(null);
+        IntPtr token = marshaler.MarshalManagedToNative(request);
+        IntPtr rows = Marshal.AllocHGlobal(ids.Length * sizeof(ulong));
+        try
+        {
+            for (int index = 0; index < ids.Length; ++index)
+                Marshal.WriteInt64(rows, index * sizeof(ulong), unchecked((long)ids[index]));
+            var args = new object[] { token, rows, ids.Length, confirmedCount, 42 };
+            var result = (IntPtr)query.Invoke(null, args);
+            status = (int)args[4];
+            return (Array)marshaler.MarshalNativeToManaged(result);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(rows);
+            marshaler.CleanUpNativeData(token);
+        }
+    }
+
+    private class QueryTarget { }
+
+    private sealed class DerivedQueryTarget : QueryTarget { }
+
+    private sealed class QueryProxy
+    {
+        internal QueryProxy(object target)
+        {
+            Target = target;
+        }
+
+        public object Target { get; private set; }
+    }
+
+    private static void VerifySavedHumanSpatialTargets(Assembly fixture)
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var register = boot.GetMethod("RegisterSavedHumanSpatialTargets", statics);
+        Require(register != null, "human spatial registration is available");
+        var scopeType = boot.GetField("postLoadProxyScope", statics).FieldType;
+        var human = new Sim(new Household());
+        human.SimDescription.mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.Human
+            | Sims3.SimIFace.CAS.CASAgeGenderFlags.PersonalFlag;
+        var noComponent = new Sim(new Household());
+        var other = new Sim(new Household());
+        other.SimDescription.mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.OtherSpecies;
+        var proxies = new Dictionary<ulong, object>
+        {
+            { 1, new QueryProxy(human) },
+            { 2, new QueryProxy(other) },
+            { 3, new QueryProxy(new object()) },
+            { 4, new QueryProxy(noComponent) },
+        };
+        var scope = Activator.CreateInstance(scopeType, instance, null,
+            new object[] { proxies, typeof(QueryProxy).GetProperty("Target") }, null);
+        var submitted = new HashSet<ulong>();
+        Func<ulong, int> mark = guid =>
+        {
+            Require(submitted.Add(guid), "one registration per human Sim");
+            return guid == 1 ? 1 : 0;
+        };
+        register.Invoke(null, new object[] { fixture, scope, mark });
+        Require(submitted.SetEquals(new[] { 1UL, 4UL }),
+            "species masking registers only exact human Sims, with optional native component eligibility");
+        Require(Rejects(register, new object[] { fixture, scope, new Func<ulong, int>(guid => -1) }),
+            "native registration failure aborts save-scope initialization");
     }
 
     private static void VerifySavedSelection(Assembly fixture)
@@ -81,11 +223,50 @@ public static class BootTraceTests
         Require(proxy.PostLoads == 0 && Sim.ActiveActor == null,
             "resolve saved selection before invoking the original proxy");
         household.Add(actor.SimDescription);
-        probe.Invoke(null, new object[] { fixture, fixture, proxies, household });
+        var registration = probe.Invoke(null, new object[] { fixture, fixture, proxies, household });
+        Require(registration is KeyValuePair<ulong, object>, "the verified marker has a bound registration");
+        var markerRegistration = (KeyValuePair<ulong, object>)registration;
         probe.Invoke(null, new object[] { fixture, fixture, proxies, household });
         Require(proxy.PostLoads == 1 && ReferenceEquals(Sim.ActiveActor, actor)
-            && ReferenceEquals(Household.ActiveHousehold, household),
+            && ReferenceEquals(Household.ActiveHousehold, household)
+            && markerRegistration.Key == 100 && ReferenceEquals(markerRegistration.Value, proxy),
             "the proxy must publish the existing actor and household");
+        VerifySavedMarkerRegistration(proxies, markerRegistration);
+    }
+
+    private static void VerifySavedMarkerRegistration(Dictionary<ulong, object> proxies,
+        KeyValuePair<ulong, object> markerRegistration)
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var scopeField = boot.GetField("postLoadProxyScope", statics);
+        var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+            new object[] { proxies, markerRegistration.Value.GetType().GetProperty("Target") }, null);
+        var lookup = boot.GetMethod("FindSavedProxy", statics);
+        var publish = boot.GetMethod("PublishSavedProxies", statics);
+        Require(publish != null, "saved proxy publication is available");
+        scopeField.SetValue(null, scope);
+        try
+        {
+            var laterProxy = new ScriptCore.ScriptProxy(new PlumbBob(null));
+            proxies.Add(200, laterProxy);
+            var marshaler = OpaqueReferenceMarshaler.GetInstance(null);
+            Func<ulong, int, object> resolve = (guid, preInit) => marshaler.MarshalNativeToManaged(
+                (IntPtr)lookup.Invoke(null, new object[] { guid, preInit }));
+            Require(resolve(100, 0) == null && ReferenceEquals(resolve(100, 1), markerRegistration.Value),
+                "marker remains hidden from ordinary lookup before publication");
+            publish.Invoke(null, new object[] { scope, new[] { markerRegistration } });
+            Require(ReferenceEquals(resolve(100, 0), markerRegistration.Value) && resolve(200, 0) == null,
+                "only the initialized marker is visible to ordinary lookup");
+            publish.Invoke(null, new object[] { scope, new[] { new KeyValuePair<ulong, object>(200, laterProxy) } });
+            Require(ReferenceEquals(resolve(100, 0), markerRegistration.Value) && ReferenceEquals(resolve(200, 0), laterProxy),
+                "publishing more proxies retains the initialized marker");
+        }
+        finally
+        {
+            scopeField.SetValue(null, null);
+        }
     }
 
     private static void WriteRow(IntPtr rows, int offset, long id, int editable, int reserved)
@@ -247,6 +428,7 @@ namespace Sims3.Gameplay.CAS
     {
         public readonly Household mHousehold;
         public readonly Sim mSim;
+        public Sims3.SimIFace.CAS.CASAgeGenderFlags mSimFlags = Sims3.SimIFace.CAS.CASAgeGenderFlags.Human;
 
         public SimDescription(Household household, Sim actor)
         {
@@ -273,6 +455,18 @@ namespace Sims3.Gameplay.CAS
         {
             public readonly List<SimDescription> mAllSimDescriptions = new List<SimDescription>();
         }
+    }
+}
+
+namespace Sims3.SimIFace.CAS
+{
+    [Flags]
+    public enum CASAgeGenderFlags : uint
+    {
+        PersonalFlag = 1,
+        Human = 0x100,
+        OtherSpecies = 0x200,
+        SpeciesMask = 0xcf00,
     }
 }
 

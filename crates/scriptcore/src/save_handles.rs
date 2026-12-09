@@ -8,8 +8,10 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use oh_formats::{save_objects, types};
-use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeParent, NativeTransform};
+use oh_formats::{lot, save_objects, types};
+use oh_world::native_objects::{
+    NativeGroupFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
+};
 
 use crate::{
     resources, save_resource_scope,
@@ -212,6 +214,7 @@ fn stage_native_world(
 ) -> Result<SavedNativeReader> {
     let mut lot_ids = std::collections::BTreeSet::new();
     let mut saved_lots = Vec::new();
+    let mut lot_frames = HashMap::new();
     for entry in slot
         .active_world()
         .entries()
@@ -223,6 +226,20 @@ fn stage_native_world(
             id != 0 && id != u64::MAX && lot_ids.insert(id),
             "invalid or duplicate saved lot ID"
         );
+        let frame = slot.active_world().read(entry).ok().and_then(|bytes| {
+            let description = lot::parse_description(&bytes).ok()?;
+            let frame = NativeGroupFrame {
+                origin: description.origin,
+                heading: description.heading,
+            };
+            frame
+                .origin
+                .into_iter()
+                .chain([frame.heading])
+                .all(f32::is_finite)
+                .then_some(frame)
+        });
+        lot_frames.insert(id, frame);
         // The explicit save path uses the stock normal startup mode, in which lots are editable.
         saved_lots.push(SavedLotBinding {
             id,
@@ -250,11 +267,20 @@ fn stage_native_world(
             let &(group_origin, group_heading) = groups
                 .get(&object.group_id)
                 .context("saved object group frame is unavailable")?;
+            let destination_frame = match lot_frames.get(&object.group_id) {
+                Some(frame) => *frame,
+                None if group_origin == [0.0; 3] && group_heading == 0.0 => {
+                    Some(NativeGroupFrame::default())
+                }
+                None => None,
+            };
             Ok(NativeObjectState {
                 guid: object.guid,
                 group: object.group_id,
                 group_origin,
                 group_heading,
+                destination_frame,
+                spatial: object.spatial,
                 catalog: object.catalog,
                 preset: object.preset,
                 visual: object.visual,

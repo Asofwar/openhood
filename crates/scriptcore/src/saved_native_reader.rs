@@ -7,7 +7,11 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 #[cfg(native_stubs)]
-use std::{ffi::c_void, sync::OnceLock};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ffi::c_void,
+    sync::OnceLock,
+};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
@@ -32,6 +36,17 @@ static READERS: Mutex<Readers> = Mutex::new(Readers {
 pub(super) type ProxyLookup = extern "system" fn(u64, i32) -> *mut c_void;
 #[cfg(native_stubs)]
 static PROXY_LOOKUP: OnceLock<ProxyLookup> = OnceLock::new();
+
+#[cfg(native_stubs)]
+pub(super) type QueryLookup =
+    extern "system" fn(*mut c_void, *const u64, i32, i32, *mut i32) -> *mut c_void;
+#[cfg(native_stubs)]
+static QUERY_LOOKUP: OnceLock<QueryLookup> = OnceLock::new();
+
+#[cfg(native_stubs)]
+pub(super) fn register_query_lookup(callback: Option<QueryLookup>) -> i32 {
+    i32::from(callback.is_some_and(|callback| QUERY_LOOKUP.set(callback).is_ok()))
+}
 
 #[cfg(native_stubs)]
 pub(super) fn register_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {
@@ -60,6 +75,12 @@ struct Reader {
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
     global_object_group: u64,
+    #[cfg(native_stubs)]
+    lot_ids: BTreeSet<u64>,
+    #[cfg(native_stubs)]
+    human_spatial: HashSet<u64>,
+    #[cfg(native_stubs)]
+    spatial_guids: Vec<u64>,
     payloads: Vec<Option<SavedPayload>>,
     object_handles: HashMap<u32, usize>,
     resolved: BTreeMap<u32, usize>,
@@ -153,12 +174,24 @@ impl SavedNativeReader {
         readers.last_slot = slot;
         let handle = READER_TAG | slot;
         let object_count = world.len();
+        #[cfg(native_stubs)]
+        let spatial_guids = world
+            .iter()
+            .filter(|object| object.spatial.physics && object.managed_record.is_some())
+            .map(|object| object.guid)
+            .collect();
         readers.active = Some(Reader {
             handle,
             world,
             #[cfg(native_stubs)]
             routing,
             global_object_group,
+            #[cfg(native_stubs)]
+            lot_ids: lots.iter().map(|lot| lot.id).collect(),
+            #[cfg(native_stubs)]
+            human_spatial: HashSet::new(),
+            #[cfg(native_stubs)]
+            spatial_guids,
             payloads,
             object_handles: HashMap::new(),
             resolved: BTreeMap::new(),
@@ -385,6 +418,26 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
     None
 }
 
+/// Resolves the native position of a saved object.
+#[cfg(native_stubs)]
+pub(crate) fn object_position(guid: u64) -> [f32; 3] {
+    let position = with_object(guid, |object| {
+        if object.transform.is_none() {
+            Some([0.0; 3])
+        } else {
+            object.world_position()
+        }
+    });
+    match position {
+        None => [0.0; 3],
+        Some(Some(position)) => position,
+        Some(None) => {
+            record_unimplemented("Objects_GetPosition");
+            [0.0; 3]
+        }
+    }
+}
+
 pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = with_object(guid, |object| object.catalog).flatten() {
@@ -409,11 +462,186 @@ pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
         .map_or(std::ptr::null_mut(), |lookup| lookup(guid, pre_init))
 }
 
+/// Associates the original managed Sim species with its staged spatial components.
+#[cfg(native_stubs)]
+pub(super) fn set_human_spatial(guid: u64) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return -1;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return -1;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return 0;
+    };
+    if !object.spatial.sim || !object.spatial.physics || object.managed_record.is_none() {
+        return 0;
+    }
+    reader.human_spatial.insert(guid);
+    1
+}
+
+#[cfg(native_stubs)]
+struct QueryCandidates {
+    confirmed: Vec<u64>,
+    uncertain: Vec<u64>,
+}
+
+#[cfg(native_stubs)]
+impl QueryCandidates {
+    fn from_reader(f: impl FnOnce(&Reader, &mut Self)) -> Option<Self> {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        let mut candidates = Self {
+            confirmed: Vec::new(),
+            uncertain: Vec::new(),
+        };
+        f(reader, &mut candidates);
+        Some(candidates)
+    }
+
+    fn result(mut self, type_token: *mut c_void, entry_point: &'static str) -> *mut c_void {
+        let confirmed = self.confirmed.len();
+        self.confirmed.append(&mut self.uncertain);
+        if self.confirmed.is_empty() {
+            return std::ptr::null_mut();
+        }
+        if self.confirmed.len() > (i32::MAX as usize) / std::mem::size_of::<u64>() {
+            record_unimplemented(entry_point);
+            return std::ptr::null_mut();
+        }
+        let confirmed = confirmed as i32;
+        let mut status = -1;
+        let result = QUERY_LOOKUP.get().map_or(std::ptr::null_mut(), |lookup| {
+            lookup(
+                type_token,
+                self.confirmed.as_ptr(),
+                self.confirmed.len() as i32,
+                confirmed,
+                &mut status,
+            )
+        });
+        if status != 0 {
+            record_unimplemented(entry_point);
+        }
+        result
+    }
+}
+
+/// Queries the restored ordinary lot roster in its saved order.
+#[cfg(native_stubs)]
+pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut c_void {
+    if type_token.is_null() {
+        return std::ptr::null_mut();
+    }
+    QueryCandidates::from_reader(|reader, candidates| {
+        if !reader.lot_ids.contains(&lot) {
+            return;
+        }
+        for object in reader
+            .world
+            .iter()
+            .filter(|object| object.managed_record.is_some())
+        {
+            if object.group == lot {
+                if room == -1 {
+                    candidates.confirmed.push(object.guid);
+                } else {
+                    candidates.uncertain.push(object.guid);
+                }
+            } else if object.group == reader.global_object_group && object.location.is_some() {
+                // The global list participates through its runtime Location lot and room.
+                candidates.uncertain.push(object.guid);
+            }
+        }
+    })
+    .map_or(std::ptr::null_mut(), |candidates| {
+        candidates.result(type_token, "Query_GetObjectsOnLot")
+    })
+}
+
+/// Queries supported spatial shapes and reports unresolved matching candidates.
+#[cfg(native_stubs)]
+pub(crate) fn query_in_range(
+    type_token: *mut c_void,
+    center: [f32; 3],
+    radius: f32,
+) -> *mut c_void {
+    const ENTRY: &str = "Query_GetObjectsInRange";
+    if type_token.is_null() || radius < 0.0 {
+        return std::ptr::null_mut();
+    }
+    if !radius.is_finite() || !center.into_iter().all(f32::is_finite) {
+        record_unimplemented(ENTRY);
+        return std::ptr::null_mut();
+    }
+    QueryCandidates::from_reader(|reader, candidates| {
+        for &guid in &reader.spatial_guids {
+            let Some(object) = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle))
+            else {
+                continue;
+            };
+            let known_outside = reader.human_spatial.contains(&object.guid)
+                && object.world_transform().is_some_and(|transform| {
+                    !human_in_range(transform.position, transform.rotation, center, radius)
+                });
+            if !known_outside {
+                // A matching shape still needs the original spatial insertion state.
+                candidates.uncertain.push(object.guid);
+            }
+        }
+    })
+    .map_or(std::ptr::null_mut(), |candidates| {
+        candidates.result(type_token, ENTRY)
+    })
+}
+
+fn human_in_range(position: [f32; 3], rotation: [f32; 4], query: [f32; 3], radius: f32) -> bool {
+    const HALF_HEIGHT: f32 = 0.9;
+    const CAPSULE_RADIUS: f32 = 0.35;
+    let [x, y, z, w] = rotation;
+    let [px, py, pz] = position;
+    let center = [
+        px + HALF_HEIGHT * (2.0 * (x * y - z * w)),
+        py + HALF_HEIGHT * (1.0 - 2.0 * (x * x + z * z)),
+        pz + HALF_HEIGHT * (2.0 * (y * z + x * w)),
+    ];
+    let dx = center[0] - query[0];
+    let dz = center[2] - query[2];
+    let dy = center[1] - query[1];
+    let shifted_dy = center[1] - CAPSULE_RADIUS - query[1];
+    dx * dx + dz * dz + (dy * dy).min(shifted_dy * shifted_dy) <= radius * radius
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oh_dbpf::Tgi;
-    use oh_world::native_objects::NativeLocation;
+    use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+
+    #[test]
+    fn human_query_uses_the_shape_center_and_lower_point() {
+        let upright = [0.0, 0.0, 0.0, 1.0];
+        let base = [25.0, 0.0, 16.0];
+        assert!(human_in_range(base, upright, [26.0, 0.9, 16.0], 1.0));
+        assert!(!human_in_range(base, upright, [26.01, 0.9, 16.0], 1.0));
+        assert!(human_in_range(base, upright, [25.0, 0.5, 16.0], 0.06));
+        assert!(!human_in_range(base, upright, [25.0, 0.0, 16.0], 0.1));
+        let tilted = [
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        assert!(human_in_range(base, tilted, [24.1, 0.0, 16.0], 0.001));
+    }
 
     #[test]
     fn exposes_placed_objects_but_rejects_unrestored_native_payloads() -> Result<()> {
@@ -424,6 +652,8 @@ mod tests {
                 group: 99,
                 group_origin: [0.; 3],
                 group_heading: 0.,
+                destination_frame: None,
+                spatial: NativeSpatialComponents::default(),
                 catalog: Some(Tgi {
                     type_id: 0x1122_3344,
                     group: 0x5566_7788,

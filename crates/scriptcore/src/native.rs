@@ -40,6 +40,29 @@ pub(super) fn record_native_call(
     }
 }
 
+pub(super) fn vector3_argument(bytes: [u8; 12]) -> Value {
+    serde_json::json!(read_vector3(bytes))
+}
+
+pub(super) fn read_vector3(bytes: [u8; 12]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        let start = axis * 4;
+        f32::from_le_bytes(
+            bytes[start..start + 4]
+                .try_into()
+                .expect("vector component"),
+        )
+    })
+}
+
+pub(super) fn write_vector3(components: [f32; 3]) -> [u8; 12] {
+    let mut bytes = [0; 12];
+    for (target, component) in bytes.chunks_exact_mut(4).zip(components) {
+        target.copy_from_slice(&component.to_le_bytes());
+    }
+    bytes
+}
+
 fn report_error(error: io::Error) {
     TRACE_ERROR.get_or_init(|| {
         let _ = writeln!(
