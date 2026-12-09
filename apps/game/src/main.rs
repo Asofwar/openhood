@@ -43,6 +43,9 @@ struct Args {
     /// Pass an installed world name to the original startup sequence.
     #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
     script_boot_world: Option<PathBuf>,
+    /// Wait up to 10 seconds for a Tracy capture before managed startup.
+    #[arg(long, requires = "script_boot_trace")]
+    script_boot_profile: bool,
     #[arg(long, hide = true)]
     script_boot_child: bool,
 }
@@ -61,6 +64,7 @@ fn main() -> Result<()> {
             args.script_boot_output.as_deref(),
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
             args.script_boot_world.as_deref(),
+            args.script_boot_profile,
         );
     }
     if args.script_boot_child {

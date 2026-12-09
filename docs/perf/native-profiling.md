@@ -1,0 +1,54 @@
+# Проверка нативного профиля запуска
+
+Tracy включается только с `--script-boot-profile`. Клиент работает в изолированном дочернем процессе и слушает локальный IPv4. Запуск ждёт подключения до 10 секунд. После этапа загрузки дочерний процесс даёт сборщику до 10 секунд на штатное завершение записи. Общий лимит `--script-boot-seconds` включает оба ожидания.
+
+## Сборка и запуск
+
+Windows x64, PowerShell. Сначала выполни [сборку oh-compat и генерацию нативных импортов](../script-host.md#нативные-импорты-и-проверка-s04). Нужны утилиты `tracy-capture.exe` и `tracy-csvexport.exe` из [Tracy 0.15.0](https://github.com/wolfpld/tracy/releases/tag/v0.15.0).
+
+В том же окне PowerShell пересобери только DLL с профилированием:
+
+```powershell
+$env:OPENHOOD_NATIVE_STUBS = Join-Path $nativeOut 'native_stubs.rs'
+rtk proxy cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --features tracy --lib --crate-type cdylib -- -A linker_messages
+if ($LASTEXITCODE -ne 0) { throw 'Tracy bridge build failed' }
+$env:OPENHOOD_NATIVE_LIBRARY = (Resolve-Path -LiteralPath (Join-Path $stubTarget 'debug/oh_scriptcore.dll')).Path
+Remove-Item Env:OPENHOOD_NATIVE_STUBS
+$exe = rtk proxy cargo build --locked -p openhood --bin openhood --message-format=json | ForEach-Object {
+    $message = ConvertFrom-Json -InputObject $_
+    if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'openhood') { $message.executable }
+}
+if ($LASTEXITCODE -ne 0 -or !$exe) { throw 'OpenHood build failed' }
+```
+
+Укажи каталог утилит Tracy. Освободи порт 8086 для своего прогона или подставь фактический порт клиента в команду сборщика. Путь `$run` должен быть новым.
+
+```powershell
+$tracy = 'D:/Tools/tracy-0.15.0'
+$run = Join-Path (Get-Location) ('profile-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $run | Out-Null
+$bootDir = Join-Path $run 'boot'
+$boot = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden -ArgumentList @(
+    '--script-boot-trace', '--script-boot-profile', '--script-boot-seconds', '35',
+    '--script-boot-world', '"Sunset Valley.world"', '--script-boot-output', ('"' + $bootDir + '"')
+)
+rtk proxy (Join-Path $tracy 'tracy-capture.exe') -a 127.0.0.1 -p 8086 -s 6 -o (Join-Path $run 'boot.tracy')
+if ($LASTEXITCODE -ne 0) { throw 'Tracy capture failed' }
+if (!$boot.WaitForExit(35000)) { throw 'OpenHood boot timed out' }
+$report = Join-Path $bootDir 'report.md'
+if (!(Select-String -LiteralPath $report -SimpleMatch -Quiet 'Child completed.')) { throw "Check $report" }
+$export = Join-Path $tracy 'tracy-csvexport.exe'
+rtk proxy $export (Join-Path $run 'boot.tracy') > (Join-Path $run 'cpu.csv')
+if ($LASTEXITCODE -ne 0) { throw 'Tracy CSV export failed' }
+```
+
+## Содержание трассы
+
+- `oh-scriptcore::` содержит вызовы сгенерированных импортов и точки входа моста.
+- `oh-scripthost::worker_permit_wait` измеряет ожидание разрешения рабочим потоком.
+- `oh-scripthost::driver_idle_wait` измеряет ожидание возврата разрешения драйвером.
+- Признаки полного захвата запуска с выбранным миром: отчёт загрузки содержит `Indexed installed world`, а CSV содержит `oh-scriptcore::oh_world_load_status` и обе зоны ожиданий.
+
+Локальная проверка на Steam 1.67.2.024037 и Mono 6.12.0.206 открыла `Sunset Valley.world` (6 766 записей ресурсов, 92 описания участков). Tracy записал 3 007 событий в зонах, в том числе 160 ожиданий рабочих потоков и 16 ожиданий драйвера. Проверка с DLL без Tracy прошла в обычном режиме. Запрос профилирования с этой DLL показал команду пересборки в `report.md`.
+
+Зоны ожиданий с разных потоков могут совпадать во времени. Вызовы нативного моста включают затраты на запись JSONL при запуске с `--script-boot-trace`. Для базового прогона P01 нужны замеры без записи аргументов, профиль Mono, кадры рендера и 50 игровых часов с активной семьёй из сохранения.

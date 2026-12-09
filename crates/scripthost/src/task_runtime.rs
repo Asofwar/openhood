@@ -69,16 +69,27 @@ impl Shared {
         self.state.lock().map_err(|_| TaskRuntimeError::Poisoned)
     }
 
-    fn wait_for_permit(&self, id: TaskId, state: MutexGuard<'_, State>) -> Result<bool> {
-        let state = self
-            .changed
-            .wait_while(state, |state| {
-                state.registrations.get(&id) == Some(&Registration::Active)
-                    && state.scheduler.running() != Some(id)
-            })
-            .map_err(|_| TaskRuntimeError::Poisoned)?;
+    fn wait_for_permit(&self, id: TaskId, mut state: MutexGuard<'_, State>) -> Result<bool> {
+        while state.registrations.get(&id) == Some(&Registration::Active)
+            && state.scheduler.running() != Some(id)
+        {
+            #[cfg(feature = "tracy")]
+            let _span = wait_span("oh-scripthost::worker_permit_wait");
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| TaskRuntimeError::Poisoned)?;
+        }
         Ok(state.scheduler.running() == Some(id))
     }
+}
+
+#[cfg(feature = "tracy")]
+fn wait_span(name: &'static str) -> Option<tracy_client::Span> {
+    if !tracy_client::Client::is_connected() {
+        return None;
+    }
+    tracy_client::Client::running().map(|client| client.span_alloc(Some(name), name, file!(), 0, 0))
 }
 
 impl TaskRuntime {
@@ -136,13 +147,21 @@ impl TaskRuntime {
     /// Waits until the current permit is released or the wall-clock timeout expires.
     /// This wait never advances simulation time.
     pub fn wait_until_idle(&self, timeout: Duration) -> Result<bool> {
-        let (state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(self.shared.lock()?, timeout, |state| {
-                state.scheduler.running().is_some()
-            })
-            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        let state = self.shared.lock()?;
+        if state.scheduler.running().is_none() {
+            return Ok(true);
+        }
+        if timeout.is_zero() {
+            return Ok(false);
+        }
+        let (state, _) = {
+            #[cfg(feature = "tracy")]
+            let _span = wait_span("oh-scripthost::driver_idle_wait");
+            self.shared
+                .changed
+                .wait_timeout_while(state, timeout, |state| state.scheduler.running().is_some())
+                .map_err(|_| TaskRuntimeError::Poisoned)?
+        };
         Ok(state.scheduler.running().is_none())
     }
 

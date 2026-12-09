@@ -11,6 +11,10 @@ use serde_json::Value;
 
 pub mod codegen;
 
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod profile;
+
 /// Checks the syntax of a world selection before passing it to a resource resolver.
 pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
     let mut components = path.components();

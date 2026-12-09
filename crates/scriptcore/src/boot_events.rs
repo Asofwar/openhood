@@ -17,6 +17,8 @@ pub(crate) fn transition_to_not_in_world() {
 /// Returns and clears the pending bootstrap notifications between worker passes.
 #[no_mangle]
 pub extern "system" fn oh_boot_take_events() -> u8 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_boot_take_events");
     REQUESTED.swap(0, Ordering::AcqRel)
 }
 

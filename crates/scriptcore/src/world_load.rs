@@ -49,6 +49,8 @@ pub(crate) fn request(name: &str) {
 /// Returns 0 before a request finishes, 1 for an indexed package, or -1 on failure.
 #[no_mangle]
 pub extern "system" fn oh_world_load_status() -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_world_load_status");
     match WORLD_LOAD.get() {
         None => 0,
         Some(Ok(_)) => 1,

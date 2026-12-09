@@ -522,6 +522,15 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         output,
         "#[export_name = {symbol:?}]\npub {safety}extern \"system\" fn oh_generated_{index}({params}){result} {{"
     ).unwrap();
+    let zone = format!(
+        "oh-scriptcore::{}::{}",
+        import.row.class, import.row.entry_point
+    );
+    writeln!(
+        output,
+        "    #[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call({zone:?});"
+    )
+    .unwrap();
     if import.trace {
         let args = import
             .arguments
@@ -575,6 +584,19 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn instruments_every_generated_entry_point_including_silent_aliases() {
+        let common = import(0x0600_0001, "Sims3Common.dll", "Shared", "i32");
+        let silent = import(0x0600_0002, "UTFConnector.dll", "Shared", "i32");
+        let generated = generate_stubs(&json!([common, silent]).to_string()).unwrap();
+        assert_eq!(
+            generated.rust_source.matches(
+                "#[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call(\"oh-scriptcore::Fixture.Native::Shared\");"
+            ).count(),
+            3
+        );
     }
 
     #[test]

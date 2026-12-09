@@ -110,6 +110,8 @@ fn valid_id(id: u64) -> bool {
 pub extern "system" fn oh_task_set_legacy_registration(
     callback: Option<LegacyRegistration>,
 ) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_set_legacy_registration");
     native(ERROR, || match callback {
         Some(callback) if LEGACY_REGISTRATION.set(callback).is_ok() => 1,
         _ => ERROR,
@@ -127,6 +129,8 @@ pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
 /// Registers a task before its managed thread is started.
 #[no_mangle]
 pub extern "system" fn oh_task_register(id: u64) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_register");
     native(ERROR, || {
         if !valid_id(id) {
             return ERROR;
@@ -142,6 +146,8 @@ pub extern "system" fn oh_task_register(id: u64) -> i32 {
 /// Waits on the calling worker until its first permit is granted.
 #[no_mangle]
 pub extern "system" fn oh_task_enter(id: u64) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_enter");
     native(ERROR, || {
         WORKER
             .try_with(|worker| {
@@ -175,6 +181,8 @@ pub extern "system" fn oh_task_enter(id: u64) -> i32 {
 /// Dispatches through an inclusive simulation tick, returning zero when idle.
 #[no_mangle]
 pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_dispatch");
     native(TICK_ERROR, || {
         if through == TICK_ERROR {
             return TICK_ERROR;
@@ -190,6 +198,8 @@ pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
 /// Makes legacy tasks that yielded in the previous pass ready at the current tick.
 #[no_mangle]
 pub extern "system" fn oh_task_begin_pass() -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_begin_pass");
     native(ERROR, || {
         status(tasks().runtime.begin_pass().map(|()| true))
     })
@@ -198,6 +208,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
 /// Waits for the current permit to be released without advancing simulation time.
 #[no_mangle]
 pub extern "system" fn oh_task_wait_idle(milliseconds: u32) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_wait_idle");
     native(ERROR, || {
         status(
             tasks()
@@ -210,12 +222,16 @@ pub extern "system" fn oh_task_wait_idle(milliseconds: u32) -> i32 {
 /// Returns the current simulation tick or the reserved error value.
 #[no_mangle]
 pub extern "system" fn oh_task_now() -> u64 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_now");
     native(TICK_ERROR, || tasks().runtime.now().unwrap_or(TICK_ERROR))
 }
 
 /// Cancels a waiting or pending task.
 #[no_mangle]
 pub extern "system" fn oh_task_cancel(id: u64) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_cancel");
     native(ERROR, || {
         if !valid_id(id) {
             return ERROR;
@@ -227,6 +243,8 @@ pub extern "system" fn oh_task_cancel(id: u64) -> i32 {
 /// Releases a registration when the managed thread failed to start.
 #[no_mangle]
 pub extern "system" fn oh_task_abandon(id: u64) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_abandon");
     native(ERROR, || {
         if !valid_id(id) {
             return ERROR;
@@ -238,6 +256,8 @@ pub extern "system" fn oh_task_abandon(id: u64) -> i32 {
 /// Completes the calling worker and acknowledges any cancellation.
 #[no_mangle]
 pub extern "system" fn oh_task_finish() -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_finish");
     native(ERROR, || {
         WORKER
             .try_with(|worker| {
@@ -261,6 +281,8 @@ pub extern "system" fn oh_task_finish() -> i32 {
 /// Sleeps for a finite delay and returns an I1 permit flag on resumption.
 #[no_mangle]
 pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_sleep");
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
@@ -299,6 +321,8 @@ fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeE
 /// Queues a sleeping worker. Returns zero for an optional request with no sleeper.
 #[no_mangle]
 pub extern "system" fn oh_task_wake(id: u64, assert_if_not_sleeping: i8) -> i8 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_wake");
     native(-1, || {
         if !valid_id(id) {
             return -1;
@@ -314,6 +338,8 @@ pub extern "system" fn oh_task_wake(id: u64, assert_if_not_sleeping: i8) -> i8 {
 /// Returns the ID of the task holding a permit on the calling thread.
 #[no_mangle]
 pub extern "system" fn oh_task_current() -> u64 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_current");
     native(0, || {
         WORKER
             .try_with(|worker| {

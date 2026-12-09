@@ -44,6 +44,8 @@ extern "system" {
 /// pointer only during the callback and owns the returned opaque handle.
 #[no_mangle]
 pub extern "system" fn oh_xml_enable(parser: Option<XmlParser>) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_xml_enable");
     catch_unwind(|| match configure(parser) {
         Ok(()) => 1,
         Err(error) => {

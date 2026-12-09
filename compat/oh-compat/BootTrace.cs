@@ -1,8 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace OpenHood.Compat
 {
@@ -21,70 +23,24 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_status", ExactSpelling = true)]
         private static extern int WorldLoadStatus();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
+        private static extern int StartProfile();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_connected", ExactSpelling = true)]
+        private static extern int ProfileConnected();
+
         public static byte[] Run()
         {
             try
             {
-                Stage("mount installed resources for managed lookups");
-                ResourceBridge.Enable();
-                Stage("bind managed task registration");
-                ManagedTaskBridge.EnableLegacyRegistration();
+                bool profile = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
+                if (profile)
+                    WaitForProfile();
 
-                Assembly scriptCore = Assembly.Load("ScriptCore");
-                Construct(scriptCore, "ScriptCore.Simulator");
-                Construct(scriptCore, "ScriptCore.NameGuidMapService");
-                Construct(scriptCore, "ScriptCore.GameUtils");
-                Construct(scriptCore, "ScriptCore.CameraController");
-                Construct(scriptCore, "ScriptCore.LoadSaveManager");
-                Construct(scriptCore, "ScriptCore.OnlineFeatures");
-                Construct(scriptCore, "ScriptCore.SocialFeatures");
-                Construct(scriptCore, "ScriptCore.UIManager");
-                Construct(scriptCore, "ScriptCore.World");
-                Construct(scriptCore, "ScriptCore.CASUtils");
-                Construct(scriptCore, "ScriptCore.DeviceConfig");
-                Construct(scriptCore, "ScriptCore.Audio");
-                Construct(scriptCore, "ScriptCore.VideoRecorder");
-                Stage("ScriptCore.StopWatch factory");
-                RuntimeHelpers.RunClassConstructor(
-                    scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
-                Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
-                Construct(gameplay, "Sims3.Gameplay.Gameflow");
-
-                Assembly simInterface = Assembly.Load("SimIFace");
-                Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
-                bool startupSent = false;
-                for (long tick = 0; tick < StartupTicks; ++tick)
-                {
-                    Stage("dispatch startup tasks at game tick " + tick);
-                    int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
-                    ResourceBridge.CheckFailures();
-                    int worldStatus = WorldLoadStatus();
-                    if (worldStatus == 1)
-                        return new byte[0];
-                    if (worldStatus < 0)
-                        throw new InvalidOperationException("Unable to open the requested world package.");
-                    if (dispatched == InitialTickDispatchLimit)
-                    {
-                        return Encoding.UTF8.GetBytes(
-                            "Startup dispatch limit reached at game tick " + tick + " ("
-                            + InitialTickDispatchLimit + " worker permits). See the native trace.");
-                    }
-                    byte events = TakeNativeEvents();
-                    if ((events & StartupComplete) != 0 && !startupSent)
-                    {
-                        Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
-                        startupSent = true;
-                    }
-                    if ((events & EnterNotInWorld) != 0)
-                        Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
-                }
-
-                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
-                {
-                    return Encoding.UTF8.GetBytes(
-                        "The selected world was not requested within the startup trace horizon.");
-                }
-                return new byte[0];
+                byte[] report = RunStartup();
+                if (profile)
+                    FinishProfile();
+                return report;
             }
             catch (Exception error)
             {
@@ -97,6 +53,110 @@ namespace OpenHood.Compat
                     report += "\n" + stack;
                 return Encoding.UTF8.GetBytes(report);
             }
+        }
+
+        private static byte[] RunStartup()
+        {
+            Stage("mount installed resources for managed lookups");
+            ResourceBridge.Enable();
+            Stage("bind managed task registration");
+            ManagedTaskBridge.EnableLegacyRegistration();
+
+            Assembly scriptCore = Assembly.Load("ScriptCore");
+            Construct(scriptCore, "ScriptCore.Simulator");
+            Construct(scriptCore, "ScriptCore.NameGuidMapService");
+            Construct(scriptCore, "ScriptCore.GameUtils");
+            Construct(scriptCore, "ScriptCore.CameraController");
+            Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            Construct(scriptCore, "ScriptCore.OnlineFeatures");
+            Construct(scriptCore, "ScriptCore.SocialFeatures");
+            Construct(scriptCore, "ScriptCore.UIManager");
+            Construct(scriptCore, "ScriptCore.World");
+            Construct(scriptCore, "ScriptCore.CASUtils");
+            Construct(scriptCore, "ScriptCore.DeviceConfig");
+            Construct(scriptCore, "ScriptCore.Audio");
+            Construct(scriptCore, "ScriptCore.VideoRecorder");
+            Stage("ScriptCore.StopWatch factory");
+            RuntimeHelpers.RunClassConstructor(
+                scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
+            Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
+            Construct(gameplay, "Sims3.Gameplay.Gameflow");
+
+            Assembly simInterface = Assembly.Load("SimIFace");
+            Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
+            bool startupSent = false;
+            for (long tick = 0; tick < StartupTicks; ++tick)
+            {
+                Stage("dispatch startup tasks at game tick " + tick);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
+                ResourceBridge.CheckFailures();
+                int worldStatus = WorldLoadStatus();
+                if (worldStatus == 1)
+                    return new byte[0];
+                if (worldStatus < 0)
+                    throw new InvalidOperationException("Unable to open the requested world package.");
+                if (dispatched == InitialTickDispatchLimit)
+                {
+                    return Encoding.UTF8.GetBytes(
+                        "Startup dispatch limit reached at game tick " + tick + " ("
+                        + InitialTickDispatchLimit + " worker permits). See the native trace.");
+                }
+                byte events = TakeNativeEvents();
+                if ((events & StartupComplete) != 0 && !startupSent)
+                {
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
+                    startupSent = true;
+                }
+                if ((events & EnterNotInWorld) != 0)
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
+            }
+
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
+            {
+                return Encoding.UTF8.GetBytes(
+                    "The selected world was not requested within the startup trace horizon.");
+            }
+            return new byte[0];
+        }
+
+        private static void WaitForProfile()
+        {
+            Stage("wait for Tracy capture");
+            try
+            {
+                if (StartProfile() != 1)
+                    throw new InvalidOperationException("Rebuild the generated native DLL with -p oh-scriptcore --features tracy.");
+
+                Stopwatch timeout = Stopwatch.StartNew();
+                while (timeout.ElapsedMilliseconds < 10000)
+                {
+                    if (ProfileConnected() == 1)
+                    {
+                        Stage("Tracy capture connected");
+                        return;
+                    }
+                    Thread.Sleep(25);
+                }
+                throw new TimeoutException("No Tracy capture connected within 10 seconds.");
+            }
+            catch (EntryPointNotFoundException)
+            {
+                throw new EntryPointNotFoundException(
+                    "The profiling entry points are missing. Build the native bridge with -p oh-scriptcore --features tracy.");
+            }
+        }
+
+        private static void FinishProfile()
+        {
+            if (ProfileConnected() != 1)
+                throw new InvalidOperationException("Tracy disconnected before startup finished.");
+
+            // Give the collector time to disconnect normally and drain the native queue.
+            Stopwatch timeout = Stopwatch.StartNew();
+            while (ProfileConnected() == 1 && timeout.ElapsedMilliseconds < 10000)
+                Thread.Sleep(25);
+            if (ProfileConnected() == 1)
+                throw new TimeoutException("Tracy did not finish within 10 seconds of startup.");
         }
 
         private static void Construct(Assembly assembly, string name)
