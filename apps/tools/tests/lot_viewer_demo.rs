@@ -71,6 +71,30 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     )?;
     let target = RenderTarget::new(&device, [256, 192]);
     {
+        let coast = format!(
+            "world:{}#D063545B:00000000:6C11001E9341C330",
+            world.display()
+        );
+        let mut lot = open_lot(
+            &coast,
+            &[],
+            0,
+            128 * 1024 * 1024,
+            (&device, &queue),
+            &preview,
+        )?;
+        lot.configure_clear_noon_lighting()?;
+        // Both eyes clear the terrain and straddle the lot-local sea level, -4.6565285 m.
+        let mut camera = lot.start;
+        camera.eye = [0.1, -4.25, 39.9].into();
+        let above = camera
+            .view(target.size)?
+            .terrain_fog()
+            .expect("clear-noon fog above the residential coast");
+        camera.eye.y = -5.0;
+        assert_eq!(camera.view(target.size)?.terrain_fog(), Some(above));
+    }
+    {
         // The authored composite chains fit this budget alongside local paint.
         // The six 1024² close-terrain chains do not.
         let mut low_budget = open_lot(

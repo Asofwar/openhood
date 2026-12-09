@@ -193,10 +193,7 @@ impl LotCamera {
                     }),
                     45_f32.to_radians(),
                 )?;
-                if let Some((profile, fog)) = profile
-                    .zip(self.clear_noon_fog)
-                    .filter(|(_, fog)| self.eye.y >= fog.sea_surface_y)
-                {
+                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
                     Ok(view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?))
                 } else {
                     Ok(view)
