@@ -39,6 +39,7 @@ enum Request {
     Load(Vec<u8>, Reply<()>),
     Resolve(String, Reply<()>),
     MapNativeLibrary(String, PathBuf, Reply<()>),
+    ResolveNativeMethods(Reply<usize>),
     Invoke(String, String, Vec<ManagedValue>, Reply<ManagedValue>),
 }
 
@@ -80,6 +81,12 @@ impl ScriptHost {
         let library = std::fs::canonicalize(library).context("locate native import library")?;
         ensure!(library.is_file(), "native import library must be a file");
         self.request(|reply| Request::MapNativeLibrary(module.to_owned(), library, reply))
+    }
+
+    /// Resolves every import in registered images whose module was explicitly mapped.
+    /// Does not execute imported functions or validate the managed wrapper's marshaling.
+    pub fn resolve_mapped_native_imports(&mut self) -> Result<usize> {
+        self.request(Request::ResolveNativeMethods)
     }
 
     /// Invokes a supported static managed method.
@@ -151,6 +158,7 @@ fn start(root: PathBuf) -> Result<Sender<Request>> {
 struct LoadedAssembly {
     handle: ffi::Assembly,
     declared_types: Vec<String>,
+    imports: Vec<oh_formats::clr::NativeMethod>,
 }
 
 struct Engine {
@@ -171,6 +179,10 @@ impl Engine {
             }
             Request::MapNativeLibrary(module, library, reply) => {
                 let _ = reply.send(self.map_native_library(module, library));
+            }
+            Request::ResolveNativeMethods(reply) => {
+                self.invoked = true;
+                let _ = reply.send(self.resolve_mapped_native_imports());
             }
             Request::Invoke(type_name, method, args, reply) => {
                 self.invoked = true;
@@ -216,9 +228,31 @@ impl Engine {
             LoadedAssembly {
                 handle,
                 declared_types: metadata.declared_types,
+                imports: metadata.native_methods,
             },
         );
         Ok(())
+    }
+
+    fn resolve_mapped_native_imports(&self) -> Result<usize> {
+        let mut resolved = 0;
+        for assembly in self.assemblies.values() {
+            for import in &assembly.imports {
+                let Some(module) = &import.module else {
+                    continue;
+                };
+                if !self.native_libraries.contains(module) {
+                    continue;
+                }
+                self.runtime
+                    .resolve_native_method(assembly.handle, import.metadata_token)
+                    .with_context(|| {
+                        format!("resolve {}.{} in {module}", import.class, import.name)
+                    })?;
+                resolved += 1;
+            }
+        }
+        Ok(resolved)
     }
 
     fn invoke(&self, type_name: &str, method: &str, args: &[ManagedValue]) -> Result<ManagedValue> {

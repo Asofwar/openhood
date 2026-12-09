@@ -2572,6 +2572,7 @@ dependencies = [
  "oh-save",
  "oh-script",
  "oh-scriptcore",
+ "oh-scripthost",
  "oh-sim",
  "oh-ui",
  "oh-vfs",

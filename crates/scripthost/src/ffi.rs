@@ -81,6 +81,9 @@ mono_api! {
     mono_metadata_decode_row_col(*const MonoTableInfo, c_int, u32) -> u32;
     mono_assembly_load_from_full(*mut MonoImage, *const c_char, *mut c_int, c_int) -> *mut MonoAssembly;
     mono_assembly_get_image(*mut MonoAssembly) -> *mut MonoImage;
+    mono_get_method(*mut MonoImage, u32, *mut MonoClass) -> *mut MonoMethod;
+    mono_lookup_pinvoke_call(*mut MonoMethod, *mut *const c_char, *mut *const c_char) -> *mut c_void;
+    mono_free(*mut c_void);
     mono_assembly_name_new(*const c_char) -> *mut MonoAssemblyName;
     mono_assembly_name_free(*mut MonoAssemblyName);
     mono_assembly_load(*mut MonoAssemblyName, *const c_char, *mut c_int) -> *mut MonoAssembly;
@@ -243,6 +246,49 @@ impl Runtime {
             "could not resolve {display_name}: {}",
             self.image_error(status)
         );
+        Ok(())
+    }
+
+    pub(crate) fn resolve_native_method(&self, assembly: Assembly, token: u32) -> Result<()> {
+        const PINVOKE: u32 = 0x2000;
+        // The token comes from the exact loaded image's MethodDef table.
+        let image = unsafe { (self.api.mono_assembly_get_image)(assembly.0.as_ptr()) };
+        ensure!(!image.is_null(), "loaded assembly has no image");
+        let method = unsafe { (self.api.mono_get_method)(image, token, null_mut()) };
+        ensure!(
+            !method.is_null(),
+            "Mono did not find MethodDef {token:#010x}"
+        );
+        let flags = unsafe { (self.api.mono_method_get_flags)(method, null_mut()) };
+        ensure!(
+            flags & PINVOKE != 0,
+            "MethodDef {token:#010x} is not a native import"
+        );
+        let mut error_class = null();
+        let mut error_argument = null();
+        let resolved = unsafe {
+            (self.api.mono_lookup_pinvoke_call)(method, &mut error_class, &mut error_argument)
+        };
+        if resolved.is_null() {
+            let detail = unsafe {
+                let class = (!error_class.is_null())
+                    .then(|| CStr::from_ptr(error_class).to_string_lossy().into_owned());
+                let argument = (!error_argument.is_null()).then(|| {
+                    let text = CStr::from_ptr(error_argument)
+                        .to_string_lossy()
+                        .into_owned();
+                    // Mono transfers ownership of the error argument to the caller.
+                    (self.api.mono_free)(error_argument.cast_mut().cast());
+                    text
+                });
+                format!(
+                    "{} {}",
+                    class.as_deref().unwrap_or("unresolved"),
+                    argument.as_deref().unwrap_or("")
+                )
+            };
+            bail!("native import {token:#010x} failed: {detail}");
+        }
         Ok(())
     }
 

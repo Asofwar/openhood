@@ -29,6 +29,8 @@ mod lot_links;
 mod motion_formats;
 #[path = "s3inspect/native_api.rs"]
 mod native_api;
+#[path = "s3inspect/native_stubs.rs"]
+mod native_stubs;
 #[path = "s3inspect/objects.rs"]
 mod objects;
 #[path = "s3inspect/stats.rs"]
@@ -80,6 +82,28 @@ enum Command {
         /// Maximum number of initial calls to display.
         #[arg(long, default_value_t = 20)]
         first: usize,
+    },
+    /// Generate Windows x64 Rust stubs from the installed managed import inventory.
+    NativeStubs {
+        game_dir: PathBuf,
+        #[arg(long)]
+        cecil: PathBuf,
+        #[arg(long)]
+        compat: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
+    /// Run one installed ScriptCore status import against a generated stub library.
+    NativeProbe {
+        game_dir: PathBuf,
+        #[arg(long)]
+        cecil: PathBuf,
+        #[arg(long)]
+        compat: PathBuf,
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(long)]
+        aliases: PathBuf,
     },
     /// Report native imports and base-library references from managed assemblies.
     NativeApi {
@@ -239,6 +263,19 @@ fn main() -> Result<()> {
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
         Command::TraceStats { path, first } => trace_stats::run(&path, first, &mut output),
+        Command::NativeStubs {
+            game_dir,
+            cecil,
+            compat,
+            output_dir,
+        } => native_stubs::generate(&game_dir, &cecil, &compat, &output_dir, &mut output),
+        Command::NativeProbe {
+            game_dir,
+            cecil,
+            compat,
+            library,
+            aliases,
+        } => native_stubs::probe(&game_dir, &cecil, &compat, &library, &aliases, &mut output),
         Command::NativeApi {
             game_dir,
             format,

@@ -12,6 +12,12 @@ namespace OpenHood.Compat
         private static readonly object sync = new object();
         private static readonly MemoryAssemblyResolver dependencies = new MemoryAssemblyResolver();
 
+        internal static T WithDependencies<T>(Func<MemoryAssemblyResolver, T> action)
+        {
+            lock (sync)
+                return action(dependencies);
+        }
+
         /// <summary>Registers metadata for an in-memory dependency until cleared.</summary>
         public static bool RegisterDependency(byte[] image)
         {

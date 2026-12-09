@@ -1,0 +1,463 @@
+//! Rust source generation for inspected Windows x64 native imports.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write};
+
+use serde::Deserialize;
+
+/// The stubs and the metadata substitutions required for ambiguous imports.
+#[derive(Debug)]
+pub struct GeneratedStubs {
+    pub rust_source: String,
+    pub aliases: Vec<Alias>,
+    pub import_count: usize,
+    pub entry_point_count: usize,
+}
+
+/// A distinct Rust export for a specific managed MethodDef.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Alias {
+    pub assembly: String,
+    pub token: u32,
+    pub symbol: String,
+}
+
+/// A malformed manifest or unsupported import in an otherwise valid manifest.
+#[derive(Debug)]
+pub enum GenerateError {
+    Json(serde_json::Error),
+    Imports(Vec<String>),
+}
+
+impl fmt::Display for GenerateError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(output, "invalid native manifest: {error}"),
+            Self::Imports(errors) => {
+                write!(output, "cannot generate native stubs")?;
+                for error in errors {
+                    write!(output, "\n{error}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for GenerateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(error) => Some(error),
+            Self::Imports(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Import {
+    assembly: String,
+    token: u32,
+    class: String,
+    module: String,
+    entry_point: String,
+    result: Option<String>,
+    arguments: Vec<Argument>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Argument {
+    name: String,
+    kind: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum AbiKind {
+    Void,
+    Scalar(&'static str),
+    Pointer,
+    AnsiString,
+    WideString,
+    BString,
+    Aggregate(u32),
+}
+
+impl AbiKind {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        Ok(match value {
+            Some("void") => Self::Void,
+            Some("i8") => Self::Scalar("i8"),
+            Some("u8") => Self::Scalar("u8"),
+            Some("i16") => Self::Scalar("i16"),
+            Some("u16") => Self::Scalar("u16"),
+            Some("i32") => Self::Scalar("i32"),
+            Some("u32") => Self::Scalar("u32"),
+            Some("i64") => Self::Scalar("i64"),
+            Some("u64") => Self::Scalar("u64"),
+            Some("f32") => Self::Scalar("f32"),
+            Some("f64") => Self::Scalar("f64"),
+            Some("ptr") => Self::Pointer,
+            Some("cstr") => Self::AnsiString,
+            Some("wstr") => Self::WideString,
+            Some("bstr") => Self::BString,
+            Some(value) if value.starts_with("aggregate:") => {
+                let size = value["aggregate:".len()..]
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&size| size > 0)
+                    .ok_or_else(|| format!("invalid aggregate size in {value:?}"))?;
+                Self::Aggregate(size as u32)
+            }
+            Some(value) => return Err(format!("unsupported ABI kind {value:?}")),
+            None => return Err("missing ABI kind".to_owned()),
+        })
+    }
+
+    fn rust_type(self) -> String {
+        match self {
+            Self::Void => "()".to_owned(),
+            Self::Scalar(ty) => ty.to_owned(),
+            Self::Pointer => "*mut core::ffi::c_void".to_owned(),
+            Self::AnsiString => "*const u8".to_owned(),
+            Self::WideString | Self::BString => "*const u16".to_owned(),
+            Self::Aggregate(size) => format!("NativeAggregate{size}"),
+        }
+    }
+
+    fn default_result(self) -> String {
+        match self {
+            Self::Void => String::new(),
+            Self::Scalar("f32" | "f64") => "0.0".to_owned(),
+            Self::Scalar(_) => "0".to_owned(),
+            Self::Pointer => "core::ptr::null_mut()".to_owned(),
+            Self::AnsiString | Self::WideString | Self::BString => "core::ptr::null()".to_owned(),
+            Self::Aggregate(size) => format!("NativeAggregate{size}([0; {size}])"),
+        }
+    }
+
+    fn trace_expression(self, index: usize, name: &str) -> String {
+        if is_secret(name) {
+            return "serde_json::Value::from(\"[REDACTED]\")".to_owned();
+        }
+        match self {
+            Self::Scalar(_) => format!("serde_json::Value::from(_arg{index})"),
+            Self::Pointer => format!("serde_json::Value::from(format!(\"{{:p}}\", _arg{index}))"),
+            Self::AnsiString => format!("unsafe {{ crate::ansi_argument(_arg{index}) }}"),
+            Self::WideString => format!("unsafe {{ crate::wide_argument(_arg{index}) }}"),
+            Self::BString => format!("unsafe {{ crate::bstr_argument(_arg{index}) }}"),
+            Self::Aggregate(size) => {
+                format!("serde_json::Value::from(\"<{size}-byte aggregate>\")")
+            }
+            Self::Void => unreachable!("void arguments are rejected when loading the manifest"),
+        }
+    }
+}
+
+fn is_secret(name: &str) -> bool {
+    let name = name.trim_start_matches('_').to_ascii_lowercase();
+    matches!(name.as_str(), "password" | "token" | "credentials")
+}
+
+struct ValidatedImport {
+    row: Import,
+    trace: bool,
+    result: AbiKind,
+    arguments: Vec<AbiKind>,
+}
+
+impl ValidatedImport {
+    fn new(row: Import, trace: bool) -> Result<Self, String> {
+        if let Some(error) = &row.error {
+            return Err(error.clone());
+        }
+        if row.assembly.is_empty()
+            || row
+                .assembly
+                .chars()
+                .any(|ch| matches!(ch, '\t' | '\r' | '\n' | '\0'))
+        {
+            return Err("invalid assembly name".to_owned());
+        }
+        if row.token & 0xff00_0000 != 0x0600_0000 || row.token & 0x00ff_ffff == 0 {
+            return Err("expected a MethodDef token".to_owned());
+        }
+        if row.entry_point.is_empty()
+            || !row.entry_point.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'.' | b'@' | b'?' | b'$' | b'-')
+            })
+        {
+            return Err("invalid native export name".to_owned());
+        }
+        let result =
+            AbiKind::parse(row.result.as_deref()).map_err(|error| format!("return: {error}"))?;
+        let arguments = row
+            .arguments
+            .iter()
+            .enumerate()
+            .map(|(index, argument)| {
+                AbiKind::parse(argument.kind.as_deref())
+                    .and_then(|kind| match kind {
+                        AbiKind::Void => Err("void is not an argument type".to_owned()),
+                        other => Ok(other),
+                    })
+                    .map_err(|error| format!("argument {}: {error}", index + 1))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            row,
+            trace,
+            result,
+            arguments,
+        })
+    }
+}
+
+/// Generates Windows x64 extern-system exports for Sims3Common and UTFConnector.
+///
+/// The latter exports return the same typed defaults without logging a call.
+/// Import declarations with an ambiguous export name each receive a distinct alias.
+pub fn generate_stubs(json: &str) -> Result<GeneratedStubs, GenerateError> {
+    let rows: Vec<Import> = serde_json::from_str(json).map_err(GenerateError::Json)?;
+    let mut groups = BTreeMap::<String, Vec<ValidatedImport>>::new();
+    let mut method_defs = BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut aggregates = BTreeSet::new();
+
+    for row in rows {
+        let module = row.module.to_ascii_lowercase();
+        let trace = match module.as_str() {
+            "sims3common" | "sims3common.dll" => true,
+            "utfconnector" | "utfconnector.dll" => false,
+            _ => continue,
+        };
+        let description = format!(
+            "{}:{:#010x} {}!{}",
+            row.assembly, row.token, row.module, row.entry_point
+        );
+        match ValidatedImport::new(row, trace) {
+            Ok(import) => {
+                let identity = (import.row.assembly.clone(), import.row.token);
+                if !method_defs.insert(identity) {
+                    errors.push(format!("{description}: duplicate MethodDef"));
+                    continue;
+                }
+                for kind in import.arguments.iter().chain([&import.result]) {
+                    if let AbiKind::Aggregate(size) = kind {
+                        aggregates.insert(*size);
+                    }
+                }
+                groups
+                    .entry(import.row.entry_point.clone())
+                    .or_default()
+                    .push(import);
+            }
+            Err(error) => errors.push(format!("{description}: {error}")),
+        }
+    }
+    if groups.is_empty() && errors.is_empty() {
+        errors.push("manifest has no supported native imports".to_owned());
+    }
+    if !errors.is_empty() {
+        errors.sort_unstable();
+        return Err(GenerateError::Imports(errors));
+    }
+
+    let generated = emit_stubs(groups, aggregates, method_defs.len());
+    Ok(generated)
+}
+
+fn emit_stubs(
+    groups: BTreeMap<String, Vec<ValidatedImport>>,
+    aggregates: BTreeSet<u32>,
+    import_count: usize,
+) -> GeneratedStubs {
+    let mut rust_source =
+        String::from("// Generated from an inspected Windows x64 import manifest.\n");
+    for size in aggregates {
+        // Win64 passes 1/2/4/8-byte aggregates as integers, all other sizes
+        // indirectly. The stubs do not read their opaque bytes.
+        writeln!(
+            rust_source,
+            "#[repr(C)]\npub struct NativeAggregate{size}([u8; {size}]);"
+        )
+        .unwrap();
+    }
+    let entry_point_count = groups.len();
+    let originals: BTreeSet<_> = groups.keys().cloned().collect();
+    let mut aliases = Vec::new();
+    let mut symbol_index = 0usize;
+    let mut function_index = 0usize;
+    for (symbol, mut imports) in groups {
+        imports.sort_unstable_by(|left, right| {
+            (&left.row.assembly, left.row.token).cmp(&(&right.row.assembly, right.row.token))
+        });
+        // Retain the original export. Mono uses an alias for every declaration
+        // of this symbol whenever multiple MethodDefs import it.
+        emit_function(&mut rust_source, &imports[0], &symbol, function_index);
+        function_index += 1;
+        if imports.len() > 1 {
+            for import in imports {
+                let symbol = loop {
+                    let candidate = format!("__openhood_stub_{symbol_index}");
+                    symbol_index += 1;
+                    if !originals.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                emit_function(&mut rust_source, &import, &symbol, function_index);
+                function_index += 1;
+                aliases.push(Alias {
+                    assembly: import.row.assembly,
+                    token: import.row.token,
+                    symbol,
+                });
+            }
+        }
+    }
+    GeneratedStubs {
+        rust_source,
+        aliases,
+        import_count,
+        entry_point_count,
+    }
+}
+
+fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, index: usize) {
+    let params = import
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| format!("_arg{index}: {}", kind.rust_type()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reads_strings = import.trace
+        && import
+            .arguments
+            .iter()
+            .zip(&import.row.arguments)
+            .any(|(kind, argument)| {
+                matches!(
+                    kind,
+                    AbiKind::AnsiString | AbiKind::WideString | AbiKind::BString
+                ) && !is_secret(&argument.name)
+            });
+    output.push('\n');
+    let safety = if reads_strings {
+        output.push_str(
+            "/// # Safety\n/// Non-null string arguments must be readable, NUL-terminated Mono buffers.\n",
+        );
+        "unsafe "
+    } else {
+        ""
+    };
+    let result = match import.result {
+        AbiKind::Void => String::new(),
+        kind => format!(" -> {}", kind.rust_type()),
+    };
+    writeln!(
+        output,
+        "#[export_name = {symbol:?}]\npub {safety}extern \"system\" fn oh_generated_{index}({params}){result} {{"
+    ).unwrap();
+    if import.trace {
+        let args = import
+            .arguments
+            .iter()
+            .zip(&import.row.arguments)
+            .enumerate()
+            .map(|(index, (kind, argument))| kind.trace_expression(index, &argument.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "    crate::record_native_call({:?}, {:?}, vec![{args}]);",
+            import.row.class, import.row.entry_point
+        )
+        .unwrap();
+    }
+    let default = import.result.default_result();
+    if !default.is_empty() {
+        writeln!(output, "    {default}").unwrap();
+    }
+    writeln!(output, "}}").unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn import(token: u32, module: &str, entry_point: &str, result: &str) -> Value {
+        json!({
+            "assembly": "Fixture",
+            "token": token,
+            "class": "Fixture.Native",
+            "module": module,
+            "entry_point": entry_point,
+            "result": result,
+            "arguments": [
+                {"name": "number", "kind": "f64"},
+                {"name": "text", "kind": "wstr"},
+                {"name": "password", "kind": "cstr"},
+                {"name": "address", "kind": "ptr"}
+            ],
+            "error": null
+        })
+    }
+
+    #[test]
+    fn generates_typed_default_stubs_and_aliases_every_ambiguous_declaration() {
+        let common = import(0x0600_0001, "Sims3Common", "Native", "aggregate:12");
+        let silent = import(0x0600_0002, "UTFConnector.dll", "Native", "i32");
+        let other = import(0x0600_0003, "Sims3Common.dll", "Other", "void");
+        let forward = generate_stubs(&json!([common, silent, other]).to_string()).unwrap();
+        let reverse = generate_stubs(&json!([other, silent, common]).to_string()).unwrap();
+        assert_eq!(forward.rust_source, reverse.rust_source);
+        assert_eq!(forward.aliases, reverse.aliases);
+        assert_eq!(forward.import_count, 3);
+        assert_eq!(forward.entry_point_count, 2);
+        assert_eq!(forward.aliases.len(), 2);
+        assert_ne!(forward.aliases[0].symbol, forward.aliases[1].symbol);
+        assert_eq!(forward.aliases[0].token, 0x0600_0001);
+        assert_eq!(forward.aliases[1].token, 0x0600_0002);
+        assert!(forward.rust_source.contains("extern \"system\""));
+        assert!(forward.rust_source.contains("#[export_name = \"Native\"]"));
+        assert!(forward.rust_source.contains("#[export_name = \"Other\"]"));
+        assert!(forward
+            .rust_source
+            .contains("struct NativeAggregate12([u8; 12])"));
+        assert!(forward.rust_source.contains("NativeAggregate12([0; 12])"));
+        assert!(forward.rust_source.contains("_arg0: f64"));
+        assert!(forward.rust_source.contains("crate::wide_argument(_arg1)"));
+        assert!(!forward.rust_source.contains("crate::ansi_argument(_arg2)"));
+        assert!(forward.rust_source.contains("[REDACTED]"));
+        assert!(forward.rust_source.contains("format!(\"{:p}\", _arg3)"));
+        // Both original representatives and aliases may be entered directly.
+        // The silent alias never calls the trace hook.
+        assert_eq!(
+            forward
+                .rust_source
+                .matches("crate::record_native_call")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn rejects_bad_native_shapes_without_emitting_a_partial_library() {
+        let mut malformed = import(0x0600_0001, "Sims3Common", "Bad", "void");
+        malformed["arguments"][0]["kind"] = Value::Null;
+        let mut missing = import(0x0600_0002, "Sims3Common", "Missing", "void");
+        missing["error"] = json!("missing return layout");
+        let broken = generate_stubs(&json!([malformed, missing]).to_string()).unwrap_err();
+        let error = broken.to_string();
+        assert!(error.contains("Bad") && error.contains("argument"));
+        assert!(error.contains("Missing") && error.contains("missing return layout"));
+
+        let injection = import(0x0600_0003, "Sims3Common", "Bad\nExport", "i32");
+        assert!(generate_stubs(&json!([injection]).to_string()).is_err());
+        let duplicate = import(0x0600_0004, "Sims3Common", "Repeated", "i32");
+        assert!(generate_stubs(&json!([duplicate, duplicate]).to_string()).is_err());
+        assert!(generate_stubs("[]").is_err());
+    }
+}
