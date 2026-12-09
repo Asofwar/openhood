@@ -1,0 +1,206 @@
+//! In-process host for managed CLI assemblies.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{
+    mpsc::{self, Sender},
+    OnceLock,
+};
+
+use anyhow::{anyhow, ensure, Context, Result};
+
+#[allow(unsafe_code)]
+mod ffi;
+mod legacy;
+
+pub use legacy::LegacyLoadReport;
+
+/// Value in a supported static managed method signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedValue {
+    Void,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    Bytes(Vec<u8>),
+}
+
+/// A handle to the process-wide managed runtime.
+///
+/// Calls are serialized on its owning thread. Managed code executes with the process's
+/// privileges. Use assemblies from trusted sources and keep Mono loaded until process exit.
+pub struct ScriptHost {
+    requests: Sender<Request>,
+}
+
+type Reply<T> = Sender<Result<T>>;
+
+enum Request {
+    Load(Vec<u8>, Reply<()>),
+    Resolve(String, Reply<()>),
+    Invoke(String, String, Vec<ManagedValue>, Reply<ManagedValue>),
+}
+
+static HOST: OnceLock<Result<Sender<Request>, String>> = OnceLock::new();
+
+impl ScriptHost {
+    /// Initializes or obtains Mono from the root specified by `OPENHOOD_MONO_DIR`.
+    pub fn new() -> Result<Self> {
+        let requests = match HOST.get() {
+            Some(requests) => requests,
+            None => {
+                let root = std::env::var_os("OPENHOOD_MONO_DIR")
+                    .filter(|path| !path.is_empty())
+                    .context("set OPENHOOD_MONO_DIR to the Mono installation root")?;
+                let root = std::fs::canonicalize(root).context("locate the Mono installation")?;
+                HOST.get_or_init(|| start(root).map_err(|error| format!("{error:#}")))
+            }
+        }
+        .as_ref()
+        .map_err(|error| anyhow!("{error}"))?;
+        Ok(Self {
+            requests: requests.clone(),
+        })
+    }
+
+    /// Registers an application image from memory. Framework libraries come from
+    /// the configured Mono installation.
+    pub fn load_assembly_from_memory(&mut self, bytes: &[u8]) -> Result<()> {
+        self.request(|reply| Request::Load(bytes.to_vec(), reply))
+    }
+
+    /// Resolves an assembly by simple name or by full CLR display name.
+    pub fn resolve_reference(&mut self, display_name: &str) -> Result<()> {
+        self.request(|reply| Request::Resolve(display_name.to_owned(), reply))
+    }
+
+    /// Invokes a supported static managed method.
+    pub fn invoke_static(
+        &mut self,
+        type_name: &str,
+        method_name: &str,
+        args: &[ManagedValue],
+    ) -> Result<ManagedValue> {
+        self.request(|reply| {
+            Request::Invoke(
+                type_name.to_owned(),
+                method_name.to_owned(),
+                args.to_vec(),
+                reply,
+            )
+        })
+    }
+
+    fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T> {
+        let (reply, result) = mpsc::channel();
+        self.requests
+            .send(build(reply))
+            .map_err(|_| anyhow!("Mono hosting thread stopped"))?;
+        result.recv().context("Mono hosting thread stopped")?
+    }
+}
+
+fn start(root: PathBuf) -> Result<Sender<Request>> {
+    ensure!(
+        cfg!(all(windows, target_arch = "x86_64")),
+        "S03 requires Windows x64"
+    );
+    let library = root.join("bin").join("mono-2.0-sgen.dll");
+    let assemblies = root.join("lib");
+    let config = root.join("etc");
+    let (requests, queue) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("openhood-mono".to_owned())
+        .spawn(move || {
+            let runtime = ffi::Runtime::new(&library, &assemblies, &config);
+            let engine = runtime.map(|runtime| Engine {
+                runtime,
+                assemblies: BTreeMap::new(),
+            });
+            let mut engine = match engine {
+                Ok(engine) => engine,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_ok() {
+                for request in queue {
+                    engine.handle(request);
+                }
+            }
+        })
+        .context("start the Mono hosting thread")?;
+    initialized
+        .recv()
+        .context("Mono initialization thread stopped")??;
+    Ok(requests)
+}
+
+struct LoadedAssembly {
+    handle: ffi::Assembly,
+    declared_types: Vec<String>,
+}
+
+struct Engine {
+    runtime: ffi::Runtime,
+    assemblies: BTreeMap<String, LoadedAssembly>,
+}
+
+impl Engine {
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::Load(bytes, reply) => {
+                let _ = reply.send(self.load(&bytes));
+            }
+            Request::Resolve(name, reply) => {
+                let _ = reply.send(self.runtime.resolve_reference(&name));
+            }
+            Request::Invoke(type_name, method, args, reply) => {
+                let _ = reply.send(self.invoke(&type_name, &method, &args));
+            }
+        }
+    }
+
+    fn load(&mut self, bytes: &[u8]) -> Result<()> {
+        let metadata = oh_formats::clr::inventory(bytes).context("read CLI assembly metadata")?;
+        let identity = metadata.name.to_ascii_lowercase();
+        ensure!(
+            !matches!(identity.as_str(), "mscorlib" | "system" | "system.xml"),
+            "framework assembly {} must be resolved from Mono",
+            metadata.name
+        );
+        ensure!(
+            !self.assemblies.contains_key(&identity),
+            "assembly {} is already registered",
+            metadata.name
+        );
+        let handle = self.runtime.load_assembly(bytes, &metadata.module)?;
+        self.assemblies.insert(
+            identity,
+            LoadedAssembly {
+                handle,
+                declared_types: metadata.declared_types,
+            },
+        );
+        Ok(())
+    }
+
+    fn invoke(&self, type_name: &str, method: &str, args: &[ManagedValue]) -> Result<ManagedValue> {
+        let mut owners = self
+            .assemblies
+            .values()
+            .filter(|assembly| assembly.declared_types.iter().any(|name| name == type_name));
+        let owner = owners
+            .next()
+            .with_context(|| format!("unknown managed type {type_name}"))?;
+        ensure!(
+            owners.next().is_none(),
+            "ambiguous managed type {type_name}"
+        );
+        self.runtime
+            .invoke_static(owner.handle, type_name, method, args)?
+            .with_context(|| format!("Mono could not resolve managed type {type_name}"))
+    }
+}

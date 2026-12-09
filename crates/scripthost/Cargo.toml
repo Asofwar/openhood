@@ -1,0 +1,20 @@
+[package]
+name = "oh-scripthost"
+description = "In-process host for managed CLI assemblies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+libloading = "0.8"
+oh-formats = { path = "../formats" }
+
+[dev-dependencies]
+oh-dbpf = { path = "../dbpf" }
+tempfile = "3"
+
+[lints]
+workspace = true

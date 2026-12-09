@@ -1,0 +1,181 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{ensure, Context, Result};
+use oh_formats::{clr, s3sa::ScriptAssembly};
+
+use crate::{ManagedValue, ScriptHost};
+
+const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
+const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
+
+/// In-memory bootstrap and resolution counts for a group of legacy CLI images.
+#[derive(Debug)]
+pub struct LegacyLoadReport {
+    pub source_images: usize,
+    pub framework_replacements: usize,
+    pub application_images: usize,
+    pub resolved_assembly_references: usize,
+    pub resolved_compatibility_references: usize,
+}
+
+struct Image {
+    bytes: Vec<u8>,
+    metadata: clr::Assembly,
+}
+
+impl ScriptHost {
+    /// Registers decoded legacy images in dependency order. Use the supplied Mono
+    /// framework instead of the old framework images and redirect the supported
+    /// legacy reference through the locally built compatibility assembly.
+    ///
+    /// Call this once on a fresh runtime. An error after registration starts leaves
+    /// already loaded images in the Mono domain until process exit.
+    pub fn load_legacy_assemblies(
+        &mut self,
+        source: Vec<ScriptAssembly>,
+        cecil: &[u8],
+        compatibility: &[u8],
+    ) -> Result<LegacyLoadReport> {
+        let source_images = source.len();
+        let mut images = BTreeMap::new();
+        for image in source {
+            let metadata = clr::inventory(&image.image)
+                .with_context(|| format!("read legacy {}", image.metadata.module_name))?;
+            let key = metadata.name.clone();
+            ensure!(
+                images
+                    .insert(
+                        key.clone(),
+                        Image {
+                            bytes: image.image,
+                            metadata
+                        }
+                    )
+                    .is_none(),
+                "duplicate legacy assembly {key}"
+            );
+        }
+        for framework in FRAMEWORK {
+            ensure!(
+                images.remove(framework).is_some(),
+                "missing source framework assembly {framework}"
+            );
+        }
+        let order = dependency_order(&images)?;
+        for name in FRAMEWORK {
+            let identity = format!(
+                "{name}, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089"
+            );
+            self.resolve_reference(&identity)?;
+        }
+        self.load_assembly_from_memory(cecil)
+            .context("load Mono.Cecil")?;
+        self.load_assembly_from_memory(compatibility)
+            .context("load oh-compat")?;
+
+        let report = self.load_legacy_applications(images, &order);
+        let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
+        let (resolved_assembly_references, resolved_compatibility_references) = report?;
+        ensure!(
+            cleared? == ManagedValue::Bool(true),
+            "oh-compat did not release metadata"
+        );
+        Ok(LegacyLoadReport {
+            source_images,
+            framework_replacements: FRAMEWORK.len(),
+            application_images: order.len(),
+            resolved_assembly_references,
+            resolved_compatibility_references,
+        })
+    }
+
+    fn load_legacy_applications(
+        &mut self,
+        mut images: BTreeMap<String, Image>,
+        order: &[String],
+    ) -> Result<(usize, usize)> {
+        // Cecil needs sibling type metadata while writing attributes and other signatures.
+        // Those assemblies never leave process memory.
+        let needs_rewrite = |image: &Image| {
+            image.metadata.library_references.iter().any(|reference| {
+                reference.assembly == "System"
+                    && reference.class == "Sims3.Collections.PriorityQueue"
+            })
+        };
+        if images.values().any(needs_rewrite) {
+            for image in images.values() {
+                let registered = self.invoke_static(
+                    REWRITER,
+                    "RegisterDependency",
+                    &[ManagedValue::Bytes(image.bytes.clone())],
+                )?;
+                ensure!(
+                    registered == ManagedValue::Bool(true),
+                    "oh-compat rejected sibling metadata"
+                );
+            }
+        }
+
+        let mut compatibility_count = 0;
+        for name in order {
+            let image = images
+                .remove(name)
+                .context("legacy load plan lost an image")?;
+            if needs_rewrite(&image) {
+                let result =
+                    self.invoke_static(REWRITER, "Rewrite", &[ManagedValue::Bytes(image.bytes)])?;
+                let ManagedValue::Bytes(rewritten) = result else {
+                    anyhow::bail!("oh-compat must return a managed image");
+                };
+                self.load_assembly_from_memory(&rewritten)
+                    .with_context(|| format!("load rewritten {name}"))?;
+                compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
+            } else {
+                self.load_assembly_from_memory(&image.bytes)
+                    .with_context(|| format!("load legacy {name}"))?;
+            }
+        }
+        let mut dependency_count = 0;
+        for name in order {
+            dependency_count +=
+                self.compatibility_count("VerifyDependencies", name.as_bytes().to_vec())?;
+        }
+        Ok((dependency_count, compatibility_count))
+    }
+
+    fn compatibility_count(&mut self, method: &str, argument: Vec<u8>) -> Result<usize> {
+        let result = self.invoke_static(REWRITER, method, &[ManagedValue::Bytes(argument)])?;
+        let ManagedValue::I32(count) = result else {
+            anyhow::bail!("oh-compat must return a count from {method}");
+        };
+        usize::try_from(count).with_context(|| format!("negative oh-compat count from {method}"))
+    }
+}
+
+fn dependency_order(images: &BTreeMap<String, Image>) -> Result<Vec<String>> {
+    let mut available: BTreeSet<&str> = FRAMEWORK.into_iter().collect();
+    for image in images.values() {
+        for dependency in &image.metadata.references {
+            ensure!(
+                images.contains_key(dependency) || available.contains(dependency.as_str()),
+                "{} requires missing legacy assembly {dependency}",
+                image.metadata.name
+            );
+        }
+    }
+    let mut order = Vec::with_capacity(images.len());
+    while order.len() < images.len() {
+        let next = images.iter().find(|(name, image)| {
+            !available.contains(name.as_str())
+                && image
+                    .metadata
+                    .references
+                    .iter()
+                    .all(|name| available.contains(name.as_str()))
+        });
+        let (name, _) = next.context("legacy assembly references contain a cycle")?;
+        available.insert(name);
+        order.push(name.clone());
+    }
+    Ok(order)
+}
