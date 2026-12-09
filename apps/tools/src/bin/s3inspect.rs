@@ -35,6 +35,8 @@ mod objects;
 mod stats;
 #[path = "s3inspect/strings.rs"]
 mod strings;
+#[path = "s3inspect/trace_stats.rs"]
+mod trace_stats;
 
 #[derive(Parser)]
 #[command(about = "Inspect and extract DBPF packages")]
@@ -72,6 +74,13 @@ enum Command {
     },
     /// Summarize one package or recursively scan a directory of packages.
     Stats { path: PathBuf },
+    /// Report native call frequencies and the first calls in a JSONL trace.
+    TraceStats {
+        path: PathBuf,
+        /// Maximum number of initial calls to display.
+        #[arg(long, default_value_t = 20)]
+        first: usize,
+    },
     /// Report native imports and base-library references from managed assemblies.
     NativeApi {
         game_dir: PathBuf,
@@ -229,6 +238,7 @@ fn main() -> Result<()> {
             type_id,
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
+        Command::TraceStats { path, first } => trace_stats::run(&path, first, &mut output),
         Command::NativeApi {
             game_dir,
             format,

@@ -72,6 +72,7 @@ mono_api! {
     mono_set_dirs(*const c_char, *const c_char);
     mono_config_parse(*const c_char);
     mono_jit_init_version(*const c_char, *const c_char) -> *mut MonoDomain;
+    mono_dllmap_insert(*mut MonoImage, *const c_char, *const c_char, *const c_char, *const c_char);
     mono_image_open_from_data_full(*mut c_char, u32, c_int, *mut c_int, c_int) -> *mut MonoImage;
     mono_image_close(*mut MonoImage);
     mono_image_strerror(c_int) -> *const c_char;
@@ -158,6 +159,29 @@ impl Runtime {
             domain: NonNull::new(domain).context("Mono could not initialize the root domain")?,
             _thread: PhantomData,
         })
+    }
+
+    pub(crate) fn map_native_library(&self, module: &str, library: &Path) -> Result<()> {
+        let module = CString::new(module)?;
+        let path = library
+            .to_str()
+            .context("Mono library path must be UTF-8")?;
+        // Classic Mono's Windows P/Invoke search rejects verbatim Win32 paths,
+        // which std::fs::canonicalize returns even for ordinary drive paths.
+        let path = normalize_loader_path(path);
+        let library = CString::new(path.as_ref())?;
+        // Mono copies the names. Null image and function names select a
+        // process-wide library mapping, leaving export names unmodified.
+        unsafe {
+            (self.api.mono_dllmap_insert)(
+                null_mut(),
+                module.as_ptr(),
+                null(),
+                library.as_ptr(),
+                null(),
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn load_assembly(&self, bytes: &[u8], name: &str) -> Result<Assembly> {
@@ -419,6 +443,16 @@ impl Runtime {
                 .into_owned()
         }
     }
+}
+
+fn normalize_loader_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}").into();
+    }
+    path.strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
+        .into()
 }
 
 fn c_path(path: &Path) -> Result<CString> {

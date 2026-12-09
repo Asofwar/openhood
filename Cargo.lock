@@ -2522,6 +2522,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oh-scriptcore"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oh-scripthost"
 version = "0.0.1"
 dependencies = [
@@ -2563,6 +2571,7 @@ dependencies = [
  "oh-render",
  "oh-save",
  "oh-script",
+ "oh-scriptcore",
  "oh-sim",
  "oh-ui",
  "oh-vfs",

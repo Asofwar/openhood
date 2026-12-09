@@ -1,6 +1,8 @@
 use std::{cell::Cell, collections::BTreeMap};
 
-use super::{module_name, signature, streams, tables::Tables, Error, MemberSignature, TypeShape};
+use super::{
+    module_name, signature, streams, tables::Tables, Error, MemberSignature, MethodShape, TypeShape,
+};
 
 /// Native imports and base-library references from one managed assembly.
 #[derive(Debug)]
@@ -16,11 +18,15 @@ pub struct Assembly {
 /// One P/Invoke or InternalCall declaration. Flags retain their ECMA-335 values.
 #[derive(Debug)]
 pub struct NativeMethod {
+    /// MethodDef token in the declaring CLI module.
+    pub metadata_token: u32,
     pub class: String,
     pub name: String,
     pub module: Option<String>,
     pub entry_point: Option<String>,
     pub signature: String,
+    /// Structured managed types before the per-parameter marshaling rules apply.
+    pub shape: MethodShape,
     pub method_flags: u16,
     pub implementation_flags: u16,
     pub signature_convention: u8,
@@ -199,6 +205,11 @@ impl<'a> Model<'a> {
                     None => (None, None, None),
                 };
                 result.push(NativeMethod {
+                    metadata_token: 0x0600_0000
+                        | u32::try_from(id)
+                            .ok()
+                            .filter(|&id| id <= 0x00ff_ffff)
+                            .ok_or(Error::Invalid("CLI MethodDef token overflow"))?,
                     class: self.type_def(class, 0)?,
                     name: tables.string(name)?.to_owned(),
                     module,
@@ -207,6 +218,7 @@ impl<'a> Model<'a> {
                     method_flags: flags as u16,
                     implementation_flags: impl_flags as u16,
                     signature_convention: signature.convention,
+                    shape: signature,
                     pinvoke_flags,
                     internal_call,
                     parameters,

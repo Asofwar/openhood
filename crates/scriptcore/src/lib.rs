@@ -1,0 +1,150 @@
+//! Native script call tracing.
+
+use std::io::{self, Write};
+use std::sync::{LazyLock, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// A native call written as one JSONL record.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceEvent {
+    /// Nanoseconds since tracing was first initialized in this process.
+    pub elapsed_ns: u64,
+    /// The calling thread's Rust identifier.
+    pub thread: String,
+    /// The managed class that declared the import.
+    pub class: String,
+    /// The native entry point.
+    pub function: String,
+    /// Arguments in declaration order.
+    pub arguments: Vec<Value>,
+}
+
+/// Optional exact filters. A call must match every set filter.
+#[derive(Debug, Default)]
+pub struct TraceFilter {
+    pub class: Option<String>,
+    pub function: Option<String>,
+}
+
+/// A synchronous, serialized writer for native call traces.
+pub struct TraceWriter<W> {
+    output: Mutex<W>,
+    filter: TraceFilter,
+}
+
+impl<W: Write> TraceWriter<W> {
+    /// Creates a trace writer and initializes the process-wide trace clock.
+    pub fn new(output: W, filter: TraceFilter) -> Self {
+        LazyLock::force(&TRACE_EPOCH);
+        Self {
+            output: Mutex::new(output),
+            filter,
+        }
+    }
+
+    /// Writes one complete JSON line. Returns whether the call passed the filters.
+    pub fn append(&self, class: &str, function: &str, arguments: Vec<Value>) -> io::Result<bool> {
+        if !self.matches(class, function) {
+            return Ok(false);
+        }
+
+        // Sample time under the write lock so the file and timestamps share an order.
+        let mut output = self
+            .output
+            .lock()
+            .map_err(|_| io::Error::other("script trace writer lock was poisoned"))?;
+        let elapsed = TRACE_EPOCH.elapsed();
+        let event = TraceEvent {
+            elapsed_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            thread: format!("{:?}", thread::current().id()),
+            class: class.to_owned(),
+            function: function.to_owned(),
+            arguments,
+        };
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        output.write_all(&line)?;
+        Ok(true)
+    }
+
+    fn matches(&self, class: &str, function: &str) -> bool {
+        self.filter
+            .class
+            .as_deref()
+            .map_or(true, |name| name == class)
+            && self
+                .filter
+                .function
+                .as_deref()
+                .map_or(true, |name| name == function)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filters_both_fields_and_escapes_arguments_in_one_line() -> io::Result<()> {
+        let mut output = Vec::new();
+        let filter = TraceFilter {
+            class: Some("World".to_owned()),
+            function: Some("World_Load".to_owned()),
+        };
+        let arguments = vec![json!(12), json!("multi\nline"), json!("0x1234")];
+        {
+            let trace = TraceWriter::new(&mut output, filter);
+            assert!(!trace.append("Objects", "World_Load", Vec::new())?);
+            assert!(!trace.append("World", "World_Ready", Vec::new())?);
+            assert!(trace.append("World", "World_Load", arguments.clone())?);
+        }
+
+        assert_eq!(output.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        let event: TraceEvent = serde_json::from_slice(&output)?;
+        assert_eq!(event.class, "World");
+        assert_eq!(event.function, "World_Load");
+        assert_eq!(event.arguments, arguments);
+        assert_eq!(event.thread, format!("{:?}", thread::current().id()));
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_concurrent_calls_in_timestamp_order() -> io::Result<()> {
+        let mut output = Vec::new();
+        {
+            let trace = TraceWriter::new(&mut output, TraceFilter::default());
+            thread::scope(|scope| -> io::Result<()> {
+                let first = scope.spawn(|| trace.append("First", "Probe", vec![json!(true)]));
+                let second = scope.spawn(|| trace.append("Second", "Probe", vec![json!(false)]));
+                assert!(first.join().unwrap()?);
+                assert!(second.join().unwrap()?);
+                Ok(())
+            })?;
+        }
+
+        let events = output
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(serde_json::from_slice::<TraceEvent>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(events.len(), 2);
+        assert!(events[0].elapsed_ns <= events[1].elapsed_ns);
+        assert_ne!(events[0].thread, events[1].thread);
+        assert_ne!(events[0].class, events[1].class);
+        Ok(())
+    }
+
+    #[test]
+    fn propagates_output_errors() {
+        let output: &mut [u8] = &mut [];
+        let trace = TraceWriter::new(output, TraceFilter::default());
+        let error = trace.append("World", "Probe", Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+}

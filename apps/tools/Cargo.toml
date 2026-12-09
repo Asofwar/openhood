@@ -29,6 +29,7 @@ oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }
 oh-save = { path = "../../crates/save" }
 oh-script = { path = "../../crates/script" }
+oh-scriptcore = { path = "../../crates/scriptcore" }
 oh-sim = { path = "../../crates/sim" }
 oh-ui = { path = "../../crates/ui" }
 oh-vfs = { path = "../../crates/vfs" }

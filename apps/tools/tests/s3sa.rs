@@ -129,6 +129,16 @@ fn native_api_reports_both_import_kinds_marshaling_and_library_references() -> a
         Some("native_fn")
     );
     assert_eq!(parsed.native_methods[0].signature, "int32(string)");
+    assert_eq!(parsed.native_methods[0].metadata_token, 0x0600_0001);
+    assert_eq!(
+        parsed.native_methods[0].shape.result,
+        clr::TypeShape::Primitive(clr::PrimitiveType::I32)
+    );
+    assert_eq!(
+        parsed.native_methods[0].shape.parameters,
+        [clr::TypeShape::Primitive(clr::PrimitiveType::String)]
+    );
+    assert_eq!(parsed.native_methods[1].metadata_token, 0x0600_0002);
     assert_eq!(parsed.native_methods[0].pinvoke_flags, Some(0x0202));
     assert_eq!(
         parsed.native_methods[0].parameters[0].marshal.as_deref(),
