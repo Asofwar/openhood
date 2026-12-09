@@ -136,12 +136,29 @@ impl IndexedSaveSlot {
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
+        let metadata =
+            self.read_household_metadata(|key| key.type_id == save_metadata::RESOURCE_TYPE)?;
+        Ok(metadata.active_household)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn household_metadata(&self) -> Result<save_metadata::HouseholdMetadata> {
+        self.read_household_metadata(|key| {
+            *key == Tgi {
+                type_id: save_metadata::RESOURCE_TYPE,
+                group: 0,
+                instance: 1,
+            }
+        })
+    }
+
+    fn read_household_metadata(
+        &self,
+        matches: impl Fn(&Tgi) -> bool,
+    ) -> Result<save_metadata::HouseholdMetadata> {
         let path = self.metadata.as_deref().context("save has no Meta.data")?;
         let package = Package::open(path).context("open save metadata package")?;
-        let mut entries = package
-            .entries()
-            .iter()
-            .filter(|entry| entry.tgi.type_id == save_metadata::RESOURCE_TYPE);
+        let mut entries = package.entries().iter().filter(|entry| matches(&entry.tgi));
         let entry = entries
             .next()
             .context("missing active household metadata")?;
@@ -158,7 +175,7 @@ impl IndexedSaveSlot {
         let bytes = package
             .read(entry)
             .context("read active household metadata")?;
-        save_metadata::parse_active_household(&bytes).context("parse active household metadata")
+        save_metadata::parse_household_metadata(&bytes).context("parse active household metadata")
     }
 
     pub(crate) fn active_lot_key(&self, lot_id: u64) -> Option<Tgi> {
@@ -362,8 +379,12 @@ mod tests {
         write_metadata(1)?;
         let household = slot.active_household()?;
         assert_eq!((household.household_id, household.lot_id), (20, 40));
+        #[cfg(native_stubs)]
+        assert!(slot.household_metadata().is_err());
         write_metadata(2)?;
         assert!(slot.active_household().is_err());
+        #[cfg(native_stubs)]
+        assert_eq!(slot.household_metadata()?.active_household, household);
         Ok(())
     }
 

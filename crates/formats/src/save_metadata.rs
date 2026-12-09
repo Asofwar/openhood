@@ -12,6 +12,17 @@ pub struct ActiveHousehold {
     pub lot_id: u64,
 }
 
+/// Menu metadata available in the verified version 3 prefix.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HouseholdMetadata {
+    /// Name of the saved world.
+    pub world_name: String,
+    /// Name of the saved household.
+    pub household_name: String,
+    /// Identifiers of the saved household and its lot.
+    pub active_household: ActiveHousehold,
+}
+
 /// Failure to read the supported active household metadata prefix.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum Error {
@@ -32,21 +43,31 @@ pub enum Error {
 /// Reads the version 3 identity prefix. The suffix is opaque.
 ///
 /// [Format reference](https://modthesims.info/wiki.php?title=Sims_3%3A0x628A788F)
-pub fn parse_active_household(mut bytes: &[u8]) -> Result<ActiveHousehold, Error> {
+pub fn parse_active_household(bytes: &[u8]) -> Result<ActiveHousehold, Error> {
+    Ok(parse_household_metadata(bytes)?.active_household)
+}
+
+/// Reads the world name, household name, and identifiers from the version 3 prefix.
+pub fn parse_household_metadata(mut bytes: &[u8]) -> Result<HouseholdMetadata, Error> {
     let version = u32::from_le_bytes(take(&mut bytes)?);
     if version != 3 {
         return Err(Error::Version(version));
     }
 
-    skip_name(&mut bytes)?;
-    skip_name(&mut bytes)?;
+    let world_name = read_name(&mut bytes)?;
+    let household_name = read_name(&mut bytes)?;
     if u32::from_le_bytes(take(&mut bytes)?) != 0 {
         return Err(Error::UnsupportedField);
     }
 
-    Ok(ActiveHousehold {
+    let active_household = ActiveHousehold {
         household_id: u64::from_le_bytes(take(&mut bytes)?),
         lot_id: u64::from_le_bytes(take(&mut bytes)?),
+    };
+    Ok(HouseholdMetadata {
+        world_name,
+        household_name,
+        active_household,
     })
 }
 
@@ -56,7 +77,7 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], Error> {
     Ok(*field)
 }
 
-fn skip_name(bytes: &mut &[u8]) -> Result<(), Error> {
+fn read_name(bytes: &mut &[u8]) -> Result<String, Error> {
     let units = u32::from_le_bytes(take(bytes)?);
     let length = usize::try_from(units)
         .ok()
@@ -66,11 +87,10 @@ fn skip_name(bytes: &mut &[u8]) -> Result<(), Error> {
     let words = name
         .chunks_exact(2)
         .map(|word| u16::from_le_bytes([word[0], word[1]]));
-    for character in char::decode_utf16(words) {
-        character.map_err(|_| Error::Utf16)?;
-    }
     *bytes = tail;
-    Ok(())
+    char::decode_utf16(words)
+        .map(|character| character.map_err(|_| Error::Utf16))
+        .collect()
 }
 
 #[cfg(test)]
@@ -99,8 +119,14 @@ mod tests {
     #[test]
     fn reads_prefix_without_assuming_a_suffix_layout() {
         let mut bytes = fixture();
-        assert_eq!(parse_active_household(&bytes), Ok(FIXTURE_IDS));
+        let expected = HouseholdMetadata {
+            world_name: "Test Town".to_owned(),
+            household_name: "House 🏠".to_owned(),
+            active_household: FIXTURE_IDS,
+        };
+        assert_eq!(parse_household_metadata(&bytes), Ok(expected.clone()));
         bytes.extend([0xFF, 0, 1]);
+        assert_eq!(parse_household_metadata(&bytes), Ok(expected));
         assert_eq!(parse_active_household(&bytes), Ok(FIXTURE_IDS));
     }
 

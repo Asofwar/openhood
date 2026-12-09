@@ -65,6 +65,9 @@ mod saved_event_queues;
 #[cfg(any(native_stubs, test))]
 mod saved_lot_groups;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod saved_menu_metadata;
+#[cfg(native_stubs)]
 mod saved_native_payloads;
 #[cfg(any(native_stubs, test))]
 mod saved_native_reader;
@@ -87,7 +90,9 @@ mod windows;
 #[allow(unsafe_code)]
 mod world_load;
 #[cfg(native_stubs)]
-pub(crate) use native::{ansi_argument, bstr_argument, record_native_call, wide_argument};
+pub(crate) use native::{
+    ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,
+};
 
 static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 

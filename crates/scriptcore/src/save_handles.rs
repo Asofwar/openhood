@@ -24,7 +24,9 @@ use crate::{
     world_load::index_lots,
 };
 
-const SLOT_ID: &str = "openhood-explicit-slot";
+pub(crate) fn configured_slot_matches(name: &std::ffi::OsStr) -> bool {
+    std::env::var_os("OPENHOOD_BOOT_SAVE").is_some_and(|path| !path.is_empty() && path == name)
+}
 
 struct SaveHandles {
     last_id: u32,
@@ -36,8 +38,8 @@ static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
     selected: None,
 });
 
-pub(crate) fn create(id: Option<&str>) -> u32 {
-    if id != Some(SLOT_ID) {
+pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
+    if !id.is_some_and(configured_slot_matches) {
         return 0;
     }
     let Some(path) = std::env::var_os("OPENHOOD_BOOT_SAVE") else {

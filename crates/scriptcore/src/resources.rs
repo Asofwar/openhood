@@ -104,7 +104,10 @@ pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
     if !flag.eq_ignore_ascii_case("worldFile") {
         return null_mut();
     }
-    let Some(world) = env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()) else {
+    let Some(world) = env::var_os("OPENHOOD_BOOT_SAVE")
+        .filter(|name| !name.is_empty())
+        .or_else(|| env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()))
+    else {
         return null_mut();
     };
     let units = world.encode_wide().collect::<Vec<_>>();
@@ -221,7 +224,7 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
     Ok(task_string(text.as_bytes(), 0)?)
 }
 
-fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
+pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
     let bytes = (units.len() + 1) * std::mem::size_of::<T>();
     // Mono owns each marshaled native string and releases it with CoTaskMemFree.
     let result = unsafe { CoTaskMemAlloc(bytes) }.cast::<T>();

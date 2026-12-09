@@ -175,8 +175,7 @@ namespace OpenHood.Compat
 
             Assembly simInterface = Assembly.Load("SimIFace");
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE")))
-                return CheckSelectedSave(scriptCore);
+            string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
             Stage("bind the managed simulation clock to scheduler ticks");
             ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
             bool startupSent = false;
@@ -189,6 +188,11 @@ namespace OpenHood.Compat
                 int worldStatus = WorldLoadStatus();
                 if (worldStatus == 1)
                     return new byte[0];
+                if (worldStatus == 2)
+                {
+                    Stage("queued selected save through original world transition");
+                    return CheckSelectedSave(scriptCore, selectedSave);
+                }
                 if (worldStatus < 0)
                     throw new InvalidOperationException("Unable to open the requested world package.");
                 if (dispatched == InitialTickDispatchLimit)
@@ -207,7 +211,8 @@ namespace OpenHood.Compat
                     Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
             }
 
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
+            if (!string.IsNullOrEmpty(selectedSave)
+                || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
             {
                 return Encoding.UTF8.GetBytes(
                     "The selected world was not requested within the startup trace horizon.");
@@ -215,7 +220,7 @@ namespace OpenHood.Compat
             return new byte[0];
         }
 
-        private static byte[] CheckSelectedSave(Assembly scriptCore)
+        private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
         {
             Construct(scriptCore, "ScriptCore.StreamHost");
             Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
@@ -234,7 +239,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
 
             Stage("open selected save through LoadSaveManager");
-            uint handle = CreateLoadSaveFileInfo("openhood-explicit-slot");
+            uint handle = CreateLoadSaveFileInfo(selectedSave);
             if (handle == 0)
                 return Encoding.UTF8.GetBytes("LoadSaveManager could not open the selected save.");
 
@@ -335,7 +340,7 @@ namespace OpenHood.Compat
             if (!Equals(ReadField(id, "mValue"), globalGroup))
                 throw new InvalidOperationException("The world returned a different saved global object group.");
 
-            Invoke(gameplay, lotManagerName, "PreWorldLoad");
+            // The normal world transition has already registered the world lot and its callbacks.
             VerifyRegisteredLot(getLot, ulong.MaxValue, false);
             foreach (var lot in lots)
             {

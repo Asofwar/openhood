@@ -239,7 +239,7 @@ fn native_forwarder(
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_CreateLoadSaveFileInfo_Impl") => (
                 Scalar("u32"),
                 &[AbiKind::WideString],
-                "crate::save_handles::create(unsafe { crate::wide_argument(_arg0) }.as_str())",
+                "crate::save_handles::create(unsafe { crate::wide_path(_arg0) }.as_deref())",
             ),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl") => (
                 Scalar("i8"),
@@ -432,10 +432,15 @@ fn native_forwarder(
             &[AbiKind::WideString],
             "crate::resources::command_line_switch(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default())",
         ),
+        ("ScriptCore.GameUtils", "GameUtils_IsValidSavegame") => (
+            Scalar("i8"),
+            &[AbiKind::WideString],
+            "crate::saved_menu_metadata::is_valid_slot(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default())",
+        ),
         ("ScriptCore.GameUtils", "GameUtils_TransitionToLoadWorldImpl") => (
             Void,
             &[AbiKind::WideString],
-            "crate::world_load::request(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default());",
+            "crate::world_load::request(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default());",
         ),
             ("ScriptCore.World", "World_GetGlobalObjectManagerId") => (
                 Scalar("u64"),
@@ -446,6 +451,11 @@ fn native_forwarder(
                 Scalar("i8"),
                 &[AbiKind::Aggregate(16)],
                 "crate::resources::resource_exists(_arg0.0)",
+            ),
+            ("ScriptCore.UIManager", "UIManager_GetSaveGameMetadataImpl") => (
+                Pointer,
+                &[AbiKind::WideString, Pointer, Pointer],
+                "unsafe { crate::saved_menu_metadata::get(crate::wide_path(_arg0).as_deref().unwrap_or_default(), _arg1.cast(), _arg2.cast()) }",
             ),
             ("ScriptCore.UIManager", "UIManager_GetMainWindowImpl") => {
                 (Scalar("u32"), &[], "crate::windows::main_window()")

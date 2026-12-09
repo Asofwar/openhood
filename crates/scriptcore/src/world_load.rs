@@ -25,12 +25,20 @@ pub(crate) struct WorldLots {
     pub(crate) lot_descriptions: usize,
 }
 
-static WORLD_LOAD: OnceLock<Result<IndexedWorld>> = OnceLock::new();
+enum LoadRequest {
+    InstalledWorld,
+    SelectedSave,
+}
 
-/// Resolves one installed world request and indexes the selected package.
-pub(crate) fn request(name: &str) {
+static WORLD_LOAD: OnceLock<Result<LoadRequest>> = OnceLock::new();
+
+/// Accepts one original world transition and identifies its source.
+pub(crate) fn request(name: &std::ffi::OsStr) {
     let _ = WORLD_LOAD.get_or_init(|| {
-        let outcome = catch_unwind(|| index_world(name))
+        if crate::save_handles::configured_slot_matches(name) {
+            return Ok(LoadRequest::SelectedSave);
+        }
+        let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
         match outcome {
             Ok(world) => {
@@ -43,7 +51,7 @@ pub(crate) fn request(name: &str) {
                     world.lots.lot_locations,
                     world.lots.lot_descriptions
                 );
-                Ok(world)
+                Ok(LoadRequest::InstalledWorld)
             }
             Err(error) => {
                 let _ = writeln!(io::stderr().lock(), "Cannot index requested world: {error:#}");
@@ -53,14 +61,15 @@ pub(crate) fn request(name: &str) {
     });
 }
 
-/// Returns 0 before a request finishes, 1 for an indexed package, or -1 on failure.
+/// Returns 0 before a request, 1 for an installed world, 2 for a selected save, or -1 on failure.
 #[no_mangle]
 pub extern "system" fn oh_world_load_status() -> i32 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_world_load_status");
     match WORLD_LOAD.get() {
         None => 0,
-        Some(Ok(_)) => 1,
+        Some(Ok(LoadRequest::InstalledWorld)) => 1,
+        Some(Ok(LoadRequest::SelectedSave)) => 2,
         Some(Err(_)) => -1,
     }
 }

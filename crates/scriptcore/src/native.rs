@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -51,7 +53,7 @@ fn report_error(error: io::Error) {
 ///
 /// The pointer must remain valid through the terminator or the capture limit.
 pub(super) unsafe fn ansi_argument(pointer: *const u8) -> Value {
-    let Some(data) = (unsafe { read_string(pointer) }) else {
+    let Some(data) = (unsafe { read_string(pointer, MAX_TRACE_STRING) }) else {
         return Value::Null;
     };
     Value::String(String::from_utf8_lossy(&data).into_owned())
@@ -61,7 +63,7 @@ pub(super) unsafe fn ansi_argument(pointer: *const u8) -> Value {
 ///
 /// The pointer must remain valid through the terminator or the capture limit.
 pub(super) unsafe fn wide_argument(pointer: *const u16) -> Value {
-    let Some(data) = (unsafe { read_string(pointer) }) else {
+    let Some(data) = (unsafe { read_string(pointer, MAX_TRACE_STRING) }) else {
         return Value::Null;
     };
     Value::String(String::from_utf16_lossy(&data))
@@ -84,12 +86,23 @@ pub(super) unsafe fn bstr_argument(pointer: *const u16) -> Value {
     Value::String(String::from_utf16_lossy(units))
 }
 
-unsafe fn read_string<T: Default + Copy + PartialEq>(pointer: *const T) -> Option<Vec<T>> {
+/// Reads the Windows path passed by Mono independently of the trace limit.
+///
+/// The pointer must remain valid through its terminator or the Windows path limit.
+pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
+    let units = unsafe { read_string(pointer, 32_767) }?;
+    (units.len() < 32_767).then(|| OsString::from_wide(&units))
+}
+
+unsafe fn read_string<T: Default + Copy + PartialEq>(
+    pointer: *const T,
+    limit: usize,
+) -> Option<Vec<T>> {
     if pointer.is_null() {
         return None;
     }
     let mut data = Vec::new();
-    for offset in 0..MAX_TRACE_STRING {
+    for offset in 0..limit {
         let value = unsafe { pointer.add(offset).read() };
         if value == T::default() {
             break;
@@ -129,3 +142,23 @@ pub(super) unsafe fn write_route_path_start(
 }
 
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::{wide_argument, wide_path, MAX_TRACE_STRING};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn save_path_preserves_units_beyond_trace_limit() {
+        let path = "x".repeat(MAX_TRACE_STRING + 32) + "/Family.sims3";
+        let units = path.encode_utf16().chain([0]).collect::<Vec<_>>();
+        // Both decoders receive the same live, terminated marshaler buffer.
+        let decoded = unsafe { wide_path(units.as_ptr()) }.expect("wide path");
+        assert!(decoded.encode_wide().eq(path.encode_utf16()));
+        let trace = unsafe { wide_argument(units.as_ptr()) };
+        assert_eq!(
+            trace.as_str().expect("trace argument").len(),
+            MAX_TRACE_STRING
+        );
+    }
+}

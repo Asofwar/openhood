@@ -32,6 +32,7 @@ public static class BootTraceTests
             Require(Rejects(prepare, args) && LotManager.Preloads == 0, "global group must match the native ID");
 
             World.GlobalObjectManagerId = new ObjectGuid(group);
+            LotManager.PreWorldLoad();
             prepare.Invoke(null, args);
             Require(LotManager.Preloads == 1 && LotManager.GetLot(11).mIsEditable
                 && !LotManager.GetLot(12).mIsEditable && !LotManager.GetLot(ulong.MaxValue).mIsEditable,
