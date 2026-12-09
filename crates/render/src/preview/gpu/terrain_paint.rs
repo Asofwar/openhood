@@ -17,12 +17,28 @@ pub struct TerrainPaintLayer<'a> {
     pub coverage: &'a [u8],
 }
 
+#[derive(Clone)]
 pub(super) struct TerrainPaintGpu {
     pub(super) binding: BindGroup,
+    world_only_binding: Option<BindGroup>,
+    pub(super) world_context: bool,
     pub(super) world: bool,
     pub(super) light_maps: bool,
     pub(super) normal_maps: bool,
     pub(super) lod: Option<world_terrain::WorldTerrainLod>,
+    pub(super) bytes: usize,
+}
+
+impl TerrainPaintGpu {
+    pub(super) fn world_only(&self) -> Option<Self> {
+        let binding = self.world_only_binding.clone()?;
+        Some(Self {
+            binding,
+            world_context: true,
+            bytes: 0,
+            ..self.clone()
+        })
+    }
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
@@ -173,6 +189,7 @@ fn pack_mask(
 pub(super) fn upload(
     (device, queue): (&Device, &Queue),
     layout: &BindGroupLayout,
+    world_only_parameters: &Buffer,
     layers: &[TerrainPaintLayer<'_>],
     mask_size: [u32; 2],
     (world, far, lights, normals): (
@@ -266,31 +283,47 @@ pub(super) fn upload(
         contents: bytemuck::cast_slice(&parameters),
         usage: BufferUsages::UNIFORM,
     });
-    let entry = |binding, resource| BindGroupEntry { binding, resource };
-    let binding = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Terrain paint"),
-        layout,
-        entries: &[
-            entry(0, BindingResource::TextureView(&colors_view)),
-            entry(1, BindingResource::Sampler(&colors_sampler)),
-            entry(2, BindingResource::TextureView(&mask_view)),
-            entry(3, BindingResource::Sampler(&mask_sampler)),
-            entry(4, parameters.as_entire_binding()),
-            entry(5, BindingResource::TextureView(&world_paint.colors)),
-            entry(6, BindingResource::TextureView(&world_paint.masks)),
-            entry(7, world_paint.params.as_entire_binding()),
-            entry(8, BindingResource::Sampler(&composite_sampler)),
-            entry(9, BindingResource::TextureView(&world_paint.far_colors)),
-            entry(10, BindingResource::TextureView(&world_paint.light_maps)),
-            entry(11, BindingResource::TextureView(&world_paint.normal_maps)),
-        ],
+    let bind = |label, parameters: &Buffer| {
+        let entry = |binding, resource| BindGroupEntry { binding, resource };
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                entry(0, BindingResource::TextureView(&colors_view)),
+                entry(1, BindingResource::Sampler(&colors_sampler)),
+                entry(2, BindingResource::TextureView(&mask_view)),
+                entry(3, BindingResource::Sampler(&mask_sampler)),
+                entry(4, parameters.as_entire_binding()),
+                entry(5, BindingResource::TextureView(&world_paint.colors)),
+                entry(6, BindingResource::TextureView(&world_paint.masks)),
+                entry(7, world_paint.params.as_entire_binding()),
+                entry(8, BindingResource::Sampler(&composite_sampler)),
+                entry(9, BindingResource::TextureView(&world_paint.far_colors)),
+                entry(10, BindingResource::TextureView(&world_paint.light_maps)),
+                entry(11, BindingResource::TextureView(&world_paint.normal_maps)),
+            ],
+        })
+    };
+    let binding = bind("Terrain paint", &parameters);
+    let world_only_binding = world.is_some().then(|| {
+        if layers.is_empty() {
+            binding.clone()
+        } else {
+            bind(
+                "World terrain paint without local layers",
+                world_only_parameters,
+            )
+        }
     });
     Ok(TerrainPaintGpu {
         binding,
+        world_only_binding,
+        world_context: false,
         world: world.is_some(),
         light_maps: lights.is_some(),
         normal_maps: normals.is_some(),
         lod: world_paint.lod,
+        bytes: plan.bytes + world_paint.bytes,
     })
 }
 

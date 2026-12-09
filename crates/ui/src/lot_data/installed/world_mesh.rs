@@ -1,0 +1,341 @@
+//! Authored exterior terrain geometry around an installed lot.
+
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use glam::{Vec2, Vec3};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{lot::world_mesh, rcol::Mesh, types};
+use oh_render::preview::{prepare_mesh, PreparedMesh};
+
+use super::world_ground::WorldGround;
+
+const CHUNK_METRES: u32 = 256;
+const CHUNK_CENTRE: f32 = CHUNK_METRES as f32 / 2.;
+// The PC mesh format spans a 256 m chunk with signed horizontal bounds of +/-8192.
+const XZ_SCALE: f32 = CHUNK_CENTRE / 8192.;
+const SPARSE_INSTANCE_BIT: u64 = 1 << 48;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lot_data) enum Levels {
+    Sparse,
+    Dense,
+    Both,
+}
+
+pub(in crate::lot_data) struct WorldMeshChunk {
+    pub origin: [u32; 2],
+    pub sparse: Option<PreparedMesh>,
+    pub dense: Option<PreparedMesh>,
+}
+
+#[derive(Clone, Copy)]
+struct LotFrame {
+    origin: Vec2,
+    axes: [Vec2; 2],
+    origin_y: f32,
+}
+
+/// Reads the source geometry variants for the same chunk rectangle as the lot's world paint.
+pub(in crate::lot_data) fn load(
+    world: &Path,
+    ground: &WorldGround,
+    origin_y: f32,
+    origins: &[[u32; 2]],
+    levels: Levels,
+) -> Result<Vec<WorldMeshChunk>> {
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let (world_size, height_scale) = height_parameters(&package)?;
+    let frame = LotFrame {
+        origin: Vec2::from_array(ground.lot_origin),
+        axes: ground.lot_axes.map(Vec2::from_array),
+        origin_y,
+    };
+    ensure!(
+        frame.origin.is_finite()
+            && frame.axes.iter().all(|axis| axis.is_finite())
+            && origin_y.is_finite(),
+        "invalid world terrain lot frame"
+    );
+
+    let [x, z] = ground.mask_origin;
+    let [width, depth] = ground.mask_size;
+    let end_x = x
+        .checked_add(width)
+        .context("world terrain X extent overflow")?;
+    let end_z = z
+        .checked_add(depth)
+        .context("world terrain Z extent overflow")?;
+    ensure!(
+        width != 0 && depth != 0 && end_x <= world_size[0] && end_z <= world_size[1],
+        "world terrain footprint outside the height map"
+    );
+    validate_origins([x, z], [end_x, end_z], origins)?;
+
+    let mut chunks = Vec::with_capacity(origins.len());
+    for &origin in origins {
+        let dense = matches!(levels, Levels::Dense | Levels::Both)
+            .then(|| read_mesh(&package, origin, false, height_scale, frame))
+            .transpose()?;
+        let sparse = matches!(levels, Levels::Sparse | Levels::Both)
+            .then(|| read_mesh(&package, origin, true, height_scale, frame))
+            .transpose()?;
+        chunks.push(WorldMeshChunk {
+            origin,
+            sparse,
+            dense,
+        });
+    }
+    Ok(chunks)
+}
+
+fn validate_origins(start: [u32; 2], end: [u32; 2], origins: &[[u32; 2]]) -> Result<()> {
+    let first = start.map(|coord| coord / CHUNK_METRES);
+    let last = end.map(|coord| (coord - 1) / CHUNK_METRES);
+    let count = u64::from(last[0] - first[0] + 1) * u64::from(last[1] - first[1] + 1);
+    ensure!(
+        count <= 4 && count == origins.len() as u64,
+        "world terrain geometry and paint chunk counts differ"
+    );
+    for (index, origin) in origins.iter().enumerate() {
+        ensure!(
+            (0..2).all(|axis| {
+                let tile = origin[axis] / CHUNK_METRES;
+                origin[axis].is_multiple_of(CHUNK_METRES)
+                    && (first[axis]..=last[axis]).contains(&tile)
+            }) && !origins[..index].contains(origin),
+            "invalid world terrain paint chunk origin {origin:?}"
+        );
+    }
+    Ok(())
+}
+
+fn height_parameters(package: &Package) -> Result<([u32; 2], f32)> {
+    let bytes = super::resource(
+        package,
+        Tgi {
+            type_id: types::WORLD_HEIGHTMAP,
+            group: 0,
+            instance: 1,
+        },
+    )?;
+    let (header, samples) = bytes
+        .split_at_checked(20)
+        .context("truncated world height map")?;
+    let [width, depth, scale, spacing, _] = header.as_chunks::<4>().0 else {
+        anyhow::bail!("invalid world height map header");
+    };
+    let size = [u32::from_le_bytes(*width), u32::from_le_bytes(*depth)];
+    let scale = f32::from_le_bytes(*scale);
+    ensure!(
+        size.into_iter()
+            .all(|side| side > 1 && (side - 1).is_multiple_of(CHUNK_METRES))
+            && u64::from(size[0]) * u64::from(size[1]) == samples.len() as u64 / 2
+            && samples.len().is_multiple_of(2)
+            && f32::from_le_bytes(*spacing) == 1.
+            && scale.is_finite()
+            && scale > 0.
+            && (f32::from(u16::MAX) * scale).is_finite(),
+        "unsupported world height map"
+    );
+    Ok((size.map(|side| side - 1), scale))
+}
+
+fn read_mesh(
+    package: &Package,
+    origin: [u32; 2],
+    sparse: bool,
+    height_scale: f32,
+    frame: LotFrame,
+) -> Result<PreparedMesh> {
+    let [x, z] = origin.map(|coordinate| coordinate / CHUNK_METRES);
+    let [x, z] = [u8::try_from(x)?, u8::try_from(z)?];
+    let key = Tgi {
+        type_id: types::WORLD_TERRAIN_MESH,
+        group: 1,
+        instance: (u64::from(z) << 24)
+            | (u64::from(x) << 8)
+            | if sparse { SPARSE_INSTANCE_BIT } else { 0 },
+    };
+    let data = super::resource(package, key)?;
+    let source =
+        world_mesh::parse(&data).with_context(|| format!("parse world terrain mesh {key}"))?;
+    let [[min_x, _, min_z], [max_x, _, max_z]] = source.bounds;
+    ensure!(
+        [min_x, min_z, max_x, max_z] == [-8192, -8192, 8192, 8192],
+        "unsupported horizontal bounds for world terrain mesh {key}"
+    );
+    prepare(&source, origin, height_scale, frame)
+        .with_context(|| format!("prepare world terrain mesh {key}"))
+}
+
+fn prepare(
+    chunk: &world_mesh::Chunk,
+    origin: [u32; 2],
+    height_scale: f32,
+    frame: LotFrame,
+) -> Result<PreparedMesh> {
+    let centre_from_lot =
+        Vec2::new(origin[0] as f32, origin[1] as f32) + Vec2::splat(CHUNK_CENTRE) - frame.origin;
+    let positions: Vec<Vec3> = chunk
+        .vertices
+        .iter()
+        .map(|&[x, y, z, _morph]| {
+            let planar = Vec2::new(f32::from(x), f32::from(z)) * XZ_SCALE + centre_from_lot;
+            // Undo the signed bias before applying the installed height map scale.
+            let height = (f32::from(y) - f32::from(i16::MIN)) * height_scale;
+            Vec3::new(
+                planar.dot(frame.axes[0]),
+                height - frame.origin_y,
+                planar.dot(frame.axes[1]),
+            )
+        })
+        .collect();
+
+    let mut normals = vec![Vec3::ZERO; positions.len()];
+    for face in chunk.indices.as_chunks::<3>().0 {
+        let [a, b, c] = face.map(usize::from);
+        let normal = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
+        for index in [a, b, c] {
+            normals[index] += normal;
+        }
+    }
+
+    // Base geometry is authored; the fourth lane is reserved for camera-dependent morphing.
+    prepare_mesh(&Mesh {
+        positions: positions
+            .into_iter()
+            .map(|position| position.to_array())
+            .collect(),
+        normals: normals
+            .into_iter()
+            .map(|normal| normal.try_normalize().unwrap_or(Vec3::Y).to_array())
+            .collect(),
+        uvs: chunk
+            .vertices
+            .iter()
+            .map(|&[x, _, z, _]| {
+                [x, z].map(|coordinate| {
+                    (f32::from(coordinate) * XZ_SCALE + CHUNK_CENTRE) / CHUNK_METRES as f32
+                })
+            })
+            .collect(),
+        indices: chunk.indices.iter().copied().map(u32::from).collect(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_formats::lot;
+    use std::path::PathBuf;
+
+    #[test]
+    fn projects_source_vertices_into_the_lot_frame() -> Result<()> {
+        let chunk = world_mesh::Chunk {
+            bounds: [[0, i16::MIN, 0], [64, i16::MIN, 64]],
+            vertices: vec![
+                [0, i16::MIN, 0, 20],
+                [0, i16::MIN, 64, 0],
+                [64, i16::MIN, 0, -20],
+            ],
+            indices: vec![0, 1, 2],
+            expanded_index_count: 0,
+            ranges: Vec::new(),
+        };
+        let frame = LotFrame {
+            origin: Vec2::new(130., 129.),
+            axes: [Vec2::NEG_Y, Vec2::X],
+            origin_y: 2.,
+        };
+        let mesh = prepare(&chunk, [0, 0], 0.02, frame)?;
+        assert_eq!(mesh.triangles, [0, 1, 2]);
+        assert_eq!(mesh.vertices[0].position, [1., -2., -2.]);
+        assert_eq!(mesh.vertices[1].position, [0., -2., -2.]);
+        assert_eq!(mesh.vertices[2].position, [1., -2., -1.]);
+        assert_eq!(mesh.vertices[0].normal, [0., 1., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_either_paint_order_but_rejects_incomplete_chunk_coverage() -> Result<()> {
+        let start = [250, 250];
+        let end = [262, 262];
+        validate_origins(start, end, &[[0, 0], [0, 256], [256, 0], [256, 256]])?;
+        validate_origins(start, end, &[[0, 0], [256, 0], [0, 256], [256, 256]])?;
+        assert!(validate_origins(start, end, &[[0, 0], [256, 0], [256, 0], [256, 256]]).is_err());
+        assert!(validate_origins(start, end, &[[0, 0], [256, 0], [0, 257], [256, 256]]).is_err());
+        assert!(validate_origins(start, end, &[[0, 0], [256, 0]]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
+    fn installed_monotone_meshes_keep_the_authored_lot_opening() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let world =
+            PathBuf::from(root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let package = Package::open(&world)?;
+        let descriptor = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: 0x6c11_001b_a64b_daf0,
+            },
+        )?;
+        let lot = lot::parse_description(&descriptor)?;
+        let ground = super::super::world_ground::read(&package, &lot, &world)?;
+        let origins = [[1024, 768], [1024, 1024]];
+        let chunks = load(&world, &ground, lot.origin[1], &origins, Levels::Both)?;
+        assert_eq!(chunks.len(), 2);
+        for (chunk, (origin, dense, sparse, exterior)) in chunks.iter().zip([
+            ([1024, 768], [8356, 22353], [463, 2346], [10., -8.]),
+            ([1024, 1024], [15164, 33087], [653, 3108], [-8., 15.]),
+        ]) {
+            assert_eq!(chunk.origin, origin);
+            for (mesh, counts) in [(&chunk.dense, dense), (&chunk.sparse, sparse)] {
+                let mesh = mesh.as_ref().context("missing requested mesh level")?;
+                assert_eq!([mesh.vertices.len(), mesh.triangles.len()], counts);
+                let height = height_at(mesh, exterior).context("missing exterior triangle")?;
+                assert!(height.abs() < 0.1, "{origin:?} exterior height {height}");
+                for inside in [[0.5, 0.5], [10., 15.], [19.5, 29.5]] {
+                    assert!(
+                        height_at(mesh, inside).is_none(),
+                        "{origin:?} covers {inside:?}"
+                    );
+                }
+            }
+        }
+        for (level, expect_dense) in [(Levels::Dense, true), (Levels::Sparse, false)] {
+            let selected = load(&world, &ground, lot.origin[1], &origins, level)?;
+            assert_eq!(selected.len(), chunks.len());
+            for (chunk, selected) in chunks.iter().zip(selected) {
+                assert_eq!(chunk.origin, selected.origin);
+                assert_eq!(selected.dense.is_some(), expect_dense);
+                assert_eq!(selected.sparse.is_some(), !expect_dense);
+            }
+        }
+        Ok(())
+    }
+
+    fn height_at(mesh: &PreparedMesh, point: [f32; 2]) -> Option<f32> {
+        let point = Vec2::from_array(point);
+        mesh.triangles.as_chunks::<3>().0.iter().find_map(|face| {
+            let f = face.map(|index| Vec3::from_array(mesh.vertices[index as usize].position));
+            let xz = |v: Vec3| Vec2::new(v.x, v.z);
+            let ab = xz(f[1] - f[0]);
+            let ac = xz(f[2] - f[0]);
+            let at = point - xz(f[0]);
+            let area = ab.perp_dot(ac);
+            if area.abs() < 1e-6 {
+                return None;
+            }
+            let wb = at.perp_dot(ac) / area;
+            let wc = ab.perp_dot(at) / area;
+            (wb.min(wc).min(1. - wb - wc) >= -1e-5)
+                .then_some(f[0].y + (f[1].y - f[0].y) * wb + (f[2].y - f[0].y) * wc)
+        })
+    }
+}

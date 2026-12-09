@@ -2,7 +2,8 @@ mod support;
 
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_render::preview::{
-    wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+    SceneRenderer,
 };
 use oh_tools::{
     lot_data::{
@@ -147,6 +148,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(lot.uses_live_world_terrain_paint());
     assert!(lot.has_world_terrain_light_maps());
     assert!(lot.has_world_terrain_normal_maps());
+    assert_eq!(lot.world_terrain_mesh_chunks(), 2);
     let noon_direction = lot.configure_clear_noon_lighting()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
@@ -418,6 +420,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(lot.has_captured_exterior_diffuse(), "{:?}", status.issues);
     assert!(lot.has_capture_sky(), "{:?}", status.issues);
     assert!(status.world_terrain_near_chunks.is_some());
+    assert!(status.world_terrain_mesh_draws > 0, "{:?}", status.issues);
     let texture_issues = status
         .issues
         .iter()
@@ -522,6 +525,47 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     )?;
     assert_eq!(high.world_terrain_near_chunks, Some(0));
     assert!(high.used_world_terrain_shadow);
+
+    // Look straight down outside the residential boundary. The lot-local mesh
+    // and its catalog objects cannot cover this pixel.
+    let outside = CameraView::look_at(
+        [-8., 20., 15.],
+        [-8., 0., 15.],
+        target.size[0] as f32 / target.size[1] as f32,
+        [0.08, 100.],
+    )?;
+    let outside_options = LotFrameOptions {
+        light: SceneLight {
+            shadows: false,
+            ..options.light
+        },
+        ..options
+    };
+    renderer.draw(
+        (&device, &queue),
+        &preview,
+        &target,
+        &outside,
+        &SceneBatches::default(),
+        outside_options.light,
+    )?;
+    let empty = support::read_texture(&device, &queue, target.color.texture())?;
+    let (outside_status, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &outside,
+        &outside_options,
+    )?;
+    let covered = support::read_texture(&device, &queue, target.color.texture())?;
+    let center = (target.size[0] * (target.size[1] / 2) + target.size[0] / 2) as usize;
+    assert!(
+        outside_status.world_terrain_mesh_draws > 0,
+        "{:?}",
+        outside_status.issues
+    );
+    assert_ne!(covered[center], empty[center]);
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())
 }

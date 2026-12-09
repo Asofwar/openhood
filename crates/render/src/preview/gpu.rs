@@ -142,9 +142,30 @@ impl GpuMesh {
         self.is_terrain = true;
     }
 
+    /// Shares the source ground's world textures and chunk LOD state without its local paint.
+    /// The receiving mesh uses the source mesh's lot-local coordinate frame.
+    /// Returns false if the source has no live world terrain.
+    pub fn inherit_world_terrain(&mut self, source: &GpuMesh) -> bool {
+        let Some(paint) = source
+            .terrain_paint
+            .as_ref()
+            .and_then(terrain_paint::TerrainPaintGpu::world_only)
+        else {
+            return false;
+        };
+        self.terrain_paint = Some(paint);
+        self.mark_as_terrain();
+        true
+    }
+
     /// Returns whether scene draws use a live terrain paint material on this mesh.
     pub fn has_terrain_paint(&self) -> bool {
         self.terrain_paint.is_some()
+    }
+
+    /// Returns the paint payload charged to this mesh, excluding inherited world terrain.
+    pub fn terrain_paint_bytes(&self) -> usize {
+        self.terrain_paint.as_ref().map_or(0, |paint| paint.bytes)
     }
 
     /// Returns whether scene draws also use the live world ground beneath local paint.
@@ -417,6 +438,7 @@ pub struct PreviewRenderer {
     view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
+    world_only_parameters: Buffer,
     sampler: Sampler,
     bloom_sampler: Sampler,
     no_bloom: Buffer,
@@ -596,6 +618,11 @@ impl PreviewRenderer {
             view_layout,
             material_layout,
             terrain_paint_layout: terrain_paint::layout(device),
+            world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("World-only terrain paint parameters"),
+                contents: bytemuck::bytes_of(&[0.0f32; 4]),
+                usage: BufferUsages::UNIFORM,
+            }),
             sampler,
             bloom_sampler,
             no_bloom,
@@ -819,6 +846,7 @@ impl PreviewRenderer {
         let paint = terrain_paint::upload(
             gpu,
             &self.terrain_paint_layout,
+            &self.world_only_parameters,
             layers,
             mask_size,
             (None, None, None, None),
@@ -911,6 +939,7 @@ impl PreviewRenderer {
         mesh.terrain_paint = Some(terrain_paint::upload(
             gpu,
             &self.terrain_paint_layout,
+            &self.world_only_parameters,
             layers,
             mask_size,
             (Some(primary), far, lights, normals),

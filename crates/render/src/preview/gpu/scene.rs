@@ -612,20 +612,31 @@ fn draw_batches(
     scene: &SceneBatches<'_>,
     batch_pass: BatchPass<'_>,
 ) {
-    let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances, regular| match batch_pass {
-        BatchPass::Material(_, bloom, fullbright) => preview.draw_solid(
-            pass,
-            mesh,
-            parts,
-            instances,
-            bloom.is_some(),
-            fullbright.zip(regular),
-        ),
-        BatchPass::Mirror {
-            probe,
-            preserve_alpha,
-        } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
-    };
+    let draw =
+        |pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts, instances, regular| match batch_pass {
+            BatchPass::Material(pipelines, bloom, fullbright) => {
+                if pipelines.depth_only
+                    && mesh
+                        .terrain_paint
+                        .as_ref()
+                        .is_some_and(|paint| paint.world_context)
+                {
+                    return;
+                }
+                preview.draw_solid(
+                    pass,
+                    mesh,
+                    parts,
+                    instances,
+                    bloom.is_some(),
+                    fullbright.zip(regular),
+                );
+            }
+            BatchPass::Mirror {
+                probe,
+                preserve_alpha,
+            } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
+        };
     if let BatchPass::Material(pipelines, _, _) = batch_pass {
         pass.set_pipeline(&pipelines.regular);
     }

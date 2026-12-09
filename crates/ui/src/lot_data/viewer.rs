@@ -10,11 +10,11 @@ use oh_assets::AssetServer;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GammaCurve, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
-        PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
-        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
-        TerrainShadowFrame, ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps,
-        WorldTerrainNormalMaps, WorldTerrainPaint,
+        wgpu, CameraView, GammaCurve, GpuMesh, MirrorMode, PendingSceneTiming, PreparedMesh,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe,
+        SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
+        TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldTerrainChunk,
+        WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -24,7 +24,10 @@ use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 use super::{
     demo, installed,
     installed::{
-        camera_profile::InstalledCameraProfile, terrain_lod::TerrainLod, world_ground::CameraPaint,
+        camera_profile::InstalledCameraProfile,
+        terrain_lod::TerrainLod,
+        world_ground::{CameraPaint, WorldGround},
+        world_mesh::{self, Levels as WorldMeshLevels},
     },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
@@ -55,6 +58,16 @@ struct WorldTerrainSelection {
 struct WorldTerrainShadow {
     camera: TerrainShadowCamera,
     resolution: u32,
+}
+
+struct ExteriorTerrainMesh {
+    mesh: GpuMesh,
+    bounds: [[f32; 3]; 2],
+}
+
+struct ExteriorTerrainChunk {
+    sparse: Option<ExteriorTerrainMesh>,
+    dense: Option<ExteriorTerrainMesh>,
 }
 
 impl WorldTerrainSelection {
@@ -257,6 +270,8 @@ pub struct LotFrameStatus {
     pub used_exterior_probe: bool,
     /// Nearby world chunks in source order when both terrain representations are available.
     pub world_terrain_near_chunks: Option<u8>,
+    /// Camera-visible tiles drawn with authored exterior world geometry.
+    pub world_terrain_mesh_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
     pub used_world_terrain_shadow: bool,
     pub expected_omissions: usize,
@@ -275,6 +290,7 @@ pub struct OpenLot {
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
+    exterior_terrain: Vec<ExteriorTerrainChunk>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
@@ -361,11 +377,11 @@ pub fn open_lot(
         title,
         is_demo,
         (mounts, locale, budget, installed_parts),
+        world_source,
         gpu,
         preview,
     )?;
     lot.structure_issues.extend(issues);
-    lot.world_source = world_source;
     Ok(lot)
 }
 
@@ -382,6 +398,7 @@ pub fn open_courtyard(
         demo::NAME.to_owned(),
         true,
         (Vec::new(), 0, 128 * 1024 * 1024, None),
+        None,
         gpu,
         preview,
     )
@@ -397,6 +414,7 @@ fn prepare_open_lot(
         usize,
         Option<installed::CatalogParts>,
     ),
+    world_source: Option<PathBuf>,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
@@ -558,6 +576,7 @@ fn prepare_open_lot(
             })
     });
     let mut world_terrain_selection = None;
+    let mut exterior_terrain_source = None;
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
             let paint_budget = budget
@@ -694,7 +713,7 @@ fn prepare_open_lot(
                         )
                     };
                 let close = installed::world_ground::camera_paint(assets.vfs(), ground, remaining);
-                let result = close
+                let result: Result<()> = close
                     .and_then(|near| {
                         let far_budget = remaining.saturating_sub(world_paint_bytes(&near));
                         let combined =
@@ -715,7 +734,15 @@ fn prepare_open_lot(
                             Err(error) => {
                                 structure_issues
                                     .push(format!("World terrain LOD transition: {error:#}"));
-                                attach(&near, None, &mut structure_issues)
+                                attach(&near, None, &mut structure_issues)?;
+                                exterior_terrain_source = Some((
+                                    WorldMeshLevels::Dense,
+                                    near.chunks
+                                        .iter()
+                                        .map(|chunk| chunk.origin)
+                                        .collect::<Vec<_>>(),
+                                ));
+                                Ok(())
                             }
                         }
                     })
@@ -723,8 +750,13 @@ fn prepare_open_lot(
                         structure_issues.push(format!(
                             "Close world ground camera sampling: {close_error:#}"
                         ));
-                        installed::world_ground::camera_composite(ground, remaining)
-                            .and_then(|far| attach(&far, None, &mut structure_issues))
+                        let far = installed::world_ground::camera_composite(ground, remaining)?;
+                        attach(&far, None, &mut structure_issues)?;
+                        exterior_terrain_source = Some((
+                            WorldMeshLevels::Sparse,
+                            far.chunks.iter().map(|chunk| chunk.origin).collect(),
+                        ));
+                        Ok(())
                     });
                 match result {
                     Ok(()) => return Ok(mesh),
@@ -746,6 +778,10 @@ fn prepare_open_lot(
             }
         }
     });
+    let terrain_base_bytes = terrain
+        .mesh
+        .buffer_bytes()
+        .saturating_add(dimensions[0] as usize * dimensions[1] as usize * 4);
     let mut terrain = match (&world_color, live_terrain) {
         (_, Some(mesh)) => mesh,
         (Some(image), None) => {
@@ -784,6 +820,42 @@ fn prepare_open_lot(
         (None, None) => upload_terrain(terrain.paint(device, queue, &compositor, dimensions)?)?,
     };
     terrain.mark_as_terrain();
+    let mut exterior_terrain = Vec::new();
+    if let Some(((world, ground), origin_y)) = world_source
+        .as_deref()
+        .zip(world_ground.as_ref())
+        .zip(world_origin_y)
+    {
+        let source = world_terrain_selection
+            .as_ref()
+            .map(|selection| (WorldMeshLevels::Both, selection.origins.as_slice()))
+            .or_else(|| {
+                exterior_terrain_source
+                    .as_ref()
+                    .map(|(levels, origins)| (*levels, origins.as_slice()))
+            });
+        if let Some((levels, origins)) = source {
+            let mesh_budget = budget
+                .saturating_sub(terrain_base_bytes)
+                .saturating_sub(terrain.terrain_paint_bytes());
+            match prepare_exterior_terrain(
+                gpu.0,
+                preview,
+                (world, ground, origin_y),
+                (levels, origins),
+                &terrain,
+                mesh_budget,
+            ) {
+                Ok(chunks) => exterior_terrain = chunks,
+                Err(error) => {
+                    structure_issues.push(format!("Exterior world terrain geometry: {error:#}"))
+                }
+            }
+        } else {
+            structure_issues
+                .push("Exterior world terrain geometry: world paint is unavailable".into());
+        }
+    }
     let structures = prepare_structures_with_details(
         &lot,
         &roof_walls,
@@ -877,7 +949,7 @@ fn prepare_open_lot(
             resolution: settings.shadow_map_resolution(),
         });
     Ok(OpenLot {
-        world_source: None,
+        world_source,
         world_origin,
         terrain_elevation,
         title,
@@ -887,6 +959,7 @@ fn prepare_open_lot(
         scene,
         characters: BTreeMap::new(),
         terrain,
+        exterior_terrain,
         world_terrain_selection,
         world_terrain_shadow,
         structures,
@@ -899,6 +972,85 @@ fn prepare_open_lot(
         expected_missing,
         visible_parts: Vec::new(),
         visible_levels: Vec::new(),
+    })
+}
+
+fn prepare_exterior_terrain(
+    device: &wgpu::Device,
+    preview: &PreviewRenderer,
+    (world, ground, origin_y): (&Path, &WorldGround, f32),
+    (levels, origins): (WorldMeshLevels, &[[u32; 2]]),
+    local: &GpuMesh,
+    budget: usize,
+) -> Result<Vec<ExteriorTerrainChunk>> {
+    let chunks = world_mesh::load(world, ground, origin_y, origins, levels)?;
+    ensure!(
+        !chunks.is_empty()
+            && chunks
+                .iter()
+                .map(|chunk| chunk.origin)
+                .eq(origins.iter().copied()),
+        "world mesh and paint tile origins disagree"
+    );
+    let bytes = chunks
+        .iter()
+        .flat_map(|chunk| chunk.sparse.iter().chain(&chunk.dense))
+        .try_fold(0usize, |bytes, mesh| bytes.checked_add(mesh.buffer_bytes()))
+        .context("exterior terrain mesh size overflow")?;
+    ensure!(
+        bytes <= budget,
+        "exterior terrain mesh exceeds the payload budget"
+    );
+    let materials = preview.bind_images(std::iter::empty());
+    let upload = |prepared: &PreparedMesh| -> Result<ExteriorTerrainMesh> {
+        let bounds = prepared.vertices.iter().fold(
+            [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]],
+            |[mut min, mut max], vertex| {
+                for (axis, value) in vertex.position.into_iter().enumerate() {
+                    min[axis] = min[axis].min(value);
+                    max[axis] = max[axis].max(value);
+                }
+                [min, max]
+            },
+        );
+        let mut mesh = preview.upload(
+            device,
+            prepared,
+            &materials,
+            &vec![None; prepared.parts.len()],
+        )?;
+        ensure!(
+            mesh.inherit_world_terrain(local),
+            "local terrain has no GPU world paint source"
+        );
+        Ok(ExteriorTerrainMesh { mesh, bounds })
+    };
+    chunks
+        .iter()
+        .map(|chunk| {
+            Ok(ExteriorTerrainChunk {
+                sparse: chunk.sparse.as_ref().map(upload).transpose()?,
+                dense: chunk.dense.as_ref().map(upload).transpose()?,
+            })
+        })
+        .collect()
+}
+
+fn exterior_terrain_batches(
+    chunks: &[ExteriorTerrainChunk],
+    near_mask: u8,
+    visible: impl Fn([[f32; 3]; 2]) -> bool,
+) -> impl Iterator<Item = StaticBatch<'_>> {
+    chunks.iter().enumerate().filter_map(move |(index, chunk)| {
+        let tile = if near_mask & (1 << index) != 0 {
+            chunk.dense.as_ref().or(chunk.sparse.as_ref())
+        } else {
+            chunk.sparse.as_ref().or(chunk.dense.as_ref())
+        }?;
+        visible(tile.bounds).then_some(StaticBatch {
+            mesh: &tile.mesh,
+            parts: None,
+        })
     })
 }
 
@@ -977,6 +1129,11 @@ fn read_live_paint(
 }
 
 impl OpenLot {
+    /// Number of exterior tiles with authored geometry uploaded.
+    pub fn world_terrain_mesh_chunks(&self) -> usize {
+        self.exterior_terrain.len()
+    }
+
     /// Whether terrain samples installed paint mip chains in the current camera.
     pub fn uses_live_terrain_paint(&self) -> bool {
         self.terrain.has_terrain_paint()
@@ -1235,7 +1392,8 @@ impl OpenLot {
             mesh: &self.terrain,
             parts: None,
         };
-        let mut surfaces = Vec::with_capacity(2 + self.characters.len());
+        let mut surfaces =
+            Vec::with_capacity(2 + self.characters.len() + self.exterior_terrain.len());
         surfaces.push(terrain);
         if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
@@ -1310,6 +1468,11 @@ impl OpenLot {
                     mesh: &self.terrain,
                     parts: None,
                 }];
+                capture_surfaces.extend(exterior_terrain_batches(
+                    &self.exterior_terrain,
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    |bounds| views.iter().any(|view| view.aabb_visible(bounds)),
+                ));
                 if let Some((structures, mesh)) = &self.structures {
                     structures.visible_parts(
                         views[0].eye(),
@@ -1403,6 +1566,13 @@ impl OpenLot {
             })
             .transpose()?;
         let used_world_terrain_shadow = terrain_shadow.is_some();
+        let local_surface_count = surfaces.len();
+        surfaces.extend(exterior_terrain_batches(
+            &self.exterior_terrain,
+            world_terrain_near_chunks.unwrap_or_default(),
+            |bounds| camera.aabb_visible(bounds),
+        ));
+        let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
@@ -1421,6 +1591,7 @@ impl OpenLot {
         )?;
         let mut status = LotFrameStatus {
             world_terrain_near_chunks,
+            world_terrain_mesh_draws,
             used_world_terrain_shadow,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,

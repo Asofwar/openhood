@@ -64,6 +64,7 @@ resource_types! {
     ROOM_INDEX = 0x0551_2255 => "Lot room index",
     OBJD = 0x319E_4F1D => "OBJD",
     WORLD_TERRAIN_PAINT = 0x3D86_32D0 => "World terrain paint",
+    WORLD_TERRAIN_MESH = 0xAE39_399F => "World terrain mesh",
     LOT_OBJECTS = 0x4D1A_5589 => "Lot object placements",
     ROOF_STYLE = 0x91ED_BD3E => "Catalog roof style",
     LOT_GRID = 0xB125_533A => "Lot grid",

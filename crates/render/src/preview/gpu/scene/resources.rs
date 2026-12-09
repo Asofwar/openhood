@@ -46,6 +46,7 @@ pub(super) struct MaterialPipelines {
     pub billboards: RenderPipeline,
     pub terrain: Option<RenderPipeline>,
     pub baked_terrain_fog: Option<RenderPipeline>,
+    pub depth_only: bool,
 }
 
 pub(super) struct TerrainBloomPipelines {
@@ -515,6 +516,7 @@ fn scene_pipelines(
             )
         }),
         baked_terrain_fog: None,
+        depth_only: shadow_bias.is_some(),
     }
 }
 

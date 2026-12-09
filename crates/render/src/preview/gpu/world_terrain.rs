@@ -60,8 +60,10 @@ pub(super) struct WorldTerrainGpu {
     pub(super) light_maps: TextureView,
     pub(super) normal_maps: TextureView,
     pub(super) lod: Option<WorldTerrainLod>,
+    pub(super) bytes: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct WorldTerrainLod {
     params: Buffer,
     baseline: Parameters,
@@ -183,6 +185,24 @@ struct WorldUploadPlan {
     normal_maps: ColorArrayPlan,
 }
 
+impl WorldUploadPlan {
+    fn payload_bytes(&self) -> Result<usize> {
+        let bytes_per_mask = if self.mask_side == MASK_SIDE {
+            MASK_BYTES
+        } else {
+            4
+        };
+        bytes_per_mask
+            .checked_mul(usize::try_from(self.mask_count)?)
+            .and_then(|bytes| bytes.checked_add(self.colors.bytes))
+            .and_then(|bytes| bytes.checked_add(self.far_colors.bytes))
+            .and_then(|bytes| bytes.checked_add(self.light_maps.bytes))
+            .and_then(|bytes| bytes.checked_add(self.normal_maps.bytes))
+            .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
+            .context("world terrain size overflow")
+    }
+}
+
 fn plan_world(
     limits: &Limits,
     source: Option<&WorldTerrainPaint<'_>>,
@@ -248,21 +268,8 @@ fn plan_world(
         );
         plan.normal_maps = maps;
     }
-    let bytes_per_mask = if plan.mask_side == MASK_SIDE {
-        MASK_BYTES
-    } else {
-        4
-    };
-    let bytes = bytes_per_mask
-        .checked_mul(usize::try_from(plan.mask_count)?)
-        .and_then(|bytes| bytes.checked_add(plan.colors.bytes))
-        .and_then(|bytes| bytes.checked_add(plan.far_colors.bytes))
-        .and_then(|bytes| bytes.checked_add(plan.light_maps.bytes))
-        .and_then(|bytes| bytes.checked_add(plan.normal_maps.bytes))
-        .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
-        .context("world terrain size overflow")?;
     ensure!(
-        bytes <= budget,
+        plan.payload_bytes()? <= budget,
         "world terrain textures exceed the GPU budget"
     );
     Ok(plan)
@@ -624,6 +631,7 @@ pub(super) fn upload(
         light_maps,
         normal_maps,
         lod,
+        bytes: plan.payload_bytes()?,
     })
 }
 

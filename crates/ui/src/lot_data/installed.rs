@@ -25,6 +25,7 @@ mod rooms;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 pub mod world_ground;
+pub(super) mod world_mesh;
 
 pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3]> {
     let (root, _) = clear_noon_world(world)?;

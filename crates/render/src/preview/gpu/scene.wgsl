@@ -370,7 +370,10 @@ fn sample_terrain_paint(
     let color_uv = meters * 0.125;
     let dx = dpdx(color_uv);
     let dy = dpdy(color_uv);
-    let weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
+    var weights = vec4(0.0);
+    if terrain_params.z > 0.0 {
+        weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
+    }
     let base = textureSample(diffuse, diffuse_sampler, input.uv);
     let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
     let world = sample_world_paint(
