@@ -215,6 +215,8 @@ fn read_mesh(
     let data = super::resource(package, key)?;
     let source =
         world_mesh::parse(&data).with_context(|| format!("parse world terrain mesh {key}"))?;
+    validate_mesh_variant(&source, sparse)
+        .with_context(|| format!("validate world terrain mesh {key}"))?;
     let [[min_x, _, min_z], [max_x, _, max_z]] = source.bounds;
     ensure!(
         [min_x, min_z, max_x, max_z] == [-8192, -8192, 8192, 8192],
@@ -222,6 +224,34 @@ fn read_mesh(
     );
     prepare(&source, origin, height_scale, frame)
         .with_context(|| format!("prepare world terrain mesh {key}"))
+}
+
+fn validate_mesh_variant(chunk: &world_mesh::Chunk, sparse: bool) -> Result<()> {
+    if sparse {
+        ensure!(
+            chunk.ranges.is_empty(),
+            "sparse world terrain mesh contains material ranges"
+        );
+        return Ok(());
+    }
+    ensure!(
+        !chunk.ranges.is_empty(),
+        "dense world terrain mesh has no material ranges"
+    );
+
+    // The viewer draws the primary list once, so every triangle needs authored range coverage.
+    let mut covered = vec![false; chunk.indices.len() / 3];
+    for &triangle in chunk.ranges.iter().flat_map(|range| &range.triangles) {
+        *covered
+            .get_mut(triangle as usize)
+            .context("world terrain range has an invalid primary triangle")? = true;
+    }
+    if let Some(triangle) = covered.iter().position(|&covered| !covered) {
+        anyhow::bail!(
+            "dense world terrain mesh has no material range for primary triangle {triangle}"
+        );
+    }
+    Ok(())
 }
 
 fn prepare(
@@ -314,6 +344,37 @@ mod tests {
     }
 
     #[test]
+    fn dense_ranges_cover_each_primary_triangle_and_match_the_requested_variant() -> Result<()> {
+        let bounds = [[0; 3], [64; 3]];
+        let range = |triangle| world_mesh::Range {
+            bounds,
+            flags: [1, 0],
+            layers: vec![0],
+            triangles: vec![triangle],
+        };
+        let mut source = world_mesh::Chunk {
+            bounds,
+            vertices: vec![[0, 0, 0, 0], [64, 0, 0, 0], [0, 0, 64, 0], [64, 0, 64, 0]],
+            indices: vec![0, 2, 1, 1, 2, 3],
+            expanded_index_count: 6,
+            ranges: vec![range(0), range(0)],
+        };
+        assert!(validate_mesh_variant(&source, false).is_err());
+
+        // Repeating triangle 0 in another range is valid once triangle 1 is covered.
+        source.ranges[1].triangles.push(1);
+        source.expanded_index_count += 3;
+        validate_mesh_variant(&source, false)?;
+        assert!(validate_mesh_variant(&source, true).is_err());
+
+        source.ranges.clear();
+        source.expanded_index_count = 0;
+        validate_mesh_variant(&source, true)?;
+        assert!(validate_mesh_variant(&source, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn accepts_either_paint_order_but_rejects_incomplete_chunk_coverage() -> Result<()> {
         let start = [250, 250];
         let end = [262, 262];
@@ -340,7 +401,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
-    fn installed_distant_meshes_preserve_all_stock_sparse_tiles() -> Result<()> {
+    fn installed_world_meshes_preserve_all_stock_tiles() -> Result<()> {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
         let world =
             PathBuf::from(root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
@@ -389,6 +450,21 @@ mod tests {
                 .sum::<usize>(),
             2_374_920
         );
+        let mut dense_tiles = 0;
+        let mut dense_triangles = 0;
+        for entry in package.entries().iter().filter(|entry| {
+            entry.tgi.type_id == types::WORLD_TERRAIN_MESH
+                && entry.tgi.group == 1
+                && entry.tgi.instance & SPARSE_INSTANCE_BIT == 0
+        }) {
+            let bytes = package.read(entry)?;
+            let source = world_mesh::parse(&bytes)?;
+            validate_mesh_variant(&source, false)
+                .with_context(|| format!("validate installed dense tile {}", entry.tgi))?;
+            dense_tiles += 1;
+            dense_triangles += source.indices.len() / 3;
+        }
+        assert_eq!((dense_tiles, dense_triangles), (64, 405_713));
         Ok(())
     }
 

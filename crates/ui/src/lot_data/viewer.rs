@@ -340,6 +340,8 @@ pub struct LotFrameStatus {
     pub neighborhood_lod_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
     pub used_world_terrain_shadow: bool,
+    /// Surrounding authored terrain tiles submitted to the dedicated shadow map.
+    pub world_terrain_shadow_casters: usize,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -1080,7 +1082,7 @@ fn prepare_open_lot(
         None
     };
     let world_terrain_shadow = installed_settings
-        .filter(|_| terrain.has_world_terrain_light_maps())
+        .filter(|_| terrain.has_world_terrain_light_maps() || !distant_terrain.is_empty())
         .map(|settings| WorldTerrainShadow {
             camera: TerrainShadowCamera::default(),
             resolution: settings.shadow_map_resolution(),
@@ -1806,24 +1808,28 @@ impl OpenLot {
             .world_terrain_selection
             .as_mut()
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
-        let uses_distant_terrain = self
-            .world_terrain_selection
-            .as_ref()
-            .is_none_or(|selection| {
-                world_terrain_near_chunks != Some((1u8 << selection.origins.len()) - 1)
-            });
+        let uses_distant_terrain = options.light.shadows
+            && (self
+                .world_terrain_selection
+                .as_ref()
+                .is_none_or(|selection| {
+                    world_terrain_near_chunks != Some((1u8 << selection.origins.len()) - 1)
+                })
+                || self
+                    .distant_terrain
+                    .iter()
+                    .any(|mesh| camera.aabb_visible(mesh.bounds)));
         let world_shadow = self
             .world_terrain_shadow
             .as_mut()
             .filter(|shadow| {
-                options.light.shadows
-                    && shadow.resolution <= gpu.0.limits().max_texture_dimension_2d
+                uses_distant_terrain && shadow.resolution <= gpu.0.limits().max_texture_dimension_2d
             })
             .and_then(|shadow| {
                 let projection = shadow
                     .camera
                     .projection(camera, options.light.toward_light)?;
-                uses_distant_terrain.then_some(TerrainShadowFrame {
+                Some(TerrainShadowFrame {
                     projection,
                     resolution: shadow.resolution,
                 })
@@ -2003,11 +2009,23 @@ impl OpenLot {
         let (prepared, prepared_casters) =
             self.object_gpu
                 .prepare_with_terrain_shadow(gpu, preview, &frame, casters.as_ref())?;
+        let mut world_terrain_shadow_casters = 0;
         let terrain_shadow = world_shadow
             .zip(prepared_casters)
-            .map(|(shadow, casters)| {
+            .zip(shadow_frustum.as_ref())
+            .map(|((shadow, casters), frustum)| {
+                let local_count = surfaces.len();
+                surfaces.extend(exterior_terrain_batches(
+                    &self.exterior_terrain,
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    |bounds| frustum.aabb_visible(bounds),
+                ));
+                surfaces.extend(self.distant_terrain.iter().filter_map(|mesh| {
+                    mesh.batch_if_visible(|bounds| frustum.aabb_visible(bounds))
+                }));
+                world_terrain_shadow_casters = surfaces.len() - local_count;
                 // Submit before uploading the main camera's instances into the shared buffers.
-                renderer.prepare_terrain_shadow(
+                let shadow = renderer.prepare_terrain_shadow(
                     gpu,
                     preview,
                     shadow,
@@ -2016,7 +2034,9 @@ impl OpenLot {
                         objects: Some(casters.scene_instances()),
                     },
                     options.light.timestamps,
-                )
+                );
+                surfaces.truncate(local_count);
+                shadow
             })
             .transpose()?;
         let used_world_terrain_shadow = terrain_shadow.is_some();
@@ -2074,6 +2094,7 @@ impl OpenLot {
             sea_surface_drawn,
             neighborhood_lod_draws,
             used_world_terrain_shadow,
+            world_terrain_shadow_casters,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
             authored_diffuse: frame

@@ -1525,6 +1525,20 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
             batches: &batches,
         }),
     };
+    let mut outside = TerrainGrid::new([1; 2], 4.0, &[2.0; 4])?.mesh(1)?;
+    for vertex in &mut outside.vertices {
+        vertex.position[0] += 2.0;
+        vertex.position[2] += 2.0;
+    }
+    let mut outside = preview.upload(&device, &outside, &images, &[Some(0)])?;
+    assert!(outside.inherit_world_terrain(&receiver));
+    let terrain_depth_scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &outside,
+            parts: None,
+        }],
+        objects: None,
+    };
     let frame = TerrainShadowFrame {
         projection: [
             [0.0625, 0.0, 0.0, 0.0],
@@ -1562,6 +1576,7 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
     };
 
     let [shadowed, lit_edge] = render(&depth_scene)?;
+    let [terrain_shadowed, terrain_edge] = render(&terrain_depth_scene)?;
     let [lit_center, cleared_edge] = render(&SceneBatches::default())?;
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("prepared terrain shadow GPU validation: {error}");
@@ -1571,6 +1586,11 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
         "expected the depth-only caster to darken the center, got {shadowed:?} and {lit_center:?}"
     );
     assert_eq!(lit_edge, cleared_edge, "the caster must leave the edge lit");
+    assert_eq!(terrain_edge, cleared_edge);
+    assert!(
+        lit_center[0] > terrain_shadowed[0].saturating_add(32),
+        "expected the surrounding terrain to cast into the dedicated map"
+    );
     assert_eq!(lit_center, cleared_edge, "the empty depth map must be lit");
     for pixel in [shadowed, lit_center] {
         assert_eq!(pixel, [pixel[0], pixel[0], pixel[0], 255]);

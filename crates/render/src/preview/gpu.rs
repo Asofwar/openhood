@@ -155,12 +155,15 @@ impl GpuMesh {
     }
 
     fn casts_scene_shadows(&self) -> bool {
-        !self.is_baked_lot
-            && self.sea_surface.is_none()
+        self.casts_terrain_shadows()
             && !self
                 .terrain_paint
                 .as_ref()
                 .is_some_and(|paint| paint.world_context)
+    }
+
+    fn casts_terrain_shadows(&self) -> bool {
+        !self.is_baked_lot && self.sea_surface.is_none()
     }
 
     /// Shares the source ground's world textures and chunk LOD state without its local paint.

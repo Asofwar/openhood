@@ -729,6 +729,43 @@ fn draws_full_installed_world_at_the_default_context_budget() -> anyhow::Result<
     let with_water = support::read_texture(&device, &queue, target.color.texture())?;
     assert!(after.sea_surface_drawn, "{:?}", after.issues);
     assert_ne!(with_water[center], without_water[center]);
+
+    // The narrow top view excludes the sparse tile at world origin [768, 1024].
+    // The fitted light volume includes it and other meshes outside the color view.
+    let shadow_view = CameraView::look_at_with_horizontal_fov(
+        [-8., 575., 15.],
+        [-8., 0., 15.],
+        target.size[0] as f32 / target.size[1] as f32,
+        [0.08, 2000.],
+        8_f32.to_radians(),
+    )?;
+    let shadow_options = LotFrameOptions {
+        light: SceneLight {
+            toward_light: [0.45, 0.82, 0.55],
+            shadows: true,
+            ..water_options.light
+        },
+        ..water_options
+    };
+    let (shadow, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &shadow_view,
+        &shadow_options,
+    )?;
+    assert!(shadow.used_world_terrain_shadow, "{:?}", shadow.issues);
+    eprintln!(
+        "world terrain meshes: {} shadow, {} color",
+        shadow.world_terrain_shadow_casters, shadow.world_terrain_mesh_draws
+    );
+    assert!(
+        shadow.world_terrain_shadow_casters > shadow.world_terrain_mesh_draws,
+        "expected offscreen casters, got {} shadow and {} color terrain meshes",
+        shadow.world_terrain_shadow_casters,
+        shadow.world_terrain_mesh_draws
+    );
     assert!(pollster::block_on(validation.pop()).is_none());
     Ok(())
 }

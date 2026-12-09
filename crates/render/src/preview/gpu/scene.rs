@@ -560,11 +560,12 @@ impl SceneRenderer {
         });
         pass.set_scissor_rect(1, 1, frame.resolution - 2, frame.resolution - 2);
         pass.set_bind_group(0, &shadow.bind, &[]);
-        draw_batches(
+        draw_batches_with_casters(
             preview,
             &mut pass,
             scene,
             BatchPass::Material(&self.resources.terrain_depth, None, None),
+            GpuMesh::casts_terrain_shadows,
         );
     }
 }
@@ -637,10 +638,26 @@ fn draw_batches(
     scene: &SceneBatches<'_>,
     batch_pass: BatchPass<'_>,
 ) {
+    draw_batches_with_casters(
+        preview,
+        pass,
+        scene,
+        batch_pass,
+        GpuMesh::casts_scene_shadows,
+    );
+}
+
+fn draw_batches_with_casters(
+    preview: &PreviewRenderer,
+    pass: &mut RenderPass<'_>,
+    scene: &SceneBatches<'_>,
+    batch_pass: BatchPass<'_>,
+    casts_shadow: impl Fn(&GpuMesh) -> bool,
+) {
     let draw =
         |pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts, instances, regular| match batch_pass {
             BatchPass::Material(pipelines, bloom, fullbright) => {
-                if pipelines.depth_only && !mesh.casts_scene_shadows() {
+                if pipelines.depth_only && !casts_shadow(mesh) {
                     return;
                 }
                 preview.draw_solid(
