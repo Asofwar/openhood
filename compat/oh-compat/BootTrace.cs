@@ -23,6 +23,15 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_status", ExactSpelling = true)]
         private static extern int WorldLoadStatus();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_CreateLoadSaveFileInfo_Impl",
+            CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CreateLoadSaveFileInfo([MarshalAs(UnmanagedType.LPWStr)] string slot);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl",
+            ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool ReleaseLoadSaveFileInfo(uint handle);
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
         private static extern int StartProfile();
 
@@ -80,6 +89,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE")))
+                return CheckSelectedSave();
             Construct(scriptCore, "ScriptCore.OnlineFeatures");
             Construct(scriptCore, "ScriptCore.SocialFeatures");
             Construct(scriptCore, "ScriptCore.UIManager");
@@ -129,6 +140,25 @@ namespace OpenHood.Compat
                     "The selected world was not requested within the startup trace horizon.");
             }
             return new byte[0];
+        }
+
+        private static byte[] CheckSelectedSave()
+        {
+            Stage("open selected save through LoadSaveManager");
+            uint handle = CreateLoadSaveFileInfo("openhood-explicit-slot");
+            if (handle == 0)
+                return Encoding.UTF8.GetBytes("LoadSaveManager could not open the selected save.");
+
+            try
+            {
+                return Encoding.UTF8.GetBytes(
+                    "Save containers indexed. Active-family restoration is not available.");
+            }
+            finally
+            {
+                if (!ReleaseLoadSaveFileInfo(handle))
+                    throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
+            }
         }
 
         private static void WaitForProfile()

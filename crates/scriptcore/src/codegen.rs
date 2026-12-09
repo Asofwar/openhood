@@ -236,6 +236,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_CreateLoadSaveFileInfo_Impl") => (
+                Scalar("u32"),
+                &[AbiKind::WideString],
+                "crate::save_handles::create(unsafe { crate::wide_argument(_arg0) }.as_str())",
+            ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::save_handles::release(_arg0)",
+            ),
             ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
                 Scalar("i8"),
                 &[Scalar("u32")],

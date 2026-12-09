@@ -121,6 +121,47 @@ fn script_boot_rejects_a_save_path_as_a_world_selection() -> anyhow::Result<()> 
 }
 
 #[test]
+fn script_boot_save_requires_trace_and_an_absolute_slot_path() -> anyhow::Result<()> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openhood"));
+    command.args(["--script-boot-save", "Family.sims3"]);
+    let without_trace = command.output()?;
+    assert!(!without_trace.status.success());
+    assert!(String::from_utf8_lossy(&without_trace.stderr).contains("--script-boot-trace"));
+
+    let relative = command.arg("--script-boot-trace").output()?;
+    assert!(!relative.status.success());
+    assert!(String::from_utf8_lossy(&relative.stderr).contains("absolute path"));
+
+    let with_world = command
+        .args(["--script-boot-world", "Sunset Valley.world"])
+        .output()?;
+    assert!(!with_world.status.success());
+    let error = String::from_utf8_lossy(&with_world.stderr);
+    assert!(error.contains("--script-boot-save") && error.contains("--script-boot-world"));
+    Ok(())
+}
+
+#[test]
+fn script_boot_save_returns_child_failure_and_keeps_the_report() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let slot = temp.path().join("Family.sims3");
+    fs::create_dir(&slot)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args(["--script-boot-trace", "--script-boot-save"])
+        .arg(slot)
+        .arg("--script-boot-output")
+        .arg(&directory)
+        .env_remove("OPENHOOD_GAME_DIR")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("managed save boot failed"));
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("Child failed") && report.contains("read host configuration"));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an installed game, Mono, oh-compat and generated Rust stubs"]
 fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;

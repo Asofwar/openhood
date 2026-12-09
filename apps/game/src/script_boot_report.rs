@@ -5,7 +5,7 @@ use std::{
     env,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -22,10 +22,12 @@ pub(crate) fn run(
     output: Option<&Path>,
     timeout: Duration,
     world: Option<&Path>,
+    save: Option<&Path>,
     profile: bool,
     mono_profile: bool,
 ) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
+    let save = save.map(resolve_save_directory).transpose()?;
     let directory = if let Some(path) = output {
         fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
         path.to_path_buf()
@@ -63,6 +65,11 @@ pub(crate) fn run(
         command.env("OPENHOOD_BOOT_WORLD", world);
     } else {
         command.env_remove("OPENHOOD_BOOT_WORLD");
+    }
+    if let Some(save) = &save {
+        command.env("OPENHOOD_BOOT_SAVE", save);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_SAVE");
     }
     if profile {
         command.env("OPENHOOD_BOOT_PROFILE", "1");
@@ -148,7 +155,36 @@ pub(crate) fn run(
     if memory_profile && memory_path.is_file() {
         println!("Process memory: {}", memory_path.display());
     }
+    ensure!(
+        save.is_none() || matches!(stop, Stop::Exited(status) if status.success()),
+        "managed save boot failed. See {}",
+        report_path.display()
+    );
     Ok(())
+}
+
+fn resolve_save_directory(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+        "pass an absolute path to a .sims3 directory"
+    );
+    let path = path
+        .canonicalize()
+        .context("resolve selected save directory")?;
+    ensure!(path.is_dir(), "selected save path is not a directory");
+    ensure!(
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+        "selected save path resolves outside a .sims3 directory"
+    );
+    ensure!(
+        path.to_str().is_some(),
+        "selected save directory is not valid Unicode"
+    );
+    Ok(path)
 }
 
 #[derive(Clone, Copy)]

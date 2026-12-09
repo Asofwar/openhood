@@ -49,6 +49,10 @@ mod native;
 #[allow(unsafe_code)]
 mod resources;
 #[cfg(native_stubs)]
+mod save_handles;
+#[cfg(any(native_stubs, test))]
+mod save_slot;
+#[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

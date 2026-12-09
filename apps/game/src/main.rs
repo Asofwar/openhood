@@ -47,6 +47,14 @@ struct Args {
     /// Pass an installed world name to the original startup sequence.
     #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
     script_boot_world: Option<PathBuf>,
+    /// Open a local .sims3 slot at the managed save-loading boundary.
+    #[arg(
+        long,
+        requires = "script_boot_trace",
+        conflicts_with = "script_boot_world",
+        value_name = "DIRECTORY"
+    )]
+    script_boot_save: Option<PathBuf>,
     /// Wait up to 10 seconds for a Tracy capture before managed startup.
     #[arg(long, requires = "script_boot_trace")]
     script_boot_profile: bool,
@@ -71,6 +79,7 @@ fn main() -> Result<()> {
             args.script_boot_output.as_deref(),
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
             args.script_boot_world.as_deref(),
+            args.script_boot_save.as_deref(),
             args.script_boot_profile,
             args.script_boot_mono_profile,
         );
