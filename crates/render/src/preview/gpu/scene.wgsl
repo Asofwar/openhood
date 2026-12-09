@@ -21,6 +21,8 @@ struct SceneLight {
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 @group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
+@group(1) @binding(4) var<uniform> material_bloom: vec4<f32>;
+@group(1) @binding(5) var material_bloom_sampler: sampler;
 
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
     let clip = (sunlight.projections[cascade] * vec4(world, 1.0)).xyz;
@@ -84,22 +86,30 @@ fn encode_scene_lighting(color: vec3<f32>, bloom_alpha: f32) -> vec4<f32> {
 
 fn shade_scene_material(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32, handedness: f32,
+    bloom_alpha: f32,
 ) -> vec4<f32> {
     let lit = shade_material_linear(
         input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
     );
-    return encode_scene_lighting(lit, 0.0);
+    return encode_scene_lighting(lit, bloom_alpha);
 }
 
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade_scene_material(input, sample_diffuse(input), front, light_visibility(input.world), 1.0);
+    var bloom_alpha = 0.0;
+    if sunlight.raw_color.y != 0.0 && material_bloom.x > 0.0 {
+        let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
+        bloom_alpha = clamp(alpha * material_bloom.x * 0.5, 0.0, 1.0);
+    }
+    return shade_scene_material(
+        input, sample_diffuse(input), front, light_visibility(input.world), 1.0, bloom_alpha,
+    );
 }
 
 @fragment
 fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Cubemap faces use left-handed views, which reverse winding on screen.
-    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0);
+    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0, 0.0);
 }
 
 fn terrain_fog_weight(eye_distance: f32) -> f32 {
@@ -368,7 +378,7 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
 @fragment
 fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return shade_scene_material(
-        input, sample_terrain_paint(input, false, 1.0, false).color, !front, 1.0, -1.0,
+        input, sample_terrain_paint(input, false, 1.0, false).color, !front, 1.0, -1.0, 0.0,
     );
 }
 

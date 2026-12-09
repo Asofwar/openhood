@@ -608,7 +608,9 @@ fn draw_batches(
     batch_pass: BatchPass<'_>,
 ) {
     let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances| match batch_pass {
-        BatchPass::Material(..) => preview.draw_solid(pass, mesh, parts, instances),
+        BatchPass::Material(_, bloom) => {
+            preview.draw_solid(pass, mesh, parts, instances, bloom.is_some())
+        }
         BatchPass::Mirror {
             probe,
             preserve_alpha,

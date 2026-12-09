@@ -117,6 +117,7 @@ fn register_decoders(
                 lod.mesh.buffer_bytes()
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.colors.as_slice())
+                    + std::mem::size_of_val(lod.bloom_factors.as_ref())
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
                     + lod
@@ -237,6 +238,21 @@ struct BatchKey {
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
+    bloom_placement: Option<Tgi>,
+}
+
+impl BatchKey {
+    fn bloom_factor(&self, lod: &ColorLod, index: usize) -> Option<f32> {
+        let bloom = lod.bloom_factors.get(index).copied().flatten()?;
+        let image = self.colors.get(index).copied().flatten()?;
+        let matches_placement = self.bloom_placement == Some(image.key)
+            && allows_bloom_placement(lod, index, bloom.texture);
+        (image.key == bloom.texture || matches_placement).then_some(bloom.factor)
+    }
+}
+
+fn allows_bloom_placement(lod: &ColorLod, index: usize, source: Tgi) -> bool {
+    source.type_id == types::TXTC && lod.placement_diffuse[index]
 }
 
 impl ObjectGroup {
@@ -246,10 +262,24 @@ impl ObjectGroup {
     }
 
     fn batch_key(&self, model: &ObjectModel) -> BatchKey {
+        let lod = &model.lods[self.lod_index];
+        let bloom_placement =
+            self.diffuse.filter(|&key| {
+                lod.bloom_factors.iter().zip(&self.colors).enumerate().any(
+                    |(index, (bloom, image))| {
+                        bloom.is_some_and(|bloom| {
+                            key != bloom.texture
+                                && allows_bloom_placement(lod, index, bloom.texture)
+                                && image.is_some_and(|image| image.key == key)
+                        })
+                    },
+                )
+            });
         BatchKey {
-            mesh: model.lods[self.lod_index].key,
+            mesh: lod.key,
             lod: self.lod,
             colors: self.colors.clone(),
+            bloom_placement,
         }
     }
 }

@@ -92,6 +92,7 @@ pub struct GpuMesh {
     lines: Buffer,
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
+    bloom_parts: Vec<Option<BindGroup>>,
     draws: Vec<std::ops::Range<u32>>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
@@ -201,13 +202,17 @@ impl GpuMesh {
 /// Color bindings shared by the detail levels of a model.
 #[derive(Clone)]
 pub struct GpuMaterials {
-    bindings: Arc<[BindGroup]>,
+    bindings: Arc<[GpuImage]>,
     _composed: Arc<[Arc<ComposedMaterial>]>,
     _terrain: Option<Arc<ComposedTexture>>,
 }
 
 /// One uploaded color image that can be shared across models or detail levels.
-pub struct GpuImage(BindGroup);
+#[derive(Clone)]
+pub struct GpuImage {
+    binding: BindGroup,
+    view: TextureView,
+}
 
 /// One uploaded static reflection probe, shared across meshes and detail levels.
 pub struct GpuCube(BindGroup);
@@ -394,6 +399,8 @@ pub struct PreviewRenderer {
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
     sampler: Sampler,
+    bloom_sampler: Sampler,
+    no_bloom: Buffer,
     neutral: BindGroup,
     identity: Buffer,
 }
@@ -464,6 +471,22 @@ impl PreviewRenderer {
                     ty: BindingType::Sampler(SamplerBindingType::Filtering),
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(16),
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -474,17 +497,33 @@ impl PreviewRenderer {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let neutral = material(
+        let bloom_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Preview authored bloom sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let no_bloom = bloom_uniform(device, 0.);
+        let neutral_texture = upload(
             device,
             queue,
-            &material_layout,
-            &sampler,
             &PreparedTexture {
                 size: [1, 1],
                 row_pitch: 4,
                 layout: PixelLayout::Rgba8,
                 data: vec![185, 193, 204, 255],
             },
+            true,
+        );
+        let neutral = material_binding(
+            device,
+            &material_layout,
+            (&sampler, &bloom_sampler),
+            &neutral_texture.create_view(&TextureViewDescriptor::default()),
+            &no_bloom,
         );
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
@@ -539,6 +578,8 @@ impl PreviewRenderer {
             material_layout,
             terrain_paint_layout: terrain_paint::layout(device),
             sampler,
+            bloom_sampler,
+            no_bloom,
             neutral,
             identity,
         }
@@ -564,7 +605,7 @@ impl PreviewRenderer {
         GpuMaterials {
             bindings: images
                 .iter()
-                .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
+                .map(|image| self.upload_image(device, queue, image))
                 .collect(),
             _composed: Arc::from([]),
             _terrain: None,
@@ -573,19 +614,13 @@ impl PreviewRenderer {
 
     /// Uploads one sRGB image through the common BC or RGBA path.
     pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
-        GpuImage(material(
-            device,
-            queue,
-            &self.material_layout,
-            &self.sampler,
-            data,
-        ))
+        self.bind_material_texture(device, &upload(device, queue, data, true))
     }
 
     /// Creates indexed material slots from already uploaded color images.
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
         GpuMaterials {
-            bindings: images.into_iter().map(|image| image.0.clone()).collect(),
+            bindings: images.into_iter().cloned().collect(),
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -608,12 +643,7 @@ impl PreviewRenderer {
                 indices.insert(material.slot(), bindings.len()).is_none(),
                 "two composed maps target the same color slot"
             );
-            bindings.push(material_binding(
-                device,
-                &self.material_layout,
-                &self.sampler,
-                material.texture(),
-            ));
+            bindings.push(self.bind_material_texture(device, material.texture()));
             retained.push(material.clone());
         }
         let part_images = slots
@@ -633,15 +663,56 @@ impl PreviewRenderer {
     /// Binds the composed terrain color at index zero and retains its GPU allocation.
     pub fn bind_terrain_color(&self, device: &Device, color: ComposedTexture) -> GpuMaterials {
         GpuMaterials {
-            bindings: Arc::from([material_binding(
-                device,
-                &self.material_layout,
-                &self.sampler,
-                color.texture(),
-            )]),
+            bindings: Arc::from([self.bind_material_texture(device, color.texture())]),
             _composed: Arc::from([]),
             _terrain: Some(Arc::new(color)),
         }
+    }
+
+    fn bind_material_texture(&self, device: &Device, texture: &Texture) -> GpuImage {
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let binding = material_binding(
+            device,
+            &self.material_layout,
+            (&self.sampler, &self.bloom_sampler),
+            &view,
+            &self.no_bloom,
+        );
+        GpuImage { binding, view }
+    }
+
+    /// Assigns authored bloom factors by mesh draw ordinal for the main bloom-enabled scene.
+    /// Parts with no diffuse image keep the default zero contribution.
+    pub fn set_mesh_bloom_factors(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        factors: &[Option<f32>],
+    ) -> Result<()> {
+        ensure!(
+            factors.len() == mesh.draws.len()
+                && factors
+                    .iter()
+                    .flatten()
+                    .all(|factor| factor.is_finite() && *factor >= 0.),
+            "invalid mesh bloom factors"
+        );
+        mesh.bloom_parts = factors
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&factor, &image)| {
+                let (factor, image) = factor.filter(|&factor| factor > 0.).zip(image)?;
+                let params = bloom_uniform(device, factor);
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    &mesh.materials.bindings[image].view,
+                    &params,
+                ))
+            })
+            .collect();
+        Ok(())
     }
 
     /// Attaches installed paint mip chains and masks to a static terrain mesh.
@@ -818,6 +889,7 @@ impl PreviewRenderer {
             lines,
             materials: materials.clone(),
             part_images: part_images.to_vec(),
+            bloom_parts: Vec::new(),
             draws: mesh.parts.clone(),
             mirrors: None,
             terrain_paint: None,
@@ -941,7 +1013,7 @@ impl PreviewRenderer {
                 Draw::Solid(mesh, parts) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    self.draw_solid(&mut pass, mesh, parts, 0..1);
+                    self.draw_solid(&mut pass, mesh, parts, 0..1, false);
                     self.draw_mirrors(&mut pass, mesh, parts, 0..1, None, false);
                 }
                 Draw::Instances(buffer, batches) => {
@@ -949,7 +1021,13 @@ impl PreviewRenderer {
                     pass.set_pipeline(&self.filled);
                     buffer.bind_billboards(&mut pass, &self.filled_billboards);
                     for batch in batches {
-                        self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
+                        self.draw_solid(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            batch.instances.clone(),
+                            false,
+                        );
                     }
                     for batch in batches {
                         self.draw_mirrors(
@@ -1016,6 +1094,7 @@ impl PreviewRenderer {
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
         instances: std::ops::Range<u32>,
+        use_bloom: bool,
     ) {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
@@ -1027,9 +1106,13 @@ impl PreviewRenderer {
             {
                 return;
             }
-            let binding = mesh.part_images[part]
-                .map(|index| &mesh.materials.bindings[index])
-                .unwrap_or(&self.neutral);
+            let binding = if use_bloom {
+                mesh.bloom_parts.get(part).and_then(Option::as_ref)
+            } else {
+                None
+            }
+            .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
+            .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
             pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
         };
@@ -1326,35 +1409,40 @@ fn vertex_layouts(billboards: bool) -> [Option<VertexBufferLayout<'static>>; 3] 
     ]
 }
 
-fn material(
-    device: &Device,
-    queue: &Queue,
-    layout: &BindGroupLayout,
-    sampler: &Sampler,
-    data: &PreparedTexture,
-) -> BindGroup {
-    let texture = upload(device, queue, data, true);
-    material_binding(device, layout, sampler, &texture)
+fn bloom_uniform(device: &Device, factor: f32) -> Buffer {
+    device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Preview bloom material"),
+        contents: bytemuck::bytes_of(&[factor, 0., 0., 0.]),
+        usage: BufferUsages::UNIFORM,
+    })
 }
 
 fn material_binding(
     device: &Device,
     layout: &BindGroupLayout,
-    sampler: &Sampler,
-    texture: &Texture,
+    (sampler, bloom_sampler): (&Sampler, &Sampler),
+    view: &TextureView,
+    bloom: &Buffer,
 ) -> BindGroup {
-    let view = texture.create_view(&TextureViewDescriptor::default());
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("Preview diffuse material"),
         layout,
         entries: &[
             BindGroupEntry {
                 binding: 0,
-                resource: BindingResource::TextureView(&view),
+                resource: BindingResource::TextureView(view),
             },
             BindGroupEntry {
                 binding: 1,
                 resource: BindingResource::Sampler(sampler),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: bloom.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::Sampler(bloom_sampler),
             },
         ],
     })

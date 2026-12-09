@@ -228,15 +228,12 @@ fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
     let sky = SkyGradient::new([[0.8, 0.6, 0.4]; 4], [0., 1., 0.])?.with_bloom_weight(0.8)?;
     let terrain = TerrainGrid::new([1; 2], 4., &[0.; 4])?.mesh(1)?;
     let images = preview.upload_images(&device, &queue, &[solid_texture(1, [64, 128, 192, 255])]);
-    let mesh = preview.upload(&device, &terrain, &images, &[Some(0)])?;
-    let scene = SceneBatches {
-        surfaces: &[StaticBatch {
-            mesh: &mesh,
-            parts: None,
-        }],
-        objects: None,
-    };
-    let render = |camera: &CameraView| {
+    let mut mesh = preview.upload(&device, &terrain, &images, &[Some(0)])?;
+    let render = |mesh: &GpuMesh, camera: &CameraView| {
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
         renderer.draw(
             (&device, &queue),
             &preview,
@@ -252,8 +249,8 @@ fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
         support::read_texture(&device, &queue, target.color.texture())
     };
 
-    let without_sky = render(&view()?)?;
-    let without_bloom = render(&view()?.with_sky_gradient(sky))?;
+    let without_sky = render(&mesh, &view()?)?;
+    let without_bloom = render(&mesh, &view()?.with_sky_gradient(sky))?;
     let row_start = (height / 2 * width) as usize;
     let center = row_start + (width / 2) as usize;
     let ground = without_sky[center];
@@ -264,8 +261,14 @@ fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
         .expect("ground next to sky on the middle row");
 
     for high_resolution in [false, true] {
-        assert_eq!(render(&view()?.with_bloom(high_resolution))?, without_sky);
-        let with_bloom = render(&view()?.with_sky_gradient(sky).with_bloom(high_resolution))?;
+        assert_eq!(
+            render(&mesh, &view()?.with_bloom(high_resolution))?,
+            without_sky
+        );
+        let with_bloom = render(
+            &mesh,
+            &view()?.with_sky_gradient(sky).with_bloom(high_resolution),
+        )?;
         assert!(
             with_bloom[edge][0].saturating_sub(ground[0]) >= 8,
             "bloom should reach the ground edge in mode {high_resolution}: {ground:?} -> {:?}",
@@ -277,8 +280,29 @@ fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
             .all(|(after, before)| {
                 after[3] == 255 && (0..3).all(|channel| after[channel] >= before[channel])
             }));
-        assert_eq!(render(&view()?.with_sky_gradient(sky))?, without_bloom);
+        assert_eq!(
+            render(&mesh, &view()?.with_sky_gradient(sky))?,
+            without_bloom
+        );
     }
+
+    let bloom_view = view()?.with_bloom(false);
+    let lower_alpha =
+        preview.upload_images(&device, &queue, &[solid_texture(1, [64, 128, 192, 128])]);
+    let mut lower_alpha_mesh = preview.upload(&device, &terrain, &lower_alpha, &[Some(0)])?;
+    preview.set_mesh_bloom_factors(&device, &mut mesh, &[Some(1.)])?;
+    preview.set_mesh_bloom_factors(&device, &mut lower_alpha_mesh, &[Some(1.)])?;
+    assert_eq!(render(&mesh, &view()?)?, without_sky);
+    assert_eq!(render(&lower_alpha_mesh, &view()?)?, without_sky);
+    let low = render(&lower_alpha_mesh, &bloom_view)?[center];
+    let high = render(&mesh, &bloom_view)?[center];
+    assert!(
+        ground[2] < low[2] && low[2] < high[2],
+        "{ground:?} {low:?} {high:?}"
+    );
+    assert_eq!([low[3], high[3]], [255; 2]);
+    preview.set_mesh_bloom_factors(&device, &mut mesh, &[None])?;
+    assert_eq!(render(&mesh, &bloom_view)?, without_sky);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("bloom GPU validation: {error}");
     }

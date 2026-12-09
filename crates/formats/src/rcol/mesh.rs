@@ -47,6 +47,8 @@ pub struct Mesh {
     pub parts: Vec<MeshPart>,
     /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
     pub part_shaders: Vec<Option<u32>>,
+    /// Authored FullBright factors and their diffuse keys by ordinal, with trailing absences omitted.
+    pub part_bloom: Vec<Option<(f32, Option<Tgi>)>>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
 }
@@ -55,6 +57,24 @@ impl Mesh {
     /// Returns the default MATD shader for a decoded part when available.
     pub fn part_shader(&self, index: usize) -> Option<u32> {
         self.part_shaders.get(index).copied().flatten()
+    }
+
+    /// Returns the default FullBright material's authored BloomFactor for a decoded part.
+    pub fn part_bloom_factor(&self, index: usize) -> Option<f32> {
+        self.part_bloom
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|(factor, _)| factor)
+    }
+
+    /// Returns the diffuse key from the same MATD that supplied the part's BloomFactor.
+    pub fn part_bloom_texture(&self, index: usize) -> Option<Tgi> {
+        self.part_bloom
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|(_, texture)| texture)
     }
 }
 
@@ -131,7 +151,12 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.materials.iter().copied());
         mesh.texture_refs
             .extend(material.textures.iter().map(|binding| binding.texture));
-        mesh.part_shaders.push(material.shader);
+        mesh.part_shaders.push(material.surface.shader);
+        if let Some(factor) = material.surface.bloom_factor {
+            mesh.part_bloom.resize(mesh.parts.len(), None);
+            mesh.part_bloom
+                .push(Some((factor, material.surface.bloom_texture)));
+        }
         mesh.parts.push(MeshPart {
             name: group.name,
             flags: group.flags,

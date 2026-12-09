@@ -26,6 +26,9 @@ pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 /// MATD shader hash for the FlatMirror material.
 pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
 
+/// MATD shader hash for the FullBright material.
+pub const FULL_BRIGHT_SHADER: u32 = 0x14FA_335E;
+
 /// Failure to parse a scenegraph or resolve a mesh.
 #[derive(Debug, Error)]
 pub enum Error {

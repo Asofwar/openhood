@@ -70,6 +70,17 @@ struct CachePlan<'a> {
     bytes: u64,
 }
 
+fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
+    let bloom_parts = (0..lod.bloom_factors.len())
+        .filter(|&index| {
+            key.bloom_factor(lod, index)
+                .is_some_and(|factor| factor > 0.)
+        })
+        .count() as u64;
+    // A textured part with a positive factor gets one vec4 uniform.
+    lod.mesh.buffer_bytes() as u64 + bloom_parts * std::mem::size_of::<[f32; 4]>() as u64
+}
+
 impl<'a> CachePlan<'a> {
     fn draw(
         &mut self,
@@ -91,7 +102,7 @@ impl<'a> CachePlan<'a> {
             let mesh_bytes = if self.meshes.contains_key(&key) {
                 0
             } else {
-                lod.mesh.buffer_bytes() as u64
+                mesh_bytes(lod, &key)
             };
             let images_bytes: u64 = image_keys
                 .iter()
@@ -268,7 +279,7 @@ impl LotObjectGpu {
             .meshes
             .iter()
             .filter(|(key, _)| !self.meshes.contains_key(*key))
-            .map(|(_, lod)| lod.mesh.buffer_bytes() as u64)
+            .map(|(key, lod)| mesh_bytes(lod, key))
             .sum();
         let new_image_bytes: u64 = shared
             .images
@@ -318,6 +329,12 @@ impl LotObjectGpu {
                 .collect();
             let materials = renderer.bind_images(slots);
             let mut mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
+            if !lod.bloom_factors.is_empty() {
+                let factors: Vec<_> = (0..lod.bloom_factors.len())
+                    .map(|index| key.bloom_factor(lod, index))
+                    .collect();
+                renderer.set_mesh_bloom_factors(device, &mut mesh, &factors)?;
+            }
             if !lod.mirror_parts.is_empty() {
                 mesh.set_mirror_parts_with_mode(
                     &lod.mirror_parts,
@@ -327,8 +344,8 @@ impl LotObjectGpu {
                     self.mirror_mode,
                 )?;
             }
-            self.meshes
-                .insert(key, (mesh, lod.mesh.buffer_bytes() as u64));
+            let bytes = mesh_bytes(lod, &key);
+            self.meshes.insert(key, (mesh, bytes));
             main.stats.mesh_uploads += 1;
         }
         Ok((
@@ -382,13 +399,82 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use oh_assets::AssetServer;
+    use oh_dbpf::Tgi;
+    use oh_formats::types;
     use oh_vfs::Vfs;
 
     use super::*;
     use crate::{
-        lot_data::{demo, objects::LotObjects},
-        viewer_data::TextureOptions,
+        lot_data::{
+            demo,
+            objects::{LotObjects, ObjectGroup, ObjectModel},
+        },
+        viewer_data::{PartBloom, TextureOptions},
     };
+
+    #[test]
+    fn bloom_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
+        let mesh = demo::courtyard().objects[0].model.0;
+        let mut model = ObjectModel {
+            lods: demo::model(mesh)?.expect("demo model"),
+            radius: 0.,
+        };
+        let texture = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let authored = texture(types::ANIM, 1);
+        let fallback = texture(types::DDS, 2);
+        let mut group = ObjectGroup {
+            key: mesh,
+            lod: 0,
+            instances: Vec::new(),
+            lod_index: 0,
+            distance: 0.,
+            diffuse: None,
+            colors: vec![Some(TextureFrame {
+                key: authored,
+                index: 1,
+            })],
+        };
+        model.lods[0].bloom_factors = vec![Some(PartBloom {
+            texture: authored,
+            factor: 0.5,
+        })]
+        .into();
+        model.lods[0].placement_diffuse[0] = true;
+        let animated = group.batch_key(&model);
+        let geometry = model.lods[0].mesh.buffer_bytes() as u64;
+        assert_eq!(animated.bloom_factor(&model.lods[0], 0), Some(0.5));
+        assert_eq!(mesh_bytes(&model.lods[0], &animated), geometry + 16);
+
+        group.colors[0] = Some(TextureFrame {
+            key: fallback,
+            index: 0,
+        });
+        assert_eq!(
+            group.batch_key(&model).bloom_factor(&model.lods[0], 0),
+            None
+        );
+        group.diffuse = Some(fallback);
+        assert_eq!(
+            group.batch_key(&model).bloom_factor(&model.lods[0], 0),
+            None
+        );
+
+        model.lods[0].bloom_factors[0].as_mut().unwrap().texture = texture(types::TXTC, 3);
+        let replacement = group.batch_key(&model);
+        group.diffuse = None;
+        let unrelated = group.batch_key(&model);
+        assert!(replacement != unrelated);
+        assert_eq!(replacement.bloom_factor(&model.lods[0], 0), Some(0.5));
+        assert_eq!(mesh_bytes(&model.lods[0], &unrelated), geometry);
+
+        model.lods[0].bloom_factors[0] = None;
+        assert_eq!(replacement.bloom_factor(&model.lods[0], 0), None);
+        Ok(())
+    }
 
     #[test]
     fn camera_budget_reuses_shared_casters_and_skips_additional_meshes() -> Result<()> {

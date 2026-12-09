@@ -111,9 +111,16 @@ pub(crate) struct ColorLod {
     pub key: Tgi,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
+    pub bloom_factors: Box<[Option<PartBloom>]>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PartBloom {
+    pub texture: Tgi,
+    pub factor: f32,
 }
 
 /// Resolves and decodes the installed default specular cubemap within the given byte budget.
@@ -265,6 +272,19 @@ pub(crate) fn load_geometry(
             let mirror_parts = (0..mesh.parts.len())
                 .filter(|&index| is_mirror(index))
                 .collect();
+            let bloom_factors: Box<[_]> = (0..mesh.parts.len())
+                .map(|index| {
+                    Some(PartBloom {
+                        texture: lod.mesh.part_bloom_texture(index)?,
+                        factor: lod.mesh.part_bloom_factor(index)?,
+                    })
+                })
+                .collect();
+            let bloom_factors = if bloom_factors.iter().any(Option::is_some) {
+                bloom_factors
+            } else {
+                Box::default()
+            };
             if lods.is_empty() {
                 selected_model = model;
             }
@@ -319,6 +339,7 @@ pub(crate) fn load_geometry(
                 key: lod.key,
                 mesh,
                 colors,
+                bloom_factors,
                 placement_diffuse,
                 mirror_parts,
                 vertical_billboard: None,
@@ -395,4 +416,48 @@ pub(crate) fn decode_image(bytes: &[u8], options: TextureOptions) -> Result<Prep
         "texture exceeds the GPU limit"
     );
     Ok(texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use oh_vfs::GameInstall;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
+    fn installed_fullbright_bloom_factors_reach_both_visual_lods() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(&PathBuf::from(root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let catalog = Catalog::new(&vfs, 0)?;
+
+        for (instance, expected) in [(0x00ed_a81a, 1.0), (0x003f_296f, 0.33)] {
+            let model = Tgi {
+                type_id: types::MODL,
+                group: 1,
+                instance,
+            };
+            let (_, _, lods) = load_geometry(&vfs, &catalog, model)?;
+            assert_eq!(lods.len(), 2, "{model}");
+            for lod in lods {
+                assert_eq!(lod.bloom_factors.len(), lod.mesh.parts.len(), "{}", lod.key);
+                assert!(
+                    lod.bloom_factors.iter().enumerate().any(|(index, bloom)| {
+                        bloom.is_some_and(|bloom| {
+                            (bloom.factor - expected).abs() <= 1e-5
+                                && lod.colors[index].contains(&bloom.texture)
+                                && vfs.get(&bloom.texture).is_some()
+                        }) && !lod.mesh.parts[index].is_empty()
+                    }),
+                    "{} visual LOD {} has no draw part with BloomFactor {expected}",
+                    model,
+                    lod.id
+                );
+            }
+        }
+        Ok(())
+    }
 }
