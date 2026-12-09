@@ -404,6 +404,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     assert!(lot.has_captured_exterior_diffuse(), "{:?}", status.issues);
+    assert!(lot.has_capture_sky(), "{:?}", status.issues);
     assert!(status.world_terrain_near_chunks.is_some());
     let texture_issues = status
         .issues
@@ -471,6 +472,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("CASDiffuseProbe: ")
                 && !issue.starts_with("Clear-noon exterior diffuse probe: ")
                 && !issue.starts_with("Clear-noon sky: ")
+                && !issue.starts_with("Clear-noon capture sky: ")
                 && !issue.starts_with("Exterior probe filter: ")
                 && !issue.starts_with("Exterior reflection probe: ")
                 && !issue.contains("FlatMirror reflection probe is unavailable")

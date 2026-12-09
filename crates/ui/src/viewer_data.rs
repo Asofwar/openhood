@@ -122,7 +122,7 @@ pub fn load_default_specular_probe(
     max_dimension: u32,
     budget: u64,
 ) -> Result<(PreparedCube, u64)> {
-    load_default_probe(
+    load_dds_cube(
         vfs,
         max_dimension,
         budget,
@@ -137,7 +137,7 @@ pub(crate) fn load_default_diffuse_probe(
     max_dimension: u32,
     budget: u64,
 ) -> Result<(PreparedCube, u64)> {
-    load_default_probe(
+    load_dds_cube(
         vfs,
         max_dimension,
         budget,
@@ -146,7 +146,22 @@ pub(crate) fn load_default_diffuse_probe(
     )
 }
 
-fn load_default_probe(
+/// Resolves and decodes the installed sky reflection placeholder within the given byte budget.
+pub fn load_sky_reflection_placeholder(
+    vfs: &Vfs,
+    max_dimension: u32,
+    budget: u64,
+) -> Result<(PreparedCube, u64)> {
+    load_dds_cube(
+        vfs,
+        max_dimension,
+        budget,
+        0x29de_24ba_774f_63ee,
+        "WaterSkyBoxReflectionPlaceholder",
+    )
+}
+
+fn load_dds_cube(
     vfs: &Vfs,
     max_dimension: u32,
     budget: u64,

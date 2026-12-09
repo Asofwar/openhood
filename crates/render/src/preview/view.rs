@@ -125,6 +125,7 @@ impl TerrainFog {
 pub struct SkyGradient {
     colors: [[f32; 3]; 4],
     toward_sun: [f32; 3],
+    minimum_y: Option<f32>,
 }
 
 impl SkyGradient {
@@ -141,7 +142,11 @@ impl SkyGradient {
             .try_normalize()
             .context("invalid sun direction for the sky gradient")?
             .to_array();
-        Ok(Self { colors, toward_sun })
+        Ok(Self {
+            colors,
+            toward_sun,
+            minimum_y: None,
+        })
     }
 
     /// Returns the four normalized source RGB values in gradient order.
@@ -152,6 +157,17 @@ impl SkyGradient {
     /// Returns the direction used to blend the dark and light colors.
     pub fn toward_sun(self) -> [f32; 3] {
         self.toward_sun
+    }
+
+    /// Clips the stock sky at the given scene-local height on the far plane.
+    pub fn with_minimum_y(mut self, minimum_y: f32) -> Result<Self> {
+        ensure!(minimum_y.is_finite(), "invalid sky lower clip plane");
+        self.minimum_y = Some(minimum_y);
+        Ok(self)
+    }
+
+    pub(super) fn minimum_y(self) -> Option<f32> {
+        self.minimum_y
     }
 }
 

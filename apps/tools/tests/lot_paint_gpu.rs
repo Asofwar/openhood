@@ -72,8 +72,10 @@ fn sky_gradient_matches_view_rays_without_gamma_transfer() -> anyhow::Result<()>
         [0.69, 0.81, 0.24],
     ];
     let sky_sun = Vec3::new(0.66, 0.37, -0.32).normalize();
-    let view = camera()?.with_sky_gradient(SkyGradient::new(colors, sky_sun.to_array())?);
+    let gradient = SkyGradient::new(colors, sky_sun.to_array())?;
+    let view = camera()?.with_sky_gradient(gradient);
     let pixels = render(&view)?;
+    let clipped_pixels = render(&camera()?.with_sky_gradient(gradient.with_minimum_y(0.)?))?;
     let [horizon_dark, horizon_light, zenith_dark, zenith_light] = colors.map(Vec3::from_array);
     let forward = (look_at - eye).normalize();
     let right = forward.cross(Vec3::Y).normalize();
@@ -93,13 +95,24 @@ fn sky_gradient_matches_view_rays_without_gamma_transfer() -> anyhow::Result<()>
         let expected = horizon.lerp(zenith, altitude).to_array();
         let [r, g, b] = expected.map(|value| (value * 255.).round() as u8);
         let expected = [r, g, b, 255];
-        let actual = pixels[(y * width + x) as usize];
+        let index = (y * width + x) as usize;
+        let actual = pixels[index];
         assert!(
             actual
                 .into_iter()
                 .zip(expected)
                 .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
             "sky pixel at ({x}, {y}): expected {expected:?}, got {actual:?}"
+        );
+        let far_y = eye.y + ray.y * 100. / ray.dot(forward);
+        assert_eq!(
+            clipped_pixels[index],
+            if far_y < 0. {
+                default_pixels[index]
+            } else {
+                actual
+            },
+            "sky clipping at ({x}, {y}) with far-plane Y={far_y}",
         );
     }
     assert_eq!(render(&camera()?)?, default_pixels);

@@ -8,7 +8,7 @@ use oh_render::{
         camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Influence, Instance,
         InstanceBatch, InstanceBuffer, MirrorMode, PixelLayout, PreparedCube, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
-        SceneRenderer, SkinningPipeline, StaticBatch,
+        SceneRenderer, SkinningPipeline, SkyGradient, StaticBatch,
     },
 };
 use oh_tools::lot_data::{
@@ -152,6 +152,109 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
     assert!(probe.poll((&device, &queue), &preview)?);
     if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn exterior_probe_reflects_the_configured_sky_by_cube_face() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., CLIP)?;
+    let light = SceneLight {
+        shadows: false,
+        ..Default::default()
+    };
+    let make_mirror = |up: Vec3| -> anyhow::Result<_> {
+        let panel = prepare_mesh(&Mesh {
+            positions: [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]
+                .map(|[x, y]| (Vec3::X * x + up * y).to_array())
+                .into(),
+            normals: vec![Vec3::X.cross(up).to_array(); 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        })?;
+        let mut mesh = preview.upload(&device, &panel, &preview.bind_images([]), &[None])?;
+        mesh.set_mirror_parts(&[0], None)?;
+        Ok(mesh)
+    };
+    // The center ray approaches along -Z. The angled panel redirects it up to +Y.
+    let horizon_mirror = make_mirror(Vec3::Y)?;
+    let zenith_mirror = make_mirror((Vec3::Y - Vec3::Z).normalize())?;
+    let nadir_mirror = make_mirror((Vec3::Y + Vec3::Z).normalize())?;
+    let capture = |probe: &mut SceneProbe| -> anyhow::Result<()> {
+        assert!(renderer.capture_probe(
+            gpu,
+            &preview,
+            probe,
+            (&camera, 0.),
+            &SceneBatches::default(),
+            light,
+        )?);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        assert!(probe.poll(gpu, &preview)?);
+        Ok(())
+    };
+    let reflect = |probe: &SceneProbe, mesh| -> anyhow::Result<[u8; 4]> {
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
+        renderer.draw_with_probe(
+            gpu,
+            &preview,
+            &target,
+            (&camera, 0., Some(probe)),
+            &scene,
+            light,
+        )?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[16 * 33 + 16])
+    };
+
+    let mut probe = SceneProbe::new(&device, &preview, 64)?;
+    capture(&mut probe)?;
+    let fallback = reflect(&probe, &zenith_mirror)?;
+    assert_eq!(fallback, [32, 32, 32, 255]);
+    let gradient = SkyGradient::new([[0.6, 0.25, 0.1]; 4], [0., 1., 0.])?.with_minimum_y(0.)?;
+    probe.configure_capture_sky(
+        gradient,
+        PreparedCube {
+            faces: std::array::from_fn(|face| {
+                vec![PreparedTexture {
+                    size: [1, 1],
+                    row_pitch: 4,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![if face == 2 { 192 } else { 0 }, 0, 0, 255],
+                }]
+            }),
+        },
+    );
+    capture(&mut probe)?;
+    let zenith = reflect(&probe, &zenith_mirror)?;
+    let horizon = reflect(&probe, &horizon_mirror)?;
+    assert_eq!(reflect(&probe, &nadir_mirror)?, [32, 32, 32, 255]);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error.into());
+    }
+    // Zenith includes the +Y cube mask after sRGB decoding. At the horizon, the
+    // mask contribution goes to zero, even on a face with a different texel.
+    for (sample, expected) in [(zenith, [190, 79, 32, 255]), (horizon, [122, 51, 20, 255])] {
+        assert!(
+            sample
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 3),
+            "expected sky reflection {expected:?}, got {sample:?}"
+        );
     }
     Ok(())
 }

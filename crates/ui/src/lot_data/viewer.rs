@@ -31,7 +31,8 @@ use super::{
     structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
 use crate::viewer_data::{
-    decode_image, load_default_diffuse_probe, load_default_specular_probe, TextureOptions,
+    decode_image, load_default_diffuse_probe, load_default_specular_probe,
+    load_sky_reflection_placeholder, TextureOptions,
 };
 
 const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
@@ -988,6 +989,13 @@ impl OpenLot {
             .is_some_and(|probe| probe.target.has_captured_exterior_diffuse())
     }
 
+    /// Whether the exterior capture has loaded its authored sky cube.
+    pub fn has_capture_sky(&self) -> bool {
+        self.exterior_probe
+            .as_ref()
+            .is_some_and(|probe| probe.target.has_capture_sky())
+    }
+
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
     pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
         let world = self
@@ -1005,9 +1013,15 @@ impl OpenLot {
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
-        self.start.clear_noon_sky = match installed::daylight::clear_noon_sky(&root, self.probe_yaw)
-            .and_then(|(colors, toward_sun)| SkyGradient::new(colors, toward_sun))
-        {
+        let sky = (|| -> Result<SkyGradient> {
+            let (colors, toward_sun) = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
+            let sky = SkyGradient::new(colors, toward_sun)?;
+            let Some(elevation) = &self.terrain_elevation else {
+                return Ok(sky);
+            };
+            sky.with_minimum_y(installed::sea_level(&package)? - elevation.origin_y - 0.5)
+        })();
+        self.start.clear_noon_sky = match sky {
             Ok(sky) => Some(sky),
             Err(error) => {
                 self.structure_issues
@@ -1039,6 +1053,22 @@ impl OpenLot {
             if let Err(error) = result {
                 self.structure_issues
                     .push(format!("Clear-noon exterior diffuse probe: {error:#}"));
+            }
+        }
+        if let Some((probe, sky)) = self.exterior_probe.as_mut().zip(self.start.clear_noon_sky) {
+            let result = (|| -> Result<()> {
+                let (reference, _) =
+                    load_sky_reflection_placeholder(self.assets.vfs(), 256, 2 * 1024 * 1024)?;
+                self.object_gpu.reserve_scene_probe(
+                    probe.target.resident_bytes_with_capture_sky(&reference),
+                )?;
+                probe.target.configure_capture_sky(sky, reference);
+                probe.requested_at = None;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Clear-noon capture sky: {error:#}"));
             }
         }
         let fog = (|| -> Result<ClearNoonFog> {

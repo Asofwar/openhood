@@ -1153,6 +1153,23 @@ pub(super) fn upload_cube_texture(
     queue: &Queue,
     cube: &PreparedCube,
 ) -> Result<Texture> {
+    upload_cube_texture_in_format(device, queue, cube, TextureFormat::Rgba8Unorm)
+}
+
+pub(super) fn upload_srgb_cube_texture(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+) -> Result<Texture> {
+    upload_cube_texture_in_format(device, queue, cube, TextureFormat::Rgba8UnormSrgb)
+}
+
+fn upload_cube_texture_in_format(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+    format: TextureFormat,
+) -> Result<Texture> {
     let mip_count = cube.faces[0].len();
     let size = cube.faces[0].first().map_or(0, |mip| mip.size[0]);
     let limits = device.limits();
@@ -1190,7 +1207,7 @@ pub(super) fn upload_cube_texture(
         mip_level_count: mip_count as u32,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
+        format,
         usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });

@@ -8,13 +8,14 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::super::{cube_texture_view, upload_cube_texture};
+use super::sky::SkyReflectionPass;
 use super::{
     color_pass, diffuse_probe, draw_batches, prepare_batches, probe_mips, BatchPass, CameraView,
     GpuCube, LightParameters, PreviewRenderer, SceneBatches, SceneLight, SceneRenderer, COLOR,
     DEPTH,
 };
 use crate::gpu_texture::image;
-use crate::preview::PreparedCube;
+use crate::preview::{PreparedCube, SkyGradient};
 
 const MAX_RESOLUTION: u32 = 512;
 const FACE_COUNT: usize = 6;
@@ -36,6 +37,13 @@ struct ExteriorDiffuse {
     captured: Option<TextureView>,
 }
 
+struct ExteriorSky {
+    gradient: SkyGradient,
+    reference_bytes: u64,
+    reference: Option<PreparedCube>,
+    pass: Option<SkyReflectionPass>,
+}
+
 /// Reusable GPU storage and readback for a filtered exterior reflection probe.
 ///
 /// The previous filtered cube remains available while a new raw capture is pending.
@@ -49,6 +57,7 @@ pub struct SceneProbe {
     pending: Option<Receiver<std::result::Result<(), BufferAsyncError>>>,
     cube: Option<Arc<GpuCube>>,
     diffuse: Option<ExteriorDiffuse>,
+    sky: Option<ExteriorSky>,
 }
 
 impl SceneProbe {
@@ -132,6 +141,7 @@ impl SceneProbe {
             pending: None,
             cube: None,
             diffuse: None,
+            sky: None,
         })
     }
 
@@ -170,7 +180,36 @@ impl SceneProbe {
             .diffuse
             .as_ref()
             .map_or(0, |diffuse| diffuse.fallback_bytes + DIFFUSE_SWAP_BYTES);
-        raw + cameras + self.readback.size() + filtered_swap + diffuse
+        raw + cameras + self.readback.size() + filtered_swap + diffuse + self.capture_sky_bytes()
+    }
+
+    /// Estimates peak GPU bytes with the supplied sky reference in place.
+    pub fn resident_bytes_with_capture_sky(&self, reference: &PreparedCube) -> u64 {
+        self.resident_bytes() - self.capture_sky_bytes()
+            + prepared_cube_bytes(reference)
+            + SkyReflectionPass::PARAMETER_BYTES
+    }
+
+    /// Configures the authored gradient and reference cube for exterior sky capture.
+    pub fn configure_capture_sky(&mut self, gradient: SkyGradient, reference: PreparedCube) {
+        let reference_bytes = prepared_cube_bytes(&reference);
+        self.sky = Some(ExteriorSky {
+            gradient,
+            reference_bytes,
+            reference: Some(reference),
+            pass: None,
+        });
+    }
+
+    /// Reports whether the sky reference has been uploaded for a capture.
+    pub fn has_capture_sky(&self) -> bool {
+        self.sky.as_ref().is_some_and(|sky| sky.pass.is_some())
+    }
+
+    fn capture_sky_bytes(&self) -> u64 {
+        self.sky.as_ref().map_or(0, |sky| {
+            sky.reference_bytes + SkyReflectionPass::PARAMETER_BYTES
+        })
     }
 
     /// Uses a stock clear-noon dome and installed reserve cube for distant terrain.
@@ -185,12 +224,7 @@ impl SceneProbe {
                 .all(|value| (0.0..=1.0).contains(value)),
             "invalid exterior diffuse dome"
         );
-        let fallback_bytes = fallback
-            .faces
-            .iter()
-            .flatten()
-            .map(|mip| mip.data.len() as u64)
-            .sum();
+        let fallback_bytes = prepared_cube_bytes(&fallback);
         self.diffuse = Some(ExteriorDiffuse {
             dome,
             fallback_bytes,
@@ -300,6 +334,14 @@ impl SceneProbe {
     }
 }
 
+fn prepared_cube_bytes(cube: &PreparedCube) -> u64 {
+    cube.faces
+        .iter()
+        .flatten()
+        .map(|mip| mip.data.len() as u64)
+        .sum()
+}
+
 impl SceneRenderer {
     /// Captures the supplied exterior geometry into all six faces of a reusable probe.
     ///
@@ -320,6 +362,16 @@ impl SceneRenderer {
         }
         let (device, queue) = gpu;
         let views = SceneProbe::views(camera, probe_yaw)?;
+        if let Some(sky) = &mut probe.sky {
+            if let Some(reference) = sky.reference.as_ref() {
+                sky.pass = Some(SkyReflectionPass::new(device, queue, reference)?);
+                sky.reference = None;
+            }
+        }
+        let sky = probe
+            .sky
+            .as_ref()
+            .and_then(|sky| sky.pass.as_ref().map(|pass| (pass, sky.gradient)));
         let light_direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
@@ -352,8 +404,11 @@ impl SceneRenderer {
             b: CLEAR_CHANNEL,
             a: 1.0,
         };
-        for (face, view) in probe.faces.iter().zip(views) {
+        for (index, (face, view)) in probe.faces.iter().zip(views).enumerate() {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
+            if let Some((pass, gradient)) = sky {
+                pass.write_face(queue, index, &view, gradient, probe_yaw);
+            }
             let mut pass = color_pass(
                 &mut encoder,
                 &face.color,
@@ -362,6 +417,9 @@ impl SceneRenderer {
                 clear,
                 None,
             );
+            if let Some((sky, _)) = sky {
+                sky.draw_face(&mut pass, index);
+            }
             pass.set_bind_group(0, &face.camera, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);
             draw_batches(
