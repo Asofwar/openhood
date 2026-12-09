@@ -15,20 +15,27 @@ namespace OpenHood.Compat
         private const string Proxy = "ScriptCore.ScriptProxy";
         private const string Context = "ScriptCore.SavedTaskContext";
         private const string Pet = "Sims3.Gameplay.Abstracts.MinorPet";
+        private const string Sim = "Sims3.Gameplay.Actors.Sim";
         private const string Clock = "Sims3.Gameplay.Utilities.SimClockUtils";
+        private const string Simulator = "Sims3.SimIFace.Simulator";
         private static readonly Dictionary<string, byte[]> images =
             new Dictionary<string, byte[]>(StringComparer.Ordinal);
         private static bool enabled;
+        private static bool simEnabled;
         private static bool coreRewritten;
         private static bool gameplayRewritten;
         private static Guid originalCoreMvid;
         private static Guid originalGameplayMvid;
+        private static Guid originalSimInterfaceMvid;
         private static uint originalPetChecksum;
+        private static uint originalSimChecksum;
+        private static uint originalInteractionChecksum;
 
         internal static bool Enable()
         {
             if (enabled || Environment.GetEnvironmentVariable("OPENHOOD_RESTORE_SAVED_TASKS") != "1")
                 return false;
+            simEnabled = Environment.GetEnvironmentVariable("OPENHOOD_RESTORE_SAVED_SIM_TASKS") == "1";
             enabled = true;
             return true;
         }
@@ -72,6 +79,14 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The rewritten gameplay image differs from the selected original.");
                 var simulate = FindPet(module);
                 VerifyPetEntry(simulate);
+                if (simEnabled)
+                {
+                    var sim = FindMethod(module, Sim, "Simulate", "System.Void");
+                    var interaction = FindMethod(module, Sim, "DoInteraction", "System.Void");
+                    VerifySimEntries(sim, interaction);
+                    PatchSim(sim);
+                    PatchInteraction(interaction);
+                }
                 PatchPet(simulate);
             }
             return true;
@@ -85,16 +100,38 @@ namespace OpenHood.Compat
                 gameplayRewritten = true;
         }
 
-        internal static bool IsPatchedPet(MethodBase method)
+        private static bool IsPatchedMethod(MethodBase method, string type, string name)
         {
-            return gameplayRewritten && method != null && !method.Module.Assembly.ReflectionOnly
-                && method.Module.Assembly.GetName().Name == Gameplay
-                && method.Module.ModuleVersionId == originalGameplayMvid && method.DeclaringType != null
-                && method.DeclaringType.FullName == Pet && method.Name == "Simulate"
-                && !method.IsStatic && method.GetParameters().Length == 0;
+            var info = method as MethodInfo;
+            return gameplayRewritten && info != null && info.DeclaringType != null
+                && info.DeclaringType.FullName == type && info.Name == name
+                && !info.IsStatic && info.ReturnType == typeof(void) && info.GetParameters().Length == 0
+                && !info.Module.Assembly.ReflectionOnly && info.Module.Assembly.GetName().Name == Gameplay
+                && info.Module.ModuleVersionId == originalGameplayMvid;
         }
 
-        internal static uint OriginalPetChecksum { get { return originalPetChecksum; } }
+        internal static bool IsPatchedPet(MethodBase method)
+        {
+            return IsPatchedMethod(method, Pet, "Simulate");
+        }
+
+        internal static bool IsPatchedSim(MethodBase method)
+        {
+            return simEnabled && IsPatchedMethod(method, Sim, "Simulate");
+        }
+
+        internal static bool IsPatchedInteraction(MethodBase method)
+        {
+            return simEnabled && IsPatchedMethod(method, Sim, "DoInteraction");
+        }
+
+        internal static bool TryGetOriginalChecksum(MethodBase method, out uint checksum)
+        {
+            checksum = IsPatchedPet(method) ? originalPetChecksum
+                : IsPatchedSim(method) ? originalSimChecksum
+                : IsPatchedInteraction(method) ? originalInteractionChecksum : 0;
+            return checksum != 0;
+        }
 
         internal static bool IsOriginalPetSleep(MethodBase caller, MethodBase child)
         {
@@ -104,6 +141,17 @@ namespace OpenHood.Compat
                 && method.DeclaringType.FullName == Clock && method.Name == "SleepForNSimMinutes"
                 && method.IsStatic && method.ReturnType == typeof(void)
                 && method.GetParameters().Select(arg => arg.ParameterType).SequenceEqual(new[] { typeof(float) });
+        }
+
+        internal static bool HasOriginalSimSleepAnchor(MethodBase caller, MethodBase sleep, uint legacyWord)
+        {
+            var method = sleep as MethodInfo;
+            return (legacyWord == 493 || legacyWord == 498) && IsPatchedInteraction(caller)
+                && method != null && method.DeclaringType != null && method.DeclaringType.FullName == Simulator
+                && method.Name == "Sleep" && method.IsStatic && method.ReturnType == typeof(void)
+                && method.Module.Assembly.GetName().Name == "SimIFace"
+                && !method.Module.Assembly.ReflectionOnly && method.Module.ModuleVersionId == originalSimInterfaceMvid
+                && method.GetParameters().Select(arg => arg.ParameterType).SequenceEqual(new[] { typeof(uint) });
         }
 
         private static void VerifySelectedImages(ReaderParameters reader)
@@ -125,6 +173,18 @@ namespace OpenHood.Compat
                 if (checksum != 0x034b5ca9u)
                     throw new InvalidOperationException("The original MinorPet task does not match the saved continuation.");
 
+                uint simChecksum = 0;
+                uint interactionChecksum = 0;
+                Guid simInterfaceMvid = Guid.Empty;
+                if (simEnabled)
+                {
+                    simChecksum = OriginalChecksum(gameplay, Sim, "Simulate", Type.EmptyTypes);
+                    interactionChecksum = OriginalChecksum(gameplay, Sim, "DoInteraction", Type.EmptyTypes);
+                    if (simChecksum != 0x9903a1f5u || interactionChecksum != 0xacc272a8u)
+                        throw new InvalidOperationException("The original Sim task does not match the saved continuation.");
+                    simInterfaceMvid = Assembly.ReflectionOnlyLoad(images["SimIFace"]).ManifestModule.ModuleVersionId;
+                }
+
                 // Verify both images before beginning the first rewrite.
                 using (var coreStream = new MemoryStream(images[ScriptCore], false))
                 using (var coreImage = AssemblyDefinition.ReadAssembly(coreStream, reader))
@@ -134,9 +194,15 @@ namespace OpenHood.Compat
                     FindRestore(coreImage.MainModule);
                     FindReset(coreImage.MainModule);
                     VerifyPetEntry(FindPet(gameImage.MainModule));
+                    if (simEnabled)
+                        VerifySimEntries(FindMethod(gameImage.MainModule, Sim, "Simulate", "System.Void"),
+                            FindMethod(gameImage.MainModule, Sim, "DoInteraction", "System.Void"));
                 }
                 originalCoreMvid = core.ManifestModule.ModuleVersionId;
                 originalGameplayMvid = gameplay.ManifestModule.ModuleVersionId;
+                originalSimInterfaceMvid = simInterfaceMvid;
+                originalSimChecksum = simChecksum;
+                originalInteractionChecksum = interactionChecksum;
                 originalPetChecksum = checksum;
             }
             finally
@@ -210,6 +276,25 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The saved MinorPet continuation cannot enter its original try region.");
         }
 
+        private static void VerifySimEntries(MethodDefinition simulate, MethodDefinition interaction)
+        {
+            Instruction receiver = At(simulate, 0x1b, OpCodes.Ldarg_0);
+            Instruction call = At(simulate, 0x1c, OpCodes.Call);
+            Instruction loop = At(simulate, 0x21, OpCodes.Br_S);
+            if (simulate.Body.HasExceptionHandlers || simulate.Body.HasVariables || interaction.Body.HasExceptionHandlers
+                || receiver.Next != call || call.Next != loop || loop.Operand != At(simulate, 0x0b, OpCodes.Ldsfld)
+                || !ReferenceEquals(call.Operand, interaction))
+                throw new InvalidOperationException("The saved Sim interaction call cannot be continued.");
+
+            Instruction first = At(interaction, 0x2c5, OpCodes.Call);
+            Instruction second = At(interaction, 0x2d0, OpCodes.Call);
+            if (first.Next != At(interaction, 0x2ca, OpCodes.Ret)
+                || second.Next != At(interaction, 0x2d5, OpCodes.Ret)
+                || !IsCall(first, Simulator, "Sleep", "System.Void", "System.UInt32")
+                || !IsCall(second, Simulator, "Sleep", "System.Void", "System.UInt32"))
+                throw new InvalidOperationException("The saved Sim sleep return locations differ.");
+        }
+
         private static MethodDefinition FindMethod(ModuleDefinition module, string type, string name,
             string result, params string[] parameters)
         {
@@ -253,7 +338,7 @@ namespace OpenHood.Compat
             var il = method.Body.GetILProcessor();
             il.InsertBefore(original, il.Create(OpCodes.Ldarg_0));
             il.InsertBefore(original, il.Create(OpCodes.Ldarg_1));
-            il.InsertBefore(original, il.Create(OpCodes.Call, Helper(method, "TryRestoreMinorPet")));
+            il.InsertBefore(original, il.Create(OpCodes.Call, Helper(method, "TryRestore")));
             il.InsertBefore(original, il.Create(OpCodes.Brfalse, original));
             il.InsertBefore(original, il.Create(OpCodes.Ldc_I4_1));
             il.InsertBefore(original, il.Create(OpCodes.Ret));
@@ -288,6 +373,26 @@ namespace OpenHood.Compat
             il.InsertBefore(original, il.Create(OpCodes.Stloc_0));
             il.InsertBefore(original, il.Create(OpCodes.Br, resume));
             body.ExceptionHandlers[0].TryStart = entry;
+        }
+
+        private static void PatchSim(MethodDefinition method)
+        {
+            Instruction original = method.Body.Instructions[0];
+            Instruction receiver = At(method, 0x1b, OpCodes.Ldarg_0);
+            var il = method.Body.GetILProcessor();
+            il.InsertBefore(original, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(original, il.Create(OpCodes.Call, Helper(method, "HasSimResume")));
+            il.InsertBefore(original, il.Create(OpCodes.Brtrue, receiver));
+        }
+
+        private static void PatchInteraction(MethodDefinition method)
+        {
+            Instruction original = method.Body.Instructions[0];
+            var targets = new[] { original, At(method, 0x2ca, OpCodes.Ret), At(method, 0x2d5, OpCodes.Ret) };
+            var il = method.Body.GetILProcessor();
+            il.InsertBefore(original, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(original, il.Create(OpCodes.Call, Helper(method, "TakeSimResume")));
+            il.InsertBefore(original, il.Create(OpCodes.Switch, targets));
         }
     }
 }

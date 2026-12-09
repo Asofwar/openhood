@@ -306,11 +306,8 @@ namespace OpenHood.Compat
             {
                 if (method == null)
                     return false;
-                if (SavedTaskRewrite.IsPatchedPet(method))
-                {
-                    checksum = SavedTaskRewrite.OriginalPetChecksum;
+                if (SavedTaskRewrite.TryGetOriginalChecksum(method, out checksum))
                     return true;
-                }
                 var body = method.GetMethodBody();
                 return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
             }
@@ -405,6 +402,14 @@ namespace OpenHood.Compat
                 continuation = 0x5d;
                 return true;
             }
+            if (SavedTaskRewrite.IsPatchedSim(caller))
+            {
+                if (!SavedTaskRewrite.IsPatchedInteraction(child) || !caller.Module.Equals(child.Module))
+                    return false;
+                call = 0x1c;
+                continuation = 0x21;
+                return true;
+            }
 
             var body = caller.GetMethodBody();
             if (body == null)
@@ -453,6 +458,12 @@ namespace OpenHood.Compat
             call = startMatch;
             continuation = nextMatch;
             return true;
+        }
+
+        internal static bool HasOriginalSimSleepAnchor(System.Reflection.MethodBase caller,
+            System.Reflection.MethodBase sleep, uint legacyWord)
+        {
+            return SavedTaskRewrite.HasOriginalSimSleepAnchor(caller, sleep, legacyWord);
         }
 
         private static System.Reflection.MethodBase ResolveCilDispatch(System.Reflection.MethodBase target,

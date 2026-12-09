@@ -53,11 +53,54 @@ public static class BootTraceTests
         VerifySavedSelection(fixture);
         VerifySavedQuery();
         VerifySavedSpatialTargets(fixture);
+        VerifySavedSimFrames();
         var taskFrames = typeof(BootTrace).GetMethod("GetDiagnosticTaskFrames",
             BindingFlags.Static | BindingFlags.NonPublic);
         Require(taskFrames.Invoke(null, new[] { new object() }) == null,
             "an unsupported task frame layout is skipped");
         return 0;
+    }
+
+    private static void VerifySavedSimFrames()
+    {
+        var findReturn = typeof(BootTrace).GetMethod("FindSimpleSimReturn",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Require(findReturn != null, "saved Sim anchor verifier is available");
+
+        var root = typeof(ScriptCore.ScriptProxy).GetMethod("Simulate").MethodHandle;
+        var caller = typeof(Sim).GetMethod("Simulate").MethodHandle;
+        var leaf = typeof(Sim).GetMethod("DoInteraction").MethodHandle;
+        var actor = new Sim(new Household());
+        var frames = new[] { new SavedFrame(root, 39, null), new SavedFrame(caller, 21, actor),
+            new SavedFrame(leaf, 493, actor) };
+        Require((int)findReturn.Invoke(null, new object[] { new[] { frames[0], frames[1] } }) == 0,
+            "a missing leaf cannot select a saved Sim continuation");
+        Require((int)findReturn.Invoke(null, new object[] { new object[] { new object(), frames[1], frames[2] } }) == 0,
+            "a frame without stock fields cannot select a saved Sim continuation");
+
+        frames[0] = new SavedFrame(default(RuntimeMethodHandle), 39, null);
+        Require((int)findReturn.Invoke(null, new object[] { frames }) == 0,
+            "a default handle cannot select a saved Sim continuation");
+        frames[0] = new SavedFrame(root, 39, null);
+        Require((int)findReturn.Invoke(null, new object[] { frames }) == 0,
+            "matching names and saved offsets with unverified runtime handles cannot select return 1");
+        frames[2] = new SavedFrame(leaf, 498, actor);
+        Require((int)findReturn.Invoke(null, new object[] { frames }) == 0,
+            "matching names and saved offsets with unverified runtime handles cannot select return 2");
+    }
+
+    private sealed class SavedFrame
+    {
+        public readonly RuntimeMethodHandle mMethodHandle;
+        public readonly uint mIPOffset;
+        public readonly object mThisObj;
+
+        internal SavedFrame(RuntimeMethodHandle handle, uint offset, object receiver)
+        {
+            mMethodHandle = handle;
+            mIPOffset = offset;
+            mThisObj = receiver;
+        }
     }
 
     private static void VerifySavedQuery()
@@ -440,6 +483,8 @@ namespace Sims3.Gameplay.Actors
         public SimDescription SimDescription { get { return mSimDescription; } }
         public static Sim ActiveActor { get { return PlumbBob.SelectedActor; } }
         public Household Household { get { return mSimDescription.mHousehold; } }
+        public void Simulate() { }
+        public void DoInteraction() { }
     }
 }
 
@@ -510,6 +555,8 @@ namespace ScriptCore
         public PlumbBob Target { get; private set; }
         public ScriptExecuteType ExecuteType { get; private set; }
         public int PostLoads { get; private set; }
+
+        public void Simulate() { }
 
         public void PostLoad()
         {

@@ -173,6 +173,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (SavedTaskResume.SimEnabled)
+                Construct(scriptCore, "ScriptCore.CacheManager");
             if (SavedTaskResume.Enabled)
                 Construct(scriptCore, "ScriptCore.SACS");
             Construct(scriptCore, "ScriptCore.OnlineFeatures");
@@ -486,6 +488,44 @@ namespace OpenHood.Compat
             return sleep != null && VerifySavedCallAnchor(frames, 2, petSleep, sleep);
         }
 
+        internal static int FindSimpleSimReturn(Array frames)
+        {
+            if (frames == null || frames.Length != 3
+                || !VerifySavedCallAnchor(frames, 0, proxyCall)
+                || !VerifySavedCallAnchor(frames, 1, simCall))
+                return 0;
+
+            try
+            {
+                object leaf = frames.GetValue(2);
+                object offset = ReadField(leaf, "mIPOffset");
+                object handle = ReadField(leaf, "mMethodHandle");
+                if (!(offset is uint) || !(handle is RuntimeMethodHandle)
+                    || ((RuntimeMethodHandle)handle).Value == IntPtr.Zero)
+                    return 0;
+
+                uint word = (uint)offset;
+                if (word != 493 && word != 498)
+                    return 0;
+
+                var caller = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)handle);
+                uint checksum;
+                if (!AssemblyRewriter.TryGetSavedMethodChecksum(caller, out checksum) || checksum != 0xacc272a8u)
+                    return 0;
+
+                var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator", true);
+                var sleep = simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
+                    null, new[] { typeof(uint) }, null);
+                if (!AssemblyRewriter.HasOriginalSimSleepAnchor(caller, sleep, word))
+                    return 0;
+                return word == 493 ? 1 : 2;
+            }
+            catch (ArgumentException) { return 0; }
+            catch (InvalidOperationException) { return 0; }
+            catch (TypeLoadException) { return 0; }
+            catch (NotSupportedException) { return 0; }
+        }
+
         private static Array GetDiagnosticTaskFrames(object saved)
         {
             try { return ReadField(ReadField(saved, "mTaskContext"), "mFrames") as Array; }
@@ -573,7 +613,7 @@ namespace OpenHood.Compat
                 var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
                 PublishSavedProxies(scope, new[] { marker });
                 if (SavedTaskResume.Enabled)
-                    ProbeSavedMinorPetContinuations(scope, taskStacks);
+                    ProbeSavedTaskContinuations(scope, taskStacks);
                 CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
@@ -688,30 +728,44 @@ namespace OpenHood.Compat
                 + rejected + " rejected and marked for reset, " + empty + " empty slots)");
         }
 
-        private static void ProbeSavedMinorPetContinuations(SavedProxyScope scope,
+        private static void ProbeSavedTaskContinuations(SavedProxyScope scope,
             Dictionary<int, object> taskStacks)
         {
             const int maxProbeTicks = 256;
+            int pets = 0;
+            int sims = 0;
             var promoted = new Dictionary<ulong, object>();
             var actions = new Dictionary<ulong, Action>();
             foreach (object proxy in taskStacks.Values)
             {
                 object saved = ReadField(proxy, "mSavedTaskContext");
-                if (saved == null || !IsMinorPetStack(GetDiagnosticTaskFrames(saved)))
+                if (saved == null)
+                    continue;
+                Array frames = GetDiagnosticTaskFrames(saved);
+                bool pet = IsMinorPetStack(frames);
+                if (!pet && (!SavedTaskResume.SimEnabled || FindSimpleSimReturn(frames) == 0))
                     continue;
                 object ticks = ReadField(ReadField(saved, "mTaskContext"), "mSleepTicks");
+                if (!pet && Equals(ticks, -1))
+                    continue;
                 if (!(ticks is int) || (int)ticks < 0 || (int)ticks >= maxProbeTicks)
                     throw new InvalidOperationException("The saved sleep exceeds this diagnostic window.");
 
                 Type type = proxy.GetType();
                 var id = (ulong)ReadField(type.GetProperty("ObjectId").GetValue(proxy, null), "mValue");
-                if (!ReferenceEquals(scope.Proxies[id], proxy))
+                object bound;
+                if (!scope.Proxies.TryGetValue(id, out bound) || !ReferenceEquals(bound, proxy))
                     throw new InvalidOperationException("The saved task is not a bound proxy.");
                 promoted.Add(id, proxy);
+                if (pet)
+                    ++pets;
+                else
+                    ++sims;
             }
 
-            if (promoted.Count == 0)
-                throw new InvalidOperationException("No verified saved MinorPet stacks were available.");
+            if (pets == 0 || (SavedTaskResume.SimEnabled && sims == 0))
+                throw new InvalidOperationException("No verified saved "
+                    + (pets == 0 ? "MinorPet" : "Sim") + " stacks were available.");
             foreach (var entry in promoted)
             {
                 object proxy = entry.Value;
@@ -728,7 +782,9 @@ namespace OpenHood.Compat
             PublishSavedProxies(scope, promoted);
             foreach (var action in actions)
                 ManagedTaskBridge.Start(action.Key, action.Value);
-            Stage("queued verified saved MinorPet proxies (" + actions.Count + ")");
+            Stage("queued verified saved MinorPet proxies (" + pets + ")");
+            if (sims > 0)
+                Stage("queued verified saved Sim proxies (" + sims + ")");
 
             const int maxProbePermits = 8192;
             int remainingPermits = maxProbePermits;
@@ -739,13 +795,16 @@ namespace OpenHood.Compat
                 remainingPermits -= dispatched;
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
-                if (SavedTaskResume.Continued == actions.Count)
+                if (SavedTaskResume.Continued == pets && SavedTaskResume.SimContinued == sims)
                 {
-                    Stage("entered original saved MinorPet continuations (" + actions.Count + ")");
+                    Stage("entered original saved MinorPet continuations (" + pets + ")");
+                    if (sims > 0)
+                        Stage("entered original saved Sim continuations (" + sims + ")");
                     return;
                 }
             }
-            throw new InvalidOperationException("The staged MinorPet tasks did not reach their saved continuations.");
+            throw new InvalidOperationException("Saved continuations reached their deadlines: MinorPet "
+                + SavedTaskResume.Continued + "/" + pets + ", Sim " + SavedTaskResume.SimContinued + "/" + sims + ".");
         }
 
         private sealed class ScriptErrorObserver
