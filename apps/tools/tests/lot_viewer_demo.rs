@@ -691,6 +691,44 @@ fn draws_full_installed_world_at_the_default_context_budget() -> anyhow::Result<
             "world point {world_x}, {world_z}"
         );
     }
+
+    assert!(lot.has_sea_surface(), "missing authored ocean surface");
+    // Disable the exterior diffuse probe so configuring noon changes only the water here.
+    let water_options = LotFrameOptions {
+        view: BuildingView::Cutaway(1),
+        ..options
+    };
+    let dx = 100. - description.origin[0];
+    let dz = 100. - description.origin[2];
+    let [x, z] = [dx * cos - dz * sin, dx * sin + dz * cos];
+    let water_view = CameraView::look_at(
+        [x, 30., z],
+        [x, -50., z],
+        target.size[0] as f32 / target.size[1] as f32,
+        [0.1, 100.],
+    )?;
+    let (before, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &water_view,
+        &water_options,
+    )?;
+    let without_water = support::read_texture(&device, &queue, target.color.texture())?;
+    assert!(!before.sea_surface_drawn);
+    lot.configure_clear_noon_lighting()?;
+    let (after, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &water_view,
+        &water_options,
+    )?;
+    let with_water = support::read_texture(&device, &queue, target.color.texture())?;
+    assert!(after.sea_surface_drawn, "{:?}", after.issues);
+    assert_ne!(with_water[center], without_water[center]);
     assert!(pollster::block_on(validation.pop()).is_none());
     Ok(())
 }

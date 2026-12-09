@@ -476,6 +476,25 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
+            let mut sea = scene
+                .surfaces
+                .iter()
+                .filter_map(|batch| {
+                    batch
+                        .mesh
+                        .sea_surface
+                        .as_ref()
+                        .map(|surface| (batch, surface))
+                })
+                .peekable();
+            if sea.peek().is_some() {
+                pass.set_pipeline(&self.resources.sea);
+                pass.set_bind_group(0, &preview.view, &[]);
+                pass.set_bind_group(2, lighting.as_ref(), &[]);
+                for (batch, surface) in sea {
+                    surface.draw(&mut pass, batch.mesh, batch.parts);
+                }
+            }
         }
         if let Some(gamma) = gamma {
             gamma.draw(device, &mut encoder, &target.color, bloom);

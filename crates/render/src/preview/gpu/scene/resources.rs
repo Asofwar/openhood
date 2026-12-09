@@ -3,6 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
+use super::super::sea;
 use super::gamma::GammaBlit;
 use super::sky::SkyPass;
 use super::{
@@ -57,6 +58,7 @@ pub(super) struct TerrainBloomPipelines {
 
 pub(super) struct Resources {
     pub color: MaterialPipelines,
+    pub sea: RenderPipeline,
     pub fullbright: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
@@ -106,7 +108,9 @@ impl Resources {
                 concat!(
                     include_str!("../../preview.wgsl"),
                     "\n",
-                    include_str!("../scene.wgsl")
+                    include_str!("../scene.wgsl"),
+                    "\n",
+                    include_str!("../sea.wgsl")
                 )
                 .into(),
             ),
@@ -135,6 +139,13 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
+        let sea = sea::pipeline(
+            device,
+            &shader,
+            &view_layout,
+            &preview.sea_layout,
+            &lighting_bindings.layout,
+        );
         let baked_lot = scene_pipeline(
             device,
             &color_layout,
@@ -238,6 +249,7 @@ impl Resources {
         );
         Self {
             color,
+            sea,
             fullbright,
             terrain_bloom,
             probe_color,

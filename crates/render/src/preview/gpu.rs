@@ -12,6 +12,7 @@ use crate::character_material::{ComposedMaterial, ComposedTexture, Map, Material
 use crate::gpu_texture::{image, upload};
 
 mod scene;
+mod sea;
 mod skinning;
 mod terrain_paint;
 mod world_terrain;
@@ -19,6 +20,7 @@ pub use scene::{
     PendingSceneTiming, PreparedTerrainShadow, SceneBatches, SceneInstances, SceneLight,
     SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
+pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;
 pub use world_terrain::{
@@ -100,6 +102,7 @@ pub struct GpuMesh {
     draws: Vec<std::ops::Range<u32>>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
+    sea_surface: Option<sea::SeaSurface>,
     is_terrain: bool,
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
@@ -153,6 +156,7 @@ impl GpuMesh {
 
     fn casts_scene_shadows(&self) -> bool {
         !self.is_baked_lot
+            && self.sea_surface.is_none()
             && !self
                 .terrain_paint
                 .as_ref()
@@ -178,6 +182,11 @@ impl GpuMesh {
     /// Returns whether scene draws use a live terrain paint material on this mesh.
     pub fn has_terrain_paint(&self) -> bool {
         self.terrain_paint.is_some()
+    }
+
+    /// Returns the charged sea material payload for this mesh.
+    pub fn sea_surface_bytes(&self) -> usize {
+        self.sea_surface.as_ref().map_or(0, |surface| surface.bytes)
     }
 
     /// Returns the paint payload charged to this mesh, excluding inherited world terrain.
@@ -455,6 +464,7 @@ pub struct PreviewRenderer {
     view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
+    sea_layout: BindGroupLayout,
     world_only_parameters: Buffer,
     far_tile_parameters: Buffer,
     sampler: Sampler,
@@ -649,6 +659,7 @@ impl PreviewRenderer {
             view_layout,
             material_layout,
             terrain_paint_layout: terrain_paint::layout(device),
+            sea_layout: sea::layout(device),
             world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("World-only terrain paint parameters"),
                 contents: bytemuck::bytes_of(&[0.0f32; 4]),
@@ -937,6 +948,19 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Attaches installed reflective water to a static mesh with world XZ UVs and depth in normal X.
+    /// Water uses the main translucent pass and is excluded from shadow and probe captures.
+    pub fn set_sea_surface(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        source: &SeaMaterialSource<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget)?);
+        Ok(())
+    }
+
     /// Attaches installed paint mip chains and masks to a static terrain mesh.
     ///
     /// Scene color and reflection-probe draws composite the paint over the existing
@@ -1119,6 +1143,7 @@ impl PreviewRenderer {
             draws: mesh.parts.clone(),
             mirrors: None,
             terrain_paint: None,
+            sea_surface: None,
             is_terrain: false,
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
@@ -1293,6 +1318,9 @@ impl PreviewRenderer {
         probe: Option<&GpuCube>,
         preserve_alpha: bool,
     ) {
+        if mesh.sea_surface.is_some() {
+            return;
+        }
         let Some(mirrors) = &mesh.mirrors else {
             return;
         };
@@ -1326,6 +1354,9 @@ impl PreviewRenderer {
         use_bloom: bool,
         fullbright_pipelines: Option<(&RenderPipeline, &RenderPipeline)>,
     ) {
+        if mesh.sea_surface.is_some() {
+            return;
+        }
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);

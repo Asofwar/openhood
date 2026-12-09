@@ -23,6 +23,8 @@ pub(super) mod openings;
 pub(super) mod paint_mip;
 pub(super) mod roofs;
 mod rooms;
+pub(super) mod sea_material;
+pub(super) mod sea_mesh;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 pub mod world_ground;

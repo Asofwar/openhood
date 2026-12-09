@@ -13,9 +13,10 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
         PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
-        SceneProbe, SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
-        TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch,
+        TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
+        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+        WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -67,6 +68,11 @@ struct WorldContextMesh {
     bounds: [[f32; 3]; 2],
 }
 
+struct SeaSurface {
+    surface: WorldContextMesh,
+    surface_y: f32,
+}
+
 #[derive(Clone, Copy)]
 struct NeighborhoodSource<'a> {
     world: &'a Path,
@@ -86,12 +92,14 @@ struct NeighborhoodModel {
 struct NeighborhoodPlan {
     models: Vec<NeighborhoodModel>,
     images: BTreeMap<Tgi, PreparedTexture>,
+    remaining_bytes: usize,
 }
 
 struct DistantWorldContext {
     terrain: Vec<WorldContextMesh>,
     neighbors: Vec<WorldContextMesh>,
     issues: Vec<String>,
+    remaining_bytes: usize,
 }
 
 struct ExteriorTerrainChunk {
@@ -326,6 +334,8 @@ pub struct LotFrameStatus {
     pub world_terrain_mesh_draws: usize,
     /// Camera-visible distant world tiles outside the lot terrain overlap.
     pub distant_world_terrain_mesh_draws: usize,
+    /// Whether the authored sea surface was submitted in the main camera.
+    pub sea_surface_drawn: bool,
     /// Camera-visible neighboring lots drawn with their authored distance models.
     pub neighborhood_lod_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
@@ -348,6 +358,8 @@ pub struct OpenLot {
     terrain: GpuMesh,
     exterior_terrain: Vec<ExteriorTerrainChunk>,
     distant_terrain: Vec<WorldContextMesh>,
+    sea: Option<SeaSurface>,
+    clear_noon_lighting: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
@@ -882,6 +894,7 @@ fn prepare_open_lot(
     terrain.mark_as_terrain();
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
+    let mut sea = None;
     let mut neighborhood_lods = Vec::new();
     if let Some(((world, ground), origin_y)) = world_source
         .as_deref()
@@ -944,6 +957,12 @@ fn prepare_open_lot(
                     distant_terrain = context.terrain;
                     neighborhood_lods = context.neighbors;
                     structure_issues.extend(context.issues);
+                    match prepare_sea(gpu, preview, assets.vfs(), source, context.remaining_bytes) {
+                        Ok(mesh) => sea = Some(mesh),
+                        Err(error) => {
+                            structure_issues.push(format!("World sea surface: {error:#}"))
+                        }
+                    }
                 }
                 Err(error) => {
                     structure_issues.push(format!("Distant world terrain: {error:#}"));
@@ -1079,6 +1098,8 @@ fn prepare_open_lot(
         terrain,
         exterior_terrain,
         distant_terrain,
+        sea,
+        clear_noon_lighting: false,
         neighborhood_lods,
         world_terrain_selection,
         world_terrain_shadow,
@@ -1243,11 +1264,66 @@ fn prepare_distant_world(
             Ok(WorldContextMesh::new(mesh, &chunk.mesh))
         })
         .collect::<Result<Vec<_>>>()?;
+    let remaining_bytes = neighbors.remaining_bytes;
     let neighbors = upload_neighborhood_lods(gpu, preview, neighbors, true, &mut issues)?;
     Ok(DistantWorldContext {
         terrain,
         neighbors,
         issues,
+        remaining_bytes,
+    })
+}
+
+fn prepare_sea(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    vfs: &Vfs,
+    source: NeighborhoodSource<'_>,
+    budget: usize,
+) -> Result<SeaSurface> {
+    let (root, _) = installed::clear_noon_world(source.world)?;
+    let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
+    let material_budget = budget
+        .checked_sub(sea.mesh.buffer_bytes())
+        .context("sea geometry exceeds the remaining world context budget")?;
+    let limits = gpu.0.limits();
+    let material = installed::sea_material::load(
+        &root,
+        vfs,
+        limits.max_texture_dimension_2d,
+        material_budget as u64,
+    )?;
+    let (_, horizon) = installed::daylight::clear_noon_fog(&root)?;
+    let source = SeaMaterialSource {
+        waves: &material.waves,
+        reflection: &material.reflection,
+        profile: SeaProfile {
+            water_tint: material.water_color,
+            horizon,
+            // The fixed reference frame uses GameTimeData.x = 0.
+            wave_offset: [0.; 2],
+            transparency_range: material.shore_depth_start,
+            transparency_min: material.shore_depth_end,
+            lot_heading: source.heading,
+        },
+    };
+    let resident = source.payload_bytes(&limits)?;
+    debug_assert!(resident as u64 >= material.bytes);
+    ensure!(
+        resident <= material_budget,
+        "sea material exceeds the remaining world context budget"
+    );
+    let materials = preview.bind_images(std::iter::empty());
+    let mut mesh = preview.upload(
+        gpu.0,
+        &sea.mesh,
+        &materials,
+        &vec![None; sea.mesh.parts.len()],
+    )?;
+    preview.set_sea_surface(gpu, &mut mesh, &source, material_budget)?;
+    Ok(SeaSurface {
+        surface: WorldContextMesh::new(mesh, &sea.mesh),
+        surface_y: sea.surface_y,
     })
 }
 
@@ -1270,7 +1346,10 @@ fn plan_neighborhood_lods(
         ensure!(context.issues.is_empty(), "{}", context.issues.join("; "));
     }
     issues.extend(context.issues);
-    let mut plan = NeighborhoodPlan::default();
+    let mut plan = NeighborhoodPlan {
+        remaining_bytes: remaining,
+        ..Default::default()
+    };
     if context.models.is_empty() {
         return Ok(plan);
     }
@@ -1360,6 +1439,7 @@ fn plan_neighborhood_lods(
             Err(error) => issues.push(format!("Neighbor lot {lot_instance:016X}: {error:#}")),
         }
     }
+    plan.remaining_bytes = remaining;
     Ok(plan)
 }
 
@@ -1478,6 +1558,11 @@ fn read_live_paint(
 }
 
 impl OpenLot {
+    /// Whether the installed sea geometry and its authored material are resident.
+    pub fn has_sea_surface(&self) -> bool {
+        self.sea.is_some()
+    }
+
     /// Number of neighboring lot distance models with authored textures uploaded.
     pub fn neighborhood_lod_count(&self) -> usize {
         self.neighborhood_lods.len()
@@ -1669,6 +1754,7 @@ impl OpenLot {
                 None
             }
         };
+        self.clear_noon_lighting = true;
         Ok(direction)
     }
     /// Returns the prepared building and its camera-dependent visibility metadata.
@@ -1955,6 +2041,16 @@ impl OpenLot {
                 .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
         );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
+        let sea = self
+            .sea
+            .as_ref()
+            .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
+            .and_then(|sea| {
+                sea.surface
+                    .batch_if_visible(|bounds| camera.aabb_visible(bounds))
+            });
+        let sea_surface_drawn = sea.is_some();
+        surfaces.extend(sea);
         let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
@@ -1975,6 +2071,7 @@ impl OpenLot {
             world_terrain_near_chunks,
             world_terrain_mesh_draws,
             distant_world_terrain_mesh_draws,
+            sea_surface_drawn,
             neighborhood_lod_draws,
             used_world_terrain_shadow,
             placed: frame.objects.len(),

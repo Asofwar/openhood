@@ -716,7 +716,7 @@ fn upload_rgba_array<'a>(
     ))
 }
 
-fn upload_rgba_texture<'a>(
+pub(super) fn upload_rgba_texture<'a>(
     device: &Device,
     queue: &Queue,
     plan: &ColorArrayPlan,
