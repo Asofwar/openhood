@@ -47,7 +47,7 @@ rtk proxy cargo test --locked -p oh-scripthost --test installed -- --ignored --n
 
 `s3inspect native-stubs` сверяет объявления, прочитанные парсером CLI и Mono, затем генерирует исходник Rust и таблицу перенаправлений. DLL собирается локально под Windows x64. У заглушек типы аргументов и результата соответствуют маршалингу Mono. Для одинаковых исходных имён перенаправление по токену MethodDef сохраняет класс и сигнатуру каждого объявления.
 
-Для 25 объявлений штатные метаданные не задают маршалер для управляемых ссылок, которые выбранная Mono сама не передаёт в P/Invoke. Прослойка передаёт их в виде непрозрачных дескрипторов GCHandle. Заглушки возвращают нулевой указатель, который превращается в управляемый `null`. Явно заданные маршалеры сохраняются. [Правила маршалинга Mono 6.12](https://github.com/mono/mono/blob/mono-6.12.0.206/mono/metadata/marshal-ilgen.c) · [Соглашение Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+Для 25 объявлений штатные метаданные не задают маршалер для управляемых ссылок, которые выбранная Mono сама не передаёт в P/Invoke. Прослойка передаёт их в виде непрозрачных дескрипторов GCHandle. Заглушки возвращают нулевой указатель, который превращается в управляемый `null`. В S07 адаптирован также явный маршалинг результата `VideoRecorder_GetSettings`. [Контракт VideoRecorder](scriptcore/VideoRecorder.md) · [Правила маршалинга Mono 6.12](https://github.com/mono/mono/blob/mono-6.12.0.206/mono/metadata/marshal-ilgen.c) · [Соглашение Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
 
 После сборки [oh-compat](../compat/oh-compat/README.md) выполни в том же окне PowerShell:
 

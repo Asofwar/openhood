@@ -43,6 +43,7 @@ namespace OpenHood.Compat
                 Construct(scriptCore, "ScriptCore.CASUtils");
                 Construct(scriptCore, "ScriptCore.DeviceConfig");
                 Construct(scriptCore, "ScriptCore.Audio");
+                Construct(scriptCore, "ScriptCore.VideoRecorder");
                 Stage("ScriptCore.StopWatch factory");
                 RuntimeHelpers.RunClassConstructor(
                     scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);

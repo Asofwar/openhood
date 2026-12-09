@@ -26,14 +26,17 @@ fn installed_imports_bind_to_rust_and_emit_a_trace() -> Result<()> {
         .assert()
         .success()
         .stdout(contains("Mono resolved 1934 native import declarations"))
+        .stdout(contains("the managed facade reported a stopped recorder"))
         .stdout(contains("UTFConnector was silent"));
     cargo_bin_cmd!("s3inspect")
         .arg("trace-stats")
         .arg(trace_file)
         .assert()
         .success()
-        .stdout(contains("Calls: 4"))
-        .stdout(contains("StreamHost_WriteStringUTF8"));
+        .stdout(contains("Calls: 8"))
+        .stdout(contains("StreamHost_WriteStringUTF8"))
+        .stdout(contains("VideoRecorder_GetSettings"))
+        .stdout(contains("VideoRecorder_GetStatus"));
     Ok(())
 }
 

@@ -171,6 +171,11 @@ pub(super) fn probe(
             == ManagedValue::Bool(true),
         "native BSTR probe returned an unexpected default"
     );
+    ensure!(
+        host.invoke_static("OpenHood.Compat.NativeProbe", "VideoSettings", &[])?
+            == ManagedValue::Bool(true),
+        "video probe failed to read independent settings arrays and a stopped recorder status"
+    );
     let mut trace = BufReader::new(fs::File::open(trace).context("open native probe trace")?);
     trace.seek(SeekFrom::Start(before))?;
     let events = trace
@@ -203,7 +208,26 @@ pub(super) fn probe(
         }),
         "missing intact BSTR argument in native trace"
     );
+    for (function, count) in [
+        ("VideoRecorder_GetSettings", 3),
+        ("VideoRecorder_GetStatus", 1),
+    ] {
+        ensure!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.class == "ScriptCore.VideoRecorder" && event.function == function
+                })
+                .count()
+                == count,
+            "expected {count} calls to {function} in the native trace"
+        );
+    }
     writeln!(output, "Installed ScriptCore scalar, opaque-reference and BSTR probes returned stub defaults and appeared in the trace. UTFConnector was silent.")?;
+    writeln!(
+        output,
+        "Installed VideoRecorder_GetSettings returned independent settings arrays and the managed facade reported a stopped recorder."
+    )?;
     Ok(())
 }
 

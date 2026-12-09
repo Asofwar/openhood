@@ -167,6 +167,13 @@ struct ValidatedImport {
 }
 
 impl ValidatedImport {
+    fn requires_abi_alias(&self) -> bool {
+        self.trace
+            && self.row.assembly == "ScriptCore"
+            && self.row.class == "ScriptCore.VideoRecorder"
+            && self.row.entry_point == "VideoRecorder_GetSettings"
+    }
+
     fn new(row: Import, trace: bool) -> Result<Self, String> {
         if let Some(error) = &row.error {
             return Err(error.clone());
@@ -357,6 +364,10 @@ fn native_forwarder(
                 // Zero denotes an available host slot, not an offline session.
                 (Scalar("i32"), &[], "6")
             }
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings") => {
+                // The compat marshaler interprets this value as a token, never an address.
+                (Pointer, &[], "1usize as *mut core::ffi::c_void")
+            }
             _ => return Ok(None),
         };
     if result != required_result || arguments != required_args {
@@ -448,7 +459,7 @@ fn emit_stubs(
         // of this symbol whenever multiple MethodDefs import it.
         emit_function(&mut rust_source, &imports[0], &symbol, function_index);
         function_index += 1;
-        if imports.len() > 1 {
+        if imports.len() > 1 || imports[0].requires_abi_alias() {
             for import in imports {
                 let symbol = loop {
                     let candidate = format!("__openhood_stub_{symbol_index}");
@@ -527,7 +538,12 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         )
         .unwrap();
     }
-    if let Some(body) = import.native_body {
+    let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
+        None
+    } else {
+        import.native_body
+    };
+    if let Some(body) = body {
         writeln!(output, "    {body}").unwrap();
     } else {
         let default = import.result.default_result();
@@ -639,6 +655,35 @@ mod tests {
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn offline_video_settings_use_a_nonnull_result_token() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "VideoRecorder_GetSettings",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.VideoRecorder");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(original.contains("core::ptr::null_mut()"));
+        assert!(!original.contains("1usize as *mut core::ffi::c_void"));
+        assert!(alias.contains("1usize as *mut core::ffi::c_void"));
+
+        declaration["module"] = json!("UTFConnector.dll");
+        let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(silent.rust_source.contains("core::ptr::null_mut()"));
     }
 
     #[test]
