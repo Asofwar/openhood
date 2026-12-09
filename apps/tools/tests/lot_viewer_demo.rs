@@ -596,6 +596,106 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
 }
 
 #[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and a local wgpu adapter"]
+fn draws_full_installed_world_at_the_default_context_budget() -> anyhow::Result<()> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
+    let world = std::path::PathBuf::from(root)
+        .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let key: Tgi = "D063545B:00000000:6C11001BA64BDAF0".parse()?;
+    let preset = format!("world:{}#{key}", world.display());
+    let package = Package::open(&world)?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .ok_or_else(|| anyhow::anyhow!("missing Monotone LDES {key}"))?;
+    let description = package.read(entry)?;
+    let description = oh_formats::lot::parse_description(&description)?;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97, 73]);
+    let mut lot = open_lot(
+        &preset,
+        &[],
+        0,
+        256 * 1024 * 1024,
+        (&device, &queue),
+        &preview,
+    )?;
+    assert_eq!(lot.world_terrain_mesh_chunks(), 64);
+    assert_eq!(lot.neighborhood_lod_count(), 91);
+
+    let options = LotFrameOptions {
+        view: BuildingView::Exterior,
+        roofs: RoofVisibility::ExteriorOnly,
+        light: SceneLight {
+            shadows: false,
+            ..SceneLight::default()
+        },
+    };
+    // Both points are beyond the previous X=1280 coverage. The second point
+    // lies on the authored opaque roof of lot 6C11001BCDB063E0.
+    let (sin, cos) = description.heading.sin_cos();
+    let center = (target.size[0] * (target.size[1] / 2) + target.size[0] / 2) as usize;
+    for (world_x, world_z, on_neighbor) in [(1400., 1100., false), (1396.5, 1023.167, true)] {
+        let dx = world_x - description.origin[0];
+        let dz = world_z - description.origin[2];
+        let [x, z] = [dx * cos - dz * sin, dx * sin + dz * cos];
+        let camera = CameraView::look_at(
+            [x, 100., z],
+            [x, 0., z],
+            target.size[0] as f32 / target.size[1] as f32,
+            [0.1, 200.],
+        )?;
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &camera,
+            &SceneBatches::default(),
+            options.light,
+        )?;
+        let empty = support::read_texture(&device, &queue, target.color.texture())?;
+        let (status, _) = lot.draw(
+            (&device, &queue),
+            &preview,
+            &renderer,
+            &target,
+            &camera,
+            &options,
+        )?;
+        let actual = support::read_texture(&device, &queue, target.color.texture())?;
+        assert!(
+            status.distant_world_terrain_mesh_draws > 0,
+            "{:?}",
+            status.issues
+        );
+        if on_neighbor {
+            assert!(status.neighborhood_lod_draws > 0, "{:?}", status.issues);
+        }
+        assert_ne!(
+            actual[center], empty[center],
+            "world point {world_x}, {world_z}"
+        );
+    }
+    assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
+
+#[test]
 fn courtyard_loads_original_models_without_game_packages() -> anyhow::Result<()> {
     let mut scene = LotScene::default();
     scene.replace(demo::courtyard())?;

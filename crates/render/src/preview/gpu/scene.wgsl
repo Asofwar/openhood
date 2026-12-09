@@ -297,6 +297,41 @@ fn far_terrain_lighting(world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
     return exterior_lighting(lot_normal, world_normal, visibility);
 }
 
+fn sample_far_world(
+    input: VertexOutput, index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
+    use_far_light: bool, ordinary_visibility: f32, use_far_normals: bool,
+) -> WorldPaintSample {
+    let far_layer = world_paint.far_layers[index];
+    let light_layer = world_paint.light_layers[index];
+    var world_visibility = ordinary_visibility;
+    if use_far_light && light_layer != 0xffffffffu {
+        let alpha = textureSampleGrad(
+            world_far_lights, world_composite_sampler, uv, light_layer, dx, dy,
+        ).a;
+        world_visibility = far_light_visibility(input.world, alpha, input.far_light_weight);
+    }
+    var color: vec3<f32>;
+    if far_layer != 0xffffffffu {
+        color = textureSampleGrad(
+            world_far_colors, world_composite_sampler, uv, far_layer, dx, dy,
+        ).rgb;
+    } else {
+        color = textureSampleGrad(
+            world_paint_colors, world_composite_sampler, uv, world_paint.chunks[index].colors_first.x, dx, dy,
+        ).rgb;
+    }
+    let normal_layer = world_paint.normal_layers[index];
+    var mapped_lighting = vec4(0.0);
+    if use_far_normals && normal_layer != 0xffffffffu {
+        let encoded = textureSampleGrad(
+            world_far_normals, world_composite_sampler, uv, normal_layer, dx, dy,
+        );
+        let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
+        mapped_lighting = vec4(lighting, 1.0);
+    }
+    return WorldPaintSample(color, ordinary_visibility - world_visibility, mapped_lighting, true);
+}
+
 fn sample_world_paint(
     input: VertexOutput, base: vec3<f32>, use_far_light: bool, ordinary_visibility: f32,
     use_far_normals: bool,
@@ -315,41 +350,10 @@ fn sample_world_paint(
         if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(256.0)) {
             let chunk_uv = local / 256.0;
             if chunk.info.z == 0u {
-                let far_layer = world_paint.far_layers[index];
-                let light_layer = world_paint.light_layers[index];
-                var visibility_subtraction = 0.0;
-                var world_visibility = ordinary_visibility;
-                if use_far_light && light_layer != 0xffffffffu {
-                    let alpha = textureSampleGrad(
-                        world_far_lights, world_composite_sampler, chunk_uv, light_layer,
-                        composite_dx, composite_dy,
-                    ).a;
-                    world_visibility = far_light_visibility(input.world, alpha, input.far_light_weight);
-                    visibility_subtraction = ordinary_visibility - world_visibility;
-                }
-                var color: vec3<f32>;
-                if far_layer != 0xffffffffu {
-                    color = textureSampleGrad(
-                        world_far_colors, world_composite_sampler, chunk_uv, far_layer,
-                        composite_dx, composite_dy,
-                    ).rgb;
-                } else {
-                    color = textureSampleGrad(
-                        world_paint_colors, world_composite_sampler, chunk_uv, chunk.colors_first.x,
-                        composite_dx, composite_dy,
-                    ).rgb;
-                }
-                let normal_layer = world_paint.normal_layers[index];
-                var mapped_lighting = vec4(0.0);
-                if use_far_normals && normal_layer != 0xffffffffu {
-                    let encoded = textureSampleGrad(
-                        world_far_normals, world_composite_sampler, chunk_uv, normal_layer,
-                        composite_dx, composite_dy,
-                    );
-                    let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
-                    mapped_lighting = vec4(lighting, 1.0);
-                }
-                return WorldPaintSample(color, visibility_subtraction, mapped_lighting, true);
+                return sample_far_world(
+                    input, index, chunk_uv, composite_dx, composite_dy, use_far_light,
+                    ordinary_visibility, use_far_normals,
+                );
             }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
@@ -383,6 +387,20 @@ struct TerrainPaintSample {
 fn sample_terrain_paint(
     input: VertexOutput, use_far_light: bool, ordinary_visibility: f32, use_far_normals: bool,
 ) -> TerrainPaintSample {
+    if terrain_params.w != 0.0 {
+        // The authored mesh has exact tile UVs and a single atlas layer.
+        let world = sample_far_world(
+            input, 0u, input.uv, dpdx(input.uv), dpdy(input.uv), use_far_light,
+            ordinary_visibility, use_far_normals,
+        );
+        if world.mapped_lighting.w != 0.0 {
+            let mapped_light = world.color * world.mapped_lighting.rgb;
+            return TerrainPaintSample(vec4(0.0, 0.0, 0.0, 1.0), vec3(0.0), mapped_light, true);
+        }
+        return TerrainPaintSample(
+            vec4(world.color, 1.0), world.color * world.visibility_subtraction, vec3(0.0), true,
+        );
+    }
     let meters = input.world.xz;
     let color_uv = meters * 0.125;
     let dx = dpdx(color_uv);
@@ -422,7 +440,9 @@ fn sample_terrain_paint(
 @fragment
 fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let visibility = light_visibility(input.world);
-    let use_far_light = sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
+    // An atlas tile still uses its baked visibility when no terrain projection was prepared.
+    let use_far_light = terrain_params.w != 0.0
+        || sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
     let terrain = sample_terrain_paint(input, use_far_light, visibility, true);
     let lit = shade_material_linear(
         input, terrain.color, front, sunlight.toward_light.xyz,

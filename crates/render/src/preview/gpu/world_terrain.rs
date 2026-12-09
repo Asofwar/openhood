@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{util::DeviceExt, *};
@@ -50,6 +52,53 @@ pub struct WorldTerrainNormalMaps<'a> {
     pub normals: &'a [Vec<PreparedTexture>],
     /// Native chunk origin in world X/Z for each normal map.
     pub origins: &'a [[u32; 2]],
+}
+
+/// Authored distant chunk atlases addressed by their world origins.
+pub struct WorldFarTerrainSource<'a> {
+    /// Lot origin in world X and Z coordinates.
+    pub origin: [f32; 2],
+    /// World XZ displacements of the lot's local X and Z axes.
+    pub axes: [[f32; 2]; 2],
+    /// Native chunk origins, in the same order as the color images.
+    pub origins: &'a [[u32; 2]],
+    /// One sRGB composite mip chain per origin, largest level first.
+    pub colors: &'a [Vec<PreparedTexture>],
+    /// Optional authored light map images and their origins.
+    pub light_maps: Option<WorldTerrainLightMaps<'a>>,
+    /// Optional authored normal map images and their origins.
+    pub normal_maps: Option<WorldTerrainNormalMaps<'a>>,
+}
+
+impl WorldFarTerrainSource<'_> {
+    /// Validates the source and returns its GPU texture and tile uniform payload.
+    pub fn payload_bytes(&self, limits: &Limits) -> Result<usize> {
+        Ok(plan_far_atlas(limits, self)?.bytes)
+    }
+}
+
+/// Shared distant color, lighting and normal mip arrays and the parameters for each tile.
+pub struct GpuFarTerrainAtlas {
+    pub(super) colors: TextureView,
+    pub(super) unused_local_mask: TextureView,
+    pub(super) light_maps: Option<TextureView>,
+    pub(super) normal_maps: Option<TextureView>,
+    pub(super) sampler: Sampler,
+    pub(super) tiles: BTreeMap<[u32; 2], FarTerrainTileGpu>,
+    bytes: usize,
+}
+
+impl GpuFarTerrainAtlas {
+    /// Returns the shared payload, including each tile's uniform once.
+    pub fn payload_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+pub(super) struct FarTerrainTileGpu {
+    pub(super) params: Buffer,
+    pub(super) light_map: bool,
+    pub(super) normal_map: bool,
 }
 
 pub(super) struct WorldTerrainGpu {
@@ -173,6 +222,139 @@ pub(super) fn plan_colors<'a>(
         mip_count,
         bytes,
     })
+}
+
+struct FarAtlasPlan {
+    colors: ColorArrayPlan,
+    light_maps: Option<ColorArrayPlan>,
+    normal_maps: Option<ColorArrayPlan>,
+    tiles: BTreeMap<[u32; 2], Parameters>,
+    bytes: usize,
+}
+
+fn plan_far_atlas(limits: &Limits, source: &WorldFarTerrainSource<'_>) -> Result<FarAtlasPlan> {
+    ensure!(
+        PARAMETER_BYTES as u64 <= limits.max_buffer_size
+            && PARAMETER_BYTES as u64 <= limits.max_uniform_buffer_binding_size,
+        "far terrain tile parameters exceed GPU limits"
+    );
+    ensure!(
+        source.colors.len() == source.origins.len(),
+        "far terrain color count and chunk origins differ"
+    );
+    ensure!(
+        source
+            .origin
+            .iter()
+            .chain(source.axes.iter().flatten())
+            .all(|value| value.is_finite()),
+        "invalid far terrain transform"
+    );
+    let colors = plan_colors(limits, source.colors.iter().map(Vec::as_slice), false)?;
+    let [x_axis, z_axis] = source.axes;
+    let common = Parameters {
+        transform: [source.origin[0], source.origin[1], x_axis[0], x_axis[1]],
+        shape: [z_axis[0], z_axis[1], 1., 1.],
+        far_layers: [u32::MAX; MAX_CHUNKS],
+        light_layers: [u32::MAX; MAX_CHUNKS],
+        normal_layers: [u32::MAX; MAX_CHUNKS],
+        ..Parameters::zeroed()
+    };
+    let mut tiles = BTreeMap::new();
+    for (layer, &origin) in (0..colors.layer_count).zip(source.origins) {
+        ensure!(
+            origin.iter().all(|side| side.is_multiple_of(MASK_SIDE) && side.checked_add(MASK_SIDE).is_some()),
+            "invalid far terrain tile origin {origin:?}"
+        );
+        let mut tile = common;
+        tile.chunks[0][0] = [origin[0], origin[1], 0, 0];
+        tile.far_layers[0] = layer;
+        ensure!(
+            tiles.insert(origin, tile).is_none(),
+            "duplicate far terrain tile origin {origin:?}"
+        );
+    }
+    let light_maps = source
+        .light_maps
+        .as_ref()
+        .map(|maps| {
+            ensure!(
+                maps.radius.is_finite() && maps.radius > 0.,
+                "invalid far terrain light map radius"
+            );
+            plan_far_maps(
+                limits,
+                &mut tiles,
+                maps.colors,
+                maps.origins,
+                "light map",
+                |tile| {
+                    tile.light_params[0] = maps.radius;
+                    &mut tile.light_layers[0]
+                },
+            )
+        })
+        .transpose()?;
+    let normal_maps = source
+        .normal_maps
+        .as_ref()
+        .map(|maps| {
+            let plan = plan_far_maps(
+                limits,
+                &mut tiles,
+                maps.normals,
+                maps.origins,
+                "normal map",
+                |tile| &mut tile.normal_layers[0],
+            )?;
+            ensure!(
+                plan.size == colors.size,
+                "far terrain normal maps must match composite dimensions"
+            );
+            Ok(plan)
+        })
+        .transpose()?;
+    let bytes = tiles
+        .len()
+        .checked_mul(PARAMETER_BYTES)
+        .and_then(|size| size.checked_add(colors.bytes))
+        .and_then(|size| size.checked_add(light_maps.as_ref().map_or(0, |plan| plan.bytes)))
+        .and_then(|size| size.checked_add(normal_maps.as_ref().map_or(0, |plan| plan.bytes)))
+        .context("far terrain atlas size overflow")?;
+    Ok(FarAtlasPlan {
+        colors,
+        light_maps,
+        normal_maps,
+        tiles,
+        bytes,
+    })
+}
+
+fn plan_far_maps(
+    limits: &Limits,
+    tiles: &mut BTreeMap<[u32; 2], Parameters>,
+    images: &[Vec<PreparedTexture>],
+    origins: &[[u32; 2]],
+    kind: &str,
+    select_layer: impl Fn(&mut Parameters) -> &mut u32,
+) -> Result<ColorArrayPlan> {
+    ensure!(
+        images.len() == origins.len(),
+        "far terrain {kind} count and origins differ"
+    );
+    let plan = plan_colors(limits, images.iter().map(Vec::as_slice), false)?;
+    for (layer, origin) in (0..plan.layer_count).zip(origins) {
+        let tile = tiles
+            .get_mut(origin)
+            .with_context(|| format!("far terrain {kind} has no color tile at {origin:?}"))?;
+        let slot = select_layer(tile);
+        ensure!(
+            *slot == u32::MAX,
+            "duplicate far terrain {kind} origin {origin:?}"
+        );
+        *slot = layer;
+    }
+    Ok(plan)
 }
 
 struct WorldUploadPlan {
@@ -529,6 +711,19 @@ fn upload_rgba_array<'a>(
     label: &str,
     format: TextureFormat,
 ) -> TextureView {
+    array_view(&upload_rgba_texture(
+        device, queue, plan, images, label, format,
+    ))
+}
+
+fn upload_rgba_texture<'a>(
+    device: &Device,
+    queue: &Queue,
+    plan: &ColorArrayPlan,
+    images: impl Iterator<Item = &'a [PreparedTexture]>,
+    label: &str,
+    format: TextureFormat,
+) -> Texture {
     let texture = array_texture(
         device,
         label,
@@ -550,7 +745,100 @@ fn upload_rgba_array<'a>(
             );
         }
     }
-    array_view(&texture)
+    texture
+}
+
+pub(super) fn composite_sampler(device: &Device) -> Sampler {
+    device.create_sampler(&SamplerDescriptor {
+        label: Some("World terrain composite sampler"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+pub(super) fn upload_far_atlas(
+    (device, queue): (&Device, &Queue),
+    source: &WorldFarTerrainSource<'_>,
+    budget: usize,
+) -> Result<GpuFarTerrainAtlas> {
+    let plan = plan_far_atlas(&device.limits(), source)?;
+    ensure!(
+        plan.bytes <= budget,
+        "far terrain atlas exceeds the GPU budget"
+    );
+    let color_texture = upload_rgba_texture(
+        device,
+        queue,
+        &plan.colors,
+        source.colors.iter().map(Vec::as_slice),
+        "Far terrain composite atlas",
+        TextureFormat::Rgba8UnormSrgb,
+    );
+    let light_maps = source
+        .light_maps
+        .as_ref()
+        .zip(plan.light_maps.as_ref())
+        .map(|(maps, layout)| {
+            upload_rgba_array(
+                device,
+                queue,
+                layout,
+                maps.colors.iter().map(Vec::as_slice),
+                "Far terrain light map atlas",
+                TextureFormat::Rgba8Unorm,
+            )
+        });
+    let normal_maps = source
+        .normal_maps
+        .as_ref()
+        .zip(plan.normal_maps.as_ref())
+        .map(|(maps, layout)| {
+            upload_rgba_array(
+                device,
+                queue,
+                layout,
+                maps.normals.iter().map(Vec::as_slice),
+                "Far terrain normal map atlas",
+                TextureFormat::Rgba8Unorm,
+            )
+        });
+    let tiles = plan
+        .tiles
+        .into_iter()
+        .map(|(origin, params)| {
+            let tile = FarTerrainTileGpu {
+                light_map: params.light_layers[0] != u32::MAX,
+                normal_map: params.normal_layers[0] != u32::MAX,
+                params: device.create_buffer_init(&util::BufferInitDescriptor {
+                    label: Some("Far terrain tile parameters"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: BufferUsages::UNIFORM,
+                }),
+            };
+            (origin, tile)
+        })
+        .collect();
+    // The direct tile path never reads the local paint bindings. Use a view of
+    // the first authored color slice to fill the unused D2 slot without an upload.
+    let unused_local_mask = color_texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2),
+        array_layer_count: Some(1),
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    Ok(GpuFarTerrainAtlas {
+        colors: array_view(&color_texture),
+        unused_local_mask,
+        light_maps,
+        normal_maps,
+        sampler: composite_sampler(device),
+        tiles,
+        bytes: plan.bytes,
+    })
 }
 
 pub(super) fn upload(
@@ -638,6 +926,45 @@ pub(super) fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn far_atlas_uses_origin_matched_layers_and_charges_one_uniform_per_tile() -> Result<()> {
+        let image = || {
+            vec![PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: PixelLayout::Rgba8,
+                data: vec![0; 4],
+            }]
+        };
+        let colors = [image(), image()];
+        let light_colors = [image()];
+        let mut source = WorldFarTerrainSource {
+            origin: [10., 20.],
+            axes: [[1., 0.], [0., 1.]],
+            origins: &[[256, 0], [0, 0]],
+            colors: &colors,
+            light_maps: Some(WorldTerrainLightMaps {
+                radius: 500.,
+                colors: &light_colors,
+                origins: &[[0, 0]],
+            }),
+            normal_maps: None,
+        };
+        let limits = Limits::default();
+        let plan = plan_far_atlas(&limits, &source)?;
+        assert_eq!(source.payload_bytes(&limits)?, 12 + 2 * PARAMETER_BYTES);
+        assert_eq!(plan.tiles[&[256, 0]].far_layers[0], 0);
+        assert_eq!(plan.tiles[&[256, 0]].light_layers[0], u32::MAX);
+        assert_eq!(plan.tiles[&[0, 0]].far_layers[0], 1);
+        assert_eq!(plan.tiles[&[0, 0]].light_layers[0], 0);
+        assert_eq!(plan.tiles[&[0, 0]].light_params[0], 500.);
+        source.origins = &[[256, 0], [256, 0]];
+        assert!(source.payload_bytes(&limits).is_err());
+        source.origins = &[[256, 0], [512, 0]];
+        assert!(source.payload_bytes(&limits).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reserves_inactive_bindings_and_the_fixed_shader_parameter_layout() -> Result<()> {

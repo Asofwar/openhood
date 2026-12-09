@@ -83,6 +83,18 @@ pub struct CameraNormalMaps {
     pub origins: Vec<[u32; 2]>,
 }
 
+/// The complete distant color atlas and the available authored lighting families.
+pub(in crate::lot_data) struct DistantWorldPaint {
+    /// Tile origins in Z-major order, with X changing fastest.
+    pub origins: Vec<[u32; 2]>,
+    pub colors: Vec<Vec<PreparedTexture>>,
+    pub light_maps: Option<CameraLightMaps>,
+    pub normal_maps: Option<CameraNormalMaps>,
+    /// Decoded RGBA payload across all successfully loaded families.
+    pub bytes: usize,
+    pub issues: Vec<String>,
+}
+
 /// One diffuse texture and coverage plane from a world's terrain paint.
 pub struct GroundLayer {
     /// Layer ordinal in the world texture table.
@@ -289,6 +301,128 @@ pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<Ca
     })
 }
 
+const ATLAS_SIDE: u32 = 8;
+const ATLAS_TILES: usize = (ATLAS_SIDE * ATLAS_SIDE) as usize;
+
+#[derive(Clone, Copy)]
+struct WorldTileFamily {
+    prefix: u32,
+    format: texture::Format,
+    levels: usize,
+}
+
+impl WorldTileFamily {
+    fn rgba_bytes(self, tiles: usize) -> usize {
+        tiles
+            * (0..self.levels)
+                .map(|level| 4 * ((CHUNK >> level) as usize).pow(2))
+                .sum::<usize>()
+    }
+}
+
+const DISTANT_COLOR: WorldTileFamily = WorldTileFamily {
+    prefix: 0x0002_0000,
+    format: texture::Format::Bc1,
+    levels: 4,
+};
+const DISTANT_LIGHT: WorldTileFamily = WorldTileFamily {
+    prefix: 0x0007_0000,
+    format: texture::Format::Bc3,
+    levels: 4,
+};
+const DISTANT_NORMAL: WorldTileFamily = WorldTileFamily {
+    prefix: 1,
+    format: texture::Format::Bc3,
+    levels: 9,
+};
+
+/// Reads the verified whole-world distant atlas from the installed world that owns the lot.
+pub(in crate::lot_data) fn distant_world_paint(
+    ground: &WorldGround,
+    budget: usize,
+) -> Result<DistantWorldPaint> {
+    let package =
+        Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
+    let table_bytes = super::resource(&package, key(world_ground::TEXTURES))?;
+    let (table, records) = world_ground::parse_chunk_table(&table_bytes)?;
+    let origins = full_atlas_origins(table.size, &records)?;
+    let load =
+        |family, remaining| read_world_tiles(&package, &origins, table.size, family, remaining);
+    let colors = load(DISTANT_COLOR, budget).context("complete world terrain color atlas")?;
+    let mut bytes = DISTANT_COLOR.rgba_bytes(origins.len());
+    let mut issues = Vec::new();
+
+    let light_maps = match world_light_radius(&table_bytes).and_then(|radius| {
+        load(DISTANT_LIGHT, budget - bytes).map(|colors| CameraLightMaps {
+            radius,
+            colors,
+            origins: origins.clone(),
+        })
+    }) {
+        Ok(maps) => {
+            bytes += DISTANT_LIGHT.rgba_bytes(origins.len());
+            Some(maps)
+        }
+        Err(error) => {
+            issues.push(format!("Distant world light maps: {error:#}"));
+            None
+        }
+    };
+    let normal_maps = match load(DISTANT_NORMAL, budget - bytes) {
+        Ok(colors) => {
+            bytes += DISTANT_NORMAL.rgba_bytes(origins.len());
+            Some(CameraNormalMaps {
+                colors,
+                origins: origins.clone(),
+            })
+        }
+        Err(error) => {
+            issues.push(format!("Distant world normal maps: {error:#}"));
+            None
+        }
+    };
+
+    Ok(DistantWorldPaint {
+        origins,
+        colors,
+        light_maps,
+        normal_maps,
+        bytes,
+        issues,
+    })
+}
+
+fn full_atlas_origins(
+    size: [u32; 2],
+    records: &[world_ground::PaintChunk<'_>],
+) -> Result<Vec<[u32; 2]>> {
+    ensure!(
+        size == [ATLAS_SIDE * CHUNK; 2] && records.len() == ATLAS_TILES,
+        "expected a complete 8 by 8 world terrain atlas"
+    );
+    let mut present = [false; ATLAS_TILES];
+    for record in records {
+        ensure!(
+            record.size == [CHUNK; 2]
+                && record
+                    .origin
+                    .iter()
+                    .all(|&coord| coord < ATLAS_SIDE * CHUNK && coord.is_multiple_of(CHUNK)),
+            "invalid distant world terrain tile at {:?}",
+            record.origin
+        );
+        let [x, z] = record.origin.map(|coord| coord / CHUNK);
+        ensure!(
+            !std::mem::replace(&mut present[(z * ATLAS_SIDE + x) as usize], true),
+            "duplicate distant world terrain tile at {:?}",
+            record.origin
+        );
+    }
+    Ok((0..ATLAS_SIDE)
+        .flat_map(|z| (0..ATLAS_SIDE).map(move |x| [x * CHUNK, z * CHUNK]))
+        .collect())
+}
+
 /// Reads the original distant color tiles with their authored mip chains.
 pub fn camera_composite(ground: &WorldGround, budget: usize) -> Result<CameraPaint> {
     let start = UVec2::from_array(ground.mask_origin);
@@ -361,6 +495,17 @@ pub fn camera_light_maps(
         Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
     let table = super::resource(&package, key(world_ground::TEXTURES))?;
     let size = world_ground::parse_layer_table(&table)?.size;
+    let radius = world_light_radius(&table)?;
+    let origins: Vec<_> = chunks.iter().map(|chunk| chunk.origin).collect();
+    let colors = read_world_tiles(&package, &origins, size, DISTANT_LIGHT, budget)?;
+    Ok(CameraLightMaps {
+        radius,
+        colors,
+        origins,
+    })
+}
+
+fn world_light_radius(table: &[u8]) -> Result<f32> {
     // The verified v11 WTXT header stores the light map height range at byte 0x12.
     let height_range = u32::from_le_bytes(
         table
@@ -372,14 +517,7 @@ pub fn camera_light_maps(
         height_range > 0,
         "invalid world terrain light map height range"
     );
-
-    let WorldMapTiles { colors, origins } =
-        read_bc3_world_tiles(&package, chunks, size, 0x0007_0000, 4, budget)?;
-    Ok(CameraLightMaps {
-        radius: height_range as f32 * 0.5,
-        colors,
-        origins,
-    })
+    Ok(height_range as f32 * 0.5)
 }
 
 /// Loads the installed normal map chains for the supplied composite chunks in source order.
@@ -399,52 +537,49 @@ pub fn camera_normal_maps(
         Package::open(&ground.world).with_context(|| format!("open {}", ground.world.display()))?;
     let table = super::resource(&package, key(world_ground::TEXTURES))?;
     let size = world_ground::parse_layer_table(&table)?.size;
-    let WorldMapTiles { colors, origins } =
-        read_bc3_world_tiles(&package, composites, size, 1, 9, budget)?;
+    let origins: Vec<_> = composites.iter().map(|chunk| chunk.origin).collect();
+    let colors = read_world_tiles(&package, &origins, size, DISTANT_NORMAL, budget)?;
     Ok(CameraNormalMaps { colors, origins })
 }
 
-struct WorldMapTiles {
-    colors: Vec<Vec<PreparedTexture>>,
-    origins: Vec<[u32; 2]>,
-}
-
-fn read_bc3_world_tiles(
+fn read_world_tiles(
     package: &Package,
-    chunks: &[CameraPaintChunk],
+    origins: &[[u32; 2]],
     size: [u32; 2],
-    instance_high: u32,
-    levels: usize,
+    family: WorldTileFamily,
     budget: usize,
-) -> Result<WorldMapTiles> {
+) -> Result<Vec<Vec<PreparedTexture>>> {
+    ensure!(
+        origins.len() <= ATLAS_TILES && family.rgba_bytes(origins.len()) <= budget,
+        "world terrain tile family exceeds the budget"
+    );
     let mut remaining = budget;
-    let mut origins = Vec::with_capacity(chunks.len());
-    let mut colors = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let origin = chunk.origin;
+    let mut colors = Vec::with_capacity(origins.len());
+    for (index, &origin) in origins.iter().enumerate() {
         ensure!(
             origin.into_iter().zip(size).all(|(coord, side)| {
                 coord.is_multiple_of(CHUNK)
                     && coord / CHUNK <= u32::from(u8::MAX)
                     && coord.checked_add(CHUNK).is_some_and(|end| end <= side)
-            }) && !origins.contains(&origin),
+            }) && !origins[..index].contains(&origin),
             "invalid or duplicate world terrain map chunk {origin:?}"
         );
         let [x, z] = origin.map(|coord| coord / CHUNK);
-        let key = world_tile_key(instance_high, x, z);
+        let key = world_tile_key(family.prefix, x, z);
         let bytes = super::resource(package, key)?;
         let image =
             texture::parse(&bytes).with_context(|| format!("read world terrain map {key}"))?;
         ensure!(
-            image.format() == texture::Format::Bc3
-                && image.mips().len() == levels
+            image.format() == family.format
+                && image.mips().len() == family.levels
                 && image.mips()[0].dimensions() == (CHUNK, CHUNK),
-            "expected a {CHUNK} × {CHUNK} BC3 world terrain map with {levels} authored mips ({key})"
+            "expected a {CHUNK} by {CHUNK} {:?} world terrain map with {} authored mips ({key})",
+            family.format,
+            family.levels
         );
         colors.push(prepare_world_tile(&bytes, key, &mut remaining)?);
-        origins.push(origin);
     }
-    Ok(WorldMapTiles { colors, origins })
+    Ok(colors)
 }
 
 fn prepare_world_tile(
@@ -918,6 +1053,107 @@ mod tests {
         assert_eq!(&rgba[..8], &[255, 127, 128, 128, 3, 200, 128, 128]);
         let second_row = CHUNK as usize * 4;
         assert_eq!(&rgba[second_row..second_row + 4], &[254, 64, 128, 128]);
+    }
+
+    #[test]
+    fn distant_world_origins_validate_complete_grid_and_ignore_table_order() -> Result<()> {
+        let mut records: Vec<_> = (0..64)
+            .rev()
+            .map(|index| world_ground::PaintChunk {
+                origin: [index % 8 * CHUNK, index / 8 * CHUNK],
+                size: [CHUNK; 2],
+                layers: &[0],
+            })
+            .collect();
+        let origins = full_atlas_origins([2048; 2], &records)?;
+        assert_eq!(origins.len(), 64);
+        assert_eq!(
+            &origins[..9],
+            &[
+                [0, 0],
+                [256, 0],
+                [512, 0],
+                [768, 0],
+                [1024, 0],
+                [1280, 0],
+                [1536, 0],
+                [1792, 0],
+                [0, 256],
+            ]
+        );
+        assert_eq!(origins[63], [1792, 1792]);
+        assert!(full_atlas_origins([1024; 2], &records).is_err());
+        assert!(full_atlas_origins([2048; 2], &records[1..]).is_err());
+        records[0].origin = records[1].origin;
+        assert!(full_atlas_origins([2048; 2], &records).is_err());
+        records[0].origin = [1792, 1792];
+        records[0].size = [CHUNK / 2, CHUNK];
+        assert!(full_atlas_origins([2048; 2], &records).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
+    fn installed_distant_world_paint_loads_all_authored_mips_in_source_grid_order() -> Result<()> {
+        let game = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?,
+        );
+        let path = game.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let package = Package::open(&path)?;
+        let descriptor = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: 0x6c11_001b_a64b_daf0,
+            },
+        )?;
+        let descriptor = lot::parse_description(&descriptor)?;
+        let ground = read(&package, &descriptor, &path)?;
+        let atlas = distant_world_paint(&ground, 66_934_016)?;
+        assert_eq!(atlas.bytes, 66_934_016);
+        assert!(atlas.issues.is_empty(), "{:?}", atlas.issues);
+        let lights = atlas.light_maps.context("missing installed light maps")?;
+        let normals = atlas.normal_maps.context("missing installed normal maps")?;
+        assert_eq!(lights.radius, 500.);
+        assert_eq!(lights.origins, atlas.origins);
+        assert_eq!(normals.origins, atlas.origins);
+        assert_eq!(atlas.origins.len(), 64);
+        for (chains, prefix, levels) in [
+            (&atlas.colors, 0x0002_0000, 4),
+            (&lights.colors, 0x0007_0000, 4),
+            (&normals.colors, 1, 9),
+        ] {
+            assert_eq!(chains.len(), 64);
+            for (index, (origin, chain)) in atlas.origins.iter().zip(chains).enumerate() {
+                assert_eq!(
+                    *origin,
+                    [index as u32 % 8 * CHUNK, index as u32 / 8 * CHUNK]
+                );
+                assert_eq!(chain.len(), levels);
+                for (level, mip) in chain.iter().enumerate() {
+                    let side = CHUNK >> level;
+                    assert_eq!(mip.size, [side; 2]);
+                    assert_eq!(mip.row_pitch, side * 4);
+                    assert_eq!(mip.layout, PixelLayout::Rgba8);
+                }
+                if [0, 28, 36, 63].contains(&index) {
+                    let key = world_tile_key(prefix, origin[0] / CHUNK, origin[1] / CHUNK);
+                    let source = super::super::resource(&package, key)?;
+                    let source = texture::parse(&source)?;
+                    for (level, mip) in chain.iter().enumerate() {
+                        assert_eq!(mip.data, source.to_rgba8(level)?);
+                    }
+                }
+            }
+        }
+        assert!(distant_world_paint(&ground, 22_282_239).is_err());
+        let color_only = distant_world_paint(&ground, 22_282_240)?;
+        assert_eq!(color_only.bytes, 22_282_240);
+        assert!(color_only.light_maps.is_none());
+        assert!(color_only.normal_maps.is_none());
+        assert_eq!(color_only.issues.len(), 2);
+        Ok(())
     }
 
     #[test]

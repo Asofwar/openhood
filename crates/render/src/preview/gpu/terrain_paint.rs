@@ -2,7 +2,8 @@ use anyhow::{ensure, Context, Result};
 use wgpu::{util::DeviceExt, *};
 
 use super::world_terrain::{
-    self, ColorArrayPlan, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+    self, ColorArrayPlan, GpuFarTerrainAtlas, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+    WorldTerrainPaint,
 };
 use super::{PixelLayout, PreparedTexture};
 
@@ -88,6 +89,56 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
             entry(10, texture(TextureViewDimension::D2Array)),
             entry(11, texture(TextureViewDimension::D2Array)),
         ],
+    })
+}
+
+pub(super) fn bind_far_tile(
+    device: &Device,
+    layout: &BindGroupLayout,
+    far_tile_parameters: &Buffer,
+    atlas: &GpuFarTerrainAtlas,
+    origin: [u32; 2],
+) -> Result<TerrainPaintGpu> {
+    let tile = atlas
+        .tiles
+        .get(&origin)
+        .with_context(|| format!("far terrain atlas has no tile at {origin:?}"))?;
+    let entry = |binding, resource| BindGroupEntry { binding, resource };
+    let colors = BindingResource::TextureView(&atlas.colors);
+    let sampler = BindingResource::Sampler(&atlas.sampler);
+    let binding = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Shared far terrain atlas tile"),
+        layout,
+        entries: &[
+            entry(0, colors.clone()),
+            entry(1, sampler.clone()),
+            entry(2, BindingResource::TextureView(&atlas.unused_local_mask)),
+            entry(3, sampler.clone()),
+            entry(4, far_tile_parameters.as_entire_binding()),
+            entry(5, colors.clone()),
+            entry(6, colors.clone()),
+            entry(7, tile.params.as_entire_binding()),
+            entry(8, sampler),
+            entry(9, colors),
+            entry(
+                10,
+                BindingResource::TextureView(atlas.light_maps.as_ref().unwrap_or(&atlas.colors)),
+            ),
+            entry(
+                11,
+                BindingResource::TextureView(atlas.normal_maps.as_ref().unwrap_or(&atlas.colors)),
+            ),
+        ],
+    });
+    Ok(TerrainPaintGpu {
+        binding,
+        world_only_binding: None,
+        world_context: true,
+        world: true,
+        light_maps: tile.light_map,
+        normal_maps: tile.normal_map,
+        lod: None,
+        bytes: 0,
     })
 }
 
@@ -263,15 +314,7 @@ pub(super) fn upload(
         min_filter: FilterMode::Linear,
         ..Default::default()
     });
-    let composite_sampler = device.create_sampler(&SamplerDescriptor {
-        label: Some("World terrain composite sampler"),
-        address_mode_u: AddressMode::ClampToEdge,
-        address_mode_v: AddressMode::ClampToEdge,
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        mipmap_filter: MipmapFilterMode::Nearest,
-        ..Default::default()
-    });
+    let composite_sampler = world_terrain::composite_sampler(device);
     let parameters = [
         4. / plan.mask_size[0] as f32,
         4. / plan.mask_size[1] as f32,

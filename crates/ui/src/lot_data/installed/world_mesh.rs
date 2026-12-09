@@ -1,6 +1,6 @@
 //! Authored exterior terrain geometry around an installed lot.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Vec2, Vec3};
@@ -29,6 +29,12 @@ pub(in crate::lot_data) struct WorldMeshChunk {
     pub dense: Option<PreparedMesh>,
 }
 
+/// One authored sparse terrain mesh in the selected lot frame.
+pub(in crate::lot_data) struct DistantMeshChunk {
+    pub origin: [u32; 2],
+    pub mesh: PreparedMesh,
+}
+
 #[derive(Clone, Copy)]
 struct LotFrame {
     origin: Vec2,
@@ -46,17 +52,7 @@ pub(in crate::lot_data) fn load(
 ) -> Result<Vec<WorldMeshChunk>> {
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
     let (world_size, height_scale) = height_parameters(&package)?;
-    let frame = LotFrame {
-        origin: Vec2::from_array(ground.lot_origin),
-        axes: ground.lot_axes.map(Vec2::from_array),
-        origin_y,
-    };
-    ensure!(
-        frame.origin.is_finite()
-            && frame.axes.iter().all(|axis| axis.is_finite())
-            && origin_y.is_finite(),
-        "invalid world terrain lot frame"
-    );
+    let frame = lot_frame(ground, origin_y)?;
 
     let [x, z] = ground.mask_origin;
     let [width, depth] = ground.mask_size;
@@ -87,6 +83,65 @@ pub(in crate::lot_data) fn load(
         });
     }
     Ok(chunks)
+}
+
+/// Reads native sparse geometry for the requested world tiles in the supplied order.
+pub(in crate::lot_data) fn load_distant(
+    world: &Path,
+    ground: &WorldGround,
+    origin_y: f32,
+    origins: &[[u32; 2]],
+) -> Result<Vec<DistantMeshChunk>> {
+    if origins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let (world_size, height_scale) = height_parameters(&package)?;
+    let frame = lot_frame(ground, origin_y)?;
+    validate_distant_origins(world_size, origins)?;
+    origins
+        .iter()
+        .map(|&origin| {
+            let mesh = read_mesh(&package, origin, true, height_scale, frame)?;
+            Ok(DistantMeshChunk { origin, mesh })
+        })
+        .collect()
+}
+
+fn lot_frame(ground: &WorldGround, origin_y: f32) -> Result<LotFrame> {
+    let frame = LotFrame {
+        origin: Vec2::from_array(ground.lot_origin),
+        axes: ground.lot_axes.map(Vec2::from_array),
+        origin_y,
+    };
+    ensure!(
+        frame.origin.is_finite()
+            && frame.axes.iter().all(|axis| axis.is_finite())
+            && origin_y.is_finite(),
+        "invalid world terrain lot frame"
+    );
+    Ok(frame)
+}
+
+fn validate_distant_origins(world_size: [u32; 2], origins: &[[u32; 2]]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for &origin in origins {
+        ensure!(
+            origin
+                .into_iter()
+                .zip(world_size)
+                .all(|(coordinate, size)| {
+                    coordinate.is_multiple_of(CHUNK_METRES)
+                        && u8::try_from(coordinate / CHUNK_METRES).is_ok()
+                        && coordinate
+                            .checked_add(CHUNK_METRES)
+                            .is_some_and(|end| end <= size)
+                })
+                && seen.insert(origin),
+            "invalid distant world terrain chunk origin {origin:?}"
+        );
+    }
+    Ok(())
 }
 
 fn validate_origins(start: [u32; 2], end: [u32; 2], origins: &[[u32; 2]]) -> Result<()> {
@@ -267,6 +322,73 @@ mod tests {
         assert!(validate_origins(start, end, &[[0, 0], [256, 0], [256, 0], [256, 256]]).is_err());
         assert!(validate_origins(start, end, &[[0, 0], [256, 0], [0, 257], [256, 256]]).is_err());
         assert!(validate_origins(start, end, &[[0, 0], [256, 0]]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn distant_origins_allow_subsets_and_reject_invalid_tiles() -> Result<()> {
+        let world_size = [2048, 1024];
+        validate_distant_origins(world_size, &[[1792, 768], [0, 0], [768, 512]])?;
+        validate_distant_origins(world_size, &[])?;
+        assert!(validate_distant_origins(world_size, &[[0, 0], [0, 0]]).is_err());
+        assert!(validate_distant_origins(world_size, &[[0, 1]]).is_err());
+        assert!(validate_distant_origins(world_size, &[[2048, 0]]).is_err());
+        assert!(validate_distant_origins(world_size, &[[0, 1024]]).is_err());
+        assert!(validate_distant_origins([u32::MAX, 1024], &[[65_536, 0]]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
+    fn installed_distant_meshes_preserve_all_stock_sparse_tiles() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let world =
+            PathBuf::from(root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let package = Package::open(&world)?;
+        let descriptor = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: 0x6c11_001b_a64b_daf0,
+            },
+        )?;
+        let lot = lot::parse_description(&descriptor)?;
+        let ground = super::super::world_ground::read(&package, &lot, &world)?;
+        let [width, depth] = height_parameters(&package)?.0;
+        let mut origins: Vec<_> = (0..depth)
+            .step_by(CHUNK_METRES as usize)
+            .flat_map(|z| {
+                (0..width)
+                    .step_by(CHUNK_METRES as usize)
+                    .map(move |x| [x, z])
+            })
+            .collect();
+        origins.reverse();
+        let chunks = load_distant(&world, &ground, lot.origin[1], &origins)?;
+        assert_eq!(chunks.len(), 64);
+        assert!(chunks.iter().map(|chunk| chunk.origin).eq(origins));
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.mesh.vertices.len())
+                .sum::<usize>(),
+            24_264
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.mesh.triangles.len())
+                .sum::<usize>(),
+            133_206
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.mesh.buffer_bytes())
+                .sum::<usize>(),
+            2_374_920
+        );
         Ok(())
     }
 

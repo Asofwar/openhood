@@ -7,7 +7,8 @@ use oh_render::{
         InstanceBatch, InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
         SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+        WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -1247,6 +1248,47 @@ fn far_world_light_map_alpha_attenuates_direct_light_with_vertex_distance() -> a
     let transition = render_center((9.5_f32.powi(2) - 32.0).sqrt(), overhead)?;
     // The pixel is 8.5 m from the eye, but all four vertices are farther than 10 m.
     let vertex_gate = render_center(8.5, overhead)?;
+
+    let atlas = preview.upload_world_far_atlas(
+        (&device, &queue),
+        &WorldFarTerrainSource {
+            origin: world.origin,
+            axes: world.axes,
+            origins: &[[0, 0]],
+            colors: world.colors,
+            light_maps: Some(lights),
+            normal_maps: None,
+        },
+        2 * 1024 * 1024,
+    )?;
+    let mut distant = preview.upload(&device, &terrain, &fallback, &[Some(0)])?;
+    preview.bind_world_far_tile(&device, &mut distant, &atlas, [0, 0])?;
+    let distant_scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &distant,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let camera = CameraView::look_at([4., 2., 4.], [4., 0., 4.], 1., [0.1, 100.])?;
+    renderer.draw(
+        (&device, &queue),
+        &preview,
+        &target,
+        &camera,
+        &distant_scene,
+        SceneLight {
+            toward_light: overhead,
+            shadows: true,
+            timestamps: false,
+        },
+    )?;
+    let distant_pixels = support::read_texture(&device, &queue, target.color.texture())?;
+    assert_eq!(
+        distant_pixels[48 * 97 + 48],
+        close,
+        "a distant tile keeps baked visibility without a terrain shadow projection"
+    );
 
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("far world light map GPU validation: {error}");

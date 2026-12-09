@@ -22,7 +22,8 @@ pub use scene::{
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::TerrainPaintLayer;
 pub use world_terrain::{
-    WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+    GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+    WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -455,6 +456,7 @@ pub struct PreviewRenderer {
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
     world_only_parameters: Buffer,
+    far_tile_parameters: Buffer,
     sampler: Sampler,
     bloom_sampler: Sampler,
     no_bloom: Buffer,
@@ -650,6 +652,11 @@ impl PreviewRenderer {
             world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("World-only terrain paint parameters"),
                 contents: bytemuck::bytes_of(&[0.0f32; 4]),
+                usage: BufferUsages::UNIFORM,
+            }),
+            far_tile_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Direct far terrain tile mode"),
+                contents: bytemuck::bytes_of(&[0.0f32, 0., 0., 1.]),
                 usage: BufferUsages::UNIFORM,
             }),
             sampler,
@@ -897,6 +904,36 @@ impl PreviewRenderer {
             })
             .collect();
         mesh.fullbright = Some(FullBrightMesh { colors, parts });
+        Ok(())
+    }
+
+    /// Uploads shared distant world tile arrays and validates their complete GPU payload budget.
+    pub fn upload_world_far_atlas(
+        &self,
+        gpu: (&Device, &Queue),
+        source: &WorldFarTerrainSource<'_>,
+        budget: usize,
+    ) -> Result<GpuFarTerrainAtlas> {
+        world_terrain::upload_far_atlas(gpu, source, budget)
+    }
+
+    /// Binds one authored chunk from the distant atlas to a mesh with chunk-local UVs.
+    /// The mesh participates in color and probe depth without becoming a shadow caster.
+    pub fn bind_world_far_tile(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        atlas: &GpuFarTerrainAtlas,
+        origin: [u32; 2],
+    ) -> Result<()> {
+        mesh.terrain_paint = Some(terrain_paint::bind_far_tile(
+            device,
+            &self.terrain_paint_layout,
+            &self.far_tile_parameters,
+            atlas,
+            origin,
+        )?);
+        mesh.mark_as_terrain();
         Ok(())
     }
 
