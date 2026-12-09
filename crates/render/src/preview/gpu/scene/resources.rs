@@ -3,6 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
+use super::sky::SkyPass;
 use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
 use crate::preview::gpu::cube_texture_view;
 use wgpu::*;
@@ -54,6 +55,7 @@ pub(super) struct Resources {
     lighting_bindings: LightingBindings,
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
     diffuse_lighting: Mutex<Option<DiffuseLighting>>,
+    sky: OnceLock<SkyPass>,
 }
 
 struct DiffuseLighting {
@@ -180,7 +182,12 @@ impl Resources {
             lighting_bindings,
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
             diffuse_lighting: Mutex::new(None),
+            sky: OnceLock::new(),
         }
+    }
+
+    pub fn sky(&self, device: &Device) -> &SkyPass {
+        self.sky.get_or_init(|| SkyPass::new(device))
     }
 
     pub(super) fn lighting_for_scene<'a>(
@@ -406,7 +413,7 @@ fn shadow_view(device: &Device, layout: &BindGroupLayout, layer: TextureView) ->
     }
 }
 
-fn uniform(device: &Device, label: &str, size: u64) -> Buffer {
+pub(super) fn uniform(device: &Device, label: &str, size: u64) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some(label),
         size,

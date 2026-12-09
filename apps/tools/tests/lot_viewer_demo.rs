@@ -365,6 +365,20 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .all(|layer| layer.coverage_size == Some([81, 121])));
     let camera = lot.start.view(target.size)?;
     println!("clear-noon terrain fog: {:?}", camera.terrain_fog());
+    let sky = camera.sky_gradient().expect("installed clear-noon sky");
+    assert_eq!(
+        sky.colors(),
+        [
+            [100, 120, 185],
+            [100, 120, 185],
+            [70, 75, 180],
+            [90, 95, 235]
+        ]
+        .map(|rgb| rgb.map(|channel| channel as f32 / 255.))
+    );
+    let [sky_x, sky_y, sky_z] = sky.toward_sun();
+    assert!((sky_y - 0.939_692_6).abs() < 1e-5);
+    assert!((sky_z * x - sky_x * z).abs() < 1e-5);
     let options = LotFrameOptions {
         view: BuildingView::Exterior,
         roofs: RoofVisibility::ExteriorOnly,
@@ -456,6 +470,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
                 && !issue.starts_with("DefaultSpecProbe: ")
                 && !issue.starts_with("CASDiffuseProbe: ")
                 && !issue.starts_with("Clear-noon exterior diffuse probe: ")
+                && !issue.starts_with("Clear-noon sky: ")
                 && !issue.starts_with("Exterior probe filter: ")
                 && !issue.starts_with("Exterior reflection probe: ")
                 && !issue.contains("FlatMirror reflection probe is unavailable")

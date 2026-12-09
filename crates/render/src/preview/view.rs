@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
@@ -120,6 +120,41 @@ impl TerrainFog {
     }
 }
 
+/// Authored directional colors for the clear sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyGradient {
+    colors: [[f32; 3]; 4],
+    toward_sun: [f32; 3],
+}
+
+impl SkyGradient {
+    /// Creates a gradient in horizon dark, horizon light, sky dark, sky light order.
+    pub fn new(colors: [[f32; 3]; 4], toward_sun: [f32; 3]) -> Result<Self> {
+        ensure!(
+            colors
+                .iter()
+                .flatten()
+                .all(|value| (0.0..=1.0).contains(value)),
+            "invalid sky gradient color"
+        );
+        let toward_sun = Vec3::from_array(toward_sun)
+            .try_normalize()
+            .context("invalid sun direction for the sky gradient")?
+            .to_array();
+        Ok(Self { colors, toward_sun })
+    }
+
+    /// Returns the four normalized source RGB values in gradient order.
+    pub fn colors(self) -> [[f32; 3]; 4] {
+        self.colors
+    }
+
+    /// Returns the direction used to blend the dark and light colors.
+    pub fn toward_sun(self) -> [f32; 3] {
+        self.toward_sun
+    }
+}
+
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
@@ -131,6 +166,7 @@ pub struct CameraView {
     pub(super) depths: [f32; 2],
     frustum: Option<ViewFrustum>,
     terrain_fog: Option<TerrainFog>,
+    sky_gradient: Option<SkyGradient>,
 }
 
 impl CameraView {
@@ -251,6 +287,7 @@ impl CameraView {
             depths,
             frustum: ViewFrustum::from_projection(matrix),
             terrain_fog: None,
+            sky_gradient: None,
         }
     }
 
@@ -263,6 +300,17 @@ impl CameraView {
     /// Returns the fog settings carried by this camera.
     pub fn terrain_fog(&self) -> Option<TerrainFog> {
         self.terrain_fog
+    }
+
+    /// Enables the authored sky background for this camera.
+    pub fn with_sky_gradient(mut self, gradient: SkyGradient) -> Self {
+        self.sky_gradient = Some(gradient);
+        self
+    }
+
+    /// Returns the sky gradient carried by this camera.
+    pub fn sky_gradient(&self) -> Option<SkyGradient> {
+        self.sky_gradient
     }
 
     /// Returns the position used to measure distance and select detail.

@@ -15,6 +15,7 @@ mod diffuse_probe;
 mod probe;
 mod probe_mips;
 mod resources;
+mod sky;
 mod timing;
 pub use probe::SceneProbe;
 use resources::{LightParameters, MaterialPipelines, Resources, TerrainShadowView};
@@ -398,6 +399,11 @@ impl SceneRenderer {
         let lighting =
             self.resources
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
+        let sky = camera.sky_gradient().map(|gradient| {
+            let sky = self.resources.sky(device);
+            sky.write(queue, camera, gradient);
+            sky
+        });
         {
             let mut pass = color_pass(
                 &mut encoder,
@@ -414,6 +420,9 @@ impl SceneRenderer {
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
             );
+            if let Some(sky) = sky {
+                sky.draw(&mut pass);
+            }
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, lighting.as_ref(), &[]);
             draw_batches(

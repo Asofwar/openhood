@@ -4,10 +4,15 @@ use anyhow::{ensure, Context, Result};
 
 /// Computes the lot-local sun direction at 12:00 with no seasonal time offsets.
 pub(in crate::lot_data) fn clear_noon(root: &Path, heading: f32) -> Result<[f32; 3]> {
+    read_noon_direction(root, heading, SunDirection::Surface)
+}
+
+fn read_noon_direction(root: &Path, heading: f32, direction: SunDirection) -> Result<[f32; 3]> {
     let path = root.join("GameData/Shared/NonPackaged/Ini/SkyCommon.ini");
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    clear_noon_direction(&source, heading).with_context(|| format!("parse {}", path.display()))
+    clear_noon_direction(&source, heading, direction)
+        .with_context(|| format!("parse {}", path.display()))
 }
 
 /// Reads the clear-noon fog track and direction-independent horizon color.
@@ -22,6 +27,21 @@ pub(in crate::lot_data) fn clear_noon_fog(root: &Path) -> Result<([f32; 3], [f32
     let fog = noon_fog_values(&read("Sky_ClearLight.ini")?).context("parse Sky_ClearLight.ini")?;
     let horizon = noon_horizon(&read("Sky_ClearSky.ini")?).context("parse Sky_ClearSky.ini")?;
     Ok((fog, horizon))
+}
+
+/// Reads normalized RGB in horizon dark, horizon light, sky dark, sky light order,
+/// followed by the lot-local sun vector used by the sky shader.
+/// Call after checking the active world for embedded INI overrides.
+pub(in crate::lot_data) fn clear_noon_sky(
+    root: &Path,
+    heading: f32,
+) -> Result<([[f32; 3]; 4], [f32; 3])> {
+    let path = root.join("GameData/Shared/NonPackaged/Ini/Sky_ClearSky.ini");
+    let source =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let colors = noon_sky(&source).with_context(|| format!("parse {}", path.display()))?;
+    let direction = read_noon_direction(root, heading, SunDirection::Sky)?;
+    Ok((colors, direction))
 }
 
 /// Reads the normalized RGB water color from the installed clear-noon sea track.
@@ -65,7 +85,20 @@ fn noon_probe_dome(source: &str) -> Result<[[f32; 3]; 2]> {
 }
 
 fn noon_water_color(source: &str) -> Result<[f32; 3]> {
-    let color = noon_track::<u8>(source, "WaterColor", ["red", "green", "blue"], |_| true)?;
+    noon_rgb(source, "WaterColor")
+}
+
+fn noon_sky(source: &str) -> Result<[[f32; 3]; 4]> {
+    Ok([
+        noon_rgb(source, "HorizonDark")?,
+        noon_rgb(source, "HorizonLight")?,
+        noon_rgb(source, "SkyDark")?,
+        noon_rgb(source, "SkyLight")?,
+    ])
+}
+
+fn noon_rgb(source: &str, prefix: &str) -> Result<[f32; 3]> {
+    let color = noon_track::<u8>(source, prefix, ["red", "green", "blue"], |_| true)?;
     Ok(color.map(|byte| f32::from(byte) / 255.))
 }
 
@@ -179,7 +212,12 @@ fn noon_track<T: Copy + FromStr + PartialEq>(
     Ok(after)
 }
 
-fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
+enum SunDirection {
+    Surface,
+    Sky,
+}
+
+fn clear_noon_direction(source: &str, heading: f32, direction: SunDirection) -> Result<[f32; 3]> {
     const NOON: f64 = 12.0;
     ensure!(heading.is_finite(), "invalid lot heading");
 
@@ -251,7 +289,11 @@ fn clear_noon_direction(source: &str, heading: f32) -> Result<[f32; 3]> {
     let (orbit_sin, orbit_cos) = orbit.to_radians().sin_cos();
     let (offset_sin, offset_cos) = offset.to_radians().sin_cos();
     let world_x = orbit_cos * offset_cos;
-    let world_y = (orbit_sin * offset_cos * skew).max(minimum);
+    let orbit_y = orbit_sin * offset_cos;
+    let world_y = match direction {
+        SunDirection::Surface => (orbit_y * skew).max(minimum),
+        SunDirection::Sky => orbit_y,
+    };
     let world_z = offset_sin;
     let length = world_x.hypot(world_y).hypot(world_z);
     ensure!(length > 1e-12, "invalid noon light direction");
@@ -292,6 +334,29 @@ mod tests {
             [12u8, 34, 142].map(|channel| f32::from(channel) / 255.)
         );
         assert!(noon_water_color(&source.replacen("blue = 142", "blue = 141", 1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_four_directional_noon_sky_colors_in_order() -> Result<()> {
+        let mut source = String::new();
+        for (prefix, time, red) in [
+            ("SkyDark1", 9, 73),
+            ("SkyDark2", 16, 73),
+            ("SkyLight1", 12, 213),
+            ("HorizonDark1", 12, 30),
+            ("HorizonLight1", 12, 146),
+        ] {
+            source.push_str(&format!(
+                "[{prefix}]\ntimeOfDay = {time}\nred = {red}\ngreen = 12\nblue = 255\n"
+            ));
+        }
+        assert_eq!(
+            noon_sky(&source)?,
+            [30., 146., 73., 213.].map(|red| [red / 255., 12. / 255., 1.])
+        );
+        assert!(noon_sky(&source.replacen("red = 73", "red = 74", 1)).is_err());
+        assert!(noon_sky(&source.replace("red = 213", "red = 256")).is_err());
         Ok(())
     }
 
@@ -372,7 +437,8 @@ SunsetTime = 14
 
     #[test]
     fn rotates_noon_light_into_lot_space() {
-        let light = clear_noon_direction(SKY, std::f32::consts::FRAC_PI_2).unwrap();
+        let heading = std::f32::consts::FRAC_PI_2;
+        let light = clear_noon_direction(SKY, heading, SunDirection::Surface).unwrap();
         let expected = [-0.755_928_93, 0.654_653_67, 0.0];
         for (actual, expected) in light.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 1e-6, "{light:?}");
@@ -380,9 +446,22 @@ SunsetTime = 14
     }
 
     #[test]
+    fn sky_sun_direction_uses_the_unadjusted_orbit() -> Result<()> {
+        let heading = std::f32::consts::FRAC_PI_2;
+        let sky = clear_noon_direction(SKY, heading, SunDirection::Sky)?;
+        let surface = clear_noon_direction(SKY, heading, SunDirection::Surface)?;
+        let expected = [-0.5, 3.0_f32.sqrt() / 2., 0.];
+        assert!((sky[1] - surface[1]).abs() > 0.2);
+        for (actual, expected) in sky.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{sky:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn clamps_the_light_above_the_configured_horizon() {
         let sky = SKY.replace("HorizonLightMinimum = 0.2", "HorizonLightMinimum = 0.75");
-        let light = clear_noon_direction(&sky, 0.0).unwrap();
+        let light = clear_noon_direction(&sky, 0.0, SunDirection::Surface).unwrap();
         let expected = [0.0, 0.832_050_3, 0.554_700_2];
         for (actual, expected) in light.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 1e-6, "{light:?}");
@@ -414,9 +493,9 @@ SunsetTime = 14
                 "movement step",
             ),
         ] {
-            let error = clear_noon_direction(&sky, 0.0).unwrap_err();
+            let error = clear_noon_direction(&sky, 0.0, SunDirection::Surface).unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
-        assert!(clear_noon_direction(SKY, f32::NAN).is_err());
+        assert!(clear_noon_direction(SKY, f32::NAN, SunDirection::Surface).is_err());
     }
 }

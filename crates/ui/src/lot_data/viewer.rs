@@ -12,9 +12,9 @@ use oh_render::{
     preview::{
         wgpu, CameraView, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
-        StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame,
-        ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-        WorldTerrainPaint,
+        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
+        TerrainShadowFrame, ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps,
+        WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -94,6 +94,7 @@ pub struct LotCamera {
     focus_distance: f32,
     projection: LotProjection,
     clear_noon_fog: Option<ClearNoonFog>,
+    clear_noon_sky: Option<SkyGradient>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +147,7 @@ impl LotCamera {
             },
             projection: LotProjection::Preview,
             clear_noon_fog: None,
+            clear_noon_sky: None,
         }
     }
 
@@ -184,7 +186,7 @@ impl LotCamera {
         match self.projection {
             LotProjection::Preview => CameraView::look_at(eye, target, aspect, preview_depths),
             LotProjection::Installed(profile) => {
-                let view = CameraView::look_at_with_horizontal_fov(
+                let mut view = CameraView::look_at_with_horizontal_fov(
                     eye,
                     target,
                     aspect,
@@ -193,11 +195,13 @@ impl LotCamera {
                     }),
                     45_f32.to_radians(),
                 )?;
-                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
-                    Ok(view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?))
-                } else {
-                    Ok(view)
+                if let Some(sky) = self.clear_noon_sky {
+                    view = view.with_sky_gradient(sky);
                 }
+                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
+                    view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
+                }
+                Ok(view)
             }
         }
     }
@@ -1001,6 +1005,16 @@ impl OpenLot {
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_sky = match installed::daylight::clear_noon_sky(&root, self.probe_yaw)
+            .and_then(|(colors, toward_sun)| SkyGradient::new(colors, toward_sun))
+        {
+            Ok(sky) => Some(sky),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon sky: {error:#}"));
+                None
+            }
+        };
         if let Some(probe) = self
             .exterior_probe
             .as_mut()

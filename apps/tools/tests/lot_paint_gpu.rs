@@ -1,12 +1,13 @@
 mod support;
 
+use glam::Vec3;
 use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
         PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-        SceneInstances, SceneLight, SceneProbe, SceneRenderer, StaticBatch, TerrainFog,
-        TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps,
-        WorldTerrainNormalMaps, WorldTerrainPaint,
+        SceneInstances, SceneLight, SceneProbe, SceneRenderer, SkyGradient, StaticBatch,
+        TerrainFog, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
+        WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -18,6 +19,94 @@ fn solid_texture(side: u32, rgba: [u8; 4]) -> PreparedTexture {
         layout: PixelLayout::Rgba8,
         data: rgba.repeat((side * side) as usize),
     }
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn sky_gradient_matches_view_rays_without_gamma_transfer() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+
+    let [width, height] = [81, 51];
+    let aspect = width as f32 / height as f32;
+    let target = RenderTarget::new(&device, [width, height]);
+    let eye = Vec3::new(3., 2., -5.);
+    let look_at = Vec3::new(3.6, 2.16, -4.);
+    let camera = || CameraView::look_at(eye.to_array(), look_at.to_array(), aspect, [0.1, 100.]);
+    let light = SceneLight {
+        toward_light: [0., 1., 0.],
+        shadows: false,
+        timestamps: false,
+    };
+    let render = |view: &CameraView| {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            view,
+            &SceneBatches::default(),
+            light,
+        )?;
+        support::read_texture(&device, &queue, target.color.texture())
+    };
+    let default_pixels = render(&camera()?)?;
+    assert!(default_pixels
+        .iter()
+        .all(|&pixel| pixel == [23, 28, 36, 255]));
+
+    let colors = [
+        [0.08, 0.20, 0.36],
+        [0.86, 0.30, 0.13],
+        [0.17, 0.26, 0.72],
+        [0.69, 0.81, 0.24],
+    ];
+    let sky_sun = Vec3::new(0.66, 0.37, -0.32).normalize();
+    let view = camera()?.with_sky_gradient(SkyGradient::new(colors, sky_sun.to_array())?);
+    let pixels = render(&view)?;
+    let [horizon_dark, horizon_light, zenith_dark, zenith_light] = colors.map(Vec3::from_array);
+    let forward = (look_at - eye).normalize();
+    let right = forward.cross(Vec3::Y).normalize();
+    let up = right.cross(forward);
+    let tan_half_vertical_fov = 22.5_f32.to_radians().tan();
+
+    // Both sides of the view at saturated zenith, intermediate altitude, and below the horizon.
+    for [x, y] in [[13, 3], [65, 8], [16, 17], [67, 21], [19, 42], [59, 43]] {
+        let ndc_x = 2. * (x as f32 + 0.5) / width as f32 - 1.;
+        let ndc_y = 1. - 2. * (y as f32 + 0.5) / height as f32;
+        let ray =
+            (forward + tan_half_vertical_fov * (ndc_x * aspect * right + ndc_y * up)).normalize();
+        let sunlight = ((1. + ray.dot(sky_sun)) * 0.5).clamp(0., 1.);
+        let altitude = (3. * ray.y).clamp(0., 1.);
+        let horizon = horizon_dark.lerp(horizon_light, sunlight);
+        let zenith = zenith_dark.lerp(zenith_light, sunlight);
+        let expected = horizon.lerp(zenith, altitude).to_array();
+        let [r, g, b] = expected.map(|value| (value * 255.).round() as u8);
+        let expected = [r, g, b, 255];
+        let actual = pixels[(y * width + x) as usize];
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "sky pixel at ({x}, {y}): expected {expected:?}, got {actual:?}"
+        );
+    }
+    assert_eq!(render(&camera()?)?, default_pixels);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("sky gradient GPU validation: {error}");
+    }
+    Ok(())
 }
 
 #[test]
