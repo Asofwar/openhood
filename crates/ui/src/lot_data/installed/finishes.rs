@@ -34,11 +34,19 @@ pub(super) fn floor_pattern_data(package: &Package, lot: Tgi) -> Result<Cow<'_, 
     resource(package, key(lot, FLOOR_PATTERNS))
 }
 
-/// Geometry that differs from the ordinary full four-corner flat floor.
+pub(super) fn floor_finish_palette(
+    package: &Package,
+    lot: Tgi,
+) -> Result<BTreeMap<u16, lot::FinishPaletteEntry<4>>> {
+    let bytes = resource(package, key(lot, FLOOR_PALETTE))?;
+    Ok(lot::parse_floor_finish_palette(&bytes)?)
+}
+
+/// Floor geometry with per-cell heights or individual sectors.
 #[derive(Default)]
 pub(in crate::lot_data) struct GroundFloorGeometry {
     pub omitted: usize,
-    pub sloped: BTreeMap<u32, [f32; 4]>,
+    pub elevations: BTreeMap<u32, [f32; 4]>,
     pub centers: BTreeMap<u32, f32>,
     /// Covered triangles in source order: north, east, south, west.
     pub mixed: BTreeMap<u32, [bool; 4]>,
@@ -55,8 +63,7 @@ pub(super) fn add_ground_floors(
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
     let flag_data = resource(package, key(lot, FLOOR_FLAGS))?;
     let flags = lot::parse_floor_flags(&flag_data)?;
-    let palette_data = resource(package, key(lot, FLOOR_PALETTE))?;
-    let palette = lot::parse_floor_finish_palette(&palette_data)?;
+    let palette = floor_finish_palette(package, lot)?;
     ensure!(
         patterns.size == heights.size
             && flags.size == spec.size
@@ -102,7 +109,7 @@ pub(super) fn add_ground_floors(
             let id = u32::try_from(spec.floors.len())?;
             let corners = [nw, sw, se, ne];
             if corners != [elevation; 4] {
-                geometry.sloped.insert(id, corners);
+                geometry.elevations.insert(id, corners);
             }
             if mixed {
                 geometry.mixed.insert(id, pieces.map(|index| index != 0));
@@ -207,8 +214,7 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
         })
         .collect();
 
-    let floor_palette =
-        lot::parse_floor_finish_palette(&resource(package, key(lot, FLOOR_PALETTE))?)?;
+    let floor_palette = floor_finish_palette(package, lot)?;
     let pattern_data = floor_pattern_data(package, lot)?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
     let floor_program = |id| {

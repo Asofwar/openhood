@@ -176,7 +176,14 @@ pub(super) fn read_lot_with_ground_context(
                 None
             }
         };
-    match read_elevated_floors(&package, key, &heights, &mut spec) {
+    let mut elevated_floor_heights = BTreeMap::new();
+    match read_elevated_floors(
+        &package,
+        key,
+        &heights,
+        &mut spec,
+        &mut elevated_floor_heights,
+    ) {
         Ok(skipped) if skipped > 0 => issues.push(format!(
             "Skipped {skipped} elevated floor cells with partial coverage or nonplanar heights"
         )),
@@ -201,7 +208,7 @@ pub(super) fn read_lot_with_ground_context(
         Ok(_) => {}
         Err(error) => issues.push(format!("World lot walls: {error:#}")),
     }
-    let ground_floors = match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
+    let mut ground_floors = match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
         Ok(geometry) => {
             if geometry.omitted > 0 {
                 issues.push(format!(
@@ -216,6 +223,7 @@ pub(super) fn read_lot_with_ground_context(
             finishes::GroundFloorGeometry::default()
         }
     };
+    ground_floors.elevations.append(&mut elevated_floor_heights);
     let finishes = match finishes::inspect(&package, key, &spec) {
         Ok(bindings) => {
             issues.push(format!(
@@ -336,7 +344,7 @@ pub(super) fn apply_surface_finishes(
         {
             floor.material = *material;
         }
-        let elevations = ground_floors.sloped.get(&floor.id).copied();
+        let elevations = ground_floors.elevations.get(&floor.id).copied();
         let sectors = ground_floors.mixed.get(&floor.id).map(|mask| {
             let ids = bindings
                 .floor_faces
@@ -483,6 +491,7 @@ fn read_elevated_floors(
     key: Tgi,
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
+    floor_heights: &mut BTreeMap<u32, [f32; 4]>,
 ) -> Result<usize> {
     let raw = resource(
         package,
@@ -502,6 +511,7 @@ fn read_elevated_floors(
         .as_deref()
         .and_then(|data| lot::parse_floor_patterns(data).ok())
         .filter(|patterns| patterns.size == heights.size && patterns.levels == heights.levels);
+    let palette = finishes::floor_finish_palette(package, key).ok();
     let mut skipped = 0;
     for level in 1..flags.levels {
         let mut elevation = None;
@@ -515,21 +525,27 @@ fn read_elevated_floors(
                     .sample(level, x, z)
                     .context("missing floor elevation")?;
                 let other_corners = [[x + 1, z], [x, z + 1], [x + 1, z + 1]];
-                if flag != u8::MAX
-                    || elevation.is_some_and(|height| height != y)
-                    || !other_corners
-                        .into_iter()
-                        .all(|[x, z]| heights.sample(level, x, z) == Some(y))
-                {
+                let alternate_height = elevation.is_some_and(|height| height != y);
+                let pattern = patterns.as_ref().and_then(|grid| grid.sample(level, x, z));
+                let flat = other_corners
+                    .into_iter()
+                    .all(|[x, z]| heights.sample(level, x, z) == Some(y));
+                let authored = matches!(pattern, Some(ids) if ids == [ids[0]; 4]
+                    && palette.as_ref().is_some_and(|items| items.contains_key(&ids[0])));
+                if flag != u8::MAX || !flat || (alternate_height && !authored) {
                     skipped += 1;
                     continue;
                 }
-                elevation = Some(y);
-                if patterns.as_ref().and_then(|grid| grid.sample(level, x, z)) == Some([0; 4]) {
+                elevation.get_or_insert(y);
+                if pattern == Some([0; 4]) {
                     continue;
                 }
+                let id = u32::try_from(spec.floors.len())?;
+                if alternate_height {
+                    floor_heights.insert(id, [y; 4]);
+                }
                 spec.floors.push(FloorSpec {
-                    id: u32::try_from(spec.floors.len())?,
+                    id,
                     level,
                     bounds: GridRect {
                         min: [x, z],
@@ -793,6 +809,111 @@ fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.levels.truncate(1);
+        spec.floors.clear();
+
+        fn words<const N: usize>(values: [u32; N]) -> impl Iterator<Item = u8> {
+            values.into_iter().flat_map(u32::to_le_bytes)
+        }
+        let mut heights: Vec<_> = words([1, 6, 2, 2]).collect();
+        heights.extend(
+            [0.0f32; 12]
+                .into_iter()
+                .chain([3.0; 4])
+                .chain([0.75; 8])
+                .flat_map(f32::to_le_bytes),
+        );
+        let heights = lot::parse_height_grid(&heights)?;
+
+        let key: Tgi = "D063545B:00000000:0000000000000001".parse()?;
+        let grid_key = |group| Tgi {
+            group,
+            ..lot::companion_key(key, types::LOT_GRID)
+        };
+        let mut flags: Vec<_> = words([1, 5, 1, 2]).collect();
+        flags.extend([u8::MAX; 10]);
+        let mut patterns: Vec<_> = words([1, 6, 2, 2]).collect();
+        patterns.extend([0; 12 * 8]);
+        for ids in [[7; 4], [7; 4], [7; 4], [99; 4], [7, 8, 7, 8], [0; 4]] {
+            patterns.extend(ids.into_iter().chain([0; 4]).flat_map(u16::to_le_bytes));
+        }
+        let mut palette: Vec<_> = words([4, 0, 0, 0, 0, 2]).collect();
+        for id in [7, 8] {
+            palette.extend(words([0, 0, id, 1]));
+        }
+        let mut builder = oh_dbpf::PackageWriter::new();
+        builder.add(grid_key(0x0093_d6a5), &flags, false)?;
+        builder.add(grid_key(0x0093_deb7), &patterns, false)?;
+        builder.add(
+            Tgi {
+                type_id: 0x0553_ead4,
+                group: 0x0093_d9d1,
+                ..key
+            },
+            &palette,
+            false,
+        )?;
+        let package = Package::from_bytes(builder.finish()?)?;
+        let mut elevations = BTreeMap::new();
+        let skipped = read_elevated_floors(&package, key, &heights, &mut spec, &mut elevations)?;
+        assert_eq!(skipped, 3);
+        assert_eq!(spec.levels.last().map(|level| level.elevation), Some(3.0));
+        assert_eq!(
+            spec.floors
+                .iter()
+                .map(|floor| floor.bounds.min)
+                .collect::<Vec<_>>(),
+            [[0, 0], [2, 0]]
+        );
+        assert_eq!(elevations, BTreeMap::from([(1, [0.75; 4])]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_flat_floors_keep_their_actual_height() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let mut lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let floor = lot
+            .spec
+            .floors
+            .iter()
+            .find(|floor| floor.level == 2 && floor.bounds.min == [30, 9])
+            .context("missing authored floor cell [30, 9] on level 2")?;
+        let id = floor.id;
+        let levels = &lot.spec.levels;
+        assert_eq!(
+            levels
+                .iter()
+                .find(|level| level.id == 2)
+                .map(|level| level.elevation),
+            Some(3.0)
+        );
+        assert_eq!(
+            lot.spec
+                .floors
+                .iter()
+                .filter(|floor| floor.level == 2)
+                .count(),
+            1130
+        );
+        let finishes = apply_surface_finishes(
+            &mut lot.spec,
+            lot.catalog.finishes,
+            lot.catalog.ground_floors,
+        );
+        assert_eq!(finishes.floors[&id].elevations, Some([0.75; 4]));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
