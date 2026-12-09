@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -16,11 +17,17 @@ namespace OpenHood.Compat
         private static readonly object traceSync = new object();
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
+        private static readonly TickPublisher tickPublisher = PublishSimClockTick;
+        private static FieldInfo simClockTick;
+        private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int LegacyRegistration(IntPtr proxy, ulong id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int TickPublisher(ulong tick);
 
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
         public static bool EnableLegacyRegistration()
@@ -28,6 +35,54 @@ namespace OpenHood.Compat
             IntPtr callback = Marshal.GetFunctionPointerForDelegate(legacyRegistration);
             RequireSuccess(Native.SetLegacyRegistration(callback), "bind legacy registration");
             return true;
+        }
+
+        internal static void EnableSimClock(Type simClockType)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
+            FieldInfo field = simClockType.GetField("sSimTickCnt", flags);
+            if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
+                throw new MissingFieldException(simClockType.FullName, "sSimTickCnt");
+
+            // Finish initialization before reflection can run under the native scheduler lock.
+            RuntimeHelpers.RunClassConstructor(simClockType.TypeHandle);
+            IntPtr callback = Marshal.GetFunctionPointerForDelegate(tickPublisher);
+            lock (dispatchSync)
+            {
+                if (simClockTick != null)
+                    throw new InvalidOperationException("The managed simulation clock is already bound.");
+                Volatile.Write(ref simClockTick, field);
+                try
+                {
+                    RequireSuccess(Native.SetTickPublisher(callback), "bind managed simulation clock");
+                }
+                catch
+                {
+                    Volatile.Write(ref simClockTick, null);
+                    throw;
+                }
+            }
+        }
+
+        private static int PublishSimClockTick(ulong tick)
+        {
+            try
+            {
+                Volatile.Read(ref simClockTick).SetValue(null, checked((long)tick));
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref firstClockFailure, error, null);
+                return -1;
+            }
+        }
+
+        internal static void VerifySimClock()
+        {
+            FieldInfo field = Volatile.Read(ref simClockTick);
+            if (field == null || (long)field.GetValue(null) != Now())
+                throw new InvalidOperationException("The managed simulation clock differs from the scheduler.");
         }
 
         /// <summary>Registers an action and starts a worker that waits for its first permit.</summary>
@@ -108,7 +163,10 @@ namespace OpenHood.Compat
                 if (id == 0)
                     return count;
                 if (id == ulong.MaxValue)
+                {
+                    CheckFailures();
                     throw new InvalidOperationException("Native scheduler rejected dispatch.");
+                }
 
                 remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
                 int idle = Native.WaitUntilIdle((uint)Math.Max(0, remaining));
@@ -304,6 +362,9 @@ namespace OpenHood.Compat
 
         internal static void CheckFailures()
         {
+            Exception clockError = Volatile.Read(ref firstClockFailure);
+            if (clockError != null)
+                throw new InvalidOperationException("Could not update the managed simulation clock.", clockError);
             lock (traceSync)
             {
                 if (firstFailure != null)
@@ -364,6 +425,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_registration", ExactSpelling = true)]
             internal static extern int SetLegacyRegistration(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
+            internal static extern int SetTickPublisher(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_finish", ExactSpelling = true)]
             internal static extern int Finish();

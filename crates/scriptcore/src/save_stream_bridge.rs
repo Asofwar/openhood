@@ -6,9 +6,13 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result as AnyResult};
 use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedHousehold};
 
-use crate::save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE};
+use crate::{
+    save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE},
+    saved_native_reader::SavedNativeReader,
+};
 
-type ReadObjects = extern "system" fn(u32, i32, u64, u64, *const u64, i32) -> i32;
+type ReadObjects =
+    extern "system" fn(u32, u32, i32, u64, u64, *const u64, i32, *const [u64; 2], i32) -> i32;
 static READ_OBJECTS: OnceLock<ReadObjects> = OnceLock::new();
 const NULL_REFERENCE: i32 = -6;
 
@@ -25,6 +29,7 @@ pub extern "system" fn oh_save_enable_object_reader(callback: Option<ReadObjects
 
 pub(super) fn read_objects(
     stream: &SaveStream,
+    native_reader: Option<&SavedNativeReader>,
     expected: ActiveHousehold,
     household: &SavedHousehold,
 ) -> AnyResult<i32> {
@@ -33,13 +38,18 @@ pub(super) fn read_objects(
         .context("managed saved object reader is not registered")?;
     let record = i32::try_from(household.record_index).context("saved household index")?;
     let count = i32::try_from(household.member_ids.len()).context("saved household size")?;
+    let bindings = native_reader.map_or(&[][..], SavedNativeReader::bindings);
+    let binding_count = i32::try_from(bindings.len()).context("saved script binding count")?;
     Ok(read(
         stream.id(),
+        native_reader.map_or(0, SavedNativeReader::handle),
         record,
         expected.household_id,
         expected.lot_id,
         household.member_ids.as_ptr(),
         count,
+        bindings.as_ptr(),
+        binding_count,
     ))
 }
 

@@ -1,8 +1,16 @@
+use std::collections::BTreeMap;
+
 use oh_dbpf::Tgi;
 
 use crate::{
     rcol::{self, reader::Reader},
     types,
+};
+
+mod placements;
+pub use placements::{
+    parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
+    PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance,
 };
 
 /// A malformed or unconfirmed lot payload.
@@ -14,6 +22,13 @@ pub enum Error {
     Invalid(&'static str),
     #[error("truncated {0}")]
     Truncated(&'static str),
+    #[error("lot object #{record}, component {hash:08X} v{version}: {source}")]
+    Component {
+        record: u32,
+        hash: u32,
+        version: u16,
+        source: Box<Error>,
+    },
     #[error(transparent)]
     Input(rcol::Error),
 }
@@ -97,11 +112,105 @@ fn skip_utf16(reader: &mut Reader<'_>) -> Result<(), Error> {
 }
 
 fn float(reader: &mut Reader<'_>) -> Result<f32, Error> {
+    finite_float(reader, "LDES coordinate or heading")
+}
+
+fn finite_float(reader: &mut Reader<'_>, field: &'static str) -> Result<f32, Error> {
     let value = f32::from_bits(reader.word()?);
     if !value.is_finite() {
-        return Err(Error::Invalid("LDES coordinate or heading"));
+        return Err(Error::Invalid(field));
     }
     Ok(value)
+}
+
+fn table<'a>(
+    reader: &mut Reader<'a>,
+    width: usize,
+    field: &'static str,
+) -> Result<Reader<'a>, Error> {
+    let length = reader
+        .count()?
+        .checked_mul(width)
+        .ok_or(Error::Invalid(field))?;
+    Ok(Reader::new(reader.take(length)?, field))
+}
+
+/// Key ordinals shared by the construction or object resources of one lot.
+#[derive(Debug)]
+pub struct KeyTable<'a> {
+    pub keys: BTreeMap<u16, Tgi>,
+    pub tail: &'a [u8],
+}
+
+/// Reads a version-three lot key table without interpreting its trailing index lists.
+pub fn parse_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
+    let mut reader = Reader::new(bytes, "lot key table");
+    let version = u16::from_le_bytes(reader.array()?);
+    if version != 3 {
+        return Err(Error::Version {
+            kind: "lot key table",
+            version: u32::from(version),
+        });
+    }
+    reader.skip(1)?;
+    let mut rows = table(&mut reader, 18, "lot key records")?;
+    let mut keys = BTreeMap::new();
+    while !rows.remaining().is_empty() {
+        let key = Tgi {
+            type_id: rows.word()?,
+            group: rows.word()?,
+            instance: u64::from_le_bytes(rows.array()?),
+        };
+        let ordinal = u16::from_le_bytes(rows.array()?);
+        if keys.insert(ordinal, key).is_some() {
+            return Err(Error::Invalid("duplicate lot key ordinal"));
+        }
+    }
+    Ok(KeyTable {
+        keys,
+        tail: reader.remaining(),
+    })
+}
+
+/// An inline design preset referencing the surrounding object or construction key table.
+#[derive(Debug)]
+pub struct CompositorPreset<'a> {
+    /// The preset's ordinal in the surrounding key table.
+    pub external_ordinal: u16,
+    /// Version of the inline preset envelope.
+    pub version: u32,
+    /// The stored preset flags.
+    pub flags: u32,
+    /// Original material body, without its length word.
+    pub material: &'a [u8],
+    /// Key ordinals in the order indexed by the material body.
+    pub references: Vec<u16>,
+}
+
+fn read_inline_model_preset<'a>(
+    reader: &mut Reader<'a>,
+    external_ordinal: u16,
+) -> Result<CompositorPreset<'a>, Error> {
+    let version = reader.word()?;
+    let flags = reader.word()?;
+    let length = reader.count()?;
+    let material = reader.take(length)?;
+    let references = if (version, flags, length) == (2, 2, 0) {
+        // This empty model preset ends at its material length.
+        Vec::new()
+    } else {
+        let [count] = reader.array()?;
+        (0..count)
+            .map(|_| reader.array().map(u16::from_le_bytes))
+            .collect::<Result<_, _>>()?
+    };
+    Ok(CompositorPreset {
+        external_ordinal,
+        version,
+        flags,
+        material,
+        references,
+    })
 }
 
 /// A compositor section-one entry and its referenced rule IDs.

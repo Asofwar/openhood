@@ -1,0 +1,426 @@
+//! Exact placement and script links from a selected saved world.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{IndexEntry, Package, Tgi};
+use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
+use oh_formats::save_objects::{SavedClass, SavedObjects};
+
+const OBJN: u32 = 0x4D1A_5589;
+const LOT_KEYS: u32 = 0x05ED_1226;
+const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
+const SCRIPT: u32 = 0x2317_7498;
+const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
+const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
+
+/// Saved data from which the host can construct its runtime object registry.
+#[derive(Debug)]
+pub(crate) struct SavedWorldObjects {
+    pub(crate) groups: Vec<SavedWorldGroup>,
+    pub(crate) objects: Vec<SavedWorldObject>,
+    by_ordinal: BTreeMap<u32, u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedWorldGroup {
+    pub(crate) key: Tgi,
+    pub(crate) origin: [f32; 3],
+    pub(crate) heading: f32,
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedWorldObject {
+    pub(crate) guid: u64,
+    pub(crate) group_id: u64,
+    pub(crate) catalog: Option<Tgi>,
+    pub(crate) preset: Option<Tgi>,
+    pub(crate) visual: Option<Tgi>,
+    pub(crate) transform: Option<PlacementTransform>,
+    pub(crate) script: Option<SavedScriptLink>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SavedScriptLink {
+    pub(crate) native_ordinal: u32,
+    pub(crate) managed_record: u32,
+}
+
+impl SavedWorldObjects {
+    /// Lists serialized ordinals and saved GUIDs before runtime allocation.
+    pub(crate) fn ordinals(&self) -> impl ExactSizeIterator<Item = (u32, u64)> + '_ {
+        self.by_ordinal
+            .iter()
+            .map(|(&ordinal, &guid)| (ordinal, guid))
+    }
+}
+
+/// Reads all joined groups without guessing where one placement ends.
+pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<SavedWorldObjects> {
+    let mut resources = HashMap::new();
+    for entry in package.entries().iter().filter(|entry| {
+        matches!(
+            (entry.tgi.type_id, entry.tgi.group),
+            (OBJN, 0) | (LOT_KEYS, LOT_KEYS_GROUP)
+        )
+    }) {
+        ensure!(
+            resources.insert(entry.tgi, entry).is_none(),
+            "duplicate saved placement resource"
+        );
+    }
+
+    let classes: Vec<_> = graph.classes().collect();
+    let mut groups = Vec::new();
+    let mut group_ids = HashSet::new();
+    let mut objects = Vec::new();
+    let mut guids = HashSet::new();
+    let mut by_ordinal = BTreeMap::new();
+    let mut managed_records = HashSet::new();
+    for index in 0..graph.record_count() {
+        let Some((class, body)) = graph.typed_record(index) else {
+            continue;
+        };
+        if classes[class].plain_name() != Some(GROUP_CLASS) {
+            continue;
+        }
+        let group_id = group_id(graph, &classes, body)
+            .with_context(|| format!("invalid saved group record {index}"))?;
+        ensure!(group_ids.insert(group_id), "duplicate saved object group");
+        let key = Tgi {
+            type_id: OBJN,
+            group: 0,
+            instance: group_id,
+        };
+        let objn = read_resource(package, &resources, key).context("read saved placements")?;
+        let placements = lot::parse_placements(&objn).context("parse saved placement header")?;
+        let keys_key = Tgi {
+            type_id: LOT_KEYS,
+            group: LOT_KEYS_GROUP,
+            instance: group_id,
+        };
+        let key_bytes =
+            read_resource(package, &resources, keys_key).context("read saved placement keys")?;
+        let keys = lot::parse_key_table(&key_bytes).context("parse saved placement keys")?;
+        groups.push(SavedWorldGroup {
+            key,
+            origin: placements.origin,
+            heading: placements.heading,
+        });
+
+        let mut row = 0usize;
+        let mut join = Ok(());
+        placements
+            .read_records(&keys, |placement| {
+                if join.is_ok() {
+                    join = (|| {
+                        let object = join_placement(graph, &classes, &keys, group_id, placement)?;
+                        ensure!(guids.insert(object.guid), "duplicate saved object GUID");
+                        if let Some(script) = object.script {
+                            ensure!(
+                                by_ordinal
+                                    .insert(script.native_ordinal, object.guid)
+                                    .is_none(),
+                                "duplicate saved native object ordinal"
+                            );
+                            ensure!(
+                                managed_records.insert(script.managed_record),
+                                "multiple native placements reference the same managed record"
+                            );
+                        }
+                        objects.push(object);
+                        Ok(())
+                    })()
+                    .with_context(|| format!("join saved group record {index}, placement {row}"));
+                }
+                row += 1;
+            })
+            .with_context(|| format!("parse placements for saved group record {index}"))?;
+        join?;
+    }
+
+    ensure!(
+        !groups.is_empty(),
+        "save has no supported native object groups"
+    );
+    ensure!(
+        resources
+            .keys()
+            .filter(|key| key.type_id == OBJN)
+            .all(|key| group_ids.contains(&key.instance)),
+        "saved placements have no managed group"
+    );
+    ensure!(
+        objects.iter().all(|object| {
+            object
+                .transform
+                .as_ref()
+                .and_then(|transform| transform.parent.as_ref())
+                .map_or(true, |parent| {
+                    parent.object_id != object.guid && guids.contains(&parent.object_id)
+                })
+        }),
+        "saved placements have a dangling parent object"
+    );
+    Ok(SavedWorldObjects {
+        groups,
+        objects,
+        by_ordinal,
+    })
+}
+
+fn group_id(graph: &SavedObjects<'_>, classes: &[SavedClass<'_>], body: &[u8]) -> Result<u64> {
+    let [id @ .., a, b, c, d] = <[u8; 12]>::try_from(body).context("saved group body size")?;
+    let target = u32::from_le_bytes([a, b, c, d])
+        .checked_sub(1)
+        .context("saved group data reference is null")?;
+    let (class, _) = graph
+        .typed_record(target as usize)
+        .context("saved group data reference is invalid")?;
+    ensure!(
+        classes[class].plain_name() == Some(GROUP_DATA_CLASS),
+        "saved group data reference has the wrong type"
+    );
+    Ok(u64::from_le_bytes(id))
+}
+
+fn read_resource<'a>(
+    package: &'a Package,
+    resources: &HashMap<Tgi, &'a IndexEntry>,
+    key: Tgi,
+) -> Result<Cow<'a, [u8]>> {
+    let entry = resources.get(&key).context("missing exact resource key")?;
+    let bytes = package.read(entry)?;
+    ensure!(
+        bytes.len() == entry.mem_size as usize,
+        "incorrect saved resource size"
+    );
+    Ok(bytes)
+}
+
+fn join_placement(
+    graph: &SavedObjects<'_>,
+    classes: &[SavedClass<'_>],
+    keys: &KeyTable<'_>,
+    group_id: u64,
+    placement: Placement<'_>,
+) -> Result<SavedWorldObject> {
+    let prefix = placement.prefix;
+    ensure!(prefix.id != 0, "saved object GUID is null");
+    ensure!(
+        !prefix.components.contains(&SCRIPT) || placement.script.is_some(),
+        "saved script link uses an unsupported layout"
+    );
+    let script = if let Some(script) = placement.script {
+        ensure!(
+            i32::try_from(script.native_ordinal).is_ok(),
+            "saved native object ordinal is out of range"
+        );
+        let (class, _) = graph
+            .typed_record(script.managed_record as usize)
+            .context("invalid saved managed record reference")?;
+        ensure!(
+            classes[class].plain_name() == Some(script.class_name),
+            "saved managed record type does not match its native script"
+        );
+        Some(SavedScriptLink {
+            native_ordinal: script.native_ordinal,
+            managed_record: script.managed_record,
+        })
+    } else {
+        None
+    };
+    Ok(SavedWorldObject {
+        guid: prefix.id,
+        group_id,
+        catalog: resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?,
+        preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
+        visual: resolve_key(keys, prefix.visual_ref).context("saved visual reference")?,
+        transform: placement.transform,
+        script,
+    })
+}
+
+fn resolve_key(keys: &KeyTable<'_>, ordinal: u16) -> Result<Option<Tgi>> {
+    let key = keys
+        .keys
+        .get(&ordinal)
+        .copied()
+        .context("missing lot key ordinal")?;
+    Ok((key.type_id != 0 || key.group != 0 || key.instance != 0).then_some(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_formats::{save_objects, types};
+
+    const GROUP: u64 = 31;
+    const OBJECT: u64 = 1_000_000_001;
+    const CLASS: &str = "Fixture.Object";
+    const ORIGIN: [f32; 3] = [2.5, -1.0, 4.0];
+    const HEADING: f32 = 0.25;
+    const CATALOG: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 17,
+    };
+
+    fn put_word(bytes: &mut Vec<u8>, word: u32) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    fn graph_bytes() -> Vec<u8> {
+        let mut bytes = b"\0\x05\0\0OBJS".to_vec();
+        put_word(&mut bytes, 3);
+        put_word(&mut bytes, 3);
+        bytes.resize(28, 0);
+        let mut offsets = Vec::new();
+        for class in 0..3 {
+            offsets.push(bytes.len() as u32);
+            bytes.push(0x10);
+            put_word(&mut bytes, class);
+            if class == 0 {
+                bytes.extend_from_slice(&GROUP.to_le_bytes());
+                put_word(&mut bytes, 2);
+            }
+        }
+        let index_start = bytes.len() as u32;
+        for offset in offsets {
+            put_word(&mut bytes, offset);
+        }
+        let class_start = bytes.len() as u32;
+        for name in [GROUP_CLASS, GROUP_DATA_CLASS, CLASS] {
+            bytes.extend_from_slice(&[0, name.len() as u8]);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0x7F);
+        }
+        let key_start = bytes.len() as u32;
+        put_word(&mut bytes, 0);
+        for (offset, word) in [(16, class_start), (20, index_start), (24, key_start)] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn placement_bytes(class: &str, guids: &[u64]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
+            put_word(&mut bytes, word);
+        }
+        for coordinate in ORIGIN.into_iter().chain([HEADING]) {
+            put_word(&mut bytes, coordinate.to_bits());
+        }
+        for word in [0, 0, 0] {
+            put_word(&mut bytes, word);
+        }
+        let mut records = Vec::new();
+        for guid in guids {
+            records.extend_from_slice(&guid.to_le_bytes());
+            for word in [10, 1, SCRIPT] {
+                put_word(&mut records, word);
+            }
+            records.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+            put_word(&mut records, 6);
+            put_word(&mut records, class.len() as u32);
+            records.extend_from_slice(class.as_bytes());
+            records.push(1);
+            put_word(&mut records, 2);
+            put_word(&mut records, 0);
+        }
+        put_word(&mut records, 0);
+        put_word(&mut bytes, records.len() as u32);
+        put_word(&mut bytes, guids.len() as u32);
+        bytes.extend_from_slice(&records);
+        for word in [SCRIPT, 4, 6 << 16] {
+            put_word(&mut bytes, word);
+        }
+        bytes
+    }
+
+    fn package(class: &str, guids: &[u64], key_group: u32) -> Result<Package> {
+        let mut writer = PackageWriter::new();
+        writer.add(
+            Tgi {
+                type_id: OBJN,
+                group: 0,
+                instance: GROUP,
+            },
+            &placement_bytes(class, guids),
+            false,
+        )?;
+        let mut keys = vec![3, 0, 0];
+        put_word(&mut keys, 2);
+        put_word(&mut keys, CATALOG.type_id);
+        put_word(&mut keys, CATALOG.group);
+        keys.extend_from_slice(&CATALOG.instance.to_le_bytes());
+        keys.extend_from_slice(&[0, 0]);
+        keys.extend_from_slice(&[0; 16]);
+        keys.extend_from_slice(&[1, 0]);
+        writer.add(
+            Tgi {
+                type_id: LOT_KEYS,
+                group: key_group,
+                instance: GROUP,
+            },
+            &keys,
+            false,
+        )?;
+        Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    #[test]
+    fn resolves_the_native_ordinal_to_the_saved_object() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP)?, &graph)?;
+        assert_eq!(result.groups.len(), 1);
+        assert_eq!(result.groups[0].key.instance, GROUP);
+        assert_eq!(result.groups[0].origin, ORIGIN);
+        assert_eq!(result.groups[0].heading, HEADING);
+        assert_eq!(result.objects.len(), 1);
+        assert_eq!(result.ordinals().collect::<Vec<_>>(), [(0, OBJECT)]);
+        let object = &result.objects[0];
+        assert_eq!(object.guid, OBJECT);
+        assert_eq!(object.group_id, GROUP);
+        assert_eq!(object.catalog, Some(CATALOG));
+        assert_eq!(object.preset, None);
+        assert_eq!(object.visual, None);
+        assert!(object.transform.is_none());
+        assert_eq!(
+            object.script,
+            Some(SavedScriptLink {
+                native_ordinal: 0,
+                managed_record: 2,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_managed_types_and_duplicate_ordinals() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        for (class, guids, key_group, expected) in [
+            (
+                "Fixture.Other",
+                &[OBJECT][..],
+                LOT_KEYS_GROUP,
+                "does not match",
+            ),
+            (
+                CLASS,
+                &[OBJECT, OBJECT + 1],
+                LOT_KEYS_GROUP,
+                "duplicate saved native object ordinal",
+            ),
+            (CLASS, &[OBJECT], 0, "missing exact resource key"),
+        ] {
+            let error = parse(&package(class, guids, key_group)?, &graph).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+}

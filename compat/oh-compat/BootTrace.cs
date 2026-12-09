@@ -23,8 +23,9 @@ namespace OpenHood.Compat
         private static Exception savedObjectReadFailure;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate int ReadSavedObjects(uint streamHandle, int householdRecord,
-            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount);
+        private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
+            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
+            IntPtr scriptBindings, int bindingCount);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -124,11 +125,14 @@ namespace OpenHood.Compat
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE")))
                 return CheckSelectedSave(scriptCore);
+            Stage("bind the managed simulation clock to scheduler ticks");
+            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
             bool startupSent = false;
             for (long tick = 0; tick < StartupTicks; ++tick)
             {
                 Stage("dispatch startup tasks at game tick " + tick);
                 int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
+                ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
                 int worldStatus = WorldLoadStatus();
                 if (worldStatus == 1)
@@ -192,15 +196,24 @@ namespace OpenHood.Compat
             }
         }
 
-        private static int ReadObjects(uint streamHandle, int householdRecord, ulong householdId,
-            ulong lotId, IntPtr memberIds, int memberCount)
+        private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
+            ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount)
         {
             try
             {
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
-                // Native object restoration is still unavailable. Zero is an invalid native reader.
-                beginLoadObjects.Invoke(null, new object[] { streamHandle, 0u });
-                VerifyHousehold(householdRecord, householdId, lotId, memberIds, memberCount);
+                beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
+                MethodInfo item;
+                int count;
+                object reader = GetSavedObjectReader(out item, out count);
+                VerifyHousehold(reader, item, count, householdRecord, householdId, lotId, memberIds, memberCount);
+                if (nativeReaderHandle != 0)
+                {
+                    Stage("bind staged script proxies to the saved managed graph");
+                    object[] proxies = BindSavedProxies(reader, item, count, scriptBindings, bindingCount);
+                    Stage("bound staged script proxies (" + proxies.Length + ")");
+                    GC.KeepAlive(proxies);
+                }
                 return 1;
             }
             catch (Exception error)
@@ -210,8 +223,7 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void VerifyHousehold(int record, ulong householdId, ulong lotId,
-            IntPtr memberIds, int memberCount)
+        private static object GetSavedObjectReader(out MethodInfo item, out int count)
         {
             var readerField = beginLoadObjects.DeclaringType.GetField("mObjectGroupReader",
                 BindingFlags.Static | BindingFlags.NonPublic);
@@ -221,9 +233,18 @@ namespace OpenHood.Compat
             if (reader == null)
                 throw new InvalidOperationException("The saved object graph is unavailable.");
             Type type = reader.GetType();
-            var count = type.GetProperty("Count", typeof(int));
-            var item = type.GetMethod("get_Item", new[] { typeof(int) });
-            if (count == null || item == null || record < 0 || record >= (int)count.GetValue(reader, null))
+            var countProperty = type.GetProperty("Count", typeof(int));
+            item = type.GetMethod("get_Item", new[] { typeof(int) });
+            if (countProperty == null || item == null)
+                throw new InvalidOperationException("The saved object graph cannot be indexed.");
+            count = (int)countProperty.GetValue(reader, null);
+            return reader;
+        }
+
+        private static void VerifyHousehold(object reader, MethodInfo item, int count, int record,
+            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount)
+        {
+            if (record < 0 || record >= count)
                 throw new InvalidOperationException("The saved household record is unavailable in the managed reader.");
 
             object household = item.Invoke(reader, new object[] { record });
@@ -247,6 +268,56 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The managed household member links do not match the selected save.");
             }
             Stage("verified the saved household and members in the managed object graph");
+        }
+
+        private static object[] BindSavedProxies(object reader, MethodInfo item, int count,
+            IntPtr scriptBindings, int bindingCount)
+        {
+            const int bindingSize = sizeof(ulong) * 2;
+            if (bindingCount < 0 || bindingCount > count || bindingCount > int.MaxValue / bindingSize
+                || (bindingCount != 0 && scriptBindings == IntPtr.Zero))
+                throw new InvalidOperationException("Invalid saved script binding table.");
+
+            Type manager = beginLoadObjects.DeclaringType;
+            Type proxyType = manager.Assembly.GetType("ScriptCore.ScriptProxy", true);
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var proxyConstructor = proxyType.GetConstructor(instance, null, Type.EmptyTypes, null);
+            var objectId = proxyType.GetProperty("ObjectId", instance);
+            if (proxyConstructor == null || objectId == null || !objectId.CanRead || !objectId.CanWrite
+                || objectId.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid")
+                throw new InvalidOperationException("The stock ScriptProxy identity contract is unavailable.");
+            var guidConstructor = objectId.PropertyType.GetConstructor(new[] { typeof(ulong) });
+            var bind = manager.GetMethod("BindLoadedObject", BindingFlags.Static | BindingFlags.NonPublic,
+                null, new[] { proxyType, typeof(uint) }, null);
+            if (guidConstructor == null || bind == null || bind.ReturnType != typeof(bool))
+                throw new MissingMethodException(manager.FullName, "BindLoadedObject(ScriptProxy, uint)");
+
+            var proxies = new object[bindingCount];
+            for (int index = 0; index < proxies.Length; ++index)
+            {
+                int offset = index * bindingSize;
+                ulong guid = unchecked((ulong)Marshal.ReadInt64(scriptBindings, offset));
+                ulong record = unchecked((ulong)Marshal.ReadInt64(scriptBindings, offset + sizeof(ulong)));
+                if (guid == 0 || record >= (ulong)count)
+                    throw new InvalidOperationException("An invalid script reference occurred after " + index + " bindings.");
+                try
+                {
+                    if (item.Invoke(reader, new object[] { (int)record }) == null)
+                        throw new InvalidOperationException("A saved script object is missing after " + index + " bindings.");
+                    object proxy = proxyConstructor.Invoke(null);
+                    object identity = guidConstructor.Invoke(new object[] { guid });
+                    objectId.SetValue(proxy, identity, null);
+                    if (!(bool)bind.Invoke(null, new object[] { proxy, (uint)record })
+                        || !Equals(objectId.GetValue(proxy, null), identity))
+                        throw new InvalidOperationException("Stock script binding failed after " + index + " bindings.");
+                    proxies[index] = proxy;
+                }
+                catch (TargetInvocationException)
+                {
+                    throw new InvalidOperationException("Stock script binding threw after " + index + " bindings.");
+                }
+            }
+            return proxies;
         }
 
         private static object ReadField(object owner, string name)

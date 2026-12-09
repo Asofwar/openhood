@@ -1,0 +1,769 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use oh_dbpf::Tgi;
+
+use super::{
+    finite_float, read_inline_model_preset, table, CompositorPreset, Error, KeyTable, Reader,
+};
+use crate::types;
+
+mod animation;
+
+const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
+const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
+const SCRIPT_COMPONENT: u32 = 0x2317_7498;
+
+/// A version-twenty placement container with an opaque record region.
+#[derive(Debug)]
+pub struct Placements<'a> {
+    pub origin: [f32; 3],
+    pub heading: f32,
+    pub record_count: u32,
+    /// The serialized components in each object use the version from this table.
+    pub component_versions: BTreeMap<u32, u16>,
+    /// Object records followed by the region's final word.
+    pub records: &'a [u8],
+    /// Raw model component metadata following its version word.
+    pub model_metadata: &'a [u8],
+}
+
+/// Common object fields that precede all serialized component data.
+#[derive(Debug)]
+pub struct PlacementPrefix {
+    pub id: u64,
+    pub components: Vec<u32>,
+    pub catalog_ref: u16,
+    pub preset_ref: u16,
+    pub visual_ref: u16,
+}
+
+/// One object's placement transform in the coordinate system stored by the game.
+#[derive(Debug)]
+pub struct PlacementTransform {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub parent: Option<ParentSlot>,
+}
+
+/// A parent object and the named attachment slot stored with the child.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ParentSlot {
+    pub object_id: u64,
+    pub slot_hash: u32,
+    pub flags: [u8; 2],
+}
+
+/// Saved instances of one procedural plant definition in the lot.
+#[derive(Debug)]
+pub struct PlantGroup {
+    /// The source SpeedTree resource selected by the component's key ordinal.
+    pub model: Tgi,
+    /// Low 32 bits of the group owner's native object ID.
+    pub object_id_low: u32,
+    /// Individual plant positions and rotations in serialized order.
+    pub instances: Vec<PlantInstance>,
+}
+
+/// One whole-plant placement in the world coordinate frame.
+#[derive(Debug)]
+pub struct PlantInstance {
+    /// Columns of the saved affine matrix, with translation in the fourth column.
+    pub columns: [[f32; 4]; 4],
+    /// Uniform size factor applied to the original plant's dimensions.
+    pub instance_factor: f32,
+}
+
+/// The saved link between a native placement and the managed object graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlacementScript<'a> {
+    /// Name of the managed class stored in this component.
+    pub class_name: &'a str,
+    /// The stored script flag.
+    pub flag: u8,
+    /// Zero-based managed object record in OBJS.
+    pub managed_record: u32,
+    /// Native ordinal used by the saved object loader.
+    pub native_ordinal: u32,
+}
+
+/// Decoded data and original bytes of one placement record.
+#[derive(Debug)]
+pub struct Placement<'a> {
+    pub prefix: PlacementPrefix,
+    pub transform: Option<PlacementTransform>,
+    /// Whole-plant transforms from the legacy SpeedTree component, when available.
+    pub plants: Option<PlantGroup>,
+    /// Key ordinal of the attachment-slot resource referenced by this object.
+    pub slots_ref: Option<u16>,
+    /// Raw texture compositor payloads, including compact overrides, from the model component.
+    pub texture_recipes: Vec<(Tgi, &'a [u8])>,
+    /// Inline design preset from the model component, with references into the object key table.
+    pub model_preset: Option<CompositorPreset<'a>>,
+    /// Version-six script metadata if this placement has a verified managed link.
+    pub script: Option<PlacementScript<'a>>,
+    /// Original record bytes, including its common prefix and all components.
+    pub record_bytes: &'a [u8],
+}
+
+impl<'a> Placements<'a> {
+    /// Reads the records in order. Component boundaries depend on the version
+    /// table and the types of keys referenced by the model component.
+    pub fn read_records(
+        &self,
+        keys: &KeyTable<'_>,
+        mut visit: impl FnMut(Placement<'a>),
+    ) -> Result<(), Error> {
+        let mut records = self.records;
+        for record in 0..self.record_count {
+            let (prefix, components) = parse_placement_prefix(records)?;
+            let mut reader = Reader::new(components, "lot object components");
+            let mut transform = None;
+            let mut plants = None;
+            let mut slots_ref = None;
+            let mut texture_recipes = Vec::new();
+            let mut model_preset = None;
+            let mut script = None;
+            for hash in &prefix.components {
+                let version = self
+                    .component_versions
+                    .get(hash)
+                    .copied()
+                    .ok_or(Error::Invalid("missing lot object component version"))?;
+                let decoded = match (*hash, version) {
+                    (0x54cb_7ebb, 3) => {
+                        read_transform(&mut reader).map(|value| transform = Some(value))
+                    }
+                    (0x2ef1_e401, 0) => reader
+                        .array()
+                        .map(|value| {
+                            slots_ref = Some(u16::from_le_bytes(value));
+                        })
+                        .map_err(Error::from),
+                    (0x2954_e734, 14 | 16) => {
+                        read_model(&mut reader, version, keys, &mut texture_recipes)
+                            .map(|preset| model_preset = preset)
+                    }
+                    (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
+                    (0xc602_cd31, 0) => {
+                        read_plant_group(&mut reader, keys).map(|value| plants = value)
+                    }
+                    _ => skip_component(&mut reader, *hash, version),
+                };
+                decoded.map_err(|source| Error::Component {
+                    record,
+                    hash: *hash,
+                    version,
+                    source: Box::new(source),
+                })?;
+            }
+            visit(Placement {
+                prefix,
+                transform,
+                plants,
+                slots_ref,
+                texture_recipes,
+                model_preset,
+                script,
+                record_bytes: &records[..records.len() - reader.remaining().len()],
+            });
+            records = reader.remaining();
+        }
+        if records.len() != 4 {
+            return Err(Error::Invalid("lot object record region size"));
+        }
+        Ok(())
+    }
+}
+
+const TRAILER_BYTES: usize = 28;
+
+/// Separates a placement container's record region from the component version table.
+pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
+    let mut reader = Reader::new(bytes, "lot object container");
+    let version = reader.word()?;
+    if version != 20 {
+        return Err(Error::Version {
+            kind: "lot objects",
+            version,
+        });
+    }
+    for expected in [types::OBJK, types::VPXY] {
+        if reader.word()? != 1 || reader.word()? != expected {
+            return Err(Error::Invalid("lot object dependency table tag"));
+        }
+        table(&mut reader, 12, "lot object dependencies")?;
+    }
+    let mut coordinate = || finite_float(&mut reader, "lot object frame");
+    let origin = [coordinate()?, coordinate()?, coordinate()?];
+    let heading = coordinate()?;
+    let trailer_offset = reader.count()?;
+    let trailer_bytes = reader.count()?;
+    let region_word = reader.word()?;
+    // Saved worlds end with the component table and leave both trailer fields zero.
+    let no_trailer = trailer_offset == 0 && trailer_bytes == 0;
+    if !no_trailer
+        && (trailer_bytes != TRAILER_BYTES
+            || trailer_offset.checked_add(trailer_bytes) != Some(bytes.len())
+            || region_word != u32::MAX)
+    {
+        return Err(Error::Invalid("lot object region descriptor"));
+    }
+    let record_bytes = reader.count()?;
+    let record_count = reader.word()?;
+    if record_bytes < 4 || (record_count as usize) > (record_bytes - 4) / 22 {
+        return Err(Error::Invalid("lot object record count"));
+    }
+    let records = reader.take(record_bytes)?;
+    let component_bytes = reader
+        .remaining()
+        .len()
+        .checked_sub(trailer_bytes)
+        .ok_or(Error::Invalid("lot object trailer length"))?;
+    let mut entries = Reader::new(reader.take(component_bytes)?, "lot object component table");
+    if !no_trailer && !reader.remaining().starts_with(b"NOBJ") {
+        return Err(Error::Invalid("lot object trailer tag"));
+    }
+    let mut component_versions = BTreeMap::new();
+    let mut model_metadata = &[][..];
+    while !entries.remaining().is_empty() {
+        let hash = entries.word()?;
+        let bytes = entries.count()?;
+        let mut row = Reader::new(entries.take(bytes)?, "lot object component metadata");
+        row.skip(2)?;
+        let version = u16::from_le_bytes(row.array()?);
+        if matches!((hash, version), (0x2954_e734, 14 | 16)) {
+            model_metadata = row.remaining();
+        }
+        if component_versions.insert(hash, version).is_some() {
+            return Err(Error::Invalid("duplicate lot object component"));
+        }
+    }
+    Ok(Placements {
+        origin,
+        heading,
+        record_count,
+        component_versions,
+        records,
+        model_metadata,
+    })
+}
+
+/// Reads the common prefix and returns the remaining component stream.
+pub fn parse_placement_prefix(bytes: &[u8]) -> Result<(PlacementPrefix, &[u8]), Error> {
+    let mut reader = Reader::new(bytes, "lot object record");
+    let id = u64::from_le_bytes(reader.array()?);
+    let tag = reader.word()?;
+    if tag != 10 {
+        return Err(Error::Invalid("lot object record tag"));
+    }
+    let mut hashes = table(&mut reader, 4, "lot object component list")?;
+    let mut components = Vec::with_capacity(hashes.remaining().len() / 4);
+    let mut seen = BTreeSet::new();
+    while !hashes.remaining().is_empty() {
+        let hash = hashes.word()?;
+        if !seen.insert(hash) {
+            return Err(Error::Invalid("duplicate lot object record component"));
+        }
+        components.push(hash);
+    }
+    let prefix = PlacementPrefix {
+        id,
+        components,
+        catalog_ref: u16::from_le_bytes(reader.array()?),
+        preset_ref: u16::from_le_bytes(reader.array()?),
+        visual_ref: u16::from_le_bytes(reader.array()?),
+    };
+    Ok((prefix, reader.remaining()))
+}
+
+fn read_transform(reader: &mut Reader<'_>) -> Result<PlacementTransform, Error> {
+    let mut value = || finite_float(reader, "lot object transform");
+    let position = [value()?, value()?, value()?];
+    let rotation = [value()?, value()?, value()?, value()?];
+    let id = u64::from_le_bytes(reader.array()?);
+    let parent = if id == 0 {
+        None
+    } else {
+        Some(ParentSlot {
+            object_id: id,
+            slot_hash: reader.word()?,
+            flags: reader.array()?,
+        })
+    };
+    Ok(PlacementTransform {
+        position,
+        rotation,
+        parent,
+    })
+}
+
+fn read_plant_group(
+    reader: &mut Reader<'_>,
+    keys: &KeyTable<'_>,
+) -> Result<Option<PlantGroup>, Error> {
+    let ordinal = u16::from_le_bytes(reader.array()?);
+    let object_id_low = reader.word()?;
+    let mut rows = table(reader, 68, "lot object tree instances")?;
+    let Some(model) = keys
+        .keys
+        .get(&ordinal)
+        .copied()
+        .filter(|key| key.type_id == SPEEDTREE_DEFINITION && key.instance != 0)
+    else {
+        return Ok(None);
+    };
+    let mut instances = Vec::with_capacity(rows.remaining().len() / 68);
+    while !rows.remaining().is_empty() {
+        let mut columns = [[0.; 4]; 4];
+        for entry in columns.iter_mut().flatten() {
+            *entry = f32::from_le_bytes(rows.array()?);
+        }
+        let instance_factor = f32::from_le_bytes(rows.array()?);
+        if !instance_factor.is_finite() || !columns.iter().flatten().all(|value| value.is_finite())
+        {
+            return Ok(None);
+        }
+        instances.push(PlantInstance {
+            columns,
+            instance_factor,
+        });
+    }
+    Ok((!instances.is_empty()).then_some(PlantGroup {
+        model,
+        object_id_low,
+        instances,
+    }))
+}
+
+fn read_script<'a>(reader: &mut Reader<'a>) -> Result<Option<PlacementScript<'a>>, Error> {
+    let layout = reader.word()?;
+    if (3..=5).contains(&layout) {
+        let tail = if layout == 3 { 4 } else { 8 };
+        let length = usize::from(reader.array::<1>()?[0]);
+        reader.skip(length + tail)?;
+        return Ok(None);
+    }
+    if layout != 6 {
+        return Err(Error::Version {
+            kind: "lot object script metadata",
+            version: layout,
+        });
+    }
+
+    let length = reader.count()?;
+    let class_name = std::str::from_utf8(reader.take(length)?)
+        .map_err(|_| Error::Invalid("lot object script class name"))?;
+    let [flag] = reader.array()?;
+    if flag > 1 {
+        return Err(Error::Invalid("lot object script flag"));
+    }
+    Ok(Some(PlacementScript {
+        class_name,
+        flag,
+        managed_record: reader.word()?,
+        native_ordinal: reader.word()?,
+    }))
+}
+
+fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
+    let trailing = match (hash, version) {
+        (0xee17_c6ad, 7) => return animation::read_component(reader),
+        (0x1a8f_eb14, 1) => 1,
+        (0x3ae9_a8e7, 0x101) => {
+            reader.skip(2)?;
+            let marker = reader.array::<1>()?[0];
+            let (columns, rows) = if marker == u8::MAX {
+                (reader.array::<1>()?[0], reader.count()?)
+            } else {
+                (marker, usize::from(reader.array::<1>()?[0]))
+            };
+            rows.checked_mul((usize::from(columns) + 1) * 4)
+                .ok_or(Error::Invalid("lot object SACS array size"))?
+        }
+        (0xda6c_50fd, 2) => 18,
+        (0x50b3_d17c, 8) => 10,
+        (0xc807_312a, 3) => {
+            reader.skip(3)?;
+            table(reader, 4, "lot object footprint list")?;
+            reader.skip(2)?;
+            table(reader, 4, "lot object footprint list")?;
+            5
+        }
+        (0x3fc4_0859, 2) => 0,
+        (0x4619_22c8, 3) => 20,
+        (0x4619_22c8, 4) => 24,
+        (0x80d9_1e9e, 3) => {
+            reader.skip(2)?;
+            u32::from_be_bytes(reader.array()?) as usize
+        }
+        (0xc602_cd31, _) => {
+            reader.skip(6)?;
+            table(reader, 68, "lot object tree instances")?;
+            0
+        }
+        (0x2270_6efa, _) | (0x61bd_317c, 1) => 4,
+        (0x61bd_317c, 2) => {
+            reader.skip(4)?;
+            usize::from(reader.array::<1>()?[0] != 0) * 28
+        }
+        (0x61bd_317c, 6) => {
+            reader.skip(12)?;
+            let has_pose = reader.array::<1>()?[0] != 0;
+            12 + usize::from(has_pose) * 28
+        }
+        _ => return Err(Error::Invalid("unsupported lot object component")),
+    };
+    Ok(reader.skip(trailing)?)
+}
+
+fn read_model<'a>(
+    reader: &mut Reader<'a>,
+    version: u16,
+    keys: &KeyTable<'_>,
+    texture_recipes: &mut Vec<(Tgi, &'a [u8])>,
+) -> Result<Option<CompositorPreset<'a>>, Error> {
+    let key_type = |index| keys.keys.get(&index).map_or(0, |key| key.type_id);
+    reader.skip(6)?;
+    let count = reader.count()?;
+    for _ in 0..count {
+        let index = u16::from_le_bytes(reader.array()?);
+        if let Some(&key) = keys
+            .keys
+            .get(&index)
+            .filter(|key| matches!(key.type_id, types::TXTC | COMPOSITOR_FABRIC))
+        {
+            let start = reader.remaining();
+            let layout = reader.word()?;
+            if !(6..=8).contains(&layout) {
+                return Err(Error::Version {
+                    kind: "lot object inline compositor",
+                    version: layout,
+                });
+            }
+            let body_bytes = reader.count()?;
+            reader.skip(body_bytes)?;
+            let key_count = usize::from(reader.array::<1>()?[0]);
+            reader.skip(key_count * 16)?;
+            texture_recipes.push((key, &start[..start.len() - reader.remaining().len()]));
+        }
+    }
+    let preset = u16::from_le_bytes(reader.array()?);
+    let model_preset = (key_type(preset) != 0)
+        .then(|| read_inline_model_preset(reader, preset))
+        .transpose()?;
+    reader.skip(if version == 14 { 36 } else { 37 })?;
+    Ok(model_preset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const STEERING_COMPONENT: u32 = 0x61bd_317c;
+
+    fn record(id: u64, components: &[u32]) -> Vec<u8> {
+        let mut bytes = id.to_le_bytes().to_vec();
+        bytes.extend(10u32.to_le_bytes());
+        bytes.extend((components.len() as u32).to_le_bytes());
+        for &component in components {
+            bytes.extend(component.to_le_bytes());
+        }
+        bytes.extend([0; 6]);
+        bytes
+    }
+
+    fn without_trailer(records: &[u8], count: u32, components: &[(u32, u16)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([0; 16]); // Origin and heading.
+        for word in [0, 0, 13, records.len() as u32, count] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(records);
+        for &(component, version) in components {
+            bytes.extend(component.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(version.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn reads_saved_script_links_and_both_steering_pose_shapes() {
+        let id = 0xaabb_ccdd_1122_3344;
+        let mut first = record(id, &[STEERING_COMPONENT, SCRIPT_COMPONENT]);
+        first.extend([0; 12]);
+        first.push(1);
+        first.extend([0; 40]);
+        let name = b"Fixture.SimpleObject";
+        first.extend(6u32.to_le_bytes());
+        first.extend((name.len() as u32).to_le_bytes());
+        first.extend(name);
+        first.push(1);
+        first.extend(14u32.to_le_bytes());
+        first.extend(9u32.to_le_bytes());
+
+        let mut second = record(id + 1, &[STEERING_COMPONENT]);
+        second.extend([0; 25]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(
+            &records,
+            2,
+            &[(STEERING_COMPONENT, 6), (SCRIPT_COMPONENT, 1)],
+        );
+        let parsed = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut found = Vec::new();
+        parsed
+            .read_records(&keys, |placement| found.push(placement))
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].prefix.id, id);
+        assert_eq!(found[0].record_bytes, first);
+        assert_eq!(
+            found[0].script,
+            Some(PlacementScript {
+                class_name: "Fixture.SimpleObject",
+                flag: 1,
+                managed_record: 14,
+                native_ordinal: 9,
+            })
+        );
+        assert_eq!(found[1].prefix.id, id + 1);
+        assert_eq!(found[1].record_bytes, second);
+        assert_eq!(found[1].script, None);
+    }
+
+    #[test]
+    fn reports_an_unconfirmed_component_without_scanning_for_the_next_record() {
+        let animator = 0xee17_c6ad;
+        let mut records = record(42, &[animator]);
+        records.extend([0, 0, 1]);
+        for word in [1u32, 1, 0, 1, 0x1234_abcd] {
+            records.extend(word.to_le_bytes());
+        }
+        records.extend(record(43, &[]));
+        records.extend([0; 4]);
+        let data = without_trailer(&records, 2, &[(animator, 7)]);
+        let parsed = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        assert!(matches!(
+            parsed.read_records(&keys, |_| panic!("visited an unsupported record")),
+            Err(Error::Component { record: 0, hash, version: 7, .. }) if hash == animator
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_record_component_tags() {
+        let data = record(42, &[SCRIPT_COMPONENT, SCRIPT_COMPONENT]);
+        assert!(matches!(
+            parse_placement_prefix(&data),
+            Err(Error::Invalid("duplicate lot object record component"))
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn parsing_arbitrary_placement_and_companion_bytes_does_not_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse_placement_prefix(&data);
+            if let Ok(placements) = parse_placements(&data) {
+                let keys = KeyTable {
+                    keys: BTreeMap::new(),
+                    tail: &[],
+                };
+                let _ = placements.read_records(&keys, |_| {});
+            }
+            let _ = super::super::parse_key_table(&data);
+        }
+    }
+
+    #[test]
+    fn model_component_preserves_inline_payload_and_skips_other_links() {
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 4,
+        };
+        let recipe = Tgi {
+            type_id: types::TXTC,
+            group: 0,
+            instance: 5,
+        };
+        let preset_key = Tgi {
+            type_id: 0x044a_e110,
+            group: 0,
+            instance: 6,
+        };
+        let keys = KeyTable {
+            keys: BTreeMap::from([(1, catalog), (2, recipe), (3, preset_key)]),
+            tail: &[],
+        };
+        let mut data = vec![0; 6];
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        let start = data.len();
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 0]);
+        let end = data.len();
+        data.extend_from_slice(&[0; 2 + 37]);
+        data.push(0xff);
+        let mut reader = Reader::new(&data, "test model component");
+        let mut found = Vec::new();
+        assert!(read_model(&mut reader, 16, &keys, &mut found)
+            .unwrap()
+            .is_none());
+        assert_eq!(found, [(recipe, &data[start..end])]);
+        assert_eq!(reader.remaining(), [0xff]);
+
+        data.truncate(end);
+        data.extend_from_slice(&3u16.to_le_bytes());
+        let material = [0x42, 0, 7];
+        for word in [7u32, 0x80, material.len() as u32] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data.extend_from_slice(&material);
+        data.push(2);
+        for reference in [2u16, 1] {
+            data.extend_from_slice(&reference.to_le_bytes());
+        }
+        let mut truncated = Reader::new(&data[..data.len() - 1], "test truncated model preset");
+        assert!(matches!(
+            read_model(&mut truncated, 16, &keys, &mut Vec::new()),
+            Err(Error::Truncated(_))
+        ));
+
+        data.extend_from_slice(&[0; 37]);
+        let model_component = 0x2954_e734;
+        let mut records = 3u64.to_le_bytes().to_vec();
+        for word in [10u32, 1, model_component] {
+            records.extend_from_slice(&word.to_le_bytes());
+        }
+        records.extend_from_slice(&[0; 6]);
+        records.extend_from_slice(&data);
+        records.extend_from_slice(&[0; 4]);
+        let placements = Placements {
+            origin: [0.; 3],
+            heading: 0.,
+            record_count: 1,
+            component_versions: BTreeMap::from([(model_component, 16)]),
+            records: &records,
+            model_metadata: &[],
+        };
+        placements
+            .read_records(&keys, |placement| {
+                let preset = placement.model_preset.expect("inline design preset");
+                assert_eq!(preset.external_ordinal, 3);
+                assert_eq!(preset.version, 7);
+                assert_eq!(preset.flags, 0x80);
+                assert_eq!(preset.material, material);
+                assert_eq!(preset.references, [2, 1]);
+                assert_eq!(placement.texture_recipes, [(recipe, &data[start..end])]);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn empty_model_design_envelope_leaves_the_next_field_in_place() {
+        let keys = KeyTable {
+            keys: BTreeMap::from([(
+                1,
+                Tgi {
+                    type_id: 0x044a_e110,
+                    group: 0,
+                    instance: 3,
+                },
+            )]),
+            tail: &[],
+        };
+        let mut data = vec![0; 6];
+        data.extend(0u32.to_le_bytes()); // No inline texture files.
+        data.extend(1u16.to_le_bytes());
+        for word in [2u32, 2, 0] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend([0x7f; 37]);
+        data.push(0xcb);
+        let mut reader = Reader::new(&data, "test empty model design envelope");
+        let preset = read_model(&mut reader, 16, &keys, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        assert!(preset.material.is_empty());
+        assert!(preset.references.is_empty());
+        assert_eq!(reader.remaining(), [0xcb]);
+    }
+
+    #[test]
+    fn reads_cluster_transforms_and_retains_the_common_object_transform() {
+        let plant = Tgi {
+            type_id: SPEEDTREE_DEFINITION,
+            group: 7,
+            instance: 5,
+        };
+        let keys = KeyTable {
+            keys: BTreeMap::from([(2, plant)]),
+            tail: &[],
+        };
+        let id = 0x0123_4567_89ab_cdefu64;
+        let mut records = id.to_le_bytes().to_vec();
+        let transform = 0x54cb_7ebbu32;
+        let trees = 0xc602_cd31u32;
+        for word in [10u32, 2, transform, trees] {
+            records.extend(word.to_le_bytes());
+        }
+        records.extend([0; 6]);
+        for component in [4f32, 1., 6., 0., 0., 0., 1.] {
+            records.extend(component.to_le_bytes());
+        }
+        records.extend(0u64.to_le_bytes());
+        records.extend(2u16.to_le_bytes());
+        records.extend((id as u32).to_le_bytes());
+        records.extend(2u32.to_le_bytes());
+        let axes = [[0f32, 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]];
+        let positions = [[4., 1., 6., 1.], [8., 2., 3., 1.]];
+        let factors = [1.25f32, 0.75];
+        for (position, factor) in positions.into_iter().zip(factors) {
+            for value in axes.into_iter().chain([position]).flatten().chain([factor]) {
+                records.extend(value.to_le_bytes());
+            }
+        }
+        records.extend(0u32.to_le_bytes());
+        let placements = Placements {
+            origin: [0.; 3],
+            heading: 0.,
+            record_count: 1,
+            component_versions: BTreeMap::from([(transform, 3), (trees, 0)]),
+            records: &records,
+            model_metadata: &[],
+        };
+        let mut visited = 0;
+        placements
+            .read_records(&keys, |entry| {
+                assert_eq!(entry.transform.unwrap().position, [4., 1., 6.]);
+                let plants = entry.plants.unwrap();
+                assert_eq!(plants.model, plant);
+                assert_eq!(plants.object_id_low, id as u32);
+                assert_eq!(plants.instances.len(), 2);
+                for ((instance, position), factor) in
+                    plants.instances.iter().zip(positions).zip(factors)
+                {
+                    assert_eq!(instance.columns, [axes[0], axes[1], axes[2], position]);
+                    assert_eq!(instance.instance_factor, factor);
+                }
+                visited += 1;
+            })
+            .unwrap();
+        assert_eq!(visited, 1);
+    }
+}

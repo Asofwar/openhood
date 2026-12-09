@@ -15,6 +15,8 @@ const TICK_ERROR: u64 = u64::MAX;
 static TASKS: OnceLock<NativeTasks> = OnceLock::new();
 type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
+type TickPublisher = extern "system" fn(u64) -> i32;
+static TICK_PUBLISHER: OnceLock<TickPublisher> = OnceLock::new();
 
 thread_local! {
     static WORKER: RefCell<Option<ActiveTask>> = const { RefCell::new(None) };
@@ -118,6 +120,18 @@ pub extern "system" fn oh_task_set_legacy_registration(
     })
 }
 
+/// Installs the managed clock publisher for the process lifetime.
+///
+/// The callback returns one on success and must neither call the scheduler
+/// nor perform any operation that can reenter it.
+#[no_mangle]
+pub extern "system" fn oh_task_set_tick_publisher(callback: Option<TickPublisher>) -> i32 {
+    native(ERROR, || match callback {
+        Some(callback) if TICK_PUBLISHER.set(callback).is_ok() => 1,
+        _ => ERROR,
+    })
+}
+
 /// Forwards a COM proxy borrowed from the legacy caller for this synchronous call.
 pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
     native(ERROR, || match LEGACY_REGISTRATION.get() {
@@ -187,9 +201,12 @@ pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
         if through == TICK_ERROR {
             return TICK_ERROR;
         }
-        tasks()
-            .runtime
-            .dispatch(through)
+        let runtime = &tasks().runtime;
+        let dispatched = match TICK_PUBLISHER.get() {
+            Some(publish) => runtime.dispatch_with_tick(through, |tick| publish(tick) == 1),
+            None => runtime.dispatch(through),
+        };
+        dispatched
             .map(Option::unwrap_or_default)
             .unwrap_or(TICK_ERROR)
     })

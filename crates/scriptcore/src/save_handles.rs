@@ -1,6 +1,7 @@
 //! Retains the explicitly selected slot until the compatibility probe releases it.
 
 use std::{
+    collections::HashMap,
     io::{self, Write},
     path::Path,
     sync::Mutex,
@@ -8,10 +9,16 @@ use std::{
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_formats::save_objects;
+use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeParent, NativeTransform};
 
 use crate::{
-    resources, save_resource_scope, save_slot::IndexedSaveSlot, save_stream::SaveStream,
-    save_stream_bridge, world_load::index_lots,
+    resources, save_resource_scope,
+    save_slot::IndexedSaveSlot,
+    save_stream::SaveStream,
+    save_stream_bridge,
+    saved_native_reader::SavedNativeReader,
+    saved_world_objects::{self, SavedWorldObjects},
+    world_load::index_lots,
 };
 
 const SLOT_ID: &str = "openhood-explicit-slot";
@@ -124,14 +131,90 @@ fn read_saved_objects(id: u32) -> Result<()> {
         graph.resource_key_count(),
         saved_household.member_ids.len(),
     );
+    let native_reader =
+        match saved_world_objects::parse(&package, &graph).and_then(stage_native_world) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Could not stage saved native objects: {error:#}"
+                );
+                None
+            }
+        };
     let stream = SaveStream::open(objects.into_owned())
         .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
     save_resource_scope::with_saved_world(package, || {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.
         drop(saves);
-        let status = save_stream_bridge::read_objects(&stream, household, &saved_household)?;
+        let status = save_stream_bridge::read_objects(
+            &stream,
+            native_reader.as_ref(),
+            household,
+            &saved_household,
+        )?;
         ensure!(status == 1, "managed saved object reader stopped");
-        anyhow::bail!("managed object reader returned before native objects were restored")
+        let reader =
+            native_reader.context("managed household verified without its native world")?;
+        let reads = reader.counts()?;
+        ensure!(
+            reads.missing == 0,
+            "saved native objects unresolved during managed load ({} of {})",
+            reads.missing,
+            reads.missing.saturating_add(reads.resolved),
+        );
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tStaged {} world entities, resolved {} native requests and bound {} script proxies",
+            reader.object_count(), reads.resolved, reader.bindings().len()
+        );
+        anyhow::bail!("saved world requires post-load activation")
     })
+}
+
+fn stage_native_world(saved: SavedWorldObjects) -> Result<SavedNativeReader> {
+    let groups: HashMap<_, _> = saved
+        .groups
+        .iter()
+        .map(|group| (group.key.instance, (group.origin, group.heading)))
+        .collect();
+    let objects = saved
+        .objects
+        .iter()
+        .map(|object| {
+            let &(group_origin, group_heading) = groups
+                .get(&object.group_id)
+                .context("saved object group frame is unavailable")?;
+            Ok(NativeObjectState {
+                guid: object.guid,
+                group: object.group_id,
+                group_origin,
+                group_heading,
+                catalog: object.catalog,
+                preset: object.preset,
+                visual: object.visual,
+                managed_record: object.script.map(|script| script.managed_record),
+                transform: object.transform.as_ref().map(|transform| NativeTransform {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    parent: transform.parent.as_ref().map(|parent| NativeParent {
+                        guid: parent.object_id,
+                        slot_hash: parent.slot_hash,
+                        flags: parent.flags,
+                    }),
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let world = NativeObjects::from_saved(objects)?;
+    let handles = SavedNativeReader::mount(world, saved.ordinals())?;
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} native ordinals)",
+        groups.len(),
+        saved.objects.len(),
+        saved.ordinals().len()
+    );
+    Ok(handles)
 }

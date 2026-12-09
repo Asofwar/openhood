@@ -251,11 +251,10 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::save_handles::load(_arg0)",
             ),
-            // A missing native reader returns the installed loader's invalid object ID.
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadNativeObject") => (
                 Scalar("u32"),
                 &[Scalar("u32"), Scalar("i32")],
-                "u32::MAX",
+                "crate::saved_native_reader::load_object(_arg0, _arg1)",
             ),
             ("ScriptCore.StreamHost", "StreamHost_ReadInt") => (
                 Scalar("i32"),

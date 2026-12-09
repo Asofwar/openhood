@@ -15,6 +15,7 @@ pub enum ScheduleError {
     TaskRunning(TaskId),
     TaskNotRunning(TaskId),
     TimeReversed { now: u64, through: u64 },
+    TickPublicationRejected(u64),
     DeadlineOverflow,
     SequenceExhausted,
 }
@@ -31,6 +32,9 @@ impl fmt::Display for ScheduleError {
                     formatter,
                     "scheduler cannot advance from tick {now} to {through}"
                 )
+            }
+            Self::TickPublicationRejected(tick) => {
+                write!(formatter, "clock rejected scheduler tick {tick}")
             }
             Self::DeadlineOverflow => formatter.write_str("sleep deadline exceeds the clock range"),
             Self::SequenceExhausted => formatter.write_str("scheduler enqueue sequence exhausted"),
@@ -119,6 +123,14 @@ impl Scheduler {
     /// A dispatched task observes its own deadline. With no due task, the clock
     /// advances to the horizon. Keep calling until no task is returned.
     pub fn dispatch(&mut self, through: u64) -> Result<Option<TaskId>, ScheduleError> {
+        self.dispatch_with_tick(through, |_| true)
+    }
+
+    pub(crate) fn dispatch_with_tick(
+        &mut self,
+        through: u64,
+        publish_tick: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<TaskId>, ScheduleError> {
         if let Some(id) = self.running {
             return Err(ScheduleError::TaskRunning(id));
         }
@@ -128,19 +140,22 @@ impl Scheduler {
                 through,
             });
         }
-        let Some(key) = self
+        let due = self
             .deadlines
             .first()
             .copied()
-            .filter(|key| key.0 <= through)
-        else {
-            self.now = through;
+            .filter(|key| key.0 <= through);
+        let tick = due.map_or(through, |key| key.0);
+        if !publish_tick(tick) {
+            return Err(ScheduleError::TickPublicationRejected(tick));
+        }
+        self.now = tick;
+        let Some(key) = due else {
             return Ok(None);
         };
-        let (deadline, _, id) = key;
+        let (_, _, id) = key;
         self.deadlines.remove(&key);
         self.pending.remove(&id);
-        self.now = deadline;
         self.running = Some(id);
         Ok(Some(id))
     }

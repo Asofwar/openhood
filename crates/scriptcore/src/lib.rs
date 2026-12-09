@@ -59,6 +59,10 @@ mod save_stream;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod save_stream_bridge;
+#[cfg(any(native_stubs, test))]
+mod saved_native_reader;
+#[cfg(any(native_stubs, test))]
+mod saved_world_objects;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]

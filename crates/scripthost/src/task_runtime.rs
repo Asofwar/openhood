@@ -137,7 +137,23 @@ impl TaskRuntime {
     /// Returns immediately. If a worker already holds the permit, the scheduler
     /// rejects the dispatch until that worker reports its next transition.
     pub fn dispatch(&self, through: u64) -> Result<Option<TaskId>> {
-        let task = self.shared.lock()?.scheduler.dispatch(through)?;
+        self.dispatch_with_tick(through, |_| true)
+    }
+
+    /// Publishes the selected deadline or idle tick before committing dispatch.
+    ///
+    /// The callback runs under the scheduler lock and must not reenter this
+    /// runtime. Returning false leaves the clock and worker permits unchanged.
+    pub fn dispatch_with_tick(
+        &self,
+        through: u64,
+        publish_tick: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<TaskId>> {
+        let task = self
+            .shared
+            .lock()?
+            .scheduler
+            .dispatch_with_tick(through, publish_tick)?;
         if task.is_some() {
             self.shared.changed.notify_all();
         }
@@ -277,6 +293,7 @@ impl RunningTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{sync::mpsc, thread};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -329,6 +346,57 @@ mod tests {
     fn sleep_with_local_state(task: &mut RunningTask, local: u64) {
         assert!(task.sleep(local).unwrap());
         assert_eq!(local, 3);
+    }
+
+    #[test]
+    fn publishes_deadlines_before_start_and_resume_and_rejects_failed_updates() {
+        let runtime = TaskRuntime::new(7);
+        let worker = runtime.register(19).unwrap();
+        let published = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&published);
+        let (events, received) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            events.send(observed.load(Ordering::Acquire)).unwrap();
+            assert!(task.sleep(5).unwrap());
+            events.send(observed.load(Ordering::Acquire)).unwrap();
+            task.finish().unwrap();
+        });
+        let publish = |tick| {
+            published.store(tick, Ordering::Release);
+            true
+        };
+
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(7).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 7);
+        assert!(runtime.wait_until_idle(Duration::ZERO).unwrap());
+        assert!(received.try_recv().is_err());
+
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), Some(19));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), 7);
+        idle(&runtime);
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(12).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 7);
+        assert!(runtime.wait_until_idle(Duration::ZERO).unwrap());
+
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), Some(19));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), 12);
+        idle(&runtime);
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(40).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 12);
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), None);
+        assert_eq!(published.load(Ordering::Acquire), 40);
+        assert_eq!(runtime.now().unwrap(), 40);
+        handle.join().unwrap();
     }
 
     #[test]
