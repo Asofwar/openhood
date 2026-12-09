@@ -33,6 +33,7 @@ const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
     vertex_attr_array![3 => Float32x4, 4 => Float32x2];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
+const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
 
 /// Orbit controls around a model's bounds.
 #[derive(Debug)]
@@ -88,17 +89,33 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
+    vertex_count: usize,
     triangles: Buffer,
     lines: Buffer,
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
     bloom_parts: Vec<Option<BindGroup>>,
+    fullbright: Option<FullBrightMesh>,
     draws: Vec<std::ops::Range<u32>>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     is_terrain: bool,
     center: Vec3,
     radius: f32,
+}
+
+struct FullBrightMesh {
+    colors: Buffer,
+    parts: Vec<Option<BindGroup>>,
+}
+
+/// Parameters of a verified authored FullBright part.
+#[derive(Clone, Copy, Debug)]
+pub struct FullBrightPart {
+    /// Multiplier applied to each normalized vertex color component.
+    pub tint_scale: [f32; 3],
+    /// Authored emission weight used by the bloom pass.
+    pub bloom_factor: f32,
 }
 
 struct MirrorParts {
@@ -506,7 +523,7 @@ impl PreviewRenderer {
             mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let no_bloom = bloom_uniform(device, 0.);
+        let no_bloom = material_uniform(device, 0., [1.; 3]);
         let neutral_texture = upload(
             device,
             queue,
@@ -702,7 +719,7 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&factor, &image)| {
                 let (factor, image) = factor.filter(|&factor| factor > 0.).zip(image)?;
-                let params = bloom_uniform(device, factor);
+                let params = material_uniform(device, factor, [1.; 3]);
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -712,6 +729,70 @@ impl PreviewRenderer {
                 ))
             })
             .collect();
+        Ok(())
+    }
+
+    /// Attaches unlit FullBright materials to the selected draw ordinals.
+    /// An empty color slice gives every vertex a white tint.
+    pub fn set_mesh_fullbright(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        colors: &[[f32; 3]],
+        parts: &[Option<FullBrightPart>],
+    ) -> Result<()> {
+        ensure!(
+            (colors.is_empty() || colors.len() == mesh.vertex_count)
+                && colors
+                    .iter()
+                    .flatten()
+                    .all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid mesh vertex colors"
+        );
+        ensure!(
+            parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.tint_scale
+                        .into_iter()
+                        .chain([part.bloom_factor])
+                        .all(|value| value.is_finite() && value >= 0.)
+                }),
+            "invalid mesh FullBright parameters"
+        );
+        if !parts
+            .iter()
+            .zip(&mesh.part_images)
+            .any(|(part, image)| part.is_some() && image.is_some())
+        {
+            mesh.fullbright = None;
+            return Ok(());
+        }
+        ensure!(
+            mesh.vertex_count as u64 <= device.limits().max_buffer_size / 12,
+            "mesh vertex colors exceed the GPU buffer limit"
+        );
+        let white = colors.is_empty().then(|| vec![[1.; 3]; mesh.vertex_count]);
+        let colors = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Preview FullBright vertex colors"),
+            contents: bytemuck::cast_slice(white.as_deref().unwrap_or(colors)),
+            usage: BufferUsages::VERTEX,
+        });
+        let parts = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let params = material_uniform(device, part.bloom_factor, part.tint_scale);
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    &mesh.materials.bindings[image].view,
+                    &params,
+                ))
+            })
+            .collect();
+        mesh.fullbright = Some(FullBrightMesh { colors, parts });
         Ok(())
     }
 
@@ -885,11 +966,13 @@ impl PreviewRenderer {
         )?;
         Ok(GpuMesh {
             vertex,
+            vertex_count: mesh.vertices.len(),
             triangles,
             lines,
             materials: materials.clone(),
             part_images: part_images.to_vec(),
             bloom_parts: Vec::new(),
+            fullbright: None,
             draws: mesh.parts.clone(),
             mirrors: None,
             terrain_paint: None,
@@ -1013,7 +1096,7 @@ impl PreviewRenderer {
                 Draw::Solid(mesh, parts) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    self.draw_solid(&mut pass, mesh, parts, 0..1, false);
+                    self.draw_solid(&mut pass, mesh, parts, 0..1, false, None);
                     self.draw_mirrors(&mut pass, mesh, parts, 0..1, None, false);
                 }
                 Draw::Instances(buffer, batches) => {
@@ -1027,6 +1110,7 @@ impl PreviewRenderer {
                             None,
                             batch.instances.clone(),
                             false,
+                            None,
                         );
                     }
                     for batch in batches {
@@ -1095,15 +1179,27 @@ impl PreviewRenderer {
         parts: Option<&[usize]>,
         instances: std::ops::Range<u32>,
         use_bloom: bool,
+        fullbright_pipelines: Option<(&RenderPipeline, &RenderPipeline)>,
     ) {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);
         let draw_part = |part: usize| {
             if mesh
                 .mirrors
                 .as_ref()
                 .is_some_and(|mirrors| mirrors.ordinals.binary_search(&part).is_ok())
             {
+                return;
+            }
+            if let Some(((material, (unlit, regular)), binding)) = fullbright
+                .and_then(|entry| entry.0.parts[part].as_ref().map(|binding| (entry, binding)))
+            {
+                pass.set_pipeline(unlit);
+                pass.set_vertex_buffer(3, material.colors.slice(..));
+                pass.set_bind_group(1, binding, &[]);
+                pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+                pass.set_pipeline(regular);
                 return;
             }
             let binding = if use_bloom {
@@ -1409,10 +1505,24 @@ fn vertex_layouts(billboards: bool) -> [Option<VertexBufferLayout<'static>>; 3] 
     ]
 }
 
-fn bloom_uniform(device: &Device, factor: f32) -> Buffer {
+fn fullbright_vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 4] {
+    let [vertex, instances, _] = vertex_layouts(false);
+    [
+        vertex,
+        instances,
+        None,
+        Some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &FULLBRIGHT_ATTRIBUTES,
+        }),
+    ]
+}
+
+fn material_uniform(device: &Device, factor: f32, [r, g, b]: [f32; 3]) -> Buffer {
     device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Preview bloom material"),
-        contents: bytemuck::bytes_of(&[factor, 0., 0., 0.]),
+        contents: bytemuck::bytes_of(&[factor, r, g, b]),
         usage: BufferUsages::UNIFORM,
     })
 }

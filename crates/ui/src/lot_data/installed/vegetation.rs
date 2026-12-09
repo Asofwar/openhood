@@ -130,7 +130,8 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         colors: vec![vec![atlas.texture]],
         placement_diffuse: vec![false],
         mirror_parts: Vec::new(),
-        bloom_factors: Box::default(),
+        fullbright_parts: Box::default(),
+        vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,
             bounds,

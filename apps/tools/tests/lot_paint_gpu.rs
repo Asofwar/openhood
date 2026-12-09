@@ -3,11 +3,11 @@ mod support;
 use glam::{Quat, Vec3};
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, Instance, InstanceBatch,
-        InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
-        SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SkyGradient,
-        StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
-        WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        wgpu, CameraView, CascadeSettings, FullBrightPart, GammaCurve, GpuMesh, Instance,
+        InstanceBatch, InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer,
+        RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
+        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -153,7 +153,10 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         objects: None,
     };
     let empty = SceneBatches::default();
-    let render = |camera: &CameraView, scene: &SceneBatches<'_>| -> anyhow::Result<[u8; 4]> {
+    let render_with_light = |camera: &CameraView,
+                             scene: &SceneBatches<'_>,
+                             toward_light: [f32; 3]|
+     -> anyhow::Result<[u8; 4]> {
         renderer.draw(
             (&device, &queue),
             &preview,
@@ -161,12 +164,15 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
             camera,
             scene,
             SceneLight {
-                toward_light: [0., 1., 0.],
+                toward_light,
                 shadows: false,
                 timestamps: false,
             },
         )?;
         Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+    let render = |camera: &CameraView, scene: &SceneBatches<'_>| {
+        render_with_light(camera, scene, [0., 1., 0.])
     };
 
     let sky_native = render(
@@ -176,6 +182,51 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
     let material_native = render(&view()?.with_gamma_curve(gamma), &surface)?;
     let sky_generic = render(&view()?.with_sky_gradient(gradient), &empty)?;
     let material_generic = render(&view()?, &surface)?;
+
+    let mut tinted = preview.upload(&device, &terrain, &images, &[Some(0)])?;
+    preview.set_mesh_fullbright(
+        &device,
+        &mut tinted,
+        &vec![[0.5, 1.0, 0.25]; terrain.vertices.len()],
+        &[Some(FullBrightPart {
+            tint_scale: [0.5, 0.5, 1.0],
+            bloom_factor: 0.0,
+        })],
+    )?;
+    let tinted_surface = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &tinted,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let raw_view = view()?.with_gamma_curve(gamma);
+    let tinted_native = render(&raw_view, &tinted_surface)?;
+    assert_eq!(
+        render_with_light(&raw_view, &tinted_surface, [0., -1., 0.])?,
+        tinted_native,
+    );
+    assert_eq!(render(&view()?, &tinted_surface)?, material_generic);
+    preview.set_mesh_fullbright(
+        &device,
+        &mut tinted,
+        &[],
+        &[Some(FullBrightPart {
+            tint_scale: [1.0; 3],
+            bloom_factor: 0.0,
+        })],
+    )?;
+    let white_surface = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &tinted,
+            parts: None,
+        }],
+        objects: None,
+    };
+    assert_eq!(
+        render_with_light(&raw_view, &white_surface, [0., -1., 0.])?,
+        material_native,
+    );
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("GammaBlit GPU validation: {error}");
     }
@@ -184,6 +235,7 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
     for (label, actual, expected) in [
         ("native sky", sky_native, [119, 171, 231, 255]),
         ("native material", material_native, [40, 125, 203, 255]),
+        ("native tinted material", tinted_native, [10, 77, 89, 255]),
         ("generic sky", sky_generic, [51, 94, 186, 255]),
         ("generic material", material_generic, [66, 127, 191, 255]),
     ] {

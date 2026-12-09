@@ -6,8 +6,8 @@ use std::{
 
 use anyhow::{ensure, Result};
 use oh_render::preview::{
-    wgpu, CameraView, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-    MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
+    wgpu, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch,
+    InstanceBuffer, MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
 use super::{BatchKey, ObjectFrame, TextureFrame};
@@ -71,14 +71,16 @@ struct CachePlan<'a> {
 }
 
 fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
-    let bloom_parts = (0..lod.bloom_factors.len())
-        .filter(|&index| {
-            key.bloom_factor(lod, index)
-                .is_some_and(|factor| factor > 0.)
-        })
-        .count() as u64;
-    // A textured part with a positive factor gets one vec4 uniform.
-    lod.mesh.buffer_bytes() as u64 + bloom_parts * std::mem::size_of::<[f32; 4]>() as u64
+    let parts = (0..lod.fullbright_parts.len()).filter_map(|index| key.fullbright_part(lod, index));
+    let vertex_bytes = if parts.clone().any(|part| part.tint_scale.is_some()) {
+        lod.mesh.vertices.len() as u64 * std::mem::size_of::<[f32; 3]>() as u64
+    } else {
+        0
+    };
+    // Each selected material uses one vec4 uniform, including legacy bloom-only parts.
+    lod.mesh.buffer_bytes() as u64
+        + vertex_bytes
+        + parts.count() as u64 * std::mem::size_of::<[f32; 4]>() as u64
 }
 
 impl<'a> CachePlan<'a> {
@@ -329,9 +331,35 @@ impl LotObjectGpu {
                 .collect();
             let materials = renderer.bind_images(slots);
             let mut mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
-            if !lod.bloom_factors.is_empty() {
-                let factors: Vec<_> = (0..lod.bloom_factors.len())
-                    .map(|index| key.bloom_factor(lod, index))
+            let parts =
+                (0..lod.fullbright_parts.len()).map(|index| key.fullbright_part(lod, index));
+            if parts
+                .clone()
+                .flatten()
+                .any(|part| part.tint_scale.is_some())
+            {
+                let materials: Vec<_> = parts
+                    .clone()
+                    .map(|part| {
+                        let part = part?;
+                        Some(FullBrightPart {
+                            tint_scale: part.tint_scale?,
+                            bloom_factor: part.bloom_factor,
+                        })
+                    })
+                    .collect();
+                renderer.set_mesh_fullbright(device, &mut mesh, &lod.vertex_colors, &materials)?;
+            }
+            if parts
+                .clone()
+                .flatten()
+                .any(|part| part.tint_scale.is_none())
+            {
+                let factors: Vec<_> = parts
+                    .map(|part| {
+                        let part = part?;
+                        part.tint_scale.is_none().then_some(part.bloom_factor)
+                    })
                     .collect();
                 renderer.set_mesh_bloom_factors(device, &mut mesh, &factors)?;
             }
@@ -409,11 +437,11 @@ mod tests {
             demo,
             objects::{LotObjects, ObjectGroup, ObjectModel},
         },
-        viewer_data::{PartBloom, TextureOptions},
+        viewer_data::{PartFullBright, TextureOptions},
     };
 
     #[test]
-    fn bloom_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
+    fn fullbright_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
         let mesh = demo::courtyard().objects[0].model.0;
         let mut model = ObjectModel {
             lods: demo::model(mesh)?.expect("demo model"),
@@ -438,41 +466,61 @@ mod tests {
                 index: 1,
             })],
         };
-        model.lods[0].bloom_factors = vec![Some(PartBloom {
+        let tint_scale = [0.25, 0.5, 0.75];
+        model.lods[0].fullbright_parts = vec![Some(PartFullBright {
             texture: authored,
-            factor: 0.5,
+            tint_scale: Some(tint_scale),
+            bloom_factor: 0.,
         })]
         .into();
         model.lods[0].placement_diffuse[0] = true;
         let animated = group.batch_key(&model);
         let geometry = model.lods[0].mesh.buffer_bytes() as u64;
-        assert_eq!(animated.bloom_factor(&model.lods[0], 0), Some(0.5));
+        let vertex_bytes = model.lods[0].mesh.vertices.len() as u64 * 12;
+        assert_eq!(
+            animated
+                .fullbright_part(&model.lods[0], 0)
+                .and_then(|part| part.tint_scale),
+            Some(tint_scale)
+        );
+        assert_eq!(
+            mesh_bytes(&model.lods[0], &animated),
+            geometry + 16 + vertex_bytes
+        );
+        let legacy_part = model.lods[0].fullbright_parts[0].as_mut().unwrap();
+        legacy_part.tint_scale = None;
+        legacy_part.bloom_factor = 0.5;
         assert_eq!(mesh_bytes(&model.lods[0], &animated), geometry + 16);
 
         group.colors[0] = Some(TextureFrame {
             key: fallback,
             index: 0,
         });
-        assert_eq!(
-            group.batch_key(&model).bloom_factor(&model.lods[0], 0),
-            None
-        );
+        assert!(group
+            .batch_key(&model)
+            .fullbright_part(&model.lods[0], 0)
+            .is_none());
         group.diffuse = Some(fallback);
-        assert_eq!(
-            group.batch_key(&model).bloom_factor(&model.lods[0], 0),
-            None
-        );
+        assert!(group
+            .batch_key(&model)
+            .fullbright_part(&model.lods[0], 0)
+            .is_none());
 
-        model.lods[0].bloom_factors[0].as_mut().unwrap().texture = texture(types::TXTC, 3);
+        model.lods[0].fullbright_parts[0].as_mut().unwrap().texture = texture(types::TXTC, 3);
         let replacement = group.batch_key(&model);
         group.diffuse = None;
         let unrelated = group.batch_key(&model);
         assert!(replacement != unrelated);
-        assert_eq!(replacement.bloom_factor(&model.lods[0], 0), Some(0.5));
+        assert_eq!(
+            replacement
+                .fullbright_part(&model.lods[0], 0)
+                .map(|part| part.bloom_factor),
+            Some(0.5)
+        );
         assert_eq!(mesh_bytes(&model.lods[0], &unrelated), geometry);
 
-        model.lods[0].bloom_factors[0] = None;
-        assert_eq!(replacement.bloom_factor(&model.lods[0], 0), None);
+        model.lods[0].fullbright_parts[0] = None;
+        assert!(replacement.fullbright_part(&model.lods[0], 0).is_none());
         Ok(())
     }
 

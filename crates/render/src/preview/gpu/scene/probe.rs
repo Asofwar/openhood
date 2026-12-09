@@ -435,7 +435,7 @@ impl SceneRenderer {
                 preview,
                 &mut pass,
                 scene,
-                BatchPass::Material(&self.resources.probe_color, None),
+                BatchPass::Material(&self.resources.probe_color, None, None),
             );
         }
         encoder.copy_texture_to_buffer(

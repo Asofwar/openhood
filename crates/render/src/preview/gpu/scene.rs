@@ -5,8 +5,8 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh, Instance, InstanceBatch,
-    InstanceBuffer, PreviewRenderer, RenderTarget, COLOR, DEPTH,
+    fullbright_vertex_layouts, vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh,
+    Instance, InstanceBatch, InstanceBuffer, PreviewRenderer, RenderTarget, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
@@ -398,7 +398,7 @@ impl SceneRenderer {
                     preview,
                     &mut pass,
                     scene,
-                    BatchPass::Material(&self.resources.depth, None),
+                    BatchPass::Material(&self.resources.depth, None, None),
                 );
             }
         }
@@ -458,6 +458,7 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
+                    gamma.as_ref().map(|_| &self.resources.fullbright),
                 ),
             );
             draw_batches(
@@ -538,7 +539,7 @@ impl SceneRenderer {
             preview,
             &mut pass,
             scene,
-            BatchPass::Material(&self.resources.terrain_depth, None),
+            BatchPass::Material(&self.resources.terrain_depth, None, None),
         );
     }
 }
@@ -594,7 +595,11 @@ fn color_pass<'a>(
 
 #[derive(Clone, Copy)]
 enum BatchPass<'a> {
-    Material(&'a MaterialPipelines, Option<&'a TerrainBloomPipelines>),
+    Material(
+        &'a MaterialPipelines,
+        Option<&'a TerrainBloomPipelines>,
+        Option<&'a RenderPipeline>,
+    ),
     Mirror {
         probe: Option<&'a GpuCube>,
         preserve_alpha: bool,
@@ -607,22 +612,29 @@ fn draw_batches(
     scene: &SceneBatches<'_>,
     batch_pass: BatchPass<'_>,
 ) {
-    let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances| match batch_pass {
-        BatchPass::Material(_, bloom) => {
-            preview.draw_solid(pass, mesh, parts, instances, bloom.is_some())
-        }
+    let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances, regular| match batch_pass {
+        BatchPass::Material(_, bloom, fullbright) => preview.draw_solid(
+            pass,
+            mesh,
+            parts,
+            instances,
+            bloom.is_some(),
+            fullbright.zip(regular),
+        ),
         BatchPass::Mirror {
             probe,
             preserve_alpha,
         } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
     };
-    if let BatchPass::Material(pipelines, _) = batch_pass {
+    if let BatchPass::Material(pipelines, _, _) = batch_pass {
         pass.set_pipeline(&pipelines.regular);
     }
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            let restore = if let BatchPass::Material(pipelines, terrain_bloom) = batch_pass {
+            let mut regular = None;
+            let restore = if let BatchPass::Material(pipelines, terrain_bloom, _) = batch_pass {
+                regular = Some(&pipelines.regular);
                 let painted =
                     terrain_bloom.map_or(pipelines.terrain.as_ref(), |bloom| Some(&bloom.painted));
                 let baked = terrain_bloom.map_or(pipelines.baked_terrain_fog.as_ref(), |bloom| {
@@ -643,7 +655,13 @@ fn draw_batches(
             } else {
                 None
             };
-            draw(pass, batch.mesh, batch.parts, 0..1);
+            draw(
+                pass,
+                batch.mesh,
+                batch.parts,
+                0..1,
+                regular.filter(|_| restore.is_none()),
+            );
             if let Some(regular) = restore {
                 pass.set_pipeline(regular);
             }
@@ -651,11 +669,18 @@ fn draw_batches(
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
-        if let BatchPass::Material(pipelines, _) = batch_pass {
+        let regular = if let BatchPass::Material(pipelines, _, _) = batch_pass {
             objects.buffer.bind_billboards(pass, &pipelines.billboards);
-        }
+            Some(if objects.buffer.billboards.is_some() {
+                &pipelines.billboards
+            } else {
+                &pipelines.regular
+            })
+        } else {
+            None
+        };
         for batch in objects.batches {
-            draw(pass, batch.mesh, None, batch.instances.clone());
+            draw(pass, batch.mesh, None, batch.instances.clone(), regular);
         }
     }
 }

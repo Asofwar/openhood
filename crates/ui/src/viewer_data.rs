@@ -111,16 +111,18 @@ pub(crate) struct ColorLod {
     pub key: Tgi,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
-    pub bloom_factors: Box<[Option<PartBloom>]>,
+    pub fullbright_parts: Box<[Option<PartFullBright>]>,
+    pub vertex_colors: Box<[[f32; 3]]>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PartBloom {
+pub(crate) struct PartFullBright {
     pub texture: Tgi,
-    pub factor: f32,
+    pub tint_scale: Option<[f32; 3]>,
+    pub bloom_factor: f32,
 }
 
 /// Resolves and decodes the installed default specular cubemap within the given byte budget.
@@ -272,16 +274,20 @@ pub(crate) fn load_geometry(
             let mirror_parts = (0..mesh.parts.len())
                 .filter(|&index| is_mirror(index))
                 .collect();
-            let bloom_factors: Box<[_]> = (0..mesh.parts.len())
+            let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
                 .map(|index| {
-                    Some(PartBloom {
-                        texture: lod.mesh.part_bloom_texture(index)?,
-                        factor: lod.mesh.part_bloom_factor(index)?,
+                    let texture = lod.mesh.part_full_bright_texture(index)?;
+                    let bloom_factor = lod.mesh.part_bloom_factor(index).unwrap_or_default();
+                    let tint_scale = lod.mesh.part_full_bright_tint(index);
+                    (tint_scale.is_some() || bloom_factor > 0.).then_some(PartFullBright {
+                        texture,
+                        tint_scale,
+                        bloom_factor,
                     })
                 })
                 .collect();
-            let bloom_factors = if bloom_factors.iter().any(Option::is_some) {
-                bloom_factors
+            let fullbright_parts = if fullbright_parts.iter().any(Option::is_some) {
+                fullbright_parts
             } else {
                 Box::default()
             };
@@ -334,12 +340,22 @@ pub(crate) fn load_geometry(
                 })
                 .collect();
             colors.resize_with(mesh.parts.len(), Vec::new);
+            let vertex_colors = if fullbright_parts
+                .iter()
+                .flatten()
+                .any(|part| part.tint_scale.is_some())
+            {
+                lod.mesh.vertex_colors.into_boxed_slice()
+            } else {
+                Box::default()
+            };
             lods.push(ColorLod {
                 id: lod.id,
                 key: lod.key,
                 mesh,
                 colors,
-                bloom_factors,
+                fullbright_parts,
+                vertex_colors,
                 placement_diffuse,
                 mirror_parts,
                 vertical_billboard: None,
@@ -428,13 +444,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
-    fn installed_fullbright_bloom_factors_reach_both_visual_lods() -> Result<()> {
+    fn installed_fullbright_materials_reach_both_visual_lods() -> Result<()> {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
         let install = GameInstall::discover(&PathBuf::from(root))?;
         let vfs = Vfs::new(install.sources().to_vec())?;
         let catalog = Catalog::new(&vfs, 0)?;
 
-        for (instance, expected) in [(0x00ed_a81a, 1.0), (0x003f_296f, 0.33)] {
+        for (instance, expected, has_vertex_colors) in
+            [(0x00ed_a81a, 1.0, false), (0x003f_296f, 0.33, true)]
+        {
             let model = Tgi {
                 type_id: types::MODL,
                 group: 1,
@@ -443,15 +461,34 @@ mod tests {
             let (_, _, lods) = load_geometry(&vfs, &catalog, model)?;
             assert_eq!(lods.len(), 2, "{model}");
             for lod in lods {
-                assert_eq!(lod.bloom_factors.len(), lod.mesh.parts.len(), "{}", lod.key);
+                assert_eq!(
+                    lod.fullbright_parts.len(),
+                    lod.mesh.parts.len(),
+                    "{}",
+                    lod.key
+                );
+                assert_eq!(
+                    lod.vertex_colors.len(),
+                    if has_vertex_colors {
+                        lod.mesh.vertices.len()
+                    } else {
+                        0
+                    },
+                    "{} COLOR0 layout",
+                    lod.key
+                );
                 assert!(
-                    lod.bloom_factors.iter().enumerate().any(|(index, bloom)| {
-                        bloom.is_some_and(|bloom| {
-                            (bloom.factor - expected).abs() <= 1e-5
-                                && lod.colors[index].contains(&bloom.texture)
-                                && vfs.get(&bloom.texture).is_some()
-                        }) && !lod.mesh.parts[index].is_empty()
-                    }),
+                    lod.fullbright_parts
+                        .iter()
+                        .enumerate()
+                        .any(|(index, part)| {
+                            part.is_some_and(|part| {
+                                (part.bloom_factor - expected).abs() <= 1e-5
+                                    && part.tint_scale == Some([1.; 3])
+                                    && lod.colors[index].contains(&part.texture)
+                                    && vfs.get(&part.texture).is_some()
+                            }) && !lod.mesh.parts[index].is_empty()
+                        }),
                     "{} visual LOD {} has no draw part with BloomFactor {expected}",
                     model,
                     lod.id

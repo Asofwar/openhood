@@ -88,9 +88,35 @@ impl Layout {
             .filter(|item| item.usage == usage)
             .min_by_key(|item| item.index)
     }
+
+    pub(super) fn color0(&self) -> (bool, Option<&Element>) {
+        let declaration = self
+            .elements
+            .iter()
+            .find(|item| item.usage == 6 && item.index == 0);
+        let supported = declaration.filter(|item| {
+            item.format == 5
+                && item
+                    .offset
+                    .checked_add(4)
+                    .is_some_and(|end| end <= self.stride)
+        });
+        (declaration.is_some(), supported)
+    }
 }
 
 impl Element {
+    pub(super) fn decode_color(&self, vertex: &[u8]) -> Result<[f32; 3], Error> {
+        let mut reader = Reader::new(
+            vertex
+                .get(self.offset..)
+                .ok_or(Error::Truncated("vertex color"))?,
+            "vertex color",
+        );
+        let [b, g, r, _] = reader.array()?;
+        Ok([r, g, b].map(|channel| f32::from(channel) / 255.0))
+    }
+
     pub(super) fn decode(&self, vertex: &[u8], uv_scale: f32) -> Result<[f32; 4], Error> {
         let mut reader = Reader::new(
             vertex

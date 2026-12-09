@@ -8,11 +8,12 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer, MirrorMode,
-    OrbitCamera, PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
-    SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, Skinning,
-    SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
-    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+    FullBrightPart, GpuCube, GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch,
+    InstanceBuffer, MirrorMode, OrbitCamera, PendingSceneTiming, PreparedTerrainShadow,
+    PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
+    SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
+    TerrainShadowFrame, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+    WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};

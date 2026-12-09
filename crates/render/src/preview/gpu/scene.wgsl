@@ -24,6 +24,10 @@ struct SceneLight {
 @group(1) @binding(4) var<uniform> material_bloom: vec4<f32>;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
+fn authored_bloom_alpha(alpha: f32) -> f32 {
+    return clamp(alpha * material_bloom.x * 0.5, 0.0, 1.0);
+}
+
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
     let clip = (sunlight.projections[cascade] * vec4(world, 1.0)).xyz;
     let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5);
@@ -99,11 +103,37 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     var bloom_alpha = 0.0;
     if sunlight.raw_color.y != 0.0 && material_bloom.x > 0.0 {
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
-        bloom_alpha = clamp(alpha * material_bloom.x * 0.5, 0.0, 1.0);
+        bloom_alpha = authored_bloom_alpha(alpha);
     }
     return shade_scene_material(
         input, sample_diffuse(input), front, light_visibility(input.world), 1.0, bloom_alpha,
     );
+}
+
+struct FullBrightOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec3<f32>,
+}
+
+@vertex
+fn fullbright_vertex(
+    @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(8) tint: vec3<f32>,
+) -> FullBrightOutput {
+    let vertex = transform_vertex(position, vec3(0.0), position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    return FullBrightOutput(vertex.position, vertex.uv, tint);
+}
+
+@fragment
+fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(diffuse, material_bloom_sampler, input.uv);
+    // Use the regular preview cutout while the native alpha-test variants are unresolved.
+    if color.a < 0.3 { discard; }
+    let diffuse_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
+    let lit = diffuse_rgb * input.tint * material_bloom.yzw;
+    return encode_scene_lighting(lit, authored_bloom_alpha(color.a));
 }
 
 @fragment

@@ -5,7 +5,10 @@ use std::{
 
 use super::gamma::GammaBlit;
 use super::sky::SkyPass;
-use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
+use super::{
+    fullbright_vertex_layouts, vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR,
+    DEPTH, SHADOW_FORMAT,
+};
 use crate::preview::gpu::cube_texture_view;
 use wgpu::*;
 
@@ -52,6 +55,7 @@ pub(super) struct TerrainBloomPipelines {
 
 pub(super) struct Resources {
     pub color: MaterialPipelines,
+    pub fullbright: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -136,7 +140,7 @@ impl Resources {
                 &shader,
                 ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
                 None,
-                false,
+                &vertex_layouts(false),
                 None,
             )),
             ..scene_pipelines(
@@ -148,6 +152,15 @@ impl Resources {
                 Some((&terrain_layout, "shaded_terrain_scene")),
             )
         };
+        let fullbright = scene_pipeline(
+            device,
+            &color_layout,
+            &shader,
+            ("shaded_fullbright", "fullbright_vertex"),
+            None,
+            &fullbright_vertex_layouts(),
+            None,
+        );
         let blend_terrain_bloom = BlendState {
             color: BlendComponent::REPLACE,
             alpha: BlendComponent {
@@ -163,7 +176,7 @@ impl Resources {
                 &shader,
                 ("shaded_terrain_scene", "terrain_vertex"),
                 None,
-                false,
+                &vertex_layouts(false),
                 Some(blend_terrain_bloom),
             ),
             baked: scene_pipeline(
@@ -172,7 +185,7 @@ impl Resources {
                 &shader,
                 ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
                 None,
-                false,
+                &vertex_layouts(false),
                 Some(blend_terrain_bloom),
             ),
         };
@@ -210,6 +223,7 @@ impl Resources {
         );
         Self {
             color,
+            fullbright,
             terrain_bloom,
             probe_color,
             depth,
@@ -477,7 +491,7 @@ fn scene_pipelines(
             shader,
             (entry, vertex_entry(false)),
             shadow_bias,
-            false,
+            &vertex_layouts(false),
             None,
         ),
         billboards: scene_pipeline(
@@ -486,7 +500,7 @@ fn scene_pipelines(
             shader,
             (entry, vertex_entry(true)),
             shadow_bias,
-            true,
+            &vertex_layouts(true),
             None,
         ),
         terrain: terrain.map(|(layout, entry)| {
@@ -496,7 +510,7 @@ fn scene_pipelines(
                 shader,
                 (entry, "terrain_vertex"),
                 None,
-                false,
+                &vertex_layouts(false),
                 None,
             )
         }),
@@ -510,7 +524,7 @@ fn scene_pipeline(
     shader: &ShaderModule,
     (entry, vertex): (&str, &str),
     shadow_bias: Option<DepthBiasState>,
-    billboards: bool,
+    buffers: &[Option<VertexBufferLayout<'_>>],
     blend: Option<BlendState>,
 ) -> RenderPipeline {
     let color = [Some(ColorTargetState {
@@ -530,7 +544,7 @@ fn scene_pipeline(
             module: shader,
             entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &vertex_layouts(billboards),
+            buffers,
         },
         primitive: PrimitiveState::default(),
         depth_stencil: Some(DepthStencilState {

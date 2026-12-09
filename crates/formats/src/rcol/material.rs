@@ -10,12 +10,14 @@ const UV_OFFSET: u32 = 0x5758_2869;
 const POS_SCALE: u32 = 0x4876_48e5;
 const POS_OFFSET: u32 = 0x790e_bf2c;
 const BLOOM_FACTOR: u32 = 0x4168_508b;
+const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
 
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) shader: Option<u32>,
     pub(super) bloom_factor: Option<f32>,
-    pub(super) bloom_texture: Option<Tgi>,
+    pub(super) diffuse: Option<Tgi>,
+    pub(super) vertex_color_scale: Option<[f32; 3]>,
 }
 
 pub(super) struct Material {
@@ -126,7 +128,7 @@ impl Material {
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
                     if shader == FULL_BRIGHT_SHADER && parameter == DIFFUSE_MAP {
-                        surface.bloom_texture.get_or_insert(texture);
+                        surface.diffuse.get_or_insert(texture);
                     }
                     self.textures.push(TextureBinding { parameter, texture });
                 }
@@ -136,6 +138,16 @@ impl Material {
                         let factor = f32::from_le_bytes(value.array()?);
                         if factor.is_finite() && factor >= 0.0 {
                             surface.bloom_factor = Some(factor);
+                        }
+                    }
+                    VERTEX_COLOR_SCALE if shader == FULL_BRIGHT_SHADER && words == 3 => {
+                        let scale = [
+                            f32::from_le_bytes(value.array()?),
+                            f32::from_le_bytes(value.array()?),
+                            f32::from_le_bytes(value.array()?),
+                        ];
+                        if scale.iter().all(|channel| channel.is_finite()) {
+                            surface.vertex_color_scale = Some(scale);
                         }
                     }
                     UV_SCALES if words >= 1 => {
@@ -222,19 +234,19 @@ mod tests {
         instance: 0,
     };
 
-    fn matd(shader: u32, texture: Tgi, bloom: Option<(u32, &[u32])>) -> Vec<u8> {
+    fn matd(shader: u32, texture: Tgi, parameter: Option<(u32, u32, &[u32])>) -> Vec<u8> {
         let mut bytes = b"MATD".to_vec();
         for word in [0x100_u32, 0, shader, 0] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         bytes.extend_from_slice(b"MTRL");
-        let count = 1 + u32::from(bloom.is_some());
+        let count = 1 + u32::from(parameter.is_some());
         let texture_offset = 16 + count * 16;
         for word in [0_u32, 0, count, DIFFUSE_MAP, 4, 5, texture_offset] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        if let Some((kind, values)) = bloom {
-            for word in [BLOOM_FACTOR, kind, values.len() as u32, texture_offset + 20] {
+        if let Some((hash, kind, values)) = parameter {
+            for word in [hash, kind, values.len() as u32, texture_offset + 20] {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
         }
@@ -242,7 +254,7 @@ mod tests {
         bytes.extend_from_slice(&texture.type_id.to_le_bytes());
         bytes.extend_from_slice(&texture.group.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
-        if let Some((_, values)) = bloom {
+        if let Some((_, _, values)) = parameter {
             for value in values {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -259,11 +271,15 @@ mod tests {
         };
         let textures = [11, 12, 13].map(|id| key(types::DDS, id));
         let mirror = matd(FLAT_MIRROR_SHADER, textures[0], None);
-        let opaque = matd(2, textures[1], Some((1, &[0.5_f32.to_bits()])));
+        let opaque = matd(
+            2,
+            textures[1],
+            Some((BLOOM_FACTOR, 1, &[0.5_f32.to_bits()])),
+        );
         let transform = matd(
             FULL_BRIGHT_SHADER,
             textures[2],
-            Some((1, &[1.0_f32.to_bits()])),
+            Some((BLOOM_FACTOR, 1, &[1.0_f32.to_bits()])),
         );
         let mut set = b"MTST".to_vec();
         for word in [0_u32, 0, 3, 2, 3, 0, 2, 0] {
@@ -321,7 +337,13 @@ mod tests {
             (0.25, textures[1]),
             (2.0, textures[2]),
         ]
-        .map(|(factor, texture)| matd(FULL_BRIGHT_SHADER, texture, Some((1, &[factor.to_bits()]))));
+        .map(|(factor, texture)| {
+            matd(
+                FULL_BRIGHT_SHADER,
+                texture,
+                Some((BLOOM_FACTOR, 1, &[factor.to_bits()])),
+            )
+        });
         let graph = Rcol {
             version: 3,
             public: 4,
@@ -337,7 +359,7 @@ mod tests {
         let material = Material::load(&graph, 1, 4).unwrap();
         assert_eq!(material.surface.shader, Some(FULL_BRIGHT_SHADER));
         assert_eq!(material.surface.bloom_factor, Some(0.75));
-        assert_eq!(material.surface.bloom_texture, Some(textures[0]));
+        assert_eq!(material.surface.diffuse, Some(textures[0]));
         assert_eq!(
             material.textures,
             textures.map(|texture| TextureBinding {
@@ -347,7 +369,7 @@ mod tests {
         );
         let direct = Material::load(&graph, 4, 0).unwrap();
         assert_eq!(direct.surface.bloom_factor, Some(2.0));
-        assert_eq!(direct.surface.bloom_texture, Some(textures[2]));
+        assert_eq!(direct.surface.diffuse, Some(textures[2]));
     }
 
     #[test]
@@ -366,10 +388,36 @@ mod tests {
             (1, &[f32::INFINITY.to_bits()]),
             (1, &[(-1.0_f32).to_bits()]),
         ] {
-            let bytes = matd(FULL_BRIGHT_SHADER, EMPTY_KEY, Some((kind, words)));
+            let bytes = matd(
+                FULL_BRIGHT_SHADER,
+                EMPTY_KEY,
+                Some((BLOOM_FACTOR, kind, words)),
+            );
             let surface = Material::default().read_material(&graph, &bytes).unwrap();
             assert_eq!(surface.shader, Some(FULL_BRIGHT_SHADER));
             assert_eq!(surface.bloom_factor, None, "kind={kind}, words={words:?}");
+        }
+    }
+
+    #[test]
+    fn retains_explicit_full_bright_vertex_color_scale_only_when_valid() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        let words = [0.0_f32, 0.25, 2.0].map(f32::to_bits);
+        for (shader, kind, scale, expected) in [
+            (FULL_BRIGHT_SHADER, 1, &words[..], Some([0.0, 0.25, 2.0])),
+            (FULL_BRIGHT_SHADER, 1, &words[..2], None),
+            (FULL_BRIGHT_SHADER, 2, &words[..], None),
+            (FULL_BRIGHT_SHADER, 1, &[0, f32::NAN.to_bits(), 0], None),
+            (FLAT_MIRROR_SHADER, 1, &words[..], None),
+        ] {
+            let bytes = matd(shader, EMPTY_KEY, Some((VERTEX_COLOR_SCALE, kind, scale)));
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.vertex_color_scale, expected);
         }
     }
 }
