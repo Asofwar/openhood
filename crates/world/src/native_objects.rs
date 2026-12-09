@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::Mutex,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -11,7 +11,7 @@ use oh_dbpf::Tgi;
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
 
 // Preserve handle identity across world replacements and across failed lookups on old worlds.
-static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+static NEXT_HANDLE: Mutex<u32> = Mutex::new(1);
 
 /// An OBJN object's saved placement transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,12 +100,16 @@ impl NativeObjects {
         validate_parents(&parents)?;
 
         let count = u32::try_from(objects.len()).context("too many native objects")?;
-        let first = NEXT_HANDLE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(count)
-            })
-            .ok()
-            .context("native object handles exhausted")?;
+        let first = {
+            let mut next = NEXT_HANDLE
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native object handle allocator lock was poisoned"))?;
+            let first = *next;
+            *next = first
+                .checked_add(count)
+                .context("native object handles exhausted")?;
+            first
+        };
 
         let mut world = World::new();
         let mut by_guid = HashMap::with_capacity(objects.len());
