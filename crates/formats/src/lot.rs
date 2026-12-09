@@ -120,7 +120,7 @@ fn finite_float(reader: &mut Reader<'_>, field: &'static str) -> Result<f32, Err
     Ok(value)
 }
 
-/// A version-four roof definition and its unresolved material ordinals.
+/// A roof definition and its unresolved material ordinals.
 #[derive(Debug)]
 pub struct Roof {
     pub material_refs: [u16; 2],
@@ -141,23 +141,27 @@ pub struct RoofPiece {
     pub height: f32,
 }
 
-/// Reads the version-four roof header and fixed-size pieces.
+/// Reads version-four and version-six roof definitions with 34-byte pieces.
 pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
     const PIECE_SIZE: usize = 34;
     let mut reader = Reader::new(bytes, "roof definition");
     let version = reader.word()?;
-    if version != 4 {
-        return Err(Error::Version {
-            kind: "roof",
-            version,
-        });
-    }
+    let header_tail = match version {
+        4 => 5,
+        6 => 10,
+        _ => {
+            return Err(Error::Version {
+                kind: "roof",
+                version,
+            });
+        }
+    };
     let material_refs = [
         u16::from_le_bytes(reader.array()?),
         u16::from_le_bytes(reader.array()?),
     ];
     let default_height = roof_float(&mut reader)?;
-    reader.skip(5)?;
+    reader.skip(header_tail)?;
     let count = reader.count()?;
     if count.checked_mul(PIECE_SIZE) != Some(reader.remaining().len()) {
         return Err(Error::Invalid("roof piece table length"));
@@ -876,10 +880,15 @@ fn read_inline_preset<'a>(
     let flags = reader.word()?;
     let length = reader.count()?;
     let material = reader.take(length)?;
-    let [count] = reader.array()?;
-    let references = (0..count)
-        .map(|_| reader.array().map(u16::from_le_bytes))
-        .collect::<Result<_, _>>()?;
+    let references = if expected_version.is_none() && (version, flags, length) == (2, 2, 0) {
+        // An empty Model preset ends at the material length, unlike a surface preset.
+        Vec::new()
+    } else {
+        let [count] = reader.array()?;
+        (0..count)
+            .map(|_| reader.array().map(u16::from_le_bytes))
+            .collect::<Result<_, _>>()?
+    };
     Ok(CompositorPreset {
         external_ordinal,
         version,

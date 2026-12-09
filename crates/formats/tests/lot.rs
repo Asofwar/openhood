@@ -82,6 +82,51 @@ fn reads_a_version_four_roof_and_rejects_incomplete_records() {
 }
 
 #[test]
+fn reads_version_six_roof_pieces_after_the_longer_header() {
+    let mut bytes = 6u32.to_le_bytes().to_vec();
+    bytes.extend([11u16, 12].into_iter().flat_map(u16::to_le_bytes));
+    bytes.extend(0.5f32.to_le_bytes());
+    bytes.extend(1..=10);
+    words(&mut bytes, &[2]);
+    for id in [20, 41] {
+        words(
+            &mut bytes,
+            &[
+                id,
+                2f32.to_bits(),
+                6f32.to_bits(),
+                1,
+                7f32.to_bits(),
+                9f32.to_bits(),
+                1,
+            ],
+        );
+        bytes.extend(13u16.to_le_bytes());
+        bytes.extend(0.25f32.to_le_bytes());
+    }
+
+    let roof = lot::parse_roof(&bytes).unwrap();
+    assert_eq!(roof.material_refs, [11, 12]);
+    assert_eq!(roof.default_height, 0.5);
+    assert_eq!(roof.pieces.len(), 2);
+    let [first, last] = roof.pieces.as_slice() else {
+        panic!("expected two roof pieces");
+    };
+    assert_eq!(first.id, 20);
+    assert_eq!(last.id, 41);
+    assert_eq!(last.start, [2., 6.]);
+    assert_eq!(last.end, [7., 9.]);
+    assert_eq!(last.floors, [1, 1]);
+    assert_eq!(last.shape_ref, 13);
+    assert_eq!(last.height, 0.25);
+    for end in 0..bytes.len() {
+        assert!(lot::parse_roof(&bytes[..end]).is_err());
+    }
+    bytes.extend([1]);
+    assert!(lot::parse_roof(&bytes).is_err());
+}
+
+#[test]
 fn wall_graph_resolves_sparse_vertex_ids_and_preserves_edge_labels() {
     let mut bytes = Vec::new();
     words(&mut bytes, &[1, 0, 9, 7, 4, 53, 14, 2]);
@@ -265,6 +310,53 @@ fn lot_object_container_checks_record_region_and_reads_component_versions() {
     saved[48..52].fill(0);
     saved[44..48].copy_from_slice(&trailer_offset.to_le_bytes());
     assert!(lot::parse_placements(&saved).is_err());
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_SAVED_LOT_PACKAGE with the Aurora Skies P01 save"]
+fn reads_saved_aurora_skies_lot_placements() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("OPENHOOD_SAVED_LOT_PACKAGE")
+        .ok_or("set OPENHOOD_SAVED_LOT_PACKAGE to the saved Aurora Skies NHD")?;
+    let package = oh_dbpf::Package::open(std::path::Path::new(&path))?;
+    let key: oh_dbpf::Tgi = "D063545B:00000000:AE66005049690AF0".parse()?;
+    let read = |key| {
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .ok_or(oh_dbpf::DbpfError::OutOfBounds("saved lot resource"))?;
+        package.read(entry)
+    };
+    let descriptor_data = read(key)?;
+    let descriptor = lot::parse_description(&descriptor_data)?;
+    let object_data = read(lot::companion_key(key, types::LOT_OBJECTS))?;
+    let placements = lot::parse_placements(&object_data)?;
+    let keys_data = read(oh_dbpf::Tgi {
+        group: 0x00f0_b54d,
+        ..lot::companion_key(key, types::LOT_KEYS)
+    })?;
+    let keys = lot::parse_key_table(&keys_data)?;
+    assert_eq!(placements.origin, descriptor.origin);
+    assert_eq!(placements.heading, descriptor.heading);
+    assert_eq!(placements.record_count, 601);
+    let mut records = 0;
+    let mut catalog_transforms = 0;
+    let result = placements.read_records(&keys, |placement| {
+        records += 1;
+        if placement.transform.is_some()
+            && keys
+                .keys
+                .get(&placement.prefix.catalog_ref)
+                .is_some_and(|key| key.type_id == types::OBJD)
+        {
+            catalog_transforms += 1;
+        }
+    });
+    println!("Read {records} records with {catalog_transforms} catalog transforms");
+    result?;
+    assert_eq!(records, 601);
+    assert_eq!(catalog_transforms, 598);
+    Ok(())
 }
 
 fn descriptor(version: u16) -> Vec<u8> {

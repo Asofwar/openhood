@@ -405,6 +405,19 @@ pub fn open_lot(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
+    open_lot_with_install(preset, sources, (None, None), locale, budget, gpu, preview)
+}
+
+/// Opens a lot using explicit game and user-content roots when provided.
+pub fn open_lot_with_install(
+    preset: &str,
+    sources: &[PathBuf],
+    (game_dir, user_dir): (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
     let mut issues = Vec::new();
@@ -428,8 +441,11 @@ pub fn open_lot(
         scene.replace(imported.spec)?;
         issues = imported.issues;
         installed_parts = Some(imported.catalog);
-        if let Some(root) = std::env::var_os("OPENHOOD_GAME_DIR").filter(|root| !root.is_empty()) {
-            match GameInstall::discover_with_user_content(Path::new(&root), None) {
+        let configured_root = std::env::var_os("OPENHOOD_GAME_DIR")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from);
+        if let Some(root) = game_dir.or(configured_root.as_deref()) {
+            match GameInstall::discover_with_user_content(root, user_dir) {
                 Ok(install) => mounts.extend_from_slice(install.sources()),
                 Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
             }
@@ -561,6 +577,7 @@ fn prepare_open_lot(
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
+    let mut wall_elevations = BTreeMap::new();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -582,6 +599,7 @@ fn prepare_open_lot(
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
+        wall_elevations = parts.wall_elevations;
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -1049,6 +1067,7 @@ fn prepare_open_lot(
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
+        &wall_elevations,
         atlas_gable,
     )?
     .map(|structures| -> Result<_> {

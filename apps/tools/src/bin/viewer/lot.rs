@@ -21,7 +21,7 @@ use oh_tools::lot_data::{
     character_demo::{AudioCounts, CourtyardSession},
     demo,
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
+    viewer::{open_lot_with_install, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
 };
 use oh_ui::viewer;
 
@@ -181,7 +181,7 @@ impl LotApp {
     pub(super) fn new(
         cc: &eframe::CreationContext<'_>,
         preset: String,
-        sources: Vec<PathBuf>,
+        (sources, game_dir, user_dir): (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>),
         locale: u8,
         cache_mib: usize,
         start_character: bool,
@@ -206,9 +206,10 @@ impl LotApp {
             .spawn(move || {
                 while let Ok(first) = incoming.recv() {
                     let (id, source) = incoming.try_iter().last().unwrap_or(first);
-                    let result = open_lot(
+                    let result = open_lot_with_install(
                         &source,
                         &sources,
+                        (game_dir.as_deref(), user_dir.as_deref()),
                         locale,
                         budget,
                         (&device, &queue),

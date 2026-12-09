@@ -6,6 +6,31 @@ use oh_formats::{lot, types};
 use predicates::prelude::*;
 
 #[test]
+#[ignore = "requires OPENHOOD_SAVED_LOT_PACKAGE with the Aurora Skies P01 save"]
+fn imports_furniture_from_the_saved_aurora_skies_lot() -> anyhow::Result<()> {
+    let path = std::env::var_os("OPENHOOD_SAVED_LOT_PACKAGE")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            anyhow::anyhow!("set OPENHOOD_SAVED_LOT_PACKAGE to the saved Aurora Skies NHD")
+        })?;
+    let key = "D063545B:00000000:AE66005049690AF0".parse()?;
+    let imported = oh_tools::lot_data::installed::read_lot(&path, key)?;
+    assert_eq!(imported.spec.size, [64, 64]);
+    assert!(
+        imported
+            .issues
+            .iter()
+            .all(|issue| !issue.starts_with("World lot objects:")),
+        "{:?}",
+        imported.issues
+    );
+    let count = imported.spec.objects.len();
+    println!("Imported {count} root objects from the saved lot");
+    assert_eq!(count, 535);
+    Ok(())
+}
+
+#[test]
 fn audits_every_descriptor_without_printing_lot_payloads() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let packages = root.path().join("GameData/Shared/Packages");
@@ -146,28 +171,8 @@ fn reads_the_building_graphs_of_an_installed_residential_lot() -> anyhow::Result
         .iter()
         .all(|component| placements.component_versions.contains_key(component)));
     let mut records = Vec::new();
-    let result = placements.read_records(&placement_keys, |record| records.push(record));
-    match result {
-        Ok(()) => assert_eq!(records.len(), 64),
-        Err(lot::Error::Component {
-            record,
-            hash: 0xee17_c6ad,
-            version: 7,
-            source,
-        }) => {
-            assert_eq!(records.len(), 7);
-            assert_eq!(record as usize, records.len());
-            assert!(matches!(
-                *source,
-                lot::Error::Invalid("saved lot object animation state")
-            ));
-            println!(
-                "{key}: decoded {} placements, next record has saved animation state",
-                records.len()
-            );
-        }
-        Err(other) => return Err(other.into()),
-    }
+    placements.read_records(&placement_keys, |record| records.push(record))?;
+    assert_eq!(records.len(), 64);
     assert_eq!(records[0].prefix.id, first.id);
     let transform = records[0].transform.as_ref().unwrap();
     assert!((transform.position[1] - placements.origin[1] - 0.75).abs() < 1e-5);

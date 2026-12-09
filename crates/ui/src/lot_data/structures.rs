@@ -161,6 +161,7 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         None,
     )
 }
@@ -195,6 +196,7 @@ pub(super) fn prepare_structures_with_details(
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
+    wall_elevations: &BTreeMap<u32, f32>,
     atlas_gable: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
@@ -247,9 +249,13 @@ pub(super) fn prepare_structures_with_details(
                 (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
             }
         };
+        let elevation = wall_elevations
+            .get(&wall.id)
+            .copied()
+            .unwrap_or(elevations[&wall.level]);
         let mut face = |material, facing, back| {
             let first = mesh.indices.len();
-            wall_faces(&mut mesh, wall, from, to, elevations[&wall.level], back);
+            wall_faces(&mut mesh, wall, from, to, elevation, back);
             push_part(
                 &mut mesh,
                 &mut parts,
@@ -713,6 +719,7 @@ mod tests {
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             None,
         )?
         .unwrap();
@@ -740,6 +747,42 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_can_use_its_own_elevation_within_a_level() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        let wall = &mut lot.walls[0];
+        wall.height = 3.;
+        wall.openings.clear();
+        let (id, level) = (wall.id, wall.level);
+        let structures = prepare_structures_with_details(
+            &lot,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::from([(id, 0.75)]),
+            None,
+        )?
+        .unwrap();
+        let (ordinal, part) = structures
+            .parts()
+            .iter()
+            .enumerate()
+            .find(|(_, part)| part.kind == StructureKind::Wall && part.id == id)
+            .unwrap();
+        assert_eq!(part.level, level);
+        let mesh = structures.mesh();
+        let mut heights: Vec<_> = mesh.parts[ordinal]
+            .clone()
+            .map(|i| mesh.vertices[mesh.triangles[i as usize] as usize].position[1])
+            .collect();
+        heights.sort_by(f32::total_cmp);
+        heights.dedup();
+        assert_eq!(heights, [0.75, 3.75]);
+        Ok(())
+    }
+
+    #[test]
     fn a_mixed_floor_draws_only_its_painted_sectors_at_the_correct_elevation() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
         lot.floors.truncate(1);
@@ -760,6 +803,7 @@ mod tests {
                         sectors: Some([Some(floor.material), None, None, None]),
                     },
                 )]),
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 None,
             )?

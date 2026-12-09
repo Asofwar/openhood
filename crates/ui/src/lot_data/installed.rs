@@ -100,6 +100,7 @@ pub(super) struct CatalogParts {
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
     pub upper_edges: Vec<roofs::UpperEdge>,
+    pub wall_elevations: BTreeMap<u32, f32>,
     pub world_ground: Option<world_ground::WorldGround>,
     pub object_appearance: ObjectAppearance,
     pub finishes: finishes::Bindings,
@@ -184,6 +185,7 @@ pub(super) fn read_lot_with_ground_context(
     }
     let mut upper_edges = Vec::new();
     let mut wall_labels = BTreeMap::new();
+    let mut wall_elevations = BTreeMap::new();
     match read_walls(
         &package,
         key,
@@ -191,6 +193,7 @@ pub(super) fn read_lot_with_ground_context(
         &mut spec,
         &mut upper_edges,
         &mut wall_labels,
+        &mut wall_elevations,
     ) {
         Ok(skipped) if skipped > 0 => issues.push(format!(
             "Skipped {skipped} wall edges without two supported elevation planes and matching side attributes"
@@ -282,6 +285,7 @@ pub(super) fn read_lot_with_ground_context(
             roof,
             attachments,
             upper_edges,
+            wall_elevations,
             world_ground,
             object_appearance: object_recipes,
             finishes,
@@ -379,6 +383,7 @@ fn read_walls(
     spec: &mut LotSpec,
     upper_edges: &mut Vec<roofs::UpperEdge>,
     wall_labels: &mut BTreeMap<u32, [u32; 2]>,
+    wall_elevations: &mut BTreeMap<u32, f32>,
 ) -> Result<usize> {
     let graph = lot::parse_walls(&resource(
         package,
@@ -420,24 +425,18 @@ fn read_walls(
         if a == b {
             continue;
         }
-        let existing_level = spec.levels.iter().find(|item| item.id == level);
+        let Some(level_elevation) = spec.levels.iter().find(|item| item.id == level) else {
+            continue;
+        };
         let [Some(bottom_a), Some(bottom_b)] = [a, b].map(|[x, z]| heights.sample(level, x, z))
         else {
             continue;
         };
-        let required_bottom = if level == 0 {
-            ground
-        } else {
-            existing_level.map(|item| item.elevation)
-        };
-        if bottom_a != bottom_b
-            || required_bottom.is_some_and(|height| height != bottom_a)
-            || existing_level.is_none()
-        {
+        if bottom_a != bottom_b || (level == 0 && ground.is_some_and(|height| height != bottom_a)) {
             continue;
         }
         let [Some(top_a), Some(top_b)] = [a, b].map(|[x, z]| heights.sample(next, x, z)) else {
-            if level > 0 {
+            if level > 0 && level_elevation.elevation == bottom_a {
                 upper_edges.push(roofs::UpperEdge {
                     level,
                     points: [a, b],
@@ -450,6 +449,8 @@ fn read_walls(
         }
         if level == 0 {
             ground = Some(bottom_a);
+        } else if bottom_a != level_elevation.elevation {
+            wall_elevations.insert(edge.id, bottom_a);
         }
         spec.walls.push(WallSpec {
             id: edge.id,
@@ -787,4 +788,48 @@ fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
         .find(|entry| entry.tgi == key)
         .with_context(|| format!("missing {key} in selected world"))?;
     package.read(entry).with_context(|| format!("read {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_walls_meet_the_upper_slab() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let walls = &lot.spec.walls;
+        let supported = walls
+            .iter()
+            .filter(|wall| {
+                wall.level == 2
+                    && lot.catalog.wall_elevations.get(&wall.id) == Some(&0.75)
+                    && wall.height == 3.
+            })
+            .count();
+        let slab = lot
+            .spec
+            .floors
+            .iter()
+            .filter(|floor| floor.level == 3)
+            .count();
+        let slab_elevation = lot
+            .spec
+            .levels
+            .iter()
+            .find(|level| level.id == 3)
+            .map(|level| level.elevation);
+        println!(
+            "walls={} slab_supports={supported} slab_cells={slab}",
+            walls.len()
+        );
+        assert_eq!((walls.len(), supported, slab), (792, 116, 603));
+        assert_eq!(slab_elevation, Some(3.75));
+        Ok(())
+    }
 }

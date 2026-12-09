@@ -58,7 +58,7 @@ struct Args {
     #[arg(long, value_name = "NAME", conflicts_with_all = ["demo", "find", "character", "lot"])]
     clip: Option<String>,
     /// Open demo:courtyard, an authored JSON lot or world:<path>#<LDES key>.
-    #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
+    #[arg(long, value_name = "PRESET", conflicts_with_all = ["find", "demo", "character"])]
     lot: Option<String>,
     /// Use the original clear-noon light direction for a supported installed world lot.
     #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "verify_character", "trace_household", "trace_social"])]
@@ -277,7 +277,7 @@ fn main() -> Result<()> {
                 (Some(preset), _) => Ok(Box::new(lot::LotApp::new(
                     cc,
                     preset.clone(),
-                    args.lot_assets,
+                    (args.lot_assets, args.game_dir, args.user_dir),
                     locale,
                     args.cache_mib,
                     args.character_demo,
@@ -664,6 +664,24 @@ fn upload(
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn saved_lot_accepts_explicit_game_and_user_content_roots() {
+        let args = Args::try_parse_from([
+            "viewer",
+            "Game Install",
+            "--user-dir",
+            "User Data",
+            "--lot",
+            "world:Sample_0x12345678.nhd#D063545B:00000000:0000000000000001",
+            "--lot-assets",
+            "Sample.world",
+        ])
+        .unwrap();
+        assert_eq!(args.game_dir, Some(PathBuf::from("Game Install")));
+        assert_eq!(args.user_dir, Some(PathBuf::from("User Data")));
+        assert_eq!(args.lot_assets, [PathBuf::from("Sample.world")]);
+    }
 
     #[test]
     fn clear_noon_requires_visual_lot_mode() {

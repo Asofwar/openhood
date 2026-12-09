@@ -8,6 +8,8 @@ use crate::{
     speedtree, types,
 };
 
+mod animation;
+
 /// A version-twenty placement container with an opaque record region.
 #[derive(Debug)]
 pub struct Placements<'a> {
@@ -444,13 +446,7 @@ fn read_plant_group(
 
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
-        (0xee17_c6ad, 7) => {
-            reader.skip(2)?;
-            if reader.array::<1>()? != [0] {
-                return Err(Error::Invalid("saved lot object animation state"));
-            }
-            0
-        }
+        (0xee17_c6ad, 7) => return animation::read_component(reader),
         (0x2317_7498, _) => {
             let layout = reader.word()?;
             let (length, tail) = match layout {
@@ -505,6 +501,11 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             reader.skip(4)?;
             usize::from(reader.array::<1>()?[0] != 0) * 28
         }
+        (0x61bd_317c, 6) => {
+            reader.skip(12)?;
+            let has_pose = reader.array::<1>()?[0] != 0;
+            12 + usize::from(has_pose) * 28
+        }
         _ => return Err(Error::Invalid("unsupported lot object component")),
     };
     Ok(reader.skip(trailing)?)
@@ -544,7 +545,8 @@ fn read_model<'a>(
     let preset = u16::from_le_bytes(reader.array()?);
     let model_preset = (key_type(preset) != 0)
         .then(|| read_inline_preset(reader, preset, None))
-        .transpose()?;
+        .transpose()?
+        .filter(|preset| !preset.material.is_empty());
     reader.skip(if version == 14 { 36 } else { 37 })?;
     Ok(model_preset)
 }
@@ -552,6 +554,38 @@ fn read_model<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_saved_steering_with_or_without_a_pose() {
+        for (flag, length) in [(0, 25), (1, 53)] {
+            let mut data = vec![0; length + 1];
+            data[12] = flag;
+            data[length] = 0xa7;
+            let mut reader = Reader::new(&data, "saved steering");
+            skip_component(&mut reader, 0x61bd_317c, 6).unwrap();
+            assert_eq!(reader.remaining(), [0xa7]);
+            let mut truncated = Reader::new(&data[..length - 1], "saved steering");
+            assert!(skip_component(&mut truncated, 0x61bd_317c, 6).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_saved_model_preset_ends_at_the_material_length() {
+        let mut data: Vec<_> = [2u32, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        data.extend([1, 3, 0, 0xa7]);
+        let mut model = Reader::new(&data, "saved model preset");
+        let preset = read_inline_preset(&mut model, 7, None).unwrap();
+        assert!(preset.references.is_empty());
+        assert_eq!(model.remaining(), [1, 3, 0, 0xa7]);
+
+        let mut surface = Reader::new(&data, "surface preset");
+        let preset = read_inline_preset(&mut surface, 7, Some(2)).unwrap();
+        assert_eq!(preset.references, [3]);
+        assert_eq!(surface.remaining(), [0xa7]);
+    }
 
     fn inline(rules: &[u32]) -> Vec<u8> {
         let mut bytes = Vec::new();
