@@ -14,8 +14,12 @@ use oh_vfs::GameInstall;
 struct IndexedWorld {
     path: PathBuf,
     entries: usize,
-    lot_locations: usize,
-    lot_descriptions: usize,
+    lots: WorldLots,
+}
+
+pub(crate) struct WorldLots {
+    pub(crate) lot_locations: usize,
+    pub(crate) lot_descriptions: usize,
 }
 
 static WORLD_LOAD: OnceLock<Result<IndexedWorld>> = OnceLock::new();
@@ -33,8 +37,8 @@ pub(crate) fn request(name: &str) {
                     "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
                     name.to_string_lossy(),
                     world.entries,
-                    world.lot_locations,
-                    world.lot_descriptions
+                    world.lots.lot_locations,
+                    world.lots.lot_descriptions
                 );
                 Ok(world)
             }
@@ -72,6 +76,16 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
     );
     let package =
         Package::open(&path).with_context(|| format!("open world package {}", path.display()))?;
+    let lots = index_lots(&package)?;
+    Ok(IndexedWorld {
+        path,
+        entries: package.entries().len(),
+        lots,
+    })
+}
+
+/// Counts lot locations and validates each lot descriptor in a world package.
+pub(crate) fn index_lots(package: &Package) -> Result<WorldLots> {
     let mut lot_locations = 0;
     let mut lot_descriptions = 0;
     for entry in package.entries() {
@@ -88,9 +102,7 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
             _ => {}
         }
     }
-    Ok(IndexedWorld {
-        path,
-        entries: package.entries().len(),
+    Ok(WorldLots {
         lot_locations,
         lot_descriptions,
     })

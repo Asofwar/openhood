@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::save_slot::IndexedSaveSlot;
+use crate::{save_slot::IndexedSaveSlot, world_load::index_lots};
 
 const SLOT_ID: &str = "openhood-explicit-slot";
 
@@ -36,16 +36,31 @@ pub(crate) fn create(id: Option<&str>) -> u32 {
     let Some(next_id) = saves.last_id.checked_add(1) else {
         return 0;
     };
-    let Ok(slot) = IndexedSaveSlot::open(Path::new(&path)) else {
-        let _ = writeln!(io::stderr().lock(), "Cannot index the selected save slot.");
+    let slot = match IndexedSaveSlot::open(Path::new(&path)) {
+        Ok(slot) => slot,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot index the selected save slot: {error:#}"
+            );
+            return 0;
+        }
+    };
+    let Ok(lots) = index_lots(slot.active_world()) else {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot parse lot descriptions in the selected save world."
+        );
         return 0;
     };
     let _ = writeln!(
         io::stdout().lock(),
-        "BOOT_STAGE\tIndexed local save ({} world containers, {} DBPF containers, {} entries)",
+        "BOOT_STAGE\tIndexed local save ({} world containers, {} DBPF containers, {} entries; selected world: {} lot locations, {} lot descriptions)",
         slot.world_count(),
         slot.package_count(),
-        slot.entry_count()
+        slot.entry_count(),
+        lots.lot_locations,
+        lots.lot_descriptions
     );
     saves.last_id = next_id;
     saves.selected = Some((next_id, slot));
