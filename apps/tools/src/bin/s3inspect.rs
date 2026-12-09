@@ -94,6 +94,9 @@ enum Command {
         /// Default CPU aggregate output from tracy-csvexport --sep '|'.
         #[arg(long)]
         tracy: PathBuf,
+        /// Optional CPU interval output from tracy-csvexport --unwrap --sep '|'.
+        #[arg(long)]
+        tracy_timeline: Option<PathBuf>,
         /// Optional process-memory.json from one of the captures.
         #[arg(long)]
         memory: Option<PathBuf>,
@@ -294,8 +297,15 @@ fn main() -> Result<()> {
         Command::ProfileSummary {
             mono,
             tracy,
+            tracy_timeline,
             memory,
-        } => profile_summary::run(&mono, &tracy, memory.as_deref(), &mut output),
+        } => profile_summary::run(
+            &mono,
+            &tracy,
+            tracy_timeline.as_deref(),
+            memory.as_deref(),
+            &mut output,
+        ),
         Command::NativeStubs {
             game_dir,
             cecil,

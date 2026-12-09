@@ -16,6 +16,25 @@ const AGGREGATE_HEADERS: [&str; 10] = [
     "std_ns",
 ];
 
+pub(super) const WORKLOAD_ZONE: &str = "oh-scriptcore::profile_workload";
+
+pub(super) enum ZoneKind {
+    Workload,
+    Native,
+    Wait,
+}
+
+pub(super) fn zone_kind(name: &str) -> Option<ZoneKind> {
+    match name {
+        WORKLOAD_ZONE => Some(ZoneKind::Workload),
+        "oh-scripthost::driver_idle_wait" | "oh-scripthost::worker_permit_wait" => {
+            Some(ZoneKind::Wait)
+        }
+        name if name.starts_with("oh-scriptcore::") => Some(ZoneKind::Native),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TracySummary {
     pub(super) native: Vec<Zone>,
@@ -64,9 +83,9 @@ fn summarize(input: impl Read) -> Result<TracySummary> {
             counts,
             total_ns,
         } = row?;
-        let zones = match name.as_str() {
-            "oh-scripthost::driver_idle_wait" | "oh-scripthost::worker_permit_wait" => &mut waits,
-            name if name.starts_with("oh-scriptcore::") => &mut native,
+        let zones = match zone_kind(&name) {
+            Some(ZoneKind::Wait) => &mut waits,
+            Some(ZoneKind::Native) => &mut native,
             _ => continue,
         };
         let zone = zones.entry(name.clone()).or_insert(Zone {
@@ -109,6 +128,7 @@ mod tests {
              oh-scriptcore::B|C:\\some,path.rs|1|7|1|1|7|7|7|0\n\
              oh-scriptcore::A|a.rs|2|3|1|2|1|1|2|0\n\
              oh-scriptcore::A|b.rs|3|4|1|1|4|4|4|0\n\
+             oh-scriptcore::profile_workload|a.rs|3|100|1|1|100|100|100|0\n\
              oh-scripthost::driver_idle_wait|driver.rs|4|15|1|2|7|7|8|0\n\
              oh-scripthost::worker_permit_wait|worker.rs|5|21|1|1|21|21|21|0\n\
              oh-scripthost::unrelated|worker.rs|6|200|1|1|200|200|200|0\n"

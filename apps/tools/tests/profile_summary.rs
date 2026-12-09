@@ -54,15 +54,15 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
     });
     fs::write(&memory, samples.to_string())?;
 
-    let report = Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"))
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"));
+    command
         .args(["profile-summary", "--mono"])
         .arg(&mono)
         .arg("--tracy")
         .arg(&tracy)
         .arg("--memory")
-        .arg(&memory)
-        .assert()
-        .success();
+        .arg(&memory);
+    let report = command.assert().success();
     let output = std::str::from_utf8(&report.get_output().stdout)?;
     let methods: Vec<_> = output
         .lines()
@@ -83,5 +83,24 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
     assert!(output.contains("- Method frames open at capture end: 3"));
     assert!(output.contains("| 0 | 1 | 0.500 | 0.500 |"));
     assert!(output.contains("| Private commit | 100 | 90 | -10 |"));
+    assert!(!output.contains("## Tracy workload timeline"));
+
+    let timeline = directory.path().join("timeline.csv");
+    fs::write(
+        &timeline,
+        "name|src_file|src_line|ns_since_start|exec_time_ns|thread|value\n\
+         oh-scriptcore::profile_workload|source.rs|1|0|10000000|2|\n\
+         oh-scriptcore::Probe|source.rs|8|2000000|4000000|2|\n\
+         oh-scripthost::driver_idle_wait|source.rs|9|4000000|4000000|2|\n",
+    )?;
+    let report = command
+        .arg("--tracy-timeline")
+        .arg(&timeline)
+        .assert()
+        .success();
+    let output = std::str::from_utf8(&report.get_output().stdout)?;
+    assert!(output.contains("## Tracy workload timeline"));
+    assert!(output
+        .contains("| 2 (driver) | 2.000 ms (20.00%) | 4.000 ms (40.00%) | 4.000 ms (40.00%) |"));
     Ok(())
 }

@@ -29,17 +29,29 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_connected", ExactSpelling = true)]
         private static extern int ProfileConnected();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_workload", ExactSpelling = true)]
+        private static extern void ProfileWorkload(byte active);
+
         public static byte[] Run()
         {
             try
             {
                 bool profile = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
-                if (profile)
-                    WaitForProfile();
+                if (!profile)
+                    return RunStartup();
 
-                byte[] report = RunStartup();
-                if (profile)
-                    FinishProfile();
+                WaitForProfile();
+                ProfileWorkload(1);
+                byte[] report;
+                try
+                {
+                    report = RunStartup();
+                }
+                finally
+                {
+                    ProfileWorkload(0);
+                }
+                FinishProfile();
                 return report;
             }
             catch (Exception error)

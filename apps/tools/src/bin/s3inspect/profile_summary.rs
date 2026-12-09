@@ -10,6 +10,8 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 
+#[path = "profile_summary/timeline.rs"]
+mod timeline;
 #[path = "profile_summary/tracy.rs"]
 mod tracy;
 
@@ -83,6 +85,7 @@ struct Memory {
 pub(super) fn run(
     mono_path: &Path,
     tracy_path: &Path,
+    tracy_timeline_path: Option<&Path>,
     memory_path: Option<&Path>,
     output: &mut impl Write,
 ) -> Result<()> {
@@ -93,6 +96,7 @@ pub(super) fn run(
         mono_path.display()
     );
     let tracy = tracy::read(tracy_path)?;
+    let timeline = tracy_timeline_path.map(timeline::read).transpose()?;
     let memory: Option<MemoryReport> = memory_path.map(read_json).transpose()?;
 
     writeln!(output, "# Profile summary")?;
@@ -135,6 +139,9 @@ pub(super) fn run(
         &tracy.native,
     )?;
     write_zones(output, "Tracy scheduler wait zones", &tracy.waits)?;
+    if let Some(timeline) = timeline {
+        timeline.write(output)?;
+    }
 
     writeln!(output, "\n## Mono GC pauses\n")?;
     writeln!(
