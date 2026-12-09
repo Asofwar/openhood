@@ -71,7 +71,7 @@ struct Argument {
     kind: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AbiKind {
     Void,
     Scalar(&'static str),
@@ -163,6 +163,7 @@ struct ValidatedImport {
     trace: bool,
     result: AbiKind,
     arguments: Vec<AbiKind>,
+    scheduler: Option<&'static str>,
 }
 
 impl ValidatedImport {
@@ -204,13 +205,59 @@ impl ValidatedImport {
                     .map_err(|error| format!("argument {}: {error}", index + 1))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let scheduler = scheduler_forwarder(&row, trace, result, &arguments)?;
         Ok(Self {
             row,
             trace,
             result,
             arguments,
+            scheduler,
         })
     }
+}
+
+fn scheduler_forwarder(
+    row: &Import,
+    trace: bool,
+    result: AbiKind,
+    arguments: &[AbiKind],
+) -> Result<Option<&'static str>, String> {
+    use AbiKind::{Pointer, Scalar, Void};
+
+    if !trace || row.assembly != "ScriptCore" || row.class != "ScriptCore.Simulator" {
+        return Ok(None);
+    }
+    let (required_result, required_args, body): (AbiKind, &[AbiKind], _) = match row
+        .entry_point
+        .as_str()
+    {
+        "Simulator_SleepImpl" => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "crate::tasks::oh_task_sleep(_arg0)",
+        ),
+        "Simulator_WakeImpl" => (
+            Void,
+            &[Scalar("u64"), Scalar("i8")],
+            "let _ = crate::tasks::oh_task_wake(_arg0, _arg1);",
+        ),
+        "Simulator_GetCurrentTaskImpl" => (Scalar("u64"), &[], "crate::tasks::oh_task_current()"),
+        "Simulator_GetTickCountImpl" => (
+            Scalar("i64"),
+            &[],
+            "i64::try_from(crate::tasks::oh_task_now()).unwrap_or(i64::MAX)",
+        ),
+        "Simulator_AddObjectImpl" => (
+            Void,
+            &[Pointer, Scalar("u64")],
+            "let _ = crate::tasks::oh_task_add_legacy_proxy(_arg0, _arg1);",
+        ),
+        _ => return Ok(None),
+    };
+    if result != required_result || arguments != required_args {
+        return Err("installed task import has an unsupported scheduler signature".to_owned());
+    }
+    Ok(Some(body))
 }
 
 /// Generates Windows x64 extern-system exports for Sims3Common and UTFConnector.
@@ -375,9 +422,13 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         )
         .unwrap();
     }
-    let default = import.result.default_result();
-    if !default.is_empty() {
-        writeln!(output, "    {default}").unwrap();
+    if let Some(body) = import.scheduler {
+        writeln!(output, "    {body}").unwrap();
+    } else {
+        let default = import.result.default_result();
+        if !default.is_empty() {
+            writeln!(output, "    {default}").unwrap();
+        }
     }
     writeln!(output, "}}").unwrap();
 }
@@ -403,6 +454,30 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn binds_the_verified_simulator_sleep_import_only() {
+        let mut real = import(0x0600_0001, "Sims3Common.dll", "Simulator_SleepImpl", "i8");
+        real["assembly"] = json!("ScriptCore");
+        real["class"] = json!("ScriptCore.Simulator");
+        real["arguments"] = json!([{"name": "ticks", "kind": "u32"}]);
+        let mut silent = real.clone();
+        silent["token"] = json!(0x0600_0002);
+        silent["module"] = json!("UTFConnector.dll");
+        let generated = generate_stubs(&json!([real.clone(), silent]).to_string()).unwrap();
+        assert_eq!(
+            generated
+                .rust_source
+                .matches("crate::tasks::oh_task_sleep(_arg0)")
+                .count(),
+            2
+        );
+        real["result"] = json!("i32");
+        let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("unsupported scheduler signature"));
     }
 
     #[test]

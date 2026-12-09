@@ -21,7 +21,8 @@ $shim = Join-Path $shimOut 'oh-compat.dll'
 $test = Join-Path $shimOut 'oh-compat-tests.exe'
 $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
-    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs'
+    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
+    'ManagedTaskBridge.cs', 'TaskProbe.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources

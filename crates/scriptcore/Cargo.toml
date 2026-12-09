@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+oh-scripthost = { path = "../scripthost" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

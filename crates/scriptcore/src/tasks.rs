@@ -1,0 +1,353 @@
+//! Process-local native entry points for the managed worker bridge.
+
+use oh_scripthost::scheduler::ScheduleError;
+use oh_scripthost::task_runtime::{RunningTask, TaskRuntime, TaskRuntimeError, TaskWorker};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+const ERROR: i32 = -1;
+const TICK_ERROR: u64 = u64::MAX;
+
+static TASKS: OnceLock<NativeTasks> = OnceLock::new();
+type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
+static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
+
+thread_local! {
+    static WORKER: RefCell<Option<ActiveTask>> = const { RefCell::new(None) };
+}
+
+struct ActiveTask {
+    task: RunningTask,
+    granted: bool,
+}
+
+struct NativeTasks {
+    runtime: TaskRuntime,
+    pending: Mutex<BTreeMap<u64, Pending>>,
+}
+
+enum Pending {
+    Queued(TaskWorker),
+    Cancelled,
+}
+
+impl NativeTasks {
+    fn new() -> Self {
+        Self {
+            runtime: TaskRuntime::new(0),
+            pending: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn register(&self, id: u64) -> Result<(), TaskRuntimeError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        if pending.contains_key(&id) {
+            return Err(ScheduleError::DuplicateTask(id).into());
+        }
+        let task = self.runtime.register(id)?;
+        pending.insert(id, Pending::Queued(task));
+        Ok(())
+    }
+
+    fn take_worker(&self, id: u64) -> Result<Option<Pending>, TaskRuntimeError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        Ok(pending.remove(&id))
+    }
+
+    fn cancel(&self, id: u64) -> Result<bool, TaskRuntimeError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        if let Some(slot) = pending.get_mut(&id) {
+            // Keep the ID reserved until the managed thread acknowledges the
+            // cancellation. Dropping the token clears any unclaimed permit.
+            return Ok(matches!(
+                std::mem::replace(slot, Pending::Cancelled),
+                Pending::Queued(_)
+            ));
+        }
+        self.runtime.cancel(id)
+    }
+
+    fn abandon(&self, id: u64) -> Result<bool, TaskRuntimeError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        Ok(pending.remove(&id).is_some())
+    }
+}
+
+fn tasks() -> &'static NativeTasks {
+    TASKS.get_or_init(NativeTasks::new)
+}
+
+fn native<T>(on_panic: T, operation: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or(on_panic)
+}
+
+fn status(result: Result<bool, TaskRuntimeError>) -> i32 {
+    result.map(i32::from).unwrap_or(ERROR)
+}
+
+fn valid_id(id: u64) -> bool {
+    id != 0 && id != TICK_ERROR
+}
+
+/// Installs the managed callback. Its thunk must remain rooted for the process lifetime.
+#[no_mangle]
+pub extern "system" fn oh_task_set_legacy_registration(
+    callback: Option<LegacyRegistration>,
+) -> i32 {
+    native(ERROR, || match callback {
+        Some(callback) if LEGACY_REGISTRATION.set(callback).is_ok() => 1,
+        _ => ERROR,
+    })
+}
+
+/// Forwards a COM proxy borrowed from the legacy caller for this synchronous call.
+pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
+    native(ERROR, || match LEGACY_REGISTRATION.get() {
+        Some(register) if !proxy.is_null() => register(proxy, id),
+        _ => ERROR,
+    })
+}
+
+/// Registers a task before its managed thread is started.
+#[no_mangle]
+pub extern "system" fn oh_task_register(id: u64) -> i32 {
+    native(ERROR, || {
+        if !valid_id(id) {
+            return ERROR;
+        }
+        match tasks().register(id) {
+            Ok(()) => 1,
+            Err(TaskRuntimeError::Scheduler(ScheduleError::DuplicateTask(_))) => 0,
+            Err(_) => ERROR,
+        }
+    })
+}
+
+/// Waits on the calling worker until its first permit is granted.
+#[no_mangle]
+pub extern "system" fn oh_task_enter(id: u64) -> i32 {
+    native(ERROR, || {
+        WORKER
+            .try_with(|worker| {
+                let Ok(mut slot) = worker.try_borrow_mut() else {
+                    return ERROR;
+                };
+                if slot.is_some() || !valid_id(id) {
+                    return ERROR;
+                }
+                let token = match tasks().take_worker(id) {
+                    Ok(Some(Pending::Queued(token))) => token,
+                    Ok(Some(Pending::Cancelled)) => return 0,
+                    _ => return ERROR,
+                };
+                match token.wait_for_start() {
+                    Ok(Some(task)) => {
+                        *slot = Some(ActiveTask {
+                            task,
+                            granted: true,
+                        });
+                        1
+                    }
+                    Ok(None) => 0,
+                    Err(_) => ERROR,
+                }
+            })
+            .unwrap_or(ERROR)
+    })
+}
+
+/// Dispatches through an inclusive simulation tick, returning zero when idle.
+#[no_mangle]
+pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
+    native(TICK_ERROR, || {
+        if through == TICK_ERROR {
+            return TICK_ERROR;
+        }
+        tasks()
+            .runtime
+            .dispatch(through)
+            .map(Option::unwrap_or_default)
+            .unwrap_or(TICK_ERROR)
+    })
+}
+
+/// Waits for the current permit to be released without advancing simulation time.
+#[no_mangle]
+pub extern "system" fn oh_task_wait_idle(milliseconds: u32) -> i32 {
+    native(ERROR, || {
+        status(
+            tasks()
+                .runtime
+                .wait_until_idle(Duration::from_millis(u64::from(milliseconds))),
+        )
+    })
+}
+
+/// Returns the current simulation tick or the reserved error value.
+#[no_mangle]
+pub extern "system" fn oh_task_now() -> u64 {
+    native(TICK_ERROR, || tasks().runtime.now().unwrap_or(TICK_ERROR))
+}
+
+/// Cancels a waiting or pending task.
+#[no_mangle]
+pub extern "system" fn oh_task_cancel(id: u64) -> i32 {
+    native(ERROR, || {
+        if !valid_id(id) {
+            return ERROR;
+        }
+        status(tasks().cancel(id))
+    })
+}
+
+/// Releases a registration when the managed thread failed to start.
+#[no_mangle]
+pub extern "system" fn oh_task_abandon(id: u64) -> i32 {
+    native(ERROR, || {
+        if !valid_id(id) {
+            return ERROR;
+        }
+        status(tasks().abandon(id))
+    })
+}
+
+/// Completes the calling worker and acknowledges any cancellation.
+#[no_mangle]
+pub extern "system" fn oh_task_finish() -> i32 {
+    native(ERROR, || {
+        WORKER
+            .try_with(|worker| {
+                let Ok(mut slot) = worker.try_borrow_mut() else {
+                    return ERROR;
+                };
+                let Some(active) = slot.take() else {
+                    return 0;
+                };
+                if active.granted {
+                    status(active.task.finish().map(|()| true))
+                } else {
+                    drop(active);
+                    1
+                }
+            })
+            .unwrap_or(ERROR)
+    })
+}
+
+/// Sleeps for a finite delay and returns an I1 permit flag on resumption.
+#[no_mangle]
+pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
+    native(0, || {
+        WORKER
+            .try_with(|worker| {
+                let Ok(mut slot) = worker.try_borrow_mut() else {
+                    return 0;
+                };
+                let Some(active) = slot.as_mut().filter(|active| active.granted) else {
+                    return 0;
+                };
+                match active.task.sleep(u64::from(delay)) {
+                    Ok(granted) => {
+                        active.granted = granted;
+                        i8::from(granted)
+                    }
+                    Err(_) => 0,
+                }
+            })
+            .unwrap_or(0)
+    })
+}
+
+/// Queues a sleeping worker. Returns zero for an optional request with no sleeper.
+#[no_mangle]
+pub extern "system" fn oh_task_wake(id: u64, assert_if_not_sleeping: i8) -> i8 {
+    native(-1, || {
+        if !valid_id(id) {
+            return -1;
+        }
+        match tasks().runtime.wake(id) {
+            Ok(true) => 1,
+            Ok(false) if assert_if_not_sleeping == 0 => 0,
+            _ => -1,
+        }
+    })
+}
+
+/// Returns the ID of the task holding a permit on the calling thread.
+#[no_mangle]
+pub extern "system" fn oh_task_current() -> u64 {
+    native(0, || {
+        WORKER
+            .try_with(|worker| {
+                worker
+                    .try_borrow()
+                    .ok()
+                    .and_then(|slot| {
+                        slot.as_ref()
+                            .filter(|active| active.granted)
+                            .map(|active| active.task.id())
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdraws_a_granted_worker_that_has_not_entered() {
+        let native = NativeTasks::new();
+        native.register(12).unwrap();
+        assert_eq!(native.runtime.dispatch(0).unwrap(), Some(12));
+        assert!(native.cancel(12).unwrap());
+        assert!(!native.cancel(12).unwrap());
+        assert!(matches!(
+            native.register(12),
+            Err(TaskRuntimeError::Scheduler(ScheduleError::DuplicateTask(
+                12
+            )))
+        ));
+        assert_eq!(native.runtime.dispatch(0).unwrap(), None);
+        assert!(matches!(
+            native.take_worker(12).unwrap(),
+            Some(Pending::Cancelled)
+        ));
+        native.register(12).unwrap();
+        assert_eq!(native.runtime.dispatch(0).unwrap(), Some(12));
+        let Some(Pending::Queued(task)) = native.take_worker(12).unwrap() else {
+            panic!("expected the new worker token");
+        };
+        let running = task.wait_for_start().unwrap().unwrap();
+        assert_eq!(running.id(), 12);
+        running.finish().unwrap();
+    }
+
+    #[test]
+    fn failed_thread_start_releases_cancelled_registration() {
+        let native = NativeTasks::new();
+        native.register(12).unwrap();
+        assert!(native.cancel(12).unwrap());
+        assert!(native.abandon(12).unwrap());
+        assert!(!native.abandon(12).unwrap());
+        native.register(12).unwrap();
+    }
+}
