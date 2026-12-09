@@ -78,7 +78,6 @@ impl SeaMaterialSource<'_> {
 
 pub(super) struct SeaSurface {
     binding: BindGroup,
-    pub(super) bytes: usize,
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
@@ -181,7 +180,7 @@ pub(super) fn upload(
             entry(7, parameters.as_entire_binding()),
         ],
     });
-    Ok(SeaSurface { binding, bytes })
+    Ok(SeaSurface { binding })
 }
 
 pub(super) fn pipeline(

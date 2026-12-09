@@ -184,11 +184,6 @@ impl GpuMesh {
         self.terrain_paint.is_some()
     }
 
-    /// Returns the charged sea material payload for this mesh.
-    pub fn sea_surface_bytes(&self) -> usize {
-        self.sea_surface.as_ref().map_or(0, |surface| surface.bytes)
-    }
-
     /// Returns the paint payload charged to this mesh, excluding inherited world terrain.
     pub fn terrain_paint_bytes(&self) -> usize {
         self.terrain_paint.as_ref().map_or(0, |paint| paint.bytes)
