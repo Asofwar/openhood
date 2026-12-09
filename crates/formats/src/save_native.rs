@@ -3,6 +3,9 @@
 use oh_dbpf::Tgi;
 use thiserror::Error;
 
+pub mod route;
+pub mod sacs;
+
 /// Resource key of the saved world's native payload table.
 pub const NATIVE_PAYLOAD_KEY: Tgi = Tgi {
     type_id: 0xCF84_EC98,

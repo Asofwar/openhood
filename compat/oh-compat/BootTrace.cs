@@ -39,7 +39,7 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
             ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
-            IntPtr scriptBindings, int bindingCount);
+            IntPtr scriptBindings, int bindingCount, ulong globalGroup, IntPtr savedLots, int savedLotCount);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
@@ -226,13 +226,17 @@ namespace OpenHood.Compat
         }
 
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
-            ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount)
+            ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
+            ulong globalGroup, IntPtr savedLots, int savedLotCount)
         {
             try
             {
+                Assembly simInterface = Assembly.Load("SimIFace");
+                Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
-                    Invoke(Assembly.Load("SimIFace"), "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
                     Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
                 }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
@@ -250,7 +254,9 @@ namespace OpenHood.Compat
                     Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
                         bindingCount, taskStacks);
                     Stage("bound staged script proxies (" + proxies.Count + ")");
-                    RunSavedObjectsPostLoad(proxies, taskStacks, taskContexts, invalidContext, nativeReaderHandle);
+                    object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
+                    RunSavedObjectsPostLoad(proxies, taskStacks, taskContexts, invalidContext,
+                        nativeReaderHandle, globalAlarm);
                     return 2;
                 }
                 return 1;
@@ -260,6 +266,82 @@ namespace OpenHood.Compat
                 savedObjectReadFailure = error;
                 return 0;
             }
+        }
+
+        private static void PrepareSavedLots(Assembly simInterface, Assembly gameplay, ulong globalGroup,
+            IntPtr rows, int count)
+        {
+            const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
+            const string worldName = "Sims3.SimIFace.World";
+            const string lotManagerName = "Sims3.Gameplay.Core.LotManager";
+            if (globalGroup == 0 || globalGroup == ulong.MaxValue || count < 0
+                || count > int.MaxValue / lotRowSize || (count != 0 && rows == IntPtr.Zero))
+                throw new InvalidOperationException("Invalid saved lot table.");
+
+            var lotIds = new HashSet<ulong>();
+            var lots = new KeyValuePair<ulong, bool>[count];
+            for (int index = 0; index < count; ++index)
+            {
+                int offset = index * lotRowSize;
+                ulong lotId = unchecked((ulong)Marshal.ReadInt64(rows, offset));
+                int editable = Marshal.ReadInt32(rows, offset + sizeof(ulong));
+                int reserved = Marshal.ReadInt32(rows, offset + sizeof(ulong) + sizeof(int));
+                if (lotId == 0 || lotId == ulong.MaxValue || lotId == globalGroup || !lotIds.Add(lotId)
+                    || (editable != 0 && editable != 1) || reserved != 0)
+                    throw new InvalidOperationException("Invalid saved lot entry.");
+                lots[index] = new KeyValuePair<ulong, bool>(lotId, editable == 1);
+            }
+
+            Type world = simInterface.GetType(worldName, true);
+            Type manager = gameplay.GetType(lotManagerName, true);
+            var globalId = world.GetProperty("GlobalObjectManagerId", BindingFlags.Public | BindingFlags.Static);
+            var lotAdded = world.GetMethod("OnLotAdded", BindingFlags.NonPublic | BindingFlags.Static,
+                null, new[] { typeof(ulong), typeof(bool) }, null);
+            var getLot = manager.GetMethod("GetLot", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(ulong) }, null);
+            if (globalId == null || lotAdded == null || lotAdded.ReturnType != typeof(void) || getLot == null)
+                throw new InvalidOperationException("The saved lot startup contract is unavailable.");
+
+            object id = globalId.GetValue(null, null);
+            if (!Equals(ReadField(id, "mValue"), globalGroup))
+                throw new InvalidOperationException("The world returned a different saved global object group.");
+
+            Invoke(gameplay, lotManagerName, "PreWorldLoad");
+            VerifyRegisteredLot(getLot, ulong.MaxValue, false);
+            foreach (var lot in lots)
+            {
+                lotAdded.Invoke(null, new object[] { lot.Key, lot.Value });
+                VerifyRegisteredLot(getLot, lot.Key, lot.Value);
+            }
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            Stage("registered saved lots through original callbacks (" + count + " lots and world lot)");
+        }
+
+        private static void VerifyRegisteredLot(MethodInfo getLot, ulong lotId, bool editable)
+        {
+            object lot = getLot.Invoke(null, new object[] { lotId });
+            if (lot == null || !Equals(ReadField(lot, "mLotId"), lotId)
+                || !Equals(ReadField(lot, "mIsEditable"), editable))
+                throw new InvalidOperationException("The original callbacks did not register a saved lot.");
+        }
+
+        private static object GetSavedGlobalAlarm(Assembly simInterface, Assembly gameplay, ulong globalGroup)
+        {
+            Type manager = simInterface.GetType("Sims3.SimIFace.LoadSaveManager", true);
+            Type savedLotData = gameplay.GetType("Sims3.Gameplay.Core.Lot+SavedData", true);
+            var getGlobalGroup = manager.GetMethod("GetGlobalObjectGroup", Type.EmptyTypes);
+            object group = getGlobalGroup == null ? null : getGlobalGroup.Invoke(null, null);
+            if (group == null || !Equals(ReadField(group, "mId"), globalGroup))
+                throw new InvalidOperationException("The original reader did not restore the saved global object group.");
+
+            var find = group.GetType().GetMethod("FindAttachedObject", new[] { typeof(Type) });
+            object data = find == null ? null : find.Invoke(group, new object[] { savedLotData });
+            object alarm = ReadField(data, "mAlarmManager");
+            if (alarm == null)
+                throw new InvalidOperationException("The saved world lot has no alarm manager.");
+            Stage("verified saved world alarm in the original global object group");
+            return alarm;
         }
 
         private static Array ReadSavedTaskState(out object invalidContext)
@@ -305,7 +387,8 @@ namespace OpenHood.Compat
         }
 
         private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
-            Dictionary<int, object> taskStacks, Array taskContexts, object invalidContext, uint nativeReaderHandle)
+            Dictionary<int, object> taskStacks, Array taskContexts, object invalidContext,
+            uint nativeReaderHandle, object globalAlarm)
         {
             var scope = new SavedProxyScope(proxies);
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
@@ -320,6 +403,9 @@ namespace OpenHood.Compat
                 Stage("finish saved script objects through LoadSaveManager.EndLoadObjects");
                 endLoadObjects.Invoke(null, null);
                 Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
+                var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
+                if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
+                    throw new InvalidOperationException("The original post-load did not publish the saved world alarm.");
                 Exception lookupFailure = Volatile.Read(ref scope.LookupFailure);
                 if (lookupFailure != null)
                     throw new InvalidOperationException("Unable to marshal a staged script proxy.", lookupFailure);
@@ -538,7 +624,7 @@ namespace OpenHood.Compat
                 if (field != null)
                     return field.GetValue(owner);
             }
-            throw new InvalidOperationException("A required managed household field is unavailable: " + name);
+            throw new InvalidOperationException("A required managed field is unavailable: " + name);
         }
 
         private static void WaitForProfile()

@@ -80,6 +80,18 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
         .map_err(|_| anyhow!("XML lookup already enabled"))
 }
 
+pub(super) fn read_installed_resource(key: Tgi) -> Result<Cow<'static, [u8]>> {
+    let vfs = &XML_RESOURCES
+        .get()
+        .context("installed resources are unavailable")?
+        .vfs;
+    let resource = vfs
+        .get(&key)
+        .with_context(|| format!("missing installed resource {key}"))?;
+    vfs.read(&resource)
+        .with_context(|| format!("read installed resource {key}"))
+}
+
 /// Returns the products detected when the local installation was mounted.
 pub(crate) fn installed_product_flags() -> u32 {
     XML_RESOURCES

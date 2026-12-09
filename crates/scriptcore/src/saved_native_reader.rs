@@ -10,7 +10,7 @@ use std::{ffi::c_void, sync::OnceLock};
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
 
-use crate::saved_world_objects::SavedScriptBinding;
+use crate::{saved_lot_groups::SavedLotBinding, saved_world_objects::SavedScriptBinding};
 
 const READER_TAG: u32 = 0x4100_0000;
 const READER_SLOT_MASK: u32 = 0x00ff_ffff;
@@ -47,6 +47,7 @@ struct Readers {
 struct Reader {
     handle: u32,
     world: NativeObjects,
+    global_object_group: u64,
     payload_types: Vec<Option<u32>>,
     unresolved: UnresolvedPayloads,
 }
@@ -68,6 +69,7 @@ impl UnresolvedPayloads {
 pub(crate) struct SavedNativeReader {
     handle: u32,
     bindings: Vec<SavedScriptBinding>,
+    lots: Vec<SavedLotBinding>,
     object_count: usize,
 }
 
@@ -76,6 +78,8 @@ impl SavedNativeReader {
         world: NativeObjects,
         scripts: impl IntoIterator<Item = SavedScriptBinding>,
         payload_types: Vec<Option<u32>>,
+        global_object_group: u64,
+        lots: Vec<SavedLotBinding>,
     ) -> Result<Self> {
         let mut bindings = Vec::new();
         for binding in scripts {
@@ -111,12 +115,14 @@ impl SavedNativeReader {
         readers.active = Some(Reader {
             handle,
             world,
+            global_object_group,
             payload_types,
             unresolved: UnresolvedPayloads::default(),
         });
         Ok(Self {
             handle,
             bindings,
+            lots,
             object_count,
         })
     }
@@ -127,6 +133,10 @@ impl SavedNativeReader {
 
     pub(crate) fn bindings(&self) -> &[SavedScriptBinding] {
         &self.bindings
+    }
+
+    pub(crate) fn lots(&self) -> &[SavedLotBinding] {
+        &self.lots
     }
 
     pub(crate) fn object_count(&self) -> usize {
@@ -156,6 +166,19 @@ impl Drop for SavedNativeReader {
             readers.active = None;
         }
     }
+}
+
+pub(crate) fn global_object_manager_id() -> u64 {
+    READERS
+        .lock()
+        .ok()
+        .and_then(|readers| {
+            readers
+                .active
+                .as_ref()
+                .map(|reader| reader.global_object_group)
+        })
+        .unwrap_or(0)
 }
 
 pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
@@ -247,16 +270,23 @@ mod tests {
             task_stack_index: 12,
         };
         let world = fixture()?;
-        let reader =
-            SavedNativeReader::mount(world, [binding], vec![Some(0x1122), None, Some(0x3344)])?;
+        let reader = SavedNativeReader::mount(
+            world,
+            [binding],
+            vec![Some(0x1122), None, Some(0x3344)],
+            57,
+            vec![],
+        )?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
+        assert_eq!(global_object_manager_id(), 57);
         assert_eq!(object_is_valid(guid), 1);
         assert_eq!(
             object_resource_key(guid),
             [0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 8, 7, 6, 5, 4, 3, 2, 1]
         );
         assert_eq!(reader.bindings(), [binding]);
+        assert!(reader.lots().is_empty());
         assert_eq!(reader.object_count(), 1);
         assert_eq!(handle >> 24, 0x41);
         assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
@@ -271,10 +301,11 @@ mod tests {
         assert_eq!(unresolved.unrestored, [(0x1122, 2), (0x3344, 1)].into());
         assert!(!can_post_load(handle));
         drop(reader);
+        assert_eq!(global_object_manager_id(), 0);
         assert_eq!(object_is_valid(guid), 0);
         assert_eq!(object_resource_key(guid), [0; 16]);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
-        let replacement = SavedNativeReader::mount(fixture()?, [binding], vec![])?;
+        let replacement = SavedNativeReader::mount(fixture()?, [binding], vec![], 59, vec![])?;
         assert_ne!(replacement.handle(), handle);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
         assert!(replacement.unresolved()?.is_empty());
@@ -289,5 +320,9 @@ mod tests {
         assert_eq!(offset_of!(SavedScriptBinding, guid), 0);
         assert_eq!(offset_of!(SavedScriptBinding, managed_record), 8);
         assert_eq!(offset_of!(SavedScriptBinding, task_stack_index), 12);
+        assert_eq!(size_of::<SavedLotBinding>(), 16);
+        assert_eq!(offset_of!(SavedLotBinding, id), 0);
+        assert_eq!(offset_of!(SavedLotBinding, editable), 8);
+        assert_eq!(offset_of!(SavedLotBinding, reserved), 12);
     }
 }

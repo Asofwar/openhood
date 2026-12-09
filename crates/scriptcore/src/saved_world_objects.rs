@@ -25,6 +25,7 @@ pub(crate) struct SavedWorldObjects {
 #[derive(Debug)]
 pub(crate) struct SavedWorldGroup {
     pub(crate) key: Tgi,
+    pub(crate) data_record: usize,
     pub(crate) origin: [f32; 3],
     pub(crate) heading: f32,
 }
@@ -96,7 +97,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         if classes[class].plain_name() != Some(GROUP_CLASS) {
             continue;
         }
-        let group_id = group_id(graph, &classes, body)
+        let (group_id, data_record) = group_identity(graph, &classes, body)
             .with_context(|| format!("invalid saved group record {index}"))?;
         ensure!(group_ids.insert(group_id), "duplicate saved object group");
         let key = Tgi {
@@ -116,6 +117,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         let keys = lot::parse_key_table(&key_bytes).context("parse saved placement keys")?;
         groups.push(SavedWorldGroup {
             key,
+            data_record,
             origin: placements.origin,
             heading: placements.heading,
         });
@@ -176,7 +178,11 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     Ok(SavedWorldObjects { groups, objects })
 }
 
-fn group_id(graph: &SavedObjects<'_>, classes: &[SavedClass<'_>], body: &[u8]) -> Result<u64> {
+fn group_identity(
+    graph: &SavedObjects<'_>,
+    classes: &[SavedClass<'_>],
+    body: &[u8],
+) -> Result<(u64, usize)> {
     let [id @ .., a, b, c, d] = <[u8; 12]>::try_from(body).context("saved group body size")?;
     let target = u32::from_le_bytes([a, b, c, d])
         .checked_sub(1)
@@ -188,7 +194,7 @@ fn group_id(graph: &SavedObjects<'_>, classes: &[SavedClass<'_>], body: &[u8]) -
         classes[class].plain_name() == Some(GROUP_DATA_CLASS),
         "saved group data reference has the wrong type"
     );
-    Ok(u64::from_le_bytes(id))
+    Ok((u64::from_le_bytes(id), target as usize))
 }
 
 fn read_resource<'a>(
@@ -384,6 +390,7 @@ mod tests {
         let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP)?, &graph)?;
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].key.instance, GROUP);
+        assert_eq!(result.groups[0].data_record, 1);
         assert_eq!(result.groups[0].origin, ORIGIN);
         assert_eq!(result.groups[0].heading, HEADING);
         assert_eq!(result.objects.len(), 1);

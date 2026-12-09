@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use oh_formats::{save_native, save_objects};
+use oh_formats::{save_objects, types};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeParent, NativeTransform};
 
 use crate::{
@@ -16,6 +16,8 @@ use crate::{
     save_slot::IndexedSaveSlot,
     save_stream::SaveStream,
     save_stream_bridge,
+    saved_lot_groups::{self, SavedLotBinding},
+    saved_native_payloads,
     saved_native_reader::SavedNativeReader,
     saved_world_objects::{self, SavedWorldObjects},
     world_load::index_lots,
@@ -132,7 +134,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         saved_household.member_ids.len(),
     );
     let native_reader = match saved_world_objects::parse(&package, &graph)
-        .and_then(|saved| stage_native_world(saved, slot))
+        .and_then(|saved| stage_native_world(saved, slot, &graph))
     {
         Ok(reader) => Some(reader),
         Err(error) => {
@@ -181,25 +183,36 @@ fn read_saved_objects(id: u32) -> Result<()> {
 fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
+    graph: &save_objects::SavedObjects<'_>,
 ) -> Result<SavedNativeReader> {
-    let raw_payloads = slot.active_world_native_payloads()?;
-    let payload_types = if let Some(bytes) = &raw_payloads {
-        let payloads = save_native::parse(bytes).context("index saved native payload table")?;
-        let mut types = vec![None; payloads.len()];
-        for (ordinal, payload) in payloads.iter() {
-            types[ordinal] = Some(payload.type_id);
-        }
-        let _ = writeln!(
-            io::stdout().lock(),
-            "BOOT_STAGE\tIndexed saved native payload table ({} slots, {} payloads)",
-            types.len(),
-            types.iter().flatten().count(),
+    let mut lot_ids = std::collections::BTreeSet::new();
+    let mut saved_lots = Vec::new();
+    for entry in slot
+        .active_world()
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+    {
+        let id = entry.tgi.instance;
+        ensure!(
+            id != 0 && id != u64::MAX && lot_ids.insert(id),
+            "invalid or duplicate saved lot ID"
         );
-        types
-    } else {
-        Vec::new()
-    };
-
+        // The explicit save path uses the stock normal startup mode, in which lots are editable.
+        saved_lots.push(SavedLotBinding {
+            id,
+            editable: 1,
+            reserved: 0,
+        });
+    }
+    let global_object_group = saved_lot_groups::global_group(
+        graph,
+        saved
+            .groups
+            .iter()
+            .map(|group| (group.key.instance, group.data_record)),
+        &lot_ids,
+    )?;
     let groups: HashMap<_, _> = saved
         .groups
         .iter()
@@ -234,7 +247,19 @@ fn stage_native_world(
         })
         .collect::<Result<Vec<_>>>()?;
     let world = NativeObjects::from_saved(objects)?;
-    let handles = SavedNativeReader::mount(world, saved.script_bindings(), payload_types)?;
+    let native_payloads = slot.active_world_native_payloads()?;
+    let payload_types = native_payloads
+        .as_deref()
+        .map(|bytes| saved_native_payloads::validate(bytes, &world))
+        .transpose()?
+        .unwrap_or_default();
+    let handles = SavedNativeReader::mount(
+        world,
+        saved.script_bindings(),
+        payload_types,
+        global_object_group,
+        saved_lots,
+    )?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",

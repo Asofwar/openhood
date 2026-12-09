@@ -377,6 +377,11 @@ fn native_forwarder(
             &[AbiKind::WideString],
             "crate::world_load::request(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default());",
         ),
+            ("ScriptCore.World", "World_GetGlobalObjectManagerId") => (
+                Scalar("u64"),
+                &[],
+                "crate::saved_native_reader::global_object_manager_id()",
+            ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
                 &[AbiKind::Aggregate(16)],

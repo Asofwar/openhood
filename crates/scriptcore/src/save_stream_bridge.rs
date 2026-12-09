@@ -8,6 +8,7 @@ use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedH
 
 use crate::{
     save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE},
+    saved_lot_groups::SavedLotBinding,
     saved_native_reader::{self, ProxyLookup, SavedNativeReader},
     saved_world_objects::SavedScriptBinding,
 };
@@ -21,6 +22,9 @@ type ReadObjects = extern "system" fn(
     *const u64,
     i32,
     *const SavedScriptBinding,
+    i32,
+    u64,
+    *const SavedLotBinding,
     i32,
 ) -> i32;
 static READ_OBJECTS: OnceLock<ReadObjects> = OnceLock::new();
@@ -62,6 +66,8 @@ pub(super) fn read_objects(
     let count = i32::try_from(household.member_ids.len()).context("saved household size")?;
     let bindings = native_reader.map_or(&[][..], SavedNativeReader::bindings);
     let binding_count = i32::try_from(bindings.len()).context("saved script binding count")?;
+    let lots = native_reader.map_or(&[][..], SavedNativeReader::lots);
+    let lot_count = i32::try_from(lots.len()).context("saved lot count")?;
     Ok(read(
         stream.id(),
         native_reader.map_or(0, SavedNativeReader::handle),
@@ -72,6 +78,9 @@ pub(super) fn read_objects(
         count,
         bindings.as_ptr(),
         binding_count,
+        saved_native_reader::global_object_manager_id(),
+        lots.as_ptr(),
+        lot_count,
     ))
 }
 
