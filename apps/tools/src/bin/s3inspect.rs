@@ -17,6 +17,8 @@ use oh_vfs::{GameInstall, Vfs};
 mod assemblies;
 #[path = "s3inspect/audio_formats.rs"]
 mod audio_formats;
+#[path = "s3inspect/bcl_compat.rs"]
+mod bcl_compat;
 #[path = "s3inspect/cas_parts.rs"]
 mod cas_parts;
 #[path = "s3inspect/cas_presets.rs"]
@@ -78,6 +80,11 @@ enum Command {
         /// Generate ScriptCore specification templates in a new or empty directory.
         #[arg(long, value_name = "DIR")]
         templates: Option<PathBuf>,
+    },
+    /// Compare game CLR references against a local Mono base-library profile.
+    BclCompat {
+        game_dir: PathBuf,
+        mono_profile_dir: PathBuf,
     },
     /// List the managed assemblies from the installation's Game/Bin packages.
     Assemblies {
@@ -227,6 +234,10 @@ fn main() -> Result<()> {
             format,
             templates,
         } => native_api::run(&game_dir, format, templates.as_deref(), &mut output),
+        Command::BclCompat {
+            game_dir,
+            mono_profile_dir,
+        } => bcl_compat::run(&game_dir, &mono_profile_dir, &mut output),
         Command::Assemblies { game_dir, extract } => {
             let game_dir = game_dir
                 .or_else(|| std::env::var_os("OPENHOOD_GAME_DIR").map(PathBuf::from))

@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::BTreeMap};
 
-use super::{module_name, signature, streams, tables::Tables, Error};
+use super::{module_name, signature, streams, tables::Tables, Error, MemberSignature, TypeShape};
 
 /// Native imports and base-library references from one managed assembly.
 #[derive(Debug)]
@@ -49,6 +49,31 @@ pub struct LibraryReference {
     pub convention: Option<u8>,
 }
 
+/// Scoped TypeRef or MemberRef into mscorlib, System or System.Xml.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CanonicalLibraryReference {
+    pub assembly: String,
+    pub owner: TypeShape,
+    pub member: Option<String>,
+    pub signature: Option<MemberSignature>,
+}
+
+/// Imports grouped under the simple name of the referencing assembly.
+#[derive(Debug)]
+pub struct CanonicalImports {
+    pub assembly: String,
+    pub references: Vec<CanonicalLibraryReference>,
+}
+
+/// Reads structural base-library references without scanning native methods.
+pub fn canonical_library_references(image: &[u8]) -> Result<CanonicalImports, Error> {
+    let model = Model::new(Tables::new(streams(image)?)?)?;
+    Ok(CanonicalImports {
+        assembly: model.assembly.to_owned(),
+        references: model.canonical_library_references()?,
+    })
+}
+
 /// Parse CLI metadata from a managed PE image without loading or executing it.
 pub fn inventory(image: &[u8]) -> Result<Assembly, Error> {
     let streams = streams(image)?;
@@ -56,13 +81,12 @@ pub fn inventory(image: &[u8]) -> Result<Assembly, Error> {
     let tables = Tables::new(streams)?;
     let model = Model::new(tables)?;
     let tables = &model.tables;
-    let [_, _, _, _, _, _, _, name, _] = tables.row(32, 1)?;
     let mut references = Vec::new();
     for id in tables.ids(35) {
         references.push(model.assembly_ref(id)?.to_owned());
     }
     Ok(Assembly {
-        name: tables.string(name)?.to_owned(),
+        name: model.assembly.to_owned(),
         module,
         references,
         declared_types: tables
@@ -75,13 +99,16 @@ pub fn inventory(image: &[u8]) -> Result<Assembly, Error> {
     })
 }
 
-struct Model<'a> {
-    tables: Tables<'a>,
+pub(super) struct Model<'a> {
+    pub(super) tables: Tables<'a>,
+    pub(super) assembly: &'a str,
     nested: BTreeMap<usize, usize>,
 }
 
 impl<'a> Model<'a> {
-    fn new(tables: Tables<'a>) -> Result<Self, Error> {
+    pub(super) fn new(tables: Tables<'a>) -> Result<Self, Error> {
+        let [_, _, _, _, _, _, _, name, _] = tables.row(32, 1)?;
+        let assembly = tables.string(name)?;
         let mut nested = BTreeMap::new();
         for id in tables.ids(41) {
             let [child, parent] = tables.row(41, id)?;
@@ -89,7 +116,11 @@ impl<'a> Model<'a> {
                 return Err(Error::Invalid("duplicate CLI nested class"));
             }
         }
-        Ok(Self { tables, nested })
+        Ok(Self {
+            tables,
+            assembly,
+            nested,
+        })
     }
 
     fn native_methods(&self) -> Result<Vec<NativeMethod>, Error> {
@@ -186,75 +217,111 @@ impl<'a> Model<'a> {
     }
 
     fn library_references(&self) -> Result<Vec<LibraryReference>, Error> {
+        let mut result: Vec<_> = self
+            .scoped_library_references()?
+            .into_iter()
+            .map(|reference| {
+                let (signature, convention) = match reference.signature {
+                    Some(MemberSignature::Field(shape)) => (Some(shape.to_string()), None),
+                    Some(MemberSignature::Method(shape)) => {
+                        (Some(shape.display()), Some(shape.convention))
+                    }
+                    None => (None, None),
+                };
+                LibraryReference {
+                    assembly: reference.assembly,
+                    class: reference.owner.to_string(),
+                    member: reference.member,
+                    signature,
+                    convention,
+                }
+            })
+            .collect();
+        result.sort_unstable();
+        result.dedup();
+        Ok(result)
+    }
+
+    pub(super) fn canonical_library_references(
+        &self,
+    ) -> Result<Vec<CanonicalLibraryReference>, Error> {
+        let mut references = self.scoped_library_references()?;
+        for reference in &mut references {
+            reference.assembly.make_ascii_lowercase();
+        }
+        references.sort_unstable();
+        references.dedup();
+        Ok(references)
+    }
+
+    fn scoped_library_references(&self) -> Result<Vec<CanonicalLibraryReference>, Error> {
         let tables = &self.tables;
         let mut result = Vec::new();
         for id in tables.ids(1) {
             let (assembly, class) = self.type_ref(id, 0)?;
             if let Some(assembly) = assembly.filter(|name| is_base_library(name)) {
-                result.push(LibraryReference {
+                result.push(CanonicalLibraryReference {
                     assembly: assembly.into(),
-                    class,
+                    owner: scoped_name(Some(assembly), class),
                     member: None,
                     signature: None,
-                    convention: None,
                 });
             }
         }
         for id in tables.ids(10) {
             let [parent, name, blob] = tables.row(10, id)?;
-            let (assembly, class) = match parent & 7 {
-                1 => self.type_ref(parent >> 3, 0)?,
+            let (assembly, owner) = match parent & 7 {
+                1 => {
+                    let (assembly, name) = self.type_ref(parent >> 3, 0)?;
+                    (assembly, scoped_name(assembly, name))
+                }
                 4 => {
                     let [spec] = tables.row(27, parent >> 3)?;
                     let assembly = Cell::new(None);
                     let first = Cell::new(true);
                     let resolve = self.type_resolver();
-                    let class = signature::type_spec(
+                    let owner = signature::type_spec(
                         tables.blob(spec)?,
                         &|coded, depth| {
                             if first.replace(false) && coded & 3 == 1 {
-                                let (scope, class) = self.type_ref((coded >> 2) as usize, depth)?;
+                                let (scope, name) = self.type_ref((coded >> 2) as usize, depth)?;
                                 assembly.set(scope);
-                                Ok(class)
+                                Ok(scoped_name(scope, name))
                             } else {
                                 resolve(coded, depth)
                             }
                         },
                         0,
                     )?;
-                    (assembly.get(), class)
+                    (assembly.get(), owner)
                 }
                 _ => continue,
             };
             if let Some(assembly) = assembly.filter(|name| is_base_library(name)) {
                 let blob = tables.blob(blob)?;
                 let resolve = self.type_resolver();
-                let (signature, convention) = if blob.starts_with(&[6]) {
-                    (signature::field(blob, &resolve)?, None)
+                let signature = if blob.starts_with(&[6]) {
+                    MemberSignature::Field(signature::field(blob, &resolve)?)
                 } else {
-                    let signature = signature::method(blob, &resolve)?;
-                    (signature.display(), Some(signature.convention))
+                    MemberSignature::Method(signature::method(blob, &resolve)?)
                 };
-                result.push(LibraryReference {
+                result.push(CanonicalLibraryReference {
                     assembly: assembly.into(),
-                    class,
+                    owner,
                     member: Some(tables.string(name)?.to_owned()),
                     signature: Some(signature),
-                    convention,
                 });
             }
         }
-        result.sort_unstable();
-        result.dedup();
         Ok(result)
     }
 
-    fn assembly_ref(&self, id: usize) -> Result<&'a str, Error> {
+    pub(super) fn assembly_ref(&self, id: usize) -> Result<&'a str, Error> {
         let [_, _, _, _, _, _, name] = self.tables.row(35, id)?;
         self.tables.string(name)
     }
 
-    fn type_def(&self, id: usize, depth: usize) -> Result<String, Error> {
+    pub(super) fn type_def(&self, id: usize, depth: usize) -> Result<String, Error> {
         check_depth(depth)?;
         let [_, name, namespace] = self.tables.row(2, id)?;
         let name = self.tables.string(name)?;
@@ -280,7 +347,17 @@ impl<'a> Model<'a> {
         Ok((assembly, qualified(self.tables.string(namespace)?, name)))
     }
 
-    fn type_resolver(&self) -> impl Fn(u32, usize) -> Result<String, Error> + '_ {
+    fn current_module_type_scope(&self, id: usize, depth: usize) -> Result<Option<&'a str>, Error> {
+        check_depth(depth)?;
+        let [scope] = self.tables.row(1, id)?;
+        match scope & 3 {
+            0 if scope >> 2 == 1 => Ok(Some(self.assembly)),
+            3 => self.current_module_type_scope(scope >> 2, depth + 1),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn type_resolver(&self) -> impl Fn(u32, usize) -> Result<TypeShape, Error> + '_ {
         let remaining = Cell::new(256);
         move |coded, depth| self.signature_type(coded, depth, &remaining)
     }
@@ -290,12 +367,20 @@ impl<'a> Model<'a> {
         coded: u32,
         depth: usize,
         remaining: &Cell<usize>,
-    ) -> Result<String, Error> {
+    ) -> Result<TypeShape, Error> {
         check_depth(depth)?;
         let id = (coded >> 2) as usize;
         match coded & 3 {
-            0 => self.type_def(id, depth),
-            1 => Ok(self.type_ref(id, depth)?.1),
+            0 => Ok(scoped_name(Some(self.assembly), self.type_def(id, depth)?)),
+            1 => {
+                let (assembly, name) = self.type_ref(id, depth)?;
+                let assembly = match assembly {
+                    Some(_) => assembly,
+                    None => self.current_module_type_scope(id, depth)?,
+                };
+                Ok(scoped_name(assembly, name))
+            }
+
             2 => {
                 // Bound transitive expansion even when a DAG repeats the same TypeSpec.
                 remaining.set(
@@ -316,13 +401,20 @@ impl<'a> Model<'a> {
     }
 }
 
+fn scoped_name(assembly: Option<&str>, name: String) -> TypeShape {
+    TypeShape::Named {
+        assembly: assembly.map(str::to_ascii_lowercase),
+        name,
+    }
+}
+
 fn is_base_library(name: &str) -> bool {
     ["mscorlib", "System", "System.Xml"]
         .iter()
         .any(|library| name.eq_ignore_ascii_case(library))
 }
 
-fn qualified(namespace: &str, name: &str) -> String {
+pub(super) fn qualified(namespace: &str, name: &str) -> String {
     if namespace.is_empty() {
         name.into()
     } else {
@@ -330,7 +422,7 @@ fn qualified(namespace: &str, name: &str) -> String {
     }
 }
 
-fn check_depth(depth: usize) -> Result<(), Error> {
+pub(super) fn check_depth(depth: usize) -> Result<(), Error> {
     if depth > 48 {
         Err(Error::Invalid("CLI type scope nesting limit"))
     } else {

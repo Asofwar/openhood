@@ -59,7 +59,7 @@ const SCHEMAS: [&[Column]; TABLE_COUNT] = [
     &[Short, HAS_CONSTANT, Blob],
     &[HAS_ATTRIBUTE, ATTRIBUTE_TYPE, Blob],
     &[HAS_MARSHAL, Blob],
-    &[HAS_SECURITY, Blob],
+    &[Short, HAS_SECURITY, Blob],
     &[Short, Word, Row(2)],
     &[Word, Row(4)],
     &[Blob],
