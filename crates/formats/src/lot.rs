@@ -830,12 +830,18 @@ fn read_compositor_directory(prefix: &mut Reader<'_>) -> Result<Vec<CompositorEn
     Ok(entries)
 }
 
-/// A design preset and its local list of references into the construction table.
+/// An inline design preset referencing the surrounding object or construction key table.
 #[derive(Debug)]
 pub struct CompositorPreset<'a> {
+    /// The preset's ordinal in the surrounding key table.
     pub external_ordinal: u16,
+    /// Version of the inline preset envelope.
+    pub version: u32,
+    /// The stored preset flags.
     pub flags: u32,
+    /// Original material body, without its length word.
     pub material: &'a [u8],
+    /// Key ordinals in the order indexed by the material body.
     pub references: Vec<u16>,
 }
 
@@ -850,27 +856,37 @@ pub fn parse_compositor_presets(bytes: &[u8]) -> Result<Vec<CompositorPreset<'_>
     let mut presets = Vec::with_capacity(count);
     for _ in 0..count {
         let external_ordinal = u16::from_le_bytes(reader.array()?);
-        if reader.word()? != 2 {
-            return Err(Error::Invalid("compositor preset version"));
-        }
-        let flags = reader.word()?;
-        let length = reader.count()?;
-        let material = reader.take(length)?;
-        let count = reader.array::<1>()?[0];
-        let references = (0..count)
-            .map(|_| reader.array().map(u16::from_le_bytes))
-            .collect::<Result<_, _>>()?;
-        presets.push(CompositorPreset {
-            external_ordinal,
-            flags,
-            material,
-            references,
-        });
+        presets.push(read_inline_preset(&mut reader, external_ordinal, Some(2))?);
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("compositor preset trailing bytes"));
     }
     Ok(presets)
+}
+
+fn read_inline_preset<'a>(
+    reader: &mut Reader<'a>,
+    external_ordinal: u16,
+    expected_version: Option<u32>,
+) -> Result<CompositorPreset<'a>, Error> {
+    let version = reader.word()?;
+    if expected_version.is_some_and(|expected| version != expected) {
+        return Err(Error::Invalid("compositor preset version"));
+    }
+    let flags = reader.word()?;
+    let length = reader.count()?;
+    let material = reader.take(length)?;
+    let [count] = reader.array()?;
+    let references = (0..count)
+        .map(|_| reader.array().map(u16::from_le_bytes))
+        .collect::<Result<_, _>>()?;
+    Ok(CompositorPreset {
+        external_ordinal,
+        version,
+        flags,
+        material,
+        references,
+    })
 }
 
 /// Reads the shared rule definitions of a marker-two wall/floor compositor.

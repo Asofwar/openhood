@@ -273,14 +273,49 @@ fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
     let mut preset = Reader(body.take(size)?);
     body.skip(4)?; // Preset trailer.
     preset.skip(2)?;
-    let (mut block, keys) = key_section(preset, false)?;
+    let (block, keys) = key_section(preset, false)?;
+    parse_complate(block, &keys, false)
+}
 
+/// Reads a lot's inline Complate material using the supplied resource keys.
+///
+/// The wrapper is a little-endian u16 tag at offset 0, a u32 size at offset 2,
+/// and a u32 discriminator at offset 6. The size covers the node stream at
+/// offset 10 and its four-byte zero trailer. The keys are in the order used
+/// by the node stream's one-byte key indices.
+pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Error> {
+    let mut body = Reader(body);
+    if u16::from_le_bytes(body.array()?) != 0x42 {
+        return Err(Error::Invalid("inline Complate tag"));
+    }
+    let size = body.count()?;
+    if body.word()? != 4 {
+        return Err(Error::Invalid("inline Complate discriminator"));
+    }
+    if body.0.len() != size {
+        return Err(Error::Invalid("inline Complate size"));
+    }
+    let block = Reader(body.take(size.checked_sub(4).ok_or(Error::Truncated)?)?);
+    if body.word()? != 0 {
+        return Err(Error::Invalid("inline Complate trailer"));
+    }
+    parse_complate(block, keys, true)
+}
+
+fn parse_complate(
+    mut block: Reader<'_>,
+    keys: &[Tgi],
+    strict_keys: bool,
+) -> Result<Material, Error> {
+    let lookup_key = |index: u8| match keys.get(usize::from(index)).copied() {
+        None if strict_keys => Err(Error::Invalid("inline Complate key index")),
+        key => Ok(key),
+    };
     let mut material = Material::default();
     let mut pending = 1usize;
     while pending > 0 {
         pending -= 1;
-        let template_index = block.byte()?;
-        if let Some(template) = keys.get(usize::from(template_index)).copied() {
+        if let Some(template) = lookup_key(block.byte()?)? {
             if template.type_id == types::XML && !material.templates.contains(&template) {
                 material.templates.push(template);
             }
@@ -295,8 +330,7 @@ fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
                 }
                 2 | 4 => block.skip(4)?,
                 3 => {
-                    let index = usize::from(block.byte()?);
-                    if let Some(key) = keys.get(index).copied() {
+                    if let Some(key) = lookup_key(block.byte()?)? {
                         if matches!(key.type_id, types::DDS | types::IMAG_PNG | types::TXTC) {
                             material.textures.push(key);
                             if is_diffuse_input(variable) {

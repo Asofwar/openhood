@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oh_dbpf::Tgi;
 
-use super::{finite_float, table, Error, KeyTable, Reader};
+use super::{finite_float, read_inline_preset, table, CompositorPreset, Error, KeyTable, Reader};
 use crate::{
     character_materials::{read_step, EmbeddedRecipe, Recipe, Step},
     speedtree, types,
@@ -77,6 +77,8 @@ pub struct Placement<'a> {
     pub slots_ref: Option<u16>,
     /// Raw texture compositor payloads, including compact overrides, from the model component.
     pub texture_recipes: Vec<(Tgi, &'a [u8])>,
+    /// Inline design preset from the model component, with references into the object key table.
+    pub model_preset: Option<CompositorPreset<'a>>,
 }
 
 impl Placement<'_> {
@@ -235,6 +237,7 @@ impl<'a> Placements<'a> {
             let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
+            let mut model_preset = None;
             for hash in &prefix.components {
                 let version = self
                     .component_versions
@@ -253,6 +256,7 @@ impl<'a> Placements<'a> {
                         .map_err(Error::from),
                     (0x2954_e734, 14 | 16) => {
                         read_model(&mut reader, version, keys, &mut texture_recipes)
+                            .map(|preset| model_preset = preset)
                     }
                     (0xc602_cd31, 0) => {
                         read_plant_group(&mut reader, keys).map(|value| plants = value)
@@ -272,6 +276,7 @@ impl<'a> Placements<'a> {
                 plants,
                 slots_ref,
                 texture_recipes,
+                model_preset,
             });
             records = reader.remaining();
         }
@@ -505,7 +510,7 @@ fn read_model<'a>(
     version: u16,
     keys: &KeyTable<'_>,
     texture_recipes: &mut Vec<(Tgi, &'a [u8])>,
-) -> Result<(), Error> {
+) -> Result<Option<CompositorPreset<'a>>, Error> {
     let key_type = |index| keys.keys.get(&index).map_or(0, |key| key.type_id);
     reader.skip(6)?;
     let count = reader.count()?;
@@ -532,14 +537,11 @@ fn read_model<'a>(
         }
     }
     let preset = u16::from_le_bytes(reader.array()?);
-    if key_type(preset) != 0 {
-        reader.skip(8)?;
-        let size = reader.count()?;
-        reader.skip(size)?;
-        let references = usize::from(reader.array::<1>()?[0]);
-        reader.skip(references * 2)?;
-    }
-    Ok(reader.skip(if version == 14 { 36 } else { 37 })?)
+    let model_preset = (key_type(preset) != 0)
+        .then(|| read_inline_preset(reader, preset, None))
+        .transpose()?;
+    reader.skip(if version == 14 { 36 } else { 37 })?;
+    Ok(model_preset)
 }
 
 #[cfg(test)]
@@ -627,6 +629,7 @@ mod tests {
             plants: None,
             slots_ref: None,
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
+            model_preset: None,
         };
         let (key, recipe) = placement.diffuse_recipe(&rules).unwrap().unwrap();
         assert_eq!(key, diffuse);
@@ -652,8 +655,13 @@ mod tests {
             group: 0,
             instance: 5,
         };
+        let preset_key = Tgi {
+            type_id: 0x044a_e110,
+            group: 0,
+            instance: 6,
+        };
         let keys = KeyTable {
-            keys: BTreeMap::from([(1, catalog), (2, recipe)]),
+            keys: BTreeMap::from([(1, catalog), (2, recipe), (3, preset_key)]),
             tail: &[],
         };
         let mut data = vec![0; 6];
@@ -669,9 +677,62 @@ mod tests {
         data.push(0xff);
         let mut reader = Reader::new(&data, "test model component");
         let mut found = Vec::new();
-        read_model(&mut reader, 16, &keys, &mut found).unwrap();
+        assert!(read_model(&mut reader, 16, &keys, &mut found)
+            .unwrap()
+            .is_none());
         assert_eq!(found, [(recipe, &data[start..end])]);
         assert_eq!(reader.remaining(), [0xff]);
+
+        data.truncate(end);
+        data.extend_from_slice(&3u16.to_le_bytes());
+        let material = [0x42, 0, 7];
+        for word in [7u32, 0x80, material.len() as u32] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data.extend_from_slice(&material);
+        data.push(2);
+        for reference in [2u16, 1] {
+            data.extend_from_slice(&reference.to_le_bytes());
+        }
+        let mut truncated = Reader::new(&data[..data.len() - 1], "test truncated model preset");
+        assert!(matches!(
+            read_model(&mut truncated, 16, &keys, &mut Vec::new()),
+            Err(Error::Truncated(_))
+        ));
+
+        let mut strict = Reader::new(&data[end + 2..], "test compositor preset");
+        assert!(matches!(
+            read_inline_preset(&mut strict, 3, Some(2)),
+            Err(Error::Invalid("compositor preset version"))
+        ));
+        data.extend_from_slice(&[0; 37]);
+        let model_component = 0x2954_e734;
+        let mut records = 3u64.to_le_bytes().to_vec();
+        for word in [10u32, 1, model_component] {
+            records.extend_from_slice(&word.to_le_bytes());
+        }
+        records.extend_from_slice(&[0; 6]);
+        records.extend_from_slice(&data);
+        records.extend_from_slice(&[0; 4]);
+        let placements = Placements {
+            origin: [0.; 3],
+            heading: 0.,
+            record_count: 1,
+            component_versions: BTreeMap::from([(model_component, 16)]),
+            records: &records,
+            model_metadata: &[],
+        };
+        placements
+            .read_records(&keys, |placement| {
+                let preset = placement.model_preset.expect("inline design preset");
+                assert_eq!(preset.external_ordinal, 3);
+                assert_eq!(preset.version, 7);
+                assert_eq!(preset.flags, 0x80);
+                assert_eq!(preset.material, material);
+                assert_eq!(preset.references, [2, 1]);
+                assert_eq!(placement.texture_recipes, [(recipe, &data[start..end])]);
+            })
+            .unwrap();
     }
 
     #[test]

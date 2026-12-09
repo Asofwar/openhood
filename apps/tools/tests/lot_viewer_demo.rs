@@ -18,6 +18,91 @@ use oh_vfs::Vfs;
 use oh_world::lot::LotScene;
 
 #[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
+fn installed_monotone_presets_use_binary_materials() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use oh_formats::{lot, objd, types};
+
+    let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+    let world = std::path::PathBuf::from(root)
+        .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let description = "D063545B:00000000:6C11001BA64BDAF0".parse()?;
+    let lot = installed::read_lot(&world, description)?;
+    assert!(
+        lot.issues
+            .iter()
+            .all(|issue| !issue.contains("inline model preset")),
+        "{:?}",
+        lot.issues
+    );
+    let package = Package::open(&world)?;
+    let resource = |key| {
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .with_context(|| format!("missing resource {key}"))?;
+        Ok::<_, anyhow::Error>(package.read(entry)?)
+    };
+    let decode =
+        |preset: &lot::CompositorPreset<'_>, keys: &lot::KeyTable<'_>| -> anyhow::Result<_> {
+            assert_eq!(preset.version, 2);
+            let references = preset
+                .references
+                .iter()
+                .map(|ordinal| keys.keys.get(ordinal).copied().context("preset reference"))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            objd::parse_inline_material(preset.material, &references)
+                .with_context(|| format!("inline preset {}", preset.external_ordinal))
+        };
+
+    let key_table = lot::companion_key(description, types::LOT_KEYS);
+    let object_keys = resource(Tgi {
+        group: 0x00f0_b54d,
+        ..key_table
+    })?;
+    let object_keys = lot::parse_key_table(&object_keys)?;
+    let objects = resource(lot::companion_key(description, types::LOT_OBJECTS))?;
+    let mut object_presets = Vec::new();
+    lot::parse_placements(&objects)?.read_records(&object_keys, |placement| {
+        if let Some(preset) = placement.model_preset {
+            object_presets.push(decode(&preset, &object_keys));
+        }
+    })?;
+    let object_presets = object_presets
+        .into_iter()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(object_presets.len(), 50);
+    assert_eq!(
+        object_presets
+            .iter()
+            .map(|material| material.textures.len())
+            .sum::<usize>(),
+        590
+    );
+
+    let keys = resource(key_table)?;
+    let keys = lot::parse_key_table(&keys)?;
+    let compositor = resource(lot::companion_key(
+        description,
+        types::WALL_FLOOR_COMPOSITOR,
+    ))?;
+    let finishes = lot::parse_compositor_presets(&compositor)?
+        .iter()
+        .map(|preset| decode(preset, &keys))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(finishes.len(), 59);
+    assert_eq!(
+        finishes
+            .iter()
+            .map(|material| material.textures.len())
+            .sum::<usize>(),
+        827
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and a local wgpu adapter"]
 fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let root = std::env::var_os("OPENHOOD_GAME_DIR")

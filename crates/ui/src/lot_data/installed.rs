@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{character_materials::Recipe, lot, types};
+use oh_formats::{character_materials::Recipe, lot, objd, types};
 use oh_world::lot::{
     AssetKey, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, TerrainLayer,
     TerrainSpec, WallSpec,
@@ -226,6 +226,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         &mut spec.objects,
         &mut attachments,
         &mut object_recipes,
+        &mut issues,
     ) {
         Ok(omitted) if omitted > 0 => issues.push(format!(
             "Skipped {omitted} object placements with unsupported transforms or catalog keys"
@@ -604,6 +605,7 @@ fn read_objects(
     out: &mut Vec<ObjectSpec>,
     attachments: &mut attachments::Resources,
     recipes: &mut ObjectAppearance,
+    issues: &mut Vec<String>,
 ) -> Result<usize> {
     let object_data = resource(package, lot::companion_key(key, types::LOT_OBJECTS))?;
     let placements = lot::parse_placements(&object_data)?;
@@ -625,6 +627,33 @@ fn read_objects(
     let mut index = 0;
     let decoded = placements.read_records(&keys, |placement| {
         index += 1;
+        if let Some(preset) = &placement.model_preset {
+            let result = (|| -> Result<()> {
+                ensure!(
+                    preset.version == 2,
+                    "unsupported wrapper version {}",
+                    preset.version
+                );
+                let references = preset
+                    .references
+                    .iter()
+                    .map(|ordinal| {
+                        keys.keys
+                            .get(ordinal)
+                            .copied()
+                            .with_context(|| format!("missing lot key ordinal {ordinal:#06x}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                objd::parse_inline_material(preset.material, &references)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                issues.push(format!(
+                    "Object {index}: inline model preset {:#06x}: {error:#}",
+                    preset.external_ordinal
+                ));
+            }
+        }
         if !placement.texture_recipes.is_empty() {
             recipes.placements += 1;
             for (key, _) in &placement.texture_recipes {
