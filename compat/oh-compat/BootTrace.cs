@@ -402,10 +402,16 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The staged native world is incomplete for post-load.");
                 Stage("finish saved script objects through LoadSaveManager.EndLoadObjects");
                 endLoadObjects.Invoke(null, null);
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("EndLoadObjects requires unsupported native services.");
+                Stage("completed original EndLoadObjects");
                 Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
                 var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
                 if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
                     throw new InvalidOperationException("The original post-load did not publish the saved world alarm.");
+                Stage("verified original post-load published the saved world alarm");
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("OnObjectGroupsPostLoad requires unsupported native services.");
                 Exception lookupFailure = Volatile.Read(ref scope.LookupFailure);
                 if (lookupFailure != null)
                     throw new InvalidOperationException("Unable to marshal a staged script proxy.", lookupFailure);

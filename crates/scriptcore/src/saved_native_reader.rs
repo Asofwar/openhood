@@ -1,7 +1,7 @@
 //! Scoped native state for managed save diagnostics.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, PoisonError},
 };
 #[cfg(native_stubs)]
@@ -10,13 +10,19 @@ use std::{ffi::c_void, sync::OnceLock};
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
 
-use crate::{saved_lot_groups::SavedLotBinding, saved_world_objects::SavedScriptBinding};
+use crate::{
+    saved_lot_groups::SavedLotBinding,
+    saved_routes::SavedRoute,
+    saved_sacs::{SavedDriver, DRIVER_TAG},
+    saved_world_objects::SavedScriptBinding,
+};
 
 const READER_TAG: u32 = 0x4100_0000;
 const READER_SLOT_MASK: u32 = 0x00ff_ffff;
 
 static READERS: Mutex<Readers> = Mutex::new(Readers {
     last_slot: 0,
+    last_object_slot: 0,
     active: None,
 });
 
@@ -32,15 +38,17 @@ pub(super) fn register_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {
 
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
-        readers
-            .active
-            .as_ref()
-            .is_some_and(|reader| reader.handle == handle && reader.unresolved.is_empty())
+        readers.active.as_ref().is_some_and(|reader| {
+            reader.handle == handle
+                && reader.unresolved.is_empty()
+                && reader.unimplemented.is_empty()
+        })
     })
 }
 
 struct Readers {
     last_slot: u32,
+    last_object_slot: u32,
     active: Option<Reader>,
 }
 
@@ -48,8 +56,36 @@ struct Reader {
     handle: u32,
     world: NativeObjects,
     global_object_group: u64,
-    payload_types: Vec<Option<u32>>,
+    payloads: Vec<Option<SavedPayload>>,
+    object_handles: HashMap<u32, usize>,
+    resolved: BTreeMap<u32, usize>,
+    unimplemented: BTreeMap<&'static str, usize>,
     unresolved: UnresolvedPayloads,
+}
+
+/// Serialized state reconstructed into the service that owns each native type.
+pub(super) enum SavedPayload {
+    Route(SavedRoute),
+    Driver(SavedDriver),
+    Unsupported(u32),
+}
+
+impl SavedPayload {
+    fn type_id(&self) -> u32 {
+        match self {
+            Self::Route(_) => oh_formats::save_native::route::ROUTE_TYPE,
+            Self::Driver(_) => oh_formats::save_native::sacs::DRIVER_TYPE,
+            Self::Unsupported(type_id) => *type_id,
+        }
+    }
+
+    fn handle_tag(&self) -> Option<u32> {
+        match self {
+            Self::Route(_) => Some(0x25),
+            Self::Driver(_) => Some(u32::from(DRIVER_TAG)),
+            Self::Unsupported(_) => None,
+        }
+    }
 }
 
 /// Counts unsuccessful managed requests, retaining the type for indexed payloads.
@@ -77,7 +113,7 @@ impl SavedNativeReader {
     pub(crate) fn mount(
         world: NativeObjects,
         scripts: impl IntoIterator<Item = SavedScriptBinding>,
-        payload_types: Vec<Option<u32>>,
+        payloads: Vec<Option<SavedPayload>>,
         global_object_group: u64,
         lots: Vec<SavedLotBinding>,
     ) -> Result<Self> {
@@ -116,7 +152,10 @@ impl SavedNativeReader {
             handle,
             world,
             global_object_group,
-            payload_types,
+            payloads,
+            object_handles: HashMap::new(),
+            resolved: BTreeMap::new(),
+            unimplemented: BTreeMap::new(),
             unresolved: UnresolvedPayloads::default(),
         });
         Ok(Self {
@@ -143,6 +182,30 @@ impl SavedNativeReader {
         self.object_count
     }
 
+    #[cfg(native_stubs)]
+    pub(super) fn resolved_counts(&self) -> Result<BTreeMap<u32, usize>> {
+        READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?
+            .active
+            .as_ref()
+            .filter(|reader| reader.handle == self.handle)
+            .map(|reader| reader.resolved.clone())
+            .context("saved native reader was unmounted")
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn unsupported_calls(&self) -> Result<BTreeMap<&'static str, usize>> {
+        READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?
+            .active
+            .as_ref()
+            .filter(|reader| reader.handle == self.handle)
+            .map(|reader| reader.unimplemented.clone())
+            .context("saved native reader was unmounted")
+    }
+
     pub(crate) fn unresolved(&self) -> Result<UnresolvedPayloads> {
         READERS
             .lock()
@@ -163,7 +226,9 @@ impl Drop for SavedNativeReader {
             .as_ref()
             .is_some_and(|reader| reader.handle == self.handle)
         {
-            readers.active = None;
+            let removed = readers.active.take();
+            drop(readers);
+            drop(removed);
         }
     }
 }
@@ -181,6 +246,15 @@ pub(crate) fn global_object_manager_id() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn record_unimplemented(entry_point: &'static str) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            let count = reader.unimplemented.entry(entry_point).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+}
+
 pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
     let Ok(ordinal) = usize::try_from(ordinal) else {
         return INVALID_NATIVE_OBJECT;
@@ -188,20 +262,70 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
     let Ok(mut readers) = READERS.lock() else {
         return INVALID_NATIVE_OBJECT;
     };
-    let Some(reader) = readers
-        .active
-        .as_mut()
-        .filter(|reader| reader.handle == handle)
-    else {
+    let Readers {
+        active,
+        last_object_slot,
+        ..
+    } = &mut *readers;
+    let Some(reader) = active.as_mut().filter(|reader| reader.handle == handle) else {
         return INVALID_NATIVE_OBJECT;
     };
-    // An indexed payload still needs its native service to reconstruct a real handle.
-    let count = match reader.payload_types.get(ordinal).copied().flatten() {
-        Some(type_id) => reader.unresolved.unrestored.entry(type_id).or_default(),
-        None => &mut reader.unresolved.missing,
+    let Some(payload) = reader.payloads.get(ordinal).and_then(Option::as_ref) else {
+        reader.unresolved.missing = reader.unresolved.missing.saturating_add(1);
+        return INVALID_NATIVE_OBJECT;
     };
+    let type_id = payload.type_id();
+    if let Some((tag, slot)) = payload
+        .handle_tag()
+        .zip(last_object_slot.checked_add(1))
+        .filter(|(_, slot)| *slot <= READER_SLOT_MASK)
+    {
+        *last_object_slot = slot;
+        let handle = (tag << 24) | slot;
+        reader.object_handles.insert(handle, ordinal);
+        *reader.resolved.entry(type_id).or_default() += 1;
+        return handle;
+    }
+    let count = reader.unresolved.unrestored.entry(type_id).or_default();
     *count = count.saturating_add(1);
     INVALID_NATIVE_OBJECT
+}
+
+pub(super) fn with_route<R>(handle: u32, action: impl FnOnce(&mut SavedRoute) -> R) -> Option<R> {
+    with_payload(handle, |payload| match payload {
+        SavedPayload::Route(route) => Some(action(route)),
+        _ => None,
+    })
+}
+
+pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
+    with_payload(handle, |payload| match payload {
+        SavedPayload::Driver(driver) => Some(action(driver)),
+        _ => None,
+    })
+}
+
+#[cfg(native_stubs)]
+pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
+    let guid = if object_is_valid(guid) != 0 { guid } else { 0 };
+    with_driver(handle, |driver| driver.set_actor(name, guid));
+}
+fn with_payload<R>(handle: u32, action: impl FnOnce(&mut SavedPayload) -> Option<R>) -> Option<R> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    let &ordinal = reader.object_handles.get(&handle)?;
+    action(reader.payloads.get_mut(ordinal)?.as_mut()?)
+}
+
+pub(super) fn release_object(handle: u32, expected_tag: u32) {
+    if handle >> 24 != expected_tag {
+        return;
+    }
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.object_handles.remove(&handle);
+        }
+    }
 }
 
 fn with_object<R>(guid: u64, read: impl FnOnce(&NativeObjectState) -> R) -> Option<R> {
@@ -273,7 +397,11 @@ mod tests {
         let reader = SavedNativeReader::mount(
             world,
             [binding],
-            vec![Some(0x1122), None, Some(0x3344)],
+            vec![
+                Some(SavedPayload::Unsupported(0x1122)),
+                None,
+                Some(SavedPayload::Unsupported(0x3344)),
+            ],
             57,
             vec![],
         )?;
@@ -305,10 +433,104 @@ mod tests {
         assert_eq!(object_is_valid(guid), 0);
         assert_eq!(object_resource_key(guid), [0; 16]);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
-        let replacement = SavedNativeReader::mount(fixture()?, [binding], vec![], 59, vec![])?;
-        assert_ne!(replacement.handle(), handle);
+        use oh_formats::save_native::{
+            route::{Filter, Route},
+            sacs::{Driver, GraphDefinitions},
+        };
+        use std::sync::Arc;
+        let route = SavedRoute::from_payloads(
+            Route {
+                initial_arrays: Default::default(),
+                object_fields: [0; 2],
+                following_array: Vec::new(),
+                routing_words: [0; 3],
+                filter_words: [0; 4],
+                filter: Filter {
+                    leading_objects: [0x10, 0, 0],
+                    leading_lists: Default::default(),
+                    trailing_object: 0,
+                    trailing_list: Vec::new(),
+                },
+                flags: 0,
+                matrix: None,
+                goal_ordinal: None,
+                positions: Vec::new(),
+                position_objects: Vec::new(),
+                position_flag: None,
+                final_word: 0,
+            },
+            None,
+        );
+        let graph = Arc::new(GraphDefinitions {
+            name: 1,
+            actors: [2].into(),
+            parameters: [(3, 4)].into(),
+            states: Default::default(),
+        });
+        let driver = SavedDriver::new(
+            Driver {
+                graph: Tgi {
+                    type_id: oh_formats::save_native::sacs::GRAPH_TYPE,
+                    group: 0,
+                    instance: 1,
+                },
+                priority: None,
+                header_reserved: 0,
+                extra_options: Vec::new(),
+                actors: Vec::new(),
+                selected_actor: 0,
+                parameter_flags: [0; 2],
+                parameters: vec![(3, 7)],
+                text_parameters: Vec::new(),
+            },
+            graph,
+        )?;
+        let replacement = SavedNativeReader::mount(
+            fixture()?,
+            [binding],
+            vec![
+                Some(SavedPayload::Route(route)),
+                Some(SavedPayload::Driver(driver)),
+            ],
+            59,
+            vec![],
+        )?;
+        let replacement_handle = replacement.handle();
+        assert_ne!(replacement_handle, handle);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
         assert!(replacement.unresolved()?.is_empty());
+
+        let route = load_object(replacement_handle, 0);
+        let other_route = load_object(replacement_handle, 0);
+        let driver = load_object(replacement_handle, 1);
+        assert_eq!(route >> 24, 0x25);
+        assert_eq!(driver >> 24, 0x20);
+        assert_ne!(route, other_route);
+        assert_eq!(
+            with_route(route, |item| item.get_option(0x10, false)),
+            Some(true)
+        );
+        assert_eq!(
+            with_route(route, |item| item.set_option(0x10, false, false)),
+            Some(true)
+        );
+        assert_eq!(
+            with_route(other_route, |item| item.get_option(0x10, false)),
+            Some(false)
+        );
+        assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
+        assert!(replacement.unresolved()?.is_empty());
+        assert!(can_post_load(replacement_handle));
+        record_unimplemented("SACS_RequestStateImpl");
+        assert!(!can_post_load(replacement_handle));
+        release_object(route, 0x20);
+        assert!(with_route(route, |_| ()).is_some());
+        release_object(route, 0x25);
+        assert!(with_route(route, |_| ()).is_none());
+        assert!(with_route(other_route, |_| ()).is_some());
+        drop(replacement);
+        assert!(with_route(other_route, |_| ()).is_none());
+        assert!(with_driver(driver, |_| ()).is_none());
         Ok(())
     }
 

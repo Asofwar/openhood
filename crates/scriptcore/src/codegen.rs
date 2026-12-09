@@ -271,6 +271,62 @@ fn native_forwarder(
                 &[Scalar("u64")],
                 "NativeAggregate16(crate::saved_native_reader::object_resource_key(_arg0))",
             ),
+            ("ScriptCore.EventQueue", "EventQueue_CreateEventQueueImpl") => (
+                Scalar("u32"), &[Pointer], "unsafe { crate::saved_event_queues::create(_arg0) }",
+            ),
+            ("ScriptCore.EventQueue", "EventQueue_ReleaseEventQueueImpl") => (
+                Void, &[Scalar("u32")], "crate::saved_event_queues::release(_arg0);",
+            ),
+            ("ScriptCore.Route", "Route_Replan") => (
+                AbiKind::Aggregate(72), &[Scalar("u32")],
+                "crate::saved_native_reader::record_unimplemented(\"Route_Replan\"); NativeAggregate72(crate::saved_routes::replan_unavailable())",
+            ),
+            ("ScriptCore.Route", "Route_DestroyRoute") => (
+                Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x25);",
+            ),
+            ("ScriptCore.Route", "Route_GetOption") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.get_option(_arg1, _arg2 != 0)).unwrap_or(false))",
+            ),
+            ("ScriptCore.Route", "Route_SetOption") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_ReleaseDriverImpl") => (
+                Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x20);",
+            ),
+            ("ScriptCore.SACS", "SACS_IsEventQueueValidImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_driver(_arg0, |driver| driver.queue_valid()).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_SetEventQueueImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "let queue = crate::saved_event_queues::retain(_arg1); crate::saved_native_reader::with_driver(_arg0, |driver| driver.attach_queue(queue));",
+            ),
+            ("ScriptCore.SACS", "SACS_HasActorImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_driver(_arg0, |driver| driver.has_actor(_arg1)).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_SetActorImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::set_driver_actor(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.SACS", "SACS_GetParamImpl") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.param(_arg1)).unwrap_or_default()",
+            ),
+            ("ScriptCore.SACS", "SACS_SetParamImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.set_param(_arg1, _arg2));",
+            ),
+            ("ScriptCore.SACS", "SACS_GetNumParamsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.num_params()).unwrap_or_default()",
+            ),
+            ("ScriptCore.SACS", "SACS_UpdateEventFilterImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.update_event_filter(_arg1, _arg2, _arg3, _arg4));",
+            ),
             ("ScriptCore.StreamHost", "StreamHost_ReadInt") => (
                 Scalar("i32"),
                 &[Scalar("u32"), Scalar("i32"), Pointer],
@@ -650,6 +706,22 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
     if let Some(body) = body {
         writeln!(output, "    {body}").unwrap();
     } else {
+        if import.trace
+            && matches!(
+                import.row.class.as_str(),
+                "ScriptCore.Route"
+                    | "ScriptCore.RouteManager"
+                    | "ScriptCore.SACS"
+                    | "ScriptCore.EventQueue"
+            )
+        {
+            writeln!(
+                output,
+                "    crate::saved_native_reader::record_unimplemented({:?});",
+                import.row.entry_point
+            )
+            .unwrap();
+        }
         let default = import.result.default_result();
         if !default.is_empty() {
             writeln!(output, "    {default}").unwrap();

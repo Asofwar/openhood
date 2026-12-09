@@ -60,11 +60,18 @@ mod save_stream;
 #[allow(unsafe_code)]
 mod save_stream_bridge;
 #[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_event_queues;
+#[cfg(any(native_stubs, test))]
 mod saved_lot_groups;
 #[cfg(native_stubs)]
 mod saved_native_payloads;
 #[cfg(any(native_stubs, test))]
 mod saved_native_reader;
+#[cfg(any(native_stubs, test))]
+mod saved_routes;
+#[cfg(any(native_stubs, test))]
+mod saved_sacs;
 #[cfg(any(native_stubs, test))]
 mod saved_world_objects;
 #[cfg(native_stubs)]

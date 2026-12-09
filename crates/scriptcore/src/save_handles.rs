@@ -100,7 +100,7 @@ pub(crate) fn load(id: u32) -> i8 {
             "Could not restore the selected save: {error:#}"
         );
     }
-    // The managed probe does not provide active world or native object state.
+    // A scoped managed load still needs an active-world owner and simulation loop.
     0
 }
 
@@ -158,6 +158,18 @@ fn read_saved_objects(id: u32) -> Result<()> {
             &saved_household,
         )?;
         let reader = native_reader.context("selected save has no staged native reader")?;
+        let resolved = reader.resolved_counts()?;
+        if !resolved.is_empty() {
+            let rendered = resolved
+                .iter()
+                .map(|(type_id, count)| format!("{type_id:08X}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\tRestored scoped native handles ({rendered})"
+            );
+        }
         let unresolved = reader.unresolved()?;
         ensure!(
             unresolved.is_empty(),
@@ -169,6 +181,16 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 .map(|(type_id, count)| format!("{type_id:08X}={count}"))
                 .collect::<Vec<_>>()
                 .join(", "),
+        );
+        let unsupported = reader.unsupported_calls()?;
+        ensure!(
+            unsupported.is_empty(),
+            "managed save load requested unsupported native operations ({})",
+            unsupported
+                .iter()
+                .map(|(entry_point, count)| format!("{entry_point}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         ensure!(status == 2, "managed object post-load did not finish");
         let _ = writeln!(
@@ -248,15 +270,15 @@ fn stage_native_world(
         .collect::<Result<Vec<_>>>()?;
     let world = NativeObjects::from_saved(objects)?;
     let native_payloads = slot.active_world_native_payloads()?;
-    let payload_types = native_payloads
+    let payloads = native_payloads
         .as_deref()
-        .map(|bytes| saved_native_payloads::validate(bytes, &world))
+        .map(|bytes| saved_native_payloads::stage(bytes, &world))
         .transpose()?
         .unwrap_or_default();
     let handles = SavedNativeReader::mount(
         world,
         saved.script_bindings(),
-        payload_types,
+        payloads,
         global_object_group,
         saved_lots,
     )?;
