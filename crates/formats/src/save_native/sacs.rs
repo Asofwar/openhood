@@ -11,6 +11,7 @@ use crate::rcol::{self, reader::Reader, Target};
 pub const DRIVER_TYPE: u32 = 0x2860_B6D5;
 /// Resource type of the JAZZ state machine definition.
 pub const GRAPH_TYPE: u32 = 0x02D5_DF13;
+const DECISION_GRAPH_TYPE: u32 = 0x02EE_DB18;
 
 /// A driver recovered from the native payload directory.
 #[derive(Debug, Eq, PartialEq)]
@@ -110,6 +111,8 @@ pub struct GraphDefinitions {
     pub parameters: BTreeMap<u32, u32>,
     /// Graph state name hashes.
     pub states: BTreeSet<u32>,
+    /// States whose internal decision graph declares no operations or roots.
+    pub empty_states: BTreeSet<u32>,
 }
 
 /// Invalid saved native driver or JAZZ declaration.
@@ -276,8 +279,7 @@ fn pairs(data: &mut Reader<'_>, count: u8) -> Result<Vec<(u32, u32)>, rcol::Erro
         .collect()
 }
 
-/// Reads definitions declared by the JAZZ state machine root.
-/// The animation decision graph and clip contents remain available from RCOL.
+/// Reads definitions declared by the JAZZ state machine root and recognizes empty decision graphs.
 pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> {
     let graph = rcol::parse(bytes)?;
     let root = graph
@@ -290,13 +292,18 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         return Err(Error::Graph("S_SM version"));
     }
     let name = root.word()?;
-    let actors = definition_rows(&graph, &mut root, b"S_AD", 0x100, false)?
+    let actors = definition_rows(&graph, &mut root, b"S_AD", 0x100, |_| Ok(()))?
         .into_keys()
         .collect();
-    let parameters = definition_rows(&graph, &mut root, b"S_PD", 0x100, true)?;
-    let states = definition_rows(&graph, &mut root, b"S_St", 0x101, false)?
-        .into_keys()
+    let parameters = definition_rows(&graph, &mut root, b"S_PD", 0x100, |chunk| chunk.word())?;
+    let state_rows = definition_rows(&graph, &mut root, b"S_St", 0x101, |chunk| {
+        Ok(has_empty_decision_graph(&graph, chunk).unwrap_or(false))
+    })?;
+    let empty_states = state_rows
+        .iter()
+        .filter_map(|(&name, &empty)| empty.then_some(name))
         .collect();
+    let states = state_rows.into_keys().collect();
     let animation_count = root.count()?;
     root.skip_items(animation_count, 12)?;
     if root.word()? != 0xdead_beef {
@@ -311,16 +318,46 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         actors,
         parameters,
         states,
+        empty_states,
     })
 }
 
-fn definition_rows(
+fn has_empty_decision_graph(
+    graph: &rcol::Rcol<'_>,
+    state: &mut Reader<'_>,
+) -> Result<bool, rcol::Error> {
+    state.skip(4)?; // State flags.
+    let link = state.word()?;
+    let successors = state.count()?;
+    state.skip_items(successors, 4)?;
+    state.skip(4)?; // The state ends with one word after the successor list.
+    if !state.remaining().is_empty() {
+        return Ok(false);
+    }
+
+    let Some(Target::Chunk(index)) = graph.resolve(link) else {
+        return Ok(false);
+    };
+    let chunk = &graph.chunks[index];
+    if chunk.tgi.type_id != DECISION_GRAPH_TYPE {
+        return Ok(false);
+    }
+    let mut decision = Reader::tagged(chunk.data, b"S_DG", "JAZZ decision graph")?;
+    Ok(decision.word()? == 0x101
+        && decision.word()? == 0
+        && decision.count()? == 0
+        && decision.count()? == 0
+        && decision.word()? == 0xdead_beef
+        && decision.remaining().is_empty())
+}
+
+fn definition_rows<T>(
     graph: &rcol::Rcol<'_>,
     root: &mut Reader<'_>,
     tag: &[u8; 4],
     version: u32,
-    has_value: bool,
-) -> Result<BTreeMap<u32, u32>, Error> {
+    mut read_value: impl FnMut(&mut Reader<'_>) -> Result<T, rcol::Error>,
+) -> Result<BTreeMap<u32, T>, Error> {
     let count = root.count()?;
     let mut definitions = BTreeMap::new();
     for _ in 0..count {
@@ -333,7 +370,7 @@ fn definition_rows(
             return Err(Error::Graph("chunk version"));
         }
         let name = chunk.word()?;
-        let value = if has_value { chunk.word()? } else { 0 };
+        let value = read_value(&mut chunk)?;
         if definitions.insert(name, value).is_some() {
             return Err(Error::Graph("duplicate name"));
         }

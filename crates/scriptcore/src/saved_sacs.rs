@@ -1,14 +1,17 @@
-//! Native state prepared from a persisted SACS driver.
+//! Native state for persisted and newly acquired SACS drivers.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use oh_dbpf::Tgi;
 use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 
 use crate::saved_event_queues::SavedEventQueue;
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
+
+const DEFAULT_PRIORITY: i32 = -2;
 
 #[derive(Debug, Eq, PartialEq)]
 struct EventFilter {
@@ -16,9 +19,15 @@ struct EventFilter {
     persistent: bool,
 }
 
-/// Owned driver, including the original decoded state and live bindings.
+enum DriverSource {
+    Saved(Driver),
+    // Retained for execution of runtime graph transitions.
+    Runtime { _key: Tgi, _priority: i32 },
+}
+
+/// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
-    saved: Driver,
+    source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
     parameters: BTreeMap<u32, u32>,
@@ -52,13 +61,32 @@ impl SavedDriver {
             }
         }
         Ok(Self {
-            saved,
+            source: DriverSource::Saved(saved),
             graph,
             bindings,
             parameters,
             event_queue: None,
             filters: Vec::new(),
         })
+    }
+
+    /// Creates a driver with empty live state for a resolved JAZZ graph.
+    pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
+        Self {
+            source: DriverSource::Runtime {
+                _key: key,
+                _priority: if priority < 0 {
+                    DEFAULT_PRIORITY
+                } else {
+                    priority
+                },
+            },
+            graph,
+            bindings: BTreeMap::new(),
+            parameters: BTreeMap::new(),
+            event_queue: None,
+            filters: Vec::new(),
+        }
     }
 
     /// Changes the queue reference independently of the public queue handle.
@@ -80,13 +108,10 @@ impl SavedDriver {
     pub(crate) fn set_actor(&mut self, name: u32, object: u64) {
         if self.has_actor(name) {
             self.bindings.insert(name, object);
-            if let Some(actor) = self
-                .saved
-                .actors
-                .iter_mut()
-                .find(|actor| actor.name == name)
-            {
-                actor.object = object;
+            if let DriverSource::Saved(saved) = &mut self.source {
+                if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
+                    actor.object = object;
+                }
             }
         }
     }
@@ -107,9 +132,11 @@ impl SavedDriver {
     pub(crate) fn set_param(&mut self, name: u32, value: u32) {
         if self.graph.parameters.contains_key(&name) {
             self.parameters.insert(name, value);
-            self.saved
-                .text_parameters
-                .retain(|(saved_name, _)| *saved_name != name);
+            if let DriverSource::Saved(saved) = &mut self.source {
+                saved
+                    .text_parameters
+                    .retain(|(saved_name, _)| *saved_name != name);
+            }
         }
     }
 
@@ -171,7 +198,6 @@ fn text_number(units: &[u16]) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_dbpf::Tgi;
     use oh_formats::save_native::sacs::{Actor, Track, GRAPH_TYPE};
 
     fn fixture() -> Result<SavedDriver> {
@@ -179,6 +205,7 @@ mod tests {
             name: 4,
             actors: [22, 23].into(),
             parameters: [(10, 17), (11, 12), (13, 14)].into(),
+            empty_states: Default::default(),
             states: [1].into(),
         });
         let saved = Driver {
@@ -222,7 +249,10 @@ mod tests {
         assert!(driver.has_actor(23));
         assert!(!driver.has_actor(24));
         assert_eq!(driver.bindings[&22], 801);
-        assert_eq!(driver.saved.actors[0].states, [1, 0, 0, 0, 0, 0]);
+        let DriverSource::Saved(saved) = &driver.source else {
+            panic!("expected saved driver");
+        };
+        assert_eq!(saved.actors[0].states, [1, 0, 0, 0, 0, 0]);
         driver.set_actor(22, 0);
         assert_eq!(driver.bindings[&22], 0);
         driver.set_actor(23, 802);
@@ -241,7 +271,46 @@ mod tests {
         driver.set_param(15, 99);
         assert_eq!(driver.param(11), 99);
         assert_eq!(driver.param(15), 0);
-        assert!(driver.saved.text_parameters.is_empty());
+        let DriverSource::Saved(saved) = &driver.source else {
+            panic!("expected saved driver");
+        };
+        assert!(saved.text_parameters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_drivers_share_declarations_and_start_with_independent_state() -> Result<()> {
+        let saved = fixture()?;
+        let key = Tgi {
+            type_id: GRAPH_TYPE,
+            group: 0,
+            instance: 1,
+        };
+        let mut first = SavedDriver::new_runtime(key, Arc::clone(&saved.graph), -1);
+        let mut second = SavedDriver::new_runtime(key, Arc::clone(&saved.graph), 0);
+        for (driver, priority) in [(&first, -2), (&second, 0)] {
+            assert!(Arc::ptr_eq(&saved.graph, &driver.graph));
+            assert!(matches!(
+                driver.source,
+                DriverSource::Runtime { _key, _priority }
+                    if _key == key && _priority == priority
+            ));
+            assert!(driver.has_actor(22));
+            assert!(driver.bindings.is_empty());
+            assert_eq!(driver.num_params(), 0);
+            assert!(!driver.queue_valid());
+            assert!(driver.filters.is_empty());
+        }
+
+        first.set_actor(22, 802);
+        first.set_param(10, 98);
+        first.update_event_filter(22, 2, 0, 0);
+        assert_eq!(saved.bindings[&22], 801);
+        assert_eq!(first.bindings[&22], 802);
+        assert_eq!(first.param(10), 98);
+        assert!(second.bindings.is_empty());
+        assert_eq!(second.param(10), 17);
+        assert!(second.filters.is_empty());
         Ok(())
     }
 

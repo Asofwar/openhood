@@ -45,6 +45,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
     pub(crate) spatial: NativeSpatialComponents,
+    pub(crate) sacs: bool,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -271,6 +272,7 @@ fn join_placement(
             physics: prefix.components.contains(&PHYSICS),
             sim: prefix.components.contains(&SIM),
         },
+        sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         script,
     })
 }
@@ -470,21 +472,24 @@ mod tests {
     }
 
     #[test]
-    fn preserves_sim_and_physics_component_presence_from_placements() -> Result<()> {
+    fn preserves_native_component_presence_from_placements() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
         let sim = (0x2270_6efa, 0, &[0, 0, 1, 0][..]);
         let physics = (0x1a8f_eb14, 1, &[0][..]);
+        let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
         for (components, expected) in [
-            (&[][..], (false, false)),
-            (&[sim][..], (true, false)),
-            (&[physics][..], (false, true)),
-            (&[sim, physics][..], (true, true)),
+            (&[][..], (false, false, false)),
+            (&[sim][..], (true, false, false)),
+            (&[physics][..], (false, true, false)),
+            (&[sacs][..], (false, false, true)),
+            (&[sim, physics, sacs][..], (true, true, true)),
         ] {
             let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
             let objects = parse(&package, &graph)?.objects;
+            let object = &objects[0];
             assert_eq!(
-                (objects[0].spatial.sim, objects[0].spatial.physics),
+                (object.spatial.sim, object.spatial.physics, object.sacs),
                 expected
             );
         }

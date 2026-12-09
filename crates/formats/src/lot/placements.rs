@@ -13,6 +13,8 @@ const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
 const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
+/// Component tag for an object's native SACS animation owner.
+pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
 
 /// A version-twenty placement container with an opaque record region.
 #[derive(Debug)]
@@ -398,7 +400,7 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
     let trailing = match (hash, version) {
         (0xee17_c6ad, 7) => return animation::read_component(reader),
         (0x1a8f_eb14, 1) => 1,
-        (0x3ae9_a8e7, 0x101) => {
+        (SACS_COMPONENT, 0x101) => {
             reader.skip(2)?;
             let marker = reader.array::<1>()?[0];
             let (columns, rows) = if marker == u8::MAX {

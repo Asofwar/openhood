@@ -11,7 +11,7 @@ mod placements;
 mod slots;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
-    PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance,
+    PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
 };
 
 pub use slots::{parse_routing_slots, RoutingSlot, RSLT_TYPE};

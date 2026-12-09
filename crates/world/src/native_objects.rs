@@ -77,6 +77,8 @@ pub struct NativeObjectState {
     pub destination_frame: Option<NativeGroupFrame>,
     /// Spatial components observed in the original placement record.
     pub spatial: NativeSpatialComponents,
+    /// The saved placement contains the native SACS component.
+    pub sacs: bool,
     /// Exact catalog resource key if the placement stores one.
     pub catalog: Option<Tgi>,
     /// Exact object preset key, when present.
@@ -422,6 +424,7 @@ mod tests {
             group_heading: 0.,
             destination_frame: Some(NativeGroupFrame::default()),
             spatial: NativeSpatialComponents::default(),
+            sacs: false,
             catalog: Some(Tgi {
                 type_id: 1,
                 group: 2,

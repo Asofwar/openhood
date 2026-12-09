@@ -63,7 +63,21 @@ fn parses_driver_with_bound_actor_states_tracks_and_parameters() {
 }
 
 fn graph_fixture(actor_reference: u32) -> Vec<u8> {
-    const TYPES: [u32; 4] = [sacs::GRAPH_TYPE, 0x02ee_db2f, 0x02ee_db46, 0x02ee_dafe];
+    graph_with_decision(actor_reference, 0, Vec::new())
+}
+
+fn graph_with_decision(
+    actor_reference: u32,
+    decision_reference: u32,
+    decision: Vec<u8>,
+) -> Vec<u8> {
+    const TYPES: [u32; 5] = [
+        sacs::GRAPH_TYPE,
+        0x02ee_db2f,
+        0x02ee_db46,
+        0x02ee_dafe,
+        0x02ee_db18,
+    ];
     let mut root = b"S_SM".to_vec();
     put_words(
         &mut root,
@@ -92,15 +106,18 @@ fn graph_fixture(actor_reference: u32) -> Vec<u8> {
     let mut parameter = b"S_PD".to_vec();
     put_words(&mut parameter, &[0x100, 2, 77]);
     let mut state = b"S_St".to_vec();
-    put_words(&mut state, &[0x101, 3, 0, 0, 0, 0]);
+    put_words(
+        &mut state,
+        &[0x101, 3, 0, decision_reference, 1, 0x1000_0003, 6],
+    );
 
     let mut rcol = Vec::new();
-    put_words(&mut rcol, &[3, 1, 0, 0, 4]);
+    put_words(&mut rcol, &[3, 1, 0, 0, 5]);
     for type_id in TYPES {
         put_words(&mut rcol, &[0, 0, type_id, 0]);
     }
-    let chunks = [root, actor, parameter, state];
-    let mut start = rcol.len() as u32 + 32;
+    let chunks = [root, actor, parameter, state, decision];
+    let mut start = rcol.len() as u32 + chunks.len() as u32 * 8;
     for chunk in &chunks {
         put_words(&mut rcol, &[start, chunk.len() as u32]);
         start += chunk.len() as u32;
@@ -116,8 +133,67 @@ fn resolves_only_declared_jazz_definitions_through_rcol() {
     assert_eq!(graph.actors.into_iter().collect::<Vec<_>>(), [1]);
     assert_eq!(graph.parameters.get(&2), Some(&77));
     assert_eq!(graph.states.into_iter().collect::<Vec<_>>(), [3]);
+    assert!(graph.empty_states.is_empty());
     assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0002)).is_err());
     assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0011)).is_err());
+}
+
+#[test]
+fn identifies_states_with_a_link_to_an_empty_decision_graph() {
+    let mut decision = b"S_DG".to_vec();
+    put_words(&mut decision, &[0x101, 0, 0, 0, 0xdead_beef]);
+    let graph =
+        sacs::parse_graph_definitions(&graph_with_decision(0x1000_0001, 0x1000_0004, decision))
+            .unwrap();
+    assert_eq!(graph.empty_states.into_iter().collect::<Vec<_>>(), [3]);
+}
+
+#[test]
+fn retains_state_declarations_when_emptiness_is_unproven() {
+    let decision = |words| {
+        let mut decision = b"S_DG".to_vec();
+        put_words(&mut decision, words);
+        decision
+    };
+    let empty = &[0x101, 0, 0, 0, 0xdead_beef];
+    let cases = [
+        (0x1000_0002, decision(empty)),
+        (0x1000_0005, decision(empty)),
+        (0x2000_0001, decision(empty)),
+        (0x1000_0004, decision(&[0x102, 0, 0, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 1, 0, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 1, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0, 0])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0, 0xdead_beef, 0])),
+    ];
+    for (link, chunk) in cases {
+        let graph =
+            sacs::parse_graph_definitions(&graph_with_decision(0x1000_0001, link, chunk)).unwrap();
+        assert!(graph.states.contains(&3));
+        assert!(graph.empty_states.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires the locally installed JAZZ package"]
+fn installed_facial_idle_declares_an_empty_enter_state() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let key = oh_dbpf::Tgi {
+        type_id: sacs::GRAPH_TYPE,
+        group: 0,
+        instance: 0xf145_7201_34d0_738e,
+    };
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .ok_or("missing installed facial_idle graph")?;
+    let graph = sacs::parse_graph_definitions(&package.read(entry)?)?;
+    assert!(graph.empty_states.contains(&0x8d31_b469));
+    Ok(())
 }
 
 proptest! {

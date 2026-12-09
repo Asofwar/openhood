@@ -327,6 +327,7 @@ fn stage_native_world(
                 group_heading,
                 destination_frame,
                 spatial: object.spatial,
+                sacs: object.sacs,
                 catalog: object.catalog,
                 preset: object.preset,
                 visual: object.visual,

@@ -320,6 +320,10 @@ fn native_forwarder(
                 Scalar("i32"), &[AbiKind::Aggregate(8)],
                 "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
             ),
+            ("ScriptCore.SACS", "SACS_AcquireDriverNoYieldImpl") => (
+                Scalar("u32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::acquire_driver(_arg0, oh_dbpf::Tgi { type_id: _arg3, group: _arg2, instance: _arg1 }, _arg4)",
+            ),
             ("ScriptCore.SACS", "SACS_ReleaseDriverImpl") => (
                 Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x20);",
             ),

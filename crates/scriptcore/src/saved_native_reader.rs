@@ -11,6 +11,8 @@ use std::{
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
+#[cfg(any(native_stubs, test))]
+use {oh_dbpf::Tgi, oh_formats::save_native::sacs::GraphDefinitions, std::sync::Arc};
 
 use crate::{
     saved_lot_groups::SavedLotBinding,
@@ -79,6 +81,10 @@ struct Reader {
     spatial_guids: Vec<u64>,
     payloads: Vec<Option<SavedPayload>>,
     object_handles: HashMap<u32, usize>,
+    #[cfg(any(native_stubs, test))]
+    runtime_drivers: HashMap<u32, SavedDriver>,
+    #[cfg(any(native_stubs, test))]
+    runtime_graphs: HashMap<Tgi, Arc<GraphDefinitions>>,
     resolved: BTreeMap<u32, usize>,
     unimplemented: BTreeMap<&'static str, usize>,
     unresolved: UnresolvedPayloads,
@@ -190,6 +196,10 @@ impl SavedNativeReader {
             spatial_guids,
             payloads,
             object_handles: HashMap::new(),
+            #[cfg(any(native_stubs, test))]
+            runtime_drivers: HashMap::new(),
+            #[cfg(any(native_stubs, test))]
+            runtime_graphs: HashMap::new(),
             resolved: BTreeMap::new(),
             unimplemented: BTreeMap::new(),
             unresolved: UnresolvedPayloads::default(),
@@ -356,10 +366,102 @@ pub(super) fn replan_route(handle: u32) -> [u8; 72] {
 }
 
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
-    with_payload(handle, |payload| match payload {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    #[cfg(any(native_stubs, test))]
+    if let Some(driver) = reader.runtime_drivers.get_mut(&handle) {
+        return Some(action(driver));
+    }
+    let &ordinal = reader.object_handles.get(&handle)?;
+    match reader.payloads.get_mut(ordinal)?.as_mut()? {
         SavedPayload::Driver(driver) => Some(action(driver)),
         _ => None,
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn acquire_driver(host: u64, key: Tgi, priority: i32) -> u32 {
+    acquire_driver_with(host, key, priority, |key| {
+        let Ok(bytes) = crate::resources::read_installed_resource(key) else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(
+            oh_formats::save_native::sacs::parse_graph_definitions(&bytes)?,
+        )))
     })
+}
+
+#[cfg(any(native_stubs, test))]
+fn acquire_driver_with(
+    host: u64,
+    key: Tgi,
+    priority: i32,
+    load_graph: impl FnOnce(Tgi) -> Result<Option<Arc<GraphDefinitions>>>,
+) -> u32 {
+    const UNAVAILABLE: u32 = (-9_i32) as u32;
+    const MISSING_SACS: u32 = (-8_i32) as u32;
+    let (world, graph) = {
+        let Ok(readers) = READERS.lock() else {
+            return 0;
+        };
+        let Some(reader) = readers.active.as_ref() else {
+            return UNAVAILABLE;
+        };
+        let Some(object) = reader
+            .world
+            .handle_for_guid(host)
+            .and_then(|id| reader.world.get(id))
+        else {
+            return UNAVAILABLE;
+        };
+        if !object.sacs {
+            return MISSING_SACS;
+        }
+        (reader.handle, reader.runtime_graphs.get(&key).cloned())
+    };
+    if key.type_id != oh_formats::save_native::sacs::GRAPH_TYPE {
+        return UNAVAILABLE;
+    }
+    let graph = match graph {
+        Some(graph) => Ok(Some(graph)),
+        None => load_graph(key),
+    };
+
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Readers {
+        active,
+        last_object_slot,
+        ..
+    } = &mut *readers;
+    let Some(reader) = active.as_mut().filter(|reader| reader.handle == world) else {
+        return UNAVAILABLE;
+    };
+    let graph = match graph {
+        Ok(Some(graph)) => graph,
+        Ok(None) => return UNAVAILABLE,
+        Err(_) => {
+            let count = reader
+                .unimplemented
+                .entry("SACS_AcquireDriverNoYieldImpl")
+                .or_default();
+            *count = count.saturating_add(1);
+            return UNAVAILABLE;
+        }
+    };
+    let Some(slot) = last_object_slot
+        .checked_add(1)
+        .filter(|slot| *slot <= READER_SLOT_MASK)
+    else {
+        return 0;
+    };
+    let graph = Arc::clone(reader.runtime_graphs.entry(key).or_insert(graph));
+    let driver = SavedDriver::new_runtime(key, graph, priority);
+    let handle = (u32::from(DRIVER_TAG) << 24) | slot;
+    reader.runtime_drivers.insert(handle, driver);
+    *last_object_slot = slot;
+    handle
 }
 
 #[cfg(native_stubs)]
@@ -380,6 +482,12 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
     }
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
+            #[cfg(any(native_stubs, test))]
+            if expected_tag == u32::from(DRIVER_TAG)
+                && reader.runtime_drivers.remove(&handle).is_some()
+            {
+                return;
+            }
             reader.object_handles.remove(&handle);
         }
     }
@@ -714,7 +822,7 @@ mod tests {
     #[test]
     fn exposes_placed_objects_but_rejects_unrestored_native_payloads() -> Result<()> {
         let guid = 0x1234_5678_8765_4321;
-        let fixture = || {
+        let fixture = |sacs| {
             NativeObjects::from_saved([NativeObjectState {
                 guid,
                 group: 99,
@@ -722,6 +830,7 @@ mod tests {
                 group_heading: 0.,
                 destination_frame: None,
                 spatial: NativeSpatialComponents::default(),
+                sacs,
                 catalog: Some(Tgi {
                     type_id: 0x1122_3344,
                     group: 0x5566_7788,
@@ -744,7 +853,7 @@ mod tests {
             managed_record: 11,
             task_stack_index: 12,
         };
-        let world = fixture()?;
+        let world = fixture(false)?;
         let reader = SavedNativeReader::mount(
             world,
             [binding],
@@ -761,6 +870,19 @@ mod tests {
         let handle = reader.handle();
         assert!(can_post_load(handle));
         assert_eq!(global_object_manager_id(), 57);
+        let jazz = Tgi {
+            type_id: oh_formats::save_native::sacs::GRAPH_TYPE,
+            group: 2,
+            instance: 1,
+        };
+        assert_eq!(
+            acquire_driver_with(0, jazz, -2, |_| unreachable!()),
+            (-9_i32) as u32
+        );
+        assert_eq!(
+            acquire_driver_with(guid, jazz, -2, |_| unreachable!()),
+            (-8_i32) as u32
+        );
         assert_eq!(object_is_valid(guid), 1);
         assert_eq!(stop_all_animation(0), -9);
         assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
@@ -823,6 +945,7 @@ mod tests {
             actors: [2].into(),
             parameters: [(3, 4)].into(),
             states: Default::default(),
+            empty_states: Default::default(),
         });
         let driver = SavedDriver::new(
             Driver {
@@ -840,10 +963,10 @@ mod tests {
                 parameters: vec![(3, 7)],
                 text_parameters: Vec::new(),
             },
-            graph,
+            Arc::clone(&graph),
         )?;
         let replacement = SavedNativeReader::mount(
-            fixture()?,
+            fixture(true)?,
             [binding],
             vec![
                 Some(SavedPayload::Route(route)),
@@ -878,6 +1001,26 @@ mod tests {
             Some(false)
         );
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
+        assert_eq!(
+            acquire_driver_with(guid, jazz, -2, |_| Ok(None)),
+            (-9_i32) as u32
+        );
+        let fresh = acquire_driver_with(guid, jazz, -2, |key| {
+            assert_eq!(key, jazz);
+            Ok(Some(graph))
+        });
+        let other = acquire_driver_with(guid, jazz, -2, |_| unreachable!());
+        assert_eq!(fresh >> 24, 0x20);
+        assert_ne!(fresh, other);
+        assert_ne!(fresh, driver);
+        assert_eq!(with_driver(fresh, |item| item.param(3)), Some(4));
+        with_driver(fresh, |item| item.set_param(3, 5));
+        assert_eq!(with_driver(other, |item| item.param(3)), Some(4));
+        assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
+        release_object(fresh, 0x25);
+        assert!(with_driver(fresh, |_| ()).is_some());
+        release_object(fresh, 0x20);
+        assert!(with_driver(fresh, |_| ()).is_none());
         assert!(replacement.unresolved()?.is_empty());
         assert!(can_post_load(replacement_handle));
         record_unimplemented("SACS_RequestStateImpl");
@@ -887,9 +1030,30 @@ mod tests {
         release_object(route, 0x25);
         assert!(with_route(route, |_| ()).is_none());
         assert!(with_route(other_route, |_| ()).is_some());
-        drop(replacement);
+        let mut next = None;
+        let uncached = Tgi { group: 3, ..jazz };
+        assert_eq!(
+            acquire_driver_with(guid, uncached, -2, |_| {
+                drop(replacement);
+                next = Some(SavedNativeReader::mount(
+                    fixture(true)?,
+                    [binding],
+                    vec![],
+                    60,
+                    vec![],
+                    #[cfg(native_stubs)]
+                    None,
+                )?);
+                Err(anyhow!("invalid graph from the retired world"))
+            }),
+            (-9_i32) as u32
+        );
+        assert!(can_post_load(
+            next.context("replacement world was not mounted")?.handle()
+        ));
         assert!(with_route(other_route, |_| ()).is_none());
         assert!(with_driver(driver, |_| ()).is_none());
+        assert!(with_driver(other, |_| ()).is_none());
         Ok(())
     }
 
