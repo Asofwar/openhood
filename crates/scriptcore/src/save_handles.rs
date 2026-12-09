@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use oh_formats::save_objects;
+use oh_formats::{save_native, save_objects};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeParent, NativeTransform};
 
 use crate::{
@@ -131,17 +131,18 @@ fn read_saved_objects(id: u32) -> Result<()> {
         graph.resource_key_count(),
         saved_household.member_ids.len(),
     );
-    let native_reader =
-        match saved_world_objects::parse(&package, &graph).and_then(stage_native_world) {
-            Ok(reader) => Some(reader),
-            Err(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "Could not stage saved native objects: {error:#}"
-                );
-                None
-            }
-        };
+    let native_reader = match saved_world_objects::parse(&package, &graph)
+        .and_then(|saved| stage_native_world(saved, slot))
+    {
+        Ok(reader) => Some(reader),
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Could not stage saved native objects: {error:#}"
+            );
+            None
+        }
+    };
     let stream = SaveStream::open(objects.into_owned())
         .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
     save_resource_scope::with_saved_world(package, || {
@@ -155,10 +156,17 @@ fn read_saved_objects(id: u32) -> Result<()> {
             &saved_household,
         )?;
         let reader = native_reader.context("selected save has no staged native reader")?;
-        let unresolved = reader.unresolved_count()?;
+        let unresolved = reader.unresolved()?;
         ensure!(
-            unresolved == 0,
-            "unresolved native payload references during managed load ({unresolved})",
+            unresolved.is_empty(),
+            "unresolved native payload references during managed load ({} missing, unrestored by type: {})",
+            unresolved.missing,
+            unresolved
+                .unrestored
+                .iter()
+                .map(|(type_id, count)| format!("{type_id:08X}={count}"))
+                .collect::<Vec<_>>()
+                .join(", "),
         );
         ensure!(status == 2, "managed object post-load did not finish");
         let _ = writeln!(
@@ -170,7 +178,28 @@ fn read_saved_objects(id: u32) -> Result<()> {
     })
 }
 
-fn stage_native_world(saved: SavedWorldObjects) -> Result<SavedNativeReader> {
+fn stage_native_world(
+    saved: SavedWorldObjects,
+    slot: &IndexedSaveSlot,
+) -> Result<SavedNativeReader> {
+    let raw_payloads = slot.active_world_native_payloads()?;
+    let payload_types = if let Some(bytes) = &raw_payloads {
+        let payloads = save_native::parse(bytes).context("index saved native payload table")?;
+        let mut types = vec![None; payloads.len()];
+        for (ordinal, payload) in payloads.iter() {
+            types[ordinal] = Some(payload.type_id);
+        }
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tIndexed saved native payload table ({} slots, {} payloads)",
+            types.len(),
+            types.iter().flatten().count(),
+        );
+        types
+    } else {
+        Vec::new()
+    };
+
     let groups: HashMap<_, _> = saved
         .groups
         .iter()
@@ -205,7 +234,7 @@ fn stage_native_world(saved: SavedWorldObjects) -> Result<SavedNativeReader> {
         })
         .collect::<Result<Vec<_>>>()?;
     let world = NativeObjects::from_saved(objects)?;
-    let handles = SavedNativeReader::mount(world, saved.script_bindings().map(|(guid, _)| guid))?;
+    let handles = SavedNativeReader::mount(world, saved.script_bindings(), payload_types)?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",

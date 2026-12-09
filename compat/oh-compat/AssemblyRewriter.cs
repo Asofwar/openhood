@@ -68,10 +68,12 @@ namespace OpenHood.Compat
                     type.Scope = redirect;
                 }
 
+                bool selfReferenceBound = BindUnsignedSelfReference(module);
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
-                if (redirect == null && !reflectionRedirected && !fieldLookupRedirected && !checksumRedirected)
+                if (redirect == null && !selfReferenceBound && !reflectionRedirected
+                    && !fieldLookupRedirected && !checksumRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -80,6 +82,26 @@ namespace OpenHood.Compat
                     return output.ToArray();
                 }
             }
+        }
+
+        private static bool BindUnsignedSelfReference(ModuleDefinition module)
+        {
+            var identity = module.Assembly.Name;
+            if (identity.HasPublicKey)
+                return false;
+
+            bool changed = false;
+            foreach (var reference in module.AssemblyReferences)
+            {
+                if (reference.Name == identity.Name && reference.Culture == identity.Culture
+                    && reference.PublicKeyToken.Length == 0 && reference.Version == new Version(0, 0, 0, 0)
+                    && reference.Version != identity.Version)
+                {
+                    reference.Version = identity.Version;
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         private static bool RedirectReflection(ModuleDefinition module)

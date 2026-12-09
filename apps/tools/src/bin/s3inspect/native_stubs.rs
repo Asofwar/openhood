@@ -272,27 +272,29 @@ fn write_redirects(
                 slots.push((index + 1).to_string());
             }
         }
-        if slots.is_empty() {
-            if !alias.is_empty() {
-                writeln!(output, "{}\t{}\t{alias}", id.0, id.1)?;
-            }
-        } else {
-            ensure!(
-                !id.0.is_empty() && !id.0.contains(['\t', '\r', '\n']),
-                "invalid assembly name in native redirect manifest"
-            );
-            writeln!(output, "{}\t{}\t{alias}\t{}", id.0, id.1, slots.join(","))?;
-            opaque += 1;
+        if alias.is_empty() && slots.is_empty() {
+            continue;
         }
+        let module = &row.identity.module;
+        let entry_point = &row.identity.entry_point;
+        ensure!(
+            [&id.0, module, entry_point]
+                .into_iter()
+                .all(|value| !value.is_empty() && !value.contains(['\t', '\r', '\n'])),
+            "invalid import identity in native redirect manifest"
+        );
+        writeln!(
+            output,
+            "{}\t{}\t{alias}\t{}\t{module}\t{entry_point}",
+            id.0,
+            id.1,
+            slots.join(",")
+        )?;
+        opaque += usize::from(!slots.is_empty());
     }
     Ok(opaque)
 }
 
 pub(super) fn read_images(game_dir: &Path) -> Result<Vec<ScriptAssembly>> {
-    let mut images = Vec::new();
-    super::assemblies::visit(game_dir, |_, _, image| {
-        images.push(image);
-        Ok(())
-    })?;
-    Ok(images)
+    oh_scripthost::read_legacy_install(game_dir, None)
 }

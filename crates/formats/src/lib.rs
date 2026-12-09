@@ -28,6 +28,8 @@ pub mod rig;
 pub mod s3sa;
 /// Active-household identity metadata from a local save.
 pub mod save_metadata;
+/// Persisted native payload tables in saved worlds.
+pub mod save_native;
 /// Persisted script object records and their class table.
 pub mod save_objects;
 

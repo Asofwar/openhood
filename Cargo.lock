@@ -2578,6 +2578,7 @@ dependencies = [
  "libloading",
  "oh-dbpf",
  "oh-formats",
+ "oh-vfs",
  "serde",
  "tempfile",
  "tracy-client",

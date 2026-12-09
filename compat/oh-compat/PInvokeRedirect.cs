@@ -17,17 +17,22 @@ namespace OpenHood.Compat
         {
             internal readonly string Alias;
             internal readonly int[] OpaquePositions;
+            internal readonly string OriginalModule;
+            internal readonly string OriginalEntryPoint;
 
-            internal ImportAdjustment(string alias, int[] opaquePositions)
+            internal ImportAdjustment(string alias, int[] opaquePositions, string module, string entryPoint)
             {
                 Alias = alias;
                 OpaquePositions = opaquePositions;
+                OriginalModule = module;
+                OriginalEntryPoint = entryPoint;
             }
         }
 
         /// <summary>
         /// Accepts UTF-8 lines with assembly name, decimal MethodDef token, alias, and optional
         /// comma-separated parameter positions. Zero selects the result. An empty alias keeps the entry point.
+        /// A generated row also includes the original import module and entry point.
         /// </summary>
         public static bool Configure(byte[] aliases)
         {
@@ -42,14 +47,16 @@ namespace OpenHood.Compat
                     row++;
                     var fields = line.Split('\t');
                     int token;
-                    if ((fields.Length != 3 && fields.Length != 4) || string.IsNullOrWhiteSpace(fields[0])
+                    if ((fields.Length != 3 && fields.Length != 4 && fields.Length != 6)
+                        || string.IsNullOrWhiteSpace(fields[0])
+                        || (fields.Length == 6 && (fields[4].Length == 0 || fields[5].Length == 0))
                         || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out token)
                         || (token & unchecked((int)0xff000000)) != 0x06000000
                         || (token & 0x00ffffff) == 0)
                         throw new FormatException("Invalid P/Invoke adjustment on line " + row + ".");
 
                     string alias = fields[2];
-                    int[] positions = fields.Length == 4 && fields[3].Length != 0
+                    int[] positions = fields.Length >= 4 && fields[3].Length != 0
                         ? ParseOpaquePositions(fields[3], row) : new int[0];
                     if (alias.Length == 0 ? positions.Length == 0 : !IsExportName(alias))
                         throw new FormatException("Invalid P/Invoke alias on line " + row + ".");
@@ -62,7 +69,8 @@ namespace OpenHood.Compat
                     }
                     if (assembly.ContainsKey(token) || (alias.Length != 0 && !symbols.Add(alias)))
                         throw new FormatException("Duplicate P/Invoke adjustment on line " + row + ".");
-                    assembly.Add(token, new ImportAdjustment(alias, positions));
+                    assembly.Add(token, new ImportAdjustment(alias, positions,
+                        fields.Length == 6 ? fields[4] : null, fields.Length == 6 ? fields[5] : null));
                 }
             }
             lock (sync)
@@ -114,7 +122,10 @@ namespace OpenHood.Compat
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
                     var import = method != null && method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                    if (import == null || import.Module == null || !IsRedirectedModule(import.Module.Name))
+                    if (import == null || import.Module == null || !IsRedirectedModule(import.Module.Name)
+                        || (entry.Value.OriginalModule != null
+                            && (import.Module.Name != entry.Value.OriginalModule
+                                || import.EntryPoint != entry.Value.OriginalEntryPoint)))
                         throw new InvalidOperationException("Invalid P/Invoke alias target in "
                             + assembly.Name.Name + " at token 0x" + entry.Key.ToString("x8", CultureInfo.InvariantCulture) + ".");
                     if (entry.Value.Alias.Length != 0)

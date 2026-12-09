@@ -18,7 +18,7 @@ pub mod scheduler;
 mod script_time;
 pub mod task_runtime;
 
-pub use legacy::LegacyLoadReport;
+pub use legacy::{read_legacy_install, LegacyLoadReport};
 pub use script_time::legacy_script_ticks;
 
 /// Value in a supported static managed method signature.

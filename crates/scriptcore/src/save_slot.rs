@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, save_metadata, save_objects, types};
+use oh_formats::{lot, save_metadata, save_native, save_objects, types};
 
 const WORLD_MARKER: &str = "1a5tf1l3.dat";
 const SAVE_METADATA_FILE: &str = "Meta.data";
@@ -101,26 +101,30 @@ impl IndexedSaveSlot {
     }
 
     pub(crate) fn active_world_objects(&self) -> Result<Cow<'_, [u8]>> {
+        self.active_world_resource(SAVE_OBJECTS_KEY, "saved script object graph")?
+            .context("missing saved script object graph")
+    }
+
+    pub(crate) fn active_world_native_payloads(&self) -> Result<Option<Cow<'_, [u8]>>> {
+        self.active_world_resource(
+            save_native::NATIVE_PAYLOAD_KEY,
+            "saved native payload table",
+        )
+    }
+
+    fn active_world_resource(&self, key: Tgi, label: &str) -> Result<Option<Cow<'_, [u8]>>> {
         let world = self.active_world();
-        let mut matches = world
-            .entries()
-            .iter()
-            .filter(|entry| entry.tgi == SAVE_OBJECTS_KEY);
-        let entry = matches
-            .next()
-            .context("missing saved script object graph")?;
-        ensure!(
-            matches.next().is_none(),
-            "duplicate saved script object graph"
-        );
-        let bytes = world
-            .read(entry)
-            .context("read saved script object graph")?;
+        let mut matches = world.entries().iter().filter(|entry| entry.tgi == key);
+        let Some(entry) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(matches.next().is_none(), "duplicate {label}");
+        let bytes = world.read(entry).with_context(|| format!("read {label}"))?;
         ensure!(
             bytes.len() == entry.mem_size as usize,
-            "incorrect saved script object graph size"
+            "incorrect {label} size"
         );
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
@@ -258,13 +262,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_script_graph_by_exact_key_from_selected_world_only() -> Result<()> {
+    fn reads_save_world_resources_by_exact_key_from_selected_world_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let slot_path = dir.path().join("Fixture.sims3");
         fs::create_dir(&slot_path)?;
         fs::write(slot_path.join(WORLD_MARKER), b"Chosen\0\n")?;
         let mut other = PackageWriter::new();
         other.add(SAVE_OBJECTS_KEY, b"other world", false)?;
+        other.add(save_native::NATIVE_PAYLOAD_KEY, b"other payloads", false)?;
         fs::write(slot_path.join("Other.nhd"), other.finish()?)?;
 
         let chosen = slot_path.join("Chosen.nhd");
@@ -273,20 +278,40 @@ mod tests {
             group: 1,
             ..SAVE_OBJECTS_KEY
         };
+        let wrong_payload_group = Tgi {
+            group: 1,
+            ..save_native::NATIVE_PAYLOAD_KEY
+        };
         writer.add(wrong_group, b"other group", false)?;
+        writer.add(wrong_payload_group, b"other group payloads", false)?;
         fs::write(&chosen, writer.finish()?)?;
         assert!(IndexedSaveSlot::open(&slot_path)?
             .active_world_objects()
             .is_err());
+        assert!(IndexedSaveSlot::open(&slot_path)?
+            .active_world_native_payloads()?
+            .is_none());
 
         for compress in [false, true] {
             let mut writer = PackageWriter::new();
             writer.add(wrong_group, b"other group", false)?;
             writer.add(SAVE_OBJECTS_KEY, b"selected graph", compress)?;
+            writer.add(wrong_payload_group, b"other group payloads", false)?;
+            writer.add(
+                save_native::NATIVE_PAYLOAD_KEY,
+                b"selected payloads",
+                compress,
+            )?;
             fs::write(&chosen, writer.finish()?)?;
             assert_eq!(
                 IndexedSaveSlot::open(&slot_path)?.active_world_objects()?,
                 b"selected graph".as_slice()
+            );
+            assert_eq!(
+                IndexedSaveSlot::open(&slot_path)?
+                    .active_world_native_payloads()?
+                    .as_deref(),
+                Some(b"selected payloads".as_slice())
             );
         }
         Ok(())

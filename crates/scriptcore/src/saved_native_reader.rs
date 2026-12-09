@@ -1,11 +1,16 @@
 //! Scoped native state for managed save diagnostics.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
 #[cfg(native_stubs)]
 use std::{ffi::c_void, sync::OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT};
+
+use crate::saved_world_objects::SavedScriptBinding;
 
 const READER_TAG: u32 = 0x4100_0000;
 const READER_SLOT_MASK: u32 = 0x00ff_ffff;
@@ -30,7 +35,7 @@ pub(super) fn can_post_load(handle: u32) -> bool {
         readers
             .active
             .as_ref()
-            .is_some_and(|reader| reader.handle == handle && reader.unresolved == 0)
+            .is_some_and(|reader| reader.handle == handle && reader.unresolved.is_empty())
     })
 }
 
@@ -42,31 +47,50 @@ struct Readers {
 struct Reader {
     handle: u32,
     world: NativeObjects,
-    unresolved: usize,
+    payload_types: Vec<Option<u32>>,
+    unresolved: UnresolvedPayloads,
+}
+
+/// Counts unsuccessful managed requests, retaining the type for indexed payloads.
+#[derive(Clone, Default)]
+pub(crate) struct UnresolvedPayloads {
+    pub(crate) missing: usize,
+    pub(crate) unrestored: BTreeMap<u32, usize>,
+}
+
+impl UnresolvedPayloads {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.missing == 0 && self.unrestored.is_empty()
+    }
 }
 
 /// Owns one staged world and its reader handle until the load attempt ends.
 pub(crate) struct SavedNativeReader {
     handle: u32,
-    bindings: Vec<[u64; 2]>,
+    bindings: Vec<SavedScriptBinding>,
     object_count: usize,
 }
 
 impl SavedNativeReader {
     pub(crate) fn mount(
         world: NativeObjects,
-        scripts: impl IntoIterator<Item = u64>,
+        scripts: impl IntoIterator<Item = SavedScriptBinding>,
+        payload_types: Vec<Option<u32>>,
     ) -> Result<Self> {
         let mut bindings = Vec::new();
-        for guid in scripts {
+        for binding in scripts {
             let handle = world
-                .handle_for_guid(guid)
+                .handle_for_guid(binding.guid)
                 .context("script object was not materialized")?;
             let index = world
                 .get(handle)
                 .and_then(|object| object.managed_record)
                 .context("script object lacks its managed record")?;
-            bindings.push([guid, u64::from(index)]);
+            ensure!(
+                index == binding.managed_record,
+                "staged script object has a mismatched managed record"
+            );
+            bindings.push(binding);
         }
 
         let mut readers = READERS
@@ -87,7 +111,8 @@ impl SavedNativeReader {
         readers.active = Some(Reader {
             handle,
             world,
-            unresolved: 0,
+            payload_types,
+            unresolved: UnresolvedPayloads::default(),
         });
         Ok(Self {
             handle,
@@ -100,7 +125,7 @@ impl SavedNativeReader {
         self.handle
     }
 
-    pub(crate) fn bindings(&self) -> &[[u64; 2]] {
+    pub(crate) fn bindings(&self) -> &[SavedScriptBinding] {
         &self.bindings
     }
 
@@ -108,14 +133,14 @@ impl SavedNativeReader {
         self.object_count
     }
 
-    pub(crate) fn unresolved_count(&self) -> Result<usize> {
+    pub(crate) fn unresolved(&self) -> Result<UnresolvedPayloads> {
         READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?
             .active
             .as_ref()
             .filter(|reader| reader.handle == self.handle)
-            .map(|reader| reader.unresolved)
+            .map(|reader| reader.unresolved.clone())
             .context("saved native reader was unmounted")
     }
 }
@@ -134,9 +159,9 @@ impl Drop for SavedNativeReader {
 }
 
 pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
-    if ordinal < 0 {
+    let Ok(ordinal) = usize::try_from(ordinal) else {
         return INVALID_NATIVE_OBJECT;
-    }
+    };
     let Ok(mut readers) = READERS.lock() else {
         return INVALID_NATIVE_OBJECT;
     };
@@ -147,8 +172,12 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
     else {
         return INVALID_NATIVE_OBJECT;
     };
-    // The native payload table is separate from ECS placements and task slots.
-    reader.unresolved = reader.unresolved.saturating_add(1);
+    // An indexed payload still needs its native service to reconstruct a real handle.
+    let count = match reader.payload_types.get(ordinal).copied().flatten() {
+        Some(type_id) => reader.unresolved.unrestored.entry(type_id).or_default(),
+        None => &mut reader.unresolved.missing,
+    };
+    *count = count.saturating_add(1);
     INVALID_NATIVE_OBJECT
 }
 
@@ -212,8 +241,14 @@ mod tests {
                 transform: None,
             }])
         };
+        let binding = SavedScriptBinding {
+            guid,
+            managed_record: 11,
+            task_stack_index: 12,
+        };
         let world = fixture()?;
-        let reader = SavedNativeReader::mount(world, [guid])?;
+        let reader =
+            SavedNativeReader::mount(world, [binding], vec![Some(0x1122), None, Some(0x3344)])?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
         assert_eq!(object_is_valid(guid), 1);
@@ -221,22 +256,38 @@ mod tests {
             object_resource_key(guid),
             [0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 8, 7, 6, 5, 4, 3, 2, 1]
         );
-        assert_eq!(reader.bindings(), [[guid, 11]]);
+        assert_eq!(reader.bindings(), [binding]);
         assert_eq!(reader.object_count(), 1);
         assert_eq!(handle >> 24, 0x41);
+        assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
+        assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
+        assert_eq!(load_object(handle, 1), INVALID_NATIVE_OBJECT);
+        assert_eq!(load_object(handle, 2), INVALID_NATIVE_OBJECT);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
         assert_eq!(load_object(handle, -1), INVALID_NATIVE_OBJECT);
         assert_eq!(load_object(0, 17), INVALID_NATIVE_OBJECT);
-        assert_eq!(reader.unresolved_count()?, 1);
+        let unresolved = reader.unresolved()?;
+        assert_eq!(unresolved.missing, 2);
+        assert_eq!(unresolved.unrestored, [(0x1122, 2), (0x3344, 1)].into());
         assert!(!can_post_load(handle));
         drop(reader);
         assert_eq!(object_is_valid(guid), 0);
         assert_eq!(object_resource_key(guid), [0; 16]);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
-        let replacement = SavedNativeReader::mount(fixture()?, [guid])?;
+        let replacement = SavedNativeReader::mount(fixture()?, [binding], vec![])?;
         assert_ne!(replacement.handle(), handle);
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
-        assert_eq!(replacement.unresolved_count()?, 0);
+        assert!(replacement.unresolved()?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn script_binding_layout_matches_managed_probe() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<SavedScriptBinding>(), 16);
+        assert_eq!(offset_of!(SavedScriptBinding, guid), 0);
+        assert_eq!(offset_of!(SavedScriptBinding, managed_record), 8);
+        assert_eq!(offset_of!(SavedScriptBinding, task_stack_index), 12);
     }
 }

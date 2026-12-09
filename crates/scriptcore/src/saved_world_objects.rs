@@ -46,12 +46,23 @@ pub(crate) struct SavedScriptLink {
     pub(crate) managed_record: u32,
 }
 
+/// Native object GUID and both indices passed to the managed save probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub(crate) struct SavedScriptBinding {
+    pub(crate) guid: u64,
+    pub(crate) managed_record: u32,
+    pub(crate) task_stack_index: i32,
+}
+
 impl SavedWorldObjects {
-    pub(crate) fn script_bindings(&self) -> impl Iterator<Item = (u64, i32)> + '_ {
+    pub(crate) fn script_bindings(&self) -> impl Iterator<Item = SavedScriptBinding> + '_ {
         self.objects.iter().filter_map(|object| {
-            object
-                .script
-                .map(|script| (object.guid, script.task_stack_index))
+            object.script.map(|script| SavedScriptBinding {
+                guid: object.guid,
+                managed_record: script.managed_record,
+                task_stack_index: script.task_stack_index,
+            })
         })
     }
 }
@@ -376,7 +387,14 @@ mod tests {
         assert_eq!(result.groups[0].origin, ORIGIN);
         assert_eq!(result.groups[0].heading, HEADING);
         assert_eq!(result.objects.len(), 1);
-        assert_eq!(result.script_bindings().collect::<Vec<_>>(), [(OBJECT, 0)]);
+        assert_eq!(
+            result.script_bindings().collect::<Vec<_>>(),
+            [SavedScriptBinding {
+                guid: OBJECT,
+                managed_record: 2,
+                task_stack_index: 0,
+            }],
+        );
         let object = &result.objects[0];
         assert_eq!(object.guid, OBJECT);
         assert_eq!(object.group_id, GROUP);

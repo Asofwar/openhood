@@ -9,10 +9,20 @@ use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedH
 use crate::{
     save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE},
     saved_native_reader::{self, ProxyLookup, SavedNativeReader},
+    saved_world_objects::SavedScriptBinding,
 };
 
-type ReadObjects =
-    extern "system" fn(u32, u32, i32, u64, u64, *const u64, i32, *const [u64; 2], i32) -> i32;
+type ReadObjects = extern "system" fn(
+    u32,
+    u32,
+    i32,
+    u64,
+    u64,
+    *const u64,
+    i32,
+    *const SavedScriptBinding,
+    i32,
+) -> i32;
 static READ_OBJECTS: OnceLock<ReadObjects> = OnceLock::new();
 const NULL_REFERENCE: i32 = -6;
 

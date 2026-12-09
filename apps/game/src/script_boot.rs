@@ -4,10 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{ensure, Context, Result};
-use oh_formats::{s3sa, types};
-use oh_scripthost::{ManagedValue, ScriptHost};
-use oh_vfs::{GameInstall, Vfs};
+use anyhow::{Context, Result};
+use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
@@ -21,7 +19,7 @@ struct StartupMemory {
 pub(crate) fn run() -> Result<()> {
     stage("read host configuration")?;
     let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?;
-    let root = configured_path("OPENHOOD_GAME_DIR")?.canonicalize()?;
+    let root = configured_path("OPENHOOD_GAME_DIR")?;
     let library = configured_path("OPENHOOD_NATIVE_LIBRARY")?;
     let cecil = fs::read(configured_path("OPENHOOD_MONO_CECIL")?).context("read Mono.Cecil")?;
     let compatibility =
@@ -30,35 +28,7 @@ pub(crate) fn run() -> Result<()> {
         fs::read(configured_path("OPENHOOD_NATIVE_ALIASES")?).context("read native redirects")?;
 
     stage("mount installation VFS")?;
-    let installation = GameInstall::discover(&root)?;
-    let bin = root.join("Game").join("Bin");
-    let sources = installation
-        .sources()
-        .iter()
-        .filter(|source| source.path().parent() == Some(bin.as_path()))
-        .cloned()
-        .collect::<Vec<_>>();
-    ensure!(
-        !sources.is_empty(),
-        "no package sources in {}",
-        bin.display()
-    );
-    let vfs = Vfs::with_cache(sources, &scratch.join("scripts-index"))?;
-    let images = vfs
-        .iter_type(types::S3SA)
-        .map(|resource| {
-            let key = resource.tgi();
-            let bytes = vfs
-                .read(&resource)
-                .with_context(|| format!("read S3SA {key}"))?;
-            s3sa::parse(&bytes).with_context(|| format!("decode S3SA {key}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        !images.is_empty(),
-        "no S3SA resources found in {}",
-        bin.display()
-    );
+    let images = read_legacy_install(&root, Some(&scratch.join("scripts-index")))?;
 
     stage("load installed assemblies into Mono")?;
     let profile_path = std::env::var_os("OPENHOOD_BOOT_MONO_PROFILE")

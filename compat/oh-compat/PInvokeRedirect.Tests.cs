@@ -29,7 +29,7 @@ internal static class PInvokeRedirectTests
         byte[] original = File.ReadAllBytes(typeof(PInvokeRedirectTests).Assembly.Location);
         using (var input = AssemblyDefinition.ReadAssembly(new MemoryStream(original)))
         {
-            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(Row(input, "Aliased", "oh_alias")
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(Row(input, "Aliased", "oh_alias\t\tSims3Common\tShared")
                 + Row(input, "Opaque", "\t0,1,3")));
             byte[] rewritten = PInvokeRedirect.Rewrite(original);
             Require(PInvokeRedirect.Clear(), "all adjustments applied");
@@ -58,6 +58,8 @@ internal static class PInvokeRedirectTests
             RejectRewrite(input, original, "Opaque", "\t2");
             RejectRewrite(input, original, "Opaque", "\t4");
             RejectRewrite(input, original, "Unrelated", "oh_denied");
+            RejectRewrite(input, original, "Aliased", "oh_alias\t\tSims3Common\tWrong");
+            RejectRewrite(input, original, "Aliased", "oh_alias\t\tUTFConnector\tShared");
             Require(Throws<FormatException>(() => PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(
                 Row(input, "Opaque", "\t1,1")))), "duplicate positions rejected");
             Require(Throws<FormatException>(() => PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(

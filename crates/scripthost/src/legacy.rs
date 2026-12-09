@@ -1,13 +1,73 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::{clr, s3sa::ScriptAssembly};
+use oh_formats::{clr, s3sa, s3sa::ScriptAssembly, types};
+use oh_vfs::{GameInstall, Source, Vfs};
 
 use crate::{ManagedValue, ScriptHost};
 
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
+
+/// Reads winning S3SA images from Game/Bin and an explicitly configured overlay package.
+/// Use the same OPENHOOD_SCRIPT_OVERLAY value for native stub generation and boot.
+pub fn read_legacy_install(root: &Path, cache: Option<&Path>) -> Result<Vec<ScriptAssembly>> {
+    let root = root.canonicalize()?;
+    let bin = root.join("Game").join("Bin");
+    let install = GameInstall::discover(&root)?;
+    let mut sources: Vec<_> = install
+        .sources()
+        .iter()
+        .filter(|source| source.path().parent() == Some(bin.as_path()))
+        .cloned()
+        .collect();
+    ensure!(
+        !sources.is_empty(),
+        "no package sources in {}",
+        bin.display()
+    );
+
+    let overlay = std::env::var_os("OPENHOOD_SCRIPT_OVERLAY")
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            PathBuf::from(path)
+                .canonicalize()
+                .context("resolve OPENHOOD_SCRIPT_OVERLAY")
+        })
+        .transpose()?;
+    if let Some(path) = &overlay {
+        ensure!(path.is_file(), "script overlay must be a package file");
+        sources.push(Source::new(path, i32::MAX));
+    }
+    let vfs = match cache {
+        Some(path) => Vfs::with_cache(sources, path)?,
+        None => Vfs::new(sources)?,
+    };
+    let mut images = Vec::new();
+    let mut overlay_images = 0;
+    for resource in vfs.iter_type(types::S3SA) {
+        let key = resource.tgi();
+        if vfs.source(&resource).map(|(path, _)| path) == overlay.as_deref() && overlay.is_some() {
+            overlay_images += 1;
+        }
+        let bytes = vfs
+            .read(&resource)
+            .with_context(|| format!("read S3SA {key}"))?;
+        images.push(s3sa::parse(&bytes).with_context(|| format!("decode S3SA {key}"))?);
+    }
+    ensure!(
+        !images.is_empty(),
+        "no S3SA resources found in {}",
+        bin.display()
+    );
+    ensure!(
+        overlay.is_none() || overlay_images != 0,
+        "script overlay contains no S3SA images"
+    );
+    Ok(images)
+}
 
 /// In-memory bootstrap and resolution counts for a group of legacy CLI images.
 #[derive(Debug)]
@@ -221,15 +281,37 @@ fn dependency_order(images: &BTreeMap<String, Image>) -> Result<Vec<String>> {
     while order.len() < images.len() {
         let next = images.iter().find(|(name, image)| {
             !available.contains(name.as_str())
-                && image
-                    .metadata
-                    .references
-                    .iter()
-                    .all(|name| available.contains(name.as_str()))
+                && image.metadata.references.iter().all(|dependency| {
+                    dependency == *name || available.contains(dependency.as_str())
+                })
         });
         let (name, _) = next.context("legacy assembly references contain a cycle")?;
         available.insert(name);
         order.push(name.clone());
     }
     Ok(order)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_self_reference_does_not_block_its_load() {
+        let images = [(
+            "ScriptCore".into(),
+            Image {
+                bytes: Vec::new(),
+                metadata: clr::Assembly {
+                    name: "ScriptCore".into(),
+                    module: "ScriptCore.dll".into(),
+                    references: vec!["ScriptCore".into(), "System".into()],
+                    declared_types: Vec::new(),
+                    native_methods: Vec::new(),
+                    library_references: Vec::new(),
+                },
+            },
+        )]
+        .into();
+        assert_eq!(dependency_order(&images).unwrap(), ["ScriptCore"]);
+    }
 }
