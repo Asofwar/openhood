@@ -309,9 +309,14 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
     let origin = [coordinate()?, coordinate()?, coordinate()?];
     let heading = coordinate()?;
     let trailer_offset = reader.count()?;
-    if trailer_offset.checked_add(TRAILER_BYTES) != Some(bytes.len())
-        || reader.word()? != TRAILER_BYTES as u32
-        || reader.word()? != u32::MAX
+    let trailer_bytes = reader.count()?;
+    let region_word = reader.word()?;
+    // Saved worlds end with the component table and leave both trailer fields zero.
+    let no_trailer = trailer_offset == 0 && trailer_bytes == 0;
+    if !no_trailer
+        && (trailer_bytes != TRAILER_BYTES
+            || trailer_offset.checked_add(trailer_bytes) != Some(bytes.len())
+            || region_word != u32::MAX)
     {
         return Err(Error::Invalid("lot object region descriptor"));
     }
@@ -324,10 +329,10 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
     let component_bytes = reader
         .remaining()
         .len()
-        .checked_sub(TRAILER_BYTES)
+        .checked_sub(trailer_bytes)
         .ok_or(Error::Invalid("lot object trailer length"))?;
     let mut entries = Reader::new(reader.take(component_bytes)?, "lot object component table");
-    if !reader.remaining().starts_with(b"NOBJ") {
+    if !no_trailer && !reader.remaining().starts_with(b"NOBJ") {
         return Err(Error::Invalid("lot object trailer tag"));
     }
     let mut component_versions = BTreeMap::new();

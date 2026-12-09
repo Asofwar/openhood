@@ -108,6 +108,14 @@ pub(super) struct CatalogParts {
 
 /// Reads a residential lot directly from its world package.
 pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
+    read_lot_with_ground_context(world, key, None)
+}
+
+pub(super) fn read_lot_with_ground_context(
+    world: &Path,
+    key: Tgi,
+    base_world: Option<&Path>,
+) -> Result<InstalledLot> {
     ensure!(key.type_id == types::LDES, "expected an LDES key");
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
     let descriptor = resource(&package, key)?;
@@ -159,13 +167,14 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     if let Err(error) = read_terrain_paint(&package, key, &mut spec) {
         issues.push(format!("Lot terrain paint: {error:#}"));
     }
-    let world_ground = match world_ground::read(&package, &descriptor, world) {
-        Ok(ground) => Some(ground),
-        Err(error) => {
-            issues.push(format!("World ground material: {error:#}"));
-            None
-        }
-    };
+    let world_ground =
+        match world_ground::read_with_base(&package, &descriptor, world, key, base_world) {
+            Ok(ground) => Some(ground),
+            Err(error) => {
+                issues.push(format!("World ground material: {error:#}"));
+                None
+            }
+        };
     match read_elevated_floors(&package, key, &heights, &mut spec) {
         Ok(skipped) if skipped > 0 => issues.push(format!(
             "Skipped {skipped} elevated floor cells with partial coverage or nonplanar heights"

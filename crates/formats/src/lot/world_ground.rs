@@ -17,12 +17,12 @@ pub struct LayerTable {
 /// Reads the v11 terrain table prefix. World chunk metadata follows the texture list.
 pub fn parse_layer_table(bytes: &[u8]) -> Result<LayerTable, Error> {
     let mut reader = Reader::new(bytes, "world terrain texture table");
-    read_layer_table(&mut reader)
+    read_layer_table(&mut reader, &[11, 12])
 }
 
-fn read_layer_table(reader: &mut Reader<'_>) -> Result<LayerTable, Error> {
+fn read_layer_table(reader: &mut Reader<'_>, versions: &[u16]) -> Result<LayerTable, Error> {
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 11 {
+    if !versions.contains(&version) {
         return Err(Error::Version {
             kind: "world terrain texture table",
             version: u32::from(version),
@@ -64,7 +64,7 @@ pub struct PaintChunk<'a> {
 /// Reads the v11 texture table and length-prefixed chunk records in stored order.
 pub fn parse_chunk_table(bytes: &[u8]) -> Result<(LayerTable, Vec<PaintChunk<'_>>), Error> {
     let mut reader = Reader::new(bytes, "world terrain chunk table");
-    let table = read_layer_table(&mut reader)?;
+    let table = read_layer_table(&mut reader, &[11])?;
     let count = reader.count()?;
     if count == 0 || count > reader.remaining().len() / 32 {
         return Err(Error::Invalid("world terrain chunk count"));
@@ -267,6 +267,11 @@ mod tests {
             ]
         );
         assert!(parse_layer_table(&table[..table.len() - 1]).is_err());
+        table[..2].copy_from_slice(&12u16.to_le_bytes());
+        let newer = parse_layer_table(&table).unwrap();
+        assert_eq!(newer.size, data.size);
+        assert_eq!(newer.textures, data.textures);
+        table[..2].copy_from_slice(&11u16.to_le_bytes());
 
         words(&mut table, &[1, 31, 0, 0, 32, 16, 0, 0, 2]);
         let layer_offset = table.len();

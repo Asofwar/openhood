@@ -249,6 +249,22 @@ fn lot_object_container_checks_record_region_and_reads_component_versions() {
         })
     );
     assert!(lot::parse_placements(&bytes[..bytes.len() - 1]).is_err());
+
+    let mut saved = bytes[..trailer_offset as usize].to_vec();
+    saved[44..52].fill(0);
+    saved[52..56].copy_from_slice(&123u32.to_le_bytes());
+    let lot = lot::parse_placements(&saved).unwrap();
+    assert_eq!(lot.record_count, 1);
+    assert_eq!(lot.component_versions[&transform], 3);
+    lot.read_records(&keys, |record| assert_eq!(record.prefix.id, 0x1122))
+        .unwrap();
+
+    assert!(lot::parse_placements(&saved[..saved.len() - 1]).is_err());
+    saved[48..52].copy_from_slice(&28u32.to_le_bytes());
+    assert!(lot::parse_placements(&saved).is_err());
+    saved[48..52].fill(0);
+    saved[44..48].copy_from_slice(&trailer_offset.to_le_bytes());
+    assert!(lot::parse_placements(&saved).is_err());
 }
 
 fn descriptor(version: u16) -> Vec<u8> {

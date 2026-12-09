@@ -411,6 +411,7 @@ pub fn open_lot(
     let mut mounts = Vec::new();
     let mut installed_parts = None;
     let mut world_source = None;
+    let mut base_world_index = None;
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -421,7 +422,9 @@ pub fn open_lot(
             .context("expected world:<path>#<LDES key>")?;
         let world = Path::new(world);
         world_source = Some(world.to_path_buf());
-        let imported = installed::read_lot(world, key.parse()?)?;
+        base_world_index = matching_base_world(world, sources);
+        let base_world = base_world_index.map(|index| sources[index].as_path());
+        let imported = installed::read_lot_with_ground_context(world, key.parse()?, base_world)?;
         scene.replace(imported.spec)?;
         issues = imported.issues;
         installed_parts = Some(imported.catalog);
@@ -432,6 +435,12 @@ pub fn open_lot(
             }
         } else if sources.is_empty() {
             issues.push("Set OPENHOOD_GAME_DIR to load models from the installed catalog".into());
+        }
+        if let Some(base_world) = base_world {
+            let canonical_base = base_world.canonicalize().ok();
+            mounts.retain(|source| {
+                source.path() != base_world && canonical_base.as_deref() != Some(source.path())
+            });
         }
         mounts.push(Source::new(world, 0));
         format!(
@@ -452,12 +461,14 @@ pub fn open_lot(
             .to_string_lossy()
             .into_owned()
     };
-    mounts.extend(
-        sources
-            .iter()
-            .enumerate()
-            .map(|(index, path)| Source::new(path, index as i32)),
-    );
+    mounts.extend(sources.iter().enumerate().map(|(index, path)| {
+        let priority = if Some(index) == base_world_index {
+            -1
+        } else {
+            index as i32
+        };
+        Source::new(path, priority)
+    }));
     let mut lot = prepare_open_lot(
         scene,
         title,
@@ -469,6 +480,29 @@ pub fn open_lot(
     )?;
     lot.structure_issues.extend(issues);
     Ok(lot)
+}
+
+fn matching_base_world(save: &Path, sources: &[PathBuf]) -> Option<usize> {
+    if !save
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nhd"))
+    {
+        return None;
+    }
+    let stem = save.file_stem()?.to_str()?;
+    let (world, id) = stem.rsplit_once("_0x")?;
+    if world.is_empty() || id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bases = sources.iter().enumerate().filter(|(_, path)| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("world"))
+            && path
+                .file_stem()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(world))
+    });
+    let (index, _) = bases.next()?;
+    bases.next().is_none().then_some(index)
 }
 
 /// Prepares the current Courtyard lot, including an authored lot restored from a save.
@@ -2187,6 +2221,34 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    fn saved_world_context_matches_a_unique_explicit_package() {
+        let sources = [
+            PathBuf::from("unrelated/Studio.world"),
+            PathBuf::from("InstalledWorlds/Scenic Bay.WORLD"),
+            PathBuf::from("other/Scenic Bay.package"),
+        ];
+        let save = Path::new("Saves/scenic bay_0x1234aBcD.NHD");
+        assert_eq!(matching_base_world(save, &sources), Some(1));
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x12345678.world"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567.nhd"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567z.nhd"), &sources),
+            None
+        );
+        let ambiguous = [
+            sources[1].clone(),
+            PathBuf::from("another/Scenic Bay.world"),
+        ];
+        assert_eq!(matching_base_world(save, &ambiguous), None);
+    }
 
     #[test]
     fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {

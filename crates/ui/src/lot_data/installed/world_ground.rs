@@ -104,6 +104,30 @@ pub struct GroundLayer {
     pub coverage: Vec<u8>,
 }
 
+pub(super) fn read_with_base(
+    package: &Package,
+    lot: &lot::Description<'_>,
+    world: &Path,
+    lot_key: Tgi,
+    base_world: Option<&Path>,
+) -> Result<WorldGround> {
+    let Some(base_world) = base_world else {
+        return read(package, lot, world);
+    };
+    let has_terrain = [world_ground::TEXTURES, types::WORLD_TERRAIN_PAINT]
+        .into_iter()
+        .all(|kind| package.entries().iter().any(|entry| entry.tgi == key(kind)));
+    if has_terrain {
+        return read(package, lot, world);
+    }
+    let base = Package::open(base_world).context("open the base world for saved lot terrain")?;
+    ensure!(
+        base.entries().iter().any(|entry| entry.tgi == lot_key),
+        "the base world does not contain the selected saved lot descriptor"
+    );
+    read(&base, lot, base_world).context("read terrain from the base world")
+}
+
 pub(super) fn read(
     package: &Package,
     lot: &lot::Description<'_>,
