@@ -88,10 +88,11 @@ namespace OpenHood.Compat
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
+                bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !checksumRedirected && !objectCreationRepaired
-                    && !continuationRedirected)
+                    && !objectCreationRedirected && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -102,6 +103,44 @@ namespace OpenHood.Compat
                     return output.ToArray();
                 }
             }
+        }
+
+        private static bool RedirectObjectCreation(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            bool overlay = module.Mvid == new Guid("68bdb599-81c9-42aa-a5f2-20f2cf7ae4d2");
+            if (!overlay && module.Mvid != new Guid("3af857ee-565f-4f38-9ede-12b34a086c39"))
+                return false;
+
+            var simulator = module.GetType("ScriptCore.Simulator");
+            if (simulator == null)
+                return false;
+            var import = simulator.Methods.SingleOrDefault(method =>
+                method.Name == "Simulator_CreateObjectImpl" && method.IsStatic && method.IsPInvokeImpl
+                && method.ReturnType.FullName == "System.UInt64"
+                && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(
+                    new[] { "System.UInt64", "System.UInt32", "System.UInt32", "System.Byte[]" }));
+            var create = simulator.Methods.SingleOrDefault(method =>
+                method.Name == "CreateObject" && !method.IsStatic && method.HasBody
+                && method.ReturnType.FullName == "Sims3.SimIFace.ObjectGuid"
+                && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(
+                    new[] { "Sims3.SimIFace.ResourceKey", "System.Collections.Hashtable" }));
+            if (import == null || create == null || !(import.Parameters[3].MarshalInfo is SafeArrayMarshalInfo)
+                || create.Body.CodeSize != (overlay ? 0x304 : 0x2fa))
+                return false;
+
+            var calls = create.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Call
+                && ReferenceEquals(instruction.Operand, import)).ToArray();
+            if (!calls.Select(instruction => instruction.Offset)
+                .SequenceEqual(new[] { 0x2ca, overlay ? 0x2f3 : 0x2ee }))
+                return false;
+
+            // Keep the original wrapper, including its serialization, fallback, and ErrorTrap hooks.
+            var bridge = module.ImportReference(typeof(BootTrace).GetMethod("CreateNativeObject"));
+            foreach (var call in calls)
+                call.Operand = bridge;
+            return true;
         }
 
         private static bool RepairObjectCreation(ModuleDefinition module)

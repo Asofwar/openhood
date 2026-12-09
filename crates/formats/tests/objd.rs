@@ -87,6 +87,104 @@ fn follows_only_the_objk_model_property() {
 }
 
 #[test]
+fn reads_the_objk_script_class_independently_of_its_model() {
+    let mut body = vec![1]; // One component.
+    body.extend(0x1234_5678u32.to_le_bytes());
+    body.push(2);
+    objk_text(&mut body, "scriptClass", "Fixture.Phone");
+    body.extend(8u32.to_le_bytes());
+    body.extend(b"modelKey");
+    body.push(1);
+    body.extend(0u32.to_le_bytes());
+    body.push(0); // Visibility.
+    let bytes = keyed_resource(7, body, &[OBJK]);
+    assert_eq!(
+        objd::parse_objk_script_class(&bytes).unwrap(),
+        Some("Fixture.Phone")
+    );
+    assert_eq!(objd::parse_objk(&bytes).unwrap(), Some(OBJK));
+    assert_eq!(
+        objd::parse_objk_script_class(&keyed_resource(7, vec![0, 0, 0], &[])).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn rejects_an_ambiguous_objk_script_class_without_changing_model_lookup() {
+    let mut body = vec![0, 2];
+    objk_text(&mut body, "scriptClass", "Fixture.First");
+    objk_text(&mut body, "scriptClass", "Fixture.Second");
+    body.push(0);
+    let bytes = keyed_resource(7, body, &[]);
+    assert!(objd::parse_objk_script_class(&bytes).is_err());
+    assert_eq!(objd::parse_objk(&bytes).unwrap(), None);
+}
+
+#[test]
+#[ignore = "requires the installed base game and EP9 packages"]
+fn installed_objk_supplies_the_catalog_script_class() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let root = std::path::Path::new(&root);
+    let cases = [
+        (
+            "GameData/Shared/Packages/FullBuild0.package",
+            0,
+            0x0383,
+            ".FailureObject",
+        ),
+        (
+            "EP9/GameData/Shared/Packages/FullBuild_p18.package",
+            0x8800_0000,
+            0x0098_db49,
+            ".PhoneSmart",
+        ),
+    ];
+    for (path, group, instance, class_suffix) in cases {
+        let package = oh_dbpf::Package::open(root.join(path))?;
+        let object_key = Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        };
+        let object = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == object_key)
+            .ok_or("missing installed catalog object")?;
+        let bytes = package.read(object)?;
+        let script_key = objd::parse(&bytes)?
+            .model_link
+            .filter(|key| key.type_id == OBJK.type_id)
+            .ok_or("missing installed catalog object link")?;
+        let script = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == script_key)
+            .ok_or("missing installed object script data")?;
+        let bytes = package.read(script)?;
+        assert!(objd::parse_objk_script_class(&bytes)?
+            .is_some_and(|class| class.ends_with(class_suffix)));
+    }
+    Ok(())
+}
+
+fn objk_text(body: &mut Vec<u8>, key: &str, value: &str) {
+    body.extend(
+        u32::try_from(key.encode_utf16().count())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend(key.as_bytes());
+    body.push(0);
+    body.extend(
+        u32::try_from(value.encode_utf16().count())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend(value.as_bytes());
+}
+
+#[test]
 fn visual_proxy_resolves_model_entries_and_skips_other_keys() {
     let model = Tgi {
         type_id: types::MODL,

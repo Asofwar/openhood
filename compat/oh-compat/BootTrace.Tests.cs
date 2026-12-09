@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -52,6 +53,7 @@ public static class BootTraceTests
         }
         VerifySavedSelection(fixture);
         VerifySavedQuery();
+        VerifyCreatedProxyRegistration();
         VerifySavedSpatialTargets(fixture);
         VerifySavedSimFrames();
         var taskFrames = typeof(BootTrace).GetMethod("GetDiagnosticTaskFrames",
@@ -326,6 +328,52 @@ public static class BootTraceTests
             publish.Invoke(null, new object[] { scope, new[] { new KeyValuePair<ulong, object>(200, laterProxy) } });
             Require(ReferenceEquals(resolve(100, 0), markerRegistration.Value) && ReferenceEquals(resolve(200, 0), laterProxy),
                 "publishing more proxies retains the initialized marker");
+        }
+        finally
+        {
+            scopeField.SetValue(null, null);
+        }
+    }
+
+    private static void VerifyCreatedProxyRegistration()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var scopeField = boot.GetField("postLoadProxyScope", statics);
+        var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+            new object[] { new Dictionary<ulong, object>(), typeof(QueryProxy).GetProperty("Target") }, null);
+        var lookup = boot.GetMethod("FindSavedProxy", statics);
+        var remove = boot.GetMethod("RemoveSavedObjectProxy", statics);
+        var query = boot.GetMethod("FindSavedQuery", statics);
+        var created = (IDictionary)scope.GetType().GetField("Created", instance).GetValue(scope);
+        Type entryType = boot.GetNestedType("CreatedProxy", BindingFlags.NonPublic);
+        var target = new QueryTarget();
+        var proxy = new QueryProxy(target);
+        var entry = Activator.CreateInstance(entryType, instance, null, new object[] { proxy }, null);
+        const ulong guid = 4242;
+        created.Add(guid, entry);
+        scopeField.SetValue(null, scope);
+        try
+        {
+            var marshaler = OpaqueReferenceMarshaler.GetInstance(null);
+            Func<int, object> resolve = preInit => marshaler.MarshalNativeToManaged(
+                (IntPtr)lookup.Invoke(null, new object[] { guid, preInit }));
+            Require(resolve(0) == null && ReferenceEquals(resolve(1), proxy),
+                "a created proxy is available on the initialization path before publication");
+            int status;
+            Require(InvokeQuery(query, typeof(QueryTarget), 1, out status, guid) == null && status == 1,
+                "an initializing target is unresolved in an ordinary query");
+
+            entryType.GetField("Ready", instance).SetValue(entry, true);
+            Require(ReferenceEquals(resolve(0), proxy) && ReferenceEquals(resolve(1), proxy),
+                "publication keeps the exact initialized proxy on both lookup paths");
+            var result = InvokeQuery(query, typeof(QueryTarget), 1, out status, guid);
+            Require(status == 0 && result != null && ReferenceEquals(result.GetValue(0), target),
+                "a published creation contributes its exact target to a typed query");
+            Require((int)remove.Invoke(null, new object[] { guid }) == 1 && resolve(0) == null
+                && resolve(1) == null && (int)remove.Invoke(null, new object[] { guid }) == 0,
+                "retiring a creation removes both lookup paths");
         }
         finally
         {

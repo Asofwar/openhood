@@ -21,6 +21,9 @@ namespace OpenHood.Compat
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
+        private static readonly CreateObjectProxy createObjectProxy = CreateSavedObjectProxy;
+        private static readonly RemoveObjectProxy removeObjectProxy = RemoveSavedObjectProxy;
+        private static readonly UTF8Encoding objectClassEncoding = new UTF8Encoding(false, true);
         private static MethodInfo beginLoadObjects;
         private static MethodInfo endLoadObjects;
         private static Exception savedObjectReadFailure;
@@ -56,6 +59,7 @@ namespace OpenHood.Compat
         {
             internal readonly Dictionary<ulong, object> Proxies;
             internal readonly PropertyInfo Target;
+            internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
 
@@ -63,6 +67,17 @@ namespace OpenHood.Compat
             {
                 Proxies = proxies;
                 Target = target;
+            }
+        }
+
+        private sealed class CreatedProxy
+        {
+            internal readonly object Proxy;
+            internal bool Ready;
+
+            internal CreatedProxy(object proxy)
+            {
+                Proxy = proxy;
             }
         }
 
@@ -77,6 +92,12 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
             out int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int CreateObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int RemoveObjectProxy(ulong guid);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -106,6 +127,25 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_lookup", ExactSpelling = true)]
         private static extern int EnableSavedQueryLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create_enable", ExactSpelling = true)]
+        private static extern int EnableObjectFactory(IntPtr create, IntPtr remove);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create", ExactSpelling = true)]
+        private static extern ulong CreateObject(ulong instance, uint group, uint type, IntPtr bytes, UIntPtr length);
+
+        /// <summary>Forwards the original creation arguments with the live managed buffer length.</summary>
+        public static ulong CreateNativeObject(ulong instance, uint group, uint type, byte[] overrides)
+        {
+            if (overrides == null || overrides.Length == 0)
+                return CreateObject(instance, group, type, IntPtr.Zero, UIntPtr.Zero);
+            GCHandle pinned = GCHandle.Alloc(overrides, GCHandleType.Pinned);
+            try
+            {
+                return CreateObject(instance, group, type, pinned.AddrOfPinnedObject(), (UIntPtr)(uint)overrides.Length);
+            }
+            finally { pinned.Free(); }
+        }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_human_spatial", ExactSpelling = true)]
         private static extern int SetSavedHumanSpatial(ulong guid);
@@ -188,6 +228,12 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");
+            if (SavedTaskResume.SimEnabled)
+            {
+                Stage("ScriptCore.RouteManager providers");
+                RuntimeHelpers.RunClassConstructor(
+                    scriptCore.GetType("ScriptCore.RouteManager", true).TypeHandle);
+            }
             Stage("ScriptCore.StopWatch factory");
             RuntimeHelpers.RunClassConstructor(
                 scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
@@ -263,6 +309,9 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved proxy lookup.");
             if (EnableSavedQueryLookup(Marshal.GetFunctionPointerForDelegate(savedQueryLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
+            if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
+                Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
+                throw new InvalidOperationException("Unable to initialize the object factory.");
             if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
 
@@ -874,6 +923,111 @@ namespace OpenHood.Compat
             Volatile.Write(ref scope.Promoted, snapshot);
         }
 
+        private static int CreateSavedObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            ulong length = classLength.ToUInt64();
+            if (scope == null || guid == 0 || guid == ulong.MaxValue
+                || classBytes == IntPtr.Zero || length == 0 || length > int.MaxValue)
+                return 0;
+
+            CreatedProxy entry = null;
+            bool published = false;
+            try
+            {
+                var name = new byte[(int)length];
+                Marshal.Copy(classBytes, name, 0, name.Length);
+                string className = objectClassEncoding.GetString(name);
+                Type proxyType = scope.Target.DeclaringType;
+                const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                var constructor = proxyType.GetConstructor(instance, null, Type.EmptyTypes, null);
+                var objectId = proxyType.GetProperty("ObjectId", instance);
+                var createLogic = proxyType.GetMethod("CreateLogic", instance, null, new[] { typeof(string) }, null);
+                var executeType = proxyType.GetProperty("ExecuteType", instance);
+                var targetProxy = scope.Target.PropertyType.GetProperty("Proxy");
+                Type gameObject = Assembly.Load("Sims3GameplaySystems")
+                    .GetType("Sims3.Gameplay.Interfaces.IGameObject", true);
+                if (constructor == null || objectId == null || !objectId.CanRead || !objectId.CanWrite
+                    || objectId.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid"
+                    || createLogic == null || createLogic.ReturnType != typeof(bool)
+                    || executeType == null || targetProxy == null)
+                    throw new InvalidOperationException("The original ScriptProxy creation contract is unavailable.");
+                var guidConstructor = objectId.PropertyType.GetConstructor(new[] { typeof(ulong) });
+                if (guidConstructor == null)
+                    throw new MissingMethodException(objectId.PropertyType.FullName, ".ctor(ulong)");
+
+                object proxy = constructor.Invoke(null);
+                object identity = guidConstructor.Invoke(new object[] { guid });
+                objectId.SetValue(proxy, identity, null);
+                lock (scope.Created)
+                {
+                    if (scope.Proxies.ContainsKey(guid) || scope.Created.ContainsKey(guid))
+                        return 0;
+                    entry = new CreatedProxy(proxy);
+                    scope.Created.Add(guid, entry);
+                }
+
+                // Init(false) can look up its own staged native identity and can create another object.
+                if (!(bool)createLogic.Invoke(proxy, new object[] { className }))
+                    return 0;
+                object target = scope.Target.GetValue(proxy, null);
+                if (!gameObject.IsInstanceOfType(target)
+                    || !ReferenceEquals(targetProxy.GetValue(target, null), proxy)
+                    || !Equals(objectId.GetValue(proxy, null), identity))
+                    throw new InvalidOperationException("Stock object creation did not bind the new script proxy.");
+                if (Convert.ToInt32(executeType.GetValue(proxy, null)) != 1)
+                    throw new InvalidOperationException("This created script requires a task registration.");
+
+                lock (scope.Created)
+                {
+                    CreatedProxy current;
+                    if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                        || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
+                        return 0;
+                    entry.Ready = true;
+                    published = true;
+                    return 1;
+                }
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+            finally
+            {
+                if (!published && entry != null)
+                {
+                    lock (scope.Created)
+                    {
+                        CreatedProxy current;
+                        if (scope.Created.TryGetValue(guid, out current) && ReferenceEquals(current, entry))
+                            scope.Created.Remove(guid);
+                    }
+                }
+            }
+        }
+
+        private static int RemoveSavedObjectProxy(ulong guid)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return 0;
+            lock (scope.Created)
+                return scope.Created.Remove(guid) ? 1 : 0;
+        }
+
+        private static object FindCreatedProxy(SavedProxyScope scope, ulong guid, out bool ready)
+        {
+            lock (scope.Created)
+            {
+                CreatedProxy entry;
+                bool exists = scope.Created.TryGetValue(guid, out entry);
+                ready = exists && entry.Ready;
+                return exists ? entry.Proxy : null;
+            }
+        }
+
         private static IntPtr FindSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount, out int status)
         {
             status = -1;
@@ -904,7 +1058,11 @@ namespace OpenHood.Compat
                     object proxy = null;
                     bool registered = promoted != null && promoted.TryGetValue(guid, out proxy);
                     if (!registered && !scope.Proxies.TryGetValue(guid, out proxy))
-                        continue;
+                    {
+                        proxy = FindCreatedProxy(scope, guid, out registered);
+                        if (proxy == null)
+                            continue;
+                    }
                     object target = scope.Target.GetValue(proxy, null);
                     if (!requestedType.IsInstanceOfType(target))
                         continue;
@@ -942,12 +1100,14 @@ namespace OpenHood.Compat
             if (scope == null)
                 return IntPtr.Zero;
             var available = preInit != 0 ? scope.Proxies : Volatile.Read(ref scope.Promoted);
-            if (available == null)
-                return IntPtr.Zero;
             try
             {
                 object proxy;
-                return available.TryGetValue(guid, out proxy)
+                if (available != null && available.TryGetValue(guid, out proxy))
+                    return OpaqueReferenceMarshaler.TransferResult(proxy);
+                bool ready;
+                proxy = FindCreatedProxy(scope, guid, out ready);
+                return proxy != null && (ready || preInit != 0)
                     ? OpaqueReferenceMarshaler.TransferResult(proxy) : IntPtr.Zero;
             }
             catch (Exception error)

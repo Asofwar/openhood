@@ -96,30 +96,65 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
 
 /// Reads the modelKey property of a version 7 OBJK without executing its script.
 pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let mut model = None;
+    read_objk(data, |name, property, keys| {
+        if let (b"modelKey", ObjkProperty::Reference(index)) = (name, property) {
+            model = lookup(keys, index)?;
+        }
+        Ok(())
+    })?;
+    Ok(model)
+}
+
+/// Reads the catalog ScriptProxy class name from version 7 OBJK properties.
+pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
+    let mut class = None;
+    read_objk(data, |name, property, _| {
+        if name == b"scriptClass" {
+            let ObjkProperty::Text(value) = property else {
+                return Err(Error::Invalid("OBJK script class type"));
+            };
+            let value =
+                std::str::from_utf8(value).map_err(|_| Error::Invalid("OBJK UTF-8 string"))?;
+            if value.contains('\0') || class.replace(value).is_some() {
+                return Err(Error::Invalid("OBJK script class"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(class.filter(|value| !value.is_empty()))
+}
+
+enum ObjkProperty<'a> {
+    Text(&'a [u8]),
+    Reference(usize),
+    Number,
+}
+
+fn read_objk<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     if version != 7 {
         return Err(Error::Invalid("OBJK version"));
     }
     let components = usize::from(body.byte()?);
     body.skip(components * 4)?;
-    let mut model = None;
     for _ in 0..body.byte()? {
         let name = body.objk_string()?;
-        match body.byte()? {
-            0 | 3 => {
-                body.objk_string()?;
+        let property = match body.byte()? {
+            0 | 3 => ObjkProperty::Text(body.objk_string()?),
+            1 | 2 => ObjkProperty::Reference(body.count()?),
+            4 => {
+                body.skip(4)?;
+                ObjkProperty::Number
             }
-            1 | 2 => {
-                let index = body.count()?;
-                if name == b"modelKey" {
-                    model = lookup(&keys, index)?;
-                }
-            }
-            4 => body.skip(4)?,
             _ => return Err(Error::Invalid("OBJK property type")),
-        }
+        };
+        visit(name, property, &keys)?;
     }
-    Ok(model)
+    Ok(())
 }
 
 /// Reads model references in a VPXY payload or its RCOL container.

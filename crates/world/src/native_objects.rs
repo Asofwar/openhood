@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
 };
 
@@ -94,6 +94,37 @@ pub struct NativeObjectState {
 }
 
 impl NativeObjectState {
+    fn validate_frames(&self) -> Result<()> {
+        ensure!(
+            self.group_origin
+                .into_iter()
+                .chain([self.group_heading])
+                .all(f32::is_finite),
+            "invalid saved object group frame"
+        );
+        if let Some(frame) = self.destination_frame {
+            ensure!(
+                frame
+                    .origin
+                    .into_iter()
+                    .chain([frame.heading])
+                    .all(f32::is_finite),
+                "invalid destination object group frame"
+            );
+        }
+        if let Some(transform) = self.transform {
+            ensure!(
+                transform
+                    .position
+                    .into_iter()
+                    .chain(transform.rotation)
+                    .all(f32::is_finite),
+                "invalid saved object transform"
+            );
+        }
+        Ok(())
+    }
+
     /// Resolves the world transform of a detached placement with a known destination.
     ///
     /// Attached placements require the parent slot, independently of the group frame.
@@ -152,6 +183,15 @@ pub struct NativeWorldPose {
 }
 
 impl NativeWorldPose {
+    fn from_affine(matrix: Affine) -> Self {
+        Self {
+            position: std::array::from_fn(|axis| matrix[axis][3]),
+            up: std::array::from_fn(|axis| matrix[axis][1]),
+            x_axis: std::array::from_fn(|axis| matrix[axis][0]),
+            z_axis: std::array::from_fn(|axis| matrix[axis][2]),
+        }
+    }
+
     /// Maps a point from the object's local coordinates to world coordinates.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|axis| {
@@ -162,13 +202,19 @@ impl NativeWorldPose {
 
 type Affine = [[f32; 4]; 3];
 
-/// Owns the native ECS entities for one restored world.
+struct DynamicObject {
+    entity: Entity,
+    pose: Option<NativeWorldPose>,
+}
+
+/// Owns saved and dynamically created native ECS entities for one world.
 pub struct NativeObjects {
     world: World,
     by_guid: HashMap<u64, u32>,
     first_handle: u32,
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<NativeWorldPose>>,
+    dynamic: BTreeMap<u32, DynamicObject>,
 }
 
 impl NativeObjects {
@@ -194,48 +240,12 @@ impl NativeObjects {
                 object.guid != 0 && parents.insert(object.guid, parent).is_none(),
                 "invalid or duplicate saved object GUID"
             );
-            ensure!(
-                object
-                    .group_origin
-                    .into_iter()
-                    .chain([object.group_heading])
-                    .all(f32::is_finite),
-                "invalid saved object group frame"
-            );
-            if let Some(frame) = object.destination_frame {
-                ensure!(
-                    frame
-                        .origin
-                        .into_iter()
-                        .chain([frame.heading])
-                        .all(f32::is_finite),
-                    "invalid destination object group frame"
-                );
-            }
-            if let Some(transform) = object.transform {
-                ensure!(
-                    transform
-                        .position
-                        .into_iter()
-                        .chain(transform.rotation)
-                        .all(f32::is_finite),
-                    "invalid saved object transform"
-                );
-            }
+            object.validate_frames()?;
         }
         let parent_order = parent_first_order(&parents)?;
 
         let count = u32::try_from(objects.len()).context("too many native objects")?;
-        let first = {
-            let mut next = NEXT_HANDLE
-                .lock()
-                .map_err(|_| anyhow::anyhow!("native object handle allocator lock was poisoned"))?;
-            let first = *next;
-            *next = first
-                .checked_add(count)
-                .context("native object handles exhausted")?;
-            first
-        };
+        let first = reserve_native_handles(count)?;
 
         let mut world = World::new();
         let mut by_guid = HashMap::with_capacity(objects.len());
@@ -252,7 +262,54 @@ impl NativeObjects {
             first_handle: first,
             by_handle,
             world_poses,
+            dynamic: BTreeMap::new(),
         })
+    }
+
+    /// Inserts a detached object using its caller-assigned GUID and a fresh native handle.
+    ///
+    /// Existing saved placements and their cached world poses remain unchanged.
+    pub fn insert_dynamic(&mut self, object: NativeObjectState) -> Result<u32> {
+        ensure!(
+            object.guid != 0 && !self.by_guid.contains_key(&object.guid),
+            "invalid or duplicate dynamic object GUID"
+        );
+        ensure!(
+            object.managed_record.is_none()
+                && !matches!(object.transform, Some(transform) if transform.parent.is_some()),
+            "dynamic object must be detached and have no saved managed record"
+        );
+        object
+            .validate_frames()
+            .context("invalid dynamic object placement")?;
+        let pose = object
+            .world_transform()
+            .map(affine)
+            .filter(finite_matrix)
+            .map(NativeWorldPose::from_affine);
+        let handle = reserve_native_handles(1)?;
+        let guid = object.guid;
+        let entity = self.world.spawn(object).id();
+        self.by_guid.insert(guid, handle);
+        self.dynamic.insert(handle, DynamicObject { entity, pose });
+        Ok(handle)
+    }
+
+    /// Removes an object inserted dynamically. Saved and stale handles are rejected.
+    pub fn remove_dynamic(&mut self, handle: u32) -> bool {
+        let Some(object) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(state) = self.world.get::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        let guid = state.guid;
+        if !self.world.despawn(object.entity) {
+            return false;
+        }
+        self.dynamic.remove(&handle);
+        self.by_guid.remove(&guid);
+        true
     }
 
     /// Borrows the world instance that owns the native entities.
@@ -262,15 +319,15 @@ impl NativeObjects {
 
     /// Returns the number of materialized native entities.
     pub fn len(&self) -> usize {
-        self.by_handle.len()
+        self.by_guid.len()
     }
 
     /// Reports whether the registry contains no native entities.
     pub fn is_empty(&self) -> bool {
-        self.by_handle.is_empty()
+        self.by_guid.is_empty()
     }
 
-    /// Resolves a saved GUID in this world's native handle table.
+    /// Resolves a GUID in this world's native handle table.
     pub fn handle_for_guid(&self, guid: u64) -> Option<u32> {
         self.by_guid.get(&guid).copied()
     }
@@ -278,21 +335,43 @@ impl NativeObjects {
     /// Borrows the state of the entity identified by a native handle.
     pub fn get(&self, handle: u32) -> Option<&NativeObjectState> {
         let index = handle.checked_sub(self.first_handle)? as usize;
-        self.world.get(*self.by_handle.get(index)?)
+        let entity = self
+            .by_handle
+            .get(index)
+            .copied()
+            .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))?;
+        self.world.get(entity)
     }
 
     /// Returns the resolved original world pose, if the placement chain is supported.
     pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
-        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
-        self.world_poses[index]
+        let handle = self.handle_for_guid(guid)?;
+        let index = (handle - self.first_handle) as usize;
+        match self.world_poses.get(index) {
+            Some(pose) => *pose,
+            None => self.dynamic.get(&handle)?.pose,
+        }
     }
 
-    /// Borrows saved placements in their original input order.
+    /// Borrows saved placements in input order, followed by dynamic objects in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = &NativeObjectState> {
         self.by_handle
             .iter()
-            .filter_map(|&entity| self.world.get(entity))
+            .copied()
+            .chain(self.dynamic.values().map(|object| object.entity))
+            .filter_map(|entity| self.world.get(entity))
     }
+}
+
+fn reserve_native_handles(count: u32) -> Result<u32> {
+    let mut next = NEXT_HANDLE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("native object handle allocator lock was poisoned"))?;
+    let first = *next;
+    *next = first
+        .checked_add(count)
+        .context("native object handles exhausted")?;
+    Ok(first)
 }
 
 fn parent_first_order(parents: &HashMap<u64, Option<u64>>) -> Result<Vec<u64>> {
@@ -357,14 +436,7 @@ fn resolve_world_poses(
 
     matrices
         .into_iter()
-        .map(|matrix| {
-            matrix.map(|matrix| NativeWorldPose {
-                position: std::array::from_fn(|axis| matrix[axis][3]),
-                up: std::array::from_fn(|axis| matrix[axis][1]),
-                x_axis: std::array::from_fn(|axis| matrix[axis][0]),
-                z_axis: std::array::from_fn(|axis| matrix[axis][2]),
-            })
-        })
+        .map(|matrix| matrix.map(NativeWorldPose::from_affine))
         .collect()
 }
 
@@ -471,6 +543,85 @@ mod tests {
         let replacement = NativeObjects::from_saved([parent])?;
         assert_eq!(replacement.get(parent_handle), None);
         assert!(replacement.handle_for_guid(guid).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamically_inserted_objects_can_be_rolled_back_without_reusing_handles() -> Result<()> {
+        let parent = object(20, None);
+        let child = object(21, Some(parent.guid));
+        let mut scene = NativeObjects::from_saved([child.clone(), parent.clone()])?;
+        let saved_handle = scene
+            .handle_for_guid(parent.guid)
+            .context("parent handle")?;
+        let saved_pose = scene.world_pose(parent.guid);
+
+        // Reserving a range for another world leaves a gap in this world's handles.
+        let other = NativeObjects::from_saved([object(100, None)])?;
+        let foreign = other.handle_for_guid(100).context("other world handle")?;
+        let added = object(22, None);
+        let first = scene.insert_dynamic(added.clone())?;
+        assert!(first > foreign && first != INVALID_NATIVE_OBJECT);
+        assert_eq!(scene.handle_for_guid(added.guid), Some(first));
+        assert_eq!(scene.get(first), Some(&added));
+        assert_eq!(
+            scene.world_pose(added.guid).map(|pose| pose.position),
+            added.world_position(),
+        );
+        assert_eq!(scene.world().entities().len(), 3);
+        assert!(scene.iter().eq([&child, &parent, &added]));
+        assert!(!scene.remove_dynamic(saved_handle));
+        assert!(!scene.remove_dynamic(foreign));
+        assert_eq!(scene.get(foreign), None);
+
+        let later = object(23, None);
+        let later_handle = scene.insert_dynamic(later.clone())?;
+        assert!(scene.iter().eq([&child, &parent, &added, &later]));
+        assert!(scene.remove_dynamic(first));
+        assert!(!scene.remove_dynamic(first));
+        assert_eq!(scene.get(first), None);
+        assert_eq!(scene.world_pose(added.guid), None);
+        assert_eq!(scene.handle_for_guid(added.guid), None);
+        assert_eq!(scene.world_pose(parent.guid), saved_pose);
+        assert_eq!(scene.get(saved_handle), Some(&parent));
+        assert_eq!(scene.world().entities().len(), 3);
+        assert_eq!(scene.len(), 3);
+        assert_eq!(scene.get(later_handle), Some(&later));
+        assert!(scene.iter().eq([&child, &parent, &later]));
+
+        let second = scene.insert_dynamic(added)?;
+        assert!(second > later_handle);
+        assert_eq!(scene.get(first), None);
+        assert!(scene.get(second).is_some());
+
+        let mut empty = NativeObjects::from_saved([])?;
+        let unique = empty.insert_dynamic(object(23, None))?;
+        assert!(!empty.is_empty());
+        assert!(empty.remove_dynamic(unique));
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_insert_rejects_invalid_identity_and_preserves_the_registry() -> Result<()> {
+        let saved = object(1, None);
+        let mut scene = NativeObjects::from_saved([saved.clone()])?;
+        let mut managed = object(7, None);
+        managed.managed_record = Some(9);
+        let mut bad_transform = object(8, None);
+        bad_transform.transform.as_mut().unwrap().position[0] = f32::NAN;
+        for invalid in [
+            object(0, None),
+            saved.clone(),
+            object(5, Some(saved.guid)),
+            managed,
+            bad_transform,
+        ] {
+            assert!(scene.insert_dynamic(invalid).is_err());
+        }
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene.world().entities().len(), 1);
+        assert!(scene.iter().eq([&saved]));
         Ok(())
     }
 

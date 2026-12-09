@@ -49,6 +49,9 @@ mod name_guid_lookup;
 mod native;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+mod object_factory;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 mod resources;
 #[cfg(native_stubs)]
 mod save_handles;

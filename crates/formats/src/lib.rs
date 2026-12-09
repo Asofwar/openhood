@@ -24,6 +24,7 @@ pub mod motive_tuning;
 pub mod name_guid_map;
 /// Object catalog metadata and model references.
 pub mod objd;
+pub mod object_overrides;
 /// Scenegraph block directories, mesh layout and buffers.
 pub mod rcol;
 /// Character and object skeleton bone tables.

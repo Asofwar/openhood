@@ -29,6 +29,8 @@ const READER_SLOT_MASK: u32 = 0x00ff_ffff;
 static READERS: Mutex<Readers> = Mutex::new(Readers {
     last_slot: 0,
     last_object_slot: 0,
+    #[cfg(any(native_stubs, test))]
+    last_dynamic_guid: 0xf000_0000_0000_0000,
     active: None,
 });
 
@@ -66,6 +68,8 @@ pub(super) fn can_post_load(handle: u32) -> bool {
 struct Readers {
     last_slot: u32,
     last_object_slot: u32,
+    #[cfg(any(native_stubs, test))]
+    last_dynamic_guid: u64,
     active: Option<Reader>,
 }
 
@@ -76,6 +80,8 @@ struct Reader {
     routing: Option<SavedWorldRouting>,
     global_object_group: u64,
     locations: HashMap<u64, SavedPlacedLocation>,
+    #[cfg(any(native_stubs, test))]
+    dynamic: HashMap<u64, DynamicObject>,
     #[cfg(native_stubs)]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
@@ -200,6 +206,8 @@ impl SavedNativeReader {
             routing,
             global_object_group,
             locations,
+            #[cfg(any(native_stubs, test))]
+            dynamic: HashMap::new(),
             #[cfg(native_stubs)]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -511,6 +519,249 @@ fn with_object<R>(guid: u64, read: impl FnOnce(&NativeObjectState) -> R) -> Opti
     world.get(world.handle_for_guid(guid)?).map(read)
 }
 
+/// Identifies a newly reserved object and the save world that owns it.
+#[cfg(any(native_stubs, test))]
+#[derive(Clone, Copy)]
+pub(super) struct StagedObject {
+    reader: u32,
+    pub(super) guid: u64,
+    handle: u32,
+}
+
+#[cfg(any(native_stubs, test))]
+#[derive(Default)]
+struct DynamicObject {
+    published: bool,
+    #[cfg(native_stubs)]
+    in_global_manager: bool,
+    #[cfg(native_stubs)]
+    hidden: u32,
+}
+
+#[cfg(any(native_stubs, test))]
+pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedObject> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let Readers {
+        active,
+        last_dynamic_guid,
+        ..
+    } = &mut *readers;
+    let reader = active.as_mut().context("no saved native world")?;
+    let guid = loop {
+        *last_dynamic_guid = last_dynamic_guid
+            .checked_add(16)
+            .context("dynamic GUIDs exhausted")?;
+        if reader.world.handle_for_guid(*last_dynamic_guid).is_none() {
+            break *last_dynamic_guid;
+        }
+    };
+    let handle = reader.world.insert_dynamic(NativeObjectState {
+        guid,
+        group: reader.global_object_group,
+        group_origin: [0.0; 3],
+        group_heading: 0.0,
+        destination_frame: None,
+        spatial: Default::default(),
+        sacs: false,
+        catalog: Some(catalog),
+        preset: None,
+        visual,
+        managed_record: None,
+        transform: None,
+        location: Some(NativeLocation {
+            flags: 0x10,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        }),
+    })?;
+    reader.dynamic.insert(guid, DynamicObject::default());
+    Ok(StagedObject {
+        reader: reader.handle,
+        guid,
+        handle,
+    })
+}
+
+#[cfg(any(native_stubs, test))]
+pub(super) fn publish_object(object: StagedObject) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+    else {
+        return false;
+    };
+    let Some(dynamic) = reader.dynamic.get_mut(&object.guid) else {
+        return false;
+    };
+    if dynamic.published || reader.world.handle_for_guid(object.guid) != Some(object.handle) {
+        return false;
+    }
+    dynamic.published = true;
+    true
+}
+
+#[cfg(any(native_stubs, test))]
+pub(super) fn rollback_object(object: StagedObject) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == object.reader)
+        {
+            if reader
+                .dynamic
+                .get(&object.guid)
+                .is_some_and(|dynamic| !dynamic.published)
+                && reader.world.remove_dynamic(object.handle)
+            {
+                reader.dynamic.remove(&object.guid);
+            }
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn destroy_dynamic(guid: u64) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    if !reader.dynamic.contains_key(&guid) {
+        return false;
+    }
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return false;
+    };
+    if !reader.world.remove_dynamic(handle) {
+        return false;
+    }
+    reader.dynamic.remove(&guid);
+    true
+}
+
+#[cfg(any(native_stubs, test))]
+fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return false;
+    };
+    if let Some(dynamic) = reader.dynamic.get(&guid) {
+        return pre_init || dynamic.published;
+    }
+    reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.managed_record.is_some())
+}
+
+#[cfg(native_stubs)]
+const DETACHED_POSITION: [f32; 3] = [-20_000.0; 3];
+
+#[cfg(native_stubs)]
+pub(crate) fn set_detached_position(guid: u64, position: [f32; 3]) {
+    if position != DETACHED_POSITION {
+        if let Ok(mut readers) = READERS.lock() {
+            if let Some(reader) = readers
+                .active
+                .as_mut()
+                .filter(|reader| reader.dynamic.contains_key(&guid))
+            {
+                let count = reader
+                    .unimplemented
+                    .entry("World_ObjectSetPosition")
+                    .or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn add_detached_object(
+    guid: u64,
+    group: u64,
+    position: [f32; 3],
+    level: i32,
+    facing: [f32; 3],
+    hidden: u32,
+) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(dynamic) = reader.dynamic.get_mut(&guid) else {
+        return 0;
+    };
+    if !dynamic.published
+        || group != reader.global_object_group
+        || position != DETACHED_POSITION
+        || level != -1
+        || facing != [0.0, 0.0, 1.0]
+        || hidden != u32::MAX
+    {
+        let count = reader
+            .unimplemented
+            .entry("World_AddObjectToObjectManagersImpl")
+            .or_default();
+        *count = count.saturating_add(1);
+        return 0;
+    }
+    dynamic.in_global_manager = true;
+    1
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn dynamic_manager(guid: u64) -> u64 {
+    READERS
+        .lock()
+        .ok()
+        .and_then(|readers| {
+            let reader = readers.active.as_ref()?;
+            reader
+                .dynamic
+                .get(&guid)?
+                .in_global_manager
+                .then_some(reader.global_object_group)
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_dynamic_hidden(guid: u64, flags: u32) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(dynamic) = readers
+            .active
+            .as_mut()
+            .and_then(|reader| reader.dynamic.get_mut(&guid))
+        {
+            dynamic.hidden = flags;
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn dynamic_hidden(guid: u64) -> u32 {
+    READERS
+        .lock()
+        .ok()
+        .and_then(|readers| Some(readers.active.as_ref()?.dynamic.get(&guid)?.hidden))
+        .unwrap_or(0)
+}
+
 pub(crate) fn object_is_valid(guid: u64) -> i8 {
     i8::from(with_object(guid, |_| ()).is_some())
 }
@@ -534,6 +785,10 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
     let reader = readers.active.as_mut()?;
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
     let location = object.location?;
+    #[cfg(any(native_stubs, test))]
+    if reader.dynamic.contains_key(&guid) {
+        return Some((0, location.level, -1));
+    }
     if unplaced_location(location) {
         return Some((0, location.level, -1));
     }
@@ -555,7 +810,11 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
 pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     let position = (|| {
         let readers = READERS.lock().ok()?;
-        let world = &readers.active.as_ref()?.world;
+        let reader = readers.active.as_ref()?;
+        if reader.dynamic.contains_key(&guid) {
+            return Some(Some(DETACHED_POSITION));
+        }
+        let world = &reader.world;
         let object = world.get(world.handle_for_guid(guid)?)?;
         if object.transform.is_none() {
             return Some(Some([0.0; 3]));
@@ -584,10 +843,7 @@ pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
 
 #[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
-    if with_object(guid, |object| object.managed_record)
-        .flatten()
-        .is_none()
-    {
+    if !can_get_proxy(guid, pre_init != 0) {
         return std::ptr::null_mut();
     }
     // The scoped world lock is released before entering managed code.
@@ -1052,6 +1308,38 @@ mod tests {
             Some(false)
         );
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
+        let first = stage_object(jazz, None)?;
+        assert_eq!(first.guid & 15, 0);
+        assert!(can_get_proxy(first.guid, true));
+        assert!(!can_get_proxy(first.guid, false));
+        assert_eq!(object_location(first.guid), Some((0, i32::MAX, -1)));
+        rollback_object(first);
+        assert_eq!(object_is_valid(first.guid), 0);
+        assert!(!publish_object(first));
+
+        let created = stage_object(jazz, None)?;
+        assert_ne!(created.guid, first.guid);
+        assert!(publish_object(created));
+        assert!(can_get_proxy(created.guid, false));
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(dynamic_manager(created.guid), 0);
+            assert_eq!(
+                add_detached_object(
+                    created.guid,
+                    59,
+                    DETACHED_POSITION,
+                    -1,
+                    [0.0, 0.0, 1.0],
+                    u32::MAX
+                ),
+                1
+            );
+            assert_eq!(dynamic_manager(created.guid), 59);
+            set_dynamic_hidden(created.guid, u32::MAX);
+            assert_eq!(dynamic_hidden(created.guid), u32::MAX);
+            assert_eq!(object_position(created.guid), DETACHED_POSITION);
+        }
         assert_eq!(
             acquire_driver_with(guid, jazz, -2, |_| Ok(None)),
             (-9_i32) as u32

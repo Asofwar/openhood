@@ -105,15 +105,20 @@ pub(crate) fn guid_by_name_hash(hash: u64) -> u64 {
 }
 
 pub(super) fn read_installed_resource(key: Tgi) -> Result<Cow<'static, [u8]>> {
+    find_installed_resource(key)?.with_context(|| format!("missing installed resource {key}"))
+}
+
+pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let vfs = &XML_RESOURCES
         .get()
         .context("installed resources are unavailable")?
         .vfs;
-    let resource = vfs
-        .get(&key)
-        .with_context(|| format!("missing installed resource {key}"))?;
-    vfs.read(&resource)
-        .with_context(|| format!("read installed resource {key}"))
+    vfs.get(&key)
+        .map(|resource| {
+            vfs.read(&resource)
+                .with_context(|| format!("read installed resource {key}"))
+        })
+        .transpose()
 }
 
 /// Returns the products detected when the local installation was mounted.

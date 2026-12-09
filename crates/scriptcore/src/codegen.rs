@@ -264,6 +264,9 @@ fn native_forwarder(
                 &[Scalar("u32"), Scalar("i32")],
                 "crate::saved_native_reader::load_object(_arg0, _arg1)",
             ),
+            ("ScriptCore.Simulator", "Simulator_DestroyObjectImpl") => (
+                Void, &[Scalar("u64")], "crate::object_factory::destroy(_arg0);",
+            ),
             ("ScriptCore.Simulator", "Simulator_GetTaskImpl") => (
                 Pointer,
                 &[Scalar("u64"), Scalar("i32")],
@@ -482,6 +485,26 @@ fn native_forwarder(
                 Scalar("u64"),
                 &[],
                 "crate::saved_native_reader::global_object_manager_id()",
+            ),
+            ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
+                "crate::saved_native_reader::add_detached_object(_arg0, _arg1, crate::native::read_vector3(_arg2.0), _arg3, crate::native::read_vector3(_arg4.0), _arg5)",
+            ),
+            ("ScriptCore.World", "World_GetManagerIdForObject") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::saved_native_reader::dynamic_manager(_arg0)",
+            ),
+            ("ScriptCore.World", "World_ObjectSetHiddenFlags") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::set_dynamic_hidden(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ObjectGetHiddenFlags") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::dynamic_hidden(_arg0)",
+            ),
+            ("ScriptCore.World", "World_ObjectSetPosition") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::set_detached_position(_arg0, crate::native::read_vector3(_arg1.0));",
             ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
