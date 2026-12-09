@@ -24,6 +24,32 @@ namespace OpenHood.Compat
         private static MethodInfo endLoadObjects;
         private static Exception savedObjectReadFailure;
         private static SavedProxyScope postLoadProxyScope;
+        private static readonly SavedCallAnchor proxyCall = new SavedCallAnchor(
+            "ScriptCore.ScriptProxy.Simulate", 0xcf53c950u, 39u, 0x34, 0x39);
+        private static readonly SavedCallAnchor simCall = new SavedCallAnchor(
+            "Sims3.Gameplay.Actors.Sim.Simulate", 0x9903a1f5u, 21u, 0x1c, 0x21);
+        private static readonly SavedCallAnchor petCall = new SavedCallAnchor(
+            "Sims3.Gameplay.Abstracts.MinorPet.Simulate", 0x034b5ca9u, 77u, 0x58, 0x5d);
+        private static readonly SavedCallAnchor petSleep = new SavedCallAnchor(
+            "Sims3.Gameplay.Utilities.SimClockUtils.SleepForNSimMinutes", 0x147f135eu, 11u, 0x0a, 0x0f);
+
+        private struct SavedCallAnchor
+        {
+            internal readonly string Method;
+            internal readonly uint Checksum;
+            internal readonly uint LegacyWord;
+            internal readonly int Call;
+            internal readonly int Continuation;
+
+            internal SavedCallAnchor(string method, uint checksum, uint legacyWord, int call, int continuation)
+            {
+                Method = method;
+                Checksum = checksum;
+                LegacyWord = legacyWord;
+                Call = call;
+                Continuation = continuation;
+            }
+        }
 
         private sealed class SavedProxyScope
         {
@@ -375,6 +401,13 @@ namespace OpenHood.Compat
             }
             int retained = 0;
             int rejected = 0;
+            int rootAnchors = 0;
+            int simAnchors = 0;
+            int petAnchors = 0;
+            int petSleepAnchors = 0;
+            var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator");
+            var sleep = simulator == null ? null : simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(uint) }, null);
             foreach (object context in contexts)
             {
                 if (context == null)
@@ -382,11 +415,81 @@ namespace OpenHood.Compat
                 if (ReferenceEquals(context, invalidContext))
                     ++rejected;
                 else
+                {
                     ++retained;
+                    Array frames = GetDiagnosticTaskFrames(context);
+                    if (!VerifySavedCallAnchor(frames, 0, proxyCall))
+                        continue;
+                    ++rootAnchors;
+                    if (VerifySavedCallAnchor(frames, 1, simCall))
+                        ++simAnchors;
+                    else if (VerifySavedCallAnchor(frames, 1, petCall))
+                    {
+                        ++petAnchors;
+                        if (sleep != null && frames.Length == 3 && VerifySavedCallAnchor(frames, 2, petSleep, sleep))
+                            ++petSleepAnchors;
+                    }
+                }
             }
             Stage("read saved task contexts (" + validMethods + " validated methods, "
                 + retained + " retained contexts, " + rejected + " rejected contexts)");
+            if (rootAnchors != 0)
+                Stage("resolved saved ScriptProxy call anchors (" + rootAnchors + " of " + retained
+                    + " contexts, legacy word 39, CIL call 0x34, continuation 0x39)");
+            if (simAnchors + petAnchors != 0)
+                Stage("resolved saved actor call anchors (" + simAnchors + " Sim, " + petAnchors + " MinorPet)");
+            if (petSleepAnchors != 0)
+                Stage("resolved saved sleep continuations (" + petSleepAnchors + " MinorPet stacks, CIL 0x0F)");
             return contexts;
+        }
+
+        private static Array GetDiagnosticTaskFrames(object saved)
+        {
+            try { return ReadField(ReadField(saved, "mTaskContext"), "mFrames") as Array; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        private static bool VerifySavedCallAnchor(Array frames, int index, SavedCallAnchor anchor,
+            MethodBase yieldedMethod = null)
+        {
+            if (frames == null || frames.Length <= index || (yieldedMethod == null && frames.Length <= index + 1))
+                return false;
+
+            try
+            {
+                object root = frames.GetValue(index);
+                if (!Equals(ReadField(root, "mIPOffset"), anchor.LegacyWord))
+                    return false;
+                var rootHandle = ReadField(root, "mMethodHandle");
+                if (!(rootHandle is RuntimeMethodHandle) || ((RuntimeMethodHandle)rootHandle).Value == IntPtr.Zero)
+                    return false;
+                MethodBase caller = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)rootHandle);
+                uint checksum;
+                // The verified legacy word and CIL edge are tied to this caller body.
+                if (caller.DeclaringType == null || caller.DeclaringType.FullName + "." + caller.Name != anchor.Method
+                    || !AssemblyRewriter.TryGetSavedMethodChecksum(caller, out checksum) || checksum != anchor.Checksum)
+                    return false;
+                Type receiver = null;
+                MethodBase next = yieldedMethod;
+                if (next == null)
+                {
+                    object child = frames.GetValue(index + 1);
+                    object handle = ReadField(child, "mMethodHandle");
+                    if (!(handle is RuntimeMethodHandle) || ((RuntimeMethodHandle)handle).Value == IntPtr.Zero)
+                        return false;
+                    next = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)handle);
+                    object instance = ReadField(child, "mThisObj");
+                    receiver = instance == null ? null : instance.GetType();
+                }
+                int call;
+                int continuation;
+                return AssemblyRewriter.TryFindSuspendedCall(caller, next, receiver, out call, out continuation)
+                    && call == anchor.Call && continuation == anchor.Continuation;
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (TypeLoadException) { return false; }
+            catch (NotSupportedException) { return false; }
         }
 
         private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,

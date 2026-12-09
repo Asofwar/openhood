@@ -50,6 +50,10 @@ public static class BootTraceTests
             Marshal.FreeHGlobal(rows);
         }
         VerifySavedSelection(fixture);
+        var taskFrames = typeof(BootTrace).GetMethod("GetDiagnosticTaskFrames",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Require(taskFrames.Invoke(null, new[] { new object() }) == null,
+            "an unsupported task frame layout is skipped");
         return 0;
     }
 

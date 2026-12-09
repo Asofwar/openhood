@@ -322,35 +322,140 @@ namespace OpenHood.Compat
             for (int offset = 0; offset < il.Length;)
             {
                 int start = offset;
-                ushort key = il[offset++];
-                if (key == 0xf0)
-                    return false;
-                if (key == 0xfe)
-                {
-                    if (offset == il.Length)
-                        return false;
-                    key = (ushort)(0xfe00 | il[offset++]);
-                }
+                int operand;
                 RuntimeOpCode opcode;
-                if (!cil.TryGetValue(key, out opcode))
-                    return false;
                 bool metadataToken;
-                int operandSize = CilOperandSize(opcode.OperandType, il, offset, out metadataToken);
-                if (operandSize < 0 || operandSize > il.Length - offset
-                    || (opcode.OpCodeType == RuntimeOpCodeType.Prefix && operandSize == il.Length - offset))
+                if (!TryReadCilInstruction(il, ref offset, out opcode, out operand, out metadataToken))
                     return false;
 
                 // A final isolated opcode is validated but omitted by the legacy checksum.
                 if (il.Length - start > 1)
                 {
-                    int hashEnd = metadataToken ? offset : offset + operandSize;
+                    int hashEnd = metadataToken ? operand : offset;
                     for (int at = start; at < hashEnd; ++at)
                         hash = unchecked(hash * 0x01000193u) ^ il[at];
                 }
-                offset += operandSize;
             }
             checksum = hash;
             return true;
+        }
+
+        private static bool TryReadCilInstruction(byte[] il, ref int offset,
+            out RuntimeOpCode opcode, out int operand, out bool metadataToken)
+        {
+            opcode = default(RuntimeOpCode);
+            operand = 0;
+            metadataToken = false;
+            ushort key = il[offset++];
+            if (key == 0xf0)
+                return false;
+            if (key == 0xfe)
+            {
+                if (offset == il.Length)
+                    return false;
+                key = (ushort)(0xfe00 | il[offset++]);
+            }
+            if (!cil.TryGetValue(key, out opcode))
+                return false;
+            int size = CilOperandSize(opcode.OperandType, il, offset, out metadataToken);
+            if (size < 0 || size > il.Length - offset
+                || (opcode.OpCodeType == RuntimeOpCodeType.Prefix && size == il.Length - offset))
+                return false;
+            operand = offset;
+            offset += size;
+            return true;
+        }
+
+        internal static bool TryFindSuspendedCall(System.Reflection.MethodBase caller,
+            System.Reflection.MethodBase child, Type receiver, out int call, out int continuation)
+        {
+            call = continuation = 0;
+            if (caller == null || child == null || (!child.IsStatic
+                && (receiver == null || child.DeclaringType == null || !child.DeclaringType.IsAssignableFrom(receiver))))
+                return false;
+
+            var body = caller.GetMethodBody();
+            if (body == null)
+                return false;
+            byte[] il = body.GetILAsByteArray();
+            Type[] genericType = caller.DeclaringType == null ? null : caller.DeclaringType.GetGenericArguments();
+            Type[] genericMethod = caller.IsGenericMethod ? caller.GetGenericArguments() : null;
+            int startMatch = -1;
+            int nextMatch = -1;
+            bool prefix = false;
+            for (int offset = 0; offset < il.Length;)
+            {
+                int start = offset;
+                RuntimeOpCode opcode;
+                int operand;
+                bool metadataToken;
+                if (!TryReadCilInstruction(il, ref offset, out opcode, out operand, out metadataToken))
+                    return false;
+                if (opcode == RuntimeOpCodes.Call || opcode == RuntimeOpCodes.Callvirt)
+                {
+                    int token = il[operand] | il[operand + 1] << 8 | il[operand + 2] << 16 | il[operand + 3] << 24;
+                    System.Reflection.MethodBase target;
+                    try
+                    {
+                        target = ResolveCilDispatch(caller.Module.ResolveMethod(token, genericType, genericMethod),
+                            receiver, opcode == RuntimeOpCodes.Callvirt);
+                    }
+                    catch (ArgumentException) { return false; }
+                    catch (MissingMemberException) { return false; }
+                    catch (TypeLoadException) { return false; }
+                    catch (FileNotFoundException) { return false; }
+                    catch (FileLoadException) { return false; }
+                    catch (BadImageFormatException) { return false; }
+                    if (target != null && child.MethodHandle.Equals(target.MethodHandle))
+                    {
+                        if (prefix || startMatch >= 0 || offset == il.Length)
+                            return false;
+                        startMatch = start;
+                        nextMatch = offset;
+                    }
+                }
+                prefix = opcode.OpCodeType == RuntimeOpCodeType.Prefix;
+            }
+            if (startMatch < 0)
+                return false;
+            call = startMatch;
+            continuation = nextMatch;
+            return true;
+        }
+
+        private static System.Reflection.MethodBase ResolveCilDispatch(System.Reflection.MethodBase target,
+            Type receiver, bool virtualCall)
+        {
+            var method = target as System.Reflection.MethodInfo;
+            if (!virtualCall || method == null || !method.IsVirtual || method.IsFinal)
+                return target;
+            Type owner = method.DeclaringType;
+            if (receiver == null || owner == null || !owner.IsAssignableFrom(receiver))
+                return null;
+            if (owner.IsInterface)
+            {
+                var map = receiver.GetInterfaceMap(owner);
+                for (int index = 0; index < map.InterfaceMethods.Length; ++index)
+                {
+                    if (target.MethodHandle.Equals(map.InterfaceMethods[index].MethodHandle))
+                        return map.TargetMethods[index];
+                }
+                return null;
+            }
+
+            var slot = method.GetBaseDefinition().MethodHandle;
+            const System.Reflection.BindingFlags declared = System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.DeclaredOnly;
+            for (Type type = receiver; type != owner; type = type.BaseType)
+            {
+                foreach (var candidate in type.GetMethods(declared))
+                {
+                    if (candidate.IsVirtual && slot.Equals(candidate.GetBaseDefinition().MethodHandle))
+                        return candidate;
+                }
+            }
+            return target;
         }
 
         private static int CilOperandSize(RuntimeOperandType type, byte[] il, int offset, out bool metadataToken)
