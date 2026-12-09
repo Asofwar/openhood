@@ -4,6 +4,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using OpenHood.Compat;
 using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.CAS;
 using Sims3.SimIFace;
 
 public static class BootTraceTests
@@ -47,7 +49,38 @@ public static class BootTraceTests
         {
             Marshal.FreeHGlobal(rows);
         }
+        VerifySavedSelection(fixture);
         return 0;
+    }
+
+    private static void VerifySavedSelection(Assembly fixture)
+    {
+        var probe = typeof(BootTrace).GetMethod("ProbeSavedFamilySelection",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Require(probe != null, "the saved family selection probe is available");
+        var household = new Household();
+        var otherHousehold = new Household();
+        var actor = new Sim(household);
+        var marker = new PlumbBob(actor);
+        var proxy = new ScriptCore.ScriptProxy(marker);
+        var proxies = new Dictionary<ulong, object> { { 100, proxy } };
+        Require(Rejects(probe, new object[] { fixture, fixture, new Dictionary<ulong, object>(), household }),
+            "report an absent saved selection marker");
+        var unselected = new Dictionary<ulong, object> { { 100, new ScriptCore.ScriptProxy(new PlumbBob(null)) } };
+        Require(Rejects(probe, new object[] { fixture, fixture, unselected, household }),
+            "report an absent selected actor");
+        Require(Rejects(probe, new object[] { fixture, fixture, proxies, otherHousehold }),
+            "reject a selected actor outside the verified family");
+        Require(Rejects(probe, new object[] { fixture, fixture, proxies, household }),
+            "reject a selected actor missing from the member list");
+        Require(proxy.PostLoads == 0 && Sim.ActiveActor == null,
+            "resolve saved selection before invoking the original proxy");
+        household.Add(actor.SimDescription);
+        probe.Invoke(null, new object[] { fixture, fixture, proxies, household });
+        probe.Invoke(null, new object[] { fixture, fixture, proxies, household });
+        Require(proxy.PostLoads == 1 && ReferenceEquals(Sim.ActiveActor, actor)
+            && ReferenceEquals(Household.ActiveHousehold, household),
+            "the proxy must publish the existing actor and household");
     }
 
     private static void WriteRow(IntPtr rows, int offset, long id, int editable, int reserved)
@@ -73,7 +106,7 @@ public static class BootTraceTests
     private static void Require(bool success, string scenario)
     {
         if (!success)
-            throw new InvalidOperationException("Synthetic saved lot check failed: " + scenario);
+            throw new InvalidOperationException("Synthetic save check failed: " + scenario);
     }
 }
 
@@ -129,6 +162,27 @@ namespace Sims3.SimIFace
 
 namespace Sims3.Gameplay.Core
 {
+    public sealed class PlumbBob
+    {
+        private static PlumbBob sSingleton;
+        private readonly Sim mSelectedActor;
+
+        public PlumbBob(Sim selectedActor)
+        {
+            mSelectedActor = selectedActor;
+        }
+
+        public static Sim SelectedActor
+        {
+            get { return sSingleton == null ? null : sSingleton.mSelectedActor; }
+        }
+
+        public void Publish()
+        {
+            sSingleton = this;
+        }
+    }
+
     public class Lot
     {
         public readonly ulong mLotId;
@@ -161,6 +215,86 @@ namespace Sims3.Gameplay.Core
         public static Lot GetLot(ulong id)
         {
             return lots[id];
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Actors
+{
+    public sealed class Sim
+    {
+        private readonly SimDescription mSimDescription;
+
+        public Sim(Household household)
+        {
+            mSimDescription = new SimDescription(household, this);
+        }
+
+        public SimDescription SimDescription { get { return mSimDescription; } }
+        public static Sim ActiveActor { get { return PlumbBob.SelectedActor; } }
+        public Household Household { get { return mSimDescription.mHousehold; } }
+    }
+}
+
+namespace Sims3.Gameplay.CAS
+{
+    public sealed class SimDescription
+    {
+        public readonly Household mHousehold;
+        public readonly Sim mSim;
+
+        public SimDescription(Household household, Sim actor)
+        {
+            mHousehold = household;
+            mSim = actor;
+        }
+    }
+
+    public sealed class Household
+    {
+        public readonly Members mMembers = new Members();
+
+        public static Household ActiveHousehold
+        {
+            get { return Sim.ActiveActor == null ? null : Sim.ActiveActor.Household; }
+        }
+
+        public void Add(SimDescription description)
+        {
+            mMembers.mAllSimDescriptions.Add(description);
+        }
+
+        public sealed class Members
+        {
+            public readonly List<SimDescription> mAllSimDescriptions = new List<SimDescription>();
+        }
+    }
+}
+
+namespace ScriptCore
+{
+    public enum ScriptExecuteType
+    {
+        InitFailed,
+        None
+    }
+
+    public sealed class ScriptProxy
+    {
+        public ScriptProxy(PlumbBob target)
+        {
+            Target = target;
+        }
+
+        public PlumbBob Target { get; private set; }
+        public ScriptExecuteType ExecuteType { get; private set; }
+        public int PostLoads { get; private set; }
+
+        public void PostLoad()
+        {
+            ++PostLoads;
+            Target.Publish();
+            ExecuteType = ScriptExecuteType.None;
         }
     }
 }

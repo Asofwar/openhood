@@ -138,6 +138,9 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.DeviceConfig");
             Construct(scriptCore, "ScriptCore.Audio");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
+            Construct(scriptCore, "ScriptCore.UserToolUtils");
+            Construct(scriptCore, "ScriptCore.Slots");
+            Construct(scriptCore, "ScriptCore.Animation");
             Stage("ScriptCore.StopWatch factory");
             RuntimeHelpers.RunClassConstructor(
                 scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
@@ -215,8 +218,7 @@ namespace OpenHood.Compat
                     return new byte[0];
                 if (savedObjectReadFailure != null)
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
-                return Encoding.UTF8.GetBytes(
-                    "LoadGame did not restore the active family.");
+                return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
             }
             finally
             {
@@ -244,7 +246,8 @@ namespace OpenHood.Compat
                 MethodInfo item;
                 int count;
                 object reader = GetSavedObjectReader(out item, out count);
-                VerifyHousehold(reader, item, count, householdRecord, householdId, lotId, memberIds, memberCount);
+                object household = VerifyHousehold(reader, item, count, householdRecord,
+                    householdId, lotId, memberIds, memberCount);
                 object invalidContext;
                 Array taskContexts = ReadSavedTaskState(out invalidContext);
                 if (nativeReaderHandle != 0)
@@ -256,7 +259,7 @@ namespace OpenHood.Compat
                     Stage("bound staged script proxies (" + proxies.Count + ")");
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
                     RunSavedObjectsPostLoad(proxies, taskStacks, taskContexts, invalidContext,
-                        nativeReaderHandle, globalAlarm);
+                        nativeReaderHandle, globalAlarm, gameplay, household);
                     return 2;
                 }
                 return 1;
@@ -388,7 +391,7 @@ namespace OpenHood.Compat
 
         private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
             Dictionary<int, object> taskStacks, Array taskContexts, object invalidContext,
-            uint nativeReaderHandle, object globalAlarm)
+            uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household)
         {
             var scope = new SavedProxyScope(proxies);
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
@@ -418,6 +421,9 @@ namespace OpenHood.Compat
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
                 Stage("completed managed post-load callbacks");
+                ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
+                ManagedTaskBridge.CheckFailures();
+                ResourceBridge.CheckFailures();
             }
             finally
             {
@@ -537,7 +543,7 @@ namespace OpenHood.Compat
             return reader;
         }
 
-        private static void VerifyHousehold(object reader, MethodInfo item, int count, int record,
+        private static object VerifyHousehold(object reader, MethodInfo item, int count, int record,
             ulong householdId, ulong lotId, IntPtr memberIds, int memberCount)
         {
             if (record < 0 || record >= count)
@@ -564,6 +570,73 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The managed household member links do not match the selected save.");
             }
             Stage("verified the saved household and members in the managed object graph");
+            return household;
+        }
+
+        private static void ProbeSavedFamilySelection(Assembly scriptCore, Assembly gameplay,
+            Dictionary<ulong, object> proxies, object household)
+        {
+            Type markerType = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
+            Type actorType = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
+            Type proxyType = scriptCore.GetType("ScriptCore.ScriptProxy", true);
+            var target = proxyType.GetProperty("Target");
+            var postLoad = proxyType.GetMethod("PostLoad", Type.EmptyTypes);
+            var execution = proxyType.GetProperty("ExecuteType");
+            var selectedActor = markerType.GetProperty("SelectedActor", BindingFlags.Public | BindingFlags.Static);
+            var activeActor = actorType.GetProperty("ActiveActor", BindingFlags.Public | BindingFlags.Static);
+            var activeHousehold = household.GetType().GetProperty("ActiveHousehold", BindingFlags.Public | BindingFlags.Static);
+            var singleton = markerType.GetField("sSingleton", BindingFlags.NonPublic | BindingFlags.Static);
+            if (target == null || postLoad == null || postLoad.ReturnType != typeof(void)
+                || execution == null || !execution.PropertyType.IsEnum || selectedActor == null
+                || activeActor == null || activeHousehold == null || singleton == null)
+                throw new InvalidOperationException("The stock saved actor selection contract is unavailable.");
+
+            object markerProxy = null;
+            object marker = null;
+            foreach (object proxy in proxies.Values)
+            {
+                object logic = target.GetValue(proxy, null);
+                if (logic == null || logic.GetType() != markerType)
+                    continue;
+                if (markerProxy != null)
+                    throw new InvalidOperationException("Multiple saved actor selection markers.");
+                markerProxy = proxy;
+                marker = logic;
+            }
+            if (marker == null)
+                throw new InvalidOperationException("The save has no actor selection marker.");
+            object actor = ReadField(marker, "mSelectedActor");
+            if (actor == null)
+                throw new InvalidOperationException("The saved actor selection marker has no selected actor.");
+            object description = ReadField(actor, "mSimDescription");
+            var members = ReadField(ReadField(household, "mMembers"), "mAllSimDescriptions") as IList;
+            bool isMember = false;
+            if (members != null)
+            {
+                foreach (object member in members)
+                    isMember |= ReferenceEquals(member, description);
+            }
+            if (description == null || !ReferenceEquals(ReadField(description, "mSim"), actor)
+                || !ReferenceEquals(ReadField(description, "mHousehold"), household)
+                || !isMember)
+                throw new InvalidOperationException("The selected saved actor is outside the verified household.");
+
+            object currentMarker = singleton.GetValue(null);
+            if (currentMarker != null && !ReferenceEquals(currentMarker, marker))
+                throw new InvalidOperationException("The active actor marker differs from the saved instance.");
+            Stage("verified the saved actor selection belongs to the restored household");
+            // The save probe can exercise this callback without dispatching saved task stacks.
+            if (currentMarker == null)
+                postLoad.Invoke(markerProxy, null);
+            string kind = Enum.GetName(execution.PropertyType, execution.GetValue(markerProxy, null));
+            bool markerPublished = ReferenceEquals(singleton.GetValue(null), marker);
+            bool actorSelected = ReferenceEquals(selectedActor.GetValue(null, null), actor)
+                && ReferenceEquals(activeActor.GetValue(null, null), actor);
+            bool familyActive = ReferenceEquals(activeHousehold.GetValue(null, null), household);
+            if (kind != "None" || !markerPublished || !actorSelected || !familyActive)
+                throw new InvalidOperationException("Stock proxy startup did not publish the saved selection (execute type "
+                    + kind + ", marker " + markerPublished + ", actor " + actorSelected + ", family " + familyActive + ").");
+            Stage("verified original proxy post-load published the saved actor and household");
         }
 
         private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
