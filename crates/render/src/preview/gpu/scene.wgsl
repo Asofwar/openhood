@@ -11,6 +11,7 @@ struct SceneLight {
     terrain_water_parameters: vec4<f32>,
     terrain_water_color: vec4<f32>,
     diffuse_probe: vec4<f32>,
+    raw_color: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -73,15 +74,31 @@ fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
     return min(mix(dynamic_visibility, 1.0, blend), 1.0 + blend * baked_delta);
 }
 
+fn encode_scene_lighting(color: vec3<f32>) -> vec4<f32> {
+    if sunlight.raw_color.x != 0.0 {
+        return vec4(color, 1.0);
+    }
+    return encode_lighting(color);
+}
+
+fn shade_scene_material(
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32, handedness: f32,
+) -> vec4<f32> {
+    let lit = shade_material_linear(
+        input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
+    );
+    return encode_scene_lighting(lit);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade(input, front, sunlight.toward_light.xyz, light_visibility(input.world));
+    return shade_scene_material(input, sample_diffuse(input), front, light_visibility(input.world), 1.0);
 }
 
 @fragment
 fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Cubemap faces use left-handed views, which reverse winding on screen.
-    return shade_oriented(input, !front, sunlight.toward_light.xyz, 1.0, -1.0);
+    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0);
 }
 
 fn terrain_fog_weight(eye_distance: f32) -> f32 {
@@ -105,16 +122,16 @@ fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32) -> vec4<f32
     let horizon = sunlight.terrain_fog_color.rgb;
     if water_depth > 0.0 {
         if sunlight.terrain_water_parameters.w < 0.0 {
-            return encode_lighting(lit);
+            return encode_scene_lighting(lit);
         }
         let tint = mix(horizon, sunlight.terrain_water_color.rgb, clamp(water_depth, 0.0, 1.0));
         let murk = clamp(water_depth * sunlight.terrain_water_parameters.z, 0.0, 1.0);
-        return encode_lighting(mix(lit, tint, mix(weight, 1.0, murk)));
+        return encode_scene_lighting(mix(lit, tint, mix(weight, 1.0, murk)));
     }
     if weight > 0.0 {
-        return encode_lighting(mix(lit, horizon, weight));
+        return encode_scene_lighting(mix(lit, horizon, weight));
     }
-    return encode_lighting(lit);
+    return encode_scene_lighting(lit);
 }
 
 @vertex
@@ -343,8 +360,8 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
 
 @fragment
 fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade_material(
-        input, sample_terrain_paint(input, false, 1.0, false).color, !front, sunlight.toward_light.xyz, 1.0, -1.0,
+    return shade_scene_material(
+        input, sample_terrain_paint(input, false, 1.0, false).color, !front, 1.0, -1.0,
     );
 }
 

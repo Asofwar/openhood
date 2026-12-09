@@ -52,15 +52,19 @@ pub(in crate::lot_data) fn clear_noon_water_color(root: &Path) -> Result<[f32; 3
     noon_water_color(&source).with_context(|| format!("parse {}", path.display()))
 }
 
+/// Returns the per-channel gamma exponent for the default lighting profile.
+/// Call after checking the active world for embedded INI overrides.
+pub(in crate::lot_data) fn clear_noon_gamma(root: &Path) -> Result<Option<[f32; 3]>> {
+    let ini = root.join("GameData/Shared/NonPackaged/Ini");
+    // The default lighting profile initializes all three gamma channels to 0.4.
+    Ok((!has_lighting_override(&ini)?).then_some([0.4; 3]))
+}
+
 /// Reads normalized RGB in sky top, sky bottom order for the default lighting profile.
 /// Call after checking the active world for embedded INI overrides.
 pub(in crate::lot_data) fn clear_noon_probe_dome(root: &Path) -> Result<Option<[[f32; 3]; 2]>> {
     let ini = root.join("GameData/Shared/NonPackaged/Ini");
-    let lighting = ini.join("LightingCommon.ini");
-    if lighting
-        .try_exists()
-        .with_context(|| format!("check {}", lighting.display()))?
-    {
+    if has_lighting_override(&ini)? {
         return Ok(None);
     }
     let path = ini.join("Sky_ClearLight.ini");
@@ -69,6 +73,13 @@ pub(in crate::lot_data) fn clear_noon_probe_dome(root: &Path) -> Result<Option<[
     noon_probe_dome(&source)
         .map(Some)
         .with_context(|| format!("parse {}", path.display()))
+}
+
+fn has_lighting_override(ini: &Path) -> Result<bool> {
+    let lighting = ini.join("LightingCommon.ini");
+    lighting
+        .try_exists()
+        .with_context(|| format!("check {}", lighting.display()))
 }
 
 fn noon_probe_dome(source: &str) -> Result<[[f32; 3]; 2]> {

@@ -58,6 +58,7 @@ pub struct SceneProbe {
     cube: Option<Arc<GpuCube>>,
     diffuse: Option<ExteriorDiffuse>,
     sky: Option<ExteriorSky>,
+    raw_capture_color: bool,
 }
 
 impl SceneProbe {
@@ -142,6 +143,7 @@ impl SceneProbe {
             cube: None,
             diffuse: None,
             sky: None,
+            raw_capture_color: false,
         })
     }
 
@@ -204,6 +206,11 @@ impl SceneProbe {
     /// Reports whether the sky reference has been uploaded for a capture.
     pub fn has_capture_sky(&self) -> bool {
         self.sky.as_ref().is_some_and(|sky| sky.pass.is_some())
+    }
+
+    /// Selects the unencoded color used by the native probe before presentation.
+    pub fn set_raw_capture_color(&mut self, raw: bool) {
+        self.raw_capture_color = raw;
     }
 
     fn capture_sky_bytes(&self) -> u64 {
@@ -389,6 +396,7 @@ impl SceneRenderer {
             terrain_water_parameters: [0.; 4],
             terrain_water_color: [0.; 4],
             diffuse_probe: [0.; 4],
+            raw_color: [u8::from(probe.raw_capture_color) as f32, 0., 0., 0.],
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,

@@ -10,7 +10,7 @@ use oh_assets::AssetServer;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
+        wgpu, CameraView, GammaCurve, GpuMesh, MirrorMode, PendingSceneTiming, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer,
         SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
         TerrainShadowFrame, ViewFrustum, WorldTerrainChunk, WorldTerrainLightMaps,
@@ -96,6 +96,7 @@ pub struct LotCamera {
     projection: LotProjection,
     clear_noon_fog: Option<ClearNoonFog>,
     clear_noon_sky: Option<SkyGradient>,
+    clear_noon_gamma: Option<GammaCurve>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +150,7 @@ impl LotCamera {
             projection: LotProjection::Preview,
             clear_noon_fog: None,
             clear_noon_sky: None,
+            clear_noon_gamma: None,
         }
     }
 
@@ -198,6 +200,9 @@ impl LotCamera {
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
+                }
+                if let Some(curve) = self.clear_noon_gamma {
+                    view = view.with_gamma_curve(curve);
                 }
                 if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
                     view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
@@ -1016,6 +1021,22 @@ impl OpenLot {
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_gamma = match installed::daylight::clear_noon_gamma(&root)
+            .and_then(|channels| channels.map(GammaCurve::new).transpose())
+        {
+            Ok(curve) => curve,
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon GammaBlit: {error:#}"));
+                None
+            }
+        };
+        if let Some(probe) = &mut self.exterior_probe {
+            probe
+                .target
+                .set_raw_capture_color(self.start.clear_noon_gamma.is_some());
+            probe.requested_at = None;
+        }
         let sky = (|| -> Result<SkyGradient> {
             let (colors, toward_sun) = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
             let origin = self

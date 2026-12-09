@@ -3,10 +3,10 @@ mod support;
 use glam::{Quat, Vec3};
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
-        PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-        SceneInstances, SceneLight, SceneProbe, SceneRenderer, SkyGradient, StaticBatch,
-        TerrainFog, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
+        wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, Instance, InstanceBatch,
+        InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
+        SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SkyGradient,
+        StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame, WorldTerrainChunk,
         WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
@@ -118,6 +118,83 @@ fn sky_gradient_matches_view_rays_without_gamma_transfer() -> anyhow::Result<()>
     assert_eq!(render(&camera()?)?, default_pixels);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("sky gradient GPU validation: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let view = || CameraView::look_at([2., 6., 2.], [2., 0., 2.], 1., [0.1, 100.]);
+    let gamma = GammaCurve::new([0.4; 3])?;
+    let gradient = SkyGradient::new([[0.20, 0.37, 0.73]; 4], [0., 1., 0.])?;
+    let terrain = TerrainGrid::new([1; 2], 4., &[0.; 4])?.mesh(1)?;
+    let images = preview.upload_images(&device, &queue, &[solid_texture(1, [64, 128, 192, 255])]);
+    let mesh = preview.upload(&device, &terrain, &images, &[Some(0)])?;
+    let surface = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let empty = SceneBatches::default();
+    let render = |camera: &CameraView, scene: &SceneBatches<'_>| -> anyhow::Result<[u8; 4]> {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            camera,
+            scene,
+            SceneLight {
+                toward_light: [0., 1., 0.],
+                shadows: false,
+                timestamps: false,
+            },
+        )?;
+        Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+
+    let sky_native = render(
+        &view()?.with_sky_gradient(gradient).with_gamma_curve(gamma),
+        &empty,
+    )?;
+    let material_native = render(&view()?.with_gamma_curve(gamma), &surface)?;
+    let sky_generic = render(&view()?.with_sky_gradient(gradient), &empty)?;
+    let material_generic = render(&view()?, &surface)?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("GammaBlit GPU validation: {error}");
+    }
+    // The linear sky and sRGB-decoded diffuse quantize to [51, 94, 186] and
+    // [13, 55, 134]. GammaBlit applies x * 1.4 / (x + 0.4) to those bytes.
+    for (label, actual, expected) in [
+        ("native sky", sky_native, [119, 171, 231, 255]),
+        ("native material", material_native, [40, 125, 203, 255]),
+        ("generic sky", sky_generic, [51, 94, 186, 255]),
+        ("generic material", material_generic, [66, 127, 191, 255]),
+    ] {
+        assert!(
+            actual[..3]
+                .iter()
+                .zip(expected)
+                .all(|(&actual, expected)| actual.abs_diff(expected) <= 2),
+            "{label}: expected {expected:?}, got {actual:?}"
+        );
+        assert_eq!(actual[3], expected[3], "{label} alpha");
     }
     Ok(())
 }

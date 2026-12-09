@@ -188,6 +188,28 @@ impl SkyGradient {
     }
 }
 
+/// Per-channel coefficients of the installed scene's presentation transfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GammaCurve([f32; 3]);
+
+impl GammaCurve {
+    /// Creates a curve with finite, positive RGB coefficients.
+    pub fn new(channels: [f32; 3]) -> Result<Self> {
+        ensure!(
+            channels
+                .into_iter()
+                .all(|value| value.is_finite() && value >= f32::MIN_POSITIVE),
+            "invalid GammaBlit coefficients"
+        );
+        Ok(Self(channels))
+    }
+
+    /// Returns the coefficients in RGB order.
+    pub fn channels(self) -> [f32; 3] {
+        self.0
+    }
+}
+
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
@@ -200,6 +222,7 @@ pub struct CameraView {
     frustum: Option<ViewFrustum>,
     terrain_fog: Option<TerrainFog>,
     sky_gradient: Option<SkyGradient>,
+    gamma_curve: Option<GammaCurve>,
 }
 
 impl CameraView {
@@ -321,6 +344,7 @@ impl CameraView {
             frustum: ViewFrustum::from_projection(matrix),
             terrain_fog: None,
             sky_gradient: None,
+            gamma_curve: None,
         }
     }
 
@@ -344,6 +368,17 @@ impl CameraView {
     /// Returns the sky gradient carried by this camera.
     pub fn sky_gradient(&self) -> Option<SkyGradient> {
         self.sky_gradient
+    }
+
+    /// Uses raw scene color followed by the supplied presentation transfer.
+    pub fn with_gamma_curve(mut self, curve: GammaCurve) -> Self {
+        self.gamma_curve = Some(curve);
+        self
+    }
+
+    /// Returns the optional scene presentation transfer for this view.
+    pub fn gamma_curve(&self) -> Option<GammaCurve> {
+        self.gamma_curve
     }
 
     /// Returns the position used to measure distance and select detail.

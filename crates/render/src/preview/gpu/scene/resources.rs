@@ -3,6 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
+use super::gamma::GammaBlit;
 use super::sky::SkyPass;
 use super::{vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT};
 use crate::preview::gpu::cube_texture_view;
@@ -23,6 +24,7 @@ pub(super) struct LightParameters {
     pub terrain_water_parameters: [f32; 4],
     pub terrain_water_color: [f32; 4],
     pub diffuse_probe: [f32; 4],
+    pub raw_color: [f32; 4],
 }
 
 pub(super) struct ShadowView {
@@ -51,6 +53,7 @@ pub(super) struct Resources {
     pub shadow_views: [ShadowView; CASCADES],
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
+    pub gamma_blit: Mutex<Option<GammaBlit>>,
     view_layout: BindGroupLayout,
     lighting_bindings: LightingBindings,
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
@@ -178,6 +181,7 @@ impl Resources {
             shadow_views,
             lighting_buffer,
             lighting,
+            gamma_blit: Mutex::new(None),
             view_layout,
             lighting_bindings,
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),

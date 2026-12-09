@@ -12,6 +12,7 @@ use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
 
 mod diffuse_probe;
+mod gamma;
 mod probe;
 mod probe_mips;
 mod resources;
@@ -318,6 +319,19 @@ impl SceneRenderer {
                 .terrain_fog()
                 .map_or([[0.; 4]; 4], TerrainFog::uniforms);
         let diffuse = probe.and_then(SceneProbe::diffuse_cube);
+        let curve = camera.gamma_curve();
+        let mut gamma_cache = curve.map(|_| {
+            self.resources
+                .gamma_blit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let gamma = gamma_cache.as_mut().zip(curve).map(|(cache, curve)| {
+            let blit = cache.get_or_insert_with(|| gamma::GammaBlit::new(device, target.size));
+            blit.resize(device, target.size);
+            blit.write_curve(queue, curve.channels());
+            blit
+        });
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -338,6 +352,7 @@ impl SceneRenderer {
             terrain_water_parameters,
             terrain_water_color,
             diffuse_probe: [u32::from(diffuse.is_some()) as f32, 0., 0., 0.],
+            raw_color: [u32::from(gamma.is_some()) as f32, 0., 0., 0.],
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -407,7 +422,9 @@ impl SceneRenderer {
         {
             let mut pass = color_pass(
                 &mut encoder,
-                &target.color,
+                gamma
+                    .as_deref()
+                    .map_or(&target.color, gamma::GammaBlit::source),
                 &target.depth,
                 "Lot color",
                 Color {
@@ -437,6 +454,9 @@ impl SceneRenderer {
                 scene,
                 BatchPass::Mirror(probe.and_then(SceneProbe::captured_cube)),
             );
+        }
+        if let Some(gamma) = gamma {
+            gamma.draw(&mut encoder, &target.color);
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
         let timing = queries.map(|queries| {

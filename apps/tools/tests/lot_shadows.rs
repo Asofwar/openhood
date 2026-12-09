@@ -5,10 +5,10 @@ use oh_formats::rcol::Mesh;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, Influence, Instance,
-        InstanceBatch, InstanceBuffer, MirrorMode, PixelLayout, PreparedCube, PreparedTexture,
-        PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
-        SceneRenderer, SkinningPipeline, SkyGradient, StaticBatch,
+        camera_cascades, prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, Influence,
+        Instance, InstanceBatch, InstanceBuffer, MirrorMode, PixelLayout, PreparedCube,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+        SceneProbe, SceneRenderer, SkinningPipeline, SkyGradient, StaticBatch,
     },
 };
 use oh_tools::lot_data::{
@@ -152,6 +152,137 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
     assert!(probe.poll((&device, &queue), &preview)?);
     if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn exterior_probe_keeps_raw_midtone_rgb_separate_from_camera_gamma() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let mut probe = SceneProbe::new(&device, &preview, 32)?;
+    let panel = |center: Vec3, half: f32| {
+        prepare_mesh(&Mesh {
+            positions: [[-half, -half], [half, -half], [half, half], [-half, half]]
+                .map(|[x, y]| (center + Vec3::new(x, y, 0.)).to_array())
+                .into(),
+            normals: vec![[0., 0., 1.]; 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        })
+    };
+    let images = preview.upload_images(
+        &device,
+        &queue,
+        &[PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![96, 128, 160, 255],
+        }],
+    );
+    let marker = preview.upload(
+        &device,
+        &panel(Vec3::new(0., 30., 24.), 6.)?,
+        &images,
+        &[Some(0)],
+    )?;
+    let mut mirror = preview.upload(
+        &device,
+        &panel(Vec3::ZERO, 1.)?,
+        &preview.bind_images([]),
+        &[None],
+    )?;
+    mirror.set_mirror_parts(&[0], None)?;
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &marker,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let reflection = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mirror,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., CLIP)?;
+    let presentation_camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., CLIP)?
+        .with_gamma_curve(GammaCurve::new([0.4; 3])?);
+    let marker_camera = CameraView::look_at([0., 30., 27.], [0., 30., 24.], 1., CLIP)?;
+    let light = SceneLight {
+        toward_light: [1., 0., 0.],
+        shadows: false,
+        timestamps: false,
+    };
+    let center = || -> anyhow::Result<[u8; 4]> {
+        Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+    let mut reflected = [[0; 4]; 2];
+    for (raw, pixel) in [false, true].into_iter().zip(&mut reflected) {
+        probe.set_raw_capture_color(raw);
+        assert!(renderer.capture_probe(
+            gpu,
+            &preview,
+            &mut probe,
+            (&presentation_camera, 0.),
+            &scene,
+            light
+        )?);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        assert!(probe.poll(gpu, &preview)?);
+        renderer.draw_with_probe(
+            gpu,
+            &preview,
+            &target,
+            (&camera, 0., Some(&probe)),
+            &reflection,
+            light,
+        )?;
+        *pixel = center()?;
+    }
+    renderer.draw_with_probe(
+        gpu,
+        &preview,
+        &target,
+        (&presentation_camera, 0., Some(&probe)),
+        &reflection,
+        light,
+    )?;
+    let presented = center()?;
+    renderer.draw(gpu, &preview, &target, &marker_camera, &scene, light)?;
+    let camera_rgb = center()?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error.into());
+    }
+
+    // The texture upload decodes sRGB. Perpendicular lighting leaves the 0.42 ambient term.
+    let linear = [13u8, 23, 38, 255];
+    let gamma = [65u8, 86, 107, 255];
+    // GammaBlit applies 1.4*c/(c+0.4) to the quantized linear reflection.
+    for (actual, expected) in [
+        (reflected[0], gamma),
+        (reflected[1], linear),
+        (presented, [40, 66, 97, 255]),
+        (camera_rgb, gamma),
+    ] {
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 3),
+            "expected {expected:?}, got {actual:?}"
+        );
     }
     Ok(())
 }

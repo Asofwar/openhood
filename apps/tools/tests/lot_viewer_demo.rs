@@ -365,6 +365,10 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         .all(|layer| layer.coverage_size == Some([81, 121])));
     let camera = lot.start.view(target.size)?;
     println!("clear-noon terrain fog: {:?}", camera.terrain_fog());
+    assert_eq!(
+        camera.gamma_curve().map(|curve| curve.channels()),
+        Some([0.4; 3])
+    );
     let sky = camera.sky_gradient().expect("installed clear-noon sky");
     let descriptor = world.read(
         find("D063545B:00000000:6C11001BA64BDAF0".parse()?).expect("installed Monotone descriptor"),
