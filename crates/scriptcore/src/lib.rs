@@ -1,6 +1,7 @@
 //! Native script call tracing.
 
 use std::io::{self, Write};
+use std::path::{Component, Path};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -10,12 +11,49 @@ use serde_json::Value;
 
 pub mod codegen;
 
+/// Checks the syntax of a world selection before passing it to a resource resolver.
+pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
+    let mut components = path.components();
+    let basename = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    anyhow::ensure!(
+        (basename || path.is_absolute())
+            && path.file_name().is_some()
+            && !path.components().any(|part| part == Component::ParentDir)
+            && path
+                .as_os_str()
+                .to_str()
+                .is_some_and(|text| !text.contains('\0'))
+            && path
+                .extension()
+                .map_or(true, |extension| extension.eq_ignore_ascii_case("world")),
+        "expected a .world selection, got {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod boot_events;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod native;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+mod resources;
+#[cfg(native_stubs)]
+mod stopwatch;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 mod tasks;
+#[cfg(native_stubs)]
+mod windows;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod world_load;
 #[cfg(native_stubs)]
 pub(crate) use native::{ansi_argument, bstr_argument, record_native_call, wide_argument};
 

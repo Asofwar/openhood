@@ -9,7 +9,8 @@ namespace OpenHood.Compat
     {
         private static readonly OpaqueReferenceMarshaler instance = new OpaqueReferenceMarshaler();
         private readonly object sync = new object();
-        private readonly Dictionary<IntPtr, GCHandle> handles = new Dictionary<IntPtr, GCHandle>();
+        private readonly Dictionary<IntPtr, Handle> handles = new Dictionary<IntPtr, Handle>();
+        private long nextToken;
 
         private OpaqueReferenceMarshaler()
         {
@@ -22,15 +23,26 @@ namespace OpenHood.Compat
 
         public IntPtr MarshalManagedToNative(object value)
         {
+            return Register(value, false);
+        }
+
+        internal static IntPtr TransferResult(object value)
+        {
+            return instance.Register(value, true);
+        }
+
+        private IntPtr Register(object value, bool consumeOnRead)
+        {
             if (value == null)
                 return IntPtr.Zero;
             lock (sync)
             {
+                // A later cleanup of a consumed result must never release a newer handle.
+                var pointer = new IntPtr(checked(++nextToken));
                 GCHandle handle = GCHandle.Alloc(value);
                 try
                 {
-                    IntPtr pointer = GCHandle.ToIntPtr(handle);
-                    handles.Add(pointer, handle);
+                    handles.Add(pointer, new Handle(handle, consumeOnRead));
                     return pointer;
                 }
                 catch
@@ -45,8 +57,14 @@ namespace OpenHood.Compat
         {
             lock (sync)
             {
-                GCHandle handle;
-                return handles.TryGetValue(pointer, out handle) ? handle.Target : null;
+                Handle handle;
+                if (!handles.TryGetValue(pointer, out handle))
+                    return null;
+
+                object value = handle.Reference.Target;
+                if (handle.ConsumeOnRead)
+                    Release(pointer, handle);
+                return value;
             }
         }
 
@@ -54,13 +72,16 @@ namespace OpenHood.Compat
         {
             lock (sync)
             {
-                GCHandle handle;
+                Handle handle;
                 if (handles.TryGetValue(pointer, out handle))
-                {
-                    handles.Remove(pointer);
-                    handle.Free();
-                }
+                    Release(pointer, handle);
             }
+        }
+
+        private void Release(IntPtr pointer, Handle handle)
+        {
+            handles.Remove(pointer);
+            handle.Reference.Free();
         }
 
         public void CleanUpManagedData(object value)
@@ -70,6 +91,18 @@ namespace OpenHood.Compat
         public int GetNativeDataSize()
         {
             return IntPtr.Size;
+        }
+
+        private struct Handle
+        {
+            internal readonly GCHandle Reference;
+            internal readonly bool ConsumeOnRead;
+
+            internal Handle(GCHandle reference, bool consumeOnRead)
+            {
+                Reference = reference;
+                ConsumeOnRead = consumeOnRead;
+            }
         }
     }
 }

@@ -115,6 +115,12 @@ impl TaskRuntime {
         Ok(self.shared.lock()?.scheduler.now())
     }
 
+    /// Readmits deferred workers at the current simulation tick.
+    pub fn begin_pass(&self) -> Result<()> {
+        self.shared.lock()?.scheduler.begin_pass()?;
+        Ok(())
+    }
+
     /// Grants at most one permit through the inclusive simulation horizon.
     ///
     /// Returns immediately. If a worker already holds the permit, the scheduler
@@ -215,6 +221,12 @@ impl RunningTask {
         self.suspend(|scheduler, id| scheduler.sleep(id, delay))
     }
 
+    /// Blocks until a permit is dispatched in a subsequent pass.
+    /// Returns false if the worker is cancelled before resuming.
+    pub fn yield_until_next_pass(&mut self) -> Result<bool> {
+        self.suspend(Scheduler::yield_until_next_pass)
+    }
+
     /// Suspends the calling worker until an explicit wake is dispatched.
     /// Returns false if the task was cancelled while suspended.
     pub fn wait(&mut self) -> Result<bool> {
@@ -298,6 +310,35 @@ mod tests {
     fn sleep_with_local_state(task: &mut RunningTask, local: u64) {
         assert!(task.sleep(local).unwrap());
         assert_eq!(local, 3);
+    }
+
+    #[test]
+    fn worker_yields_until_the_next_pass_and_can_be_cancelled_while_deferred() {
+        let runtime = TaskRuntime::new(4);
+        let worker = runtime.register(7).unwrap();
+        let (events, received) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            assert!(task.yield_until_next_pass().unwrap());
+            events.send("resumed").unwrap();
+            assert!(!task.yield_until_next_pass().unwrap());
+            events.send("cancelled").unwrap();
+        });
+
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(7));
+        idle(&runtime);
+        assert_eq!(runtime.dispatch(4).unwrap(), None);
+        assert!(received.try_recv().is_err());
+        runtime.begin_pass().unwrap();
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(7));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "resumed");
+        idle(&runtime);
+        assert_eq!(runtime.now().unwrap(), 4);
+        assert!(runtime.cancel(7).unwrap());
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "cancelled");
+        handle.join().unwrap();
+        runtime.begin_pass().unwrap();
+        assert_eq!(runtime.dispatch(4).unwrap(), None);
     }
 
     #[test]

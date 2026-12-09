@@ -109,6 +109,7 @@ namespace OpenHood.Compat
                 if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
+                AdjustCommandLineReturn(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
@@ -129,6 +130,37 @@ namespace OpenHood.Compat
                     pending.Remove(assembly.Name.Name);
                     return rewritten;
                 }
+            }
+        }
+
+        private static void AdjustCommandLineReturn(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var gameUtils = module.GetType("ScriptCore.GameUtils");
+            if (gameUtils == null)
+                return;
+
+            foreach (var method in gameUtils.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "GameUtils_GetCommandLineSwitch"
+                    || import.Module == null
+                    || !(string.Equals(import.Module.Name, "Sims3Common", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(import.Module.Name, "Sims3Common.dll", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                var result = method.MethodReturnType;
+                var variant = result.MarshalInfo as CustomMarshalInfo;
+                var argument = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                if (method.ReturnType.MetadataType != MetadataType.String || argument == null
+                    || argument.ParameterType.MetadataType != MetadataType.String
+                    || argument.MarshalInfo == null || argument.MarshalInfo.NativeType != NativeType.LPWStr
+                    || variant == null || variant.ManagedType == null
+                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                result.HasFieldMarshal = true;
             }
         }
 

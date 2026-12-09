@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace OpenHood.Compat
@@ -10,11 +11,22 @@ namespace OpenHood.Compat
     {
         private const int StackLimit = 2048;
         private const int InitialTickDispatchLimit = 64;
+        private const int StartupTicks = 8;
+        private const byte StartupComplete = 1;
+        private const byte EnterNotInWorld = 2;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
+        private static extern byte TakeNativeEvents();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_status", ExactSpelling = true)]
+        private static extern int WorldLoadStatus();
 
         public static byte[] Run()
         {
             try
             {
+                Stage("mount installed resources for managed lookups");
+                ResourceBridge.Enable();
                 Stage("bind managed task registration");
                 ManagedTaskBridge.EnableLegacyRegistration();
 
@@ -28,6 +40,9 @@ namespace OpenHood.Compat
                 Construct(scriptCore, "ScriptCore.SocialFeatures");
                 Construct(scriptCore, "ScriptCore.UIManager");
                 Construct(scriptCore, "ScriptCore.World");
+                Construct(scriptCore, "ScriptCore.CASUtils");
+                Construct(scriptCore, "ScriptCore.DeviceConfig");
+                Construct(scriptCore, "ScriptCore.Audio");
                 Stage("ScriptCore.StopWatch factory");
                 RuntimeHelpers.RunClassConstructor(
                     scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
@@ -36,16 +51,38 @@ namespace OpenHood.Compat
 
                 Assembly simInterface = Assembly.Load("SimIFace");
                 Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
-                Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
-                Stage("dispatch startup tasks at tick zero");
-                int dispatched = ManagedTaskBridge.AdvanceAtMost(0, InitialTickDispatchLimit);
-                if (dispatched == InitialTickDispatchLimit)
+                bool startupSent = false;
+                for (long tick = 0; tick < StartupTicks; ++tick)
                 {
-                    return Encoding.UTF8.GetBytes(
-                        "Startup dispatch limit reached at game tick 0 (" + InitialTickDispatchLimit
-                        + " worker permits). See the sleep calls in the native trace.");
+                    Stage("dispatch startup tasks at game tick " + tick);
+                    int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
+                    ResourceBridge.CheckFailures();
+                    int worldStatus = WorldLoadStatus();
+                    if (worldStatus == 1)
+                        return new byte[0];
+                    if (worldStatus < 0)
+                        throw new InvalidOperationException("Unable to open the requested world package.");
+                    if (dispatched == InitialTickDispatchLimit)
+                    {
+                        return Encoding.UTF8.GetBytes(
+                            "Startup dispatch limit reached at game tick " + tick + " ("
+                            + InitialTickDispatchLimit + " worker permits). See the native trace.");
+                    }
+                    byte events = TakeNativeEvents();
+                    if ((events & StartupComplete) != 0 && !startupSent)
+                    {
+                        Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
+                        startupSent = true;
+                    }
+                    if ((events & EnterNotInWorld) != 0)
+                        Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
                 }
 
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
+                {
+                    return Encoding.UTF8.GetBytes(
+                        "The selected world was not requested within the startup trace horizon.");
+                }
                 return new byte[0];
             }
             catch (Exception error)
@@ -66,6 +103,7 @@ namespace OpenHood.Compat
             Stage(name + " constructor");
             Activator.CreateInstance(assembly.GetType(name, true));
             ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
         }
 
         private static void Invoke(Assembly assembly, string typeName, string methodName)
@@ -78,6 +116,7 @@ namespace OpenHood.Compat
                 throw new MissingMethodException(type.FullName, methodName + "()");
             method.Invoke(null, null);
             ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
         }
 
         private static void Stage(string name)

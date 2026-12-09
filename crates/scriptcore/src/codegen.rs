@@ -163,7 +163,7 @@ struct ValidatedImport {
     trace: bool,
     result: AbiKind,
     arguments: Vec<AbiKind>,
-    scheduler: Option<&'static str>,
+    native_body: Option<&'static str>,
 }
 
 impl ValidatedImport {
@@ -205,18 +205,18 @@ impl ValidatedImport {
                     .map_err(|error| format!("argument {}: {error}", index + 1))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let scheduler = scheduler_forwarder(&row, trace, result, &arguments)?;
+        let native_body = native_forwarder(&row, trace, result, &arguments)?;
         Ok(Self {
             row,
             trace,
             result,
             arguments,
-            scheduler,
+            native_body,
         })
     }
 }
 
-fn scheduler_forwarder(
+fn native_forwarder(
     row: &Import,
     trace: bool,
     result: AbiKind,
@@ -224,38 +224,129 @@ fn scheduler_forwarder(
 ) -> Result<Option<&'static str>, String> {
     use AbiKind::{Pointer, Scalar, Void};
 
-    if !trace || row.assembly != "ScriptCore" || row.class != "ScriptCore.Simulator" {
+    if !trace || row.assembly != "ScriptCore" {
         return Ok(None);
     }
-    let (required_result, required_args, body): (AbiKind, &[AbiKind], _) = match row
-        .entry_point
-        .as_str()
-    {
-        "Simulator_SleepImpl" => (
-            Scalar("i8"),
-            &[Scalar("u32")],
-            "crate::tasks::oh_task_sleep(_arg0)",
+    let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
+        match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::tasks::legacy_sleep(_arg0)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_WakeImpl") => (
+                Void,
+                &[Scalar("u64"), Scalar("i8")],
+                "let _ = crate::tasks::oh_task_wake(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Simulator", "Simulator_GetCurrentTaskImpl") => {
+                (Scalar("u64"), &[], "crate::tasks::oh_task_current()")
+            }
+            ("ScriptCore.Simulator", "Simulator_GetTickCountImpl") => (
+                Scalar("i64"),
+                &[],
+                "i64::try_from(crate::tasks::oh_task_now()).unwrap_or(i64::MAX)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_AddObjectImpl") => (
+                Void,
+                &[Pointer, Scalar("u64")],
+                "let _ = crate::tasks::oh_task_add_legacy_proxy(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Simulator", "Simulator_LoadXmlAsDocument") => (
+                Pointer,
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::load_xml(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_LoadXmlAsString") => (
+                AbiKind::AnsiString,
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::load_xml_text(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetProductFlags") => (
+                Scalar("u32"),
+                &[],
+                "crate::resources::installed_product_flags()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_StartupComplete") => {
+                (Void, &[], "crate::boot_events::startup_complete();")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_TransitionToNotInWorldImpl") => (
+                Void,
+                &[],
+                "crate::boot_events::transition_to_not_in_world();",
+            ),
+        ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
+            Pointer,
+            &[AbiKind::WideString],
+            "crate::resources::command_line_switch(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default())",
         ),
-        "Simulator_WakeImpl" => (
+        ("ScriptCore.GameUtils", "GameUtils_TransitionToLoadWorldImpl") => (
             Void,
-            &[Scalar("u64"), Scalar("i8")],
-            "let _ = crate::tasks::oh_task_wake(_arg0, _arg1);",
+            &[AbiKind::WideString],
+            "crate::world_load::request(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default());",
         ),
-        "Simulator_GetCurrentTaskImpl" => (Scalar("u64"), &[], "crate::tasks::oh_task_current()"),
-        "Simulator_GetTickCountImpl" => (
-            Scalar("i64"),
-            &[],
-            "i64::try_from(crate::tasks::oh_task_now()).unwrap_or(i64::MAX)",
+            ("ScriptCore.World", "World_ResourceExistsImpl") => (
+                Scalar("i8"),
+                &[AbiKind::Aggregate(16)],
+                "crate::resources::resource_exists(_arg0.0)",
+            ),
+            ("ScriptCore.UIManager", "UIManager_GetMainWindowImpl") => {
+                (Scalar("u32"), &[], "crate::windows::main_window()")
+            }
+            ("ScriptCore.UIManager", "UIManager_GetClassIDImpl") => (
+                Scalar("u32"),
+                &[Scalar("u32")],
+                "crate::windows::class_id(_arg0)",
+            ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout(_arg0, _arg1, _arg2)",
         ),
-        "Simulator_AddObjectImpl" => (
-            Void,
-            &[Pointer, Scalar("u64")],
-            "let _ = crate::tasks::oh_task_add_legacy_proxy(_arg0, _arg1);",
+        ("ScriptCore.UIManager", "UIManager_GetWindowByExportIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::exported_window(_arg0, _arg1)",
         ),
-        _ => return Ok(None),
-    };
+            ("ScriptCore.StopWatch", "StopWatch_CreateStopwatch") => (
+                Scalar("u32"),
+                &[Scalar("i32")],
+                "crate::stopwatch::create(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_DestroyStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::destroy(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_StartStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::start(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_StopStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::stop(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_ResetStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::reset(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_RestartStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::restart(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeStopwatch") => (
+                Scalar("u32"),
+                &[Scalar("u32")],
+                "crate::stopwatch::elapsed_seconds(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeFloatStopwatch") => (
+                Scalar("f32"),
+                &[Scalar("u32")],
+                "crate::stopwatch::elapsed_seconds_f32(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_IsRunningStopwatch") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::stopwatch::is_running(_arg0)",
+            ),
+            _ => return Ok(None),
+        };
     if result != required_result || arguments != required_args {
-        return Err("installed task import has an unsupported scheduler signature".to_owned());
+        return Err("installed native binding has an unsupported signature".to_owned());
     }
     Ok(Some(body))
 }
@@ -422,7 +513,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         )
         .unwrap();
     }
-    if let Some(body) = import.scheduler {
+    if let Some(body) = import.native_body {
         writeln!(output, "    {body}").unwrap();
     } else {
         let default = import.result.default_result();
@@ -469,15 +560,36 @@ mod tests {
         assert_eq!(
             generated
                 .rust_source
-                .matches("crate::tasks::oh_task_sleep(_arg0)")
+                .matches("crate::tasks::legacy_sleep(_arg0)")
                 .count(),
             2
         );
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
-        assert!(error
-            .to_string()
-            .contains("unsupported scheduler signature"));
+        assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn binds_the_xml_import_with_its_exact_resource_key_order() {
+        let mut xml = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Simulator_LoadXmlAsDocument",
+            "ptr",
+        );
+        xml["assembly"] = json!("ScriptCore");
+        xml["class"] = json!("ScriptCore.Simulator");
+        xml["arguments"] = json!([
+            {"name": "instanceId", "kind": "u64"},
+            {"name": "groupId", "kind": "u32"},
+            {"name": "typeId", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([xml.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::resources::load_xml(_arg0, _arg1, _arg2)"));
+        xml["arguments"][0]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([xml]).to_string()).is_err());
     }
 
     #[test]
