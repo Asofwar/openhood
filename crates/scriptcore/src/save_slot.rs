@@ -1,5 +1,6 @@
 //! Read-only indexing of DBPF containers in one explicitly selected save slot.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -8,12 +9,17 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, save_metadata, types};
+use oh_formats::{lot, save_metadata, save_objects, types};
 
 const WORLD_MARKER: &str = "1a5tf1l3.dat";
 const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
 const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;
+const SAVE_OBJECTS_KEY: Tgi = Tgi {
+    type_id: save_objects::RESOURCE_TYPE,
+    group: 0,
+    instance: 1,
+};
 
 pub(crate) struct IndexedSaveSlot {
     worlds: Vec<SaveWorld>,
@@ -92,6 +98,29 @@ impl IndexedSaveSlot {
 
     pub(crate) fn active_world_package(&self) -> Arc<Package> {
         Arc::clone(&self.worlds[self.active_world].package)
+    }
+
+    pub(crate) fn active_world_objects(&self) -> Result<Cow<'_, [u8]>> {
+        let world = self.active_world();
+        let mut matches = world
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi == SAVE_OBJECTS_KEY);
+        let entry = matches
+            .next()
+            .context("missing saved script object graph")?;
+        ensure!(
+            matches.next().is_none(),
+            "duplicate saved script object graph"
+        );
+        let bytes = world
+            .read(entry)
+            .context("read saved script object graph")?;
+        ensure!(
+            bytes.len() == entry.mem_size as usize,
+            "incorrect saved script object graph size"
+        );
+        Ok(bytes)
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
@@ -225,6 +254,41 @@ mod tests {
             )?;
         }
         fs::write(path, writer.finish()?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reads_script_graph_by_exact_key_from_selected_world_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot_path = dir.path().join("Fixture.sims3");
+        fs::create_dir(&slot_path)?;
+        fs::write(slot_path.join(WORLD_MARKER), b"Chosen\0\n")?;
+        let mut other = PackageWriter::new();
+        other.add(SAVE_OBJECTS_KEY, b"other world", false)?;
+        fs::write(slot_path.join("Other.nhd"), other.finish()?)?;
+
+        let chosen = slot_path.join("Chosen.nhd");
+        let mut writer = PackageWriter::new();
+        let wrong_group = Tgi {
+            group: 1,
+            ..SAVE_OBJECTS_KEY
+        };
+        writer.add(wrong_group, b"other group", false)?;
+        fs::write(&chosen, writer.finish()?)?;
+        assert!(IndexedSaveSlot::open(&slot_path)?
+            .active_world_objects()
+            .is_err());
+
+        for compress in [false, true] {
+            let mut writer = PackageWriter::new();
+            writer.add(wrong_group, b"other group", false)?;
+            writer.add(SAVE_OBJECTS_KEY, b"selected graph", compress)?;
+            fs::write(&chosen, writer.finish()?)?;
+            assert_eq!(
+                IndexedSaveSlot::open(&slot_path)?.active_world_objects()?,
+                b"selected graph".as_slice()
+            );
+        }
         Ok(())
     }
 

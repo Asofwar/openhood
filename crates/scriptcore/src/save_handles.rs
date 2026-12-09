@@ -6,6 +6,8 @@ use std::{
     sync::Mutex,
 };
 
+use oh_formats::save_objects;
+
 use crate::{resources, save_resource_scope, save_slot::IndexedSaveSlot, world_load::index_lots};
 
 const SLOT_ID: &str = "openhood-explicit-slot";
@@ -123,10 +125,48 @@ pub(crate) fn load(id: u32) -> i8 {
         );
         return 0;
     }
+    let objects = match slot.active_world_objects() {
+        Ok(objects) => objects,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot open saved script objects: {error:#}"
+            );
+            return 0;
+        }
+    };
+    let graph = match save_objects::parse(&objects) {
+        Ok(graph) => graph,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot index saved script objects: {error}"
+            );
+            return 0;
+        }
+    };
+    let saved_household = match save_objects::household::read_active_household(&graph, household) {
+        Ok(saved_household) => saved_household,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot match active household in saved script objects: {error}"
+            );
+            return 0;
+        }
+    };
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tMatched active household in saved script object graph ({} records, {} classes, {} resource keys, {} members)",
+        graph.record_count(),
+        graph.class_count(),
+        graph.resource_key_count(),
+        saved_household.member_count,
+    );
     let _ = writeln!(
         io::stderr().lock(),
-        "Read the active-household ID and matched its lot. Read the description and location from the mounted save world. Live world and household state were not restored."
+        "Matched the active household, its members and lot in the selected save. Live world and household state were not restored."
     );
-    // An identified household does not supply live world, object, or task state.
+    // The graph is still persisted data until the managed loader restores it.
     0
 }

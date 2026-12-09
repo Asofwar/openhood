@@ -28,6 +28,8 @@ pub mod rig;
 pub mod s3sa;
 /// Active-household identity metadata from a local save.
 pub mod save_metadata;
+/// Persisted script object records and their class table.
+pub mod save_objects;
 
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
