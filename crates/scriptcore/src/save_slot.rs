@@ -3,18 +3,22 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
+use oh_formats::{lot, save_metadata, types};
 
 const WORLD_MARKER: &str = "1a5tf1l3.dat";
+const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
+const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;
 
 pub(crate) struct IndexedSaveSlot {
     worlds: Vec<SaveWorld>,
     companions: Vec<Package>,
     active_world: usize,
+    metadata: Option<PathBuf>,
 }
 
 struct SaveWorld {
@@ -33,6 +37,7 @@ impl IndexedSaveSlot {
         let mut worlds = Vec::new();
         let mut companions = Vec::new();
         let mut marker = None;
+        let mut metadata = None;
         for entry in fs::read_dir(path).context("open save directory")? {
             let entry = entry.context("list save directory")?;
             let file_type = entry.file_type().context("inspect save directory entry")?;
@@ -44,6 +49,12 @@ impl IndexedSaveSlot {
                 );
                 ensure!(marker.is_none(), "multiple active world markers");
                 marker = Some(read_world_marker(&file)?);
+                continue;
+            }
+            if entry.file_name().eq_ignore_ascii_case(SAVE_METADATA_FILE) {
+                ensure!(file_type.is_file(), "save metadata must be a regular file");
+                ensure!(metadata.is_none(), "multiple save metadata files");
+                metadata = Some(file);
                 continue;
             }
             if !file_type.is_file() {
@@ -70,11 +81,55 @@ impl IndexedSaveSlot {
             worlds,
             companions,
             active_world,
+            metadata,
         })
     }
 
     pub(crate) fn active_world(&self) -> &Package {
         &self.worlds[self.active_world].package
+    }
+
+    pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
+        let path = self.metadata.as_deref().context("save has no Meta.data")?;
+        let package = Package::open(path).context("open save metadata package")?;
+        let mut entries = package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == save_metadata::RESOURCE_TYPE);
+        let entry = entries
+            .next()
+            .context("missing active household metadata")?;
+        ensure!(
+            entries.next().is_none(),
+            "multiple active household resources"
+        );
+        // Reject oversized index records before using the DBPF reader's RefPack bound.
+        ensure!(
+            entry.file_size <= MAX_HOUSEHOLD_METADATA_BYTES
+                && entry.mem_size <= MAX_HOUSEHOLD_METADATA_BYTES,
+            "save index declares oversized active household metadata"
+        );
+        let bytes = package
+            .read(entry)
+            .context("read active household metadata")?;
+        save_metadata::parse_active_household(&bytes).context("parse active household metadata")
+    }
+
+    pub(crate) fn has_active_lot(&self, lot_id: u64) -> bool {
+        let entries = self.active_world().entries();
+        let mut descriptors = entries
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.instance == lot_id);
+        let Some(descriptor) = descriptors.next() else {
+            return false;
+        };
+        let mut locations = entries.iter().filter(|entry| {
+            entry.tgi.type_id == types::LOT_LOCATION && entry.tgi.instance == lot_id
+        });
+        let expected = lot::companion_key(descriptor.tgi, types::LOT_LOCATION);
+        descriptors.next().is_none()
+            && locations.next().is_some_and(|entry| entry.tgi == expected)
+            && locations.next().is_none()
     }
 
     pub(crate) fn entry_count(&self) -> usize {
@@ -166,6 +221,83 @@ mod tests {
             )?;
         }
         fs::write(path, writer.finish()?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reads_only_the_unique_household_resource_from_meta_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot_path = dir.path().join("Fixture.sims3");
+        fs::create_dir(&slot_path)?;
+        write_fixture(&slot_path.join("World.nhd"), 1)?;
+        assert!(IndexedSaveSlot::open(&slot_path)?
+            .active_household()
+            .is_err());
+
+        let meta_path = slot_path.join("META.DATA");
+        fs::write(&meta_path, b"not a DBPF package")?;
+        let slot = IndexedSaveSlot::open(&slot_path)?;
+        assert!(slot.active_household().is_err());
+
+        let mut payload = 3_u32.to_le_bytes().to_vec();
+        payload.extend([0; 12]);
+        payload.extend(20_u64.to_le_bytes());
+        payload.extend(40_u64.to_le_bytes());
+        payload.extend([0; 16]);
+        let key = Tgi {
+            type_id: save_metadata::RESOURCE_TYPE,
+            group: 0,
+            instance: 0,
+        };
+        let write_metadata = |resource_count: u64| -> Result<()> {
+            let mut writer = PackageWriter::new();
+            for instance in 0..resource_count {
+                writer.add(Tgi { instance, ..key }, &payload, true)?;
+            }
+            writer.add(Tgi { type_id: 1, ..key }, b"ignored", false)?;
+            fs::write(&meta_path, writer.finish()?)?;
+            Ok(())
+        };
+        write_metadata(1)?;
+        let household = slot.active_household()?;
+        assert_eq!((household.household_id, household.lot_id), (20, 40));
+        write_metadata(2)?;
+        assert!(slot.active_household().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn requires_unique_same_group_lot_description_and_location() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot_path = dir.path().join("Fixture.sims3");
+        fs::create_dir(&slot_path)?;
+        let world_path = slot_path.join("World.nhd");
+        let description = Tgi {
+            type_id: types::LDES,
+            group: 7,
+            instance: 40,
+        };
+        let location = lot::companion_key(description, types::LOT_LOCATION);
+        let write_world = |groups: &[u32]| -> Result<()> {
+            let mut writer = PackageWriter::new();
+            writer.add(description, b"fixture", false)?;
+            for &group in groups {
+                writer.add(Tgi { group, ..location }, b"fixture", false)?;
+            }
+            fs::write(&world_path, writer.finish()?)?;
+            Ok(())
+        };
+        write_world(&[7])?;
+        let slot = IndexedSaveSlot::open(&slot_path)?;
+        assert!(slot.has_active_lot(40));
+        assert!(!slot.has_active_lot(41));
+        drop(slot);
+
+        write_world(&[7, 9])?;
+        assert!(!IndexedSaveSlot::open(&slot_path)?.has_active_lot(40));
+
+        write_world(&[9])?;
+        assert!(!IndexedSaveSlot::open(&slot_path)?.has_active_lot(40));
         Ok(())
     }
 

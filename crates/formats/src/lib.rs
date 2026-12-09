@@ -26,6 +26,8 @@ pub mod rcol;
 pub mod rig;
 /// Block-encoded managed assemblies and their PE/CLI metadata.
 pub mod s3sa;
+/// Active-household identity metadata from a local save.
+pub mod save_metadata;
 
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;

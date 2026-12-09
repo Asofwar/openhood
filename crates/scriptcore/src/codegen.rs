@@ -246,6 +246,11 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::save_handles::release(_arg0)",
             ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadGame_Impl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::save_handles::load(_arg0)",
+            ),
             ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
                 Scalar("i8"),
                 &[Scalar("u32")],

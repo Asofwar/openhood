@@ -81,3 +81,41 @@ pub(crate) fn release(id: u32) -> i8 {
     saves.selected = None;
     1
 }
+
+pub(crate) fn load(id: u32) -> i8 {
+    let Ok(saves) = SAVES.lock() else {
+        return 0;
+    };
+    let Some((active, slot)) = &saves.selected else {
+        return 0;
+    };
+    if *active != id {
+        return 0;
+    }
+    let household = match slot.active_household() {
+        Ok(household) => household,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot read active-household metadata: {error:#}"
+            );
+            return 0;
+        }
+    };
+    if household.household_id == 0
+        || household.lot_id == 0
+        || !slot.has_active_lot(household.lot_id)
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "The selected save has no resolvable active household and lot references."
+        );
+        return 0;
+    }
+    let _ = writeln!(
+        io::stderr().lock(),
+        "Read the active-household ID and matched its lot. Live world and household state were not restored."
+    );
+    // An identified household does not supply live world, object, or task state.
+    0
+}

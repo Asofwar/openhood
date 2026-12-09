@@ -27,6 +27,11 @@ namespace OpenHood.Compat
             CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern uint CreateLoadSaveFileInfo([MarshalAs(UnmanagedType.LPWStr)] string slot);
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_LoadGame_Impl",
+            ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool LoadGame(uint handle);
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl",
             ExactSpelling = true)]
         [return: MarshalAs(UnmanagedType.I1)]
@@ -151,8 +156,10 @@ namespace OpenHood.Compat
 
             try
             {
+                if (LoadGame(handle))
+                    return new byte[0];
                 return Encoding.UTF8.GetBytes(
-                    "Save containers indexed. Active-family restoration is not available.");
+                    "LoadGame did not restore the active family.");
             }
             finally
             {
