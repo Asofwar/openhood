@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{fs, process::Command};
 
 #[test]
 fn game_executable_exposes_new_game_and_load_options() -> std::io::Result<()> {
@@ -34,5 +34,57 @@ fn game_exposes_the_authored_neighborhood_and_checks_edit_arguments() -> std::io
         .output()?;
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--city"));
+    Ok(())
+}
+
+#[test]
+fn script_boot_reports_configuration_failure_without_opening_the_game() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args(["--script-boot-trace", "--script-boot-output"])
+        .arg(&directory)
+        .env_remove("OPENHOOD_GAME_DIR")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("read host configuration"));
+    assert!(report.contains("set OPENHOOD_GAME_DIR"));
+    assert!(report.contains("Native calls recorded: 0."));
+    assert_eq!(fs::metadata(directory.join("native.jsonl"))?.len(), 0);
+    assert_eq!(fs::read_dir(directory)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an installed game, Mono, oh-compat and generated Rust stubs"]
+fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args(["--script-boot-trace", "--script-boot-output"])
+        .arg(&directory)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let trace = fs::read_to_string(directory.join("native.jsonl"))?;
+    let calls = trace
+        .lines()
+        .map(serde_json::from_str::<oh_scriptcore::TraceEvent>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let index = |class: &str, function: &str| {
+        calls
+            .iter()
+            .position(|event| event.class == class && event.function == function)
+            .unwrap_or_else(|| panic!("{class}.{function} was not in the boot trace"))
+    };
+    let gameflow = index(
+        "ScriptCore.CameraController",
+        "Camera_RegisterCallbackMethod",
+    );
+    let post_init = index("ScriptCore.UIManager", "UIManager_InitUIHierarchyImpl");
+    assert!(gameflow < post_init);
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("## Most frequent native calls"));
+    assert!(report.contains("## First native calls"));
     Ok(())
 }

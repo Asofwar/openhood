@@ -1,0 +1,245 @@
+//! Supervise the isolated script host and summarize its native call trace.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_scriptcore::TraceEvent;
+
+const FIRST_CALLS: usize = 200;
+const TOP_FUNCTIONS: usize = 50;
+const DIAGNOSTIC_BYTES: u64 = 8192;
+
+pub(crate) fn run(output: Option<&Path>, timeout: Duration) -> Result<()> {
+    ensure!(!timeout.is_zero(), "script boot timeout must be positive");
+    let directory = if let Some(path) = output {
+        fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
+        path.to_path_buf()
+    } else {
+        tempfile::Builder::new()
+            .prefix("openhood-script-boot-")
+            .tempdir()?
+            .keep()
+    };
+    let trace_path = directory.join("native.jsonl");
+    let trace = File::create_new(&trace_path)
+        .with_context(|| format!("create {}", trace_path.display()))?;
+
+    let scratch = tempfile::Builder::new()
+        .prefix("openhood-script-boot-scratch-")
+        .tempdir()?;
+    let mut stdout = tempfile::tempfile_in(scratch.path())?;
+    let mut stderr = tempfile::tempfile_in(scratch.path())?;
+    let mut command = Command::new(env::current_exe().context("locate OpenHood executable")?);
+    command
+        .arg("--script-boot-child")
+        .env("OPENHOOD_NATIVE_TRACE", &trace_path)
+        .env("OPENHOOD_BOOT_SCRATCH", scratch.path())
+        .env_remove("OPENHOOD_NATIVE_TRACE_CLASS")
+        .env_remove("OPENHOOD_NATIVE_TRACE_FUNCTION")
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().context("start script boot child")?;
+    let stopped = wait_for_child(&mut child, timeout);
+    if stopped.is_err() && child.kill().is_ok() {
+        let _ = child.wait();
+    }
+    let stop = stopped?;
+
+    let stage = last_stage(&mut stdout)?;
+    let diagnostic = diagnostic_tail(&mut stderr)?;
+    let report_path = directory.join("report.md");
+    let mut report = tempfile::NamedTempFile::new_in(&directory)?;
+    let outcome = match stop {
+        Stop::Exited(status) if status.success() => "Child completed".to_owned(),
+        Stop::Exited(status) => format!("Child failed with {status}"),
+        Stop::TimedOut => format!("Child timed out after {:.3} seconds", timeout.as_secs_f64()),
+    };
+    writeln!(report, "# Script boot trace\n\n{outcome}.")?;
+    if let Some(stage) = &stage {
+        writeln!(report, "\nLast stage\n\n    {}", stage.escape_debug())?;
+    }
+    if !diagnostic.is_empty() {
+        writeln!(report, "\nChild diagnostics\n")?;
+        for line in diagnostic.lines() {
+            writeln!(report, "    {}", line.escape_debug())?;
+        }
+    }
+    // Reopen for reading so the writer and reader never share a file cursor.
+    drop(trace);
+    let summary = summarize(
+        BufReader::new(File::open(&trace_path)?),
+        &mut report,
+        matches!(stop, Stop::TimedOut),
+    )
+    .with_context(|| format!("summarize {}", trace_path.display()));
+    if let Err(error) = &summary {
+        writeln!(report, "\nTrace summary failed\n\n    {error:#}")?;
+    }
+    report
+        .persist_noclobber(&report_path)
+        .with_context(|| format!("publish {}", report_path.display()))?;
+    println!("{outcome}.");
+    println!("Report: {}", report_path.display());
+    println!("Native trace: {}", trace_path.display());
+    summary
+}
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Exited(ExitStatus),
+    TimedOut,
+}
+
+fn wait_for_child(child: &mut Child, timeout: Duration) -> Result<Stop> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().context("poll script boot child")? {
+            return Ok(Stop::Exited(status));
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            if let Err(error) = child.kill() {
+                if let Some(status) = child.try_wait().context("poll script boot child")? {
+                    return Ok(Stop::Exited(status));
+                }
+                return Err(error).context("stop timed out script boot child");
+            }
+            child.wait().context("reap script boot child")?;
+            return Ok(Stop::TimedOut);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+fn last_stage(file: &mut File) -> Result<Option<String>> {
+    file.rewind()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut stage = None;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if line.ends_with(b"\n") {
+            if let Some(name) = line.strip_prefix(b"BOOT_STAGE\t") {
+                stage = Some(String::from_utf8_lossy(name).trim_end().to_owned());
+            }
+        }
+        line.clear();
+    }
+    Ok(stage)
+}
+
+fn diagnostic_tail(file: &mut File) -> Result<String> {
+    let start = file.metadata()?.len().saturating_sub(DIAGNOSTIC_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(DIAGNOSTIC_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+fn summarize(
+    mut trace: impl BufRead,
+    mut output: impl Write,
+    allow_truncated_tail: bool,
+) -> Result<()> {
+    let mut initial = Vec::new();
+    let mut frequencies = BTreeMap::new();
+    let mut line = Vec::new();
+    let mut count = 0_u64;
+    let mut truncated = false;
+    while trace.read_until(b'\n', &mut line)? != 0 {
+        if !line.ends_with(b"\n") && allow_truncated_tail {
+            truncated = true;
+            break;
+        }
+        let event: TraceEvent = serde_json::from_slice(&line)
+            .with_context(|| format!("invalid JSONL event at line {}", count + 1))?;
+        *frequencies
+            .entry((event.class.clone(), event.function.clone()))
+            .or_insert(0_u64) += 1;
+        if initial.len() < FIRST_CALLS {
+            initial.push(event);
+        }
+        count += 1;
+        line.clear();
+    }
+    let mut frequencies: Vec<_> = frequencies.into_iter().collect();
+    frequencies.sort_unstable_by(|(left, left_count), (right, right_count)| {
+        right_count.cmp(left_count).then_with(|| left.cmp(right))
+    });
+
+    writeln!(output, "\nNative calls recorded: {count}.")?;
+    if truncated {
+        writeln!(
+            output,
+            "\nSkipped an incomplete final trace line after timeout."
+        )?;
+    }
+    let top = frequencies.len().min(TOP_FUNCTIONS);
+    writeln!(output, "\n## Most frequent native calls ({top})\n")?;
+    writeln!(output, "    Count\tClass\tFunction")?;
+    for ((class, function), count) in frequencies.into_iter().take(top) {
+        writeln!(
+            output,
+            "    {count}\t{}\t{}",
+            class.escape_debug(),
+            function.escape_debug()
+        )?;
+    }
+    writeln!(output, "\n## First native calls ({})\n", initial.len())?;
+    writeln!(
+        output,
+        "    #\tElapsed ns\tThread\tClass\tFunction\tArguments"
+    )?;
+    for (index, event) in initial.into_iter().enumerate() {
+        writeln!(
+            output,
+            "    {}\t{}\t{}\t{}\t{}\t{}",
+            index + 1,
+            event.elapsed_ns,
+            event.thread.escape_debug(),
+            event.class.escape_debug(),
+            event.function.escape_debug(),
+            serde_json::to_string(&event.arguments)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize;
+
+    #[test]
+    fn handles_only_truncated_timeout_tail_and_keeps_file_order() -> anyhow::Result<()> {
+        let first =
+            br#"{"elapsed_ns":1,"thread":"T","class":"Z","function":"Start","arguments":[]}"#;
+        let second =
+            br#"{"elapsed_ns":2,"thread":"T","class":"A","function":"Read","arguments":[]}"#;
+        let data = [first.as_slice(), second.as_slice(), b"{"].join(&b'\n');
+        let mut output = Vec::new();
+        summarize(data.as_slice(), &mut output, true)?;
+        let report = String::from_utf8(output)?;
+        assert!(report.contains("Native calls recorded: 2."));
+        assert!(report.contains("Skipped an incomplete final trace line"));
+        assert!(report.contains("    1\tA\tRead\n    1\tZ\tStart"));
+        assert!(report.contains("    1\t1\tT\tZ\tStart\t[]\n    2\t2\tT\tA\tRead"));
+        assert!(summarize(data.as_slice(), Vec::new(), false).is_err());
+        assert!(summarize(b"{\n".as_slice(), Vec::new(), true).is_err());
+        Ok(())
+    }
+}

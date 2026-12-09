@@ -13,11 +13,16 @@ clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = "0.30"
 oh-anim = { path = "../../crates/anim" }
+oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }
+oh-scriptcore = { path = "../../crates/scriptcore" }
+oh-scripthost = { path = "../../crates/scripthost" }
 oh-sim = { path = "../../crates/sim" }
 oh-ui = { path = "../../crates/ui" }
 oh-vfs = { path = "../../crates/vfs" }
 oh-world = { path = "../../crates/world" }
+serde_json = "1"
+tempfile = "3"
 
 [lints]
 workspace = true
