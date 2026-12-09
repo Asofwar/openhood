@@ -1,6 +1,6 @@
 mod support;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, GpuMesh, Instance, InstanceBatch, InstanceBuffer,
@@ -118,6 +118,91 @@ fn sky_gradient_matches_view_rays_without_gamma_transfer() -> anyhow::Result<()>
     assert_eq!(render(&camera()?)?, default_pixels);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("sky gradient GPU validation: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn sky_gradient_uses_the_world_dome_triangle_directions() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let origin = Vec3::new(820., 64., -310.);
+    let yaw = 0.63;
+    let world_to_lot = Quat::from_rotation_y(-yaw);
+    let eye = Vec3::new(1500., -60., 1000.);
+    let sun = Vec3::new(0.8, 0.2, 0.45).normalize();
+    // Keep altitude and sun heading in separate channels.
+    let colors = [[0., 0., 0.3], [0., 1., 0.3], [1., 0., 0.3], [1., 1., 0.3]];
+    let gradient = SkyGradient::new(colors, (world_to_lot * sun).to_array())?
+        .with_world_dome(origin.to_array(), yaw)?;
+    let light = SceneLight {
+        shadows: false,
+        ..Default::default()
+    };
+    let to_local = |world: Vec3| (world_to_lot * (world - origin)).to_array();
+    let expected_color = |direction: Vec3| {
+        let altitude = (3. * direction.y).clamp(0., 1.);
+        let heading = (0.5 + 0.5 * direction.dot(sun)).clamp(0., 1.);
+        [altitude, heading, 0.3, 1.].map(|value| (value * 255.).round() as u8)
+    };
+    let dome_vertex = |u: f32, v: f32| Vec3::new(-u, v, 1.).normalize();
+
+    // Both view-center rays hit the same +Z cell at points on opposite sides
+    // of its diagonal. Interpolate the three authored directions in each triangle.
+    for [u, v] in [[0.77, 0.22], [0.73, 0.29]] {
+        let hit = 2400. * Vec3::new(-u, v, 1.);
+        let x = (u - 0.5) * 2.;
+        let y = v * 2.;
+        let diagonal = x + y - 1.;
+        let direction = if diagonal < 0. {
+            dome_vertex(0.5, 0.) * -diagonal + dome_vertex(1., 0.) * x + dome_vertex(0.5, 0.5) * y
+        } else {
+            dome_vertex(1., 0.5) * diagonal
+                + dome_vertex(1., 0.) * (1. - y)
+                + dome_vertex(0.5, 0.5) * (1. - x)
+        }
+        .normalize();
+        let expected = expected_color(direction);
+        let undiscretized = expected_color(hit.normalize());
+        let camera_ray = expected_color((hit - eye).normalize());
+        assert!(expected[0].abs_diff(undiscretized[0]) > 5);
+        assert!(expected[0].abs_diff(camera_ray[0]) > 5);
+
+        let camera = CameraView::look_at(to_local(eye), to_local(hit), 1., [0.25, 6000.])?
+            .with_sky_gradient(gradient);
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &camera,
+            &SceneBatches::default(),
+            light,
+        )?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        let actual = pixels[16 * 33 + 16];
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "sky at world face coordinate ({u}, {v}): expected {expected:?}, got {actual:?}"
+        );
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("world dome sky GPU validation: {error}");
     }
     Ok(())
 }

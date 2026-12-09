@@ -224,9 +224,9 @@ fn exterior_probe_reflects_the_configured_sky_by_cube_face() -> anyhow::Result<(
     capture(&mut probe)?;
     let fallback = reflect(&probe, &zenith_mirror)?;
     assert_eq!(fallback, [32, 32, 32, 255]);
-    let gradient = SkyGradient::new([[0.6, 0.25, 0.1]; 4], [0., 1., 0.])?.with_minimum_y(0.)?;
+    let gradient = SkyGradient::new([[0.6, 0.25, 0.1]; 4], [0., 1., 0.])?;
     probe.configure_capture_sky(
-        gradient,
+        gradient.with_minimum_y(0.)?,
         PreparedCube {
             faces: std::array::from_fn(|face| {
                 vec![PreparedTexture {
@@ -242,12 +242,58 @@ fn exterior_probe_reflects_the_configured_sky_by_cube_face() -> anyhow::Result<(
     let zenith = reflect(&probe, &zenith_mirror)?;
     let horizon = reflect(&probe, &horizon_mirror)?;
     assert_eq!(reflect(&probe, &nadir_mirror)?, [32, 32, 32, 255]);
+
+    probe.configure_capture_sky(
+        gradient.with_world_dome([0., 1000., 0.], 0.)?,
+        PreparedCube {
+            faces: std::array::from_fn(|_| {
+                vec![PreparedTexture {
+                    size: [1, 1],
+                    row_pitch: 4,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![255, 0, 0, 255],
+                }]
+            }),
+        },
+    );
+    capture(&mut probe)?;
+    // The horizontal local ray intersects the dome high above the world horizon.
+    let elevated_horizon = reflect(&probe, &horizon_mirror)?;
+
+    // Use a nonintegral footprint and alternating mip colors to reveal mip blending.
+    let mut mip_probe = SceneProbe::new(&device, &preview, 52)?;
+    mip_probe.configure_capture_sky(
+        gradient,
+        PreparedCube {
+            faces: std::array::from_fn(|_| {
+                (0..8)
+                    .map(|level| {
+                        let side = 128u32 >> level;
+                        PreparedTexture {
+                            size: [side, side],
+                            row_pitch: 4 * side,
+                            layout: PixelLayout::Rgba8,
+                            data: [if level % 2 == 0 { 255 } else { 0 }, 0, 0, 255]
+                                .repeat((side * side) as usize),
+                        }
+                    })
+                    .collect()
+            }),
+        },
+    );
+    capture(&mut mip_probe)?;
+    let nearest_mip = reflect(&mip_probe, &zenith_mirror)?;
     if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
     }
     // Zenith includes the +Y cube mask after sRGB decoding. At the horizon, the
     // mask contribution goes to zero, even on a face with a different texel.
-    for (sample, expected) in [(zenith, [190, 79, 32, 255]), (horizon, [122, 51, 20, 255])] {
+    for (sample, expected) in [
+        (zenith, [190, 79, 32, 255]),
+        (horizon, [122, 51, 20, 255]),
+        (elevated_horizon, [255, 128, 51, 255]),
+        (nearest_mip, [255, 128, 51, 255]),
+    ] {
         assert!(
             sample
                 .into_iter()

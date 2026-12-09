@@ -90,7 +90,7 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub heading: f32,
-    pub origin_y: f32,
+    pub origin: [f32; 3],
     pub rooms: Option<rooms::RoomMembership>,
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
@@ -261,7 +261,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         issues,
         catalog: CatalogParts {
             heading: descriptor.heading,
-            origin_y: descriptor.origin[1],
+            origin: descriptor.origin,
             rooms,
             roof,
             attachments,

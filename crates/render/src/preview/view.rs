@@ -126,6 +126,7 @@ pub struct SkyGradient {
     colors: [[f32; 3]; 4],
     toward_sun: [f32; 3],
     minimum_y: Option<f32>,
+    world_dome: Option<([f32; 3], f32)>,
 }
 
 impl SkyGradient {
@@ -146,6 +147,7 @@ impl SkyGradient {
             colors,
             toward_sun,
             minimum_y: None,
+            world_dome: None,
         })
     }
 
@@ -168,6 +170,21 @@ impl SkyGradient {
 
     pub(super) fn minimum_y(self) -> Option<f32> {
         self.minimum_y
+    }
+
+    /// Draws the world-centered sky cube in the given lot coordinate frame.
+    pub fn with_world_dome(mut self, origin: [f32; 3], heading: f32) -> Result<Self> {
+        ensure!(
+            origin.into_iter().all(f32::is_finite) && heading.is_finite(),
+            "invalid sky dome coordinate frame"
+        );
+        self.world_dome = Some((origin, heading));
+        Ok(self)
+    }
+
+    /// Returns the lot's world origin and lot-to-world yaw for the sky cube.
+    pub fn world_dome(self) -> Option<([f32; 3], f32)> {
+        self.world_dome
     }
 }
 

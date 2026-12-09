@@ -406,9 +406,10 @@ impl SceneRenderer {
         };
         for (index, (face, view)) in probe.faces.iter().zip(views).enumerate() {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
-            if let Some((pass, gradient)) = sky {
-                pass.write_face(queue, index, &view, gradient, probe_yaw);
-            }
+            let sky_face = sky.map(|(sky, gradient)| {
+                let vertex_count = sky.write_face(queue, index, &view, gradient, probe_yaw);
+                (sky, vertex_count)
+            });
             let mut pass = color_pass(
                 &mut encoder,
                 &face.color,
@@ -417,8 +418,8 @@ impl SceneRenderer {
                 clear,
                 None,
             );
-            if let Some((sky, _)) = sky {
-                sky.draw_face(&mut pass, index);
+            if let Some((sky, vertex_count)) = sky_face {
+                sky.draw_face(&mut pass, index, vertex_count);
             }
             pass.set_bind_group(0, &face.camera, &[]);
             pass.set_bind_group(2, &self.resources.lighting, &[]);

@@ -258,6 +258,7 @@ pub struct OpenLot {
     pub start: LotCamera,
     pub is_demo: bool,
     world_source: Option<PathBuf>,
+    world_origin: Option<[f32; 3]>,
     terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
@@ -403,7 +404,7 @@ fn prepare_open_lot(
     let mut atlas_gable = None;
     let mut roof_atlas = None;
     let mut world_heading = None;
-    let mut world_origin_y = None;
+    let mut world_origin = None;
     let mut world_color = None;
     let mut world_ground = None;
     let mut object_appearance = installed::ObjectAppearance::default();
@@ -426,7 +427,7 @@ fn prepare_open_lot(
         });
     if let Some(parts) = installed_parts {
         world_heading = Some(parts.heading);
-        world_origin_y = Some(parts.origin_y);
+        world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
         if let Some(ground) = parts.world_ground {
@@ -531,6 +532,7 @@ fn prepare_open_lot(
             &vec![Some(0); terrain.mesh.parts.len()],
         )
     };
+    let world_origin_y = world_origin.map(|origin| origin[1]);
     let terrain_elevation = world_origin_y.and_then(|origin_y| {
         terrain
             .mesh
@@ -864,6 +866,7 @@ fn prepare_open_lot(
         });
     Ok(OpenLot {
         world_source: None,
+        world_origin,
         terrain_elevation,
         title,
         levels,
@@ -1015,11 +1018,12 @@ impl OpenLot {
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
         let sky = (|| -> Result<SkyGradient> {
             let (colors, toward_sun) = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
-            let sky = SkyGradient::new(colors, toward_sun)?;
-            let Some(elevation) = &self.terrain_elevation else {
-                return Ok(sky);
-            };
-            sky.with_minimum_y(installed::sea_level(&package)? - elevation.origin_y - 0.5)
+            let origin = self
+                .world_origin
+                .context("world-space lot origin is unavailable")?;
+            SkyGradient::new(colors, toward_sun)?
+                .with_world_dome(origin, self.probe_yaw)?
+                .with_minimum_y(installed::sea_level(&package)? - origin[1] - 0.5)
         })();
         self.start.clear_noon_sky = match sky {
             Ok(sky) => Some(sky),

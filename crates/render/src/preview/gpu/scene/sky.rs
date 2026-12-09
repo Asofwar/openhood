@@ -7,6 +7,8 @@ use super::{resources::uniform, CameraView, COLOR, DEPTH};
 use crate::preview::{PreparedCube, SkyGradient};
 
 const CUBE_FACES: usize = 6;
+// Four by four cells per face, two triangles per cell.
+const STOCK_DOME_VERTICES: u32 = CUBE_FACES as u32 * 4 * 4 * 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -15,11 +17,18 @@ struct SkyParameters {
     toward_sun: [f32; 4],
     colors: [[f32; 4]; 4],
     yaw_and_clip: [f32; 4],
+    view_projection: [[f32; 4]; 4],
+    dome_origin: [f32; 4],
 }
 
 impl SkyParameters {
     fn new(camera: &CameraView, gradient: SkyGradient, probe_yaw: f32) -> Self {
-        let (sin, cos) = probe_yaw.sin_cos();
+        let (dome_origin, yaw) = gradient
+            .world_dome()
+            .map_or(([0.; 4], probe_yaw), |(origin, yaw)| {
+                (Vec3::from_array(origin).extend(1.).to_array(), yaw)
+            });
+        let (sin, cos) = yaw.sin_cos();
         let clip = gradient.minimum_y().filter(|_| camera.depths[1] <= 4_000.);
         Self {
             inverse_view_projection: Mat4::from_cols_array_2d(&camera.matrix)
@@ -35,6 +44,16 @@ impl SkyParameters {
                 clip.unwrap_or(0.),
                 u8::from(clip.is_some()) as f32,
             ],
+            view_projection: camera.matrix,
+            dome_origin,
+        }
+    }
+
+    fn vertex_count(&self) -> u32 {
+        if self.dome_origin[3] != 0. {
+            STOCK_DOME_VERTICES
+        } else {
+            3
         }
     }
 
@@ -72,15 +91,16 @@ impl SkyPass {
         }
     }
 
-    pub fn write(&self, queue: &Queue, camera: &CameraView, gradient: SkyGradient) {
+    pub fn write(&self, queue: &Queue, camera: &CameraView, gradient: SkyGradient) -> u32 {
         let params = SkyParameters::new(camera, gradient, 0.);
         queue.write_buffer(&self.parameters, 0, bytemuck::bytes_of(&params));
+        params.vertex_count()
     }
 
-    pub fn draw(&self, pass: &mut RenderPass<'_>) {
+    pub fn draw(&self, pass: &mut RenderPass<'_>, vertex_count: u32) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..vertex_count, 0..1);
     }
 }
 
@@ -99,10 +119,9 @@ impl SkyReflectionPass {
             label: Some("Reflection sky sampler"),
             address_mode_u: AddressMode::ClampToEdge,
             address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let pipeline = sky_pipeline(device, "reflect_sky_color");
@@ -140,15 +159,16 @@ impl SkyReflectionPass {
         camera: &CameraView,
         gradient: SkyGradient,
         probe_yaw: f32,
-    ) {
+    ) -> u32 {
         let params = SkyParameters::new(camera, gradient, probe_yaw);
         queue.write_buffer(&self.faces[index].0, 0, bytemuck::bytes_of(&params));
+        params.vertex_count()
     }
 
-    pub fn draw_face(&self, pass: &mut RenderPass<'_>, index: usize) {
+    pub fn draw_face(&self, pass: &mut RenderPass<'_>, index: usize, vertex_count: u32) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.faces[index].1, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..vertex_count, 0..1);
     }
 }
 

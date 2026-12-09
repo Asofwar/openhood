@@ -401,8 +401,8 @@ impl SceneRenderer {
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
         let sky = camera.sky_gradient().map(|gradient| {
             let sky = self.resources.sky(device);
-            sky.write(queue, camera, gradient);
-            sky
+            let vertex_count = sky.write(queue, camera, gradient);
+            (sky, vertex_count)
         });
         {
             let mut pass = color_pass(
@@ -420,8 +420,8 @@ impl SceneRenderer {
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
             );
-            if let Some(sky) = sky {
-                sky.draw(&mut pass);
+            if let Some((sky, vertex_count)) = sky {
+                sky.draw(&mut pass, vertex_count);
             }
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, lighting.as_ref(), &[]);
