@@ -10,7 +10,11 @@ static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
 static TRACE_ERROR: OnceLock<()> = OnceLock::new();
 const MAX_TRACE_STRING: usize = 4096;
 
-pub(super) fn record_native_call(class: &str, function: &str, arguments: Vec<Value>) {
+pub(super) fn record_native_call(
+    class: &str,
+    function: &str,
+    arguments: impl FnOnce() -> Vec<Value>,
+) {
     let output = TRACE.get_or_init(|| {
         let path = std::env::var_os("OPENHOOD_NATIVE_TRACE")?;
         match OpenOptions::new().append(true).create(true).open(path) {
@@ -28,7 +32,7 @@ pub(super) fn record_native_call(class: &str, function: &str, arguments: Vec<Val
         }
     });
     if let Some(writer) = output {
-        if let Err(error) = writer.append(class, function, arguments) {
+        if let Err(error) = writer.append_lazy(class, function, arguments) {
             report_error(error);
         }
     }

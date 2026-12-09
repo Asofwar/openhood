@@ -36,8 +36,7 @@ pub(crate) fn run(
             .keep()
     };
     let trace_path = directory.join("native.jsonl");
-    let trace = File::create_new(&trace_path)
-        .with_context(|| format!("create {}", trace_path.display()))?;
+    let trace_enabled = !profile && !mono_profile;
 
     let scratch = tempfile::Builder::new()
         .prefix("openhood-script-boot-scratch-")
@@ -47,13 +46,19 @@ pub(crate) fn run(
     let mut command = Command::new(env::current_exe().context("locate OpenHood executable")?);
     command
         .arg("--script-boot-child")
-        .env("OPENHOOD_NATIVE_TRACE", &trace_path)
         .env("OPENHOOD_BOOT_SCRATCH", scratch.path())
         .env_remove("OPENHOOD_NATIVE_TRACE_CLASS")
         .env_remove("OPENHOOD_NATIVE_TRACE_FUNCTION")
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    if trace_enabled {
+        File::create_new(&trace_path)
+            .with_context(|| format!("create {}", trace_path.display()))?;
+        command.env("OPENHOOD_NATIVE_TRACE", &trace_path);
+    } else {
+        command.env_remove("OPENHOOD_NATIVE_TRACE");
+    }
     if let Some(world) = world {
         command.env("OPENHOOD_BOOT_WORLD", world);
     } else {
@@ -102,14 +107,17 @@ pub(crate) fn run(
             writeln!(report, "    {}", line.escape_debug())?;
         }
     }
-    // Reopen for reading so the writer and reader never share a file cursor.
-    drop(trace);
-    let summary = summarize(
-        BufReader::new(File::open(&trace_path)?),
-        &mut report,
-        matches!(stop, Stop::TimedOut),
-    )
-    .with_context(|| format!("summarize {}", trace_path.display()));
+    let summary = if trace_enabled {
+        summarize(
+            BufReader::new(File::open(&trace_path)?),
+            &mut report,
+            matches!(stop, Stop::TimedOut),
+        )
+        .with_context(|| format!("summarize {}", trace_path.display()))
+    } else {
+        writeln!(report, "\nNative argument tracing disabled for profiling.")?;
+        Ok(())
+    };
     if let Err(error) = &summary {
         writeln!(report, "\nTrace summary failed\n\n    {error:#}")?;
     }
@@ -118,7 +126,9 @@ pub(crate) fn run(
         .with_context(|| format!("publish {}", report_path.display()))?;
     println!("{outcome}.");
     println!("Report: {}", report_path.display());
-    println!("Native trace: {}", trace_path.display());
+    if trace_enabled {
+        println!("Native trace: {}", trace_path.display());
+    }
     summary?;
     if mono_profile {
         ensure!(

@@ -72,6 +72,8 @@ fn requested_mono_profile_fails_when_the_child_writes_no_snapshot() -> anyhow::R
     assert!(!output.status.success());
     let report = fs::read_to_string(directory.join("report.md"))?;
     assert!(report.contains("set OPENHOOD_GAME_DIR"));
+    assert!(report.contains("Native argument tracing disabled for profiling."));
+    assert!(!directory.join("native.jsonl").exists());
     assert!(!directory.join("mono-profile.json").exists());
     Ok(())
 }
@@ -170,6 +172,7 @@ fn installed_boot_indexes_the_world_requested_by_original_scripts() -> anyhow::R
 fn installed_boot_exports_mono_profile() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("boot");
+    let inherited_trace = temp.path().join("inherited-native.jsonl");
     let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
         .args([
             "--script-boot-trace",
@@ -179,11 +182,14 @@ fn installed_boot_exports_mono_profile() -> anyhow::Result<()> {
             "--script-boot-output",
         ])
         .arg(&directory)
+        .env("OPENHOOD_NATIVE_TRACE", &inherited_trace)
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let report = fs::read_to_string(directory.join("report.md"))?;
     assert!(report.contains("Child completed."));
     assert!(report.contains("Indexed installed world Sunset Valley.world"));
+    assert!(!directory.join("native.jsonl").exists());
+    assert!(!inherited_trace.exists());
 
     let snapshot: serde_json::Value =
         serde_json::from_reader(fs::File::open(directory.join("mono-profile.json"))?)?;

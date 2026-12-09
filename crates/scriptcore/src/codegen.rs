@@ -532,17 +532,22 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
     )
     .unwrap();
     if import.trace {
-        let args = import
-            .arguments
-            .iter()
-            .zip(&import.row.arguments)
-            .enumerate()
-            .map(|(index, (kind, argument))| kind.trace_expression(index, &argument.name))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let arguments = if import.arguments.is_empty() {
+            "Vec::new".to_owned()
+        } else {
+            let args = import
+                .arguments
+                .iter()
+                .zip(&import.row.arguments)
+                .enumerate()
+                .map(|(index, (kind, argument))| kind.trace_expression(index, &argument.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("|| vec![{args}]")
+        };
         writeln!(
             output,
-            "    crate::record_native_call({:?}, {:?}, vec![{args}]);",
+            "    crate::record_native_call({:?}, {:?}, {arguments});",
             import.row.class, import.row.entry_point
         )
         .unwrap();
@@ -767,6 +772,7 @@ mod tests {
                 .count(),
             3
         );
+        assert_eq!(forward.rust_source.matches(", || vec![").count(), 3);
     }
 
     #[test]

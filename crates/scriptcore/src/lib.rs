@@ -103,9 +103,19 @@ impl<W: Write> TraceWriter<W> {
 
     /// Writes one complete JSON line. Returns whether the call passed the filters.
     pub fn append(&self, class: &str, function: &str, arguments: Vec<Value>) -> io::Result<bool> {
+        self.append_lazy(class, function, || arguments)
+    }
+
+    fn append_lazy(
+        &self,
+        class: &str,
+        function: &str,
+        arguments: impl FnOnce() -> Vec<Value>,
+    ) -> io::Result<bool> {
         if !self.matches(class, function) {
             return Ok(false);
         }
+        let arguments = arguments();
 
         // Sample time under the write lock so the file and timestamps share an order.
         let mut output = self
@@ -156,6 +166,7 @@ mod tests {
             let trace = TraceWriter::new(&mut output, filter);
             assert!(!trace.append("Objects", "World_Load", Vec::new())?);
             assert!(!trace.append("World", "World_Ready", Vec::new())?);
+            assert!(!trace.append_lazy("Other", "World_Load", || panic!("filtered arguments"))?);
             assert!(trace.append("World", "World_Load", arguments.clone())?);
         }
 
