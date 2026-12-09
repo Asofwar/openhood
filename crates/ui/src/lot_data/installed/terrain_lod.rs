@@ -13,12 +13,13 @@ pub(in crate::lot_data) enum DrawDistance {
     High,
 }
 
-/// Installed rendering options used by world terrain, shadows and mirrors.
+/// Installed rendering options used by the lot viewer.
 #[derive(Clone, Copy, Default)]
 pub(in crate::lot_data) struct TerrainLod {
     advanced_rendering_off: bool,
     boost: bool,
-    small_shadow_map: bool,
+    high_lighting_quality: Option<bool>,
+    bloom_enabled: bool,
     draw_distance: Option<DrawDistance>,
 }
 
@@ -86,8 +87,14 @@ impl TerrainLod {
             }
         } else if key.eq_ignore_ascii_case("LightingQuality") {
             match value {
-                "1" | "2" => self.small_shadow_map = true,
-                "3" => self.small_shadow_map = false,
+                "1" | "2" => self.high_lighting_quality = Some(false),
+                "3" => self.high_lighting_quality = Some(true),
+                _ => {}
+            }
+        } else if key.eq_ignore_ascii_case("VisualEffects") {
+            match value {
+                "1" => self.bloom_enabled = false,
+                "2" | "3" => self.bloom_enabled = true,
                 _ => {}
             }
         } else if key.eq_ignore_ascii_case("DrawDistance") {
@@ -107,11 +114,18 @@ impl TerrainLod {
 
     /// Returns the native shadow-map side length for the installed lighting quality.
     pub(in crate::lot_data) fn shadow_map_resolution(self) -> u32 {
-        if self.small_shadow_map {
+        if self.high_lighting_quality == Some(false) {
             1024
         } else {
             2048
         }
+    }
+
+    /// Returns the requested Bloom resolution when the profile enables post-processing.
+    /// The device defaults already incorporate the card and GPU memory rating.
+    pub(in crate::lot_data) fn bloom_high_resolution(self) -> Option<bool> {
+        (self.bloom_enabled && !self.advanced_rendering_off)
+            .then_some(self.high_lighting_quality == Some(true))
     }
 
     /// Disabling Advanced Rendering forces the installed minimum shader tier.
@@ -209,6 +223,38 @@ mod tests {
             assert_eq!(settings.shadow_map_resolution(), expected);
         }
         assert_eq!(TerrainLod::default().shadow_map_resolution(), 2048);
+    }
+
+    #[test]
+    fn resolves_bloom_from_visual_effects_and_lighting_quality() {
+        let device = "=== Default Options ===\nVisualEffects 3\nLightingQuality 2";
+        for (options, expected) in [
+            ("", Some(false)),
+            (
+                "\u{feff}[OPTIONS]\nvisualeffects = 2\nLightingQuality = 3 ; saved",
+                Some(true),
+            ),
+            (
+                "VisualEffects=3\nLightingQuality=3\nLightingQuality=4",
+                Some(true),
+            ),
+            (
+                "VisualEffects=invalid\nLightingQuality=invalid",
+                Some(false),
+            ),
+            ("VisualEffects=1\nLightingQuality=3", None),
+            ("AdvancedRendering=0", None),
+        ] {
+            assert_eq!(
+                TerrainLod::from_settings(options, device).bloom_high_resolution(),
+                expected,
+            );
+        }
+        assert_eq!(TerrainLod::default().bloom_high_resolution(), None);
+        assert_eq!(
+            TerrainLod::from_settings("VisualEffects=3", "").bloom_high_resolution(),
+            Some(false),
+        );
     }
 
     #[test]

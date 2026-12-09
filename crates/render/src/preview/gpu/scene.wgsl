@@ -74,11 +74,12 @@ fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
     return min(mix(dynamic_visibility, 1.0, blend), 1.0 + blend * baked_delta);
 }
 
-fn encode_scene_lighting(color: vec3<f32>) -> vec4<f32> {
+fn encode_scene_lighting(color: vec3<f32>, bloom_alpha: f32) -> vec4<f32> {
+    let alpha = select(1.0, bloom_alpha, sunlight.raw_color.y != 0.0);
     if sunlight.raw_color.x != 0.0 {
-        return vec4(color, 1.0);
+        return vec4(color, alpha);
     }
-    return encode_lighting(color);
+    return vec4(encode_lighting(color).rgb, alpha);
 }
 
 fn shade_scene_material(
@@ -87,7 +88,7 @@ fn shade_scene_material(
     let lit = shade_material_linear(
         input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
     );
-    return encode_scene_lighting(lit);
+    return encode_scene_lighting(lit, 0.0);
 }
 
 @fragment
@@ -118,20 +119,20 @@ fn terrain_water_depth(world_y: f32) -> f32 {
     return (water.x - world_y) * water.y;
 }
 
-fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32) -> vec4<f32> {
+fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32, bloom_alpha: f32) -> vec4<f32> {
     let horizon = sunlight.terrain_fog_color.rgb;
     if water_depth > 0.0 {
         if sunlight.terrain_water_parameters.w < 0.0 {
-            return encode_scene_lighting(lit);
+            return encode_scene_lighting(lit, bloom_alpha);
         }
         let tint = mix(horizon, sunlight.terrain_water_color.rgb, clamp(water_depth, 0.0, 1.0));
         let murk = clamp(water_depth * sunlight.terrain_water_parameters.z, 0.0, 1.0);
-        return encode_scene_lighting(mix(lit, tint, mix(weight, 1.0, murk)));
+        return encode_scene_lighting(mix(lit, tint, mix(weight, 1.0, murk)), bloom_alpha);
     }
     if weight > 0.0 {
-        return encode_scene_lighting(mix(lit, horizon, weight));
+        return encode_scene_lighting(mix(lit, horizon, weight), bloom_alpha);
     }
-    return encode_scene_lighting(lit);
+    return encode_scene_lighting(lit, bloom_alpha);
 }
 
 @vertex
@@ -151,7 +152,7 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
         input, sample_diffuse(input), front, sunlight.toward_light.xyz,
         light_visibility(input.world), 1.0, vec3(0.0),
     );
-    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth);
+    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth, 1.0);
 }
 
 @group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
@@ -203,6 +204,7 @@ struct WorldPaintSample {
     visibility_subtraction: f32,
     // Lighting multiplier for the mapped world color, with an enable flag in W.
     mapped_lighting: vec4<f32>,
+    far_world: bool,
 }
 
 fn far_terrain_normal(sampled: vec4<f32>) -> vec3<f32> {
@@ -280,7 +282,7 @@ fn sample_world_paint(
                     let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
                     mapped_lighting = vec4(lighting, 1.0);
                 }
-                return WorldPaintSample(color, visibility_subtraction, mapped_lighting);
+                return WorldPaintSample(color, visibility_subtraction, mapped_lighting, true);
             }
             var color = vec3<f32>(0.0);
             for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
@@ -298,16 +300,17 @@ fn sample_world_paint(
                     color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
                 }
             }
-            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0));
+            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0), false);
         }
     }
-    return WorldPaintSample(base, 0.0, vec4(0.0));
+    return WorldPaintSample(base, 0.0, vec4(0.0), false);
 }
 
 struct TerrainPaintSample {
     color: vec4<f32>,
     direct_subtraction: vec3<f32>,
     mapped_light: vec3<f32>,
+    far_world: bool,
 }
 
 fn sample_terrain_paint(
@@ -341,9 +344,9 @@ fn sample_terrain_paint(
         // Light the mapped world contribution separately from the local paint.
         let painted_color = vec4(color.rgb - visible_world, color.a);
         let mapped_light = visible_world * world.mapped_lighting.rgb;
-        return TerrainPaintSample(painted_color, vec3(0.0), mapped_light);
+        return TerrainPaintSample(painted_color, vec3(0.0), mapped_light, world.far_world);
     }
-    return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0));
+    return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0), world.far_world);
 }
 
 @fragment
@@ -355,7 +358,11 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
         input, terrain.color, front, sunlight.toward_light.xyz,
         visibility, 1.0, terrain.direct_subtraction,
     );
-    return encode_terrain_fog(lit + terrain.mapped_light, input.terrain_fog, input.terrain_water_depth);
+    // The terrain bloom pipeline multiplies destination alpha by this factor.
+    let bloom_alpha = select(1.0, 0.0, terrain.far_world);
+    return encode_terrain_fog(
+        lit + terrain.mapped_light, input.terrain_fog, input.terrain_water_depth, bloom_alpha,
+    );
 }
 
 @fragment

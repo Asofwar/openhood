@@ -401,6 +401,8 @@ pub struct PreviewRenderer {
 struct MirrorPipeline {
     sharp: RenderPipeline,
     exterior: RenderPipeline,
+    sharp_rgb: RenderPipeline,
+    exterior_rgb: RenderPipeline,
     cube_layout: BindGroupLayout,
     sampler: Sampler,
     camera_buffer: Buffer,
@@ -500,6 +502,7 @@ impl PreviewRenderer {
             PrimitiveTopology::TriangleList,
             "surface",
             false,
+            ColorWrites::ALL,
         );
         let filled_billboards = pipeline(
             device,
@@ -508,6 +511,7 @@ impl PreviewRenderer {
             PrimitiveTopology::TriangleList,
             "surface",
             true,
+            ColorWrites::ALL,
         );
         let wire = pipeline(
             device,
@@ -516,6 +520,7 @@ impl PreviewRenderer {
             PrimitiveTopology::LineList,
             "wire",
             false,
+            ColorWrites::ALL,
         );
         let identity = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Preview identity transform"),
@@ -937,7 +942,7 @@ impl PreviewRenderer {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
                     self.draw_solid(&mut pass, mesh, parts, 0..1);
-                    self.draw_mirrors(&mut pass, mesh, parts, 0..1, None);
+                    self.draw_mirrors(&mut pass, mesh, parts, 0..1, None, false);
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -953,6 +958,7 @@ impl PreviewRenderer {
                             None,
                             batch.instances.clone(),
                             None,
+                            false,
                         );
                     }
                 }
@@ -978,6 +984,7 @@ impl PreviewRenderer {
         parts: Option<&[usize]>,
         instances: std::ops::Range<u32>,
         probe: Option<&GpuCube>,
+        preserve_alpha: bool,
     ) {
         let Some(mirrors) = &mesh.mirrors else {
             return;
@@ -985,9 +992,11 @@ impl PreviewRenderer {
         let Some(cube) = probe.or(mirrors.cube.as_deref()) else {
             return;
         };
-        pass.set_pipeline(match mirrors.mode {
-            MirrorMode::Sharp => &self.mirrors.sharp,
-            MirrorMode::Exterior => &self.mirrors.exterior,
+        pass.set_pipeline(match (mirrors.mode, preserve_alpha) {
+            (MirrorMode::Sharp, false) => &self.mirrors.sharp,
+            (MirrorMode::Exterior, false) => &self.mirrors.exterior,
+            (MirrorMode::Sharp, true) => &self.mirrors.sharp_rgb,
+            (MirrorMode::Exterior, true) => &self.mirrors.exterior_rgb,
         });
         pass.set_bind_group(0, &self.view, &[]);
         pass.set_bind_group(1, &cube.0, &[]);
@@ -1096,7 +1105,7 @@ impl MirrorPipeline {
             bind_group_layouts: &[Some(view_layout), Some(&cube_layout), Some(&camera_layout)],
             immediate_size: 0,
         });
-        let mirror_pipeline = |fragment| {
+        let mirror_pipeline = |fragment, write_mask| {
             pipeline(
                 device,
                 &layout,
@@ -1104,11 +1113,15 @@ impl MirrorPipeline {
                 PrimitiveTopology::TriangleList,
                 fragment,
                 false,
+                write_mask,
             )
         };
+        let rgb = ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE;
         Self {
-            sharp: mirror_pipeline("mirror_surface"),
-            exterior: mirror_pipeline("mirror_surface_exterior"),
+            sharp: mirror_pipeline("mirror_surface", ColorWrites::ALL),
+            exterior: mirror_pipeline("mirror_surface_exterior", ColorWrites::ALL),
+            sharp_rgb: mirror_pipeline("mirror_surface", rgb),
+            exterior_rgb: mirror_pipeline("mirror_surface_exterior", rgb),
             cube_layout,
             sampler,
             camera_buffer,
@@ -1248,6 +1261,7 @@ fn pipeline(
     topology: PrimitiveTopology,
     fragment: &str,
     billboards: bool,
+    write_mask: ColorWrites,
 ) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(fragment),
@@ -1274,7 +1288,10 @@ fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(COLOR.into())],
+            targets: &[Some(ColorTargetState {
+                write_mask,
+                ..COLOR.into()
+            })],
         }),
         multiview_mask: None,
         cache: None,

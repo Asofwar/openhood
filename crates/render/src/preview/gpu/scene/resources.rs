@@ -45,8 +45,14 @@ pub(super) struct MaterialPipelines {
     pub baked_terrain_fog: Option<RenderPipeline>,
 }
 
+pub(super) struct TerrainBloomPipelines {
+    pub painted: RenderPipeline,
+    pub baked: RenderPipeline,
+}
+
 pub(super) struct Resources {
     pub color: MaterialPipelines,
+    pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
     pub terrain_depth: MaterialPipelines,
@@ -131,6 +137,7 @@ impl Resources {
                 ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
                 None,
                 false,
+                None,
             )),
             ..scene_pipelines(
                 device,
@@ -140,6 +147,34 @@ impl Resources {
                 None,
                 Some((&terrain_layout, "shaded_terrain_scene")),
             )
+        };
+        let blend_terrain_bloom = BlendState {
+            color: BlendComponent::REPLACE,
+            alpha: BlendComponent {
+                src_factor: BlendFactor::Zero,
+                dst_factor: BlendFactor::SrcAlpha,
+                operation: BlendOperation::Add,
+            },
+        };
+        let terrain_bloom = TerrainBloomPipelines {
+            painted: scene_pipeline(
+                device,
+                &terrain_layout,
+                &shader,
+                ("shaded_terrain_scene", "terrain_vertex"),
+                None,
+                false,
+                Some(blend_terrain_bloom),
+            ),
+            baked: scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
+                None,
+                false,
+                Some(blend_terrain_bloom),
+            ),
         };
         let probe_color = scene_pipelines(
             device,
@@ -175,6 +210,7 @@ impl Resources {
         );
         Self {
             color,
+            terrain_bloom,
             probe_color,
             depth,
             terrain_depth,
@@ -442,6 +478,7 @@ fn scene_pipelines(
             (entry, vertex_entry(false)),
             shadow_bias,
             false,
+            None,
         ),
         billboards: scene_pipeline(
             device,
@@ -450,6 +487,7 @@ fn scene_pipelines(
             (entry, vertex_entry(true)),
             shadow_bias,
             true,
+            None,
         ),
         terrain: terrain.map(|(layout, entry)| {
             scene_pipeline(
@@ -459,6 +497,7 @@ fn scene_pipelines(
                 (entry, "terrain_vertex"),
                 None,
                 false,
+                None,
             )
         }),
         baked_terrain_fog: None,
@@ -472,8 +511,13 @@ fn scene_pipeline(
     (entry, vertex): (&str, &str),
     shadow_bias: Option<DepthBiasState>,
     billboards: bool,
+    blend: Option<BlendState>,
 ) -> RenderPipeline {
-    let color = [Some(COLOR.into())];
+    let color = [Some(ColorTargetState {
+        format: COLOR,
+        blend,
+        write_mask: ColorWrites::ALL,
+    })];
     let (format, targets, bias) = if let Some(bias) = shadow_bias {
         (SHADOW_FORMAT, &[][..], bias)
     } else {

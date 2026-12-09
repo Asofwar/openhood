@@ -11,6 +11,7 @@ use super::{
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
 
+mod bloom;
 mod diffuse_probe;
 mod gamma;
 mod probe;
@@ -19,7 +20,9 @@ mod resources;
 mod sky;
 mod timing;
 pub use probe::SceneProbe;
-use resources::{LightParameters, MaterialPipelines, Resources, TerrainShadowView};
+use resources::{
+    LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines, TerrainShadowView,
+};
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
 
@@ -320,6 +323,7 @@ impl SceneRenderer {
                 .map_or([[0.; 4]; 4], TerrainFog::uniforms);
         let diffuse = probe.and_then(SceneProbe::diffuse_cube);
         let curve = camera.gamma_curve();
+        let bloom = camera.bloom_high_resolution();
         let mut gamma_cache = curve.map(|_| {
             self.resources
                 .gamma_blit
@@ -329,7 +333,7 @@ impl SceneRenderer {
         let gamma = gamma_cache.as_mut().zip(curve).map(|(cache, curve)| {
             let blit = cache.get_or_insert_with(|| gamma::GammaBlit::new(device, target.size));
             blit.resize(device, target.size);
-            blit.write_curve(queue, curve.channels());
+            blit.write_curve(queue, curve.channels(), bloom.is_some());
             blit
         });
         let mut params = LightParameters {
@@ -352,7 +356,12 @@ impl SceneRenderer {
             terrain_water_parameters,
             terrain_water_color,
             diffuse_probe: [u32::from(diffuse.is_some()) as f32, 0., 0., 0.],
-            raw_color: [u32::from(gamma.is_some()) as f32, 0., 0., 0.],
+            raw_color: [
+                u8::from(gamma.is_some()) as f32,
+                u8::from(bloom.is_some()) as f32,
+                0.,
+                0.,
+            ],
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -389,7 +398,7 @@ impl SceneRenderer {
                     preview,
                     &mut pass,
                     scene,
-                    BatchPass::Material(&self.resources.depth),
+                    BatchPass::Material(&self.resources.depth, None),
                 );
             }
         }
@@ -431,7 +440,7 @@ impl SceneRenderer {
                     r: 0.09,
                     g: 0.11,
                     b: 0.14,
-                    a: 1.0,
+                    a: f64::from(u8::from(bloom.is_none())),
                 },
                 queries
                     .as_ref()
@@ -446,17 +455,23 @@ impl SceneRenderer {
                 preview,
                 &mut pass,
                 scene,
-                BatchPass::Material(&self.resources.color),
+                BatchPass::Material(
+                    &self.resources.color,
+                    bloom.map(|_| &self.resources.terrain_bloom),
+                ),
             );
             draw_batches(
                 preview,
                 &mut pass,
                 scene,
-                BatchPass::Mirror(probe.and_then(SceneProbe::captured_cube)),
+                BatchPass::Mirror {
+                    probe: probe.and_then(SceneProbe::captured_cube),
+                    preserve_alpha: bloom.is_some(),
+                },
             );
         }
         if let Some(gamma) = gamma {
-            gamma.draw(&mut encoder, &target.color);
+            gamma.draw(device, &mut encoder, &target.color, bloom);
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
         let timing = queries.map(|queries| {
@@ -523,7 +538,7 @@ impl SceneRenderer {
             preview,
             &mut pass,
             scene,
-            BatchPass::Material(&self.resources.terrain_depth),
+            BatchPass::Material(&self.resources.terrain_depth, None),
         );
     }
 }
@@ -579,8 +594,11 @@ fn color_pass<'a>(
 
 #[derive(Clone, Copy)]
 enum BatchPass<'a> {
-    Material(&'a MaterialPipelines),
-    Mirror(Option<&'a GpuCube>),
+    Material(&'a MaterialPipelines, Option<&'a TerrainBloomPipelines>),
+    Mirror {
+        probe: Option<&'a GpuCube>,
+        preserve_alpha: bool,
+    },
 }
 
 fn draw_batches(
@@ -590,29 +608,30 @@ fn draw_batches(
     batch_pass: BatchPass<'_>,
 ) {
     let draw = |pass: &mut RenderPass<'_>, mesh, parts, instances| match batch_pass {
-        BatchPass::Material(_) => preview.draw_solid(pass, mesh, parts, instances),
-        BatchPass::Mirror(probe) => preview.draw_mirrors(pass, mesh, parts, instances, probe),
+        BatchPass::Material(..) => preview.draw_solid(pass, mesh, parts, instances),
+        BatchPass::Mirror {
+            probe,
+            preserve_alpha,
+        } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
     };
-    if let BatchPass::Material(pipelines) = batch_pass {
+    if let BatchPass::Material(pipelines, _) = batch_pass {
         pass.set_pipeline(&pipelines.regular);
     }
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            let restore = if let BatchPass::Material(pipelines) = batch_pass {
-                if let Some((paint, pipeline)) = batch
-                    .mesh
-                    .terrain_paint
-                    .as_ref()
-                    .zip(pipelines.terrain.as_ref())
-                {
+            let restore = if let BatchPass::Material(pipelines, terrain_bloom) = batch_pass {
+                let painted =
+                    terrain_bloom.map_or(pipelines.terrain.as_ref(), |bloom| Some(&bloom.painted));
+                let baked = terrain_bloom.map_or(pipelines.baked_terrain_fog.as_ref(), |bloom| {
+                    Some(&bloom.baked)
+                });
+                if let Some((paint, pipeline)) = batch.mesh.terrain_paint.as_ref().zip(painted) {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(3, &paint.binding, &[]);
                     Some(&pipelines.regular)
-                } else if let Some(pipeline) = pipelines
-                    .baked_terrain_fog
-                    .as_ref()
-                    .filter(|_| batch.mesh.is_terrain && batch.mesh.terrain_paint.is_none())
+                } else if let Some(pipeline) =
+                    baked.filter(|_| batch.mesh.is_terrain && batch.mesh.terrain_paint.is_none())
                 {
                     pass.set_pipeline(pipeline);
                     Some(&pipelines.regular)
@@ -630,7 +649,7 @@ fn draw_batches(
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
-        if let BatchPass::Material(pipelines) = batch_pass {
+        if let BatchPass::Material(pipelines, _) = batch_pass {
             objects.buffer.bind_billboards(pass, &pipelines.billboards);
         }
         for batch in objects.batches {

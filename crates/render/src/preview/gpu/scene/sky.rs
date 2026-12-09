@@ -14,7 +14,7 @@ const STOCK_DOME_VERTICES: u32 = CUBE_FACES as u32 * 4 * 4 * 6;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SkyParameters {
     inverse_view_projection: [[f32; 4]; 4],
-    toward_sun: [f32; 4],
+    sun_and_bloom: [f32; 4],
     colors: [[f32; 4]; 4],
     yaw_and_clip: [f32; 4],
     view_projection: [[f32; 4]; 4],
@@ -34,8 +34,12 @@ impl SkyParameters {
             inverse_view_projection: Mat4::from_cols_array_2d(&camera.matrix)
                 .inverse()
                 .to_cols_array_2d(),
-            toward_sun: Vec3::from_array(gradient.toward_sun())
-                .extend(0.)
+            sun_and_bloom: Vec3::from_array(gradient.toward_sun())
+                .extend(if camera.bloom_high_resolution().is_some() {
+                    gradient.bloom_weight()
+                } else {
+                    1.
+                })
                 .to_array(),
             colors: gradient.colors().map(|[r, g, b]| [r, g, b, 0.]),
             yaw_and_clip: [

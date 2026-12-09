@@ -127,6 +127,7 @@ pub struct SkyGradient {
     toward_sun: [f32; 3],
     minimum_y: Option<f32>,
     world_dome: Option<([f32; 3], f32)>,
+    bloom_weight: f32,
 }
 
 impl SkyGradient {
@@ -148,6 +149,7 @@ impl SkyGradient {
             toward_sun,
             minimum_y: None,
             world_dome: None,
+            bloom_weight: 0.0,
         })
     }
 
@@ -186,6 +188,17 @@ impl SkyGradient {
     pub fn world_dome(self) -> Option<([f32; 3], f32)> {
         self.world_dome
     }
+
+    /// Sets the alpha written by the sky into the scene's bloom source.
+    pub fn with_bloom_weight(mut self, weight: f32) -> Result<Self> {
+        ensure!((0.0..=1.0).contains(&weight), "invalid sky bloom weight");
+        self.bloom_weight = weight;
+        Ok(self)
+    }
+
+    pub(super) fn bloom_weight(self) -> f32 {
+        self.bloom_weight
+    }
 }
 
 /// Per-channel coefficients of the installed scene's presentation transfer.
@@ -223,6 +236,7 @@ pub struct CameraView {
     terrain_fog: Option<TerrainFog>,
     sky_gradient: Option<SkyGradient>,
     gamma_curve: Option<GammaCurve>,
+    bloom_high_resolution: Option<bool>,
 }
 
 impl CameraView {
@@ -345,6 +359,7 @@ impl CameraView {
             terrain_fog: None,
             sky_gradient: None,
             gamma_curve: None,
+            bloom_high_resolution: None,
         }
     }
 
@@ -379,6 +394,17 @@ impl CameraView {
     /// Returns the optional scene presentation transfer for this view.
     pub fn gamma_curve(&self) -> Option<GammaCurve> {
         self.gamma_curve
+    }
+
+    /// Runs the scene bloom before the presentation transfer for this view.
+    /// Requires a gamma curve. High resolution doubles the second scratch target.
+    pub fn with_bloom(mut self, high_resolution: bool) -> Self {
+        self.bloom_high_resolution = Some(high_resolution);
+        self
+    }
+
+    pub(super) fn bloom_high_resolution(&self) -> Option<bool> {
+        self.gamma_curve.and(self.bloom_high_resolution)
     }
 
     /// Returns the position used to measure distance and select detail.

@@ -1,6 +1,6 @@
 use wgpu::*;
 
-use super::{resources::uniform, COLOR};
+use super::{bloom::Bloom, resources::uniform, COLOR};
 use crate::gpu_texture::image;
 
 pub(super) struct GammaBlit {
@@ -8,6 +8,7 @@ pub(super) struct GammaBlit {
     curve: Buffer,
     source: Source,
     size: [u32; 2],
+    bloom: Option<Bloom>,
 }
 
 struct Source {
@@ -53,6 +54,7 @@ impl GammaBlit {
             curve,
             source,
             size,
+            bloom: None,
         }
     }
 
@@ -65,6 +67,9 @@ impl GammaBlit {
                 &self.curve,
             );
             self.size = size;
+            if let Some(bloom) = &mut self.bloom {
+                bloom.invalidate_targets();
+            }
         }
     }
 
@@ -72,11 +77,28 @@ impl GammaBlit {
         &self.source.view
     }
 
-    pub fn write_curve(&self, queue: &Queue, [r, g, b]: [f32; 3]) {
-        queue.write_buffer(&self.curve, 0, bytemuck::bytes_of(&[r, g, b, 0.]));
+    pub fn write_curve(&self, queue: &Queue, [r, g, b]: [f32; 3], bloom: bool) {
+        let curve = [r, g, b, u8::from(bloom) as f32];
+        queue.write_buffer(&self.curve, 0, bytemuck::bytes_of(&curve));
     }
 
-    pub fn draw(&self, encoder: &mut CommandEncoder, output: &TextureView) {
+    pub fn draw(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        bloom_high_resolution: Option<bool>,
+    ) {
+        if let Some(high_resolution) = bloom_high_resolution {
+            let bloom = self.bloom.get_or_insert_with(|| Bloom::new(device));
+            bloom.draw(
+                device,
+                encoder,
+                &self.source.view,
+                self.size,
+                high_resolution,
+            );
+        }
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Lot GammaBlit"),
             color_attachments: &[Some(RenderPassColorAttachment {

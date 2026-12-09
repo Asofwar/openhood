@@ -1,6 +1,6 @@
 struct SkyParameters {
     inverse_view_projection: mat4x4<f32>,
-    toward_sun: vec4<f32>,
+    sun_and_bloom: vec4<f32>,
     colors: array<vec4<f32>, 4>,
     yaw_and_clip: vec4<f32>,
     view_projection: mat4x4<f32>,
@@ -88,7 +88,7 @@ fn sky_ray(input: SkyVertex) -> SkyRay {
 }
 
 fn sky_gradient_color(ray: vec3<f32>) -> vec3<f32> {
-    let heading = clamp((1.0 + dot(ray, sky.toward_sun.xyz)) * 0.5, 0.0, 1.0);
+    let heading = clamp((1.0 + dot(ray, sky.sun_and_bloom.xyz)) * 0.5, 0.0, 1.0);
     let horizon = mix(sky.colors[0], sky.colors[1], heading);
     let zenith = mix(sky.colors[2], sky.colors[3], heading);
     return mix(horizon, zenith, clamp(3.0 * ray.y, 0.0, 1.0)).rgb;
@@ -98,7 +98,7 @@ fn sky_gradient_color(ray: vec3<f32>) -> vec3<f32> {
 fn sky_color(input: SkyVertex) -> @location(0) vec4<f32> {
     let ray = sky_ray(input);
     if ray.clip_distance < 0.0 { discard; }
-    return vec4(sky_gradient_color(ray.local_direction), 1.0);
+    return vec4(sky_gradient_color(ray.local_direction), sky.sun_and_bloom.w);
 }
 
 @fragment

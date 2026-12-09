@@ -29,19 +29,27 @@ pub(in crate::lot_data) fn clear_noon_fog(root: &Path) -> Result<([f32; 3], [f32
     Ok((fog, horizon))
 }
 
-/// Reads normalized RGB in horizon dark, horizon light, sky dark, sky light order,
-/// followed by the lot-local sun vector used by the sky shader.
+pub(in crate::lot_data) struct ClearNoonSky {
+    /// Normalized RGB in horizon dark, horizon light, sky dark, sky light order.
+    pub colors: [[f32; 3]; 4],
+    pub toward_sun: [f32; 3],
+    pub bloom_weight: Result<Option<f32>>,
+}
+
+/// Reads the color gradient, lot-local sun vector and bloom weight.
 /// Call after checking the active world for embedded INI overrides.
-pub(in crate::lot_data) fn clear_noon_sky(
-    root: &Path,
-    heading: f32,
-) -> Result<([[f32; 3]; 4], [f32; 3])> {
+pub(in crate::lot_data) fn clear_noon_sky(root: &Path, heading: f32) -> Result<ClearNoonSky> {
     let path = root.join("GameData/Shared/NonPackaged/Ini/Sky_ClearSky.ini");
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let colors = noon_sky(&source).with_context(|| format!("parse {}", path.display()))?;
-    let direction = read_noon_direction(root, heading, SunDirection::Sky)?;
-    Ok((colors, direction))
+    let read_sky = || -> Result<ClearNoonSky> {
+        Ok(ClearNoonSky {
+            colors: noon_sky(&source)?,
+            toward_sun: read_noon_direction(root, heading, SunDirection::Sky)?,
+            bloom_weight: noon_bloom_weight(&source),
+        })
+    };
+    read_sky().with_context(|| format!("load clear-noon sky from {}", path.display()))
 }
 
 /// Reads the normalized RGB water color from the installed clear-noon sea track.
@@ -106,6 +114,41 @@ fn noon_sky(source: &str) -> Result<[[f32; 3]; 4]> {
         noon_rgb(source, "SkyDark")?,
         noon_rgb(source, "SkyLight")?,
     ])
+}
+
+fn noon_bloom_weight(source: &str) -> Result<Option<f32>> {
+    let mut in_misc = false;
+    let mut weight = None;
+    for line in source.trim_start_matches('\u{feff}').lines() {
+        let line = line.split_once("//").map_or(line, |(value, _)| value);
+        let line = line
+            .split_once([';', '#'])
+            .map_or(line, |(value, _)| value)
+            .trim();
+        if let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            in_misc = section.trim().eq_ignore_ascii_case("MiscParams");
+            continue;
+        }
+        let Some((_, value)) = line
+            .split_once('=')
+            .filter(|(key, _)| in_misc && key.trim().eq_ignore_ascii_case("DaytimeBloom"))
+        else {
+            continue;
+        };
+        ensure!(weight.is_none(), "duplicate DaytimeBloom");
+        let value = value
+            .trim()
+            .parse::<f32>()
+            .context("invalid DaytimeBloom")?;
+        ensure!(value.is_finite(), "invalid DaytimeBloom");
+        // The weather loader cancels the INI reader's 1/255 scale.
+        // At noon the sun-height factor reaches the authored maximum.
+        weight = Some(value.clamp(0., 1.));
+    }
+    Ok(weight)
 }
 
 fn noon_rgb(source: &str, prefix: &str) -> Result<[f32; 3]> {
@@ -320,6 +363,17 @@ fn clear_noon_direction(source: &str, heading: f32, direction: SunDirection) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_daytime_bloom_in_target_alpha_units() -> Result<()> {
+        let source =
+            "\u{feff}[Other]\nDaytimeBloom=0.4\n[miscparams] ; noon\nDaytimeBloom = 0.2 // sky";
+        assert_eq!(noon_bloom_weight(source)?, Some(0.2));
+        assert_eq!(noon_bloom_weight(&source.replace("0.2", "2"))?, Some(1.0));
+        assert_eq!(noon_bloom_weight("[Other]\nDaytimeBloom=0.4")?, None);
+        assert!(noon_bloom_weight(&source.replace("0.2", "NaN")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reads_constant_probe_dome_colors_at_noon() -> Result<()> {

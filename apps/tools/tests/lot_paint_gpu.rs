@@ -201,6 +201,92 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
+fn bloom_spreads_from_sky_onto_opaque_ground() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let [width, height] = [43, 35];
+    let target = RenderTarget::new(&device, [width, height]);
+    let gamma = GammaCurve::new([0.4; 3])?;
+    let view = || {
+        let aspect = width as f32 / height as f32;
+        Ok::<_, anyhow::Error>(
+            CameraView::look_at([2., 7., 2.], [2., 0., 2.], aspect, [0.1, 100.])?
+                .with_gamma_curve(gamma),
+        )
+    };
+    let sky = SkyGradient::new([[0.8, 0.6, 0.4]; 4], [0., 1., 0.])?.with_bloom_weight(0.8)?;
+    let terrain = TerrainGrid::new([1; 2], 4., &[0.; 4])?.mesh(1)?;
+    let images = preview.upload_images(&device, &queue, &[solid_texture(1, [64, 128, 192, 255])]);
+    let mesh = preview.upload(&device, &terrain, &images, &[Some(0)])?;
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let render = |camera: &CameraView| {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            camera,
+            &scene,
+            SceneLight {
+                toward_light: [0., 1., 0.],
+                shadows: false,
+                timestamps: false,
+            },
+        )?;
+        support::read_texture(&device, &queue, target.color.texture())
+    };
+
+    let without_sky = render(&view()?)?;
+    let without_bloom = render(&view()?.with_sky_gradient(sky))?;
+    let row_start = (height / 2 * width) as usize;
+    let center = row_start + (width / 2) as usize;
+    let ground = without_sky[center];
+    assert_eq!(without_bloom[center], ground);
+    // Find the first ground pixel beside the sky on the unobstructed middle row.
+    let edge = (row_start + 1..center)
+        .find(|&index| without_bloom[index] == ground && without_bloom[index - 1] != ground)
+        .expect("ground next to sky on the middle row");
+
+    for high_resolution in [false, true] {
+        assert_eq!(render(&view()?.with_bloom(high_resolution))?, without_sky);
+        let with_bloom = render(&view()?.with_sky_gradient(sky).with_bloom(high_resolution))?;
+        assert!(
+            with_bloom[edge][0].saturating_sub(ground[0]) >= 8,
+            "bloom should reach the ground edge in mode {high_resolution}: {ground:?} -> {:?}",
+            with_bloom[edge]
+        );
+        assert!(with_bloom
+            .iter()
+            .zip(&without_bloom)
+            .all(|(after, before)| {
+                after[3] == 255 && (0..3).all(|channel| after[channel] >= before[channel])
+            }));
+        assert_eq!(render(&view()?.with_sky_gradient(sky))?, without_bloom);
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("bloom GPU validation: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
 fn sky_gradient_uses_the_world_dome_triangle_directions() -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;

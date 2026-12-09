@@ -97,6 +97,7 @@ pub struct LotCamera {
     clear_noon_fog: Option<ClearNoonFog>,
     clear_noon_sky: Option<SkyGradient>,
     clear_noon_gamma: Option<GammaCurve>,
+    clear_noon_bloom: Option<(bool, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +152,7 @@ impl LotCamera {
             clear_noon_fog: None,
             clear_noon_sky: None,
             clear_noon_gamma: None,
+            clear_noon_bloom: None,
         }
     }
 
@@ -203,6 +205,11 @@ impl LotCamera {
                 }
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
+                    if let Some((high_resolution, sea_surface_y)) = self.clear_noon_bloom {
+                        if self.eye.y >= sea_surface_y {
+                            view = view.with_bloom(high_resolution);
+                        }
+                    }
                 }
                 if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
                     view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
@@ -1037,14 +1044,32 @@ impl OpenLot {
                 .set_raw_capture_color(self.start.clear_noon_gamma.is_some());
             probe.requested_at = None;
         }
+        self.start.clear_noon_bloom = None;
         let sky = (|| -> Result<SkyGradient> {
-            let (colors, toward_sun) = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
+            let sky = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
             let origin = self
                 .world_origin
                 .context("world-space lot origin is unavailable")?;
-            SkyGradient::new(colors, toward_sun)?
+            let sea_surface_y = installed::sea_level(&package)? - origin[1];
+            let gradient = SkyGradient::new(sky.colors, sky.toward_sun)?
                 .with_world_dome(origin, self.probe_yaw)?
-                .with_minimum_y(installed::sea_level(&package)? - origin[1] - 0.5)
+                .with_minimum_y(sea_surface_y - 0.5)?;
+            let Some(high_resolution) = TerrainLod::from_user_dir().bloom_high_resolution() else {
+                return Ok(gradient);
+            };
+            match sky.bloom_weight {
+                Ok(Some(weight)) => {
+                    let gradient = gradient.with_bloom_weight(weight)?;
+                    self.start.clear_noon_bloom = Some((high_resolution, sea_surface_y));
+                    Ok(gradient)
+                }
+                Ok(None) => Ok(gradient),
+                Err(error) => {
+                    self.structure_issues
+                        .push(format!("Clear-noon Bloom: {error:#}"));
+                    Ok(gradient)
+                }
+            }
         })();
         self.start.clear_noon_sky = match sky {
             Ok(sky) => Some(sky),
