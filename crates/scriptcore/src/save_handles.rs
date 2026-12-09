@@ -259,6 +259,7 @@ fn stage_native_world(
                 preset: object.preset,
                 visual: object.visual,
                 managed_record: object.script.map(|script| script.managed_record),
+                location: object.location,
                 transform: object.transform.as_ref().map(|transform| NativeTransform {
                     position: transform.position,
                     rotation: transform.rotation,

@@ -167,7 +167,18 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
-        let report = self.load_legacy_applications(images, &order, redirect_imports);
+        let restore_saved_tasks = redirect_imports
+            && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
+            && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").is_ok_and(|value| value == "1");
+        if restore_saved_tasks {
+            ensure!(
+                self.invoke_static(REWRITER, "EnableSavedTaskContinuations", &[])?
+                    == ManagedValue::Bool(true),
+                "oh-compat rejected saved task continuations"
+            );
+        }
+        let report =
+            self.load_legacy_applications(images, &order, redirect_imports, restore_saved_tasks);
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
@@ -196,11 +207,13 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
+        restore_saved_tasks: bool,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
             (redirect_imports && image.metadata.name == "ScriptCore")
+                || (restore_saved_tasks && image.metadata.name == "Sims3GameplaySystems")
                 || image.metadata.library_references.iter().any(|reference| {
                     reference.assembly == "System"
                         && reference.class == "Sims3.Collections.PriorityQueue"

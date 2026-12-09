@@ -261,6 +261,11 @@ fn native_forwarder(
                 &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::get_task(_arg0, _arg1)",
             ),
+            ("ScriptCore.Objects", "Objects_GetLocation") => (
+                Void,
+                &[Scalar("u64"), Pointer, Pointer, Pointer],
+                "unsafe { crate::native::write_object_location(_arg0, _arg1, _arg2, _arg3) };",
+            ),
             ("ScriptCore.Objects", "Objects_IsValid") => (
                 Scalar("i8"),
                 &[Scalar("u64")],
@@ -295,6 +300,10 @@ fn native_forwarder(
             ("ScriptCore.Route", "Route_SetOption") => (
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_StopAllAnimationImpl") => (
+                Scalar("i32"), &[AbiKind::Aggregate(8)],
+                "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
             ),
             ("ScriptCore.SACS", "SACS_ReleaseDriverImpl") => (
                 Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x20);",
@@ -727,6 +736,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                     | "ScriptCore.RouteManager"
                     | "ScriptCore.SACS"
                     | "ScriptCore.EventQueue"
+                    | "ScriptCore.Queries"
             )
         {
             writeln!(

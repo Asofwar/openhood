@@ -24,6 +24,15 @@ pub struct NativeTransform {
     pub parent: Option<NativeParent>,
 }
 
+/// Persisted fields of the native Location component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeLocation {
+    pub flags: u32,
+    pub x: f32,
+    pub z: f32,
+    pub level: i32,
+}
+
 /// Saved attachment to another object, independent of its current native handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeParent {
@@ -56,6 +65,8 @@ pub struct NativeObjectState {
     pub managed_record: Option<u32>,
     /// Saved transform if the placement contains a transform component.
     pub transform: Option<NativeTransform>,
+    /// Saved Location if the placement contains that component.
+    pub location: Option<NativeLocation>,
 }
 
 /// Owns the native ECS entities for one restored world.
@@ -188,6 +199,7 @@ mod tests {
             preset: None,
             visual: None,
             managed_record: None,
+            location: None,
             transform: Some(NativeTransform {
                 position: [1.0, 2.0, 3.0],
                 rotation: [0.0, 0.0, 0.0, 1.0],

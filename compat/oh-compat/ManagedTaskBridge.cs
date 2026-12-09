@@ -342,6 +342,8 @@ namespace OpenHood.Compat
                 {
                     try
                     {
+                        if (SavedTaskResume.Enabled)
+                            SavedTaskResume.Discard(id);
                         int status = Native.Finish();
                         if (status != 0)
                             RequireSuccess(status, "finish");

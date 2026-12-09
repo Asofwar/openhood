@@ -30,14 +30,29 @@ namespace OpenHood.Compat
         public static bool RegisterDependency(byte[] image)
         {
             lock (sync)
-                return dependencies.Register(image);
+            {
+                if (!dependencies.Register(image))
+                    return false;
+                SavedTaskRewrite.TrackOriginal(image, dependencies.Reader());
+                return true;
+            }
+        }
+
+        /// <summary>Enables checked continuation rewrites for this managed boot.</summary>
+        public static bool EnableSavedTaskContinuations()
+        {
+            lock (sync)
+                return SavedTaskRewrite.Enable();
         }
 
         /// <summary>Releases the metadata retained for rewriting images.</summary>
         public static bool ClearDependencies()
         {
             lock (sync)
+            {
                 dependencies.Dispose();
+                SavedTaskRewrite.ClearOriginalImages();
+            }
             return true;
         }
 
@@ -72,13 +87,16 @@ namespace OpenHood.Compat
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
+                bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !checksumRedirected)
+                    && !fieldLookupRedirected && !checksumRedirected && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
                 {
                     assembly.Write(output);
+                    if (continuationRedirected)
+                        SavedTaskRewrite.NoteRewritten(module);
                     return output.ToArray();
                 }
             }
@@ -288,6 +306,11 @@ namespace OpenHood.Compat
             {
                 if (method == null)
                     return false;
+                if (SavedTaskRewrite.IsPatchedPet(method))
+                {
+                    checksum = SavedTaskRewrite.OriginalPetChecksum;
+                    return true;
+                }
                 var body = method.GetMethodBody();
                 return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
             }
@@ -373,6 +396,15 @@ namespace OpenHood.Compat
             if (caller == null || child == null || (!child.IsStatic
                 && (receiver == null || child.DeclaringType == null || !child.DeclaringType.IsAssignableFrom(receiver))))
                 return false;
+
+            if (SavedTaskRewrite.IsPatchedPet(caller))
+            {
+                if (!SavedTaskRewrite.IsOriginalPetSleep(caller, child))
+                    return false;
+                call = 0x58;
+                continuation = 0x5d;
+                return true;
+            }
 
             var body = caller.GetMethodBody();
             if (body == null)

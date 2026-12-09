@@ -186,6 +186,17 @@ impl TaskRuntime {
         Ok(self.shared.lock()?.scheduler.wake(id)?)
     }
 
+    /// Queues the existing indefinite waiter after its remaining simulation ticks.
+    ///
+    /// Returns false unless the registered worker is waiting for an explicit wake.
+    pub fn resume_after(&self, id: TaskId, remaining_ticks: u64) -> Result<bool> {
+        Ok(self
+            .shared
+            .lock()?
+            .scheduler
+            .resume_after(id, remaining_ticks)?)
+    }
+
     /// Cancels a task without an active permit and releases its blocked worker.
     /// The ID becomes reusable when that worker token is dropped.
     pub fn cancel(&self, id: TaskId) -> Result<bool> {
@@ -346,6 +357,58 @@ mod tests {
     fn sleep_with_local_state(task: &mut RunningTask, local: u64) {
         assert!(task.sleep(local).unwrap());
         assert_eq!(local, 3);
+    }
+
+    #[test]
+    fn resumes_the_parked_worker_at_its_restored_deadline() {
+        let runtime = TaskRuntime::new(4);
+        let worker = runtime.register(17).unwrap();
+        let (events, received) = mpsc::channel();
+        let worker_runtime = runtime.clone();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            let thread_before_wait = thread::current().id();
+            let local = String::from("saved frame state");
+            events
+                .send((thread_before_wait, task.id(), 0, None))
+                .unwrap();
+            assert!(task.wait().unwrap());
+            events
+                .send((
+                    thread::current().id(),
+                    task.id(),
+                    worker_runtime.now().unwrap(),
+                    Some(local),
+                ))
+                .unwrap();
+            task.finish().unwrap();
+        });
+
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(17));
+        let (thread_before_wait, id, _, _) = received.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(id, 17);
+        idle(&runtime);
+
+        assert_eq!(runtime.dispatch(10).unwrap(), None);
+        assert!(runtime.resume_after(17, 99).unwrap());
+        assert!(!runtime.resume_after(17, 0).unwrap());
+        assert!(received.try_recv().is_err());
+        assert_eq!(runtime.dispatch(108).unwrap(), None);
+        assert!(received.try_recv().is_err());
+
+        assert_eq!(runtime.dispatch(120).unwrap(), Some(17));
+        assert_eq!(
+            received.recv_timeout(TIMEOUT).unwrap(),
+            (
+                thread_before_wait,
+                id,
+                109,
+                Some(String::from("saved frame state"))
+            )
+        );
+        idle(&runtime);
+        handle.join().unwrap();
+        assert_eq!(runtime.dispatch(120).unwrap(), None);
     }
 
     #[test]

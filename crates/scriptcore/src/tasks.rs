@@ -303,14 +303,27 @@ pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
-/// The original adapter uses zero to yield without entering the timed queue.
+/// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
-    const MAX_TIMED_SLEEP: u32 = 0xffff_fc17;
-    if delay == 0 {
-        suspend(RunningTask::yield_until_next_pass)
-    } else {
-        suspend(|task| task.sleep(u64::from(delay.min(MAX_TIMED_SLEEP))))
+    const PARKED_SLEEP: u32 = 0xffff_fc17;
+    match delay {
+        0 => suspend(RunningTask::yield_until_next_pass),
+        PARKED_SLEEP.. => suspend(RunningTask::wait),
+        _ => suspend(|task| task.sleep(u64::from(delay))),
     }
+}
+
+/// Arms a parked task for the remaining sleep in its restored context.
+#[no_mangle]
+pub extern "system" fn oh_task_restore_resume(id: u64, remaining_ticks: u32) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_restore_resume");
+    native(ERROR, || {
+        if !valid_id(id) {
+            return ERROR;
+        }
+        status(tasks().runtime.resume_after(id, u64::from(remaining_ticks)))
+    })
 }
 
 fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeError>) -> i8 {
@@ -377,6 +390,32 @@ pub extern "system" fn oh_task_current() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_a_parked_worker_through_the_native_bridge() {
+        const ID: u64 = 41;
+        const RESTORE_AT: u64 = u32::MAX as u64 + 1;
+        assert_eq!(oh_task_register(ID), 1);
+        assert_eq!(oh_task_restore_resume(ID, 2), 0);
+        let worker = std::thread::spawn(|| {
+            assert_eq!(oh_task_enter(ID), 1);
+            let thread = std::thread::current().id();
+            assert_eq!(legacy_sleep(u32::MAX), 1);
+            assert_eq!(oh_task_current(), ID);
+            assert_eq!(std::thread::current().id(), thread);
+            assert_eq!(oh_task_now(), RESTORE_AT + 2);
+            assert_eq!(oh_task_finish(), 1);
+        });
+        assert_eq!(oh_task_dispatch(0), ID);
+        assert_eq!(oh_task_wait_idle(5000), 1);
+        assert_eq!(oh_task_dispatch(RESTORE_AT), 0);
+        assert_eq!(oh_task_restore_resume(ID, 2), 1);
+        assert_eq!(oh_task_restore_resume(ID, 1), 0);
+        assert_eq!(oh_task_dispatch(RESTORE_AT + 1), 0);
+        assert_eq!(oh_task_dispatch(RESTORE_AT + 2), ID);
+        worker.join().unwrap();
+        assert_eq!(oh_task_dispatch(RESTORE_AT + 2), 0);
+    }
 
     #[test]
     fn withdraws_a_granted_worker_that_has_not_entered() {

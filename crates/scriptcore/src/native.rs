@@ -141,6 +141,30 @@ pub(super) unsafe fn write_route_path_start(
     }
 }
 
+/// Writes the scoped saved location supported by the reader.
+///
+/// Non-null pointers must be writable out parameters supplied by Mono.
+pub(super) unsafe fn write_object_location(
+    guid: u64,
+    lot: *mut core::ffi::c_void,
+    level: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+) {
+    let Some((lot_id, level_id, room_id)) = crate::saved_native_reader::object_location(guid)
+    else {
+        return;
+    };
+    if !lot.is_null() {
+        unsafe { lot.cast::<u64>().write_unaligned(lot_id) };
+    }
+    if !level.is_null() {
+        unsafe { level.cast::<i32>().write_unaligned(level_id) };
+    }
+    if !room.is_null() {
+        unsafe { room.cast::<i32>().write_unaligned(room_id) };
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
 
 #[cfg(test)]

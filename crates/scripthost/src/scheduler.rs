@@ -164,16 +164,7 @@ impl Scheduler {
     /// A zero delay yields to other tasks already queued for the current tick.
     pub fn sleep(&mut self, id: TaskId, delay: u64) -> Result<(), ScheduleError> {
         self.check_running(id)?;
-        let deadline = self
-            .now
-            .checked_add(delay)
-            .ok_or(ScheduleError::DeadlineOverflow)?;
-        let key = self.next_key(deadline, id)?;
-        let pending = if delay == 0 {
-            Pending::Ready(key)
-        } else {
-            Pending::Sleeping(key)
-        };
+        let pending = self.pending_after(id, delay)?;
         self.running = None;
         self.insert_pending(id, pending);
         Ok(())
@@ -211,6 +202,23 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// Schedules an indefinitely waiting task after its remaining simulation ticks.
+    ///
+    /// Returns false if the task is no longer waiting for an explicit wake.
+    /// A zero delay queues the task at the current tick.
+    pub fn resume_after(
+        &mut self,
+        id: TaskId,
+        remaining_ticks: u64,
+    ) -> Result<bool, ScheduleError> {
+        if !matches!(self.pending.get(&id), Some(Pending::Waiting)) {
+            return Ok(false);
+        }
+        let pending = self.pending_after(id, remaining_ticks)?;
+        self.insert_pending(id, pending);
+        Ok(true)
+    }
+
     /// Completes the running task and releases its ID.
     pub fn finish(&mut self, id: TaskId) -> Result<(), ScheduleError> {
         self.check_running(id)?;
@@ -233,6 +241,19 @@ impl Scheduler {
         } else {
             Err(ScheduleError::TaskNotRunning(id))
         }
+    }
+
+    fn pending_after(&mut self, id: TaskId, delay: u64) -> Result<Pending, ScheduleError> {
+        let deadline = self
+            .now
+            .checked_add(delay)
+            .ok_or(ScheduleError::DeadlineOverflow)?;
+        let key = self.next_key(deadline, id)?;
+        Ok(if delay == 0 {
+            Pending::Ready(key)
+        } else {
+            Pending::Sleeping(key)
+        })
     }
 
     fn next_key(&mut self, deadline: u64, id: TaskId) -> Result<QueueKey, ScheduleError> {
@@ -390,6 +411,63 @@ mod tests {
         assert_eq!(scheduler.wake(2), Ok(false));
         assert_eq!(scheduler.cancel(3), Ok(false));
         assert_eq!(scheduler.dispatch(5), Ok(None));
+    }
+
+    #[test]
+    fn reschedules_only_indefinite_waiters_and_preserves_them_on_overflow() {
+        let mut scheduler = Scheduler::new(u64::MAX - 2);
+
+        assert_eq!(scheduler.resume_after(2, 0), Ok(false));
+        scheduler.enqueue(1).unwrap();
+        scheduler.enqueue(2).unwrap();
+        assert_eq!(scheduler.resume_after(2, 0), Ok(false));
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(1)));
+        assert_eq!(scheduler.resume_after(1, 0), Ok(false));
+        scheduler.sleep(1, 2).unwrap();
+        assert_eq!(scheduler.resume_after(1, 0), Ok(false));
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(2)));
+        scheduler.wait(2).unwrap();
+        assert_eq!(
+            scheduler.resume_after(2, 3),
+            Err(ScheduleError::DeadlineOverflow)
+        );
+        assert_eq!(scheduler.dispatch(u64::MAX - 1), Ok(None));
+        assert_eq!(scheduler.resume_after(2, 0), Ok(true));
+        assert_eq!(scheduler.resume_after(2, 1), Ok(false));
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(2)));
+        assert_eq!(scheduler.now(), u64::MAX - 1);
+        scheduler.finish(2).unwrap();
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(1)));
+        assert_eq!(scheduler.now(), u64::MAX);
+    }
+
+    #[test]
+    fn restored_waiters_remain_wakeable_and_cancellable() {
+        let mut scheduler = Scheduler::new(0);
+        for id in [1, 2, 3] {
+            scheduler.enqueue(id).unwrap();
+            assert_eq!(scheduler.dispatch(0), Ok(Some(id)));
+            if id == 3 {
+                scheduler.yield_until_next_pass(id).unwrap();
+            } else {
+                scheduler.wait(id).unwrap();
+            }
+        }
+
+        assert_eq!(scheduler.resume_after(3, 1), Ok(false));
+        assert_eq!(scheduler.resume_after(1, 5), Ok(true));
+        assert_eq!(scheduler.resume_after(2, 5), Ok(true));
+        assert_eq!(scheduler.wake(1), Ok(true));
+        assert_eq!(scheduler.cancel(2), Ok(true));
+        assert_eq!(scheduler.dispatch(5), Ok(Some(1)));
+        assert_eq!(scheduler.now(), 0);
+        scheduler.finish(1).unwrap();
+        assert_eq!(scheduler.dispatch(5), Ok(None));
+        scheduler.begin_pass().unwrap();
+        assert_eq!(scheduler.dispatch(5), Ok(Some(3)));
     }
 
     #[test]

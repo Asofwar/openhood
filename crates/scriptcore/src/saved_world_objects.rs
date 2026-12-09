@@ -7,6 +7,7 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{IndexEntry, Package, Tgi};
 use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
 use oh_formats::save_objects::{SavedClass, SavedObjects};
+use oh_world::native_objects::NativeLocation;
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
@@ -38,6 +39,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) preset: Option<Tgi>,
     pub(crate) visual: Option<Tgi>,
     pub(crate) transform: Option<PlacementTransform>,
+    pub(crate) location: Option<NativeLocation>,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -250,6 +252,12 @@ fn join_placement(
         preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
         visual: resolve_key(keys, prefix.visual_ref).context("saved visual reference")?,
         transform: placement.transform,
+        location: placement.location.map(|location| NativeLocation {
+            flags: location.flags,
+            x: location.x,
+            z: location.z,
+            level: location.level,
+        }),
         script,
     })
 }
@@ -318,6 +326,7 @@ mod tests {
     }
 
     fn placement_bytes(class: &str, guids: &[u64]) -> Vec<u8> {
+        const LOCATION: u32 = 0x4619_22c8;
         let mut bytes = Vec::new();
         for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
             put_word(&mut bytes, word);
@@ -331,7 +340,7 @@ mod tests {
         let mut records = Vec::new();
         for guid in guids {
             records.extend_from_slice(&guid.to_le_bytes());
-            for word in [10, 1, SCRIPT] {
+            for word in [10, 2, SCRIPT, LOCATION] {
                 put_word(&mut records, word);
             }
             records.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
@@ -341,12 +350,15 @@ mod tests {
             records.push(1);
             put_word(&mut records, 2);
             put_word(&mut records, 0);
+            for word in [0, 0, 0, i32::MAX as u32, 0, 0.001_f32.to_bits()] {
+                put_word(&mut records, word);
+            }
         }
         put_word(&mut records, 0);
         put_word(&mut bytes, records.len() as u32);
         put_word(&mut bytes, guids.len() as u32);
         bytes.extend_from_slice(&records);
-        for word in [SCRIPT, 4, 6 << 16] {
+        for word in [SCRIPT, 4, 6 << 16, LOCATION, 4, 4 << 16] {
             put_word(&mut bytes, word);
         }
         bytes
@@ -409,6 +421,15 @@ mod tests {
         assert_eq!(object.preset, None);
         assert_eq!(object.visual, None);
         assert!(object.transform.is_none());
+        assert_eq!(
+            object.location,
+            Some(NativeLocation {
+                flags: 0,
+                x: 0.0,
+                z: 0.0,
+                level: i32::MAX,
+            })
+        );
         assert_eq!(
             object.script,
             Some(SavedScriptLink {

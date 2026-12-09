@@ -54,6 +54,7 @@ namespace OpenHood.Compat
         private sealed class SavedProxyScope
         {
             internal readonly Dictionary<ulong, object> Proxies;
+            internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies)
@@ -156,6 +157,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (SavedTaskResume.Enabled)
+                Construct(scriptCore, "ScriptCore.SACS");
             Construct(scriptCore, "ScriptCore.OnlineFeatures");
             Construct(scriptCore, "ScriptCore.SocialFeatures");
             Construct(scriptCore, "ScriptCore.UIManager");
@@ -171,6 +174,11 @@ namespace OpenHood.Compat
             RuntimeHelpers.RunClassConstructor(
                 scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
             Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
+            if (SavedTaskResume.Enabled)
+            {
+                Construct(scriptCore, "ScriptCore.Objects");
+                Construct(scriptCore, "ScriptCore.Queries");
+            }
             Construct(gameplay, "Sims3.Gameplay.Gameflow");
 
             Assembly simInterface = Assembly.Load("SimIFace");
@@ -448,6 +456,18 @@ namespace OpenHood.Compat
             return contexts;
         }
 
+        internal static bool IsMinorPetStack(Array frames)
+        {
+            if (frames == null || frames.Length != 3
+                || !VerifySavedCallAnchor(frames, 0, proxyCall)
+                || !VerifySavedCallAnchor(frames, 1, petCall))
+                return false;
+            var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator", true);
+            var sleep = simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(uint) }, null);
+            return sleep != null && VerifySavedCallAnchor(frames, 2, petSleep, sleep);
+        }
+
         private static Array GetDiagnosticTaskFrames(object saved)
         {
             try { return ReadField(ReadField(saved, "mTaskContext"), "mFrames") as Array; }
@@ -530,6 +550,8 @@ namespace OpenHood.Compat
                 ResourceBridge.CheckFailures();
                 Stage("completed managed post-load callbacks");
                 ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
+                if (SavedTaskResume.Enabled)
+                    ProbeSavedMinorPetContinuations(scope, taskStacks);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
             }
@@ -594,6 +616,98 @@ namespace OpenHood.Compat
                 + rejected + " rejected and marked for reset, " + empty + " empty slots)");
         }
 
+        private static void ProbeSavedMinorPetContinuations(SavedProxyScope scope,
+            Dictionary<int, object> taskStacks)
+        {
+            const int maxProbeTicks = 256;
+            var promoted = new Dictionary<ulong, object>();
+            var actions = new Dictionary<ulong, Action>();
+            foreach (object proxy in taskStacks.Values)
+            {
+                object saved = ReadField(proxy, "mSavedTaskContext");
+                if (saved == null || !IsMinorPetStack(GetDiagnosticTaskFrames(saved)))
+                    continue;
+                object ticks = ReadField(ReadField(saved, "mTaskContext"), "mSleepTicks");
+                if (!(ticks is int) || (int)ticks < 0 || (int)ticks >= maxProbeTicks)
+                    throw new InvalidOperationException("The saved sleep exceeds this diagnostic window.");
+
+                Type type = proxy.GetType();
+                var id = (ulong)ReadField(type.GetProperty("ObjectId").GetValue(proxy, null), "mValue");
+                if (!ReferenceEquals(scope.Proxies[id], proxy))
+                    throw new InvalidOperationException("The saved task is not a bound proxy.");
+                promoted.Add(id, proxy);
+            }
+
+            if (promoted.Count == 0)
+                throw new InvalidOperationException("No verified saved MinorPet stacks were available.");
+            foreach (var entry in promoted)
+            {
+                object proxy = entry.Value;
+                Type type = proxy.GetType();
+                new ScriptErrorObserver(proxy).PostLoad();
+                object execution = type.GetProperty("ExecuteType").GetValue(proxy, null);
+                int kind = Convert.ToInt32(execution);
+                if (kind < 2 || kind > 4)
+                    throw new InvalidOperationException("The saved proxy is not a runnable task: " + execution + ".");
+
+                var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
+                actions.Add(entry.Key, (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
+            }
+            Volatile.Write(ref scope.Promoted, promoted);
+            foreach (var action in actions)
+                ManagedTaskBridge.Start(action.Key, action.Value);
+            Stage("queued verified saved MinorPet proxies (" + actions.Count + ")");
+
+            const int maxProbePermits = 8192;
+            int remainingPermits = maxProbePermits;
+            long first = ManagedTaskBridge.Now();
+            for (long elapsed = 0; elapsed <= maxProbeTicks && remainingPermits > 0; ++elapsed)
+            {
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits);
+                remainingPermits -= dispatched;
+                ManagedTaskBridge.VerifySimClock();
+                ResourceBridge.CheckFailures();
+                if (SavedTaskResume.Continued == actions.Count)
+                {
+                    Stage("entered original saved MinorPet continuations (" + actions.Count + ")");
+                    return;
+                }
+            }
+            throw new InvalidOperationException("The staged MinorPet tasks did not reach their saved continuations.");
+        }
+
+        private sealed class ScriptErrorObserver
+        {
+            private readonly object proxy;
+            private Exception firstError;
+
+            internal ScriptErrorObserver(object proxy)
+            {
+                this.proxy = proxy;
+            }
+
+            public void Capture(object source, Exception error)
+            {
+                if (ReferenceEquals(proxy, source) && firstError == null)
+                    firstError = error;
+            }
+
+            internal void PostLoad()
+            {
+                Type type = proxy.GetType();
+                var trap = type.Assembly.GetType("ScriptCore.ExceptionTrap", true);
+                var field = trap.GetField("OnScriptError", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                var capture = typeof(ScriptErrorObserver).GetMethod("Capture");
+                var listener = Delegate.CreateDelegate(field.FieldType, this, capture);
+                var previous = (Delegate)field.GetValue(null);
+                field.SetValue(null, Delegate.Combine(previous, listener));
+                try { type.GetMethod("PostLoad", Type.EmptyTypes).Invoke(proxy, null); }
+                finally { field.SetValue(null, previous); }
+                if (firstError != null)
+                    throw new InvalidOperationException("Original saved proxy PostLoad reported a script error.", firstError);
+            }
+        }
+
         private static void VerifySavedProxyLookup(Dictionary<ulong, object> proxies)
         {
             Assembly scriptCore = endLoadObjects.DeclaringType.Assembly;
@@ -615,15 +729,16 @@ namespace OpenHood.Compat
 
         private static IntPtr FindSavedProxy(ulong guid, int preInit)
         {
-            if (preInit == 0)
-                return IntPtr.Zero;
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null)
+                return IntPtr.Zero;
+            var available = preInit != 0 ? scope.Proxies : Volatile.Read(ref scope.Promoted);
+            if (available == null)
                 return IntPtr.Zero;
             try
             {
                 object proxy;
-                return scope.Proxies.TryGetValue(guid, out proxy)
+                return available.TryGetValue(guid, out proxy)
                     ? OpaqueReferenceMarshaler.TransferResult(proxy) : IntPtr.Zero;
             }
             catch (Exception error)
@@ -801,7 +916,7 @@ namespace OpenHood.Compat
             return proxies;
         }
 
-        private static object ReadField(object owner, string name)
+        internal static object ReadField(object owner, string name)
         {
             const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
                 | BindingFlags.Public | BindingFlags.NonPublic;

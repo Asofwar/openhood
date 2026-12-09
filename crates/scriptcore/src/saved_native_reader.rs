@@ -366,6 +366,25 @@ pub(crate) fn object_is_valid(guid: u64) -> i8 {
     i8::from(with_object(guid, |_| ()).is_some())
 }
 
+/// Reports a missing native object before looking for its animation controller.
+pub(crate) fn stop_all_animation(guid: u64) -> i32 {
+    if object_is_valid(guid) == 0 {
+        return -9;
+    }
+    record_unimplemented("SACS_StopAllAnimationImpl");
+    -8
+}
+
+/// Returns the original default output for an unplaced saved Location component.
+pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
+    let location = with_object(guid, |object| object.location).flatten()?;
+    if location.flags == 0 && location.x == 0.0 && location.z == 0.0 && location.level == i32::MAX {
+        return Some((0, location.level, -1));
+    }
+    record_unimplemented("Objects_GetLocation");
+    None
+}
+
 pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = with_object(guid, |object| object.catalog).flatten() {
@@ -378,10 +397,9 @@ pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
 
 #[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
-    if pre_init == 0
-        || with_object(guid, |object| object.managed_record)
-            .flatten()
-            .is_none()
+    if with_object(guid, |object| object.managed_record)
+        .flatten()
+        .is_none()
     {
         return std::ptr::null_mut();
     }
@@ -395,6 +413,7 @@ pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
 mod tests {
     use super::*;
     use oh_dbpf::Tgi;
+    use oh_world::native_objects::NativeLocation;
 
     #[test]
     fn exposes_placed_objects_but_rejects_unrestored_native_payloads() -> Result<()> {
@@ -413,6 +432,12 @@ mod tests {
                 preset: None,
                 visual: None,
                 managed_record: Some(11),
+                location: Some(NativeLocation {
+                    flags: 0,
+                    x: 0.0,
+                    z: 0.0,
+                    level: i32::MAX,
+                }),
                 transform: None,
             }])
         };
@@ -439,6 +464,10 @@ mod tests {
         assert!(can_post_load(handle));
         assert_eq!(global_object_manager_id(), 57);
         assert_eq!(object_is_valid(guid), 1);
+        assert_eq!(stop_all_animation(0), -9);
+        assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
+        assert_eq!(object_location(0), None);
+        assert!(can_post_load(handle));
         assert_eq!(
             object_resource_key(guid),
             [0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 8, 7, 6, 5, 4, 3, 2, 1]

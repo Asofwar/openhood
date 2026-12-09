@@ -12,6 +12,7 @@ mod animation;
 const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
 const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
+const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 
 /// A version-twenty placement container with an opaque record region.
 #[derive(Debug)]
@@ -43,6 +44,15 @@ pub struct PlacementTransform {
     pub position: [f32; 3],
     pub rotation: [f32; 4],
     pub parent: Option<ParentSlot>,
+}
+
+/// Saved Location fields. Lot and room identifiers are runtime values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementLocation {
+    pub flags: u32,
+    pub x: f32,
+    pub z: f32,
+    pub level: i32,
 }
 
 /// A parent object and the named attachment slot stored with the child.
@@ -91,6 +101,8 @@ pub struct PlacementScript<'a> {
 pub struct Placement<'a> {
     pub prefix: PlacementPrefix,
     pub transform: Option<PlacementTransform>,
+    /// Saved Location component, when present.
+    pub location: Option<PlacementLocation>,
     /// Whole-plant transforms from the legacy SpeedTree component, when available.
     pub plants: Option<PlantGroup>,
     /// Key ordinal of the attachment-slot resource referenced by this object.
@@ -118,6 +130,7 @@ impl<'a> Placements<'a> {
             let (prefix, components) = parse_placement_prefix(records)?;
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
+            let mut location = None;
             let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
@@ -144,6 +157,9 @@ impl<'a> Placements<'a> {
                             .map(|preset| model_preset = preset)
                     }
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
+                    (LOCATION_COMPONENT, 3 | 4) => {
+                        read_location(&mut reader, version).map(|value| location = Some(value))
+                    }
                     (0xc602_cd31, 0) => {
                         read_plant_group(&mut reader, keys).map(|value| plants = value)
                     }
@@ -159,6 +175,7 @@ impl<'a> Placements<'a> {
             visit(Placement {
                 prefix,
                 transform,
+                location,
                 plants,
                 slots_ref,
                 texture_recipes,
@@ -365,6 +382,18 @@ fn read_script<'a>(reader: &mut Reader<'a>) -> Result<Option<PlacementScript<'a>
     }))
 }
 
+fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocation, Error> {
+    let location = PlacementLocation {
+        flags: u32::from_le_bytes(reader.array()?),
+        x: f32::from_le_bytes(reader.array()?),
+        z: f32::from_le_bytes(reader.array()?),
+        level: i32::from_le_bytes(reader.array()?),
+    };
+    // The trailing float fields are retained in Placement::record_bytes.
+    reader.take(if version == 4 { 8 } else { 4 })?;
+    Ok(location)
+}
+
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
         (0xee17_c6ad, 7) => return animation::read_component(reader),
@@ -390,8 +419,6 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             5
         }
         (0x3fc4_0859, 2) => 0,
-        (0x4619_22c8, 3) => 20,
-        (0x4619_22c8, 4) => 24,
         (0x80d9_1e9e, 3) => {
             reader.skip(2)?;
             u32::from_be_bytes(reader.array()?) as usize
@@ -490,6 +517,42 @@ mod tests {
             bytes.extend(version.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn reads_location_versions_without_consuming_the_next_record() {
+        for version in [3, 4] {
+            let mut first = record(42, &[LOCATION_COMPONENT]);
+            first.extend(32_u32.to_le_bytes());
+            first.extend(12.5_f32.to_le_bytes());
+            first.extend((-6.25_f32).to_le_bytes());
+            first.extend((-2_i32).to_le_bytes());
+            first.extend(1.25_f32.to_le_bytes());
+            if version == 4 {
+                first.extend(0.001_f32.to_le_bytes());
+            }
+            let second = record(43, &[]);
+            let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+            let data = without_trailer(&records, 2, &[(LOCATION_COMPONENT, version)]);
+            let placements = parse_placements(&data).unwrap();
+            let keys = KeyTable {
+                keys: BTreeMap::new(),
+                tail: &[],
+            };
+            let mut found = Vec::new();
+            placements
+                .read_records(&keys, |row| found.push(row))
+                .unwrap();
+            let location = found[0].location.unwrap();
+            assert_eq!(
+                (location.flags, location.x, location.z, location.level),
+                (32, 12.5, -6.25, -2)
+            );
+            assert_eq!(found[0].record_bytes, first);
+            assert_eq!(found[1].prefix.id, 43);
+            assert_eq!(found[1].record_bytes, second);
+            assert!(found[1].location.is_none());
+        }
     }
 
     #[test]
