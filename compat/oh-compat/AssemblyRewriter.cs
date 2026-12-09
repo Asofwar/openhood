@@ -87,9 +87,11 @@ namespace OpenHood.Compat
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
+                bool objectCreationRepaired = RepairObjectCreation(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !checksumRedirected && !continuationRedirected)
+                    && !fieldLookupRedirected && !checksumRedirected && !objectCreationRepaired
+                    && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -100,6 +102,71 @@ namespace OpenHood.Compat
                     return output.ToArray();
                 }
             }
+        }
+
+        private static bool RepairObjectCreation(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || module.Mvid != new Guid("68bdb599-81c9-42aa-a5f2-20f2cf7ae4d2"))
+                return false;
+
+            var simulator = module.GetType("ScriptCore.Simulator");
+            var create = simulator == null ? null : simulator.Methods.SingleOrDefault(method =>
+                method.Name == "CreateObject" && !method.IsStatic && method.HasBody
+                && method.ReturnType.FullName == "Sims3.SimIFace.ObjectGuid"
+                && method.Parameters.Count == 2
+                && method.Parameters[0].ParameterType.FullName == "Sims3.SimIFace.ResourceKey"
+                && method.Parameters[1].ParameterType.FullName == "System.Collections.Hashtable");
+            if (create == null || create.Body.CodeSize != 0x304 || create.Body.Variables.Count != 26
+                || create.Body.ExceptionHandlers.Count != 4)
+                return false;
+
+            var instructions = create.Body.Instructions;
+            return RepairObjectCreationReturns(create,
+                instructions.SingleOrDefault(instruction => instruction.Offset == 0x2ac),
+                instructions.SingleOrDefault(instruction => instruction.Offset == 0x2da),
+                instructions.SingleOrDefault(instruction => instruction.Offset == 0x2db),
+                instructions.SingleOrDefault(instruction => instruction.Offset == 0x303));
+        }
+
+        private static bool RepairObjectCreationReturns(MethodDefinition method, Instruction firstAddress,
+            Instruction firstReturn, Instruction secondAddress, Instruction secondReturn)
+        {
+            if (firstAddress == null || firstAddress.OpCode != OpCodes.Ldloca_S
+                || secondAddress == null || secondAddress.OpCode != OpCodes.Ldloca_S
+                || firstReturn == null || firstReturn.OpCode != OpCodes.Ret
+                || secondReturn == null || secondReturn.OpCode != OpCodes.Ret
+                || firstReturn.Next != secondAddress
+                || method.Body.Variables.Count == 0)
+                return false;
+
+            var local = method.Body.Variables[0];
+            if (!ReferenceEquals(firstAddress.Operand, local) || !ReferenceEquals(secondAddress.Operand, local)
+                || local.VariableType.FullName != method.ReturnType.FullName
+                || !HasObjectCreationHook(firstReturn, method.ReturnType.FullName)
+                || !HasObjectCreationHook(secondReturn, method.ReturnType.FullName))
+                return false;
+
+            // The overlay constructs both values on the stack, leaving the original local addresses unused.
+            firstAddress.OpCode = OpCodes.Nop;
+            firstAddress.Operand = null;
+            secondAddress.OpCode = OpCodes.Nop;
+            secondAddress.Operand = null;
+            return true;
+        }
+
+        private static bool HasObjectCreationHook(Instruction ret, string guid)
+        {
+            var hookCall = ret.Previous;
+            var boolean = hookCall == null ? null : hookCall.Previous;
+            var construction = boolean == null ? null : boolean.Previous;
+            return construction != null && construction.OpCode == OpCodes.Newobj
+                && construction.Operand is MethodReference
+                && ((MethodReference)construction.Operand).FullName == "System.Void " + guid + "::.ctor(System.UInt64)"
+                && boolean.OpCode == OpCodes.Ldc_I4_1
+                && hookCall.OpCode == OpCodes.Call && hookCall.Operand is MethodReference
+                && ((MethodReference)hookCall.Operand).FullName ==
+                    guid + " ScriptCore.ExceptionTrap::ProcessObjectGuid(" + guid + ",System.Boolean)";
         }
 
         private static bool BindUnsignedSelfReference(ModuleDefinition module)

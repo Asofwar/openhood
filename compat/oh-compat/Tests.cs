@@ -19,6 +19,7 @@ internal static class Tests
         FindsUnambiguousSuspendedCalls();
         DeclinesAnchorsWithUnresolvedCallTokens();
         UsesChecksumOnlyInSavedTaskReader();
+        RepairsBothObjectCreationReturnStacks();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -26,6 +27,88 @@ internal static class Tests
         Check(AssemblyRewriter.ClearDependencies(), "release dependency metadata");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "register dependency again after clearing");
         AssemblyRewriter.ClearDependencies();
+    }
+
+    private static void RepairsBothObjectCreationReturnStacks()
+    {
+        using (var output = new MemoryStream())
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("CreateObjectStackFixture", new Version(1, 0)),
+            "CreateObjectStackFixture", ModuleKind.Dll))
+        {
+            var module = fixture.MainModule;
+            var guid = new TypeDefinition("Fixture", "Guid", TypeAttributes.Public | TypeAttributes.Sealed,
+                module.ImportReference(typeof(ValueType)));
+            module.Types.Add(guid);
+            var value = new FieldDefinition("Value", FieldAttributes.Public, module.TypeSystem.UInt64);
+            guid.Fields.Add(value);
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                module.TypeSystem.Void);
+            ctor.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+            guid.Methods.Add(ctor);
+            var il = ctor.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Stfld, value);
+            il.Emit(OpCodes.Ret);
+
+            var trap = new TypeDefinition("ScriptCore", "ExceptionTrap", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(trap);
+            var hook = new MethodDefinition("ProcessObjectGuid", MethodAttributes.Public | MethodAttributes.Static, guid);
+            hook.Parameters.Add(new ParameterDefinition(guid));
+            hook.Parameters.Add(new ParameterDefinition(module.TypeSystem.Boolean));
+            trap.Methods.Add(hook);
+            il = hook.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarga_S, hook.Parameters[0]);
+            il.Emit(OpCodes.Ldfld, value);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Conv_U8);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Newobj, ctor);
+            il.Emit(OpCodes.Ret);
+
+            var create = new MethodDefinition("Create", MethodAttributes.Public | MethodAttributes.Static, guid);
+            create.Parameters.Add(new ParameterDefinition(module.TypeSystem.Boolean));
+            trap.Methods.Add(create);
+            create.Body.InitLocals = true;
+            var local = new VariableDefinition(guid);
+            create.Body.Variables.Add(local);
+            var firstAddress = Instruction.Create(OpCodes.Ldloca_S, local);
+            var secondAddress = Instruction.Create(OpCodes.Ldloca_S, local);
+            var firstReturn = Instruction.Create(OpCodes.Ret);
+            var secondReturn = Instruction.Create(OpCodes.Ret);
+            il = create.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brfalse_S, secondAddress);
+            il.Append(firstAddress);
+            il.Emit(OpCodes.Ldc_I8, 11L);
+            il.Emit(OpCodes.Newobj, ctor);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Call, hook);
+            il.Append(firstReturn);
+            il.Append(secondAddress);
+            il.Emit(OpCodes.Ldc_I8, 21L);
+            il.Emit(OpCodes.Newobj, ctor);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Call, hook);
+            il.Append(secondReturn);
+
+            var repair = typeof(AssemblyRewriter).GetMethod("RepairObjectCreationReturns",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            object[] args = { create, firstAddress, firstReturn, secondAddress, secondReturn };
+            Check((bool)repair.Invoke(null, args), "repair both object creation return paths");
+            Check(!(bool)repair.Invoke(null, args), "object creation repair is idempotent");
+            fixture.Write(output);
+            var image = output.ToArray();
+            Check(ReferenceEquals(image, AssemblyRewriter.Rewrite(image)), "do not rewrite an unrelated assembly");
+            var managed = System.Reflection.Assembly.Load(image).GetType(trap.FullName).GetMethod("Create");
+            var first = managed.Invoke(null, new object[] { true });
+            var second = managed.Invoke(null, new object[] { false });
+            var field = first.GetType().GetField("Value");
+            Check(Equals(field.GetValue(first), 12ul) && Equals(field.GetValue(second), 22ul),
+                "both installed-stack patterns preserve the hook argument and return its result");
+        }
     }
 
     private static void ChecksumsNormalizedCil()
