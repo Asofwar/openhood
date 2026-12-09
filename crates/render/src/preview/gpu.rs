@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -143,6 +143,14 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    fn has_solid_part(&self, part: usize) -> bool {
+        (!self.is_baked_lot || self.part_images[part].is_some())
+            && self
+                .mirrors
+                .as_ref()
+                .is_none_or(|mirrors| mirrors.ordinals.binary_search(&part).is_err())
+    }
+
     /// Marks a ground surface so its baked color can receive terrain fog.
     pub fn mark_as_terrain(&mut self) {
         self.is_terrain = true;
@@ -422,6 +430,24 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
+}
+
+enum InstanceDraw {
+    Batched(Range<u32>),
+    Individual(Range<u32>),
+}
+
+impl InstanceDraw {
+    fn encode(&self, pass: &mut RenderPass<'_>, indices: &Range<u32>) {
+        match self {
+            Self::Batched(instances) => pass.draw_indexed(indices.clone(), 0, instances.clone()),
+            Self::Individual(instances) => {
+                for instance in instances.clone() {
+                    pass.draw_indexed(indices.clone(), 0, instance..instance + 1);
+                }
+            }
+        }
+    }
 }
 
 /// Color and depth attachments for the model viewport.
@@ -1264,8 +1290,22 @@ impl PreviewRenderer {
                 Draw::Solid(mesh, parts) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    self.draw_solid(&mut pass, mesh, parts, 0..1, false, None);
-                    self.draw_mirrors(&mut pass, mesh, parts, 0..1, None, false);
+                    self.draw_solid(
+                        &mut pass,
+                        mesh,
+                        parts,
+                        InstanceDraw::Batched(0..1),
+                        false,
+                        None,
+                    );
+                    self.draw_mirrors(
+                        &mut pass,
+                        mesh,
+                        parts,
+                        InstanceDraw::Batched(0..1),
+                        None,
+                        false,
+                    );
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -1276,7 +1316,7 @@ impl PreviewRenderer {
                             &mut pass,
                             batch.mesh,
                             None,
-                            batch.instances.clone(),
+                            InstanceDraw::Batched(batch.instances.clone()),
                             false,
                             None,
                         );
@@ -1286,7 +1326,7 @@ impl PreviewRenderer {
                             &mut pass,
                             batch.mesh,
                             None,
-                            batch.instances.clone(),
+                            InstanceDraw::Batched(batch.instances.clone()),
                             None,
                             false,
                         );
@@ -1312,7 +1352,7 @@ impl PreviewRenderer {
         pass: &mut RenderPass<'_>,
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
-        instances: std::ops::Range<u32>,
+        instances: InstanceDraw,
         probe: Option<&GpuCube>,
         preserve_alpha: bool,
     ) {
@@ -1338,7 +1378,7 @@ impl PreviewRenderer {
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         for &part in &mirrors.ordinals {
             if parts.is_none_or(|parts| parts.contains(&part)) {
-                pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+                instances.encode(pass, &mesh.draws[part]);
             }
         }
     }
@@ -1348,7 +1388,7 @@ impl PreviewRenderer {
         pass: &mut RenderPass<'_>,
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
-        instances: std::ops::Range<u32>,
+        instances: InstanceDraw,
         use_bloom: bool,
         fullbright_pipelines: Option<(&RenderPipeline, &RenderPipeline)>,
     ) {
@@ -1359,12 +1399,7 @@ impl PreviewRenderer {
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);
         let draw_part = |part: usize| {
-            if (mesh.is_baked_lot && mesh.part_images[part].is_none())
-                || mesh
-                    .mirrors
-                    .as_ref()
-                    .is_some_and(|mirrors| mirrors.ordinals.binary_search(&part).is_ok())
-            {
+            if !mesh.has_solid_part(part) {
                 return;
             }
             if let Some(((material, (unlit, regular)), binding)) = fullbright
@@ -1373,7 +1408,7 @@ impl PreviewRenderer {
                 pass.set_pipeline(unlit);
                 pass.set_vertex_buffer(3, material.colors.slice(..));
                 pass.set_bind_group(1, binding, &[]);
-                pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+                instances.encode(pass, &mesh.draws[part]);
                 pass.set_pipeline(regular);
                 return;
             }
@@ -1387,7 +1422,7 @@ impl PreviewRenderer {
             .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
             .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
-            pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+            instances.encode(pass, &mesh.draws[part]);
         };
         if let Some(parts) = parts {
             parts.iter().copied().for_each(draw_part);

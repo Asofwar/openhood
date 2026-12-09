@@ -1514,6 +1514,7 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
             buffer: &instances,
             transforms: &[Instance::new([100.0, 2.0, 2.0], 1., 0.)],
             batches: &batches,
+            individual_draws: false,
         }),
     };
     // The color pass overwrites the same GPU instance slot with an offscreen transform.
@@ -1523,6 +1524,7 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
             buffer: &instances,
             transforms: &[Instance::new([2.0, 2.0, 2.0], 1., 0.)],
             batches: &batches,
+            individual_draws: false,
         }),
     };
     let mut outside = TerrainGrid::new([1; 2], 4.0, &[2.0; 4])?.mesh(1)?;

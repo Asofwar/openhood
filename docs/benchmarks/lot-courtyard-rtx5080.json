@@ -1,0 +1,939 @@
+{
+  "adapter": {
+    "backend": "Vulkan",
+    "device_id": 11266,
+    "device_type": "DiscreteGpu",
+    "driver": "NVIDIA",
+    "driver_info": "621.40",
+    "name": "NVIDIA GeForce RTX 5080",
+    "vendor_id": 4318
+  },
+  "arch": "x86_64",
+  "build": "release",
+  "os": "windows",
+  "runs": [
+    {
+      "background_assets_ready_ms": 1.3319,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.1915998333333331,
+        "p50": 0.1803,
+        "p95": 0.2434,
+        "p99": 0.40690000000000004
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.09995483333333337,
+        "p50": 0.0882,
+        "p95": 0.1461,
+        "p99": 0.1749
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.026269333333333332,
+          "p50": 0.026272,
+          "p95": 0.036288,
+          "p99": 0.03664
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.007111466666666667,
+            "p50": 0.007904,
+            "p95": 0.008736,
+            "p99": 0.009184
+          },
+          {
+            "count": 60,
+            "mean": 0.005978133333333332,
+            "p50": 0.005888,
+            "p95": 0.006784,
+            "p99": 0.00848
+          },
+          {
+            "count": 60,
+            "mean": 0.004020266666666666,
+            "p50": 0.003968,
+            "p95": 0.00448,
+            "p99": 0.005664
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 5219.211220608236,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 2.7748,
+      "resource_loads_total": 10,
+      "run": 1,
+      "warmup_laps": 68,
+      "warmup_ms": 1504.0922,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 0.8101,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.21352349999999978,
+        "p50": 0.19340000000000002,
+        "p95": 0.32489999999999997,
+        "p99": 0.3914
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.086034,
+        "p50": 0.0741,
+        "p95": 0.1422,
+        "p99": 0.1709
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.05375253333333334,
+          "p50": 0.049504,
+          "p95": 0.072544,
+          "p99": 0.288896
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 4683.325254597274,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.7545,
+      "resource_loads_total": 10,
+      "run": 1,
+      "warmup_laps": 93,
+      "warmup_ms": 1524.7668999999999,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 1.0659,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.26090700000000006,
+        "p50": 0.2388,
+        "p95": 0.3925,
+        "p99": 0.6471
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.14821633333333326,
+        "p50": 0.1298,
+        "p95": 0.24509999999999998,
+        "p99": 0.34959999999999997
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.02482560000000001,
+          "p50": 0.025056,
+          "p95": 0.034464,
+          "p99": 0.035232
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.006903466666666666,
+            "p50": 0.007712,
+            "p95": 0.008576,
+            "p99": 0.009024
+          },
+          {
+            "count": 60,
+            "mean": 0.005964266666666667,
+            "p50": 0.005888,
+            "p95": 0.006624,
+            "p99": 0.006944
+          },
+          {
+            "count": 60,
+            "mean": 0.003933866666666666,
+            "p50": 0.003936,
+            "p95": 0.004384,
+            "p99": 0.00464
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 3832.7833289256314,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.5542,
+      "resource_loads_total": 10,
+      "run": 1,
+      "warmup_laps": 54,
+      "warmup_ms": 1514.476,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 0.7681,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.1385438333333333,
+        "p50": 0.12840000000000001,
+        "p95": 0.1889,
+        "p99": 0.2761
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.07251966666666675,
+        "p50": 0.0637,
+        "p95": 0.1146,
+        "p99": 0.1434
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.021531199999999997,
+          "p50": 0.022112,
+          "p95": 0.029792,
+          "p99": 0.030176
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 7217.932230834286,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.8342,
+      "resource_loads_total": 10,
+      "run": 2,
+      "warmup_laps": 86,
+      "warmup_ms": 1505.6175,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 1.0663999999999998,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.2108425000000002,
+        "p50": 0.1991,
+        "p95": 0.2693,
+        "p99": 0.3941
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.12265916666666657,
+        "p50": 0.1118,
+        "p95": 0.1709,
+        "p99": 0.21230000000000002
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.025079466666666668,
+          "p50": 0.025248,
+          "p95": 0.034816,
+          "p99": 0.03568
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.007054933333333333,
+            "p50": 0.007968,
+            "p95": 0.008736,
+            "p99": 0.00928
+          },
+          {
+            "count": 60,
+            "mean": 0.006011200000000002,
+            "p50": 0.006016,
+            "p95": 0.006624,
+            "p99": 0.00672
+          },
+          {
+            "count": 60,
+            "mean": 0.004009066666666666,
+            "p50": 0.003968,
+            "p95": 0.00448,
+            "p99": 0.004608
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 4742.876791918134,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.6374,
+      "resource_loads_total": 10,
+      "run": 2,
+      "warmup_laps": 59,
+      "warmup_ms": 1509.7591000000002,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 0.9271,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.2329150000000001,
+        "p50": 0.22340000000000002,
+        "p95": 0.29,
+        "p99": 0.4215
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.1296924999999999,
+        "p50": 0.1199,
+        "p95": 0.1804,
+        "p99": 0.2161
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.0248768,
+          "p50": 0.025056,
+          "p95": 0.034688,
+          "p99": 0.035488
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.0069024,
+            "p50": 0.007744,
+            "p95": 0.008544,
+            "p99": 0.009376
+          },
+          {
+            "count": 60,
+            "mean": 0.005965866666666668,
+            "p50": 0.005952,
+            "p95": 0.006688,
+            "p99": 0.00672
+          },
+          {
+            "count": 60,
+            "mean": 0.0039664,
+            "p50": 0.003904,
+            "p95": 0.004576,
+            "p99": 0.004864
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 4293.4117596548085,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.8622999999999998,
+      "resource_loads_total": 10,
+      "run": 2,
+      "warmup_laps": 57,
+      "warmup_ms": 1518.2984,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 0.9931,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.22121766666666673,
+        "p50": 0.2097,
+        "p95": 0.28850000000000003,
+        "p99": 0.3892
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.13116399999999995,
+        "p50": 0.1199,
+        "p95": 0.191,
+        "p99": 0.2297
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.025054400000000008,
+          "p50": 0.025152,
+          "p95": 0.034848,
+          "p99": 0.035488
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.007058133333333336,
+            "p50": 0.007936,
+            "p95": 0.008672,
+            "p99": 0.008928
+          },
+          {
+            "count": 60,
+            "mean": 0.005992533333333337,
+            "p50": 0.005984,
+            "p95": 0.006624,
+            "p99": 0.00688
+          },
+          {
+            "count": 60,
+            "mean": 0.003964266666666666,
+            "p50": 0.003936,
+            "p95": 0.00448,
+            "p99": 0.0048
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 4520.434624721051,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 24.045,
+        "p50": 24.0,
+        "p95": 36.0,
+        "p99": 36.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.5209,
+      "resource_loads_total": 10,
+      "run": 3,
+      "warmup_laps": 56,
+      "warmup_ms": 1512.3914,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 1.1259,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.21909566666666644,
+        "p50": 0.20650000000000002,
+        "p95": 0.3067,
+        "p99": 0.4198
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.12688750000000007,
+        "p50": 0.1128,
+        "p95": 0.1851,
+        "p99": 0.2474
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.0248848,
+          "p50": 0.025088,
+          "p95": 0.034976,
+          "p99": 0.035968
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.006886933333333333,
+            "p50": 0.007744,
+            "p95": 0.008576,
+            "p99": 0.009088
+          },
+          {
+            "count": 60,
+            "mean": 0.005968,
+            "p50": 0.005984,
+            "p95": 0.006592,
+            "p99": 0.006752
+          },
+          {
+            "count": 60,
+            "mean": 0.003897066666666666,
+            "p50": 0.003872,
+            "p95": 0.00448,
+            "p99": 0.004544
+          }
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 4564.216240394231,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.9253,
+      "resource_loads_total": 10,
+      "run": 3,
+      "warmup_laps": 58,
+      "warmup_ms": 1502.9091,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 1.7159,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 0.14325766666666667,
+        "p50": 0.1315,
+        "p95": 0.1941,
+        "p99": 0.3051
+      },
+      "cpu_cache_peak_bytes": 53894,
+      "cpu_submit_ms_per_draw": {
+        "count": 600,
+        "mean": 0.07193116666666663,
+        "p50": 0.0618,
+        "p95": 0.1147,
+        "p99": 0.1295
+      },
+      "drawn_objects": {
+        "count": 600,
+        "mean": 9.84,
+        "p50": 9.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.021381333333333332,
+          "p50": 0.021728,
+          "p95": 0.029728,
+          "p99": 0.030816
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          1,
+          2
+        ],
+        "drawn": 15,
+        "issues": [
+          "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+        ],
+        "neighborhood_lods": 0,
+        "placed": 16,
+        "sea_resident": false,
+        "world_terrain_chunks": 0
+      },
+      "mean_samples_per_second": 6980.429203323615,
+      "measured_issues": [
+        "Object 16 is an expected demo omission. cannot open 01D10F34:4F480007:00000000000003E7: missing model 01D10F34:4F480007:00000000000003E7"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "object_draw_calls": {
+        "count": 600,
+        "mean": 8.59,
+        "p50": 7.0,
+        "p95": 12.0,
+        "p99": 12.0
+      },
+      "object_gpu_peak_bytes": 44996,
+      "open_ms": 1.658,
+      "resource_loads_total": 10,
+      "run": 3,
+      "warmup_laps": 86,
+      "warmup_ms": 1513.2202000000002,
+      "world_terrain_draws": {
+        "count": 600,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      }
+    }
+  ],
+  "schema_version": 1,
+  "settings": {
+    "clear_noon": false,
+    "gpu_single_draw_samples": 60,
+    "lot_budget_bytes": 67108864,
+    "lot_key": null,
+    "renders_per_sample": 1,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "route": "courtyard-v1",
+    "runs_per_mode": 3,
+    "samples_per_run": 600,
+    "shadow_cascade_resolution": 1024,
+    "shadow_caster_margin_m": 24.0,
+    "shadow_distance_m": 64.0,
+    "shadow_split_weight": 0.550000011920929,
+    "warmup_min_ms": 1500,
+    "warmup_samples_per_lap": 120,
+    "world": null
+  },
+  "tracy": true
+}

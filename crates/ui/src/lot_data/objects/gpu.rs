@@ -50,10 +50,18 @@ pub struct PreparedObjectDraw<'a> {
 impl PreparedObjectDraw<'_> {
     /// Borrows the instance stream for drawing alongside structures and terrain.
     pub fn scene_instances(&self) -> SceneInstances<'_> {
+        self.scene_instances_with_individual_draws(false)
+    }
+
+    pub fn scene_instances_with_individual_draws(
+        &self,
+        individual_draws: bool,
+    ) -> SceneInstances<'_> {
         SceneInstances {
             buffer: self.buffer,
             transforms: self.transforms,
             batches: &self.batches,
+            individual_draws,
         }
     }
 }
