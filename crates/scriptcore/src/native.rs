@@ -95,4 +95,18 @@ unsafe fn read_string<T: Default + Copy + PartialEq>(pointer: *const T) -> Optio
     Some(data)
 }
 
+/// Reports unavailable servers through the managed login boundary.
+///
+/// A non-null output must point to the writable LPWStr slot supplied by Mono.
+pub(super) unsafe fn offline_login(error_message: *mut core::ffi::c_void) -> u32 {
+    if !error_message.is_null() {
+        unsafe {
+            error_message
+                .cast::<*mut u16>()
+                .write(core::ptr::null_mut())
+        };
+    }
+    5 // ScriptCore.OnlineFeatures.Login sets serversDown for this result.
+}
+
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));

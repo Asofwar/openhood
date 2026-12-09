@@ -343,6 +343,20 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::stopwatch::is_running(_arg0)",
             ),
+            (
+                "ScriptCore.OnlineFeatures",
+                "OnlineFeaturesHost_IsSims3ServiceUnreachable"
+                | "OnlineFeaturesHost_IsStatusUpdateComplete",
+            ) => (Scalar("i8"), &[], "1"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_Login") => (
+                Scalar("u32"),
+                &[AbiKind::WideString, AbiKind::WideString, Pointer],
+                "unsafe { crate::native::offline_login(_arg2) }",
+            ),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetAvailableTravelSlot") => {
+                // Zero denotes an available host slot, not an offline session.
+                (Scalar("i32"), &[], "6")
+            }
             _ => return Ok(None),
         };
     if result != required_result || arguments != required_args {
@@ -567,6 +581,64 @@ mod tests {
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
         assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn online_status_checks_report_a_terminal_offline_state() {
+        for name in [
+            "OnlineFeaturesHost_IsSims3ServiceUnreachable",
+            "OnlineFeaturesHost_IsStatusUpdateComplete",
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", name, "i8");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.OnlineFeatures");
+            declaration["arguments"] = json!([]);
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(generated.rust_source.contains("\n    1\n}"));
+
+            declaration["module"] = json!("UTFConnector.dll");
+            let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(silent.rust_source.contains("\n    0\n}"));
+        }
+    }
+
+    #[test]
+    fn online_login_uses_the_verified_offline_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "OnlineFeaturesHost_Login",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.OnlineFeatures");
+        declaration["arguments"] = json!([
+            {"name": "username", "kind": "wstr"},
+            {"name": "password", "kind": "wstr"},
+            {"name": "errorMessage", "kind": "ptr"},
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::native::offline_login(_arg2)"));
+        assert!(generated.rust_source.contains("[REDACTED]"));
+        declaration["arguments"][2]["kind"] = json!("wstr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn offline_passport_does_not_advertise_a_host_slot() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "SocialFeaturesHost_GetAvailableTravelSlot",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.SocialFeatures");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains("\n    6\n}"));
     }
 
     #[test]
