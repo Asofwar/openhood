@@ -4,9 +4,10 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use oh_dbpf::Package;
+use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, save_metadata, types};
 
 const WORLD_MARKER: &str = "1a5tf1l3.dat";
@@ -23,7 +24,7 @@ pub(crate) struct IndexedSaveSlot {
 
 struct SaveWorld {
     stem: OsString,
-    package: Package,
+    package: Arc<Package>,
 }
 
 impl IndexedSaveSlot {
@@ -69,7 +70,7 @@ impl IndexedSaveSlot {
                 let stem = file.file_stem().context("save world has no file stem")?;
                 worlds.push(SaveWorld {
                     stem: stem.to_os_string(),
-                    package: world,
+                    package: Arc::new(world),
                 });
             } else if extension.eq_ignore_ascii_case("package") {
                 companions.push(Package::open(&file).context("open save companion container")?);
@@ -87,6 +88,10 @@ impl IndexedSaveSlot {
 
     pub(crate) fn active_world(&self) -> &Package {
         &self.worlds[self.active_world].package
+    }
+
+    pub(crate) fn active_world_package(&self) -> Arc<Package> {
+        Arc::clone(&self.worlds[self.active_world].package)
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
@@ -115,27 +120,26 @@ impl IndexedSaveSlot {
         save_metadata::parse_active_household(&bytes).context("parse active household metadata")
     }
 
-    pub(crate) fn has_active_lot(&self, lot_id: u64) -> bool {
+    pub(crate) fn active_lot_key(&self, lot_id: u64) -> Option<Tgi> {
         let entries = self.active_world().entries();
         let mut descriptors = entries
             .iter()
             .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.instance == lot_id);
-        let Some(descriptor) = descriptors.next() else {
-            return false;
-        };
+        let descriptor = descriptors.next()?;
         let mut locations = entries.iter().filter(|entry| {
             entry.tgi.type_id == types::LOT_LOCATION && entry.tgi.instance == lot_id
         });
         let expected = lot::companion_key(descriptor.tgi, types::LOT_LOCATION);
-        descriptors.next().is_none()
+        (descriptors.next().is_none()
             && locations.next().is_some_and(|entry| entry.tgi == expected)
-            && locations.next().is_none()
+            && locations.next().is_none())
+        .then_some(descriptor.tgi)
     }
 
     pub(crate) fn entry_count(&self) -> usize {
         self.worlds
             .iter()
-            .map(|world| &world.package)
+            .map(|world| world.package.as_ref())
             .chain(&self.companions)
             .map(|package| package.entries().len())
             .sum()
@@ -205,7 +209,7 @@ fn select_world(worlds: &[SaveWorld], marker: Option<&str>) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_dbpf::{PackageWriter, Tgi};
+    use oh_dbpf::PackageWriter;
 
     fn write_fixture(path: &Path, entries: u64) -> Result<()> {
         let mut writer = PackageWriter::new();
@@ -289,15 +293,15 @@ mod tests {
         };
         write_world(&[7])?;
         let slot = IndexedSaveSlot::open(&slot_path)?;
-        assert!(slot.has_active_lot(40));
-        assert!(!slot.has_active_lot(41));
+        assert_eq!(slot.active_lot_key(40), Some(description));
+        assert_eq!(slot.active_lot_key(41), None);
         drop(slot);
 
         write_world(&[7, 9])?;
-        assert!(!IndexedSaveSlot::open(&slot_path)?.has_active_lot(40));
+        assert_eq!(IndexedSaveSlot::open(&slot_path)?.active_lot_key(40), None);
 
         write_world(&[9])?;
-        assert!(!IndexedSaveSlot::open(&slot_path)?.has_active_lot(40));
+        assert_eq!(IndexedSaveSlot::open(&slot_path)?.active_lot_key(40), None);
         Ok(())
     }
 
@@ -327,6 +331,9 @@ mod tests {
         assert_eq!(slot.package_count(), 3);
         assert_eq!(slot.entry_count(), 6);
         assert_eq!(slot.active_world().entries().len(), 1);
+        let world = slot.active_world_package();
+        drop(slot);
+        assert_eq!(world.entries().len(), 1);
         Ok(())
     }
 
@@ -393,7 +400,7 @@ mod tests {
             .map(|stem| {
                 Ok(SaveWorld {
                     stem: stem.into(),
-                    package: Package::open(&world_path)?,
+                    package: Arc::new(Package::open(&world_path)?),
                 })
             })
             .collect::<Result<Vec<_>>>()?;

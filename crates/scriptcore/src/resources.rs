@@ -13,7 +13,10 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
-use oh_formats::types::XML;
+use oh_formats::{lot, types};
+use types::XML;
+
+use crate::save_resource_scope;
 use oh_vfs::{GameInstall, Vfs};
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
@@ -103,11 +106,33 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
         group: u32::from_le_bytes(resource_key[4..8].try_into().expect("resource group")),
         instance: u64::from_le_bytes(resource_key[8..].try_into().expect("resource instance")),
     };
-    i8::from(
-        XML_RESOURCES
+    i8::from(resource_exists_by_key(&key))
+}
+
+fn resource_exists_by_key(key: &Tgi) -> bool {
+    (key.type_id != XML && save_resource_scope::contains(key))
+        || XML_RESOURCES
             .get()
-            .is_some_and(|resources| resources.vfs.get(&key).is_some()),
-    )
+            .is_some_and(|resources| resources.vfs.get(key).is_some())
+}
+
+pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
+    let location = lot::companion_key(lot_key, types::LOT_LOCATION);
+    ensure!(
+        resource_exists_by_key(&lot_key) && resource_exists_by_key(&location),
+        "saved lot resources are unavailable from world lookup"
+    );
+    save_resource_scope::with_resource(&lot_key, |bytes| {
+        lot::parse_description(bytes)
+            .context("parse saved lot description through world lookup")?;
+        Ok(())
+    })?
+    .context("saved lot description is absent from the mounted world")?;
+    save_resource_scope::with_resource(&location, |bytes| {
+        ensure!(!bytes.is_empty(), "saved lot location resource is empty");
+        Ok(())
+    })?
+    .context("saved lot location is absent from the mounted world")
 }
 
 fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {

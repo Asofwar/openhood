@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::{save_slot::IndexedSaveSlot, world_load::index_lots};
+use crate::{resources, save_resource_scope, save_slot::IndexedSaveSlot, world_load::index_lots};
 
 const SLOT_ID: &str = "openhood-explicit-slot";
 
@@ -102,19 +102,30 @@ pub(crate) fn load(id: u32) -> i8 {
             return 0;
         }
     };
-    if household.household_id == 0
-        || household.lot_id == 0
-        || !slot.has_active_lot(household.lot_id)
-    {
+    let lot_key = slot
+        .active_lot_key(household.lot_id)
+        .filter(|_| household.household_id != 0 && household.lot_id != 0);
+    let Some(lot_key) = lot_key else {
         let _ = writeln!(
             io::stderr().lock(),
             "The selected save has no resolvable active household and lot references."
         );
         return 0;
+    };
+    let package = slot.active_world_package();
+    // Keep the handle live until the scoped, native-only reads finish.
+    let checked =
+        save_resource_scope::with_saved_world(package, || resources::read_saved_lot(lot_key));
+    if let Err(error) = checked {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot read the active lot from the saved world: {error:#}"
+        );
+        return 0;
     }
     let _ = writeln!(
         io::stderr().lock(),
-        "Read the active-household ID and matched its lot. Live world and household state were not restored."
+        "Read the active-household ID and matched its lot. Read the description and location from the mounted save world. Live world and household state were not restored."
     );
     // An identified household does not supply live world, object, or task state.
     0

@@ -1,0 +1,142 @@
+//! Exact resource lookup during a saved-world load.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{anyhow, ensure, Result};
+use oh_dbpf::{Package, Tgi};
+
+struct SavedWorld {
+    package: Arc<Package>,
+    entries: HashMap<Tgi, usize>,
+}
+
+static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
+
+struct MountGuard;
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+        *mounted = None;
+    }
+}
+
+/// Makes the selected world available only while the load operation runs.
+pub(crate) fn with_saved_world<R>(
+    package: Arc<Package>,
+    load: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    let mut entries = HashMap::with_capacity(package.entries().len());
+    for (index, entry) in package.entries().iter().enumerate() {
+        ensure!(
+            entries.insert(entry.tgi, index).is_none(),
+            "saved world contains duplicate resource keys"
+        );
+    }
+    {
+        let mut mounted = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+        ensure!(mounted.is_none(), "a saved world is already mounted");
+        *mounted = Some(SavedWorld { package, entries });
+    }
+    let _guard = MountGuard;
+    load()
+}
+
+/// Checks whether a precise key exists in the mounted save world.
+pub(crate) fn contains(key: &Tgi) -> bool {
+    SAVED_WORLD.lock().is_ok_and(|mounted| {
+        mounted
+            .as_ref()
+            .is_some_and(|world| world.entries.contains_key(key))
+    })
+}
+
+/// Reads an exact saved resource without holding the mount lock during decoding or inspection.
+pub(crate) fn with_resource<R>(
+    key: &Tgi,
+    read: impl FnOnce(&[u8]) -> Result<R>,
+) -> Result<Option<R>> {
+    let resource = {
+        let mounted = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+        mounted.as_ref().and_then(|world| {
+            world
+                .entries
+                .get(key)
+                .map(|&index| (Arc::clone(&world.package), index))
+        })
+    };
+    let Some((package, index)) = resource else {
+        return Ok(None);
+    };
+    let bytes = package.read(&package.entries()[index])?;
+    read(&bytes).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use anyhow::bail;
+    use oh_dbpf::PackageWriter;
+
+    use super::*;
+
+    const KEY: Tgi = Tgi {
+        type_id: 7,
+        group: 11,
+        instance: 13,
+    };
+
+    fn package_with(keys: &[Tgi]) -> Result<Arc<Package>> {
+        let mut writer = PackageWriter::new();
+        for &key in keys {
+            writer.add(key, b"saved fixture", true)?;
+        }
+        Ok(Arc::new(Package::from_bytes(writer.finish()?)?))
+    }
+
+    #[test]
+    fn mounts_exact_resources_exclusively_and_releases_on_all_outcomes() -> Result<()> {
+        assert!(!contains(&KEY));
+        assert_eq!(with_resource(&KEY, |_| Ok(()))?, None);
+
+        let package = package_with(&[KEY])?;
+        with_saved_world(Arc::clone(&package), || {
+            assert!(contains(&KEY));
+            let other_group = Tgi { group: 2, ..KEY };
+            assert!(!contains(&other_group));
+            assert_eq!(with_resource(&other_group, |_| Ok(()))?, None);
+            assert!(with_saved_world(Arc::clone(&package), || Ok(())).is_err());
+            let length = with_resource(&KEY, |bytes| {
+                assert!(contains(&KEY));
+                assert_eq!(bytes, b"saved fixture");
+                Ok(bytes.len())
+            })?;
+            assert_eq!(length, Some(b"saved fixture".len()));
+            Ok(())
+        })?;
+        assert!(!contains(&KEY));
+
+        assert!(with_saved_world(Arc::clone(&package), || -> Result<()> {
+            bail!("test failure");
+        })
+        .is_err());
+        assert!(!contains(&KEY));
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            with_saved_world(package, || -> Result<()> { panic!("test unwind") })
+        }));
+        assert!(panic.is_err());
+        assert!(!contains(&KEY));
+
+        let duplicate = package_with(&[KEY, KEY])?;
+        assert!(with_saved_world(duplicate, || Ok(())).is_err());
+        assert!(!contains(&KEY));
+        Ok(())
+    }
+}
