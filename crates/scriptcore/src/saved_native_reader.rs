@@ -1,5 +1,7 @@
 //! Scoped native state for managed save diagnostics.
 
+#[cfg(native_stubs)]
+use crate::saved_world_routing::SavedWorldRouting;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Mutex, PoisonError},
@@ -55,6 +57,8 @@ struct Readers {
 struct Reader {
     handle: u32,
     world: NativeObjects,
+    #[cfg(native_stubs)]
+    routing: Option<SavedWorldRouting>,
     global_object_group: u64,
     payloads: Vec<Option<SavedPayload>>,
     object_handles: HashMap<u32, usize>,
@@ -116,6 +120,7 @@ impl SavedNativeReader {
         payloads: Vec<Option<SavedPayload>>,
         global_object_group: u64,
         lots: Vec<SavedLotBinding>,
+        #[cfg(native_stubs)] routing: Option<SavedWorldRouting>,
     ) -> Result<Self> {
         let mut bindings = Vec::new();
         for binding in scripts {
@@ -151,6 +156,8 @@ impl SavedNativeReader {
         readers.active = Some(Reader {
             handle,
             world,
+            #[cfg(native_stubs)]
+            routing,
             global_object_group,
             payloads,
             object_handles: HashMap::new(),
@@ -298,6 +305,27 @@ pub(super) fn with_route<R>(handle: u32, action: impl FnOnce(&mut SavedRoute) ->
     })
 }
 
+#[cfg(native_stubs)]
+pub(super) fn replan_route(handle: u32) -> [u8; 72] {
+    let Ok(mut readers) = READERS.lock() else {
+        return crate::saved_routes::replan_unavailable();
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return crate::saved_routes::replan_unavailable();
+    };
+    let result = reader.object_handles.get(&handle).and_then(|&ordinal| {
+        let Some(SavedPayload::Route(route)) = reader.payloads.get_mut(ordinal)?.as_mut() else {
+            return None;
+        };
+        route.replan(&reader.world, reader.routing.as_ref())
+    });
+    result.unwrap_or_else(|| {
+        let count = reader.unimplemented.entry("Route_Replan").or_default();
+        *count = count.saturating_add(1);
+        crate::saved_routes::replan_unavailable()
+    })
+}
+
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
     with_payload(handle, |payload| match payload {
         SavedPayload::Driver(driver) => Some(action(driver)),
@@ -404,6 +432,8 @@ mod tests {
             ],
             57,
             vec![],
+            #[cfg(native_stubs)]
+            None,
         )?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
@@ -494,6 +524,8 @@ mod tests {
             ],
             59,
             vec![],
+            #[cfg(native_stubs)]
+            None,
         )?;
         let replacement_handle = replacement.handle();
         assert_ne!(replacement_handle, handle);

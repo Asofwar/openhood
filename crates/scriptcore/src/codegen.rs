@@ -279,7 +279,11 @@ fn native_forwarder(
             ),
             ("ScriptCore.Route", "Route_Replan") => (
                 AbiKind::Aggregate(72), &[Scalar("u32")],
-                "crate::saved_native_reader::record_unimplemented(\"Route_Replan\"); NativeAggregate72(crate::saved_routes::replan_unavailable())",
+                "NativeAggregate72(crate::saved_native_reader::replan_route(_arg0))",
+            ),
+            ("ScriptCore.Route", "Route_GetPathStartPoint") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_path_start(_arg0, _arg1, _arg2) }",
             ),
             ("ScriptCore.Route", "Route_DestroyRoute") => (
                 Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x25);",

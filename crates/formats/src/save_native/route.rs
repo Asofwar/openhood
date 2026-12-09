@@ -67,9 +67,9 @@ pub struct RouteGoal {
 /// Fields common to all persisted destination variants.
 #[derive(Debug, PartialEq)]
 pub struct Destination {
-    pub flags: u32,
-    pub scalar: f32,
-    pub options: Vec<f32>,
+    pub tag: u32,
+    pub weight: f32,
+    pub score_function_weights: Vec<f32>,
     pub shape: DestinationShape,
 }
 
@@ -84,11 +84,16 @@ pub enum DestinationShape {
         lot_id: u64,
     },
     Radial {
-        position: [f32; 3],
-        direction: [f32; 3],
+        cone_vector: [f32; 3],
+        center_point: [f32; 3],
         target_id: u64,
-        flags: u32,
-        ranges: [f32; 6],
+        facing_preference: u32,
+        cone_angle_radians: f32,
+        min_radius: f32,
+        max_radius: f32,
+        preferred_radius: f32,
+        preferred_spacing: f32,
+        vertical_raycast_offset: f32,
     },
     SlotArray {
         object_fields: [u64; 2],
@@ -223,9 +228,9 @@ pub fn parse_goal(bytes: &[u8]) -> Result<RouteGoal, Error> {
 
 fn parse_destination(input: &mut Reader<'_>) -> Result<Destination, Error> {
     let type_id = input.word()?;
-    let flags = input.word()?;
-    let scalar = input.float()?;
-    let options = input.counted(4, Reader::float)?;
+    let tag = input.word()?;
+    let weight = input.float()?;
+    let score_function_weights = input.counted(4, Reader::float)?;
     let shape = match type_id {
         POINT => DestinationShape::Point {
             position: input.floats()?,
@@ -235,11 +240,16 @@ fn parse_destination(input: &mut Reader<'_>) -> Result<Destination, Error> {
             lot_id: input.object()?,
         },
         RADIAL => DestinationShape::Radial {
-            position: input.floats()?,
-            direction: input.floats()?,
+            cone_vector: input.floats()?,
+            center_point: input.floats()?,
             target_id: input.object()?,
-            flags: input.word()?,
-            ranges: input.floats()?,
+            facing_preference: input.word()?,
+            cone_angle_radians: input.float()?,
+            min_radius: input.float()?,
+            max_radius: input.float()?,
+            preferred_radius: input.float()?,
+            preferred_spacing: input.float()?,
+            vertical_raycast_offset: input.float()?,
         },
         SLOTS => DestinationShape::SlotArray {
             object_fields: input.objects()?,
@@ -250,9 +260,9 @@ fn parse_destination(input: &mut Reader<'_>) -> Result<Destination, Error> {
         _ => return Err(Error::DestinationType(type_id)),
     };
     Ok(Destination {
-        flags,
-        scalar,
-        options,
+        tag,
+        weight,
+        score_function_weights,
         shape,
     })
 }

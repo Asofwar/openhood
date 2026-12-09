@@ -96,6 +96,14 @@ impl IndexedSaveSlot {
         &self.worlds[self.active_world].package
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn active_world_name(&self) -> Option<&str> {
+        let stem = self.worlds[self.active_world].stem.to_str()?;
+        let (name, token) = stem.rsplit_once("_0x")?;
+        (!name.is_empty() && token.len() == 8 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(name)
+    }
+
     pub(crate) fn active_world_package(&self) -> Arc<Package> {
         Arc::clone(&self.worlds[self.active_world].package)
     }

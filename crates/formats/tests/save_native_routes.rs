@@ -106,7 +106,9 @@ fn decodes_route_using_counted_offsets_and_resolves_exact_goal_type() {
 
     let linked = route.linked_goal(&table).unwrap().unwrap();
     assert_eq!(linked.trailing_values, [6.0, 7.0]);
-    assert_eq!(linked.destinations[0].options, [0.5]);
+    assert_eq!(linked.destinations[0].tag, 1);
+    assert_eq!(linked.destinations[0].weight, 2.0);
+    assert_eq!(linked.destinations[0].score_function_weights, [0.5]);
     assert_eq!(
         linked
             .destinations
@@ -120,11 +122,16 @@ fn decodes_route_using_counted_offsets_and_resolves_exact_goal_type() {
             },
             &DestinationShape::Lot { lot_id: 45 },
             &DestinationShape::Radial {
-                position: [1.0, 2.0, 3.0],
-                direction: [4.0, 5.0, 6.0],
+                cone_vector: [1.0, 2.0, 3.0],
+                center_point: [4.0, 5.0, 6.0],
                 target_id: 46,
-                flags: 12,
-                ranges: [1.5, 2.5, 3.5, 4.5, 5.5, 6.5],
+                facing_preference: 12,
+                cone_angle_radians: 1.5,
+                min_radius: 2.5,
+                max_radius: 3.5,
+                preferred_radius: 4.5,
+                preferred_spacing: 5.5,
+                vertical_raycast_offset: 6.5,
             },
             &DestinationShape::SlotArray {
                 object_fields: [47, 48],

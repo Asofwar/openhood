@@ -1,5 +1,6 @@
 //! Read-only world package indexing for the managed bootstrap.
 
+use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};
 use std::panic::catch_unwind;
@@ -10,6 +11,8 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::{lot, types};
 use oh_vfs::GameInstall;
+
+use crate::save_slot::IndexedSaveSlot;
 
 struct IndexedWorld {
     path: PathBuf,
@@ -82,6 +85,53 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
         entries: package.entries().len(),
         lots,
     })
+}
+
+/// Opens the installed counterpart of a save after confirming shared lot keys.
+pub(crate) fn open_saved_world_base(slot: &IndexedSaveSlot) -> Result<Package> {
+    let name = slot
+        .active_world_name()
+        .context("save world file has no installed-world name")?;
+    let root = env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|path| !path.is_empty())
+        .context("set OPENHOOD_GAME_DIR")?;
+    let root = PathBuf::from(root).canonicalize()?;
+    let user_dir = env::var_os("OPENHOOD_USER_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).canonicalize())
+        .transpose()?;
+    let user_worlds = user_dir.as_ref().map(|path| path.join("InstalledWorlds"));
+    let install = GameInstall::discover_with_user_content(&root, user_dir.as_deref())?;
+    let paths = install.sources().iter().map(|source| source.path());
+    let path = select_world(
+        name,
+        paths.filter(|path| {
+            path.starts_with(&root)
+                || user_worlds
+                    .as_ref()
+                    .is_some_and(|dir| path.starts_with(dir))
+        }),
+    )?
+    .canonicalize()?;
+    ensure!(
+        path.starts_with(&root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
+        "saved world source is outside the configured world directories"
+    );
+    let package = Package::open(&path).context("open the save's installed world")?;
+    let installed: HashSet<_> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .map(|entry| entry.tgi)
+        .collect();
+    ensure!(
+        slot.active_world()
+            .entries()
+            .iter()
+            .any(|entry| installed.contains(&entry.tgi)),
+        "the save and installed world share no lot descriptors"
+    );
+    Ok(package)
 }
 
 /// Counts lot locations and validates each lot descriptor in a world package.

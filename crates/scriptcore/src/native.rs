@@ -113,4 +113,19 @@ pub(super) unsafe fn offline_login(error_message: *mut core::ffi::c_void) -> u32
     5 // ScriptCore.OnlineFeatures.Login sets serversDown for this result.
 }
 
+/// Writes the first world-space waypoint of the requested native path.
+///
+/// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
+pub(super) unsafe fn write_route_path_start(
+    route: u32,
+    index: u32,
+    output: *mut core::ffi::c_void,
+) {
+    if !output.is_null() {
+        let point = crate::saved_native_reader::with_route(route, |route| route.path_start(index))
+            .unwrap_or_default();
+        unsafe { output.cast::<[f32; 3]>().write_unaligned(point) };
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));

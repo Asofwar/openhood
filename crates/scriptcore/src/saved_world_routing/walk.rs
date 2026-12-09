@@ -1,0 +1,404 @@
+//! Diagnostic search for exterior paths through the installed walking mesh.
+
+use std::{cmp::Reverse, collections::BinaryHeap, f32::consts::TAU};
+
+use oh_formats::{
+    save_native::route::{DestinationShape, RouteGoal},
+    world_routing::Node,
+};
+
+use super::SavedWorldRouting;
+
+const WALKING_MESH: u8 = 7;
+const MAX_CONNECTOR_DISTANCE: f32 = 8.0;
+const MAX_START_HEIGHT_DELTA: f32 = 0.125;
+const TERRAIN_SAMPLE_STEP: f32 = 0.25;
+
+#[derive(Debug)]
+pub(crate) struct WalkPlan {
+    /// World-space terrain samples from the persisted start to the candidate endpoint.
+    pub(crate) path: Vec<[f32; 3]>,
+    /// Tag of the destination whose disk contains the endpoint.
+    pub(crate) tag: u32,
+    /// Total length of the sampled three-dimensional path.
+    pub(crate) distance: f32,
+    /// Number of radial endpoint candidates generated during search.
+    pub(crate) sample_count: u32,
+    /// Number of generated candidates with an unobstructed endpoint connector.
+    pub(crate) accepted_count: u32,
+    /// Number of generated candidates whose endpoint connector was rejected.
+    pub(crate) rejected_count: u32,
+}
+
+struct RadialGoal {
+    center: [f32; 2],
+    radius: f32,
+    tag: u32,
+}
+
+struct Connection {
+    vertex: usize,
+    end: [f32; 2],
+    distance: f32,
+    tag: u32,
+}
+
+pub(super) fn plan(
+    world: &SavedWorldRouting,
+    start: [f32; 3],
+    goal: &RouteGoal,
+) -> Option<WalkPlan> {
+    let goals: Vec<_> = goal
+        .destinations
+        .iter()
+        .map(|destination| match &destination.shape {
+            DestinationShape::Radial {
+                center_point,
+                target_id: 0,
+                facing_preference: 0,
+                cone_angle_radians,
+                min_radius,
+                max_radius,
+                preferred_radius,
+                preferred_spacing,
+                vertical_raycast_offset,
+                ..
+            } if *cone_angle_radians == TAU
+                && *min_radius == 0.0
+                && *preferred_radius == -1.0
+                && *vertical_raycast_offset == 0.0
+                && max_radius.is_finite()
+                && *max_radius > 0.0
+                && preferred_spacing.is_finite()
+                && *preferred_spacing > 0.0
+                && center_point.iter().all(|value| value.is_finite()) =>
+            {
+                Some(RadialGoal {
+                    center: [center_point[0], center_point[2]],
+                    radius: *max_radius,
+                    tag: destination.tag,
+                })
+            }
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    if goals.is_empty() || !start.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let source = [start[0], start[2]];
+    let ground = world.heightmap.sample_height(start[0], start[2])?;
+    if (ground - start[1]).abs() > MAX_START_HEIGHT_DELTA {
+        return None;
+    }
+
+    let points: Vec<_> = world.graph.nodes.iter().map(world_point).collect();
+    let mut distance = vec![f32::INFINITY; points.len()];
+    let mut previous = vec![None; points.len()];
+    // The bits of finite, nonnegative f32 values sort in numeric order.
+    let mut queue = BinaryHeap::new();
+    for (index, (node, &point)) in world.graph.nodes.iter().zip(&points).enumerate() {
+        let length = horizontal_distance(source, point);
+        if length <= MAX_CONNECTOR_DISTANCE
+            && node.edges.iter().any(|edge| edge.kind == WALKING_MESH)
+            && clear_segment(world, source, point)
+        {
+            distance[index] = length;
+            queue.push(Reverse((length.to_bits(), index)));
+        }
+    }
+
+    let mut best: Option<Connection> = None;
+    let mut sample_count = 0_u32;
+    let mut accepted_count = 0_u32;
+    while let Some(Reverse((bits, index))) = queue.pop() {
+        let length = f32::from_bits(bits);
+        if length > distance[index] {
+            continue;
+        }
+        if best.as_ref().is_some_and(|best| length >= best.distance) {
+            break;
+        }
+        let point = points[index];
+        for goal in &goals {
+            let Some(end) = goal.connect_from(point) else {
+                continue;
+            };
+            sample_count = sample_count.saturating_add(1);
+            if !clear_segment(world, point, end) {
+                continue;
+            }
+            accepted_count = accepted_count.saturating_add(1);
+            let total = length + horizontal_distance(point, end);
+            if best.as_ref().map_or(true, |best| total < best.distance) {
+                best = Some(Connection {
+                    vertex: index,
+                    end,
+                    distance: total,
+                    tag: goal.tag,
+                });
+            }
+        }
+
+        for edge in &world.graph.nodes[index].edges {
+            if edge.kind != WALKING_MESH {
+                continue;
+            }
+            let next = points[edge.target];
+            let total = length + horizontal_distance(point, next);
+            if total < distance[edge.target] && clear_segment(world, point, next) {
+                distance[edge.target] = total;
+                previous[edge.target] = Some(index);
+                queue.push(Reverse((total.to_bits(), edge.target)));
+            }
+        }
+    }
+
+    let best = best?;
+    let mut waypoints = vec![best.end];
+    let mut vertex = Some(best.vertex);
+    while let Some(index) = vertex {
+        waypoints.push(points[index]);
+        vertex = previous[index];
+    }
+    waypoints.push(source);
+    waypoints.reverse();
+    let path = ground_path(world, &waypoints, start)?;
+    let distance = path
+        .windows(2)
+        .map(|pair| {
+            horizontal_distance([pair[0][0], pair[0][2]], [pair[1][0], pair[1][2]])
+                .hypot(pair[0][1] - pair[1][1])
+        })
+        .sum();
+    Some(WalkPlan {
+        path,
+        tag: best.tag,
+        distance,
+        sample_count,
+        accepted_count,
+        rejected_count: sample_count - accepted_count,
+    })
+}
+
+impl RadialGoal {
+    fn connect_from(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        let distance = horizontal_distance(point, self.center);
+        if distance <= self.radius {
+            return Some(point);
+        }
+        if distance - self.radius > MAX_CONNECTOR_DISTANCE {
+            return None;
+        }
+        // Leave room for f32 rounding when transforming a boundary point to world coordinates.
+        let rounding = self.center[0].abs().max(self.center[1].abs()) * f32::EPSILON;
+        let fraction = (self.radius - rounding).max(0.0) / distance;
+        let end = interpolate(self.center, point, fraction);
+        (horizontal_distance(end, self.center) <= self.radius
+            && horizontal_distance(end, point) <= MAX_CONNECTOR_DISTANCE)
+            .then_some(end)
+    }
+}
+
+fn world_point(node: &Node) -> [f32; 2] {
+    std::array::from_fn(|axis| node.tile[axis] as f32 * 32.0 + f32::from(node.point[axis]) / 8.0)
+}
+
+fn interpolate(start: [f32; 2], end: [f32; 2], fraction: f32) -> [f32; 2] {
+    std::array::from_fn(|axis| start[axis] + (end[axis] - start[axis]) * fraction)
+}
+
+fn horizontal_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn clear_segment(world: &SavedWorldRouting, start: [f32; 2], end: [f32; 2]) -> bool {
+    if [start, end].into_iter().any(|[x, z]| {
+        world.heightmap.sample_height(x, z).is_none()
+            || !world.bounds.allows_walk([x as usize, z as usize])
+    }) {
+        return false;
+    }
+    let low = [start[0].min(end[0]) as usize, start[1].min(end[1]) as usize];
+    let high = [start[0].max(end[0]) as usize, start[1].max(end[1]) as usize];
+    for row in low[1]..=high[1] {
+        for column in low[0]..=high[0] {
+            if !world.bounds.allows_walk([column, row])
+                && intersects_rectangle(
+                    start,
+                    end,
+                    [
+                        column as f32,
+                        row as f32,
+                        (column + 1) as f32,
+                        (row + 1) as f32,
+                    ],
+                )
+            {
+                return false;
+            }
+        }
+    }
+    !world.lots.iter().any(|lot| {
+        let [ax, _, az] = lot.world_to_local([start[0], 0.0, start[1]]);
+        let [bx, _, bz] = lot.world_to_local([end[0], 0.0, end[1]]);
+        intersects_rectangle([ax, az], [bx, bz], lot.local_bounds())
+    })
+}
+
+fn intersects_rectangle(start: [f32; 2], end: [f32; 2], bounds: [f32; 4]) -> bool {
+    let mut enter = 0.0_f64;
+    let mut exit = 1.0_f64;
+    for axis in 0..2 {
+        let source = f64::from(start[axis]);
+        let delta = f64::from(end[axis]) - source;
+        let lower = f64::from(bounds[axis]);
+        let upper = f64::from(bounds[axis + 2]);
+        if delta == 0.0 {
+            if !(lower..=upper).contains(&source) {
+                return false;
+            }
+        } else {
+            let first = (lower - source) / delta;
+            let second = (upper - source) / delta;
+            enter = enter.max(first.min(second));
+            exit = exit.min(first.max(second));
+        }
+    }
+    enter <= exit
+}
+
+fn ground_path(
+    world: &SavedWorldRouting,
+    waypoints: &[[f32; 2]],
+    start: [f32; 3],
+) -> Option<Vec<[f32; 3]>> {
+    let mut path = vec![start];
+    for pair in waypoints.windows(2) {
+        let steps = (horizontal_distance(pair[0], pair[1]) / TERRAIN_SAMPLE_STEP).ceil() as usize;
+        for step in 1..=steps {
+            let [x, z] = if step == steps {
+                pair[1]
+            } else {
+                interpolate(pair[0], pair[1], step as f32 / steps as f32)
+            };
+            path.push([x, world.heightmap.sample_height(x, z)?, z]);
+        }
+    }
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_formats::{
+        save_native::route::Destination,
+        world_bounds, world_heightmap,
+        world_routing::{Edge, Graph},
+    };
+
+    fn fixture(kind: u8, blocked: bool) -> SavedWorldRouting {
+        let mut mask = vec![0, 3, 0xff, 0xa5];
+        for word in [16_u32, 16, 16, 16, 1, 4 + 1 + 3 + 256, 1] {
+            mask.extend(word.to_le_bytes());
+        }
+        mask.extend([0, 0, 0, 0]);
+        mask.extend([0; 256]);
+        if blocked {
+            mask[36 + 16 + 7] = 0xff;
+        }
+        let mut terrain = Vec::new();
+        for word in [17_u32, 17, 0.25_f32.to_bits(), 1.0_f32.to_bits(), 1] {
+            terrain.extend(word.to_le_bytes());
+        }
+        for _ in 0..17 {
+            for column in 0..17_u16 {
+                terrain.extend(column.to_le_bytes());
+            }
+        }
+        SavedWorldRouting {
+            graph: Graph {
+                dimensions: [1, 1],
+                nodes: vec![
+                    Node {
+                        tile: [0, 0],
+                        point: [16, 8],
+                        usage: 0,
+                        edges: vec![Edge { target: 1, kind }],
+                    },
+                    Node {
+                        tile: [0, 0],
+                        point: [96, 8],
+                        usage: 0,
+                        edges: vec![Edge { target: 0, kind }],
+                    },
+                ],
+            },
+            bounds: world_bounds::parse(&mask).unwrap(),
+            heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
+            lots: Vec::new(),
+        }
+    }
+
+    fn radial_goal() -> RouteGoal {
+        RouteGoal {
+            destination_version: 4,
+            destinations: vec![Destination {
+                tag: 23,
+                weight: 1.0,
+                score_function_weights: Vec::new(),
+                shape: DestinationShape::Radial {
+                    cone_vector: [0.0, 0.0, 1.0],
+                    center_point: [15.0, 3.75, 1.0],
+                    target_id: 0,
+                    facing_preference: 0,
+                    cone_angle_radians: TAU,
+                    min_radius: 0.0,
+                    max_radius: 0.5,
+                    preferred_radius: -1.0,
+                    preferred_spacing: 1.6,
+                    vertical_raycast_offset: 0.0,
+                },
+            }],
+            trailing_word: 0,
+            trailing_objects: [0; 2],
+            trailing_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn follows_walk_mesh_to_grounded_radial_endpoint() {
+        let start = [1.0, 0.25, 1.0];
+        let found = plan(&fixture(WALKING_MESH, false), start, &radial_goal()).unwrap();
+        assert_eq!(found.tag, 23);
+        assert_eq!(found.path[0], start);
+        assert!(found.path.contains(&[12.0, 3.0, 1.0]));
+        let end = *found.path.last().unwrap();
+        assert!(end[0] >= 14.5 && end[0] < 14.501);
+        assert_eq!(end[1], end[0] * 0.25);
+        assert!((found.distance - 13.5_f32.hypot(3.375)).abs() < 0.001);
+        assert_eq!(found.sample_count, 1);
+        assert_eq!(found.accepted_count, 1);
+        assert_eq!(found.rejected_count, 0);
+    }
+
+    #[test]
+    fn refuses_unverified_edge_kinds_restricted_cells_and_airborne_starts() {
+        let start = [1.0, 0.25, 1.0];
+        assert!(plan(&fixture(5, false), start, &radial_goal()).is_none());
+        assert!(plan(&fixture(WALKING_MESH, true), start, &radial_goal()).is_none());
+        assert!(plan(
+            &fixture(WALKING_MESH, false),
+            [1.0, 2.0, 1.0],
+            &radial_goal()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn catches_crossings_even_when_both_segment_endpoints_are_outside() {
+        let lot = [4.0, 4.0, 8.0, 6.0];
+        assert!(intersects_rectangle([2.0, 3.0], [10.0, 7.0], lot));
+        assert!(!intersects_rectangle([2.0, 3.0], [10.0, 3.0], lot));
+        assert!(intersects_rectangle([2.0, 4.0], [4.0, 4.0], lot));
+    }
+}

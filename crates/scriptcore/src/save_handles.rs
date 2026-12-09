@@ -20,6 +20,7 @@ use crate::{
     saved_native_payloads,
     saved_native_reader::SavedNativeReader,
     saved_world_objects::{self, SavedWorldObjects},
+    saved_world_routing::SavedWorldRouting,
     world_load::index_lots,
 };
 
@@ -270,6 +271,28 @@ fn stage_native_world(
         .collect::<Result<Vec<_>>>()?;
     let world = NativeObjects::from_saved(objects)?;
     let native_payloads = slot.active_world_native_payloads()?;
+    let routing = native_payloads
+        .as_ref()
+        .and_then(|_| match SavedWorldRouting::open(slot) {
+            Ok(routing) => Some(routing),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved world routing unavailable: {error:#}"
+                );
+                None
+            }
+        });
+    if let Some(routing) = &routing {
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tDecoded saved world routing resources ({} vertices, {:?} mask, {:?} heights, {} lots)",
+            routing.graph.nodes.len(),
+            routing.bounds.dimensions(),
+            routing.heightmap.dimensions(),
+            routing.lots.len(),
+        );
+    }
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world))
@@ -281,6 +304,7 @@ fn stage_native_world(
         payloads,
         global_object_group,
         saved_lots,
+        routing,
     )?;
     let _ = writeln!(
         io::stdout().lock(),

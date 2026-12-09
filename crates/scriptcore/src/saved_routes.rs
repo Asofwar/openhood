@@ -2,16 +2,28 @@ use std::sync::Arc;
 
 use oh_formats::save_native::route::{Route, RouteGoal};
 
+#[cfg(native_stubs)]
+use crate::saved_world_routing::SavedWorldRouting;
+#[cfg(native_stubs)]
+use oh_world::native_objects::NativeObjects;
+
 /// A route registered from a saved world. Its destination retains the same goal
 /// after the native save reader drops its reference.
 pub(crate) struct SavedRoute {
     route: Route,
-    _goal: Option<Arc<RouteGoal>>,
+    goal: Option<Arc<RouteGoal>>,
+    #[cfg(native_stubs)]
+    path: Vec<[f32; 3]>,
 }
 
 impl SavedRoute {
     pub(crate) fn from_payloads(route: Route, goal: Option<Arc<RouteGoal>>) -> Self {
-        Self { route, _goal: goal }
+        Self {
+            route,
+            goal,
+            #[cfg(native_stubs)]
+            path: Vec::new(),
+        }
     }
 
     pub(crate) fn get_option(&self, mask: i64, secondary: bool) -> bool {
@@ -36,6 +48,51 @@ impl SavedRoute {
         // rejects the mask.
         true
     }
+
+    #[cfg(native_stubs)]
+    pub(super) fn replan(
+        &mut self,
+        objects: &NativeObjects,
+        world: Option<&SavedWorldRouting>,
+    ) -> Option<[u8; 72]> {
+        self.path.clear();
+        let guid = self.route.object_fields[0];
+        let object = objects.get(objects.handle_for_guid(guid)?)?;
+        let transform = object.transform?;
+        if transform.parent.is_some()
+            || object.group_origin != [0.; 3]
+            || object.group_heading != 0.
+        {
+            return None;
+        }
+        let goal = self.goal.as_deref()?;
+        let plan = world?.plan_walk(transform.position, goal)?;
+        let destination = *plan.path.last()?;
+        let result = replan_success(
+            destination,
+            plan.tag,
+            plan.distance,
+            [plan.sample_count, plan.accepted_count, plan.rejected_count],
+        );
+        self.path = plan.path;
+        use std::io::{self, Write};
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tPublished saved pedestrian path ({} points, {:.2} m)",
+            self.path.len(),
+            plan.distance,
+        );
+        Some(result)
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn path_start(&self, path_index: u32) -> [f32; 3] {
+        if path_index == 0 {
+            self.path.first().copied().unwrap_or_default()
+        } else {
+            [0.; 3]
+        }
+    }
 }
 
 /// Returns the stock RoutePlanResult for an unavailable route planner.
@@ -43,6 +100,30 @@ impl SavedRoute {
 pub(crate) fn replan_unavailable() -> [u8; 72] {
     let mut result = [0; 72];
     result[..4].copy_from_slice(&2u32.to_le_bytes());
+    result
+}
+
+#[cfg(any(native_stubs, test))]
+fn replan_success(
+    destination: [f32; 3],
+    tag: u32,
+    distance: f32,
+    [generated, accepted, rejected]: [u32; 3],
+) -> [u8; 72] {
+    let mut result = [0; 72];
+    for (offset, field) in [
+        (0, 1),
+        (8, tag),
+        (16, destination[0].to_bits()),
+        (20, destination[1].to_bits()),
+        (24, destination[2].to_bits()),
+        (28, distance.to_bits()),
+        (56, generated),
+        (60, accepted),
+        (64, rejected),
+    ] {
+        result[offset..offset + 4].copy_from_slice(&field.to_le_bytes());
+    }
     result
 }
 
@@ -86,6 +167,22 @@ mod tests {
     }
 
     #[test]
+    fn writes_success_tag_destination_and_distance_into_the_native_result() {
+        let result = replan_success([1., 2., 3.], 4, 9., [5, 3, 2]);
+        let field = |offset| u32::from_le_bytes(result[offset..offset + 4].try_into().unwrap());
+        assert_eq!(field(0), 1);
+        assert_eq!(field(8), 4);
+        assert_eq!(
+            [field(16), field(20), field(24)].map(f32::from_bits),
+            [1., 2., 3.]
+        );
+        assert_eq!(f32::from_bits(field(28)), 9.);
+        assert_eq!(field(56), 5);
+        assert_eq!(field(60), 3);
+        assert_eq!(field(64), 2);
+    }
+
+    #[test]
     fn saved_options_read_and_mutate_distinct_banks() {
         let mut route = fixture(None);
         assert!(route.get_option(0x30, false));
@@ -121,6 +218,7 @@ mod tests {
         });
         let retained = Arc::downgrade(&goal);
         let route = fixture(Some(goal));
+        assert!(route.goal.is_some());
         assert!(retained.upgrade().is_some());
         drop(route);
         assert!(retained.upgrade().is_none());

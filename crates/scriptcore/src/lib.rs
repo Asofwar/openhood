@@ -75,6 +75,8 @@ mod saved_sacs;
 #[cfg(any(native_stubs, test))]
 mod saved_world_objects;
 #[cfg(native_stubs)]
+mod saved_world_routing;
+#[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

@@ -14,6 +14,8 @@ pub mod clr;
 pub mod geom;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
 pub mod lot;
+/// Lot placement and boundary portal decoding.
+pub mod lot_routing;
 /// Blend geometry and body or facial blend reference records.
 pub mod morphs;
 /// Numerical parameters in the documented Motives XML resource.
@@ -41,3 +43,10 @@ pub mod stbl;
 pub mod texture;
 /// Community labels for known resource type IDs.
 pub mod types;
+
+/// Installed world's routing boundaries.
+pub mod world_bounds;
+/// Ground elevation samples from an installed world.
+pub mod world_heightmap;
+/// Installed world's tiled routing graph.
+pub mod world_routing;
