@@ -88,6 +88,9 @@ pub(crate) fn run() -> Result<()> {
 
     stage("enter managed boot")?;
     if profile_path.is_some() {
+        if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
+            host.attach_managed_profile_bridge(&library)?;
+        }
         host.start_profile()?;
     }
     let memory = std::env::var_os("OPENHOOD_BOOT_MEMORY_PROFILE")

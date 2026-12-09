@@ -91,6 +91,8 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
         "name|src_file|src_line|ns_since_start|exec_time_ns|thread|value\n\
          oh-scriptcore::profile_workload|source.rs|1|0|10000000|2|\n\
          oh-scriptcore::Probe|source.rs|8|2000000|4000000|2|\n\
+         oh-scripthost::managed_frame_enter|source.rs|1|1000000|100000|2|\n\
+         oh-scripthost::managed_frame_leave|source.rs|1|9000000|100000|2|\n\
          oh-scripthost::driver_idle_wait|source.rs|9|4000000|4000000|2|\n",
     )?;
     let report = command
@@ -100,7 +102,9 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
         .success();
     let output = std::str::from_utf8(&report.get_output().stdout)?;
     assert!(output.contains("## Tracy workload timeline"));
-    assert!(output
-        .contains("| 2 (driver) | 2.000 ms (20.00%) | 4.000 ms (40.00%) | 4.000 ms (40.00%) |"));
+    assert!(output.contains("Managed frame pairs in the window: 1."));
+    assert!(output.contains(
+        "| 2 (driver) | 2.000 ms (20.00%) | 2.000 ms (20.00%) | 4.000 ms (40.00%) | 2.000 ms (20.00%) |"
+    ));
     Ok(())
 }

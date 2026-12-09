@@ -1,14 +1,17 @@
 //! Bounded event capture and elapsed-time accounting for the embedded Mono profiler.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use crossbeam_queue::ArrayQueue;
 use serde::Serialize;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::ffi::ManagedProfileBridge;
 
 const EVENT_CAPACITY: usize = 1 << 20;
 const GC_EVENT_CAPACITY: usize = 1 << 16;
@@ -16,6 +19,7 @@ static NEXT_THREAD: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     static THREAD_EVENT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static ROOT_FRAMES: RefCell<RootFrames> = const { RefCell::new(RootFrames(Vec::new())) };
 }
 
 pub(crate) struct Profiler {
@@ -28,6 +32,7 @@ pub(crate) struct Profiler {
     gc_slots: Box<[OnceLock<GcEvent>]>,
     worker: Mutex<Worker>,
     methods: Mutex<BTreeMap<usize, MethodName>>,
+    bridge: OnceLock<ManagedProfileBridge>,
 }
 
 enum Worker {
@@ -49,6 +54,37 @@ enum EventKind {
     Enter(usize),
     Leave(usize),
     Allocation(u32),
+}
+
+#[repr(u8)]
+#[derive(Debug, PartialEq, Eq)]
+enum RootMarker {
+    End = 0,
+    Begin = 1,
+    Invalidate = 2,
+}
+
+struct RootFrames(Vec<usize>);
+
+impl RootFrames {
+    fn record(&mut self, kind: EventKind) -> Option<RootMarker> {
+        match kind {
+            EventKind::Enter(method) => {
+                self.0.push(method);
+                (self.0.len() == 1).then_some(RootMarker::Begin)
+            }
+            EventKind::Leave(method) => {
+                let active = self.0.pop()?;
+                if active != method {
+                    self.0.clear();
+                    Some(RootMarker::Invalidate)
+                } else {
+                    self.0.is_empty().then_some(RootMarker::End)
+                }
+            }
+            EventKind::Allocation(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -203,7 +239,26 @@ impl Profiler {
                 .collect(),
             worker: Mutex::new(Worker::Idle),
             methods: Mutex::new(BTreeMap::new()),
+            bridge: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn attach_bridge(&self, path: &Path) -> Result<()> {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        ensure!(
+            matches!(*worker, Worker::Idle),
+            "attach the managed profiling bridge before starting capture"
+        );
+        ensure!(
+            self.bridge.get().is_none(),
+            "managed profiling bridge already attached"
+        );
+        self.bridge
+            .set(ManagedProfileBridge::load(path)?)
+            .map_err(|_| anyhow!("managed profiling bridge already attached"))
     }
 
     pub(crate) fn start_recording(self: &Arc<Self>) -> std::io::Result<bool> {
@@ -258,15 +313,18 @@ impl Profiler {
     }
 
     pub(crate) fn method_enter(&self, method: usize) {
-        self.record(EventKind::Enter(method));
+        self.record_method(EventKind::Enter(method));
     }
 
     pub(crate) fn method_leave(&self, method: usize) {
-        self.record(EventKind::Leave(method));
+        self.record_method(EventKind::Leave(method));
     }
 
     pub(crate) fn allocation(&self, bytes: u32) {
-        self.record(EventKind::Allocation(bytes));
+        let Some(_event) = self.begin_event() else {
+            return;
+        };
+        self.enqueue(EventKind::Allocation(bytes));
     }
 
     pub(crate) fn gc_pause(&self, starting: bool, generation: u32) {
@@ -298,10 +356,23 @@ impl Profiler {
         u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn record(&self, kind: EventKind) {
+    fn record_method(&self, kind: EventKind) {
         let Some(_event) = self.begin_event() else {
             return;
         };
+        self.enqueue(kind);
+        if let Some(bridge) = self.bridge.get() {
+            let marker = ROOT_FRAMES
+                .try_with(|frames| frames.borrow_mut().record(kind))
+                .ok()
+                .flatten();
+            if let Some(marker) = marker {
+                bridge.mark(marker as u8);
+            }
+        }
+    }
+
+    fn enqueue(&self, kind: EventKind) {
         let (thread, sequence) = thread_event();
         let event = Event {
             elapsed_ns: self.elapsed_ns(),
@@ -538,6 +609,31 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_markers_ignore_nested_recursive_frames_and_leading_unmatched_exits() {
+        use EventKind::{Enter, Leave};
+        let mut frames = RootFrames(Vec::new());
+        assert_eq!(frames.record(Leave(4)), None);
+        assert_eq!(frames.record(Enter(4)), Some(RootMarker::Begin));
+        assert_eq!(frames.record(Enter(4)), None);
+        assert_eq!(frames.record(Enter(7)), None);
+        assert_eq!(frames.record(Leave(7)), None);
+        assert_eq!(frames.record(Leave(4)), None);
+        assert_eq!(frames.record(Leave(4)), Some(RootMarker::End));
+    }
+
+    #[test]
+    fn mismatched_leave_invalidates_the_root_and_allows_fresh_markers() {
+        use EventKind::{Enter, Leave};
+        let mut frames = RootFrames(Vec::new());
+        assert_eq!(frames.record(Enter(4)), Some(RootMarker::Begin));
+        assert_eq!(frames.record(Enter(7)), None);
+        assert_eq!(frames.record(Leave(4)), Some(RootMarker::Invalidate));
+        assert_eq!(frames.record(Leave(7)), None);
+        assert_eq!(frames.record(Enter(3)), Some(RootMarker::Begin));
+        assert_eq!(frames.record(Leave(3)), Some(RootMarker::End));
+    }
 
     #[test]
     fn pairs_gc_pauses_when_sgen_changes_the_collection_generation() {

@@ -68,6 +68,12 @@ impl ScriptHost {
         Self::initialize(true)
     }
 
+    /// Connects outer managed frame markers to the trusted local profiling bridge.
+    /// Attach the same library used for native imports before starting the capture.
+    pub fn attach_managed_profile_bridge(&self, library: &Path) -> Result<()> {
+        self.profiler()?.attach_bridge(library)
+    }
+
     /// Begins a single profiling window after assembly preparation has completed.
     pub fn start_profile(&self) -> Result<()> {
         ensure!(

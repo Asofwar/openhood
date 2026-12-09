@@ -17,16 +17,29 @@ const AGGREGATE_HEADERS: [&str; 10] = [
 ];
 
 pub(super) const WORKLOAD_ZONE: &str = "oh-scriptcore::profile_workload";
+pub(super) const MANAGED_ENTER_ZONE: &str = "oh-scripthost::managed_frame_enter";
+pub(super) const MANAGED_LEAVE_ZONE: &str = "oh-scripthost::managed_frame_leave";
+pub(super) const MANAGED_INVALIDATED_ZONE: &str = "oh-scripthost::managed_frame_invalidated";
+
+pub(super) enum ManagedBoundary {
+    Enter,
+    Leave,
+    Invalidated,
+}
 
 pub(super) enum ZoneKind {
     Workload,
     Native,
     Wait,
+    Managed(ManagedBoundary),
 }
 
 pub(super) fn zone_kind(name: &str) -> Option<ZoneKind> {
     match name {
         WORKLOAD_ZONE => Some(ZoneKind::Workload),
+        MANAGED_ENTER_ZONE => Some(ZoneKind::Managed(ManagedBoundary::Enter)),
+        MANAGED_LEAVE_ZONE => Some(ZoneKind::Managed(ManagedBoundary::Leave)),
+        MANAGED_INVALIDATED_ZONE => Some(ZoneKind::Managed(ManagedBoundary::Invalidated)),
         "oh-scripthost::driver_idle_wait" | "oh-scripthost::worker_permit_wait" => {
             Some(ZoneKind::Wait)
         }
@@ -129,6 +142,9 @@ mod tests {
              oh-scriptcore::A|a.rs|2|3|1|2|1|1|2|0\n\
              oh-scriptcore::A|b.rs|3|4|1|1|4|4|4|0\n\
              oh-scriptcore::profile_workload|a.rs|3|100|1|1|100|100|100|0\n\
+             {MANAGED_ENTER_ZONE}|managed.rs|4|7|1|1|7|7|7|0\n\
+             {MANAGED_LEAVE_ZONE}|managed.rs|4|7|1|1|7|7|7|0\n\
+             {MANAGED_INVALIDATED_ZONE}|managed.rs|4|7|1|1|7|7|7|0\n\
              oh-scripthost::driver_idle_wait|driver.rs|4|15|1|2|7|7|8|0\n\
              oh-scripthost::worker_permit_wait|worker.rs|5|21|1|1|21|21|21|0\n\
              oh-scripthost::unrelated|worker.rs|6|200|1|1|200|200|200|0\n"

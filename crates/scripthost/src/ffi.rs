@@ -132,6 +132,36 @@ pub(crate) struct Runtime {
     _thread: PhantomData<Rc<()>>,
 }
 
+pub(crate) struct ManagedProfileBridge {
+    _library: Library,
+    mark: unsafe extern "system" fn(u8),
+}
+
+impl ManagedProfileBridge {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let path = std::fs::canonicalize(path).context("locate managed profiling bridge")?;
+        ensure!(path.is_file(), "managed profiling bridge must be a file");
+        let path = path
+            .to_str()
+            .context("managed profiling bridge path must be UTF-8")?;
+        let path = normalize_loader_path(path);
+        // This is the same trusted OpenHood DLL selected for Mono's native imports.
+        let library = unsafe { Library::new(&*path) }
+            .with_context(|| format!("load managed profiling bridge at {path}"))?;
+        let mark = *unsafe { library.get(b"oh_profile_managed_frame\0") }
+            .context("native bridge is missing oh_profile_managed_frame")?;
+        Ok(Self {
+            _library: library,
+            mark,
+        })
+    }
+
+    pub(crate) fn mark(&self, phase: u8) {
+        // The owning handle keeps the OpenHood export valid during each callback.
+        unsafe { (self.mark)(phase) };
+    }
+}
+
 impl Runtime {
     pub(crate) fn new(
         library: &Path,
