@@ -75,6 +75,13 @@ pub(crate) fn run(
     } else {
         command.env_remove("OPENHOOD_BOOT_MONO_PROFILE");
     }
+    let memory_path = directory.join("process-memory.json");
+    let memory_profile = cfg!(windows) && !trace_enabled;
+    if memory_profile {
+        command.env("OPENHOOD_BOOT_MEMORY_PROFILE", &memory_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_MEMORY_PROFILE");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -137,6 +144,9 @@ pub(crate) fn run(
             report_path.display()
         );
         println!("Mono profile: {}", mono_profile_path.display());
+    }
+    if memory_profile && memory_path.is_file() {
+        println!("Process memory: {}", memory_path.display());
     }
     Ok(())
 }

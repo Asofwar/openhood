@@ -2,6 +2,7 @@
 
 mod app;
 mod city;
+mod process_memory;
 mod script_boot;
 mod script_boot_report;
 

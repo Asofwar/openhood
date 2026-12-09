@@ -17,6 +17,8 @@ $profile.capture
 $profile.methods | Select-Object -First 30 assembly, signature, completed_calls, inclusive_elapsed_ns, exclusive_elapsed_ns
 $profile.allocations
 $profile.gc_by_generation
+$memory = Get-Content -Raw -LiteralPath (Join-Path $out 'process-memory.json') | ConvertFrom-Json
+[long]$memory.after_managed_return.private_commit_bytes - [long]$memory.before_managed_entry.private_commit_bytes
 ```
 
 ## Как читать отчёт
@@ -25,6 +27,7 @@ $profile.gc_by_generation
 - Аллокации учитываются по размеру объекта Mono до выравнивания аллокатором. Они относятся к активному профилируемому вызову на том же потоке либо к `unattributed_allocations`.
 - Пауза GC измеряется от окончания остановки потоков до начала их возобновления. Отчёт группирует паузы по поколению.
 - Отдельный поток сводит события из ограниченной очереди. Секция `capture` показывает потерянные события и незавершённые вызовы. Времена по незавершённым вызовам исключаются из сводки.
+- `process-memory.json` содержит два снимка дочернего процесса на Windows вокруг вызова `BootTrace.Run`. Снимки снимаются после подготовки сборок и до записи отчётов. `private_commit_bytes` показывает текущую частную закоммиченную память, `working_set_bytes` — текущую резидентную память, `peak_working_set_bytes` — пик за жизнь процесса к моменту снимка. Разность текущих значений может быть отрицательной. [Определения счётчиков Windows](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)
 
 В локальном прогоне с `Sunset Valley.world` отчёт содержал 3 669 методов, 3,8 млн завершённых вызовов, 1,8 млн аллокаций и 36 полностью остановленных интервалов GC. Очередь обработала 9,4 млн событий без потерь. На границе загрузки оставались незавершённые вызовы, их время исключено из сводки.
 

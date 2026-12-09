@@ -75,6 +75,7 @@ fn requested_mono_profile_fails_when_the_child_writes_no_snapshot() -> anyhow::R
     assert!(report.contains("Native argument tracing disabled for profiling."));
     assert!(!directory.join("native.jsonl").exists());
     assert!(!directory.join("mono-profile.json").exists());
+    assert!(!directory.join("process-memory.json").exists());
     Ok(())
 }
 
@@ -102,9 +103,11 @@ fn script_boot_rejects_a_save_path_as_a_world_selection() -> anyhow::Result<()> 
 fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("boot");
+    let inherited_memory = temp.path().join("inherited-memory.json");
     let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
         .args(["--script-boot-trace", "--script-boot-output"])
         .arg(&directory)
+        .env("OPENHOOD_BOOT_MEMORY_PROFILE", &inherited_memory)
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let trace = fs::read_to_string(directory.join("native.jsonl"))?;
@@ -127,6 +130,8 @@ fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()
     let report = fs::read_to_string(directory.join("report.md"))?;
     assert!(report.contains("## Most frequent native calls"));
     assert!(report.contains("## First native calls"));
+    assert!(!directory.join("process-memory.json").exists());
+    assert!(!inherited_memory.exists());
     Ok(())
 }
 
@@ -190,6 +195,19 @@ fn installed_boot_exports_mono_profile() -> anyhow::Result<()> {
     assert!(report.contains("Indexed installed world Sunset Valley.world"));
     assert!(!directory.join("native.jsonl").exists());
     assert!(!inherited_trace.exists());
+    let memory: serde_json::Value =
+        serde_json::from_reader(fs::File::open(directory.join("process-memory.json"))?)?;
+    let peaks = ["before_managed_entry", "after_managed_return"].map(|key| {
+        let sample = &memory[key];
+        let resident = sample["working_set_bytes"].as_u64().unwrap_or_default();
+        let peak = sample["peak_working_set_bytes"]
+            .as_u64()
+            .unwrap_or_default();
+        assert!(resident > 0 && peak >= resident, "{sample}");
+        assert!(sample["private_commit_bytes"].as_u64().unwrap_or_default() > 0);
+        peak
+    });
+    assert!(peaks[1] >= peaks[0]);
 
     let snapshot: serde_json::Value =
         serde_json::from_reader(fs::File::open(directory.join("mono-profile.json"))?)?;

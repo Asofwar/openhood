@@ -1,13 +1,22 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{ensure, Context, Result};
 use oh_formats::{s3sa, types};
 use oh_scripthost::{ManagedValue, ScriptHost};
 use oh_vfs::{GameInstall, Vfs};
+use serde::Serialize;
+
+use crate::process_memory::ProcessMemory;
+
+#[derive(Serialize)]
+struct StartupMemory {
+    before_managed_entry: ProcessMemory,
+    after_managed_return: ProcessMemory,
+}
 
 pub(crate) fn run() -> Result<()> {
     stage("read host configuration")?;
@@ -81,14 +90,33 @@ pub(crate) fn run() -> Result<()> {
     if profile_path.is_some() {
         host.start_profile()?;
     }
+    let memory = std::env::var_os("OPENHOOD_BOOT_MEMORY_PROFILE")
+        .map(PathBuf::from)
+        .map(|path| {
+            ProcessMemory::sample()
+                .context("sample process memory before managed entry")
+                .map(|before| (path, before))
+        })
+        .transpose()?;
     let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[]);
+    let memory = memory
+        .map(|(path, before_managed_entry)| -> Result<_> {
+            let after_managed_return =
+                ProcessMemory::sample().context("sample process memory after managed return")?;
+            Ok((
+                path,
+                StartupMemory {
+                    before_managed_entry,
+                    after_managed_return,
+                },
+            ))
+        })
+        .transpose();
     if let Some(path) = profile_path {
-        let directory = path.parent().context("locate the Mono profile directory")?;
-        let mut profile = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut profile, &host.finish_profile()?)?;
-        profile
-            .persist_noclobber(&path)
-            .with_context(|| format!("publish {}", path.display()))?;
+        write_profile(&path, &host.finish_profile()?)?;
+    }
+    if let Some((path, memory)) = memory? {
+        write_profile(&path, &memory)?;
     }
     let ManagedValue::Bytes(result) = result? else {
         anyhow::bail!("expected the managed boot result as UTF-8 bytes");
@@ -96,6 +124,16 @@ pub(crate) fn run() -> Result<()> {
     if !result.is_empty() {
         anyhow::bail!("{}", String::from_utf8_lossy(&result));
     }
+    Ok(())
+}
+
+fn write_profile(path: &Path, value: &impl Serialize) -> Result<()> {
+    let directory = path.parent().context("locate the profile directory")?;
+    let mut profile = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut profile, value)?;
+    profile
+        .persist_noclobber(path)
+        .with_context(|| format!("publish {}", path.display()))?;
     Ok(())
 }
 
