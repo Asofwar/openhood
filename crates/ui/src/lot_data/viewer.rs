@@ -7,12 +7,13 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use oh_assets::AssetServer;
+use oh_dbpf::{Package, Tgi};
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GammaCurve, GpuMesh, MirrorMode, PendingSceneTiming, PreparedMesh,
-        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneProbe,
-        SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
+        wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
+        PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+        SceneProbe, SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
         TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldTerrainChunk,
         WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
@@ -25,6 +26,7 @@ use super::{
     demo, installed,
     installed::{
         camera_profile::InstalledCameraProfile,
+        lot_context,
         terrain_lod::TerrainLod,
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
@@ -60,14 +62,37 @@ struct WorldTerrainShadow {
     resolution: u32,
 }
 
-struct ExteriorTerrainMesh {
+struct WorldContextMesh {
     mesh: GpuMesh,
     bounds: [[f32; 3]; 2],
 }
 
 struct ExteriorTerrainChunk {
-    sparse: Option<ExteriorTerrainMesh>,
-    dense: Option<ExteriorTerrainMesh>,
+    sparse: Option<WorldContextMesh>,
+    dense: Option<WorldContextMesh>,
+}
+
+impl WorldContextMesh {
+    fn new(mesh: GpuMesh, prepared: &PreparedMesh) -> Self {
+        let bounds = prepared.vertices.iter().fold(
+            [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]],
+            |[mut min, mut max], vertex| {
+                for (axis, value) in vertex.position.into_iter().enumerate() {
+                    min[axis] = min[axis].min(value);
+                    max[axis] = max[axis].max(value);
+                }
+                [min, max]
+            },
+        );
+        Self { mesh, bounds }
+    }
+
+    fn batch_if_visible(&self, visible: impl Fn([[f32; 3]; 2]) -> bool) -> Option<StaticBatch<'_>> {
+        visible(self.bounds).then_some(StaticBatch {
+            mesh: &self.mesh,
+            parts: None,
+        })
+    }
 }
 
 impl WorldTerrainSelection {
@@ -272,6 +297,8 @@ pub struct LotFrameStatus {
     pub world_terrain_near_chunks: Option<u8>,
     /// Camera-visible tiles drawn with authored exterior world geometry.
     pub world_terrain_mesh_draws: usize,
+    /// Camera-visible neighboring lots drawn with their authored distance models.
+    pub neighborhood_lod_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
     pub used_world_terrain_shadow: bool,
     pub expected_omissions: usize,
@@ -291,6 +318,7 @@ pub struct OpenLot {
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
     exterior_terrain: Vec<ExteriorTerrainChunk>,
+    neighborhood_lods: Vec<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
@@ -437,6 +465,7 @@ fn prepare_open_lot(
     let mut world_origin = None;
     let mut world_color = None;
     let mut world_ground = None;
+    let mut installed_lot_instance = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
@@ -456,6 +485,7 @@ fn prepare_open_lot(
             }
         });
     if let Some(parts) = installed_parts {
+        installed_lot_instance = Some(parts.instance);
         world_heading = Some(parts.heading);
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
@@ -821,6 +851,7 @@ fn prepare_open_lot(
     };
     terrain.mark_as_terrain();
     let mut exterior_terrain = Vec::new();
+    let mut neighborhood_lods = Vec::new();
     if let Some(((world, ground), origin_y)) = world_source
         .as_deref()
         .zip(world_ground.as_ref())
@@ -846,7 +877,25 @@ fn prepare_open_lot(
                 &terrain,
                 mesh_budget,
             ) {
-                Ok(chunks) => exterior_terrain = chunks,
+                Ok((chunks, exterior_bytes)) => {
+                    exterior_terrain = chunks;
+                    if let Some(((instance, origin), heading)) =
+                        installed_lot_instance.zip(world_origin).zip(world_heading)
+                    {
+                        match prepare_neighborhood_lods(
+                            gpu,
+                            preview,
+                            (world, instance, origin, heading, origins),
+                            textures,
+                            mesh_budget - exterior_bytes,
+                            &mut structure_issues,
+                        ) {
+                            Ok(meshes) => neighborhood_lods = meshes,
+                            Err(error) => structure_issues
+                                .push(format!("Neighborhood distance models: {error:#}")),
+                        }
+                    }
+                }
                 Err(error) => {
                     structure_issues.push(format!("Exterior world terrain geometry: {error:#}"))
                 }
@@ -960,6 +1009,7 @@ fn prepare_open_lot(
         characters: BTreeMap::new(),
         terrain,
         exterior_terrain,
+        neighborhood_lods,
         world_terrain_selection,
         world_terrain_shadow,
         structures,
@@ -982,7 +1032,7 @@ fn prepare_exterior_terrain(
     (levels, origins): (WorldMeshLevels, &[[u32; 2]]),
     local: &GpuMesh,
     budget: usize,
-) -> Result<Vec<ExteriorTerrainChunk>> {
+) -> Result<(Vec<ExteriorTerrainChunk>, usize)> {
     let chunks = world_mesh::load(world, ground, origin_y, origins, levels)?;
     ensure!(
         !chunks.is_empty()
@@ -1002,17 +1052,7 @@ fn prepare_exterior_terrain(
         "exterior terrain mesh exceeds the payload budget"
     );
     let materials = preview.bind_images(std::iter::empty());
-    let upload = |prepared: &PreparedMesh| -> Result<ExteriorTerrainMesh> {
-        let bounds = prepared.vertices.iter().fold(
-            [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]],
-            |[mut min, mut max], vertex| {
-                for (axis, value) in vertex.position.into_iter().enumerate() {
-                    min[axis] = min[axis].min(value);
-                    max[axis] = max[axis].max(value);
-                }
-                [min, max]
-            },
-        );
+    let upload = |prepared: &PreparedMesh| -> Result<WorldContextMesh> {
         let mut mesh = preview.upload(
             device,
             prepared,
@@ -1023,9 +1063,9 @@ fn prepare_exterior_terrain(
             mesh.inherit_world_terrain(local),
             "local terrain has no GPU world paint source"
         );
-        Ok(ExteriorTerrainMesh { mesh, bounds })
+        Ok(WorldContextMesh::new(mesh, prepared))
     };
-    chunks
+    let meshes = chunks
         .iter()
         .map(|chunk| {
             Ok(ExteriorTerrainChunk {
@@ -1033,7 +1073,8 @@ fn prepare_exterior_terrain(
                 dense: chunk.dense.as_ref().map(upload).transpose()?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((meshes, bytes))
 }
 
 fn exterior_terrain_batches(
@@ -1047,11 +1088,115 @@ fn exterior_terrain_batches(
         } else {
             chunk.sparse.as_ref().or(chunk.dense.as_ref())
         }?;
-        visible(tile.bounds).then_some(StaticBatch {
-            mesh: &tile.mesh,
-            parts: None,
-        })
+        tile.batch_if_visible(&visible)
     })
+}
+
+fn prepare_neighborhood_lods(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    (world, instance, origin, heading, origins): (&Path, u64, [f32; 3], f32, &[[u32; 2]]),
+    textures: TextureOptions,
+    mut remaining: usize,
+    issues: &mut Vec<String>,
+) -> Result<Vec<WorldContextMesh>> {
+    let context = lot_context::read(world, instance, origin, heading, origins)?;
+    issues.extend(context.issues);
+    if context.models.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A distant lot atlas belongs to this world's baked model, even if the VFS has an override.
+    let package = Package::open(world)?;
+    let mut models = Vec::new();
+    let mut image_cache = BTreeMap::<Tgi, GpuImage>::new();
+    for model in context.models {
+        let lot_instance = model.instance;
+        let result = (|| -> Result<_> {
+            let mut prepared = model.mesh;
+            ensure!(
+                model.textures.len() == prepared.parts.len()
+                    && model.ao_textures.len() == prepared.parts.len(),
+                "distance model texture ordinals do not match draw ranges"
+            );
+            let mut available = remaining
+                .checked_sub(prepared.buffer_bytes())
+                .context("distance model mesh exceeds the remaining world context budget")?;
+            let mut staged = BTreeMap::new();
+            let mut stage_atlas = |key| -> Result<()> {
+                if image_cache.contains_key(&key) || staged.contains_key(&key) {
+                    return Ok(());
+                }
+                let entry = package
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.tgi == key)
+                    .with_context(|| format!("missing baked atlas {key} in selected world"))?;
+                let image = decode_image(&package.read(entry)?, textures)
+                    .with_context(|| format!("decode baked atlas {key}"))?;
+                available = available
+                    .checked_sub(image.data.len())
+                    .context("distance model atlas exceeds the remaining world context budget")?;
+                staged.insert(key, preview.upload_baked_lot_image(device, queue, &image));
+                Ok(())
+            };
+            let mut slots = Vec::new();
+            let mut indices = BTreeMap::new();
+            let mut assignments = Vec::new();
+            let mut ranges = Vec::new();
+            let mut ao_keys = Vec::new();
+            let source_parts = model.textures.into_iter().zip(model.ao_textures);
+            for (range, (key, ao)) in prepared.parts.iter().zip(source_parts) {
+                let Some(key) = key.filter(|_| !range.is_empty()) else {
+                    continue;
+                };
+                let index = match indices.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        stage_atlas(key)?;
+                        let index = slots.len();
+                        slots.push(key);
+                        *slot.insert(index)
+                    }
+                };
+                assignments.push(Some(index));
+                ranges.push(range.clone());
+                ao_keys.push(ao);
+            }
+            ensure!(
+                !ranges.is_empty(),
+                "distance model has no drawable baked atlas parts"
+            );
+            for key in &mut ao_keys {
+                if let Some(ao) = *key {
+                    if let Err(error) = stage_atlas(ao) {
+                        issues.push(format!(
+                            "Neighbor lot {lot_instance:016X} AO atlas: {error:#}"
+                        ));
+                        *key = None;
+                    }
+                }
+            }
+            prepared.parts = ranges;
+            let image = |key| image_cache.get(key).unwrap_or_else(|| &staged[key]);
+            let materials = preview.bind_images(slots.iter().map(image));
+            let mut mesh = preview.upload(device, &prepared, &materials, &assignments)?;
+            mesh.mark_as_baked_lot();
+            if ao_keys.iter().any(Option::is_some) {
+                let ao: Vec<_> = ao_keys.iter().map(|key| key.as_ref().map(image)).collect();
+                preview.set_baked_lot_ao(device, &mut mesh, &ao)?;
+            }
+            Ok((WorldContextMesh::new(mesh, &prepared), staged, available))
+        })();
+        match result {
+            Ok((mesh, staged, available)) => {
+                models.push(mesh);
+                image_cache.extend(staged);
+                remaining = available;
+            }
+            Err(error) => issues.push(format!("Neighbor lot {lot_instance:016X}: {error:#}")),
+        }
+    }
+    Ok(models)
 }
 
 fn world_paint_chunks(paint: &CameraPaint) -> Vec<WorldTerrainChunk<'_>> {
@@ -1129,6 +1274,11 @@ fn read_live_paint(
 }
 
 impl OpenLot {
+    /// Number of neighboring lot distance models with authored textures uploaded.
+    pub fn neighborhood_lod_count(&self) -> usize {
+        self.neighborhood_lods.len()
+    }
+
     /// Number of exterior tiles with authored geometry uploaded.
     pub fn world_terrain_mesh_chunks(&self) -> usize {
         self.exterior_terrain.len()
@@ -1392,8 +1542,9 @@ impl OpenLot {
             mesh: &self.terrain,
             parts: None,
         };
-        let mut surfaces =
-            Vec::with_capacity(2 + self.characters.len() + self.exterior_terrain.len());
+        let mut surfaces = Vec::with_capacity(
+            2 + self.characters.len() + self.exterior_terrain.len() + self.neighborhood_lods.len(),
+        );
         surfaces.push(terrain);
         if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
@@ -1473,6 +1624,11 @@ impl OpenLot {
                     world_terrain_near_chunks.unwrap_or_default(),
                     |bounds| views.iter().any(|view| view.aabb_visible(bounds)),
                 ));
+                capture_surfaces.extend(self.neighborhood_lods.iter().filter_map(|mesh| {
+                    mesh.batch_if_visible(|bounds| {
+                        views.iter().any(|view| view.aabb_visible(bounds))
+                    })
+                }));
                 if let Some((structures, mesh)) = &self.structures {
                     structures.visible_parts(
                         views[0].eye(),
@@ -1573,6 +1729,13 @@ impl OpenLot {
             |bounds| camera.aabb_visible(bounds),
         ));
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
+        let local_and_terrain_count = surfaces.len();
+        surfaces.extend(
+            self.neighborhood_lods
+                .iter()
+                .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
+        );
+        let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
@@ -1592,6 +1755,7 @@ impl OpenLot {
         let mut status = LotFrameStatus {
             world_terrain_near_chunks,
             world_terrain_mesh_draws,
+            neighborhood_lod_draws,
             used_world_terrain_shadow,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,

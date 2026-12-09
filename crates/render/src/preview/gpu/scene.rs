@@ -336,6 +336,7 @@ impl SceneRenderer {
             blit.write_curve(queue, curve.channels(), bloom.is_some());
             blit
         });
+        let (world_sin, world_cos) = probe_yaw.sin_cos();
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -355,7 +356,12 @@ impl SceneRenderer {
             terrain_fog_color,
             terrain_water_parameters,
             terrain_water_color,
-            diffuse_probe: [u32::from(diffuse.is_some()) as f32, 0., 0., 0.],
+            diffuse_probe: [
+                u32::from(diffuse.is_some()) as f32,
+                world_sin,
+                world_cos,
+                0.,
+            ],
             raw_color: [
                 u8::from(gamma.is_some()) as f32,
                 u8::from(bloom.is_some()) as f32,
@@ -615,12 +621,7 @@ fn draw_batches(
     let draw =
         |pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts, instances, regular| match batch_pass {
             BatchPass::Material(pipelines, bloom, fullbright) => {
-                if pipelines.depth_only
-                    && mesh
-                        .terrain_paint
-                        .as_ref()
-                        .is_some_and(|paint| paint.world_context)
-                {
+                if pipelines.depth_only && !mesh.casts_scene_shadows() {
                     return;
                 }
                 preview.draw_solid(
@@ -651,7 +652,16 @@ fn draw_batches(
                 let baked = terrain_bloom.map_or(pipelines.baked_terrain_fog.as_ref(), |bloom| {
                     Some(&bloom.baked)
                 });
-                if let Some((paint, pipeline)) = batch.mesh.terrain_paint.as_ref().zip(painted) {
+                if let Some(pipeline) = pipelines
+                    .baked_lot
+                    .as_ref()
+                    .filter(|_| batch.mesh.is_baked_lot)
+                {
+                    pass.set_pipeline(pipeline);
+                    Some(&pipelines.regular)
+                } else if let Some((paint, pipeline)) =
+                    batch.mesh.terrain_paint.as_ref().zip(painted)
+                {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(3, &paint.binding, &[]);
                     Some(&pipelines.regular)

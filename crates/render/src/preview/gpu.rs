@@ -100,6 +100,8 @@ pub struct GpuMesh {
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     is_terrain: bool,
+    is_baked_lot: bool,
+    baked_lot_parts: Vec<Option<BindGroup>>,
     center: Vec3,
     radius: f32,
 }
@@ -140,6 +142,20 @@ impl GpuMesh {
     /// Marks a ground surface so its baked color can receive terrain fog.
     pub fn mark_as_terrain(&mut self) {
         self.is_terrain = true;
+    }
+
+    /// Marks installed distance-lot geometry for the baked atlas color pass.
+    /// Only parts with a bound source atlas are drawn. These meshes do not cast shadows.
+    pub fn mark_as_baked_lot(&mut self) {
+        self.is_baked_lot = true;
+    }
+
+    fn casts_scene_shadows(&self) -> bool {
+        !self.is_baked_lot
+            && !self
+                .terrain_paint
+                .as_ref()
+                .is_some_and(|paint| paint.world_context)
     }
 
     /// Shares the source ground's world textures and chunk LOD state without its local paint.
@@ -443,6 +459,7 @@ pub struct PreviewRenderer {
     bloom_sampler: Sampler,
     no_bloom: Buffer,
     neutral: BindGroup,
+    neutral_view: TextureView,
     identity: Buffer,
 }
 
@@ -528,6 +545,16 @@ impl PreviewRenderer {
                     ty: BindingType::Sampler(SamplerBindingType::Filtering),
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -536,6 +563,7 @@ impl PreviewRenderer {
             address_mode_v: AddressMode::Repeat,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let bloom_sampler = device.create_sampler(&SamplerDescriptor {
@@ -559,11 +587,12 @@ impl PreviewRenderer {
             },
             true,
         );
+        let neutral_view = neutral_texture.create_view(&TextureViewDescriptor::default());
         let neutral = material_binding(
             device,
             &material_layout,
             (&sampler, &bloom_sampler),
-            &neutral_texture.create_view(&TextureViewDescriptor::default()),
+            (&neutral_view, &neutral_view),
             &no_bloom,
         );
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -627,6 +656,7 @@ impl PreviewRenderer {
             bloom_sampler,
             no_bloom,
             neutral,
+            neutral_view,
             identity,
         }
     }
@@ -661,6 +691,16 @@ impl PreviewRenderer {
     /// Uploads one sRGB image through the common BC or RGBA path.
     pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
         self.bind_material_texture(device, &upload(device, queue, data, true))
+    }
+
+    /// Uploads a baked-lot atlas for sampling its stored color values directly.
+    pub fn upload_baked_lot_image(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        data: &PreparedTexture,
+    ) -> GpuImage {
+        self.bind_material_texture(device, &upload(device, queue, data, false))
     }
 
     /// Creates indexed material slots from already uploaded color images.
@@ -721,10 +761,39 @@ impl PreviewRenderer {
             device,
             &self.material_layout,
             (&self.sampler, &self.bloom_sampler),
-            &view,
+            (&view, &self.neutral_view),
             &self.no_bloom,
         );
         GpuImage { binding, view }
+    }
+
+    /// Attaches installed AO images by baked-lot draw ordinal, reusing the uploaded albedo.
+    /// An absent AO image leaves the part unoccluded.
+    pub fn set_baked_lot_ao(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        images: &[Option<&GpuImage>],
+    ) -> Result<()> {
+        ensure!(
+            mesh.is_baked_lot && images.len() == mesh.draws.len(),
+            "baked-lot AO images do not match a marked mesh"
+        );
+        mesh.baked_lot_parts = images
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&ao, &albedo)| {
+                let (ao, albedo) = ao.zip(albedo)?;
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[albedo].view, &ao.view),
+                    &self.no_bloom,
+                ))
+            })
+            .collect();
+        Ok(())
     }
 
     /// Assigns authored bloom factors by mesh draw ordinal for the main bloom-enabled scene.
@@ -753,7 +822,7 @@ impl PreviewRenderer {
                     device,
                     &self.material_layout,
                     (&self.sampler, &self.bloom_sampler),
-                    &mesh.materials.bindings[image].view,
+                    (&mesh.materials.bindings[image].view, &self.neutral_view),
                     &params,
                 ))
             })
@@ -822,7 +891,7 @@ impl PreviewRenderer {
                     device,
                     &self.material_layout,
                     (&self.sampler, &self.bloom_sampler),
-                    &mesh.materials.bindings[image].view,
+                    (&mesh.materials.bindings[image].view, &self.neutral_view),
                     &params,
                 ))
             })
@@ -1014,6 +1083,8 @@ impl PreviewRenderer {
             mirrors: None,
             terrain_paint: None,
             is_terrain: false,
+            is_baked_lot: false,
+            baked_lot_parts: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -1222,10 +1293,11 @@ impl PreviewRenderer {
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);
         let draw_part = |part: usize| {
-            if mesh
-                .mirrors
-                .as_ref()
-                .is_some_and(|mirrors| mirrors.ordinals.binary_search(&part).is_ok())
+            if (mesh.is_baked_lot && mesh.part_images[part].is_none())
+                || mesh
+                    .mirrors
+                    .as_ref()
+                    .is_some_and(|mirrors| mirrors.ordinals.binary_search(&part).is_ok())
             {
                 return;
             }
@@ -1239,7 +1311,9 @@ impl PreviewRenderer {
                 pass.set_pipeline(regular);
                 return;
             }
-            let binding = if use_bloom {
+            let binding = if mesh.is_baked_lot {
+                mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
+            } else if use_bloom {
                 mesh.bloom_parts.get(part).and_then(Option::as_ref)
             } else {
                 None
@@ -1581,7 +1655,7 @@ fn material_binding(
     device: &Device,
     layout: &BindGroupLayout,
     (sampler, bloom_sampler): (&Sampler, &Sampler),
-    view: &TextureView,
+    (view, ao_view): (&TextureView, &TextureView),
     bloom: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
@@ -1603,6 +1677,10 @@ fn material_binding(
             BindGroupEntry {
                 binding: 5,
                 resource: BindingResource::Sampler(bloom_sampler),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(ao_view),
             },
         ],
     })

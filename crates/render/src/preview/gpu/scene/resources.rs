@@ -46,6 +46,7 @@ pub(super) struct MaterialPipelines {
     pub billboards: RenderPipeline,
     pub terrain: Option<RenderPipeline>,
     pub baked_terrain_fog: Option<RenderPipeline>,
+    pub baked_lot: Option<RenderPipeline>,
     pub depth_only: bool,
 }
 
@@ -134,7 +135,17 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
+        let baked_lot = scene_pipeline(
+            device,
+            &color_layout,
+            &shader,
+            ("shaded_baked_lot", "terrain_fog_vertex"),
+            None,
+            &vertex_layouts(false),
+            None,
+        );
         let color = MaterialPipelines {
+            baked_lot: Some(baked_lot.clone()),
             baked_terrain_fog: Some(scene_pipeline(
                 device,
                 &color_layout,
@@ -190,14 +201,17 @@ impl Resources {
                 Some(blend_terrain_bloom),
             ),
         };
-        let probe_color = scene_pipelines(
-            device,
-            &color_layout,
-            &shader,
-            "shaded_probe",
-            None,
-            Some((&terrain_layout, "shaded_terrain_probe")),
-        );
+        let probe_color = MaterialPipelines {
+            baked_lot: Some(baked_lot),
+            ..scene_pipelines(
+                device,
+                &color_layout,
+                &shader,
+                "shaded_probe",
+                None,
+                Some((&terrain_layout, "shaded_terrain_probe")),
+            )
+        };
         let depth = scene_pipelines(
             device,
             &depth_layout,
@@ -516,6 +530,7 @@ fn scene_pipelines(
             )
         }),
         baked_terrain_fog: None,
+        baked_lot: None,
         depth_only: shadow_bias.is_some(),
     }
 }

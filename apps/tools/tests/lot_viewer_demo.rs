@@ -149,6 +149,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(lot.has_world_terrain_light_maps());
     assert!(lot.has_world_terrain_normal_maps());
     assert_eq!(lot.world_terrain_mesh_chunks(), 2);
+    assert_eq!(lot.neighborhood_lod_count(), 34);
     let noon_direction = lot.configure_clear_noon_lighting()?;
     let [x, y, z] = noon_direction;
     assert!((x + 0.110_684).abs() < 1e-5, "noon light X: {x}");
@@ -566,6 +567,30 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         outside_status.issues
     );
     assert_ne!(covered[center], empty[center]);
+
+    // This point projects inside the authored opening for the nearby LDES
+    // 6C11001BA64BDBA0. The associated distance model fills that opening.
+    let neighbor = CameraView::look_at(
+        [41., 35., 15.],
+        [41., 0., 15.],
+        target.size[0] as f32 / target.size[1] as f32,
+        [0.08, 100.],
+    )?;
+    let (neighbor_status, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &neighbor,
+        &outside_options,
+    )?;
+    let neighbor_pixels = support::read_texture(&device, &queue, target.color.texture())?;
+    assert!(
+        neighbor_status.neighborhood_lod_draws > 0,
+        "{:?}",
+        neighbor_status.issues
+    );
+    assert_ne!(neighbor_pixels[center], empty[center]);
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())
 }

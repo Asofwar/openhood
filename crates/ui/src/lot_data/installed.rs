@@ -17,6 +17,7 @@ mod attachments;
 pub(super) mod camera_profile;
 pub(super) mod daylight;
 pub(super) mod finishes;
+pub(super) mod lot_context;
 pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod paint_mip;
@@ -90,6 +91,7 @@ pub struct InstalledLot {
 }
 
 pub(super) struct CatalogParts {
+    pub instance: u64,
     pub heading: f32,
     pub origin: [f32; 3],
     pub rooms: Option<rooms::RoomMembership>,
@@ -261,6 +263,7 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
         spec,
         issues,
         catalog: CatalogParts {
+            instance: key.instance,
             heading: descriptor.heading,
             origin: descriptor.origin,
             rooms,

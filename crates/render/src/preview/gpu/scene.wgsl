@@ -27,6 +27,7 @@ struct AuthoredMaterial {
 }
 @group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
+@group(1) @binding(6) var baked_lot_ao: texture_2d<f32>;
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
     return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
@@ -152,6 +153,30 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0, 0.0);
 }
 
+fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
+    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * visibility;
+    let ambient_scale = sunlight.diffuse_probe.x;
+    if ambient_scale > 0.0 {
+        let ambient = textureSampleLevel(
+            exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
+        ).rgb * ambient_scale;
+        return ambient + vec3(direct);
+    }
+    return vec3(0.42 + 0.58 * direct);
+}
+
+@fragment
+fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
+    let occlusion = textureSample(baked_lot_ao, diffuse_sampler, input.uv).a;
+    let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
+    let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    if albedo.a < 0.5 { discard; }
+    let world_normal = rotate_y(lot_normal, sunlight.diffuse_probe.yz);
+    let lit = albedo.rgb * (0.5 + 0.5 * occlusion) * exterior_lighting(lot_normal, world_normal, 1.0);
+    return encode_scene_lighting(mix(lit, sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
+}
+
 fn terrain_fog_weight(eye_distance: f32) -> f32 {
     let fog = sunlight.terrain_fog_parameters;
     if fog.w == 0.0 {
@@ -269,15 +294,7 @@ fn far_terrain_lighting(world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
         world_normal.y,
         dot(world_normal.xz, world_paint.shape.xy),
     );
-    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * visibility;
-    let ambient_scale = sunlight.diffuse_probe.x;
-    if ambient_scale > 0.0 {
-        let ambient = textureSampleLevel(
-            exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
-        ).rgb * ambient_scale;
-        return ambient + vec3(direct);
-    }
-    return vec3(0.42 + 0.58 * direct);
+    return exterior_lighting(lot_normal, world_normal, visibility);
 }
 
 fn sample_world_paint(
