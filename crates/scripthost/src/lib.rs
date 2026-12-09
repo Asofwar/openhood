@@ -12,8 +12,12 @@ use anyhow::{anyhow, ensure, Context, Result};
 #[allow(unsafe_code)]
 mod ffi;
 mod legacy;
+pub mod scheduler;
+mod script_time;
+pub mod task_runtime;
 
 pub use legacy::LegacyLoadReport;
+pub use script_time::legacy_script_ticks;
 
 /// Value in a supported static managed method signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
