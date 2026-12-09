@@ -2527,6 +2527,7 @@ dependencies = [
  "oh-dbpf",
  "oh-formats",
  "pollster",
+ "tracy-client",
  "wgpu",
 ]
 

@@ -70,3 +70,34 @@ if ($LASTEXITCODE -ne 0) { throw 'Profile summary failed' }
 ```
 
 Сводка показывает до 30 методов Mono по собственному времени и до 30 нативных зон по включительному времени. Собственное время Mono исключает записанные вложенные управляемые вызовы и может включать P/Invoke и ожидания. Ожидания планировщика идут отдельно, рядом с паузами GC, снимками памяти и счётчиками качества записи. Для расчёта долей общего времени нужна общая временная шкала с учётом пересечений интервалов. Отчёт из этих команд относится к запуску до индексации мира.
+
+## Время отправки кадра
+
+Зона `oh-render::scene_frame` охватывает CPU-работу `SceneRenderer::draw` до отправки команд в очередь wgpu. Проходы на GPU измеряются отдельными запросами меток времени wgpu. [Замеры проходов](../lot-spec.md#направленный-свет-и-тени)
+
+Исполняемый файл открывает локальный клиент Tracy по запросу `--render-profile` в сборке с `--features render-tracy`. Рендер и управляемый запуск используют отдельные захваты. Флаг рендера исключает режим `--script-boot-trace`. Дождись завершения записи сборщиком перед закрытием приложения.
+
+Для внеэкранной проверки на установленном объекте сначала собери тест. В окне с трассировкой запусти сборщик Tracy 0.15.0 на порту 8120.
+
+```powershell
+rtk proxy cargo test --locked -p oh-tools --features render-tracy --test installed_viewer --no-run
+$tracy = 'D:/Tools/tracy-0.15.0'
+rtk proxy (Join-Path $tracy 'tracy-capture.exe') -a 127.0.0.1 -p 8120 -s 6 -o 'D:/Profiles/scene-frame.tracy'
+```
+
+Во втором окне PowerShell запусти только тест профиля сцены. Он отправляет кадры во внеэкранную текстуру. Сборщик завершится после записи зон.
+
+```powershell
+$env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
+$env:TRACY_PORT = '8120'
+rtk proxy cargo test --locked -p oh-tools --features render-tracy --test installed_viewer -- --ignored --exact profiles_installed_scene_submission --nocapture
+```
+
+Агрегат `total_ns` показывает сумму длительностей зоны. Поля `counts`, `mean_ns` и `max_ns` дают число вызовов, среднее и максимальное время CPU на кадр.
+
+```powershell
+$tracy = 'D:/Tools/tracy-0.15.0'
+rtk proxy (Join-Path $tracy 'tracy-csvexport.exe') --filter 'oh-render::scene_frame' 'D:/Profiles/scene-frame.tracy'
+```
+
+В локальной проверке на RTX 5080 с Vulkan Tracy записал 20 вызовов для текстуры 128 × 128 и сетки из 1 848 треугольников. Среднее время CPU составило 0,380 мс, максимум — 1,151 мс. Это параметры контрольного прогона до отправки команд.

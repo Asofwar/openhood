@@ -91,6 +91,9 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         light: SceneLight,
     ) -> Result<Option<PendingSceneTiming>> {
+        #[cfg(feature = "tracy")]
+        let _frame = crate::profiling::scene_frame();
+
         let (device, queue) = gpu;
         let direction = Vec3::from_array(light.toward_light)
             .try_normalize()

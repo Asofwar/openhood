@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+render-tracy = ["oh-render/tracy"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

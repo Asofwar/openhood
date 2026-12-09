@@ -32,6 +32,9 @@ struct Args {
     /// Store Cedar Landing lot edits in this directory.
     #[arg(long, requires = "city", value_name = "DIRECTORY")]
     city_edits: Option<PathBuf>,
+    /// Enable local Tracy capture of CPU scene submission.
+    #[arg(long, conflicts_with_all = ["script_boot_trace", "script_boot_child"])]
+    render_profile: bool,
     /// Run the local managed boot trace without opening a game window.
     #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
     script_boot_trace: bool,
@@ -75,6 +78,11 @@ fn main() -> Result<()> {
     if args.script_boot_child {
         return script_boot::run();
     }
+    #[cfg(not(feature = "render-tracy"))]
+    ensure!(
+        !args.render_profile,
+        "rebuild openhood with --features render-tracy"
+    );
     let tuning = args
         .tuning_install
         .as_deref()
@@ -102,6 +110,10 @@ fn main() -> Result<()> {
     } else {
         "OpenHood · Courtyard Studio"
     };
+    #[cfg(feature = "render-tracy")]
+    if args.render_profile {
+        oh_render::profiling::start();
+    }
     eframe::run_native(
         title,
         options,

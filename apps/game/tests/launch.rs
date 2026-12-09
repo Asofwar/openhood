@@ -24,6 +24,28 @@ fn game_rejects_incompatible_startup_options() -> std::io::Result<()> {
 }
 
 #[test]
+fn render_profiling_rejects_the_managed_boot_mode() -> std::io::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args(["--render-profile", "--script-boot-trace"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--render-profile") && error.contains("--script-boot-trace"));
+    Ok(())
+}
+
+#[cfg(not(feature = "render-tracy"))]
+#[test]
+fn render_profiling_reports_the_required_build_feature() -> std::io::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .arg("--render-profile")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features render-tracy"));
+    Ok(())
+}
+
+#[test]
 fn game_exposes_the_authored_neighborhood_and_checks_edit_arguments() -> std::io::Result<()> {
     let game = env!("CARGO_BIN_EXE_openhood");
     let help = Command::new(game).arg("--help").output()?;

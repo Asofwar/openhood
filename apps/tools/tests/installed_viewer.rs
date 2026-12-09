@@ -68,6 +68,122 @@ fn draws_textured_previews_on_the_gpu() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "render-tracy")]
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR, a local wgpu adapter, and a Tracy collector"]
+fn profiles_installed_scene_submission() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    use anyhow::{ensure, Context};
+    use oh_render::{
+        preview::{CascadeSettings, SceneBatches, SceneLight, SceneRenderer, StaticBatch},
+        profiling,
+    };
+
+    const FRAMES: usize = 20;
+    const SIZE: [u32; 2] = [128, 128];
+
+    let path = std::env::var_os("OPENHOOD_GAME_DIR")
+        .context("set OPENHOOD_GAME_DIR to the installed game")?;
+    let install = GameInstall::discover(&PathBuf::from(path))?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let catalog = Catalog::new(&vfs, 0)?;
+    let items = catalog_items(&vfs, &catalog)?;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
+    let features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        ..Default::default()
+    }))?;
+    let options = TextureOptions {
+        bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        max_dimension: device.limits().max_texture_dimension_2d,
+    };
+    let model = items
+        .iter()
+        .filter_map(|item| load_preview(&vfs, &catalog, item.key, options).ok())
+        .find(|model| {
+            model
+                .lods
+                .first()
+                .is_some_and(|lod| lod.materials.iter().any(Option::is_some))
+        })
+        .context("no textured mesh available in the installed purchase catalog")?;
+    let lod = &model.lods[0];
+
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, SIZE);
+    let materials = preview.upload_images(&device, &queue, &model.images);
+    let mesh = preview.upload(&device, &lod.mesh, &materials, &lod.materials)?;
+    let view = OrbitCamera::default().view(SIZE, lod.mesh.center, lod.mesh.radius);
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+
+    let adapter_info = adapter.get_info();
+    println!(
+        "Adapter: {} ({:?}), installed packages: {}, catalog entries: {}, selected mesh: {} triangles",
+        adapter_info.name,
+        adapter_info.backend,
+        install.sources().len(),
+        items.len(),
+        lod.mesh.triangles.len() / 3,
+    );
+    profiling::start();
+    let connect_deadline = Instant::now() + Duration::from_secs(10);
+    while !profiling::is_connected() {
+        ensure!(
+            Instant::now() < connect_deadline,
+            "Tracy collector did not connect within 10 seconds"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    for _ in 0..FRAMES {
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &view,
+            &scene,
+            SceneLight::default(),
+        )?;
+    }
+    ensure!(
+        profiling::is_connected(),
+        "Tracy collector disconnected during scene submission"
+    );
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_secs(5)),
+    })?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error.into());
+    }
+    println!("Submitted {FRAMES} offscreen scene frames");
+
+    let disconnect_deadline = Instant::now() + Duration::from_secs(15);
+    while profiling::is_connected() {
+        ensure!(
+            Instant::now() < disconnect_deadline,
+            "Tracy collector did not disconnect within 15 seconds after submission"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn draw_catalog(
     adapter: &wgpu::Adapter,
     features: wgpu::Features,

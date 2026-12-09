@@ -6,6 +6,9 @@
 pub mod character_material;
 /// Preparation and drawing for the model preview.
 pub mod preview;
+/// Controls the optional process-local Tracy client for render CPU profiling.
+#[cfg(feature = "tracy")]
+pub mod profiling;
 /// Heightfield geometry and GPU terrain paint.
 pub mod terrain;
 
