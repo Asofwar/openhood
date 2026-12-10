@@ -1768,9 +1768,14 @@ pub(crate) fn process_sound_completions() {
             let now = std::time::Instant::now();
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
+            let global = reader.global_object_group;
+            let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
+            let on_lot = |position: [f32; 3]| {
+                manager_for_position(global, lots, routing, 0, position).map(|lot| lot != global)
+            };
             reader
                 .particle_scene
-                .advance(seconds, &reader.world, &mut reader.sounds);
+                .advance(seconds, &reader.world, &mut reader.sounds, &on_lot);
             reader.scene_clock = now;
         }
     }

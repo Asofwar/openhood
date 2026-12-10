@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -7,6 +7,8 @@ use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
 use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
 mod graph;
+mod meta;
+mod sequence;
 
 use oh_world::native_objects::{
     appearance::Appearance,
@@ -156,23 +158,56 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
 }
 
 struct Instance {
-    source: Arc<LoadedParticleEffect>,
     runtime: graph::Graph,
     frame_error: Option<String>,
 }
 
-impl Instance {
-    fn drawables(&self) -> impl Iterator<Item = oh_world::particles::ParticleDrawable<'_>> {
-        self.runtime.drawables()
-    }
-}
+type Sources = HashMap<String, Result<Option<Arc<LoadedParticleEffect>>, String>>;
 
 #[derive(Default)]
 pub(super) struct Scene {
     view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
     failed_starts: HashMap<u64, String>,
-    sources: HashMap<String, Result<Arc<LoadedParticleEffect>, String>>,
+    sources: Sources,
+    /// Names whose visual graphs were built once without error.
+    checked: HashSet<String>,
+}
+
+/// Loads named visuals for graphs and answers where a point lies.
+struct SceneHost<'a> {
+    sources: &'a mut Sources,
+    checked: &'a mut HashSet<String>,
+    on_lot: Option<&'a dyn Fn([f32; 3]) -> Option<bool>>,
+}
+
+impl graph::Host for SceneHost<'_> {
+    fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>> {
+        self.sources
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| {
+                crate::resources::player_vfs()
+                    .and_then(|vfs| load_particle_effect(vfs, name))
+                    .map(|source| source.map(Arc::new))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn begin_check(&mut self, name: &str) -> bool {
+        self.checked.insert(name.to_ascii_lowercase())
+    }
+
+    fn fail_check(&mut self, name: &str) {
+        self.checked.remove(&name.to_ascii_lowercase());
+    }
+
+    fn on_lot(&self, position: [f32; 3]) -> Result<bool> {
+        self.on_lot
+            .and_then(|on_lot| on_lot(position))
+            .context("Swarm point without a resolved lot")
+    }
 }
 
 #[allow(unsafe_code)]
@@ -223,30 +258,26 @@ impl Scene {
                 transition: 0,
                 notify: false,
             } => {
+                let mut host = SceneHost {
+                    sources: &mut self.sources,
+                    checked: &mut self.checked,
+                    on_lot: None,
+                };
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
                 {
-                    let source = self
-                        .sources
-                        .entry(name.to_ascii_lowercase())
-                        .or_insert_with(|| {
-                            crate::resources::player_vfs()
-                                .and_then(|vfs| load_particle_effect(vfs, name))
-                                .and_then(|source| source.context("missing Swarm effect"))
-                                .map(Arc::new)
-                                .map_err(|error| format!("{error:#}"))
-                        })
-                        .as_ref()
-                        .map_err(|error| anyhow::anyhow!("{error}"))?
-                        .clone();
-                    let runtime = graph::Graph::new(&source.effect)?;
+                    use graph::Host;
+                    let source = host.effect(name)?.context("missing Swarm effect")?;
+                    let runtime = graph::Graph::new(source, &mut host)?;
                     slot.insert(Instance {
-                        source,
                         runtime,
                         frame_error: None,
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
-                    instance.runtime.start(mixer, pose)?;
+                    let mut random = PARTICLE_RANDOM
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    instance.runtime.start(mixer, pose, &mut random)?;
                 }
                 self.failed_starts.remove(&guid);
             }
@@ -281,8 +312,14 @@ impl Scene {
         seconds: f32,
         world: &NativeObjects,
         mixer: &mut oh_audio::ObjectSounds,
+        on_lot: &dyn Fn([f32; 3]) -> Option<bool>,
     ) {
         let Some(eye) = self.view else { return };
+        let mut host = SceneHost {
+            sources: &mut self.sources,
+            checked: &mut self.checked,
+            on_lot: Some(on_lot),
+        };
         let mut random = PARTICLE_RANDOM
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -296,6 +333,7 @@ impl Scene {
                         eye,
                         &mut random,
                         mixer,
+                        &mut host,
                     )
                     .err()
                     .map(|error| format!("{error:#}"));
@@ -369,9 +407,13 @@ fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)
                         .filter(|g| reader.lot_ids.contains(g))
                 })
                 .unwrap_or_default();
-            for particle in instance.drawables() {
+            let mut drawables = Vec::new();
+            instance.runtime.visit([1.; 4], &mut |source, particle| {
+                drawables.push((source, particle))
+            });
+            for (source, particle) in drawables {
                 let draw = particle.draw;
-                let Some(texture) = instance.source.textures.get(&draw.primary) else {
+                let Some(texture) = source.textures.get(&draw.primary) else {
                     return -1;
                 };
                 let [[u0, v0], [u1, v1]] = particle.uv;
@@ -408,7 +450,7 @@ fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)
                         align_mode: particle.align_mode,
                         emitter_axes: particle.emitter_axes,
                     },
-                    Arc::clone(&instance.source),
+                    Arc::clone(source),
                 ));
             }
         }
@@ -460,7 +502,9 @@ mod tests {
             for _ in 0..120 {
                 reader
                     .particle_scene
-                    .advance(1. / 60., &reader.world, &mut reader.sounds);
+                    .advance(1. / 60., &reader.world, &mut reader.sounds, &|_| {
+                        Some(false)
+                    });
             }
         }
         #[allow(unsafe_code)]

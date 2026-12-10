@@ -46,6 +46,10 @@ pub struct ParticleEffect {
     pub sounds: Vec<SoundEffect>,
     /// Graph-wide child visuals, addressed by `CommandTarget::Visual`.
     pub subvisuals: Vec<VisualNode>,
+    /// Graph-wide metaparticle records, addressed by `CommandTarget::Metaparticle`.
+    pub metaparticles: Vec<Metaparticle>,
+    /// Graph-wide sequence records, addressed by `CommandTarget::Sequence`.
+    pub sequences: Vec<Sequence>,
 }
 
 /// An authored instance of a particle emitter.
@@ -98,6 +102,8 @@ pub enum CommandTarget {
     Particle(usize),
     Sound(usize),
     Visual(usize),
+    Metaparticle(usize),
+    Sequence(usize),
 }
 
 /// A complete child visual with independent LOD and clock inputs.
@@ -192,6 +198,8 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
     }
     let mut particles = Vec::new();
     let mut sounds = Vec::new();
+    let mut metaparticles = Vec::new();
+    let mut sequences = Vec::new();
     let mut particle_version = None;
     let mut sound_version = None;
     loop {
@@ -217,6 +225,9 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
                 return Err(Error::Unsupported("sound"));
             }
         }
+        if (kind == 2 || kind == 4) && version != 1 {
+            return Err(Error::Unsupported("metaparticle or sequence"));
+        }
         for _ in 0..count {
             let start = reader.offset;
             skip_effect_row(&mut reader, kind, version)?;
@@ -225,6 +236,12 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
             }
             if kind == 5 {
                 sounds.push(&input[start..reader.offset]);
+            }
+            if kind == 2 {
+                metaparticles.push(&input[start..reader.offset]);
+            }
+            if kind == 4 {
+                sequences.push(&input[start..reader.offset]);
             }
         }
     }
@@ -273,11 +290,17 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
         particles: &particles,
         sound_rows: &sounds,
         visual_rows: &visuals,
+        meta_rows: &metaparticles,
+        sequence_rows: &sequences,
         emitters: Vec::new(),
         sounds: Vec::new(),
         subvisuals: Vec::new(),
+        metaparticles: Vec::new(),
+        sequences: Vec::new(),
         particle_indices: HashMap::new(),
         sound_indices: HashMap::new(),
+        meta_indices: HashMap::new(),
+        sequence_indices: HashMap::new(),
         visual_indices: HashMap::new(),
         visiting: HashSet::new(),
     }
@@ -520,11 +543,17 @@ struct VisualGraphReader<'a> {
     particles: &'a [&'a [u8]],
     sound_rows: &'a [&'a [u8]],
     visual_rows: &'a [&'a [u8]],
+    meta_rows: &'a [&'a [u8]],
+    sequence_rows: &'a [&'a [u8]],
     emitters: Vec<ParticleEmitter>,
     sounds: Vec<SoundEffect>,
     subvisuals: Vec<VisualNode>,
+    metaparticles: Vec<Metaparticle>,
+    sequences: Vec<Sequence>,
     particle_indices: HashMap<usize, usize>,
     sound_indices: HashMap<usize, usize>,
+    meta_indices: HashMap<usize, usize>,
+    sequence_indices: HashMap<usize, usize>,
     visual_indices: HashMap<usize, usize>,
     visiting: HashSet<usize>,
 }
@@ -557,6 +586,8 @@ impl VisualGraphReader<'_> {
             emitters: self.emitters,
             sounds: self.sounds,
             subvisuals: self.subvisuals,
+            metaparticles: self.metaparticles,
+            sequences: self.sequences,
         })
     }
 
@@ -686,6 +717,42 @@ impl VisualGraphReader<'_> {
                     }
                 };
                 Ok(CommandTarget::Sound(id))
+            }
+            2 => {
+                let id = match self.meta_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .meta_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("metaparticle index"))?;
+                        let Component::Metaparticle(row) = read_component(2, 1, data)? else {
+                            return Err(Error::Invalid("metaparticle row"));
+                        };
+                        let id = self.metaparticles.len();
+                        self.metaparticles.push(*row);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Metaparticle(id))
+            }
+            4 => {
+                let id = match self.sequence_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .sequence_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("sequence index"))?;
+                        let Component::Sequence(row) = read_component(4, 1, data)? else {
+                            return Err(Error::Invalid("sequence row"));
+                        };
+                        let id = self.sequences.len();
+                        self.sequences.push(row);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Sequence(id))
             }
             _ => Err(Error::Unsupported("selected visual component")),
         }

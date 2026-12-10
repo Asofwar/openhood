@@ -32,8 +32,9 @@ row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
 and the original draw flags. The visual graph reader resolves particle,
-sound and nested visual commands. Rows of every other section are typed
-by the component reader below, but the graph does not use them yet.
+sound, nested visual, metaparticle and sequence commands. Rows of every
+other section are typed by the component reader below, but the graph
+does not use them yet.
 Non-image draw formats require further support.
 
 The structure was checked against the installed resource and an
@@ -100,6 +101,82 @@ captures, and uses the same timestamp-counter source on x86-64 for
 ordinary execution. The effect-time input comes from the active frame.
 The exact native frame scheduling and the GPU blend remain separate
 from the CPU particle data check.
+
+## Metaparticles and sequences
+
+Kind 2 and kind 4 commands start visuals by name. The visual graph resolves
+each name once when its parent starts. An empty name, or a name the library
+does not define, gives no visual. The original treats it the same way. A
+name whose graph contains a feature OpenHood does not reproduce is an
+error. The check follows nested names and stops at cycles.
+
+A metaparticle (TS3W 1.67.2 instance vtable `0x103E150`) is a particle
+system in which each particle owns a running child visual.
+
+- **Start (`0x8E5050`).** Start resets the cycle clock and emission credit.
+  It draws the start delay, or the retrigger interval when there is no
+  delay. The first update after a start adds the preroll once. If the
+  child visual is missing, start does nothing and the component stays
+  inactive.
+- **Emission.** There are three modes:
+  - Continuous (`0x8EAE10`) works in steps of at most 1/15 s. Each step
+    adds the rate curve, sampled at the cycle phase, to a fractional
+    credit. The whole births spread evenly over the step, and each new
+    particle is advanced by its share of the step.
+  - Burst (`0x8EB190`) starts `ceil(rate * emit scale)` particles each
+    time the phase crosses a cycle boundary. It skips a burst whose
+    particles would already have died.
+  - Maintain (`0x8EAC40`) tops the population up to the rate.
+
+  Cycle counts, retrigger gaps, cycle kills and the "hold last cycle"
+  flag follow the same boundary logic in both timed modes. When the last
+  cycle ends, the component stops softly. Flag bit 31 instead keeps the
+  frame time inside the current cycle.
+- **Particle setup (`0x8E9400`).** Setup draws, in order:
+  1. the lifetime;
+  2. the source point (torus, inscribed ellipsoid by rejection, or box);
+  3. the direction box and the speed;
+  4. the size, alpha and colour variations.
+
+  Setup then applies the radial impulse and moves the point and velocity
+  through the component transform. Flag bit 11 scales the size by the
+  transform scale. For alignment 0, the heading is taken from the
+  transform with the game's polynomial arctangent (`0x8E4700`). With flag
+  bit 20, setup also starts both random walks.
+- **Motion (`0x8E8680`).** Rows without collision, walks, attractor or
+  heavy drag use one trapezoidal step. Other rows use substeps of at most
+  1/15 s: position, walks (re-drawn when their timers run out), global
+  force, attractor pull from the strength curve, and drag. The attractor
+  kills a particle inside its kill range.
+- **Child visuals (`0x8E7600`, `0x8E5DC0`).** Each child is placed at its
+  particle position. It is scaled by the size curve, the particle
+  variation and the size parameter. Alignment 0 turns it about local up
+  by the heading. Alignments 2 to 4 point local X, Y or Z along the
+  velocity. The alpha curve and the clamped colour curve tint everything
+  the child draws.
+- **Death (`0x8EA860`).** When a particle dies, its child is stopped and
+  kept until it finishes. The death visual starts at the particle
+  position.
+- **Collision.** The only surface in the accepted rows is the building
+  floor and ceiling collider `0x058B6F45` (collide `0x927DB0`). It looks
+  up a building level that contains the emitter, so it never collides
+  off lots. OpenHood reports an error for such an emitter on a lot,
+  because building levels are not modelled yet.
+
+A sequence (vtable `0x1040810`) starts its elements' visuals one at a
+time. Each start begins at the first element.
+
+- **Element windows.** An element with a non-negative time range holds
+  for a random time in that range. An element with a negative range holds
+  until its visual is no longer live.
+- **Advancing.** The sequence moves at most one element per update.
+  After the last element, it loops if flag bit 0 is set and otherwise
+  stops.
+- **The previous visual.** By default it stops softly and lingers until
+  it finishes. Flag bit 2 stops it hard, and also makes the sequence's
+  own stop hard. Flag bit 3 leaves it running.
+- **Parameters.** Placement emit, size and alpha parameters do not reach
+  sequences.
 
 ## Component records
 
