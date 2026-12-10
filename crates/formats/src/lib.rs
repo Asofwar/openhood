@@ -44,6 +44,8 @@ pub mod save_objects;
 pub mod slots;
 /// SpeedTree metadata and authored billboards.
 pub mod speedtree;
+/// Swarm visual effects and particle data.
+pub mod swarm;
 
 /// Frame tables for animated object textures.
 pub mod animated_texture;

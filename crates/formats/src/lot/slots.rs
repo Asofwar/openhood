@@ -10,7 +10,7 @@ const SLOT_OFFSET_SIZE: usize = 28;
 const SLOT_TABLE: &str = "RSLT slot table";
 const SLOT_MATRIX: &str = "RSLT slot matrix";
 
-/// A static slot from the routing or containment block of an RSLT v4 resource.
+/// A slot authored in an RSLT v4 resource.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StaticSlot {
     /// The slot name hash.
@@ -24,13 +24,16 @@ pub struct StaticSlot {
     position_offset: bool,
 }
 
-/// The routing and containment rows of an RSLT v4 resource.
+/// Parsed slot rows from an RSLT v4 resource.
 #[derive(Debug)]
 pub struct SlotTable {
     /// The routing slots in serialized order.
     pub routing: Vec<StaticSlot>,
     /// The containment slots in serialized order.
     pub containment: Vec<StaticSlot>,
+    /// The effect slots in serialized order.
+    pub effects: Vec<StaticSlot>,
+    has_other_slots: bool,
 }
 
 impl SlotTable {
@@ -48,6 +51,30 @@ impl SlotTable {
             .find(|slot| slot.name_hash == name)?;
         (!slot.position_offset && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
     }
+
+    /// Searches the decoded attachment slot categories in native lookup order.
+    ///
+    /// An undecoded category may still contain a slot absent from the parsed rows.
+    pub fn attachment_slot(&self, name: u32) -> Result<Option<&StaticSlot>, Error> {
+        if name == 0 {
+            return Ok(None);
+        }
+        let slot = self
+            .routing
+            .iter()
+            .chain(&self.containment)
+            .chain(&self.effects)
+            .find(|slot| slot.name_hash == name);
+        match slot {
+            Some(slot) if slot.position_offset || slot.flags.unwrap_or(0) & 0x4080_0000 != 0 => {
+                Err(Error::Invalid("unsupported attachment slot adjustment"))
+            }
+            None if self.has_other_slots => {
+                Err(Error::Invalid("undecoded attachment slot category"))
+            }
+            _ => Ok(slot),
+        }
+    }
 }
 
 /// Reads the static routing slots in serialized order.
@@ -64,8 +91,7 @@ pub fn parse_containment_slot_names(input: &[u8]) -> Result<Vec<u32>, Error> {
         .collect())
 }
 
-/// Reads the routing and containment rows from the sole RSLT v4 block.
-/// Slot categories following the containment table remain opaque.
+/// Reads the routing, containment and effect rows from the sole RSLT v4 block.
 pub fn parse_slot_table(input: &[u8]) -> Result<SlotTable, Error> {
     let resource = rcol::parse(input)?;
     let mut blocks = resource
@@ -87,12 +113,17 @@ pub fn parse_slot_table(input: &[u8]) -> Result<SlotTable, Error> {
     }
     let routing_count = reader.count()?;
     let containment_count = reader.count()?;
-    reader.skip_items(3, 4)?;
+    let effect_count = reader.count()?;
+    let first_other_count = reader.count()?;
+    let second_other_count = reader.count()?;
     let routing = read_rows(&mut reader, routing_count, false)?;
     let containment = read_rows(&mut reader, containment_count, true)?;
+    let effects = read_rows(&mut reader, effect_count, false)?;
     Ok(SlotTable {
         routing,
         containment,
+        effects,
+        has_other_slots: first_other_count != 0 || second_other_count != 0,
     })
 }
 
@@ -257,6 +288,27 @@ mod tests {
                 .static_placement_matrix(33),
             Some(FIRST_MATRIX)
         );
+    }
+
+    #[test]
+    fn reads_the_effect_slot_category_for_attachment() {
+        const FX_SLOT: u32 = 0x7019_9320;
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 0, 1, 0, 0, FX_SLOT, FX_SLOT] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        for value in SECOND_MATRIX.into_iter().flatten() {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        let slots = parse_slot_table(&rcol(&chunk)).unwrap();
+        let slot = slots.attachment_slot(FX_SLOT).unwrap().unwrap();
+        assert_eq!(slot.bone_hash, FX_SLOT);
+        assert_eq!(slot.matrix, SECOND_MATRIX);
+        assert!(slots.attachment_slot(FX_SLOT + 1).unwrap().is_none());
+        chunk[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let slots = parse_slot_table(&rcol(&chunk)).unwrap();
+        assert!(slots.attachment_slot(FX_SLOT + 1).is_err());
     }
 
     #[test]

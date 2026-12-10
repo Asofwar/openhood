@@ -242,6 +242,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Slots", "Slots_AttachToSlotWithOffsetImpl") => (
+                Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8"), Pointer, Pointer, Scalar("f32")],
+                "unsafe { crate::slots::attach_to_slot_with_offset(_arg0, _arg1, _arg2, [_arg3, _arg4], [_arg5, _arg6], _arg7) }",
+            ),
             ("ScriptCore.Animation", "Animation_CreateTimeController") => (
                 Void, &[Scalar("u64")], "crate::time_controller::create(_arg0)",
             ),
@@ -347,6 +351,14 @@ fn native_forwarder(
                 &[Scalar("u64")],
                 "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
             ),
+            ("ScriptCore.Objects", "Objects_DoPreLeavingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPreLeavingValidSpatialConfiguration\");",
+            ),
+            ("ScriptCore.Objects", "Objects_DoPostReachingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPostReachingValidSpatialConfiguration\");",
+            ),
             ("ScriptCore.Objects", "Objects_SetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
@@ -397,6 +409,10 @@ fn native_forwarder(
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_DetachFromParentImpl") => (
+                Scalar("u8"), &[Scalar("u64")],
+                "crate::saved_native_reader::detach_from_parent(_arg0)",
             ),
             ("ScriptCore.Slots", "Slots_GetRoutingSlotNamesImpl") => (
                 Pointer,
@@ -621,6 +637,25 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.VisualEffect", "Swarm_CreateVisualEffect") => (
+                Scalar("u64"), &[AbiKind::WideString], "crate::saved_native_reader::swarm::create(unsafe {crate::native::effect_name(_arg0)})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_SetPosAndOrient") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::swarm::set_frame(_arg0,crate::native::read_vector3(_arg1.0),crate::native::read_vector3(_arg2.0),crate::native::read_vector3(_arg3.0));",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_RegisterCallbackMethod") => (
+                Void, &[Scalar("u32"),AbiKind::WideString,AbiKind::WideString], "crate::saved_native_reader::swarm::register(_arg0,unsafe {crate::wide_path(_arg1)}.map(|s|s.to_string_lossy().into_owned()),unsafe {crate::wide_path(_arg2)}.map(|s|s.to_string_lossy().into_owned()));",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_StartVisualEffect") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("i32"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Start{transition:_arg1,notify:_arg2 as u8 != 0})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_StopVisualEffect") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Stop{transition:_arg1})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
+            ),
             ("ScriptCore.Audio", "Audio_StartObjectSoundImpl") => (
                 Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i32")],
                 "unsafe { crate::native::start_object_sound(_arg0, _arg1, u32::from(_arg2 != 0), \"Audio_StartObjectSoundImpl\") }",
@@ -658,7 +693,11 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_GetManagerIdForObject") => (
                 Scalar("u64"), &[Scalar("u64")],
-                "crate::saved_native_reader::dynamic_manager(_arg0)",
+                "crate::saved_native_reader::object_manager_id(_arg0)",
+            ),
+            ("ScriptCore.World", "World_MoveObjectToObjectManager") => (
+                Void, &[Scalar("u64"), Scalar("u64")],
+                "crate::saved_native_reader::move_object_to_manager(_arg0, _arg1);",
             ),
             ("ScriptCore.World", "World_ObjectSetHiddenFlags") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
@@ -1098,6 +1137,23 @@ mod tests {
             .rust_source
             .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn binds_detach_from_parent_with_a_one_byte_result() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Slots_DetachFromParentImpl",
+            "u8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([{"name": "child", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
     }
 
     #[test]

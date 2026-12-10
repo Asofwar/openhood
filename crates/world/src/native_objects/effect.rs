@@ -1,0 +1,203 @@
+use bevy_ecs::component::Component;
+
+use super::{affine, NativeGroupFrame, NativeObjectState, NativeObjects, NativeWorldPose};
+use oh_dbpf::Tgi;
+
+pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
+
+/// A standalone effect owns a native object GUID, independent of the particle definition.
+#[derive(Debug, Component)]
+pub struct Effect {
+    pub name: String,
+    started: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectCommand {
+    Start { transition: i32, notify: bool },
+    Stop { transition: i32 },
+}
+
+impl Effect {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            started: false,
+        }
+    }
+
+    pub fn object_key(&self) -> Tgi {
+        let hash = self.name.bytes().fold(0x811c9dc5u32, |h, b| {
+            h.wrapping_mul(0x01000193) ^ u32::from(b)
+        });
+        Tgi {
+            type_id: EFFECT_OBJECT,
+            group: 1,
+            instance: u64::from(hash),
+        }
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// Effect+0x18 bit zero gates publication, independently of the scene receiver.
+    pub fn transition(&mut self, command: EffectCommand) -> bool {
+        let next = matches!(command, EffectCommand::Start { .. });
+        let changed = self.started != next;
+        self.started = next;
+        changed
+    }
+}
+
+/// A serialized Effect whose activation/name are not yet restored from OBJN.
+#[derive(Component)]
+struct SavedEffect;
+
+impl NativeObjects {
+    pub fn mark_saved_effect(&mut self, guid: u64) {
+        if let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            self.world.entity_mut(entity).insert(SavedEffect);
+        }
+    }
+
+    pub fn unresolved_saved_effect(&self, guid: u64) -> bool {
+        self.handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+            .is_some_and(|entity| self.world.get::<SavedEffect>(entity).is_some())
+    }
+    /// Applies the detached Transform matrix built by Swarm_SetPosAndOrient.
+    pub fn set_effect_frame(
+        &mut self,
+        guid: u64,
+        position: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+    ) -> bool {
+        let Some(handle) = self.handle_for_guid(guid) else {
+            return false;
+        };
+        let Some(dynamic) = self.dynamic.get_mut(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(mut transform) = state.world_transform().filter(|t| t.parent.is_none()) else {
+            return false;
+        };
+        if !position.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let Some(rotation) = frame_rotation(forward, up) else {
+            return false;
+        };
+        transform.position = position;
+        transform.rotation = rotation;
+        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = Some(NativeGroupFrame::default());
+        state.transform = Some(transform);
+        true
+    }
+    pub fn insert_effect(&mut self, guid: u64, effect: Effect) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        self.world.entity_mut(entity).insert(effect);
+        true
+    }
+
+    pub fn effect(&self, guid: u64) -> Option<&Effect> {
+        self.world
+            .get(self.entity_for_handle(self.handle_for_guid(guid)?)?)
+    }
+
+    pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        Some(self.world.get_mut::<Effect>(entity)?.transition(command))
+    }
+}
+
+fn frame_rotation(z: [f32; 3], y: [f32; 3]) -> Option<[f32; 4]> {
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a.into_iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+    if !(dot(z, y).abs() <= 1e-4
+        && (dot(z, z) - 1.).abs() <= 1e-4
+        && (dot(y, y) - 1.).abs() <= 1e-4)
+    {
+        return None;
+    }
+    let x = [
+        y[1] * z[2] - y[2] * z[1],
+        y[2] * z[0] - y[0] * z[2],
+        y[0] * z[1] - y[1] * z[0],
+    ];
+    let trace = x[0] + y[1] + z[2];
+    if trace > 0. {
+        let scale = (1. + trace).sqrt() * 2.;
+        return Some([
+            (y[2] - z[1]) / scale,
+            (z[0] - x[2]) / scale,
+            (x[1] - y[0]) / scale,
+            scale / 4.,
+        ]);
+    }
+    let m = [x, y, z];
+    let mut i = 0;
+    for axis in 1..3 {
+        if m[axis][axis] > m[i][i] {
+            i = axis
+        }
+    }
+    let j = (i + 1) % 3;
+    let k = (i + 2) % 3;
+    let scale = (1. + m[i][i] - m[j][j] - m[k][k]).sqrt() * 2.;
+    let mut q = [0.; 4];
+    q[i] = scale / 4.;
+    q[j] = (m[i][j] + m[j][i]) / scale;
+    q[k] = (m[i][k] + m[k][i]) / scale;
+    q[3] = (m[j][k] - m[k][j]) / scale;
+    Some(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn swarm_frame_preserves_orientation_at_a_half_turn() {
+        assert_eq!(
+            frame_rotation([0., 0., -1.], [0., 1., 0.]),
+            Some([0., 1., 0., 0.])
+        );
+        assert_eq!(frame_rotation([0., 0., 1.], [0., 0., 1.]), None);
+    }
+    #[test]
+    fn commands_only_publish_when_the_started_bit_changes() {
+        let mut effect = Effect::new("ep2JunkPileTwinkleSmall".into());
+        assert_ne!(
+            effect.object_key(),
+            Effect::new(effect.name.to_lowercase()).object_key()
+        );
+        let start = EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        };
+        let stop = EffectCommand::Stop { transition: 1 };
+        assert!(!effect.transition(stop));
+        assert!(effect.transition(start));
+        assert!(!effect.transition(start));
+        assert!(effect.started());
+        assert!(effect.transition(stop));
+        assert!(!effect.started());
+        assert!(!effect.transition(stop));
+    }
+}

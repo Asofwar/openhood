@@ -10,6 +10,8 @@ use bevy_ecs::{
 use oh_dbpf::Tgi;
 
 pub mod appearance;
+pub mod attachment;
+pub mod effect;
 
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
@@ -306,7 +308,7 @@ pub struct NativeObjects {
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<NativeWorldPose>>,
     dynamic: BTreeMap<u32, DynamicObject>,
-    material_messages: std::collections::VecDeque<appearance::BlendMessage>,
+    material_messages: std::collections::VecDeque<appearance::SceneMessage>,
 }
 
 impl NativeObjects {
@@ -435,6 +437,37 @@ impl NativeObjects {
         }
         self.dynamic.remove(&handle);
         self.by_guid.remove(&guid);
+        true
+    }
+
+    /// Removes one saved placement without changing any other saved handles.
+    ///
+    /// A parent with attached children requires the caller's detach path.
+    pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
+        let Some(index) = handle
+            .checked_sub(self.first_handle)
+            .map(|index| index as usize)
+        else {
+            return false;
+        };
+        let Some(&entity) = self.by_handle.get(index) else {
+            return false;
+        };
+        let Some(state) = self.world.get::<NativeObjectState>(entity) else {
+            return false;
+        };
+        let guid = state.guid;
+        if self.iter().any(|object| {
+            object
+                .transform
+                .and_then(|transform| transform.parent)
+                .is_some_and(|parent| parent.guid == guid)
+        }) || !self.world.despawn(entity)
+        {
+            return false;
+        }
+        self.by_guid.remove(&guid);
+        self.world_poses[index] = None;
         true
     }
 
@@ -752,7 +785,13 @@ impl NativeObjects {
         let index = (handle - self.first_handle) as usize;
         match self.world_poses.get(index) {
             Some(pose) => *pose,
-            None => self.dynamic.get(&handle)?.pose,
+            None => {
+                let object = self.dynamic.get(&handle)?;
+                if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
+                    return self.attached_effect_pose(self.get(handle)?.transform?, slot);
+                }
+                object.pose
+            }
         }
     }
 
@@ -1050,6 +1089,84 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn catalog_draw_queue_binds_selected_triangles_and_shader_textures() -> Result<()> {
+        use appearance::{Appearance, CatalogMaterials, Command};
+        use oh_formats::rcol::{mlod::GeometryVariant, MaterialVariant, TextureBinding};
+        let guid = 41;
+        let tex = Tgi {
+            type_id: 1,
+            group: 0,
+            instance: 9,
+        };
+        let material = MaterialVariant {
+            lod: tex,
+            name: 7,
+            group: 0,
+            material: Tgi { type_id: 2, ..tex },
+            textures: vec![TextureBinding {
+                parameter: oh_formats::rcol::DIFFUSE_MAP,
+                texture: tex,
+            }],
+        };
+        let geometry = GeometryVariant {
+            lod: tex,
+            name: 5,
+            group: 0,
+            indices: vec![3, 2, 1],
+        };
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        let base = GeometryVariant {
+            name: 0,
+            indices: vec![1, 2, 3],
+            ..geometry.clone()
+        };
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![material.clone()].into(),
+                geometry: vec![geometry.clone()].into(),
+                base_geometry: vec![base.clone()].into(),
+            },
+        );
+        assert!(world.can_bind_geometry(guid, 5));
+        assert!(world.can_bind_geometry(guid, 77));
+        assert!(!world.can_bind_material(guid, 7, |_| false));
+        assert!(world.can_bind_material(guid, 7, |key| key == tex));
+        world.update_appearance(guid, Command::Geometry(5));
+        world.update_appearance(
+            guid,
+            Command::Material {
+                name: 7,
+                transition: true,
+                duration: 0.,
+            },
+        );
+        let opacity = world.update_appearance(
+            guid,
+            Command::Opacity {
+                target: 1.,
+                duration: 0.,
+            },
+        );
+        assert_eq!(opacity.opacity, None);
+        assert!(world
+            .model_draw_state(guid)
+            .unwrap()
+            .bound_geometry
+            .is_empty());
+        world.advance_material_blends(0.01);
+        let draw = world.model_draw_state(guid).unwrap();
+        assert_eq!(draw.bound_geometry, [geometry]);
+        assert_eq!(draw.bound_materials, [material]);
+        assert_eq!(draw.blend_weight, Some(1.));
+        world.update_appearance(guid, Command::Geometry(77));
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(guid).unwrap().bound_geometry, [base]);
+        Ok(())
+    }
+
     fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
         NativeObjectState {
             guid,
@@ -1081,6 +1198,49 @@ mod tests {
                 }),
             }),
         }
+    }
+
+    #[test]
+    fn effect_slot_attachment_preserves_offsets_and_bone_following() -> Result<()> {
+        use super::{attachment::NativeSlotFrame, effect::Effect};
+
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        let effect = world.insert_dynamic(object(2, None))?;
+        assert!(world.insert_effect(2, Effect::new("fixture".into())));
+        let mut child = NativeTransform {
+            position: [1., 2., 3.],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 1,
+                slot_hash: 7,
+                flags: [1, 0],
+            }),
+        };
+        let frame = NativeSlotFrame {
+            matrix: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
+            bone_hash: 0,
+        };
+        assert!(world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert_eq!(world.world_pose(2).unwrap().position, [4., 7., 10.]);
+
+        child.position = [0.; 3];
+        assert!(!world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.world_pose(2).unwrap().position, [3., 5., 7.]);
+        child.parent.as_mut().unwrap().slot_hash = 8;
+        assert!(world.attach_effect_to_saved_slot(
+            2,
+            child,
+            NativeSlotFrame {
+                bone_hash: 8,
+                ..frame
+            }
+        ));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert!(world.world_pose(2).is_none());
+        assert!(world.remove_dynamic(effect));
+        assert!(world.handle_for_guid(2).is_none());
+        Ok(())
     }
 
     #[test]
@@ -1235,6 +1395,24 @@ mod tests {
         assert!(!empty.is_empty());
         assert!(empty.remove_dynamic(unique));
         assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_leaf_removal_is_idempotent_and_preserves_other_handles() -> Result<()> {
+        let parent = object(71, None);
+        let child = object(72, Some(parent.guid));
+        let sibling = object(73, None);
+        let mut scene = NativeObjects::from_saved([parent, child, sibling])?;
+        let parent = scene.handle_for_guid(71).context("parent handle")?;
+        let child = scene.handle_for_guid(72).context("child handle")?;
+        let sibling = scene.handle_for_guid(73).context("sibling handle")?;
+        assert!(!scene.remove_saved_leaf(parent));
+        assert!(scene.remove_saved_leaf(child));
+        assert!(!scene.remove_saved_leaf(child));
+        assert!(scene.get(child).is_none() && scene.world_pose(72).is_none());
+        assert_eq!(scene.handle_for_guid(73), Some(sibling));
+        assert!(scene.iter().map(|object| object.guid).eq([71, 73]));
         Ok(())
     }
 

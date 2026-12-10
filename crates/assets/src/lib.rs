@@ -19,6 +19,8 @@ pub mod game_character;
 pub mod morphs;
 /// Read-only checks of the resource graph behind packaged presets.
 pub mod preset_audit;
+/// Resolves authored Swarm particle graphs and their textures.
+pub mod swarm;
 
 mod server;
 pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics};

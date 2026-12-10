@@ -1,8 +1,118 @@
-use super::{reader::Reader, Error};
+use oh_dbpf::Tgi;
+
+use super::{reader::Reader, Chunk, Error};
+
+/// Geometry selected by a named MLOD state. Triangle indices address this group's vertices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeometryVariant {
+    pub lod: oh_dbpf::Tgi,
+    pub group: usize,
+    pub name: u32,
+    pub indices: Vec<u32>,
+}
+
+impl super::Rcol<'_> {
+    /// Native draw ranges selected when this group has no entry for a nonzero state hash.
+    pub fn base_geometry_for(&self, key: Tgi) -> Result<Vec<GeometryVariant>, Error> {
+        let lod = self.mlod_chunk(Some(key))?;
+        let mut groups = Vec::new();
+        for (group, mesh) in parse(lod.data)?.into_iter().enumerate() {
+            if mesh.primitive != 3 {
+                return Err(Error::Primitive(mesh.primitive));
+            }
+            let count = mesh
+                .primitive_count
+                .checked_mul(3)
+                .ok_or(Error::Invalid("base geometry triangles"))?;
+            let mut indices = if count == 0 {
+                Vec::new()
+            } else {
+                let index = super::ibuf::parse(
+                    self.chunk(mesh.index_buffer, b"IBUF", "base geometry indices")?
+                        .data,
+                )?;
+                index.read(mesh.start_index, count)?
+            };
+            let bias = super::mesh::rebasing_offset(&indices, &mesh)?;
+            for index in &mut indices {
+                *index -= bias;
+            }
+            groups.push(GeometryVariant {
+                lod: key,
+                group,
+                name: 0,
+                indices,
+            });
+        }
+        Ok(groups)
+    }
+
+    /// Decodes named geometry states of the first MLOD block.
+    pub fn geometry_variants(&self) -> Result<Vec<GeometryVariant>, Error> {
+        self.geometry_variants_from(self.mlod_chunk(None)?)
+    }
+
+    /// Decodes named geometry states of the MLOD with this internal key.
+    pub fn geometry_variants_for(&self, key: Tgi) -> Result<Vec<GeometryVariant>, Error> {
+        self.geometry_variants_from(self.mlod_chunk(Some(key))?)
+    }
+
+    pub(super) fn mlod_chunk(&self, key: Option<Tgi>) -> Result<&Chunk<'_>, Error> {
+        let mut chunks = self
+            .chunks
+            .iter()
+            .filter(|chunk| key.map_or(true, |key| chunk.tgi == key) && chunk.has_tag(b"MLOD"));
+        let chunk = chunks.next().ok_or(Error::Reference("MLOD"))?;
+        if key.is_some() && chunks.next().is_some() {
+            return Err(Error::Invalid("duplicate MLOD key"));
+        }
+        Ok(chunk)
+    }
+
+    fn geometry_variants_from(&self, lod: &Chunk<'_>) -> Result<Vec<GeometryVariant>, Error> {
+        let mut variants = Vec::new();
+        for (group, mesh) in parse(lod.data)?.into_iter().enumerate() {
+            if mesh.geometry_states.is_empty() {
+                continue;
+            }
+            if mesh.primitive != 3 {
+                return Err(Error::Primitive(mesh.primitive));
+            }
+            let index = super::ibuf::parse(
+                self.chunk(mesh.index_buffer, b"IBUF", "geometry state indices")?
+                    .data,
+            )?;
+            for (name, [start, min_vertex, count, triangles]) in mesh.geometry_states {
+                let index_count = (triangles as usize)
+                    .checked_mul(3)
+                    .ok_or(Error::Invalid("geometry state triangles"))?;
+                let indices = index.read(start as usize, index_count)?;
+                let end = min_vertex
+                    .checked_add(count)
+                    .ok_or(Error::Invalid("geometry state vertices"))?;
+                if indices
+                    .iter()
+                    .any(|&i| i < min_vertex || i >= end || i as usize >= mesh.vertex_count)
+                {
+                    return Err(Error::Invalid("geometry state index"));
+                }
+                variants.push(GeometryVariant {
+                    lod: lod.tgi,
+                    group,
+                    name,
+                    indices,
+                });
+            }
+        }
+        Ok(variants)
+    }
+}
 
 /// One mesh group sharing a buffer range and a material.
 #[derive(Debug)]
 pub struct Group {
+    /// Geometry state hash and its four native draw arguments.
+    pub geometry_states: Vec<(u32, [u32; 4])>,
     /// Group name hash.
     pub name: u32,
     /// Raw material or material-set reference.
@@ -62,8 +172,18 @@ pub fn parse(data: &[u8]) -> Result<Vec<Group>, Error> {
             row.skip_items(bones, 4)?;
             let scale_material = row.word()?;
             let states = row.count()?;
-            row.skip_items(states, 20)?;
+            if states > row.remaining().len() / 20 {
+                return Err(Error::Truncated("MLOD geometry states"));
+            }
+            let mut geometry_states = Vec::with_capacity(states);
+            for _ in 0..states {
+                geometry_states.push((
+                    row.word()?,
+                    [row.word()?, row.word()?, row.word()?, row.word()?],
+                ));
+            }
             Ok(Group {
+                geometry_states,
                 name,
                 material,
                 vertex_format,

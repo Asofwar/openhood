@@ -43,9 +43,11 @@ $memory = Get-Content -Raw -LiteralPath (Join-Path $out 'process-memory.json') |
 ```powershell
 $slot = 'D:\OpenHood\P01-Saves\Family.sims3' # Абсолютный путь к эталонному слоту
 $out = Join-Path $PWD ('p01-profile-' + [guid]::NewGuid().ToString('N'))
-rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace --script-boot-save $slot --script-boot-saved-profile --script-boot-seed 1 --script-boot-seconds 300 --script-boot-output $out
+rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace --script-boot-save $slot --script-boot-saved-profile --script-boot-seed 1 --script-boot-output $out
 ```
 
+По умолчанию на загрузку и замер вместе отводится час реального времени.
+Лимит можно изменить через `--script-boot-seconds`.
 Для захвата Tracy в том же окне добавь `--script-boot-profile` и подключи
 локальный сборщик. Замер начинается после успешной загрузки и регистрации
 цикла живой сцены. До регистрации движок должен дождаться завершения
@@ -54,6 +56,20 @@ rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace -
 же цикла, а его завершённые кадры дают отсчёты `SimClock.CurrentTicks`.
 После достижения 50 часов хост сохраняет `saved-profile.json` с длительностью
 и показателями памяти, а также `mono-profile.json` с результатом Mono.
+
+Для сводки передай результаты Mono и Tracy из этого же прогона. Переменные
+`$csv` и `$timeline` указывают на агрегат и интервалы
+[экспорта Tracy](native-profiling.md#управляемые-кадры-нативное-время-и-ожидания-на-одной-шкале).
+
+```powershell
+rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- profile-summary --mono (Join-Path $out 'mono-profile.json') --tracy $csv --tracy-timeline $timeline --saved-window (Join-Path $out 'saved-profile.json')
+```
+
+Сводка проверяет, что отсчитан весь заданный интервал, и показывает
+изменение памяти между началом и концом живого замера. Доли первых
+5 и 10 методов считаются от наблюдаемого собственного времени Mono,
+суммированного по потокам. При потерях событий сводка предупреждает,
+что рейтинг может измениться.
 
 Текущий загрузчик останавливается перед завершением активации сохранения.
 Команда возвращает ошибку загрузки и сохраняет `report.md` с диагностикой.

@@ -1,0 +1,697 @@
+//! Selected particle effects from the installed Swarm binary.
+
+use oh_dbpf::Tgi;
+use thiserror::Error;
+
+/// Primary Swarm binary resource used by the PC installation.
+pub const RESOURCE_KEY: Tgi = Tgi {
+    type_id: 0xea51_18b0,
+    group: 0x0051_185b,
+    instance: 0xae18_59fa_de0a_9056,
+};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("truncated Swarm data at {0}")]
+    Truncated(usize),
+    #[error("unsupported Swarm {0} version or record")]
+    Unsupported(&'static str),
+    #[error("invalid Swarm {0}")]
+    Invalid(&'static str),
+}
+
+/// One ordinary particle effect with its components in authored order.
+#[derive(Debug, PartialEq)]
+pub struct ParticleEffect {
+    pub flags: u32,
+    pub seed: u32,
+    pub lod_distances: Vec<f32>,
+    pub extended_lod_weights: [f32; 3],
+    pub components: Vec<ParticleComponent>,
+    /// Distinct emitters, indexed by `ParticleComponent::emitter`.
+    pub emitters: Vec<ParticleEmitter>,
+}
+
+/// An authored instance of a particle emitter.
+#[derive(Debug, PartialEq)]
+pub struct ParticleComponent {
+    pub emitter: usize,
+    pub flags: u32,
+    pub transform_flags: u16,
+    pub scale: f32,
+    pub orientation: [[f32; 3]; 3],
+    pub position: [f32; 3],
+    pub lod: [u8; 2],
+    /// For each LOD, the emit, size and alpha multipliers.
+    pub lod_scales: Vec<[f32; 3]>,
+    pub emit_scale: [f32; 2],
+    pub size_scale: [f32; 2],
+    pub alpha_scale: [f32; 2],
+    pub app_flags: u32,
+    pub app_flags_mask: u32,
+    pub selection_group: u16,
+    pub selection_chance: u16,
+    pub time_scale: f32,
+    pub options: [u8; 2],
+}
+
+/// Authored emission and appearance parameters.
+#[derive(Debug, PartialEq)]
+pub struct ParticleEmitter {
+    pub flags: u32,
+    pub lifetime: [f32; 2],
+    pub preroll: f32,
+    pub emit_delay: [f32; 2],
+    pub emit_retrigger: [f32; 2],
+    pub emit_direction: [[f32; 3]; 2],
+    pub emit_speed: [f32; 2],
+    pub emit_volume: [[f32; 3]; 2],
+    pub emit_torus_width: f32,
+    pub rate: Vec<f32>,
+    pub rate_period: f32,
+    pub rate_cycles: u16,
+    pub rate_speed_scale: f32,
+    pub size: Vec<f32>,
+    pub size_variation: f32,
+    pub aspect: Vec<f32>,
+    pub aspect_variation: f32,
+    pub rotation_variation: f32,
+    pub rotation_offset: f32,
+    pub rotation: Vec<f32>,
+    pub alpha: Vec<f32>,
+    pub alpha_variation: f32,
+    pub color: Vec<[f32; 3]>,
+    pub color_variation: [f32; 3],
+    pub draw: ParticleDraw,
+    pub physics_type: u8,
+    pub override_set: u8,
+    pub texture_tiles: [u8; 2],
+    pub align_mode: u8,
+    pub frame_speed: f32,
+    pub first_frame: u8,
+    pub frame_count: u8,
+    pub frame_random: u8,
+    pub directional_force: [f32; 3],
+    pub wind: f32,
+    pub gravity: f32,
+    pub radial_force: f32,
+    pub radial_force_location: [f32; 3],
+    pub drag: f32,
+    pub velocity_stretch: f32,
+    pub screw_rate: f32,
+}
+
+/// Swarm draw reference. Both resource instances retain their on-disk values.
+#[derive(Debug, PartialEq)]
+pub struct ParticleDraw {
+    pub primary: u64,
+    pub secondary: u64,
+    pub format: u8,
+    pub mode: u8,
+    pub mode_word: Option<u32>,
+    pub mode_byte: Option<u8>,
+    pub flags: u16,
+    pub buffer: u8,
+    pub layer: i16,
+    pub sort_offset: f32,
+}
+
+/// Looks up a named visual effect and loads its ordinary particle emitters.
+///
+/// All directory and row boundaries come from the binary. Unsupported
+/// component types in the selected visual return an error.
+pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect>, Error> {
+    let mut reader = Reader::new(input);
+    if reader.u16()? != 2 {
+        return Err(Error::Unsupported("binary"));
+    }
+    let mut particles = Vec::new();
+    let mut particle_version = None;
+    loop {
+        let kind = reader.u16()?;
+        if kind == u16::MAX {
+            break;
+        }
+        let version = reader.u16()?;
+        let count = reader.count()?;
+        if kind == 1 {
+            if particle_version.replace(version).is_some() {
+                return Err(Error::Invalid("duplicate particle section"));
+            }
+            if version != 5 {
+                return Err(Error::Unsupported("particle"));
+            }
+        }
+        for _ in 0..count {
+            let start = reader.offset;
+            skip_effect_row(&mut reader, kind, version)?;
+            if kind == 1 {
+                particles.push(&input[start..reader.offset]);
+            }
+        }
+    }
+    skip_resources(&mut reader)?;
+
+    let visual_version = reader.u16()?;
+    if visual_version != 2 {
+        return Err(Error::Unsupported("visual"));
+    }
+    let count = reader.count()?;
+    let mut visuals = Vec::new();
+    for _ in 0..count {
+        let start = reader.offset;
+        reader.skip(25)?;
+        reader.list(4)?;
+        reader.skip(16)?;
+        let components = reader.count()?;
+        for _ in 0..components {
+            reader.skip(61)?;
+            reader.list(12)?;
+            reader.skip(46)?;
+        }
+        visuals.push(&input[start..reader.offset]);
+    }
+    while reader.u32()? != u32::MAX {
+        reader.skip(8)?;
+    }
+    let mut found = None;
+    loop {
+        let index = reader.u32()?;
+        if index == u32::MAX {
+            break;
+        }
+        let entry = reader.string()?;
+        if entry.eq_ignore_ascii_case(name.as_bytes()) && found.replace(index).is_some() {
+            return Err(Error::Invalid("duplicate visual name"));
+        }
+    }
+    if reader.offset != input.len() {
+        return Err(Error::Invalid("bytes after name table"));
+    }
+    let Some(index) = found else {
+        return Ok(None);
+    };
+    let visual = visuals
+        .get(index as usize)
+        .ok_or(Error::Invalid("visual index"))?;
+    read_visual(visual, &particles).map(Some)
+}
+
+fn skip_effect_row(reader: &mut Reader<'_>, kind: u16, version: u16) -> Result<(), Error> {
+    match (kind, version) {
+        (1, 5) => {
+            reader.skip(92)?;
+            reader.list(4)?;
+            reader.skip(10)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            reader.list(4)?;
+            reader.skip(12)?;
+            reader.list(4)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            reader.list(12)?;
+            reader.skip(12)?;
+            skip_draw(reader, version)?;
+            reader.skip(60)?;
+            skip_environment(reader)?;
+            skip_random_walk(reader)?;
+            reader.skip(12)?;
+            skip_attractor(reader)?;
+            reader.list(28)?;
+            reader.skip(12)?;
+            reader.list(12)?;
+            reader.skip(9)
+        }
+        (2, 1) => {
+            reader.skip(96)?;
+            reader.list(4)?;
+            reader.skip(8)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            for _ in 0..3 {
+                reader.list(4)?;
+            }
+            reader.skip(24)?;
+            reader.list(12)?;
+            reader.skip(12)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            reader.string()?;
+            reader.string()?;
+            reader.skip(57)?;
+            skip_environment(reader)?;
+            skip_random_walk(reader)?;
+            skip_random_walk(reader)?;
+            reader.skip(36)?;
+            skip_attractor(reader)?;
+            reader.list(28)?;
+            reader.skip(4)
+        }
+        (3, 2) => {
+            reader.skip(22)?;
+            for width in [4, 4, 4, 12, 4] {
+                reader.list(width)?;
+            }
+            reader.skip(33)
+        }
+        (4, 1) => {
+            reader.records(|reader| {
+                reader.skip(8)?;
+                reader.string()?;
+                Ok(())
+            })?;
+            reader.skip(4)
+        }
+        (5, 1) => reader.skip(24),
+        (6, 1) => {
+            reader.skip(8)?;
+            reader.list(4)?;
+            reader.list(4)?;
+            reader.skip(9)
+        }
+        (7, 1) => {
+            reader.skip(10)?;
+            for _ in 0..7 {
+                reader.list(4)?;
+            }
+            reader.skip(10)
+        }
+        (8, 1) => {
+            reader.skip(32)?;
+            reader.records(|reader| {
+                reader.skip(8)?;
+                reader.list(4)?;
+                reader.skip(10)
+            })?;
+            reader.skip(9)
+        }
+        (9, 1) => {
+            reader.skip(5)?;
+            for width in [12, 4, 4] {
+                reader.list(width)?;
+            }
+            reader.skip(24)?;
+            reader.records(|reader| {
+                reader.skip(10)?;
+                reader.list(1)
+            })?;
+            for width in [8, 4, 12, 8, 4] {
+                reader.list(width)?;
+            }
+            Ok(())
+        }
+        (0x0b, 1) => {
+            reader.skip(24)?;
+            reader.string()?;
+            reader.skip(4)
+        }
+        (0x0c, 1) => {
+            reader.skip(80)?;
+            reader.list(4)?;
+            reader.skip(10)?;
+            for width in [4, 12, 4] {
+                reader.list(width)?;
+            }
+            skip_draw(reader, version)?;
+            reader.skip(41)
+        }
+        (0x0d, 1) => {
+            reader.skip(8)?;
+            reader.string()?;
+            reader.skip(63)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            for _ in 0..3 {
+                reader.list(4)?;
+            }
+            reader.skip(24)?;
+            reader.list(12)?;
+            reader.skip(12)?;
+            reader.list(4)?;
+            reader.skip(4)?;
+            reader.records(skip_surface)?;
+            reader.skip(32)?;
+            skip_draw(reader, version)?;
+            reader.skip(5)
+        }
+        (0x0e, 2) => {
+            reader.skip(12)?;
+            reader.list(4)?;
+            reader.list(4)?;
+            reader.skip(12)?;
+            for width in [12, 4, 12, 4, 12, 4, 4, 4] {
+                reader.list(width)?;
+            }
+            reader.skip(8)?;
+            skip_draw(reader, version)?;
+            reader.skip(56)
+        }
+        (0x0f, 2) => {
+            reader.skip(18)?;
+            for width in [4, 12, 4] {
+                reader.list(width)?;
+            }
+            reader.skip(100)?;
+            skip_draw(reader, version)?;
+            reader.skip(1)
+        }
+        _ => Err(Error::Unsupported("component section")),
+    }
+}
+
+fn skip_draw(reader: &mut Reader<'_>, version: u16) -> Result<(), Error> {
+    reader.skip(9)?;
+    let mode = reader.u8()?;
+    reader.skip(
+        16 + usize::from(version >= 6)
+            + 4 * usize::from(mode & 0x80 != 0)
+            + usize::from(mode & 0x40 != 0),
+    )
+}
+
+fn skip_environment(reader: &mut Reader<'_>) -> Result<(), Error> {
+    reader.list(28)?;
+    reader.skip(4)?;
+    reader.list(12)?;
+    reader.list(4)?;
+    reader.records(skip_surface)?;
+    reader.skip(60)
+}
+
+fn skip_surface(reader: &mut Reader<'_>) -> Result<(), Error> {
+    reader.skip(32)?;
+    reader.string()?;
+    reader.string()?;
+    reader.list(12)
+}
+
+fn skip_random_walk(reader: &mut Reader<'_>) -> Result<(), Error> {
+    reader.skip(28)?;
+    reader.list(4)?;
+    reader.skip(1)
+}
+
+fn skip_attractor(reader: &mut Reader<'_>) -> Result<(), Error> {
+    reader.list(4)?;
+    reader.skip(8)
+}
+
+fn skip_resources(reader: &mut Reader<'_>) -> Result<(), Error> {
+    loop {
+        let kind = reader.u16()?;
+        if kind == u16::MAX {
+            return Ok(());
+        }
+        let version = reader.u16()?;
+        let count = reader.count()?;
+        for _ in 0..count {
+            match (kind, version) {
+                (0, 0) => reader.skip(135)?,
+                (1, 0) => {
+                    reader.skip(16)?;
+                    reader.records(|reader| {
+                        reader.skip(8)?;
+                        match reader.u8()? {
+                            0 | 1 => reader.skip(4),
+                            2 => reader.skip(1),
+                            3 | 4 => reader.list(4),
+                            5 => reader.list(1),
+                            6 => reader.skip(8),
+                            _ => Err(Error::Unsupported("material property")),
+                        }
+                    })?;
+                }
+                _ => return Err(Error::Unsupported("resource section")),
+            }
+        }
+    }
+}
+
+fn read_visual(data: &[u8], particles: &[&[u8]]) -> Result<ParticleEffect, Error> {
+    let mut reader = Reader::new(data);
+    let flags = reader.u32()?;
+    reader.skip(21)?;
+    let lod_distances = reader.values(4, Reader::float)?;
+    let extended_lod_weights = reader.floats_le()?;
+    let seed = reader.u32()?;
+    let count = reader.count()?;
+    let mut components = Vec::new();
+    let mut emitters = Vec::new();
+    let mut indices = std::collections::HashMap::<usize, usize>::new();
+    for _ in 0..count {
+        if reader.u8()? != 1 {
+            return Err(Error::Unsupported("selected visual component"));
+        }
+        let component_flags = reader.u32()?;
+        let transform_flags = reader.u16()?;
+        let scale = reader.float()?;
+        let orientation = [
+            reader.floats_le()?,
+            reader.floats_le()?,
+            reader.floats_le()?,
+        ];
+        let position = reader.floats_le()?;
+        let lod = reader.bytes()?;
+        let lod_scales = reader.values(12, Reader::floats)?;
+        let emit_scale = reader.floats()?;
+        let size_scale = reader.floats()?;
+        let alpha_scale = reader.floats()?;
+        let app_flags = reader.u32()?;
+        let app_flags_mask = reader.u32()?;
+        let selection_group = reader.u16()?;
+        let selection_chance = reader.u16()?;
+        let time_scale = reader.float()?;
+        let index = reader.count()?;
+        let options = reader.bytes()?;
+        let emitter = match indices.get(&index) {
+            Some(&existing) => existing,
+            None => {
+                let data = particles
+                    .get(index)
+                    .ok_or(Error::Invalid("particle index"))?;
+                let id = emitters.len();
+                emitters.push(read_particle(data)?);
+                indices.insert(index, id);
+                id
+            }
+        };
+        components.push(ParticleComponent {
+            emitter,
+            flags: component_flags,
+            transform_flags,
+            scale,
+            orientation,
+            position,
+            lod,
+            lod_scales,
+            emit_scale,
+            size_scale,
+            alpha_scale,
+            app_flags,
+            app_flags_mask,
+            selection_group,
+            selection_chance,
+            time_scale,
+            options,
+        });
+    }
+    Ok(ParticleEffect {
+        flags,
+        seed,
+        lod_distances,
+        extended_lod_weights,
+        components,
+        emitters,
+    })
+}
+
+fn read_particle(data: &[u8]) -> Result<ParticleEmitter, Error> {
+    let mut reader = Reader::new(data);
+    Ok(ParticleEmitter {
+        flags: reader.u32()?,
+        lifetime: reader.floats_le()?,
+        preroll: reader.float()?,
+        emit_delay: reader.floats_le()?,
+        emit_retrigger: reader.floats_le()?,
+        emit_direction: [reader.floats_le()?, reader.floats_le()?],
+        emit_speed: reader.floats_le()?,
+        emit_volume: [reader.floats_le()?, reader.floats_le()?],
+        emit_torus_width: reader.float()?,
+        rate: reader.values(4, Reader::float)?,
+        rate_period: reader.float()?,
+        rate_cycles: reader.u16()?,
+        rate_speed_scale: reader.float()?,
+        size: reader.values(4, Reader::float)?,
+        size_variation: reader.float()?,
+        aspect: reader.values(4, Reader::float)?,
+        aspect_variation: reader.float()?,
+        rotation_variation: reader.float()?,
+        rotation_offset: reader.float()?,
+        rotation: reader.values(4, Reader::float)?,
+        alpha: reader.values(4, Reader::float)?,
+        alpha_variation: reader.float()?,
+        color: reader.values(12, Reader::floats_le)?,
+        color_variation: reader.floats_le()?,
+        draw: read_draw(&mut reader)?,
+        physics_type: reader.u8()?,
+        override_set: reader.u8()?,
+        texture_tiles: reader.bytes()?,
+        align_mode: reader.u8()?,
+        frame_speed: reader.float()?,
+        first_frame: reader.u8()?,
+        frame_count: reader.u8()?,
+        frame_random: reader.u8()?,
+        directional_force: reader.floats_le()?,
+        wind: reader.float()?,
+        gravity: reader.float()?,
+        radial_force: reader.float()?,
+        radial_force_location: reader.floats_le()?,
+        drag: reader.float()?,
+        velocity_stretch: reader.float()?,
+        screw_rate: reader.float()?,
+    })
+}
+
+fn read_draw(reader: &mut Reader<'_>) -> Result<ParticleDraw, Error> {
+    let primary = reader.u64()?;
+    let format = reader.u8()?;
+    let mode = reader.u8()?;
+    let mode_word = (mode & 0x80 != 0).then(|| reader.u32()).transpose()?;
+    let mode_byte = (mode & 0x40 != 0).then(|| reader.u8()).transpose()?;
+    Ok(ParticleDraw {
+        primary,
+        format,
+        mode,
+        mode_word,
+        mode_byte,
+        flags: u16::from(reader.u8()?),
+        buffer: reader.u8()?,
+        layer: reader.u16()? as i16,
+        sort_offset: reader.float()?,
+        secondary: reader.u64()?,
+    })
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(Error::Truncated(self.offset))?;
+        let bytes = self
+            .data
+            .get(self.offset..end)
+            .ok_or(Error::Truncated(self.offset))?;
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<(), Error> {
+        self.take(len).map(|_| ())
+    }
+
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| Error::Truncated(self.offset))
+    }
+
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, Error> {
+        self.bytes().map(u16::from_be_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        self.bytes().map(u32::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64, Error> {
+        self.bytes().map(u64::from_be_bytes)
+    }
+
+    fn count(&mut self) -> Result<usize, Error> {
+        Ok(self.u32()? as usize)
+    }
+
+    fn float(&mut self) -> Result<f32, Error> {
+        finite(self.u32()?)
+    }
+
+    fn floats<const N: usize>(&mut self) -> Result<[f32; N], Error> {
+        let mut values = [0.0; N];
+        for value in &mut values {
+            *value = self.float()?;
+        }
+        Ok(values)
+    }
+
+    fn floats_le<const N: usize>(&mut self) -> Result<[f32; N], Error> {
+        let mut values = [0.0; N];
+        for value in &mut values {
+            *value = finite(u32::from_le_bytes(self.bytes()?))?;
+        }
+        Ok(values)
+    }
+
+    fn string(&mut self) -> Result<&'a [u8], Error> {
+        let len = self.data[self.offset..]
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(Error::Truncated(self.offset))?;
+        self.take(len + 1).map(|bytes| &bytes[..len])
+    }
+
+    fn list(&mut self, width: usize) -> Result<(), Error> {
+        let count = self.count()?;
+        self.skip(
+            count
+                .checked_mul(width)
+                .ok_or(Error::Invalid("list size"))?,
+        )
+    }
+
+    fn records(
+        &mut self,
+        mut decode: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let count = self.count()?;
+        for _ in 0..count {
+            decode(self)?;
+        }
+        Ok(())
+    }
+
+    fn values<T>(
+        &mut self,
+        width: usize,
+        mut decode: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        let count = self.count()?;
+        if count > (self.data.len() - self.offset) / width {
+            return Err(Error::Truncated(self.offset));
+        }
+        (0..count).map(|_| decode(self)).collect()
+    }
+}
+
+fn finite(bits: u32) -> Result<f32, Error> {
+    let value = f32::from_bits(bits);
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Error::Invalid("particle value"))
+    }
+}

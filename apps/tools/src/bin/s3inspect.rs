@@ -100,6 +100,9 @@ enum Command {
         /// Optional process-memory.json from one of the captures.
         #[arg(long)]
         memory: Option<PathBuf>,
+        /// Completed saved-profile.json from the same live workload as the captures.
+        #[arg(long, conflicts_with = "memory")]
+        saved_window: Option<PathBuf>,
     },
     /// Generate Windows x64 Rust stubs from the installed managed import inventory.
     NativeStubs {
@@ -299,11 +302,13 @@ fn main() -> Result<()> {
             tracy,
             tracy_timeline,
             memory,
+            saved_window,
         } => profile_summary::run(
             &mono,
             &tracy,
             tracy_timeline.as_deref(),
             memory.as_deref(),
+            saved_window.as_deref(),
             &mut output,
         ),
         Command::NativeStubs {

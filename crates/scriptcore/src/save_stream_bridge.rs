@@ -26,6 +26,7 @@ type ReadObjects = extern "system" fn(
     u64,
     *const SavedLotBinding,
     i32,
+    i32,
 ) -> i32;
 type ReleaseObjects = extern "system" fn(u32) -> i32;
 static OBJECT_CALLBACKS: OnceLock<(ReadObjects, ReleaseObjects)> = OnceLock::new();
@@ -39,7 +40,7 @@ extern "system" {
 
 /// Registers the paired managed loader and registry release callbacks.
 #[no_mangle]
-pub extern "system" fn oh_save_enable_object_reader(
+pub extern "system" fn oh_save_enable_object_reader_v2(
     read: Option<ReadObjects>,
     release: Option<ReleaseObjects>,
 ) -> i32 {
@@ -107,6 +108,12 @@ pub extern "system" fn oh_save_begin_initialization(handle: u32) -> i32 {
     i32::from(saved_native_reader::begin_initialization(handle))
 }
 
+/// Marks the transition from saved initialization into its publication pass.
+#[no_mangle]
+pub extern "system" fn oh_save_begin_pending_adds(handle: u32) -> i32 {
+    i32::from(saved_native_reader::begin_pending_adds(handle))
+}
+
 /// Advances the SACS phase of the next simulated step in the scoped save probe.
 #[no_mangle]
 pub extern "system" fn oh_save_update_sacs() -> u64 {
@@ -124,6 +131,7 @@ pub(super) fn read_objects(
     native_reader: Option<&SavedNativeReader>,
     expected: ActiveHousehold,
     household: &SavedHousehold,
+    deferred_catalog_changes: Option<i32>,
 ) -> AnyResult<i32> {
     let (read, _) = OBJECT_CALLBACKS
         .get()
@@ -147,6 +155,7 @@ pub(super) fn read_objects(
         saved_native_reader::global_object_manager_id(),
         lots.as_ptr(),
         lot_count,
+        deferred_catalog_changes.unwrap_or(-1),
     ))
 }
 

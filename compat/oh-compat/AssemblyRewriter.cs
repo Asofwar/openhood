@@ -86,7 +86,7 @@ namespace OpenHood.Compat
                 bool selfReferenceBound = BindUnsignedSelfReference(module);
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
-                bool componentsLookupRedirected = RedirectSavedComponentsLookup(module);
+                bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
@@ -97,7 +97,7 @@ namespace OpenHood.Compat
                     "WaitForDetailedLots");
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !componentsLookupRedirected
+                    && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !lockKeysRedirected && !frameWaitAdapted
                     && !detailWaitAdapted && !continuationRedirected)
@@ -343,7 +343,7 @@ namespace OpenHood.Compat
             return changed;
         }
 
-        private static bool RedirectSavedComponentsLookup(ModuleDefinition module)
+        private static bool RedirectInheritedSavedFieldLookup(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore"
                 || (module.Mvid != new Guid("3af857ee-565f-4f38-9ede-12b34a086c39")
@@ -361,7 +361,7 @@ namespace OpenHood.Compat
                 return false;
 
             var returns = lookup.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Ret).ToArray();
-            var fallback = module.ImportReference(typeof(AssemblyRewriter).GetMethod("CompleteSavedComponentsLookup"));
+            var fallback = module.ImportReference(typeof(AssemblyRewriter).GetMethod("CompleteInheritedSavedFieldLookup"));
             if (lookup.Body.Instructions.Any(instruction => instruction.Operand is MethodReference
                 && ((MethodReference)instruction.Operand).FullName == fallback.FullName))
                 return false;
@@ -380,20 +380,28 @@ namespace OpenHood.Compat
             return returns.Length != 0;
         }
 
-        /// <summary>Recovers the saved GameObject components field missed by inherited reflection.</summary>
-        public static System.Reflection.FieldInfo CompleteSavedComponentsLookup(
+        /// <summary>Recovers a unique private base field after the original saved field lookup fails.</summary>
+        public static System.Reflection.FieldInfo CompleteInheritedSavedFieldLookup(
             System.Reflection.FieldInfo field, Type owner, string name)
         {
-            if (field != null || owner == null || name != "mObjComponents")
+            if (field != null || owner == null || String.IsNullOrEmpty(name))
                 return field;
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.DeclaredOnly;
+            System.Reflection.FieldInfo inherited = null;
             for (var type = owner.BaseType; type != null; type = type.BaseType)
             {
-                if (type.FullName == "Sims3.Gameplay.Abstracts.GameObject"
-                    && type.Assembly.GetName().Name == "Sims3GameplaySystems")
-                    return type.GetField(name, System.Reflection.BindingFlags.Instance
-                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+                var matches = type.GetMember(name, System.Reflection.MemberTypes.Field, flags);
+                if (matches.Length == 0)
+                    continue;
+                if (matches.Length != 1 || inherited != null)
+                    return null;
+                inherited = (System.Reflection.FieldInfo)matches[0];
+                if (!inherited.IsPrivate)
+                    return null;
             }
-            return null;
+            return inherited;
         }
 
         /// <summary>Selects the installed reader's per-field path for a persisted field table.</summary>

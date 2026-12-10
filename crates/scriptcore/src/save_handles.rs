@@ -22,7 +22,7 @@ use crate::{
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
     saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
-    saved_world_objects::{self, resource_substitutions, SavedWorldObjects},
+    saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     world_load::index_lots,
 };
@@ -44,7 +44,14 @@ static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
 struct PreparedSave {
     managed: ManagedSaveLease,
     reader: SavedNativeReader,
+    objn_substitutions: Option<u32>,
     _resources: save_resource_scope::SavedWorldMount,
+}
+
+struct StagedNativeWorld {
+    reader: SavedNativeReader,
+    objn_substitutions: Option<u32>,
+    deferred_catalog_changes: Option<i32>,
 }
 
 struct ManagedSaveLease(u32);
@@ -71,6 +78,14 @@ impl Drop for ManagedSaveLease {
 }
 
 static PREPARED_SAVE: Mutex<Option<PreparedSave>> = Mutex::new(None);
+
+fn prepared_objn_substitutions(handle: u32) -> Option<u32> {
+    let prepared = PREPARED_SAVE.lock().ok()?;
+    let world = prepared
+        .as_ref()
+        .filter(|world| world.reader.handle() == handle)?;
+    world.objn_substitutions
+}
 
 pub(super) fn unload_prepared_world(handle: u32) -> bool {
     let mut world = {
@@ -238,11 +253,18 @@ fn read_saved_objects(id: u32) -> Result<()> {
         drop(saves);
         let status = save_stream_bridge::read_objects(
             &stream,
-            native_reader.as_ref(),
+            native_reader.as_ref().map(|world| &world.reader),
             household,
             &saved_household,
+            native_reader
+                .as_ref()
+                .and_then(|world| world.deferred_catalog_changes),
         )?;
-        let reader = native_reader.context("selected save has no staged native reader")?;
+        let StagedNativeWorld {
+            reader,
+            objn_substitutions,
+            ..
+        } = native_reader.context("selected save has no staged native reader")?;
         let managed = (status == save_stream_bridge::WORLD_PREPARED)
             .then(|| ManagedSaveLease(reader.handle()));
         let verification = verify_managed_load(&reader, status);
@@ -251,6 +273,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
                 managed,
                 reader,
+                objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),
                 _resources: mount,
             });
             if let Err(error) = verification {
@@ -265,6 +288,12 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 io::stdout().lock(),
                 "BOOT_STAGE\tPrepared saved world retained for deferred save completion and scene readiness"
             );
+            if let Some(count) = prepared_objn_substitutions(handle) {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "BOOT_STAGE\tVerified modern OBJN contribution to save completion ({count})"
+                );
+            }
             return Ok(());
         }
         verification?;
@@ -632,7 +661,7 @@ fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
     graph: &save_objects::SavedObjects<'_>,
-) -> Result<SavedNativeReader> {
+) -> Result<StagedNativeWorld> {
     let signatures = resource_substitutions::player_signatures();
     let substitutions = signatures
         .as_ref()
@@ -645,6 +674,46 @@ fn stage_native_world(
                 signatures,
             )
         });
+    let world_load_version = slot
+        .installed_base()
+        .and_then(resource_substitutions::world_load_version);
+    let deferred_catalog_changes = match (&world_load_version, &signatures) {
+        (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
+            resources::player_vfs().ok().and_then(|vfs| {
+                let report = deferred_scripts::inspect(
+                    &saved.objects,
+                    graph,
+                    slot.active_world(),
+                    vfs,
+                    signatures,
+                );
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    report.unchanged,
+                    report.without_script,
+                    report.deferred.len(),
+                    report.unresolved
+                );
+                report.confirmed_deferred()
+            })
+        }
+        _ => None,
+    };
+    let objn_substitutions = match world_load_version {
+        Ok(version) if resource_substitutions::uses_modern_group_reader(version) => substitutions
+            .as_ref()
+            .ok()
+            .and_then(resource_substitutions::ObjnSubstitutions::confirmed_count),
+        Ok(_) => None,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Saved world group reader could not be identified: {error:#}"
+            );
+            None
+        }
+    };
     match substitutions {
         Ok(report) => {
             let _ = writeln!(
@@ -770,13 +839,19 @@ fn stage_native_world(
     });
     let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
     for object in &saved.objects {
+        if object.effect {
+            world.mark_saved_effect(object.guid);
+        }
         if object.model_material.is_some() || object.visual_state.is_some() {
             world.restore_appearance(
                 object.guid,
-                oh_world::native_objects::appearance::Appearance::from_saved(
-                    object.model_material,
-                    object.visual_state,
-                ),
+                oh_world::native_objects::appearance::Appearance {
+                    model_source: object.model_source,
+                    ..oh_world::native_objects::appearance::Appearance::from_saved(
+                        object.model_material,
+                        object.visual_state,
+                    )
+                },
             );
         }
     }
@@ -859,7 +934,12 @@ fn stage_native_world(
                 )
             })
             .collect();
-        handles.set_visual_bindings(bindings)?;
+        let animation_rigs = saved
+            .objects
+            .iter()
+            .filter_map(|object| Some((object.guid, object.animation_rig?)))
+            .collect();
+        handles.set_visual_bindings(bindings, animation_rigs)?;
     }
     let _ = writeln!(
         io::stdout().lock(),
@@ -868,7 +948,11 @@ fn stage_native_world(
         saved.objects.len(),
         handles.bindings().len()
     );
-    Ok(handles)
+    Ok(StagedNativeWorld {
+        reader: handles,
+        objn_substitutions,
+        deferred_catalog_changes,
+    })
 }
 
 #[cfg(test)]
@@ -886,6 +970,34 @@ mod tests {
         }));
         assert!(lease.release(|handle| handle == 42));
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn bookshelf_saved_books_have_no_slot_table() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let classes: Vec<_> = graph.classes().collect();
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        for guid in (0x880f_00e0_843f_a910..=0x880f_00e0_843f_a9a0).step_by(16) {
+            let object = saved
+                .objects
+                .iter()
+                .find(|object| object.guid == guid)
+                .context("missing saved bookshelf content")?;
+            let (class, _) = graph
+                .typed_record(object.script.context("missing book script")?.managed_record as usize)
+                .context("missing book record")?;
+            assert_eq!(
+                classes[class].plain_name(),
+                Some("Sims3.Gameplay.Objects.BookGeneral")
+            );
+            assert_eq!(object.slots, None);
+        }
+        Ok(())
     }
 
     #[test]

@@ -151,11 +151,84 @@ fn resolves_external_model_lods_without_loading_during_parse() {
     let model = rcol::parse(&bytes).unwrap();
     let lods = model.lods().unwrap();
     assert_eq!(lods[0].target, lod_key);
+    assert!(lods[0].is_external());
     let mesh = model
         .decode_lod(&lods[0], |tgi| (tgi == lod_key).then(triangle))
         .unwrap();
     assert_eq!(mesh.indices, [0, 1, 2]);
     assert_eq!(mesh.lods[0].id, 2);
+}
+
+#[test]
+fn resolves_geometry_and_material_variants_for_each_internal_model_lod() {
+    let first_key = key(types::MLOD, 2);
+    let second_key = key(types::MLOD, 3);
+    let mut modl = tagged(b"MODL", &[0x101, 2]);
+    push(&mut modl, &[0; 6]);
+    push(&mut modl, &[0x1000_0001, 0, 0, 0, 0]);
+    push(&mut modl, &[2, 0, 1, 0, 0]);
+    let mlod = |name, material, index_buffer| {
+        let mut bytes = tagged(b"MLOD", &[0x201, 1, 108]);
+        push(
+            &mut bytes,
+            &[0, material, 0, 0, index_buffer, 3, 0, 0, 0, 0, 3, 1],
+        );
+        push(&mut bytes, &[0; 9]);
+        push(&mut bytes, &[1, name, 0, 0, 3, 1]);
+        bytes
+    };
+    let ibuf = |indices: [u16; 3]| {
+        let mut bytes = tagged(b"IBUF", &[0x101, 0, 0]);
+        bytes.extend(indices.into_iter().flat_map(u16::to_le_bytes));
+        bytes
+    };
+    let mut material = tagged(b"MATD", &[0x102, 0, 0, 0]);
+    material.extend(tagged(b"MTNF", &[0, 0, 0]));
+    let bytes = container(
+        2,
+        &[
+            (types::MODL, modl),
+            (types::MLOD, mlod(11, 0x1000_0002, 0x1000_0004)),
+            (types::MLOD, mlod(22, 0x1000_0003, 0x1000_0005)),
+            (
+                u32::from_le_bytes(*b"MTST"),
+                tagged(b"MTST", &[0x200, 0, 0, 1, 0x1000_0006, 111]),
+            ),
+            (
+                u32::from_le_bytes(*b"MTST"),
+                tagged(b"MTST", &[0x200, 0, 0, 1, 0x1000_0006, 222]),
+            ),
+            (0x01d0_e70f, ibuf([0, 1, 2])),
+            (0x01d0_e70f, ibuf([2, 1, 0])),
+            (types::MATD, material),
+        ],
+        &[],
+    );
+    let graph = rcol::parse(&bytes).unwrap();
+    let lods = graph.lods().unwrap();
+    assert_eq!(
+        lods.iter().map(|lod| lod.target).collect::<Vec<_>>(),
+        [second_key, first_key]
+    );
+    assert!(lods.iter().all(|lod| !lod.is_external()));
+    for (key, name, indices, material_name) in [
+        (first_key, 11, [0, 1, 2], 111),
+        (second_key, 22, [2, 1, 0], 222),
+    ] {
+        let geometry = graph.geometry_variants_for(key).unwrap();
+        let materials = graph.material_variants_for(key).unwrap();
+        assert_eq!(geometry.len(), 1);
+        assert_eq!((geometry[0].lod, geometry[0].name), (key, name));
+        assert_eq!(geometry[0].indices, indices);
+        assert_eq!(materials.len(), 1);
+        assert_eq!((materials[0].lod, materials[0].name), (key, material_name));
+    }
+    let other_group = Tgi {
+        group: 0,
+        ..second_key
+    };
+    assert!(graph.geometry_variants_for(other_group).is_err());
+    assert!(graph.material_variants_for(other_group).is_err());
 }
 
 #[test]

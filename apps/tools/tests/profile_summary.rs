@@ -81,6 +81,9 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
     assert!(waits.contains("| oh-scripthost::worker_permit_wait | 1 | 8.000 |"));
     assert!(output.contains("- Dropped method and allocation events: 7"));
     assert!(output.contains("- Method frames open at capture end: 3"));
+    assert!(output.contains("Top 5 of 32 methods: 29.23%"));
+    assert!(output.contains("Top 10 of 32 methods: 53.43%"));
+    assert!(output.contains("Method capture is incomplete."));
     assert!(output.contains("| 0 | 1 | 0.500 | 0.500 |"));
     assert!(output.contains("| Private commit | 100 | 90 | -10 |"));
     assert!(!output.contains("## Tracy workload timeline"));
@@ -106,5 +109,45 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
     assert!(output.contains(
         "| 2 (driver) | 2.000 ms (20.00%) | 2.000 ms (20.00%) | 4.000 ms (40.00%) | 2.000 ms (20.00%) |"
     ));
+
+    let window = directory.path().join("saved-profile.json");
+    let mut fixture = json!({
+        "target_ticks": 112500,
+        "elapsed_ticks": 112503,
+        "elapsed_wall_ns": 2_500_000,
+        "before_workload": samples["before_managed_entry"],
+        "after_workload": samples["after_managed_return"],
+    });
+    fs::write(&window, fixture.to_string())?;
+    let mut saved = Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"));
+    saved
+        .args(["profile-summary", "--mono"])
+        .arg(&mono)
+        .arg("--tracy")
+        .arg(&tracy)
+        .arg("--saved-window")
+        .arg(&window);
+    let report = saved.assert().success();
+    let output = std::str::from_utf8(&report.get_output().stdout)?;
+    assert!(output.contains("Target simulation ticks: 112500"));
+    assert!(output.contains("Observed simulation ticks: 112503"));
+    assert!(output.contains("Workload wall time: 2.500 ms"));
+    assert!(output.contains("Before saved workload | After saved workload"));
+    assert!(output.contains("| Working set | 70 | 80 | +10 |"));
+
+    fixture["elapsed_ticks"] = json!(112499);
+    fs::write(&window, fixture.to_string())?;
+    assert!(
+        String::from_utf8_lossy(&saved.assert().failure().get_output().stderr)
+            .contains("saved workload did not complete its profiling window")
+    );
+    assert!(saved
+        .arg("--memory")
+        .arg(&memory)
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .is_empty());
     Ok(())
 }

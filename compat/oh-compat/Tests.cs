@@ -1,8 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using OpenHood.Compat;
@@ -24,7 +23,7 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
-        RestoresInheritedSavedComponentsField();
+        RestoresUnambiguousInheritedSavedFields();
         ChecksumsNormalizedCil();
         FindsUnambiguousSuspendedCalls();
         DeclinesAnchorsWithUnresolvedCallTokens();
@@ -712,7 +711,7 @@ internal static class Tests
         }
     }
 
-    private static void RestoresInheritedSavedComponentsField()
+    private static void RestoresUnambiguousInheritedSavedFields()
     {
         using (var gameplay = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("Sims3GameplaySystems", new Version(1, 0)),
@@ -728,8 +727,23 @@ internal static class Tests
             gameObject.Fields.Add(new FieldDefinition("mObjComponents", FieldAttributes.Private, systems.TypeSystem.Object));
             systems.Types.Add(gameObject);
             systems.Types.Add(new TypeDefinition("Fixture", "Actor", TypeAttributes.Public, gameObject));
+            var picnicTable = new TypeDefinition("Fixture", "PicnicTable", TypeAttributes.Public, gameObject);
+            picnicTable.Fields.Add(new FieldDefinition("mSeatingGroup", FieldAttributes.Private, systems.TypeSystem.Object));
+            picnicTable.Fields.Add(new FieldDefinition("mInsideSeats", FieldAttributes.Private, systems.TypeSystem.Object));
+            picnicTable.Fields.Add(new FieldDefinition("hidden", FieldAttributes.Private, systems.TypeSystem.Object));
+            systems.Types.Add(picnicTable);
+            var tableBase = new TypeDefinition("Fixture", "PicnicTableBase", TypeAttributes.Public, picnicTable);
+            tableBase.Fields.Add(new FieldDefinition("hidden", FieldAttributes.Private, systems.TypeSystem.Object));
+            systems.Types.Add(tableBase);
+            var table = new TypeDefinition("Fixture", "PicnicTableBasic", TypeAttributes.Public, tableBase);
+            table.Fields.Add(new FieldDefinition("own", FieldAttributes.Public, systems.TypeSystem.Object));
+            systems.Types.Add(table);
+            var seat = new TypeDefinition("Fixture", "Seat", TypeAttributes.Public, systems.TypeSystem.Object);
+            seat.Fields.Add(new FieldDefinition("Container", FieldAttributes.Public, systems.TypeSystem.Object));
+            systems.Types.Add(seat);
             gameplay.Write(gameplayImage);
-            var actor = System.Reflection.Assembly.Load(gameplayImage.ToArray()).GetType("Fixture.Actor");
+            var fixtures = System.Reflection.Assembly.Load(gameplayImage.ToArray());
+            var actor = fixtures.GetType("Fixture.Actor");
 
             var module = scriptCore.MainModule;
             module.Mvid = new Guid("3af857ee-565f-4f38-9ede-12b34a086c39");
@@ -741,21 +755,52 @@ internal static class Tests
             method.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
             persist.Methods.Add(method);
             var il = method.Body.GetILProcessor();
-            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldc_I4, (int)(System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+            il.Emit(OpCodes.Callvirt, module.ImportReference(
+                typeof(Type).GetMethod("GetField", new[] { typeof(string), typeof(System.Reflection.BindingFlags) })));
             var ret = il.Create(OpCodes.Ret);
             il.Emit(OpCodes.Br_S, ret);
             il.Append(ret);
             scriptCore.Write(scriptImage);
 
             var image = AssemblyRewriter.Rewrite(scriptImage.ToArray());
-            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "components lookup redirected only once");
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "inherited field lookup redirected only once");
             var lookup = System.Reflection.Assembly.Load(image).GetType("ScriptCore.Persist").GetMethod("LookupField");
             var field = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { actor, "mObjComponents" });
             Check(field != null && field.IsPrivate && field.DeclaringType == actor.BaseType, "inherited game object components");
             Check(lookup.Invoke(null, new object[] { actor, "otherField" }) == null, "other fields use original lookup");
             Check(lookup.Invoke(null, new object[] { typeof(string), "mObjComponents" }) == null, "unrelated hierarchy unchanged");
-            Check(AssemblyRewriter.CompleteSavedComponentsLookup(field, actor, "mObjComponents") == field,
+            Check(AssemblyRewriter.CompleteInheritedSavedFieldLookup(field, actor, "mObjComponents") == field,
                 "original field takes precedence");
+
+            var tableType = fixtures.GetType("Fixture.PicnicTableBasic");
+            var seatType = fixtures.GetType("Fixture.Seat");
+            var loadedTable = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(tableType);
+            var outside = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(seatType);
+            var inside = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(seatType);
+            var seatingGroup = new List<object> { outside };
+            var insideSeats = new[] { inside };
+            var groupField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { tableType, "mSeatingGroup" });
+            var insideField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { tableType, "mInsideSeats" });
+            var containerField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { seatType, "Container" });
+            Check(groupField != null && groupField.DeclaringType == tableType.BaseType.BaseType,
+                "inherited PicnicTable seating group");
+            Check(insideField != null && insideField.DeclaringType == groupField.DeclaringType,
+                "inherited PicnicTable inside seats");
+            groupField.SetValue(loadedTable, seatingGroup);
+            insideField.SetValue(loadedTable, insideSeats);
+            containerField.SetValue(outside, loadedTable);
+            containerField.SetValue(inside, loadedTable);
+            Check(ReferenceEquals(((List<object>)groupField.GetValue(loadedTable))[0], outside)
+                && ReferenceEquals(containerField.GetValue(outside), loadedTable), "outside seat graph");
+            Check(ReferenceEquals(((object[])insideField.GetValue(loadedTable))[0], inside)
+                && ReferenceEquals(containerField.GetValue(inside), loadedTable), "inside seat graph");
+            Check(lookup.Invoke(null, new object[] { tableType, "hidden" }) == null, "ambiguous base field rejected");
+            Check(ReferenceEquals(lookup.Invoke(null, new object[] { tableType, "own" }), tableType.GetField("own")),
+                "declared field remains available");
         }
     }
 

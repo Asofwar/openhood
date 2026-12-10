@@ -54,6 +54,7 @@ public static class BootTraceTests
         VerifySavedSelection(fixture);
         VerifySavedInitializationOrder();
         VerifySavedPendingAdds();
+        VerifySavedPendingDeletion();
         VerifySavedWorldLifetime();
         VerifyWorldReadyBarrier();
         VerifySavedWorldNotifications();
@@ -534,6 +535,40 @@ public static class BootTraceTests
         }
     }
 
+    private static void VerifySavedPendingDeletion()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var scopeType = boot.GetNestedType("SavedProxyScope", BindingFlags.NonPublic);
+        var barrierType = boot.Assembly.GetType("OpenHood.Compat.WorldReadyBarrier");
+        var proxies = new Dictionary<ulong, object>
+        {
+            { 1UL, new QueryProxy(new QueryTarget()) },
+            { 2UL, new QueryProxy(new QueryTarget()) }
+        };
+        var scope = Activator.CreateInstance(scopeType, instance, null,
+            new object[] { proxies, typeof(QueryProxy).GetProperty("Target") }, null);
+        var barrier = Activator.CreateInstance(barrierType, true);
+        scopeType.GetField("Readiness", instance).SetValue(scope, barrier);
+        barrierType.GetMethod("Block", instance).Invoke(barrier, null);
+        foreach (ulong id in proxies.Keys)
+            barrierType.GetMethod("AddSaved", instance).Invoke(barrier, new object[] { id });
+        var remove = boot.GetMethod("RemoveBoundSavedProxy", statics);
+        var lookup = boot.GetMethod("FindBoundSavedProxy", statics);
+        object[] call = { scope, 1UL };
+        Require((int)remove.Invoke(null, call) == 1 && (int)remove.Invoke(null, call) == 0,
+            "a repeated destruction of a bound saved object changes the scope once");
+        Require((int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null) == 1,
+            "saved deletion consumes exactly its own startup reservation");
+        Require(lookup.Invoke(null, call) == null, "deleted saved proxies are no longer visible");
+        var promoted = new List<ulong>();
+        Action<ulong, object> register = (id, proxy) => promoted.Add(id);
+        boot.GetMethod("PublishSavedPendingAdds", statics).Invoke(null,
+            new object[] { scope, new ulong[] { 1UL, 2UL }, register });
+        Require(promoted.Count == 1 && promoted[0] == 2, "PendingAdds skips the deleted saved proxy");
+    }
+
     private static void VerifySavedWorldLifetime()
     {
         const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
@@ -587,6 +622,7 @@ public static class BootTraceTests
             .Invoke(barrier, args);
         Func<int> pending = () => (int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null);
         call("Block", new object[0]);
+        call("ObserveDeferredCatalogChanges", new object[] { 0 });
         call("AddSaved", new object[] { 11UL });
         call("AddCreated", new object[] { 12UL, true });
         call("AddCreated", new object[] { 13UL, false });
@@ -616,6 +652,16 @@ public static class BootTraceTests
         call("Rollback", new object[0]);
         Require(!(bool)call("TryTakeSignal", new object[] { true, true }),
             "rollback discards a queued signal");
+
+        foreach (int missingOrDeferred in new[] { -1, 1 })
+        {
+            barrier = Activator.CreateInstance(barrierType, true);
+            call("Block", new object[0]);
+            call("ObserveDeferredCatalogChanges", new object[] { missingOrDeferred });
+            call("Unblock", new object[0]);
+            Require(pending() == -1 && !(bool)call("TryTakeSignal", new object[] { true, true }),
+                "unknown or unprocessed deferred catalog changes prevent world readiness");
+        }
 
         barrier = Activator.CreateInstance(barrierType, true);
         call("Block", new object[0]);

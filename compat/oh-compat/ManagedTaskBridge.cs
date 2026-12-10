@@ -577,7 +577,6 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_wait_detailed_lots", ExactSpelling = true)]
             internal static extern sbyte WaitDetailedLots(ulong lotId, uint flags);
-
             [DllImport(Module, EntryPoint = "oh_task_wake", ExactSpelling = true)]
             internal static extern sbyte Wake(ulong id, sbyte assertIfNotSleeping);
 

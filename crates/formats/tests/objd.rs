@@ -40,6 +40,54 @@ fn reads_model_link_without_decoding_the_material_preset() {
 }
 
 #[test]
+fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
+    for version in [0x19, 0x21] {
+        for (flags, walls, expected) in [
+            (0_u32, 0, None),
+            (1 << 24, 0, None),
+            (1 << 25, 0, Some(objd::Cutout::Floor)),
+            (0, 2, Some(objd::Cutout::Wall)),
+            (1 << 25, 1, Some(objd::Cutout::Wall)),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            let flags_offset = catalog_fields(&mut body, version);
+            body[flags_offset..flags_offset + 4].copy_from_slice(&flags.to_le_bytes());
+            let count = flags_offset + if version >= 0x1a { 24 } else { 20 };
+            body[count] = walls;
+            body.splice(count + 1..count + 1, vec![0; 24 * usize::from(walls)]);
+            assert_eq!(
+                objd::spatial_cutout(&keyed_resource(version, body, &[OBJK])).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
+fn installed_library_books_have_no_architectural_cutouts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").ok_or("missing installation")?,
+    );
+    let package = oh_dbpf::Package::open(game.join("GameData/Shared/Packages/FullBuild0.package"))?;
+    for instance in [0x3a6, 0x3d3, 0x9af] {
+        let key = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance,
+        };
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .ok_or("missing book OBJD")?;
+        assert_eq!(objd::spatial_cutout(&package.read(entry)?)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn distinguishes_complate_texture_inputs() {
     let diffuse = Tgi {
         type_id: types::DDS,
@@ -140,7 +188,7 @@ fn follows_only_the_objk_model_property() {
         instance: 2,
     };
     let mut body = vec![0, 2]; // No component IDs, two data fields.
-    for (name, index) in [("otherКлюч🔑", 0u32), ("modelKey", 1)] {
+    for (name, index) in [("otherРљР»СЋС‡рџ”‘", 0u32), ("modelKey", 1)] {
         body.extend((name.encode_utf16().count() as u32).to_le_bytes());
         body.extend(name.as_bytes());
         body.push(1);
@@ -150,6 +198,32 @@ fn follows_only_the_objk_model_property() {
     assert_eq!(
         objd::parse_objk(&keyed_resource(7, body, &[OBJK, proxy])).unwrap(),
         Some(proxy)
+    );
+}
+
+#[test]
+fn distinguishes_explicit_objk_slot_keys_from_a_vpxy_fallback() {
+    let table = Tgi {
+        type_id: oh_formats::lot::RSLT_TYPE,
+        group: 1,
+        instance: 7,
+    };
+    let no_property = keyed_resource(7, vec![0, 0, 0], &[]);
+    assert_eq!(objd::parse_objk_slot_key(&no_property), Ok(None));
+
+    let mut body = vec![0, 1];
+    body.extend(7u32.to_le_bytes());
+    body.extend(b"slotKey");
+    body.push(1);
+    body.extend(0u32.to_le_bytes());
+    body.push(0);
+    assert_eq!(
+        objd::parse_objk_slot_key(&keyed_resource(7, body.clone(), &[table])),
+        Ok(Some(Some(table)))
+    );
+    assert_eq!(
+        objd::parse_objk_slot_key(&keyed_resource(7, body, &[])),
+        Ok(Some(None))
     );
 }
 
@@ -281,7 +355,7 @@ proptest! {
     }
 }
 
-fn catalog_fields(body: &mut Vec<u8>, version: u32) {
+fn catalog_fields(body: &mut Vec<u8>, version: u32) -> usize {
     body.push(0); // InstanceName (empty).
     body.extend(0x0Fu32.to_le_bytes());
     body.extend(0x1234u64.to_le_bytes());
@@ -294,6 +368,7 @@ fn catalog_fields(body: &mut Vec<u8>, version: u32) {
     body.push(1); // ShowInCatalog.
     body.extend([0; 29]);
     body.extend(0u32.to_le_bytes()); // OBJK index.
+    let flags_offset = body.len();
     body.extend([0; 20]);
     if version >= 0x1A {
         body.extend([0; 4]);
@@ -301,6 +376,7 @@ fn catalog_fields(body: &mut Vec<u8>, version: u32) {
     body.extend([0; 14]);
     body.extend(0x800u32.to_le_bytes());
     body.extend([0; 28]); // Subcategories and build category.
+    flags_offset
 }
 
 fn keyed_resource(version: u32, body: Vec<u8>, keys: &[Tgi]) -> Vec<u8> {

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod codegen;
+pub mod particle_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;
@@ -76,12 +77,6 @@ mod save_resource_scope;
 mod save_slot;
 pub use save_slot::SavedLotSelection;
 #[cfg(any(native_stubs, test))]
-#[allow(unsafe_code)]
-mod saved_frames;
-#[cfg(native_stubs)]
-#[allow(unsafe_code)]
-mod saved_lot_detail;
-#[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -89,6 +84,12 @@ mod save_stream_bridge;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod saved_event_queues;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_frames;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod saved_lot_detail;
 #[cfg(any(native_stubs, test))]
 mod saved_lot_groups;
 #[cfg(native_stubs)]

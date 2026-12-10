@@ -2,11 +2,19 @@ use bevy_ecs::component::Component;
 
 use super::NativeObjects;
 
-pub(super) struct BlendMessage {
+pub(super) struct SceneMessage {
     entity: bevy_ecs::entity::Entity,
-    target: f32,
-    duration: f32,
-    reset: bool,
+    action: SceneAction,
+}
+
+enum SceneAction {
+    Blend {
+        target: f32,
+        duration: f32,
+        reset: bool,
+    },
+    Material(u32),
+    Geometry(u32),
 }
 
 /// Render-facing material weight after scene updates, indexed by the full saved GUID.
@@ -15,11 +23,22 @@ pub(super) struct BlendMessage {
 pub struct ModelDrawState {
     pub blend_weight: Option<f32>,
     pub revision: u64,
+    /// Per-group shader inputs selected from the model's MTST.
+    pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
+    pub bound_geometry: Vec<oh_formats::rcol::mlod::GeometryVariant>,
+}
+
+#[derive(Component, Clone)]
+pub struct CatalogMaterials {
+    pub base_geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
+    pub materials: std::sync::Arc<[oh_formats::rcol::MaterialVariant]>,
+    pub geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
 }
 
 /// Restored Model and VisualState fields, owned by the object's ECS entity.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Appearance {
+    pub model_source: Option<oh_dbpf::Tgi>,
     pub material: Option<u32>,
     pub visual: Option<VisualState>,
 }
@@ -65,8 +84,17 @@ impl MaterialBlend {
 }
 
 impl Appearance {
+    /// Defaults installed by the Model and VisualState component constructors.
+    pub fn from_catalog(has_model: bool, has_visual_state: bool) -> Self {
+        Self::from_saved(
+            has_model.then_some(0),
+            has_visual_state.then_some((0, u32::MAX)),
+        )
+    }
+
     pub fn from_saved(material: Option<u32>, visual: Option<(u32, u32)>) -> Self {
         Self {
+            model_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
                 geometry,
@@ -173,15 +201,73 @@ impl NativeObjects {
             return Changes::default();
         };
         let changes = state.apply(command);
-        if let Some((target, duration, reset)) = changes.blend {
-            self.material_messages.push_back(BlendMessage {
+        let material = state.material;
+        if let Some(visual) = state.visual.filter(|_| changes.geometry) {
+            self.material_messages.push_back(SceneMessage {
                 entity,
-                target,
-                duration,
-                reset,
+                action: SceneAction::Geometry(visual.geometry),
+            });
+        }
+        if let Some((target, duration, reset)) = changes.blend {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Blend {
+                    target,
+                    duration,
+                    reset,
+                },
+            });
+        }
+        if let Some(name) = material.filter(|_| changes.material) {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Material(name),
             });
         }
         changes
+    }
+
+    pub fn bind_catalog_materials(&mut self, owner: u64, bindings: CatalogMaterials) {
+        if let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            self.world.entity_mut(entity).insert(bindings);
+        }
+    }
+
+    pub fn can_bind_material(
+        &self,
+        owner: u64,
+        name: u32,
+        mut has_texture: impl FnMut(oh_dbpf::Tgi) -> bool,
+    ) -> bool {
+        let Some(bindings) = self.catalog_bindings(owner) else {
+            return false;
+        };
+        let mut selected = bindings
+            .materials
+            .iter()
+            .filter(|v| v.name == name)
+            .peekable();
+        selected.peek().is_some()
+            && selected.all(|v| v.textures.iter().all(|t| has_texture(t.texture)))
+    }
+
+    pub fn can_bind_geometry(&self, owner: u64, name: u32) -> bool {
+        self.catalog_bindings(owner)
+            .is_some_and(|m| name != 0 && !m.base_geometry.is_empty())
+    }
+
+    pub fn catalog_bindings(&self, owner: u64) -> Option<&CatalogMaterials> {
+        self.world
+            .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
+    }
+
+    pub fn saved_model_source(&self, owner: u64) -> Option<oh_dbpf::Tgi> {
+        self.world
+            .get::<Appearance>(self.entity_for_handle(self.handle_for_guid(owner)?)?)?
+            .model_source
     }
 
     pub fn model_draw_state(&self, owner: u64) -> Option<&ModelDrawState> {
@@ -192,6 +278,57 @@ impl NativeObjects {
     /// Deliver FIFO scene messages before advancing the current frame's weights.
     pub fn advance_material_blends(&mut self, seconds: f32) {
         while let Some(message) = self.material_messages.pop_front() {
+            let SceneAction::Blend {
+                target,
+                duration,
+                reset,
+            } = message.action
+            else {
+                let mut drawables = self
+                    .world
+                    .query::<(&CatalogMaterials, &mut ModelDrawState)>();
+                let Ok((variants, mut draw)) = drawables.get_mut(&mut self.world, message.entity)
+                else {
+                    continue;
+                };
+                match message.action {
+                    SceneAction::Material(name) => {
+                        let groups: Vec<_> = variants
+                            .materials
+                            .iter()
+                            .filter(|v| v.name == name)
+                            .cloned()
+                            .collect();
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        draw.bound_materials = groups;
+                    }
+                    SceneAction::Geometry(name) => {
+                        let groups: Vec<_> = variants
+                            .base_geometry
+                            .iter()
+                            .map(|base| {
+                                variants
+                                    .geometry
+                                    .iter()
+                                    .find(|v| {
+                                        v.name == name && v.group == base.group && v.lod == base.lod
+                                    })
+                                    .unwrap_or(base)
+                                    .clone()
+                            })
+                            .collect();
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        draw.bound_geometry = groups;
+                    }
+                    SceneAction::Blend { .. } => unreachable!(),
+                }
+                draw.revision = draw.revision.wrapping_add(1);
+                continue;
+            };
             let Some(draw) = self.world.get::<ModelDrawState>(message.entity) else {
                 continue;
             };
@@ -200,15 +337,10 @@ impl NativeObjects {
                 .get::<MaterialBlend>(message.entity)
                 .map(|blend| blend.weight)
                 .or(draw.blend_weight);
-            if let Some(current) = current.or(message.reset.then_some(0.)) {
+            if let Some(current) = current.or(reset.then_some(0.)) {
                 self.world
                     .entity_mut(message.entity)
-                    .insert(MaterialBlend::new(
-                        message.target,
-                        message.duration,
-                        message.reset,
-                        current,
-                    ));
+                    .insert(MaterialBlend::new(target, duration, reset, current));
             }
         }
         let mut completed = Vec::new();

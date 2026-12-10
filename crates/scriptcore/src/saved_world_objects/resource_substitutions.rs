@@ -13,6 +13,11 @@ use oh_vfs::Vfs;
 use super::SavedWorldObject;
 
 const SIGNATURE_MAP: u32 = 0x94c5_d14a;
+const WORLD_LOAD_HEADER: Tgi = Tgi {
+    type_id: 0x9062_4c1b,
+    group: 0,
+    instance: 1,
+};
 
 type Signatures = HashMap<u64, u32>;
 
@@ -146,6 +151,44 @@ pub(crate) struct ObjnSubstitutions {
     pub(crate) unresolved: usize,
 }
 
+impl ObjnSubstitutions {
+    /// The verified contribution of modern OBJN groups to the save completion payload.
+    pub(crate) fn confirmed_count(&self) -> Option<u32> {
+        if self.unresolved != 0 {
+            return None;
+        }
+        u32::try_from(self.substitutions.len()).ok()
+    }
+}
+
+/// Reads the base-world selector tested by LoadGame before loading object groups.
+pub(crate) fn world_load_version(base_world: &Package) -> Result<u16> {
+    let mut headers = base_world
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi == WORLD_LOAD_HEADER);
+    let entry = headers.next().context("missing base world load header")?;
+    ensure!(headers.next().is_none(), "duplicate base world load header");
+    let bytes = base_world.read(entry)?;
+    let version = bytes
+        .first_chunk::<2>()
+        .context("truncated base world load header")?;
+    Ok(u16::from_le_bytes(*version))
+}
+
+/// LoadGame routes version 7 and later to the modern world group loader.
+pub(crate) fn uses_modern_group_reader(world_load_version: u16) -> bool {
+    world_load_version >= 7
+}
+
+pub(super) fn installed_catalog_key(key: Tgi) -> impl Iterator<Item = Tgi> {
+    let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
+        group: key.group ^ 0x0800_0000,
+        ..key
+    });
+    std::iter::once(key).chain(paired)
+}
+
 pub(crate) fn audit(
     requests: &[SubstitutionRequest],
     world: &Package,
@@ -166,11 +209,7 @@ pub(crate) fn audit(
         std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
         std::collections::hash_map::Entry::Vacant(entry) => {
             // Resource lookup retries a catalog key in the paired group.
-            let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
-                group: key.group ^ 0x0800_0000,
-                ..key
-            });
-            for key in std::iter::once(key).chain(paired) {
+            for key in installed_catalog_key(key) {
                 let data = if let Some(entry) = catalogs.get(&key) {
                     world.read(entry)?
                 } else if let Some(resource) = vfs.get(&key) {
@@ -381,6 +420,30 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_requests_prevent_a_confirmed_count() {
+        let report = ObjnSubstitutions {
+            unresolved: 1,
+            ..ObjnSubstitutions::default()
+        };
+        assert_eq!(report.confirmed_count(), None);
+    }
+
+    #[test]
+    fn base_world_selects_legacy_or_modern_group_reader_at_version_seven() -> Result<()> {
+        for version in [6u16, 7, 14] {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            writer.add(WORLD_LOAD_HEADER, &version.to_le_bytes(), false)?;
+            let base = Package::from_bytes(writer.finish()?)?;
+            assert_eq!(world_load_version(&base)?, version);
+            assert_eq!(uses_modern_group_reader(version), version != 6);
+        }
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(WORLD_LOAD_HEADER, &[14], false)?;
+        assert!(world_load_version(&Package::from_bytes(writer.finish()?)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the P01 Aurora Skies save, installed packages, and user content"]
     fn installed_objn_substitution_inputs() -> Result<()> {
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
@@ -391,6 +454,11 @@ mod tests {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
         let user = std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?;
         let install = oh_vfs::GameInstall::discover(Path::new(&game))?;
+        let base_world =
+            Package::open(Path::new(&user).join("InstalledWorlds/Aurora Skies.world"))?;
+        let world_version = world_load_version(&base_world)?;
+        assert_eq!(world_version, 14);
+        assert!(uses_modern_group_reader(world_version));
         assert_eq!((saved.groups.len(), saved.objects.len()), (96, 14_247));
         assert_eq!(saved.substitution_requests.len(), 606);
         let city_hall = saved
@@ -402,6 +470,13 @@ mod tests {
         let check = |installation: &oh_vfs::GameInstall| {
             let vfs = Vfs::new(installation.sources().to_vec())?;
             let signatures = InstalledSignatures::read(&vfs)?;
+            let deferred = super::super::deferred_scripts::inspect(
+                &saved.objects,
+                &graph,
+                slot.active_world(),
+                &vfs,
+                &signatures,
+            );
             assert_eq!(
                 signatures.visual_binding(
                     city_hall.catalog,
@@ -410,15 +485,31 @@ mod tests {
                 ),
                 VisualBinding::RefreshPrimary
             );
-            audit(
+            let substitutions = audit(
                 &saved.substitution_requests,
                 slot.active_world(),
                 &vfs,
                 &signatures,
-            )
+            )?;
+            Ok::<_, anyhow::Error>((substitutions, deferred))
         };
-        let base = check(&install)?;
-        let player = check(&install.with_user_content(Path::new(&user))?)?;
+        let (base, base_deferred) = check(&install)?;
+        let (player, player_deferred) = check(&install.with_user_content(Path::new(&user))?)?;
+        assert_eq!(
+            (
+                base_deferred.unchanged,
+                base_deferred.deferred.len(),
+                base_deferred.unresolved
+            ),
+            (314, 32, 630)
+        );
+        assert_eq!(base_deferred.confirmed_deferred(), None);
+        assert_eq!(
+            (player_deferred.unchanged, player_deferred.unresolved),
+            (765, 0)
+        );
+        assert_eq!(player_deferred.confirmed_deferred(), Some(0));
+        assert_eq!(player_deferred.without_script, 211);
         assert_eq!(
             (
                 base.matching_signatures,
@@ -428,6 +519,7 @@ mod tests {
             (314, 24, 0)
         );
         assert_eq!(base.substitutions.len(), 268);
+        assert_eq!(base.confirmed_count(), Some(268));
         assert_eq!(
             (
                 player.matching_signatures,
@@ -437,6 +529,7 @@ mod tests {
             (314, 292, 0)
         );
         assert!(player.substitutions.is_empty());
+        assert_eq!(player.confirmed_count(), Some(0));
         Ok(())
     }
 }
