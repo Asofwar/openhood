@@ -30,6 +30,8 @@ pub(crate) struct Resident {
     pub(crate) gain: f32,
     /// `None` for a voice that is not placed in the world.
     pub(crate) spatial: Option<oh_audio::Spatial>,
+    /// The event's voice limit, applied when a voice starts.
+    pub(crate) polyphony: oh_audio::Polyphony,
 }
 
 struct Samples {
@@ -323,7 +325,21 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         }),
         gain,
         spatial,
+        polyphony: polyphony(tuning),
     }))
+}
+
+/// The voice limit as the voice reads it: two voices and blocking unless
+/// the tuning says otherwise; every mode other than blocking steals.
+fn polyphony(tuning: &audio_tuning::Tuning) -> oh_audio::Polyphony {
+    let defaults = oh_audio::Polyphony::default();
+    oh_audio::Polyphony {
+        limit: tuning.polyphony.unwrap_or(defaults.limit),
+        steal: tuning
+            .polyphony_mode
+            .is_some_and(|mode| mode != audio_tuning::POLYPHONY_BLOCK),
+        virtual_voice: tuning.is_virtual.unwrap_or(defaults.virtual_voice),
+    }
 }
 
 /// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
@@ -672,6 +688,8 @@ mod tests {
             panic!("a one-shot sample resolves to a resident voice");
         };
         assert_eq!(voice.gain, 0.5);
+        // Without voice-limit properties the event keeps the defaults.
+        assert_eq!(voice.polyphony, oh_audio::Polyphony::default());
         let mut sounds = ObjectSounds::default();
         let handle = sounds.reserve_event(7, "door_test_close", false);
         assert!(sounds.play_resident(7, handle, voice.next_clip(), voice.gain));
@@ -685,6 +703,36 @@ mod tests {
         sounds.advance_frames(1);
         assert!(!sounds.stop_handle(handle));
         Ok(())
+    }
+
+    #[test]
+    fn voice_limits_follow_the_tuning() {
+        let tuning = |polyphony, mode, is_virtual| audio_tuning::Tuning {
+            polyphony,
+            polyphony_mode: mode,
+            is_virtual,
+            ..Default::default()
+        };
+        let limit = |limit, steal, virtual_voice| oh_audio::Polyphony {
+            limit,
+            steal,
+            virtual_voice,
+        };
+        assert_eq!(polyphony(&tuning(None, None, None)), limit(2, false, false));
+        assert_eq!(
+            polyphony(&tuning(Some(4), Some(audio_tuning::POLYPHONY_STEAL), None)),
+            limit(4, true, false)
+        );
+        assert_eq!(
+            polyphony(&tuning(
+                Some(1),
+                Some(audio_tuning::POLYPHONY_BLOCK),
+                Some(true)
+            )),
+            limit(1, false, true)
+        );
+        // Any mode other than blocking steals.
+        assert!(polyphony(&tuning(None, Some(0x1234), Some(false))).steal);
     }
 
     #[test]

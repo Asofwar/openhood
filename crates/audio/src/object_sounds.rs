@@ -10,6 +10,31 @@ use crate::{
 const MIXER_HANDLES: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
 
+/// How many voices of one event may sound at once and what a further
+/// start does (`polyphony`, `polyphonymode` and `isvirtual` in the
+/// event's tuning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Polyphony {
+    /// Voices of the event that may sound at the same time.
+    pub limit: u32,
+    /// A start past the limit replaces an older or quieter voice of the
+    /// event instead of being refused.
+    pub steal: bool,
+    /// The voice is admitted past every limit and is never replaced.
+    pub virtual_voice: bool,
+}
+
+impl Default for Polyphony {
+    /// The values a voice takes when its tuning does not set them.
+    fn default() -> Self {
+        Self {
+            limit: 2,
+            steal: false,
+            virtual_voice: false,
+        }
+    }
+}
+
 struct Sound {
     owner: Option<u64>,
     effect_position: Option<[f32; 3]>,
@@ -21,6 +46,12 @@ struct Sound {
     event: String,
     retain_on_finish: bool,
     state: State,
+    /// `None` leaves the voice outside the per-event voice limit.
+    polyphony: Option<Polyphony>,
+    /// Weight at the start, compared when a voice is replaced.
+    priority: f32,
+    /// Output frames played, compared when a voice is replaced.
+    age: u64,
 }
 
 enum State {
@@ -105,6 +136,9 @@ impl ObjectSounds {
             event: name.into(),
             retain_on_finish,
             state: State::Reserved,
+            polyphony: None,
+            priority: 0.,
+            age: 0,
         });
         handle
     }
@@ -128,6 +162,9 @@ impl ObjectSounds {
             event: name.into(),
             retain_on_finish: false,
             state: State::Reserved,
+            polyphony: None,
+            priority: 0.,
+            age: 0,
         });
         handle
     }
@@ -163,6 +200,9 @@ impl ObjectSounds {
             event: String::new(),
             retain_on_finish: false,
             state: State::Playing(voice),
+            polyphony: None,
+            priority: 0.,
+            age: 0,
         });
         Some(handle)
     }
@@ -228,10 +268,80 @@ impl ObjectSounds {
         {
             return self.submit_unavailable_for(owner, handle);
         }
+        let priority = self
+            .listener
+            .map_or(gain, |l| spatial.priority(gain, l.distance(position)));
+        if !self.admit(index, priority, spatial.out_of_range) {
+            return self.submit_unavailable_for(owner, handle);
+        }
         let sound = &mut self.sounds[index];
         sound.spatial = Some(spatial);
         sound.state = State::Playing(Voice::resident(clip, gain));
         true
+    }
+
+    /// Declare the voice limit of a reserved sound's event before its
+    /// play is submitted.
+    pub fn limit_voices(&mut self, owner: Option<u64>, handle: u32, polyphony: Polyphony) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.polyphony = Some(polyphony);
+        true
+    }
+
+    /// Voice admission for the reserved sound at `index`. A virtual voice
+    /// always starts. Otherwise the event's sounding voices are counted
+    /// across every owner; below the limit the voice starts, and so does a
+    /// voice allowed to start out of range. Past the limit a blocking event
+    /// is refused, and a stealing event stops one of its own voices whose
+    /// priority does not exceed the new one: walking the voices in start
+    /// order, a voice at least as old as the current pick replaces it, and
+    /// so does a younger one of lower priority. Without such a voice the
+    /// start is refused. A stopped voice completes as a stopped play does.
+    fn admit(&mut self, index: usize, priority: f32, out_of_range: bool) -> bool {
+        let sound = &mut self.sounds[index];
+        sound.priority = priority;
+        sound.age = 0;
+        let Some(polyphony) = sound.polyphony else {
+            return true;
+        };
+        if polyphony.virtual_voice {
+            return true;
+        }
+        let event = sound.event.clone();
+        let same_event = |s: &Sound| {
+            matches!(s.state, State::Playing(_))
+                && s.polyphony.is_some()
+                && s.event.eq_ignore_ascii_case(&event)
+        };
+        let sounding = self.sounds.iter().filter(|s| same_event(s)).count();
+        if sounding < polyphony.limit as usize || out_of_range {
+            return true;
+        }
+        if !polyphony.steal {
+            return false;
+        }
+        let mut victim = None;
+        let (mut best_age, mut best_priority) = (0, priority);
+        for s in self.sounds.iter().filter(|s| same_event(s)) {
+            if s.polyphony.is_some_and(|p| p.virtual_voice) || s.priority > priority {
+                continue;
+            }
+            if s.age >= best_age || s.priority < best_priority {
+                victim = Some(s.handle);
+                best_age = s.age;
+                best_priority = s.priority;
+            }
+        }
+        match victim {
+            Some(handle) => self.stop_handle(handle),
+            None => false,
+        }
     }
 
     /// Move every positional sound of an object.
@@ -349,13 +459,21 @@ impl ObjectSounds {
     }
 
     /// Start shared native-rate PCM on the object's existing handle.
+    /// A voice past its event's voice limit completes instead.
     pub fn play_resident(&mut self, owner: u64, handle: u32, clip: ResidentPcm, gain: f32) -> bool {
-        gain.is_finite()
-            && self.submit(
-                Some(owner),
-                handle,
-                State::Playing(Voice::resident(clip, gain)),
-            )
+        if !gain.is_finite() {
+            return false;
+        }
+        let Some(index) = self.sounds.iter().position(|s| {
+            s.owner == Some(owner) && s.handle == handle && matches!(s.state, State::Reserved)
+        }) else {
+            return false;
+        };
+        if !self.admit(index, gain, false) {
+            return self.submit_unavailable(owner, handle);
+        }
+        self.sounds[index].state = State::Playing(Voice::resident(clip, gain));
+        true
     }
 
     /// Handle object notification 0x03A129EE. An ordinary retained event keeps its ID.
@@ -433,6 +551,7 @@ impl ObjectSounds {
         let mut complete = Vec::new();
         for sound in &mut self.sounds {
             if let State::Playing(voice) = &mut sound.state {
+                sound.age = sound.age.saturating_add(frames);
                 if let Some(offset) = voice.advance(frames) {
                     complete.push((offset, sound.handle));
                 }
@@ -541,6 +660,7 @@ impl ObjectSounds {
                 }
             }
             s.gains.advance();
+            s.age += 1;
             if voice.advance(1).is_none() {
                 return true;
             }

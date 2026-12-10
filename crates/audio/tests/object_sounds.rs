@@ -1,6 +1,6 @@
 use oh_audio::{
-    Clip, ObjectSounds, OutputMode, Pan2D1, PanParams, ResidentPcm, ResponseCurve, Spatial,
-    GAIN_RAMP_FRAMES,
+    Clip, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm, ResponseCurve,
+    Spatial, GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
@@ -423,4 +423,175 @@ fn stereo_voices_feed_both_channels_to_the_panner_or_the_conversion() {
     // Interleaved data must hold whole frames.
     assert!(ResidentPcm::interleaved(Arc::from([1., 0.5, 1.]), 2, 48_000, None).is_none());
     assert!(ResidentPcm::interleaved(Arc::from([0.; 7]), 7, 48_000, None).is_none());
+}
+
+fn constant_loop() -> ResidentPcm {
+    ResidentPcm::new(Arc::from([0.25, 0.25]), 48_000, Some(0)).unwrap()
+}
+
+#[test]
+fn a_blocking_event_refuses_voices_past_its_limit_across_owners() {
+    let mut sounds = ObjectSounds::default();
+    let block = Polyphony::default();
+    assert_eq!(
+        (block.limit, block.steal, block.virtual_voice),
+        (2, false, false)
+    );
+    let mut ids = Vec::new();
+    for owner in 1..=3 {
+        let id = sounds.reserve(owner, "Clock_Tick");
+        assert!(sounds.limit_voices(Some(owner), id, block));
+        assert!(sounds.play_resident(owner, id, constant_loop(), 1.));
+        ids.push((owner, id));
+    }
+    let third = sounds.reserve(4, "clock_tick");
+    assert!(sounds.limit_voices(Some(4), third, block));
+    assert!(sounds.play_resident(4, third, constant_loop(), 1.));
+    // The two first voices sound; the later ones complete with their IDs.
+    sounds.process_completions();
+    assert!(!sounds.complete(ids[2].1));
+    assert!(!sounds.complete(third));
+    // Two centred voices at a quarter each.
+    let frame = settled(&mut sounds);
+    assert!((frame[0] - 2. * 0.25 * 0.707).abs() < 1e-6, "{frame:?}");
+    // Another event and a voice without a declared limit are not counted.
+    let other = sounds.reserve(5, "door_open");
+    assert!(sounds.limit_voices(Some(5), other, block));
+    assert!(sounds.play_resident(5, other, constant_loop(), 1.));
+    let free = sounds.reserve(6, "clock_tick");
+    assert!(sounds.play_resident(6, free, constant_loop(), 1.));
+    sounds.process_completions();
+    assert!(sounds.stop_handle(other) && sounds.stop_handle(free));
+    // Stopping one counted voice frees a place.
+    assert!(sounds.stop(ids[0].0, ids[0].1));
+    sounds.process_completions();
+    let again = sounds.reserve(7, "clock_tick");
+    assert!(sounds.limit_voices(Some(7), again, block));
+    assert!(sounds.play_resident(7, again, constant_loop(), 1.));
+    sounds.process_completions();
+    assert!(sounds.stop_handle(again));
+}
+
+#[test]
+fn a_stealing_event_stops_its_oldest_voice_of_no_higher_priority() {
+    let steal = Polyphony {
+        limit: 2,
+        steal: true,
+        virtual_voice: false,
+    };
+    let mut sounds = ObjectSounds::default();
+    let first = sounds.reserve(1, "hit");
+    assert!(sounds.limit_voices(Some(1), first, steal));
+    assert!(sounds.play_resident(1, first, constant_loop(), 1.));
+    sounds.advance_frames(10);
+    let second = sounds.reserve(2, "hit");
+    assert!(sounds.limit_voices(Some(2), second, steal));
+    assert!(sounds.play_resident(2, second, constant_loop(), 1.));
+    sounds.advance_frames(10);
+    let third = sounds.reserve(3, "hit");
+    assert!(sounds.limit_voices(Some(3), third, steal));
+    assert!(sounds.play_resident(3, third, constant_loop(), 1.));
+    // The oldest voice is stopped and completes; the new one sounds.
+    sounds.process_completions();
+    assert!(!sounds.complete(first));
+    assert!(sounds.stop_handle(second) && sounds.stop_handle(third));
+    sounds.process_completions();
+
+    // A quieter start cannot replace louder voices, and is refused.
+    let loud: Vec<_> = (10..12)
+        .map(|owner| {
+            let id = sounds.reserve(owner, "hit");
+            assert!(sounds.limit_voices(Some(owner), id, steal));
+            assert!(sounds.play_resident(owner, id, constant_loop(), 1.));
+            id
+        })
+        .collect();
+    let quiet = sounds.reserve(12, "hit");
+    assert!(sounds.limit_voices(Some(12), quiet, steal));
+    assert!(sounds.play_resident(12, quiet, constant_loop(), 0.5));
+    sounds.process_completions();
+    assert!(!sounds.complete(quiet));
+    for id in loud {
+        assert!(sounds.stop_handle(id));
+    }
+}
+
+#[test]
+fn a_younger_voice_of_lower_priority_replaces_an_older_pick() {
+    let steal = Polyphony {
+        limit: 2,
+        steal: true,
+        virtual_voice: false,
+    };
+    let mut sounds = ObjectSounds::default();
+    let older_loud = sounds.reserve(1, "hit");
+    assert!(sounds.limit_voices(Some(1), older_loud, steal));
+    assert!(sounds.play_resident(1, older_loud, constant_loop(), 1.));
+    sounds.advance_frames(5);
+    let id = sounds.reserve(2, "hit");
+    assert!(sounds.limit_voices(Some(2), id, steal));
+    assert!(sounds.play_resident(2, id, constant_loop(), 0.25));
+    let younger_quiet = id;
+    let id = sounds.reserve(3, "hit");
+    assert!(sounds.limit_voices(Some(3), id, steal));
+    assert!(sounds.play_resident(3, id, constant_loop(), 1.));
+    sounds.process_completions();
+    // The older voice is picked first; the younger one replaces the pick
+    // only through its lower priority.
+    assert!(!sounds.complete(younger_quiet));
+    assert!(sounds.stop_handle(older_loud) && sounds.stop_handle(id));
+}
+
+#[test]
+fn virtual_voices_pass_every_limit_and_are_never_replaced() {
+    let virtual_voice = Polyphony {
+        limit: 1,
+        steal: true,
+        virtual_voice: true,
+    };
+    let mut sounds = ObjectSounds::default();
+    let ids: Vec<_> = (1..=3)
+        .map(|owner| {
+            let id = sounds.reserve(owner, "ambience");
+            assert!(sounds.limit_voices(Some(owner), id, virtual_voice));
+            assert!(sounds.play_resident(owner, id, constant_loop(), 1.));
+            id
+        })
+        .collect();
+    sounds.process_completions();
+    let real = Polyphony {
+        virtual_voice: false,
+        ..virtual_voice
+    };
+    let id = sounds.reserve(4, "ambience");
+    assert!(sounds.limit_voices(Some(4), id, real));
+    assert!(sounds.play_resident(4, id, constant_loop(), 1.));
+    sounds.process_completions();
+    // Three virtual voices fill the limit and none of them can be stolen.
+    assert!(!sounds.complete(id));
+    for id in ids {
+        assert!(sounds.stop_handle(id));
+    }
+}
+
+#[test]
+fn a_positional_voice_allowed_out_of_range_starts_past_the_limit() {
+    let block = Polyphony {
+        limit: 1,
+        ..Polyphony::default()
+    };
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let mut play = |spatial: Spatial| {
+        let id = sounds.reserve_positioned("rain", [1., 0., 0.]);
+        assert!(sounds.limit_voices(None, id, block));
+        assert!(sounds.play_spatial(None, id, constant_loop(), 1., spatial, None));
+        id
+    };
+    let first = play(Spatial::new(2., 40., 1., false));
+    let blocked = play(Spatial::new(2., 40., 1., false));
+    let kept = play(Spatial::new(2., 40., 1., true));
+    sounds.process_completions();
+    assert!(!sounds.complete(blocked));
+    assert!(sounds.stop_handle(first) && sounds.stop_handle(kept));
 }
