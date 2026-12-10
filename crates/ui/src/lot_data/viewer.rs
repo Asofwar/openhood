@@ -1,25 +1,163 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use oh_assets::AssetServer;
+use oh_dbpf::{Package, Tgi};
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GpuMesh, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches,
-        SceneLight, SceneRenderer, StaticBatch,
+        wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
+        PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+        SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch,
+        TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
+        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+        WorldTerrainPaint,
     },
+    terrain::{self, Paint},
 };
-use oh_vfs::{Source, Vfs};
+use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 
 use super::{
-    demo,
+    demo, installed,
+    installed::{
+        camera_profile::InstalledCameraProfile,
+        lot_context,
+        terrain_lod::TerrainLod,
+        world_ground::{CameraPaint, WorldGround},
+        world_mesh::{self, Levels as WorldMeshLevels},
+    },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
-    structures::{prepare_structures, BuildingView, RoofVisibility, Structures},
+    structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
-use crate::viewer_data::TextureOptions;
+use crate::viewer_data::{
+    decode_image, load_default_diffuse_probe, load_default_specular_probe,
+    load_sky_reflection_placeholder, TextureOptions,
+};
+
+const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
+
+struct ExteriorProbe {
+    target: SceneProbe,
+    objects: LotObjects,
+    requested_at: Option<Instant>,
+}
+
+struct WorldTerrainSelection {
+    settings: TerrainLod,
+    origin: [f32; 2],
+    axes: [[f32; 2]; 2],
+    origin_y: f32,
+    origins: Vec<[u32; 2]>,
+    current: Option<u8>,
+}
+
+struct WorldTerrainShadow {
+    camera: TerrainShadowCamera,
+    resolution: u32,
+}
+
+struct WorldContextMesh {
+    mesh: GpuMesh,
+    bounds: [[f32; 3]; 2],
+}
+
+struct SeaSurface {
+    surface: WorldContextMesh,
+    surface_y: f32,
+}
+
+#[derive(Clone, Copy)]
+struct NeighborhoodSource<'a> {
+    world: &'a Path,
+    instance: u64,
+    origin: [f32; 3],
+    heading: f32,
+}
+
+struct NeighborhoodModel {
+    instance: u64,
+    mesh: PreparedMesh,
+    albedo: Vec<Tgi>,
+    ao: Vec<Option<Tgi>>,
+}
+
+#[derive(Default)]
+struct NeighborhoodPlan {
+    models: Vec<NeighborhoodModel>,
+    images: BTreeMap<Tgi, PreparedTexture>,
+    remaining_bytes: usize,
+}
+
+struct DistantWorldContext {
+    terrain: Vec<WorldContextMesh>,
+    neighbors: Vec<WorldContextMesh>,
+    issues: Vec<String>,
+    remaining_bytes: usize,
+}
+
+struct ExteriorTerrainChunk {
+    sparse: Option<WorldContextMesh>,
+    dense: Option<WorldContextMesh>,
+}
+
+impl WorldContextMesh {
+    fn new(mesh: GpuMesh, prepared: &PreparedMesh) -> Self {
+        let bounds = prepared.vertices.iter().fold(
+            [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]],
+            |[mut min, mut max], vertex| {
+                for (axis, value) in vertex.position.into_iter().enumerate() {
+                    min[axis] = min[axis].min(value);
+                    max[axis] = max[axis].max(value);
+                }
+                [min, max]
+            },
+        );
+        Self { mesh, bounds }
+    }
+
+    fn batch_if_visible(&self, visible: impl Fn([[f32; 3]; 2]) -> bool) -> Option<StaticBatch<'_>> {
+        visible(self.bounds).then_some(StaticBatch {
+            mesh: &self.mesh,
+            parts: None,
+        })
+    }
+}
+
+impl WorldTerrainSelection {
+    fn near_chunks(&self, camera: &CameraView) -> u8 {
+        let [x, _, z] = camera.target();
+        let world_target = std::array::from_fn(|axis| {
+            self.origin[axis] + x * self.axes[0][axis] + z * self.axes[1][axis]
+        });
+        let eye_y = self.origin_y + camera.eye()[1];
+        self.settings
+            .near_chunks(world_target, eye_y, &self.origins)
+    }
+
+    fn update(&mut self, queue: &wgpu::Queue, terrain: &GpuMesh, camera: &CameraView) -> u8 {
+        let mask = self.near_chunks(camera);
+        if self.current != Some(mask) {
+            terrain.set_world_terrain_near_chunks(queue, mask);
+            self.current = Some(mask);
+        }
+        mask
+    }
+}
+
+impl ExteriorProbe {
+    fn until_capture(&self) -> Duration {
+        self.requested_at.map_or(Duration::ZERO, |requested_at| {
+            EXTERIOR_PROBE_INTERVAL.saturating_sub(requested_at.elapsed())
+        })
+    }
+}
 
 /// Free-movement camera shared by the interactive viewer and reproducible routes.
 #[derive(Clone, Copy, Debug)]
@@ -27,17 +165,77 @@ pub struct LotCamera {
     pub eye: Vec3,
     yaw: f32,
     pitch: f32,
+    focus_distance: f32,
+    projection: LotProjection,
+    clear_noon_fog: Option<ClearNoonFog>,
+    clear_noon_sky: Option<SkyGradient>,
+    clear_noon_gamma: Option<GammaCurve>,
+    clear_noon_bloom: Option<(bool, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClearNoonFog {
+    authored: [f32; 3],
+    horizon: [f32; 3],
+    sea_surface_y: f32,
+    water_color: Option<[f32; 3]>,
+}
+
+impl ClearNoonFog {
+    fn at_focus(self, profile: InstalledCameraProfile, focus_distance: f32) -> Result<TerrainFog> {
+        let parameters = profile
+            .fog_parameters(self.authored, focus_distance)
+            .context("DrawDistance fog properties are unavailable")?;
+        let fog = TerrainFog::new(parameters, self.horizon)?;
+        if let Some(water_color) = self.water_color {
+            // The ordinary camera uses the effective fog end to tint the water and scale depth.
+            let tint_weight = ((parameters[1] - 100.) / 2_000.).clamp(0., 1.);
+            let tint = Vec3::from_array(self.horizon)
+                .lerp(Vec3::from_array(water_color), tint_weight)
+                .to_array();
+            fog.with_underwater(self.sea_surface_y, 5. * tint_weight, 0.04, tint)
+        } else {
+            fog.above_water_only(self.sea_surface_y)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LotProjection {
+    Preview,
+    Installed(Option<InstalledCameraProfile>),
 }
 
 impl LotCamera {
     /// Sets an eye and a point to look toward.
     pub fn facing(eye: Vec3, target: Vec3) -> Self {
-        let direction = (target - eye).normalize_or_zero();
+        let offset = target - eye;
+        let direction = offset.normalize_or_zero();
+        let distance = offset.length();
         Self {
             eye,
             yaw: direction.x.atan2(direction.z),
             pitch: direction.y.asin().clamp(-1.5, 1.5),
+            focus_distance: if distance.is_finite() && distance > 0. {
+                distance
+            } else {
+                1.
+            },
+            projection: LotProjection::Preview,
+            clear_noon_fog: None,
+            clear_noon_sky: None,
+            clear_noon_gamma: None,
+            clear_noon_bloom: None,
         }
+    }
+
+    /// Sets the eye and focus point while preserving the projection and lighting.
+    pub fn aim_at(&mut self, eye: Vec3, target: Vec3) {
+        let facing = Self::facing(eye, target);
+        self.eye = facing.eye;
+        self.yaw = facing.yaw;
+        self.pitch = facing.pitch;
+        self.focus_distance = facing.focus_distance;
     }
 
     /// Applies relative pointer motion.
@@ -60,12 +258,47 @@ impl LotCamera {
 
     /// Builds the scene projection for the viewport.
     pub fn view(self, size: [u32; 2]) -> Result<CameraView> {
-        CameraView::look_at(
-            self.eye.to_array(),
-            (self.eye + self.direction()).to_array(),
-            size[0] as f32 / size[1] as f32,
-            [0.08, 2_000.],
-        )
+        let direction = self.direction();
+        let target = self.eye + direction * self.focus_distance;
+        // A very small focus offset may round to zero after movement.
+        let target = if target == self.eye {
+            self.eye + direction
+        } else {
+            target
+        };
+        let eye = self.eye.to_array();
+        let target = target.to_array();
+        let aspect = size[0] as f32 / size[1] as f32;
+        let preview_depths = [0.08, 2_000.];
+        match self.projection {
+            LotProjection::Preview => CameraView::look_at(eye, target, aspect, preview_depths),
+            LotProjection::Installed(profile) => {
+                let mut view = CameraView::look_at_with_horizontal_fov(
+                    eye,
+                    target,
+                    aspect,
+                    profile.map_or(preview_depths, |profile| {
+                        profile.clipping_planes(self.focus_distance)
+                    }),
+                    45_f32.to_radians(),
+                )?;
+                if let Some(sky) = self.clear_noon_sky {
+                    view = view.with_sky_gradient(sky);
+                }
+                if let Some(curve) = self.clear_noon_gamma {
+                    view = view.with_gamma_curve(curve);
+                    if let Some((high_resolution, sea_surface_y)) = self.clear_noon_bloom {
+                        if self.eye.y >= sea_surface_y {
+                            view = view.with_bloom(high_resolution);
+                        }
+                    }
+                }
+                if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
+                    view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
+                }
+                Ok(view)
+            }
+        }
     }
 
     /// World direction toward the right edge of the view.
@@ -96,9 +329,32 @@ pub struct LotFrameStatus {
     pub loading: usize,
     pub hidden: usize,
     pub drawn: usize,
+    pub authored_diffuse: usize,
     pub batches: usize,
+    pub object_draw_calls: usize,
+    pub object_gpu_bytes: u64,
+    pub cpu_cache_bytes: usize,
+    pub resource_loads: u64,
     pub over_budget: usize,
     pub pending_resources: usize,
+    /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
+    pub next_animation_frame: Option<std::time::Duration>,
+    /// Whether this frame samples a captured exterior probe.
+    pub used_exterior_probe: bool,
+    /// Nearby world chunks in source order when both terrain representations are available.
+    pub world_terrain_near_chunks: Option<u8>,
+    /// Camera-visible tiles drawn with authored exterior world geometry.
+    pub world_terrain_mesh_draws: usize,
+    /// Camera-visible distant world tiles outside the lot terrain overlap.
+    pub distant_world_terrain_mesh_draws: usize,
+    /// Whether the authored sea surface was submitted in the main camera.
+    pub sea_surface_drawn: bool,
+    /// Camera-visible neighboring lots drawn with their authored distance models.
+    pub neighborhood_lod_draws: usize,
+    /// Whether the frame drew a dedicated dynamic map for distant world terrain.
+    pub used_world_terrain_shadow: bool,
+    /// Surrounding authored terrain tiles submitted to the dedicated shadow map.
+    pub world_terrain_shadow_casters: usize,
     pub expected_omissions: usize,
     pub issues: Vec<String>,
 }
@@ -109,20 +365,39 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
+    world_source: Option<PathBuf>,
+    world_origin: Option<[f32; 3]>,
+    terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
-    characters: std::collections::BTreeMap<u32, (GpuMesh, bool)>,
+    characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
+    exterior_terrain: Vec<ExteriorTerrainChunk>,
+    distant_terrain: Vec<WorldContextMesh>,
+    sea: Option<SeaSurface>,
+    clear_noon_lighting: bool,
+    neighborhood_lods: Vec<WorldContextMesh>,
+    saved_exterior: Option<WorldContextMesh>,
+    world_terrain_selection: Option<WorldTerrainSelection>,
+    world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
+    individual_object_draws: bool,
+    probe_yaw: f32,
+    exterior_probe: Option<ExteriorProbe>,
     structure_issues: Vec<String>,
     expected_missing: Option<u32>,
     visible_parts: Vec<usize>,
     visible_levels: Vec<u32>,
 }
 
-/// Loads an authored file or the built-in courtyard, then prepares its ECS snapshot.
+struct TerrainElevation {
+    origin_y: f32,
+    minimum_world_y: f32,
+}
+
+/// Loads an installed world lot, an authored file or the built-in courtyard.
 pub fn open_lot(
     preset: &str,
     sources: &[PathBuf],
@@ -131,11 +406,71 @@ pub fn open_lot(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
+    open_lot_with_install(preset, sources, (None, None), locale, budget, gpu, preview)
+}
+
+/// Opens a lot using explicit game and user-content roots when provided.
+pub fn open_lot_with_install(
+    preset: &str,
+    sources: &[PathBuf],
+    (game_dir, user_dir): (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
+    let mut issues = Vec::new();
+    let mut mounts = Vec::new();
+    let mut installed_parts = None;
+    let mut world_source = None;
+    let mut base_world_index = None;
+    let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
         demo::NAME.to_owned()
+    } else if let Some(selected) = installed_world {
+        let (world, key) = selected
+            .rsplit_once('#')
+            .context("expected world:<path>#<LDES key>")?;
+        let world = Path::new(world);
+        world_source = Some(world.to_path_buf());
+        let configured_root = std::env::var_os("OPENHOOD_GAME_DIR")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from);
+        if let Some(root) = game_dir.or(configured_root.as_deref()) {
+            match GameInstall::discover_with_user_content(root, user_dir) {
+                Ok(install) => mounts.extend_from_slice(install.sources()),
+                Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
+            }
+        } else if sources.is_empty() {
+            issues.push("Set OPENHOOD_GAME_DIR to load models from the installed catalog".into());
+        }
+        let installed_paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
+        let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
+        base_world_index = explicit_index;
+        let imported = installed::read_lot_with_ground_context(world, key.parse()?, base_world)?;
+        scene.replace(imported.spec)?;
+        issues.extend(imported.issues);
+        installed_parts = Some(imported.catalog);
+        if let Some(base_world) = base_world {
+            let canonical_base = base_world.canonicalize().ok();
+            mounts.retain(|source| {
+                source.path() != base_world && canonical_base.as_deref() != Some(source.path())
+            });
+            if base_world_index.is_none() {
+                mounts.push(Source::new(base_world, -1));
+            }
+        }
+        mounts.push(Source::new(world, 0));
+        format!(
+            "{} · {key}",
+            world
+                .file_stem()
+                .unwrap_or(world.as_os_str())
+                .to_string_lossy()
+        )
     } else {
         ensure!(!preset.starts_with("demo:"), "unknown lot preset {preset}");
         let path = Path::new(preset);
@@ -147,14 +482,67 @@ pub fn open_lot(
             .to_string_lossy()
             .into_owned()
     };
-    prepare_open_lot(
+    mounts.extend(sources.iter().enumerate().map(|(index, path)| {
+        let priority = if Some(index) == base_world_index {
+            -1
+        } else {
+            index as i32
+        };
+        Source::new(path, priority)
+    }));
+    let mut lot = prepare_open_lot(
         scene,
         title,
         is_demo,
-        (sources, locale, budget),
+        (mounts, locale, budget, installed_parts),
+        world_source,
         gpu,
         preview,
-    )
+    )?;
+    lot.structure_issues.extend(issues);
+    Ok(lot)
+}
+
+fn select_base_world<'a>(
+    save: &Path,
+    explicit: &'a [PathBuf],
+    installed: &'a [PathBuf],
+) -> (Option<&'a Path>, Option<usize>) {
+    let Some(world) = saved_world_name(save) else {
+        return (None, None);
+    };
+    for (paths, is_explicit) in [(explicit, true), (installed, false)] {
+        let mut matches = paths.iter().enumerate().filter(|(_, path)| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
+                && path
+                    .file_stem()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(world))
+        });
+        if let Some((index, path)) = matches.next() {
+            return if matches.next().is_some() {
+                (None, None)
+            } else {
+                (Some(path), is_explicit.then_some(index))
+            };
+        }
+    }
+    (None, None)
+}
+
+fn saved_world_name(save: &Path) -> Option<&str> {
+    if !save
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nhd"))
+    {
+        return None;
+    }
+    let stem = save.file_stem()?.to_str()?;
+    let (world, id) = stem.rsplit_once("_0x")?;
+    if world.is_empty() || id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(world)
 }
 
 /// Prepares the current Courtyard lot, including an authored lot restored from a save.
@@ -169,7 +557,8 @@ pub fn open_courtyard(
         scene,
         demo::NAME.to_owned(),
         true,
-        (&[], 0, 128 * 1024 * 1024),
+        (Vec::new(), 0, 128 * 1024 * 1024, None),
+        None,
         gpu,
         preview,
     )
@@ -179,12 +568,18 @@ fn prepare_open_lot(
     mut scene: LotScene,
     title: String,
     is_demo: bool,
-    (sources, locale, budget): (&[PathBuf], u8, usize),
+    (sources, locale, budget, installed_parts): (
+        Vec<Source>,
+        u8,
+        usize,
+        Option<installed::CatalogParts>,
+    ),
+    world_source: Option<PathBuf>,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
     let (device, queue) = gpu;
-    let lot = scene.snapshot().context("lot has no ECS snapshot")?;
+    let mut lot = scene.snapshot().context("lot has no ECS snapshot")?;
     let limit = device.limits().max_texture_dimension_2d;
     let textures = TextureOptions {
         bc: device
@@ -192,47 +587,596 @@ fn prepare_open_lot(
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         max_dimension: limit,
     };
-    let vfs = Vfs::new(
-        sources
-            .iter()
-            .enumerate()
-            .map(|(index, path)| Source::new(path, index as i32))
-            .collect(),
-    )?;
+    let vfs = Vfs::new(sources)?;
+    let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
+    let mut structure_issues = Vec::new();
+    let mut roof_walls = Vec::new();
+    let mut atlas_gable = None;
+    let mut roof_atlas = None;
+    let mut world_heading = None;
+    let mut world_origin = None;
+    let mut world_color = None;
+    let mut world_ground = None;
+    let mut installed_lot_instance = None;
+    let mut object_appearance = installed::ObjectAppearance::default();
+    let mut finishes = installed::SurfaceAppearance::default();
+    let mut wall_cutaways = BTreeMap::new();
+    let mut wall_elevations = BTreeMap::new();
+    let installed_settings = installed_parts
+        .as_ref()
+        .map(|_| TerrainLod::from_user_dir());
+    let installed_camera = installed_settings
+        .and_then(TerrainLod::draw_distance)
+        .zip(std::env::var_os("OPENHOOD_GAME_DIR").filter(|path| !path.is_empty()))
+        .and_then(|(quality, root)| {
+            match InstalledCameraProfile::load(Path::new(&root), quality) {
+                Ok(profile) => Some(profile),
+                Err(error) => {
+                    structure_issues.push(format!("World camera profile: {error:#}"));
+                    None
+                }
+            }
+        });
+    if let Some(parts) = installed_parts {
+        installed_lot_instance = Some(parts.instance);
+        world_heading = Some(parts.heading);
+        world_origin = Some(parts.origin);
+        object_appearance = parts.object_appearance;
+        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
+        wall_elevations = parts.wall_elevations;
+        if let Some(ground) = parts.world_ground {
+            let ground_color = installed::world_ground::close_color(
+                &vfs, &ground, lot.size, dimensions,
+            )
+            .or_else(|error| {
+                structure_issues.push(format!("Close world ground material: {error:#}"));
+                installed::world_ground::baked_color(&ground, lot.size, dimensions)
+            });
+            match ground_color {
+                Ok(image) => world_color = Some(image),
+                Err(error) => structure_issues.push(format!("World ground material: {error:#}")),
+            }
+            world_ground = Some(ground);
+        }
+        structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
+        if let Some(rooms) = parts.rooms {
+            rooms.assign(&mut lot);
+            wall_cutaways = rooms.wall_cutaways;
+        }
+        structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
+        if let Some(roof) = parts.roof {
+            let (issues, gable) = roof.apply(&mut lot, &vfs);
+            structure_issues.extend(issues);
+            atlas_gable = gable;
+            match roof.gable_walls(&mut lot, &parts.upper_edges) {
+                Ok(gables) => {
+                    roof_walls = gables.walls;
+                    roof_atlas = gables.atlas;
+                    if gables.skipped > 0 {
+                        structure_issues.push(format!(
+                            "Skipped {} upper wall edges without matching distance geometry",
+                            gables.skipped
+                        ));
+                    }
+                }
+                Err(error) => structure_issues.push(format!("World lot gable walls: {error:#}")),
+            }
+        } else if !parts.upper_edges.is_empty() {
+            structure_issues.push("Skipped upper wall edges without a roof definition".into());
+        }
+        scene.replace(lot.clone())?;
+    }
     let assets = if is_demo {
         demo::open_assets(vfs, 2, budget, locale, textures)?
     } else {
-        objects::open_assets(vfs, 2, budget, locale, textures)?
+        objects::open(
+            vfs,
+            2,
+            budget,
+            locale,
+            textures,
+            false,
+            object_appearance.recipes,
+        )?
     };
-    let load_texture = |key| objects::read_image(assets.vfs(), key, textures);
-    let terrain = prepare_terrain(&lot, 16, load_texture)?;
-    let mut structure_issues: Vec<_> = terrain
-        .texture_errors
-        .iter()
-        .map(|(id, err)| format!("Terrain material {id}: {err}"))
-        .collect();
-    let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
-    let painted = terrain.paint(device, queue, &Compositor::new(device, budget), dimensions)?;
-    let image = preview.bind_terrain_color(device, painted);
-    let terrain = preview.upload(
-        device,
-        &terrain.mesh,
-        &image,
-        &vec![Some(0); terrain.mesh.parts.len()],
-    )?;
-    let structures = prepare_structures(&lot)?
-        .map(|structures| -> Result<_> {
-            let (mesh, issues) = structures.upload(device, queue, preview, load_texture)?;
-            structure_issues.extend(
-                issues
-                    .into_iter()
-                    .map(|(id, err)| format!("Surface material {id}: {err}")),
-            );
-            Ok((structures, mesh))
+    let load_texture = |key, options| {
+        if let Some((atlas, bytes)) = &roof_atlas {
+            if key == *atlas {
+                return decode_image(bytes, options);
+            }
+        }
+        match finishes.recipes.get(&key) {
+            Some(recipe) => {
+                crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
+            }
+            None => objects::read_image(assets.vfs(), key, options),
+        }
+    };
+    let mut paint_blends = BTreeMap::new();
+    let terrain = prepare_terrain(&lot, 16, |key| {
+        if world_color.is_some() {
+            let source = installed::paint_mip::read(
+                assets.vfs(),
+                key,
+                lot.size,
+                dimensions,
+                installed::lot_paint::TILE_METRES,
+            )?;
+            if let Some(blend) = source.blend {
+                paint_blends.insert(key, blend);
+            }
+            Ok(source.base)
+        } else {
+            load_texture(key, textures)
+        }
+    })?;
+    structure_issues.extend(
+        terrain
+            .texture_errors
+            .iter()
+            .map(|(id, err)| format!("Terrain material {id}: {err}")),
+    );
+    let compositor = Compositor::new(device, budget);
+    let upload_terrain = |color| {
+        let materials = preview.bind_terrain_color(device, color);
+        preview.upload(
+            device,
+            &terrain.mesh,
+            &materials,
+            &vec![Some(0); terrain.mesh.parts.len()],
+        )
+    };
+    let world_origin_y = world_origin.map(|origin| origin[1]);
+    let terrain_elevation = world_origin_y.and_then(|origin_y| {
+        terrain
+            .mesh
+            .vertices
+            .iter()
+            .map(|vertex| origin_y + vertex.position[1])
+            .min_by(f32::total_cmp)
+            .map(|minimum_world_y| TerrainElevation {
+                origin_y,
+                minimum_world_y,
+            })
+    });
+    let mut world_terrain_selection = None;
+    let mut exterior_terrain_source = None;
+    let live_terrain = world_color.as_ref().and_then(|base| {
+        let result = (|| {
+            let paint_budget = budget
+                .checked_sub(base.data.len())
+                .context("world ground leaves no budget for camera paint")?;
+            let mut remaining = paint_budget;
+            let (mask_size, mips) = read_live_paint(assets.vfs(), &lot, &mut remaining)?;
+            let layers: Vec<_> = lot
+                .terrain
+                .layers
+                .iter()
+                .zip(&mips)
+                .map(|(layer, mips)| TerrainPaintLayer {
+                    mips,
+                    coverage: &layer.coverage,
+                })
+                .collect();
+            let color = terrain::paint(
+                device,
+                queue,
+                &compositor,
+                &Paint {
+                    output_size: dimensions,
+                    base,
+                    layers: &[],
+                },
+            )?;
+            let mut mesh = upload_terrain(color)?;
+            if let Some(((ground, origin_y), settings)) = world_ground
+                .as_ref()
+                .zip(world_origin_y)
+                .zip(installed_settings)
+            {
+                let mut attach =
+                    |paint: &CameraPaint, far: Option<&CameraPaint>, issues: &mut Vec<String>| {
+                        let chunks = world_paint_chunks(paint);
+                        let source = world_paint_source(paint, &chunks);
+                        let far_chunks = far.map(world_paint_chunks);
+                        let far_source = far
+                            .zip(far_chunks.as_deref())
+                            .map(|(far, chunks)| world_paint_source(far, chunks));
+                        let composite = far.or_else(|| {
+                            paint
+                                .chunks
+                                .first()
+                                .filter(|chunk| chunk.masks.is_empty())
+                                .map(|_| paint)
+                        });
+                        if let Some(composite) = composite {
+                            let map_budget = remaining
+                                .saturating_sub(world_paint_bytes(paint))
+                                .saturating_sub(far.map_or(0, world_paint_bytes));
+                            let light_maps = installed::world_ground::camera_light_maps(
+                                ground,
+                                &composite.chunks,
+                                map_budget,
+                            );
+                            let light_maps = match light_maps {
+                                Ok(maps) => Some(maps),
+                                Err(error) => {
+                                    issues.push(format!("World terrain light maps: {error:#}"));
+                                    None
+                                }
+                            };
+                            let lights = light_maps.as_ref().map(|maps| WorldTerrainLightMaps {
+                                radius: maps.radius,
+                                colors: &maps.colors,
+                                origins: &maps.origins,
+                            });
+                            let normal_budget =
+                                map_budget.saturating_sub(light_maps.as_ref().map_or(0, |maps| {
+                                    maps.colors
+                                        .iter()
+                                        .flatten()
+                                        .map(|image| image.data.len())
+                                        .sum()
+                                }));
+                            match installed::world_ground::camera_normal_maps(
+                                ground,
+                                &composite.chunks,
+                                normal_budget,
+                            ) {
+                                Ok(maps) => {
+                                    let normals = WorldTerrainNormalMaps {
+                                        normals: &maps.colors,
+                                        origins: &maps.origins,
+                                    };
+                                    match preview.set_world_terrain_paint_with_maps(
+                                        gpu,
+                                        &mut mesh,
+                                        &layers,
+                                        mask_size,
+                                        (
+                                            &source,
+                                            far_source.as_ref(),
+                                            lights.as_ref(),
+                                            Some(&normals),
+                                        ),
+                                        paint_budget,
+                                    ) {
+                                        Ok(()) => return Ok(()),
+                                        Err(error) => issues.push(format!(
+                                            "World terrain upload with normal maps: {error:#}"
+                                        )),
+                                    }
+                                }
+                                Err(error) => {
+                                    issues.push(format!("World terrain normal maps: {error:#}"))
+                                }
+                            }
+                            if let Some(lights) = lights.as_ref() {
+                                match preview.set_world_terrain_sources(
+                                    gpu,
+                                    &mut mesh,
+                                    &layers,
+                                    mask_size,
+                                    (&source, far_source.as_ref(), Some(lights)),
+                                    paint_budget,
+                                ) {
+                                    Ok(()) => return Ok(()),
+                                    Err(error) => issues.push(format!(
+                                        "World terrain upload with light maps: {error:#}"
+                                    )),
+                                }
+                            }
+                        }
+                        preview.set_world_terrain_sources(
+                            gpu,
+                            &mut mesh,
+                            &layers,
+                            mask_size,
+                            (&source, far_source.as_ref(), None),
+                            paint_budget,
+                        )
+                    };
+                let close = installed::world_ground::camera_paint(assets.vfs(), ground, remaining);
+                let result: Result<()> = close
+                    .and_then(|near| {
+                        let far_budget = remaining.saturating_sub(world_paint_bytes(&near));
+                        let combined =
+                            installed::world_ground::camera_composite(ground, far_budget)
+                                .and_then(|far| attach(&near, Some(&far), &mut structure_issues));
+                        match combined {
+                            Ok(()) => {
+                                world_terrain_selection = Some(WorldTerrainSelection {
+                                    settings,
+                                    origin: near.origin,
+                                    axes: near.axes,
+                                    origin_y,
+                                    origins: near.chunks.iter().map(|chunk| chunk.origin).collect(),
+                                    current: None,
+                                });
+                                Ok(())
+                            }
+                            Err(error) => {
+                                structure_issues
+                                    .push(format!("World terrain LOD transition: {error:#}"));
+                                attach(&near, None, &mut structure_issues)?;
+                                exterior_terrain_source = Some((
+                                    WorldMeshLevels::Dense,
+                                    near.chunks
+                                        .iter()
+                                        .map(|chunk| chunk.origin)
+                                        .collect::<Vec<_>>(),
+                                ));
+                                Ok(())
+                            }
+                        }
+                    })
+                    .or_else(|close_error| {
+                        structure_issues.push(format!(
+                            "Close world ground camera sampling: {close_error:#}"
+                        ));
+                        let far = installed::world_ground::camera_composite(ground, remaining)?;
+                        attach(&far, None, &mut structure_issues)?;
+                        exterior_terrain_source = Some((
+                            WorldMeshLevels::Sparse,
+                            far.chunks.iter().map(|chunk| chunk.origin).collect(),
+                        ));
+                        Ok(())
+                    });
+                match result {
+                    Ok(()) => return Ok(mesh),
+                    Err(error) => {
+                        structure_issues.push(format!("World ground camera sampling: {error:#}"))
+                    }
+                }
+            }
+            if !layers.is_empty() {
+                preview.set_terrain_paint(gpu, &mut mesh, &layers, mask_size, paint_budget)?;
+            }
+            Ok::<_, anyhow::Error>(mesh)
+        })();
+        match result {
+            Ok(mesh) => Some(mesh),
+            Err(error) => {
+                structure_issues.push(format!("Local paint camera sampling: {error:#}"));
+                None
+            }
+        }
+    });
+    let terrain_base_bytes = terrain
+        .mesh
+        .buffer_bytes()
+        .saturating_add(dimensions[0] as usize * dimensions[1] as usize * 4);
+    let mut terrain = match (&world_color, live_terrain) {
+        (_, Some(mesh)) => mesh,
+        (Some(image), None) => {
+            let blends = lot
+                .terrain
+                .layers
+                .iter()
+                .map(|layer| {
+                    let material = lot
+                        .materials
+                        .iter()
+                        .find(|item| item.id == layer.material)?;
+                    paint_blends.get(&material.texture?.0)
+                })
+                .collect::<Vec<_>>();
+            let composed =
+                installed::lot_paint::compose(&terrain.paint_layers(), &blends, lot.size, image);
+            let base = match &composed {
+                Ok(base) => base,
+                Err(error) => {
+                    structure_issues.push(format!("Local lot paint: {error:#}"));
+                    image
+                }
+            };
+            upload_terrain(terrain::paint(
+                device,
+                queue,
+                &compositor,
+                &Paint {
+                    output_size: dimensions,
+                    base,
+                    layers: &[],
+                },
+            )?)?
+        }
+        (None, None) => upload_terrain(terrain.paint(device, queue, &compositor, dimensions)?)?,
+    };
+    terrain.mark_as_terrain();
+    let mut context_budget = budget
+        .saturating_sub(terrain_base_bytes)
+        .saturating_sub(terrain.terrain_paint_bytes());
+    let mut saved_exterior = None;
+    if let Some((path, instance)) = world_source
+        .as_deref()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nhd"))
         })
-        .transpose()?;
-    let objects = LotObjects::new(&lot, 32.)?;
-    let object_gpu = LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?;
+        .zip(installed_lot_instance)
+    {
+        let load = || -> Result<_> {
+            let package = Package::open(path)?;
+            let model = lot_context::selected_model(&package, instance)?;
+            let plan = plan_lot_models(
+                &package,
+                vec![model],
+                textures,
+                context_budget,
+                true,
+                &mut Vec::new(),
+            )?;
+            let remaining = plan.remaining_bytes;
+            let mesh = upload_neighborhood_lods(gpu, preview, plan, true, &mut Vec::new())?
+                .pop()
+                .context("empty saved exterior model")?;
+            Ok((mesh, remaining))
+        };
+        match load() {
+            Ok((mesh, remaining)) => {
+                saved_exterior = Some(mesh);
+                context_budget = remaining;
+            }
+            Err(error) => structure_issues.push(format!("Saved lot exterior: {error:#}")),
+        }
+    }
+    let mut exterior_terrain = Vec::new();
+    let mut distant_terrain = Vec::new();
+    let mut sea = None;
+    let mut neighborhood_lods = Vec::new();
+    if let Some(((world, ground), origin_y)) = world_source
+        .as_deref()
+        .zip(world_ground.as_ref())
+        .zip(world_origin_y)
+    {
+        let source = world_terrain_selection
+            .as_ref()
+            .map(|selection| (WorldMeshLevels::Both, selection.origins.as_slice()))
+            .or_else(|| {
+                exterior_terrain_source
+                    .as_ref()
+                    .map(|(levels, origins)| (*levels, origins.as_slice()))
+            });
+        let mut mesh_budget = context_budget;
+        let mut overlap = &[][..];
+        if let Some((levels, origins)) = source {
+            match prepare_exterior_terrain(
+                gpu.0,
+                preview,
+                (ground, origin_y),
+                (levels, origins),
+                &terrain,
+                mesh_budget,
+            ) {
+                Ok((chunks, exterior_bytes)) => {
+                    exterior_terrain = chunks;
+                    overlap = origins;
+                    mesh_budget -= exterior_bytes;
+                }
+                Err(error) => {
+                    structure_issues.push(format!("Exterior world terrain geometry: {error:#}"))
+                }
+            }
+        } else {
+            structure_issues
+                .push("Exterior world terrain geometry: world paint is unavailable".into());
+        }
+        if let Some(((instance, origin), heading)) =
+            installed_lot_instance.zip(world_origin).zip(world_heading)
+        {
+            let source = NeighborhoodSource {
+                world,
+                instance,
+                origin,
+                heading,
+            };
+            match prepare_distant_world(
+                gpu,
+                preview,
+                ground,
+                source,
+                overlap,
+                textures,
+                mesh_budget,
+            ) {
+                Ok(context) => {
+                    distant_terrain = context.terrain;
+                    neighborhood_lods = context.neighbors;
+                    structure_issues.extend(context.issues);
+                    match prepare_sea(gpu, preview, assets.vfs(), source, context.remaining_bytes) {
+                        Ok(mesh) => sea = Some(mesh),
+                        Err(error) => {
+                            structure_issues.push(format!("World sea surface: {error:#}"))
+                        }
+                    }
+                }
+                Err(error) => {
+                    structure_issues.push(format!("Distant world terrain: {error:#}"));
+                    if !overlap.is_empty() {
+                        match plan_neighborhood_lods(
+                            source,
+                            overlap,
+                            textures,
+                            mesh_budget,
+                            false,
+                            &mut structure_issues,
+                        )
+                        .and_then(|plan| {
+                            upload_neighborhood_lods(
+                                gpu,
+                                preview,
+                                plan,
+                                false,
+                                &mut structure_issues,
+                            )
+                        }) {
+                            Ok(neighbors) => neighborhood_lods = neighbors,
+                            Err(error) => structure_issues
+                                .push(format!("Neighborhood distance models: {error:#}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let structures = prepare_structures_with_details(
+        &lot,
+        &roof_walls,
+        &finishes.walls,
+        &finishes.floors,
+        &wall_cutaways,
+        &wall_elevations,
+        atlas_gable,
+    )?
+    .map(|structures| -> Result<_> {
+        let (mesh, issues) =
+            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        structure_issues.extend(
+            issues
+                .into_iter()
+                .map(|(id, err)| format!("Surface material {id}: {err}")),
+        );
+        Ok((structures, mesh))
+    })
+    .transpose()?;
+    let mut objects = LotObjects::new(&lot, 32.)?;
+    objects.set_world_heading(world_heading.unwrap_or_default());
+    objects.apply_placement_diffuse(&object_appearance.diffuse);
+    let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
+        MirrorMode::Exterior
+    } else {
+        MirrorMode::Sharp
+    };
+    let mut object_gpu =
+        LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?
+            .with_mirror_mode(mirror_mode);
+    let mut exterior_probe = None;
+    if world_heading.is_some() {
+        let result = (|| -> Result<()> {
+            let (input, bytes) = load_default_specular_probe(assets.vfs(), limit, budget as u64)?;
+            let probe = preview.upload_cube(device, queue, &input)?;
+            object_gpu.set_reflection_probe(probe, bytes)
+        })();
+        if let Err(error) = result {
+            structure_issues.push(format!("DefaultSpecProbe: {error:#}"));
+        }
+        let result = (|| -> Result<ExteriorProbe> {
+            let mut objects = LotObjects::new(&lot, 32.)?;
+            objects.apply_placement_diffuse(&object_appearance.diffuse);
+            let target = SceneProbe::new(device, preview, 64)?;
+            object_gpu.reserve_scene_probe(target.resident_bytes())?;
+            Ok(ExteriorProbe {
+                target,
+                objects,
+                requested_at: None,
+            })
+        })();
+        match result {
+            Ok(probe) => exterior_probe = Some(probe),
+            Err(error) => structure_issues.push(format!("Exterior reflection probe: {error:#}")),
+        }
+    }
     let [width, depth] = lot.size.map(|size| size as f32 * lot.cell_size);
     let extent = width.max(depth);
     let elevation = lot
@@ -246,10 +1190,13 @@ fn prepare_open_lot(
         elevation + (extent * 0.08).min(0.75),
         depth * 0.5,
     );
-    let start = LotCamera::facing(
+    let mut start = LotCamera::facing(
         center + Vec3::new(extent * 0.69, extent * 0.63, extent * 0.9),
         center,
     );
+    if installed_settings.is_some() {
+        start.projection = LotProjection::Installed(installed_camera);
+    }
     let mut levels = lot.levels;
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.id.cmp(&b.id)));
     let expected_missing = if is_demo {
@@ -260,18 +1207,38 @@ fn prepare_open_lot(
     } else {
         None
     };
+    let world_terrain_shadow = installed_settings
+        .filter(|_| terrain.has_world_terrain_light_maps() || !distant_terrain.is_empty())
+        .map(|settings| WorldTerrainShadow {
+            camera: TerrainShadowCamera::default(),
+            resolution: settings.shadow_map_resolution(),
+        });
     Ok(OpenLot {
+        world_source,
+        world_origin,
+        terrain_elevation,
         title,
         levels,
         start,
         is_demo,
         scene,
-        characters: std::collections::BTreeMap::new(),
+        characters: BTreeMap::new(),
         terrain,
+        exterior_terrain,
+        distant_terrain,
+        sea,
+        clear_noon_lighting: false,
+        neighborhood_lods,
+        saved_exterior,
+        world_terrain_selection,
+        world_terrain_shadow,
         structures,
         objects,
         assets,
         object_gpu,
+        individual_object_draws: false,
+        probe_yaw: world_heading.unwrap_or_default(),
+        exterior_probe,
         structure_issues,
         expected_missing,
         visible_parts: Vec::new(),
@@ -279,7 +1246,677 @@ fn prepare_open_lot(
     })
 }
 
+fn prepare_exterior_terrain(
+    device: &wgpu::Device,
+    preview: &PreviewRenderer,
+    (ground, origin_y): (&WorldGround, f32),
+    (levels, origins): (WorldMeshLevels, &[[u32; 2]]),
+    local: &GpuMesh,
+    budget: usize,
+) -> Result<(Vec<ExteriorTerrainChunk>, usize)> {
+    let chunks = world_mesh::load(&ground.world, ground, origin_y, origins, levels)?;
+    ensure!(
+        !chunks.is_empty()
+            && chunks
+                .iter()
+                .map(|chunk| chunk.origin)
+                .eq(origins.iter().copied()),
+        "world mesh and paint tile origins disagree"
+    );
+    let bytes = chunks
+        .iter()
+        .flat_map(|chunk| chunk.sparse.iter().chain(&chunk.dense))
+        .try_fold(0usize, |bytes, mesh| bytes.checked_add(mesh.buffer_bytes()))
+        .context("exterior terrain mesh size overflow")?;
+    ensure!(
+        bytes <= budget,
+        "exterior terrain mesh exceeds the payload budget"
+    );
+    let materials = preview.bind_images(std::iter::empty());
+    let upload = |prepared: &PreparedMesh| -> Result<WorldContextMesh> {
+        let mut mesh = preview.upload(
+            device,
+            prepared,
+            &materials,
+            &vec![None; prepared.parts.len()],
+        )?;
+        ensure!(
+            mesh.inherit_world_terrain(local),
+            "local terrain has no GPU world paint source"
+        );
+        Ok(WorldContextMesh::new(mesh, prepared))
+    };
+    let meshes = chunks
+        .iter()
+        .map(|chunk| {
+            Ok(ExteriorTerrainChunk {
+                sparse: chunk.sparse.as_ref().map(upload).transpose()?,
+                dense: chunk.dense.as_ref().map(upload).transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((meshes, bytes))
+}
+
+fn exterior_terrain_batches(
+    chunks: &[ExteriorTerrainChunk],
+    near_mask: u8,
+    visible: impl Fn([[f32; 3]; 2]) -> bool,
+) -> impl Iterator<Item = StaticBatch<'_>> {
+    chunks.iter().enumerate().filter_map(move |(index, chunk)| {
+        let tile = if near_mask & (1 << index) != 0 {
+            chunk.dense.as_ref().or(chunk.sparse.as_ref())
+        } else {
+            chunk.sparse.as_ref().or(chunk.dense.as_ref())
+        }?;
+        tile.batch_if_visible(&visible)
+    })
+}
+
+fn prepare_distant_world(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    ground: &WorldGround,
+    source: NeighborhoodSource<'_>,
+    overlap: &[[u32; 2]],
+    textures: TextureOptions,
+    budget: usize,
+) -> Result<DistantWorldContext> {
+    let paint = installed::world_ground::distant_world_paint(ground, budget)?;
+    let origins: Vec<_> = paint
+        .origins
+        .iter()
+        .copied()
+        .filter(|origin| !overlap.contains(origin))
+        .collect();
+    let chunks = world_mesh::load_distant(&ground.world, ground, source.origin[1], &origins)?;
+    ensure!(
+        chunks
+            .iter()
+            .map(|chunk| chunk.origin)
+            .eq(origins.iter().copied()),
+        "distant world mesh and paint tile origins disagree"
+    );
+    let mesh_bytes = chunks
+        .iter()
+        .try_fold(0usize, |bytes, chunk| {
+            bytes.checked_add(chunk.mesh.buffer_bytes())
+        })
+        .context("distant world geometry size overflow")?;
+    let atlas_source = WorldFarTerrainSource {
+        origin: ground.lot_origin,
+        axes: ground.lot_axes,
+        origins: &paint.origins,
+        colors: &paint.colors,
+        light_maps: paint.light_maps.as_ref().map(|maps| WorldTerrainLightMaps {
+            radius: maps.radius,
+            colors: &maps.colors,
+            origins: &maps.origins,
+        }),
+        normal_maps: paint
+            .normal_maps
+            .as_ref()
+            .map(|maps| WorldTerrainNormalMaps {
+                normals: &maps.colors,
+                origins: &maps.origins,
+            }),
+    };
+    let atlas_bytes = atlas_source.payload_bytes(&gpu.0.limits())?;
+    ensure!(
+        atlas_bytes >= paint.bytes,
+        "distant world atlas payload is smaller than the decoded maps"
+    );
+    let neighbor_budget = budget
+        .checked_sub(mesh_bytes)
+        .and_then(|bytes| bytes.checked_sub(atlas_bytes))
+        .context("distant world geometry and paint exceed the remaining world context budget")?;
+    let mut issues = paint.issues;
+    let neighbors = plan_neighborhood_lods(
+        source,
+        &paint.origins,
+        textures,
+        neighbor_budget,
+        true,
+        &mut issues,
+    )?;
+    let atlas = preview.upload_world_far_atlas(gpu, &atlas_source, atlas_bytes)?;
+    let materials = preview.bind_images(std::iter::empty());
+    let terrain = chunks
+        .iter()
+        .map(|chunk| {
+            let mut mesh = preview.upload(
+                gpu.0,
+                &chunk.mesh,
+                &materials,
+                &vec![None; chunk.mesh.parts.len()],
+            )?;
+            preview.bind_world_far_tile(gpu.0, &mut mesh, &atlas, chunk.origin)?;
+            Ok(WorldContextMesh::new(mesh, &chunk.mesh))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let remaining_bytes = neighbors.remaining_bytes;
+    let neighbors = upload_neighborhood_lods(gpu, preview, neighbors, true, &mut issues)?;
+    Ok(DistantWorldContext {
+        terrain,
+        neighbors,
+        issues,
+        remaining_bytes,
+    })
+}
+
+fn prepare_sea(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    vfs: &Vfs,
+    source: NeighborhoodSource<'_>,
+    budget: usize,
+) -> Result<SeaSurface> {
+    let (root, _) = installed::clear_noon_world(source.world)?;
+    let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
+    let material_budget = budget
+        .checked_sub(sea.mesh.buffer_bytes())
+        .context("sea geometry exceeds the remaining world context budget")?;
+    let limits = gpu.0.limits();
+    let material = installed::sea_material::load(
+        &root,
+        vfs,
+        limits.max_texture_dimension_2d,
+        material_budget as u64,
+    )?;
+    let (_, horizon) = installed::daylight::clear_noon_fog(&root)?;
+    let source = SeaMaterialSource {
+        waves: &material.waves,
+        reflection: &material.reflection,
+        profile: SeaProfile {
+            water_tint: material.water_color,
+            horizon,
+            // The fixed reference frame uses GameTimeData.x = 0.
+            wave_offset: [0.; 2],
+            transparency_range: material.shore_depth_start,
+            transparency_min: material.shore_depth_end,
+            lot_heading: source.heading,
+        },
+    };
+    let resident = source.payload_bytes(&limits)?;
+    debug_assert!(resident as u64 >= material.bytes);
+    ensure!(
+        resident <= material_budget,
+        "sea material exceeds the remaining world context budget"
+    );
+    let materials = preview.bind_images(std::iter::empty());
+    let mut mesh = preview.upload(
+        gpu.0,
+        &sea.mesh,
+        &materials,
+        &vec![None; sea.mesh.parts.len()],
+    )?;
+    preview.set_sea_surface(gpu, &mut mesh, &source, material_budget)?;
+    Ok(SeaSurface {
+        surface: WorldContextMesh::new(mesh, &sea.mesh),
+        surface_y: sea.surface_y,
+    })
+}
+
+fn plan_neighborhood_lods(
+    source: NeighborhoodSource<'_>,
+    origins: &[[u32; 2]],
+    textures: TextureOptions,
+    remaining: usize,
+    complete: bool,
+    issues: &mut Vec<String>,
+) -> Result<NeighborhoodPlan> {
+    let context = lot_context::read(
+        source.world,
+        source.instance,
+        source.origin,
+        source.heading,
+        origins,
+    )?;
+    if complete {
+        ensure!(context.issues.is_empty(), "{}", context.issues.join("; "));
+    }
+    issues.extend(context.issues);
+    let package = Package::open(source.world)?;
+    plan_lot_models(
+        &package,
+        context.models,
+        textures,
+        remaining,
+        complete,
+        issues,
+    )
+}
+
+fn plan_lot_models(
+    package: &Package,
+    models: Vec<lot_context::ContextModel>,
+    textures: TextureOptions,
+    mut remaining: usize,
+    complete: bool,
+    issues: &mut Vec<String>,
+) -> Result<NeighborhoodPlan> {
+    let mut plan = NeighborhoodPlan {
+        remaining_bytes: remaining,
+        ..Default::default()
+    };
+    // The atlas is part of the same saved model, even if the VFS has an override.
+    for model in models {
+        let lot_instance = model.instance;
+        let result = (|| -> Result<_> {
+            let mut prepared = model.mesh;
+            ensure!(
+                model.textures.len() == prepared.parts.len()
+                    && model.ao_textures.len() == prepared.parts.len(),
+                "distance model texture ordinals do not match draw ranges"
+            );
+            let mut available = remaining
+                .checked_sub(prepared.buffer_bytes())
+                .context("distance model mesh exceeds the remaining world context budget")?;
+            let mut staged = BTreeMap::new();
+            let mut stage_atlas = |key| -> Result<()> {
+                if plan.images.contains_key(&key) || staged.contains_key(&key) {
+                    return Ok(());
+                }
+                let entry = package
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.tgi == key)
+                    .with_context(|| format!("missing baked atlas {key} in selected world"))?;
+                let image = decode_image(&package.read(entry)?, textures)
+                    .with_context(|| format!("decode baked atlas {key}"))?;
+                available = available
+                    .checked_sub(image.data.len())
+                    .context("distance model atlas exceeds the remaining world context budget")?;
+                staged.insert(key, image);
+                Ok(())
+            };
+            let mut albedo = Vec::new();
+            let mut ranges = Vec::new();
+            let mut ao_keys = Vec::new();
+            let source_parts = model.textures.into_iter().zip(model.ao_textures);
+            for (range, (key, ao)) in prepared.parts.iter().zip(source_parts) {
+                let Some(key) = key.filter(|_| !range.is_empty()) else {
+                    continue;
+                };
+                stage_atlas(key)?;
+                albedo.push(key);
+                ranges.push(range.clone());
+                ao_keys.push(ao);
+            }
+            ensure!(
+                !ranges.is_empty(),
+                "distance model has no drawable baked atlas parts"
+            );
+            for key in &mut ao_keys {
+                if let Some(ao) = *key {
+                    if let Err(error) = stage_atlas(ao) {
+                        if complete {
+                            return Err(error.context("AO atlas"));
+                        }
+                        issues.push(format!(
+                            "Neighbor lot {lot_instance:016X} AO atlas: {error:#}"
+                        ));
+                        *key = None;
+                    }
+                }
+            }
+            prepared.parts = ranges;
+            Ok((
+                NeighborhoodModel {
+                    instance: lot_instance,
+                    mesh: prepared,
+                    albedo,
+                    ao: ao_keys,
+                },
+                staged,
+                available,
+            ))
+        })();
+        match result {
+            Ok((model, staged, available)) => {
+                plan.models.push(model);
+                plan.images.extend(staged);
+                remaining = available;
+            }
+            Err(error) if complete => {
+                return Err(error.context(format!("Neighbor lot {lot_instance:016X}")))
+            }
+            Err(error) => issues.push(format!("Neighbor lot {lot_instance:016X}: {error:#}")),
+        }
+    }
+    plan.remaining_bytes = remaining;
+    Ok(plan)
+}
+
+fn upload_neighborhood_lods(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    plan: NeighborhoodPlan,
+    complete: bool,
+    issues: &mut Vec<String>,
+) -> Result<Vec<WorldContextMesh>> {
+    let images: BTreeMap<Tgi, GpuImage> = plan
+        .images
+        .into_iter()
+        .map(|(key, image)| (key, preview.upload_baked_lot_image(device, queue, &image)))
+        .collect();
+    let mut models = Vec::with_capacity(plan.models.len());
+    for model in plan.models {
+        let result = (|| -> Result<_> {
+            let materials = preview.bind_images(model.albedo.iter().map(|key| &images[key]));
+            let assignments: Vec<_> = (0..model.albedo.len()).map(Some).collect();
+            let mut mesh = preview.upload(device, &model.mesh, &materials, &assignments)?;
+            mesh.mark_as_baked_lot();
+            if model.ao.iter().any(Option::is_some) {
+                let ao: Vec<_> = model
+                    .ao
+                    .iter()
+                    .map(|key| key.as_ref().map(|key| &images[key]))
+                    .collect();
+                preview.set_baked_lot_ao(device, &mut mesh, &ao)?;
+            }
+            Ok(WorldContextMesh::new(mesh, &model.mesh))
+        })();
+        match result {
+            Ok(mesh) => models.push(mesh),
+            Err(error) if complete => {
+                return Err(error.context(format!("Neighbor lot {:016X}", model.instance)))
+            }
+            Err(error) => issues.push(format!("Neighbor lot {:016X}: {error:#}", model.instance)),
+        }
+    }
+    Ok(models)
+}
+
+fn world_paint_chunks(paint: &CameraPaint) -> Vec<WorldTerrainChunk<'_>> {
+    paint
+        .chunks
+        .iter()
+        .map(|chunk| WorldTerrainChunk {
+            origin: chunk.origin,
+            layers: &chunk.layers,
+            masks: &chunk.masks,
+        })
+        .collect()
+}
+
+fn world_paint_source<'a>(
+    paint: &'a CameraPaint,
+    chunks: &'a [WorldTerrainChunk<'a>],
+) -> WorldTerrainPaint<'a> {
+    WorldTerrainPaint {
+        origin: paint.origin,
+        axes: paint.axes,
+        detail: paint.detail,
+        colors: &paint.colors,
+        chunks,
+    }
+}
+
+fn world_paint_bytes(paint: &CameraPaint) -> usize {
+    let colors: usize = paint
+        .colors
+        .iter()
+        .flatten()
+        .map(|image| image.data.len())
+        .sum();
+    colors
+        + paint
+            .chunks
+            .iter()
+            .flat_map(|chunk| &chunk.masks)
+            .map(Vec::len)
+            .sum::<usize>()
+}
+
+fn read_live_paint(
+    vfs: &Vfs,
+    lot: &LotSpec,
+    budget: &mut usize,
+) -> Result<([u32; 2], Vec<Vec<PreparedTexture>>)> {
+    let layers = &lot.terrain.layers;
+    if layers.is_empty() {
+        return Ok(([0; 2], Vec::new()));
+    }
+    ensure!(
+        (1..=4).contains(&layers.len()) && lot.cell_size == 1.0,
+        "expected one group of local paint layers on a metre grid"
+    );
+    let mask_size = lot.size.map(|side| side * 4 + 1);
+    let mut mips = Vec::with_capacity(layers.len());
+    for layer in layers {
+        ensure!(
+            layer.coverage_size == Some(mask_size),
+            "expected local paint coverage sampled every quarter metre"
+        );
+        let key = lot
+            .materials
+            .iter()
+            .find(|material| material.id == layer.material)
+            .and_then(|material| material.texture)
+            .context("missing local paint texture")?;
+        let chain = installed::paint_mip::read_chain(vfs, key.0, *budget)?;
+        *budget -= chain.iter().map(|image| image.data.len()).sum::<usize>();
+        mips.push(chain);
+    }
+    Ok((mask_size, mips))
+}
+
 impl OpenLot {
+    /// Submits instances separately for comparison with the viewer's batched draws.
+    pub fn set_individual_object_draws(&mut self, enabled: bool) {
+        self.individual_object_draws = enabled;
+    }
+
+    /// Whether the installed sea geometry and its authored material are resident.
+    pub fn has_sea_surface(&self) -> bool {
+        self.sea.is_some()
+    }
+
+    /// Number of neighboring lot distance models with authored textures uploaded.
+    pub fn neighborhood_lod_count(&self) -> usize {
+        self.neighborhood_lods.len()
+    }
+
+    /// Number of exterior tiles with authored geometry uploaded.
+    pub fn world_terrain_mesh_chunks(&self) -> usize {
+        self.exterior_terrain.len() + self.distant_terrain.len()
+    }
+
+    /// Whether terrain samples installed paint mip chains in the current camera.
+    pub fn uses_live_terrain_paint(&self) -> bool {
+        self.terrain.has_terrain_paint()
+    }
+
+    /// Whether the installed world ground samples its original mip chains in the viewport.
+    pub fn uses_live_world_terrain_paint(&self) -> bool {
+        self.terrain.has_world_terrain_paint()
+    }
+
+    /// Whether the installed world's distant light maps are resident for rendering.
+    pub fn has_world_terrain_light_maps(&self) -> bool {
+        self.terrain.has_world_terrain_light_maps()
+    }
+
+    /// Whether the installed world's distant normal maps are resident for rendering.
+    pub fn has_world_terrain_normal_maps(&self) -> bool {
+        self.terrain.has_world_terrain_normal_maps()
+    }
+
+    /// Whether a completed capture supplies diffuse light to the distant world terrain.
+    pub fn has_captured_exterior_diffuse(&self) -> bool {
+        self.exterior_probe
+            .as_ref()
+            .is_some_and(|probe| probe.target.has_captured_exterior_diffuse())
+    }
+
+    /// Whether the exterior capture has loaded its authored sky cube.
+    pub fn has_capture_sky(&self) -> bool {
+        self.exterior_probe
+            .as_ref()
+            .is_some_and(|probe| probe.target.has_capture_sky())
+    }
+
+    /// Computes the installed clear-noon sun direction in the lot coordinate frame.
+    pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
+        let world = self
+            .world_source
+            .as_deref()
+            .context("clear-noon lighting requires an installed world lot")?;
+        installed::clear_noon_direction(world, self.probe_yaw)
+    }
+
+    /// Enables the installed clear-noon terrain atmosphere and returns the sun direction.
+    pub fn configure_clear_noon_lighting(&mut self) -> Result<[f32; 3]> {
+        let world = self
+            .world_source
+            .as_deref()
+            .context("clear-noon lighting requires an installed world lot")?;
+        let (root, package) = installed::clear_noon_world(world)?;
+        let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_gamma = match installed::daylight::clear_noon_gamma(&root)
+            .and_then(|channels| channels.map(GammaCurve::new).transpose())
+        {
+            Ok(curve) => curve,
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon GammaBlit: {error:#}"));
+                None
+            }
+        };
+        if let Some(probe) = &mut self.exterior_probe {
+            probe
+                .target
+                .set_raw_capture_color(self.start.clear_noon_gamma.is_some());
+            probe.requested_at = None;
+        }
+        self.start.clear_noon_bloom = None;
+        let sky = (|| -> Result<SkyGradient> {
+            let sky = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
+            let origin = self
+                .world_origin
+                .context("world-space lot origin is unavailable")?;
+            let sea_surface_y = installed::sea_level(&package)? - origin[1];
+            let gradient = SkyGradient::new(sky.colors, sky.toward_sun)?
+                .with_world_dome(origin, self.probe_yaw)?
+                .with_minimum_y(sea_surface_y - 0.5)?;
+            let Some(high_resolution) = TerrainLod::from_user_dir().bloom_high_resolution() else {
+                return Ok(gradient);
+            };
+            match sky.bloom_weight {
+                Ok(Some(weight)) => {
+                    let gradient = gradient.with_bloom_weight(weight)?;
+                    self.start.clear_noon_bloom = Some((high_resolution, sea_surface_y));
+                    Ok(gradient)
+                }
+                Ok(None) => Ok(gradient),
+                Err(error) => {
+                    self.structure_issues
+                        .push(format!("Clear-noon Bloom: {error:#}"));
+                    Ok(gradient)
+                }
+            }
+        })();
+        self.start.clear_noon_sky = match sky {
+            Ok(sky) => Some(sky),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon sky: {error:#}"));
+                None
+            }
+        };
+        if let Some(probe) = self
+            .exterior_probe
+            .as_mut()
+            .filter(|_| self.terrain.has_world_terrain_normal_maps())
+        {
+            let result = (|| -> Result<()> {
+                let Some(dome) = installed::daylight::clear_noon_probe_dome(&root)? else {
+                    return Ok(());
+                };
+                let (fallback, _) = load_default_diffuse_probe(self.assets.vfs(), 64, 256 * 1024)?;
+                probe.target.configure_exterior_diffuse(dome, fallback)?;
+                if let Err(error) = self
+                    .object_gpu
+                    .reserve_scene_probe(probe.target.resident_bytes())
+                {
+                    probe.target.clear_exterior_diffuse();
+                    return Err(error);
+                }
+                probe.requested_at = None;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Clear-noon exterior diffuse probe: {error:#}"));
+            }
+        }
+        if let Some((probe, sky)) = self.exterior_probe.as_mut().zip(self.start.clear_noon_sky) {
+            let result = (|| -> Result<()> {
+                let (reference, _) =
+                    load_sky_reflection_placeholder(self.assets.vfs(), 256, 2 * 1024 * 1024)?;
+                self.object_gpu.reserve_scene_probe(
+                    probe.target.resident_bytes_with_capture_sky(&reference),
+                )?;
+                probe.target.configure_capture_sky(sky, reference);
+                probe.requested_at = None;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Clear-noon capture sky: {error:#}"));
+            }
+        }
+        let fog = (|| -> Result<ClearNoonFog> {
+            let LotProjection::Installed(Some(profile)) = self.start.projection else {
+                anyhow::bail!("DrawDistance profile is unavailable");
+            };
+            let elevation = self
+                .terrain_elevation
+                .as_ref()
+                .context("world-space terrain heights are unavailable")?;
+            let sea_level = installed::sea_level(&package)?;
+            let (authored, horizon) = installed::daylight::clear_noon_fog(&root)?;
+            let water_color = match installed::daylight::clear_noon_water_color(&root) {
+                Ok(color) => Some(color),
+                Err(error) => {
+                    if elevation.minimum_world_y < sea_level {
+                        self.structure_issues
+                            .push(format!("Clear-noon submerged terrain fog: {error:#}"));
+                    }
+                    None
+                }
+            };
+            let fog = ClearNoonFog {
+                authored,
+                horizon,
+                sea_surface_y: sea_level - elevation.origin_y,
+                water_color,
+            };
+            fog.at_focus(profile, self.start.focus_distance)?;
+            Ok(fog)
+        })();
+        self.start.clear_noon_fog = match fog {
+            Ok(fog) => Some(fog),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon terrain fog: {error:#}"));
+                None
+            }
+        };
+        self.clear_noon_lighting = true;
+        Ok(direction)
+    }
+    /// Whether the selected save includes a drawable, textured exterior model.
+    pub fn has_saved_exterior(&self) -> bool {
+        self.saved_exterior.is_some()
+    }
+
+    /// Returns the prepared building and its camera-dependent visibility metadata.
+    pub fn structures(&self) -> Option<&Structures> {
+        self.structures.as_ref().map(|(structures, _)| structures)
+    }
+
     /// Reads the same ECS lot used to prepare terrain and other render assets.
     pub fn simulation_lot(&mut self) -> Option<LotSpec> {
         self.scene.snapshot()
@@ -320,13 +1957,57 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        let world_terrain_near_chunks = self
+            .world_terrain_selection
+            .as_mut()
+            .map(|selection| selection.update(gpu.1, &self.terrain, camera));
+        let uses_distant_terrain = options.light.shadows
+            && (self
+                .world_terrain_selection
+                .as_ref()
+                .is_none_or(|selection| {
+                    world_terrain_near_chunks != Some((1u8 << selection.origins.len()) - 1)
+                })
+                || self
+                    .distant_terrain
+                    .iter()
+                    .any(|mesh| camera.aabb_visible(mesh.bounds)));
+        let world_shadow = self
+            .world_terrain_shadow
+            .as_mut()
+            .filter(|shadow| {
+                uses_distant_terrain && shadow.resolution <= gpu.0.limits().max_texture_dimension_2d
+            })
+            .and_then(|shadow| {
+                let projection = shadow
+                    .camera
+                    .projection(camera, options.light.toward_light)?;
+                Some(TerrainShadowFrame {
+                    projection,
+                    resolution: shadow.resolution,
+                })
+            });
         let terrain = StaticBatch {
             mesh: &self.terrain,
             parts: None,
         };
-        let mut surfaces = Vec::with_capacity(2 + self.characters.len());
+        let mut surfaces = Vec::with_capacity(
+            2 + self.characters.len()
+                + self.exterior_terrain.len()
+                + self.distant_terrain.len()
+                + self.neighborhood_lods.len(),
+        );
         surfaces.push(terrain);
-        if let Some((structures, mesh)) = &self.structures {
+        if options.view == BuildingView::SavedExterior {
+            let shell = self
+                .saved_exterior
+                .as_ref()
+                .context("missing saved exterior model")?;
+            surfaces.push(StaticBatch {
+                mesh: &shell.mesh,
+                parts: None,
+            });
+        } else if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
                 camera.eye(),
                 options.view,
@@ -339,6 +2020,7 @@ impl OpenLot {
             });
         }
         let selected = match options.view {
+            BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
             BuildingView::Cutaway(level) => {
                 let elevation = self
@@ -358,7 +2040,8 @@ impl OpenLot {
             }
         };
         for (&id, (mesh, visible)) in &self.characters {
-            if *visible
+            if options.view != BuildingView::SavedExterior
+                && *visible
                 && selected
                     .zip(self.scene.character(id))
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
@@ -366,28 +2049,267 @@ impl OpenLot {
                 surfaces.push(StaticBatch { mesh, parts: None });
             }
         }
-        let frame = self.objects.update_levels(&self.assets, camera, selected);
-        let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-        let timing = renderer.draw(
+        let exterior = matches!(options.view, BuildingView::Exterior);
+        if let Some(probe) = &mut self.exterior_probe {
+            if exterior {
+                if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
+                    self.structure_issues
+                        .push(format!("CASDiffuseProbe: {error:#}"));
+                }
+            } else {
+                probe.objects.release_probe_resources();
+            }
+            if let Err(error) = probe.target.poll(gpu, preview) {
+                self.structure_issues
+                    .push(format!("Exterior probe filter: {error:#}"));
+            }
+        }
+        if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
+            exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
+        }) {
+            let result = (|| -> Result<()> {
+                let views = SceneProbe::views(camera, self.probe_yaw)?;
+                let frame = probe.objects.update_probe(&self.assets, &views);
+                if frame
+                    .objects
+                    .values()
+                    .any(|state| matches!(state, ObjectStatus::Loading))
+                {
+                    return Ok(());
+                }
+                let mut visible_parts = Vec::new();
+                let mut capture_surfaces = vec![StaticBatch {
+                    mesh: &self.terrain,
+                    parts: None,
+                }];
+                capture_surfaces.extend(exterior_terrain_batches(
+                    &self.exterior_terrain,
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    |bounds| views.iter().any(|view| view.aabb_visible(bounds)),
+                ));
+                capture_surfaces.extend(
+                    self.distant_terrain
+                        .iter()
+                        .chain(&self.neighborhood_lods)
+                        .filter_map(|mesh| {
+                            mesh.batch_if_visible(|bounds| {
+                                views.iter().any(|view| view.aabb_visible(bounds))
+                            })
+                        }),
+                );
+                if let Some((structures, mesh)) = &self.structures {
+                    structures.visible_parts(
+                        views[0].eye(),
+                        BuildingView::Exterior,
+                        RoofVisibility::Always,
+                        &mut visible_parts,
+                    )?;
+                    capture_surfaces.push(StaticBatch {
+                        mesh,
+                        parts: Some(&visible_parts),
+                    });
+                }
+                capture_surfaces.extend(self.characters.values().filter_map(|(mesh, visible)| {
+                    visible.then_some(StaticBatch { mesh, parts: None })
+                }));
+                let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
+                let submitted =
+                    renderer.capture_probe(
+                        gpu,
+                        preview,
+                        &mut probe.target,
+                        (camera, self.probe_yaw),
+                        &SceneBatches {
+                            surfaces: &capture_surfaces,
+                            objects: Some(prepared.scene_instances_with_individual_draws(
+                                self.individual_object_draws,
+                            )),
+                        },
+                        options.light,
+                    )?;
+                if submitted {
+                    probe.requested_at = Some(Instant::now());
+                    probe.objects.release_probe_resources();
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.structure_issues
+                    .push(format!("Exterior reflection probe: {error:#}"));
+                probe.requested_at = Some(Instant::now());
+                probe.objects.release_probe_resources();
+            }
+        }
+        let exterior_probe = self.exterior_probe.as_ref().filter(|_| exterior);
+        let captured_probe = exterior_probe
+            .filter(|probe| probe.target.is_ready())
+            .map(|probe| &probe.target);
+        let probe_redraw = self.exterior_probe.as_ref().and_then(|probe| {
+            if probe.target.is_pending() {
+                Some(Duration::from_millis(16))
+            } else {
+                exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
+            }
+        });
+        let shadow_frustum =
+            world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
+        let (casters, frame) = if options.view == BuildingView::SavedExterior {
+            (
+                shadow_frustum
+                    .as_ref()
+                    .map(|_| objects::ObjectFrame::default()),
+                objects::ObjectFrame::default(),
+            )
+        } else {
+            self.objects.update_with_terrain_shadow(
+                &self.assets,
+                camera,
+                shadow_frustum.as_ref(),
+                selected,
+                Instant::now(),
+            )
+        };
+        let shadow_redraw = casters.as_ref().and_then(|casters| {
+            let loading = casters
+                .objects
+                .values()
+                .any(|status| matches!(status, ObjectStatus::Loading));
+            casters
+                .next_animation_frame()
+                .into_iter()
+                .chain(loading.then_some(Duration::from_millis(32)))
+                .min()
+        });
+        let has_reflection_probe =
+            captured_probe.is_some() || self.object_gpu.has_reflection_probe();
+        let (prepared, prepared_casters) =
+            self.object_gpu
+                .prepare_with_terrain_shadow(gpu, preview, &frame, casters.as_ref())?;
+        let mut world_terrain_shadow_casters = 0;
+        let terrain_shadow = world_shadow
+            .zip(prepared_casters)
+            .zip(shadow_frustum.as_ref())
+            .map(|((shadow, casters), frustum)| {
+                let local_count = surfaces.len();
+                surfaces.extend(exterior_terrain_batches(
+                    &self.exterior_terrain,
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    |bounds| frustum.aabb_visible(bounds),
+                ));
+                surfaces.extend(self.distant_terrain.iter().filter_map(|mesh| {
+                    mesh.batch_if_visible(|bounds| frustum.aabb_visible(bounds))
+                }));
+                world_terrain_shadow_casters = surfaces.len() - local_count;
+                // Submit before uploading the main camera's instances into the shared buffers.
+                let shadow =
+                    renderer.prepare_terrain_shadow(
+                        gpu,
+                        preview,
+                        shadow,
+                        &SceneBatches {
+                            surfaces: &surfaces,
+                            objects: Some(casters.scene_instances_with_individual_draws(
+                                self.individual_object_draws,
+                            )),
+                        },
+                        options.light.timestamps,
+                    );
+                surfaces.truncate(local_count);
+                shadow
+            })
+            .transpose()?;
+        let used_world_terrain_shadow = terrain_shadow.is_some();
+        let local_surface_count = surfaces.len();
+        surfaces.extend(exterior_terrain_batches(
+            &self.exterior_terrain,
+            world_terrain_near_chunks.unwrap_or_default(),
+            |bounds| camera.aabb_visible(bounds),
+        ));
+        let overlap_end = surfaces.len();
+        surfaces.extend(
+            self.distant_terrain
+                .iter()
+                .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
+        );
+        let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
+        let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
+        let local_and_terrain_count = surfaces.len();
+        surfaces.extend(
+            self.neighborhood_lods
+                .iter()
+                .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
+        );
+        let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
+        let sea = self
+            .sea
+            .as_ref()
+            .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
+            .and_then(|sea| {
+                sea.surface
+                    .batch_if_visible(|bounds| camera.aabb_visible(bounds))
+            });
+        let sea_surface_drawn = sea.is_some();
+        surfaces.extend(sea);
+        let instances =
+            prepared.scene_instances_with_individual_draws(self.individual_object_draws);
+        let object_draw_calls = instances.draw_calls();
+        let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
             target,
-            camera,
+            (
+                camera,
+                self.probe_yaw,
+                exterior_probe.map(|probe| &probe.target),
+                terrain_shadow,
+            ),
             &SceneBatches {
                 surfaces: &surfaces,
-                objects: Some(prepared.scene_instances()),
+                objects: Some(instances),
             },
             options.light,
         )?;
+        let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
+            world_terrain_near_chunks,
+            world_terrain_mesh_draws,
+            distant_world_terrain_mesh_draws,
+            sea_surface_drawn,
+            neighborhood_lod_draws,
+            used_world_terrain_shadow,
+            world_terrain_shadow_casters,
             placed: frame.objects.len(),
             drawn: prepared.stats.instances,
+            authored_diffuse: frame
+                .groups
+                .iter()
+                .filter(|group| group.uses_placement_diffuse())
+                .map(|group| group.instances.len())
+                .sum(),
             batches: prepared.stats.batches,
+            object_draw_calls,
+            object_gpu_bytes: prepared.stats.resident_bytes,
+            cpu_cache_bytes: metrics.resident_bytes,
+            resource_loads: metrics.loads,
             over_budget: prepared.stats.omitted_by_budget,
-            pending_resources: self.assets.metrics().pending,
+            pending_resources: metrics.pending,
+            next_animation_frame: frame
+                .next_animation_frame()
+                .into_iter()
+                .chain(probe_redraw)
+                .chain(shadow_redraw)
+                .min(),
+            used_exterior_probe: captured_probe.is_some(),
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
+        if !has_reflection_probe {
+            status.issues.extend(
+                frame
+                    .omitted_reflections()
+                    .map(|id| format!("Object {id}: FlatMirror reflection probe is unavailable")),
+            );
+        }
         for (id, state) in frame.objects {
             match state {
                 ObjectStatus::Loading => status.loading += 1,
@@ -412,5 +2334,191 @@ impl OpenLot {
                 .map(|(key, error)| format!("Image {key}: {error}")),
         );
         Ok((status, timing))
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save and installed world"]
+    fn saved_aurora_ground_uses_the_base_world_mesh() -> Result<()> {
+        let save =
+            PathBuf::from(std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved NHD")?);
+        let base =
+            PathBuf::from(std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?)
+                .join("InstalledWorlds/Aurora Skies.world");
+        let imported = installed::read_lot_with_ground_context(
+            &save,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+            Some(&base),
+        )?;
+        let ground = imported
+            .catalog
+            .world_ground
+            .context("missing saved lot terrain")?;
+        assert_eq!(ground.world, base);
+        let [x, z] = ground.mask_origin;
+        let [w, d] = ground.mask_size;
+        let mut origins = Vec::new();
+        for tz in z / 256..=(z + d - 1) / 256 {
+            for tx in x / 256..=(x + w - 1) / 256 {
+                origins.push([tx * 256, tz * 256]);
+            }
+        }
+        let meshes = world_mesh::load(
+            &ground.world,
+            &ground,
+            imported.catalog.origin[1],
+            &origins,
+            WorldMeshLevels::Both,
+        )?;
+        assert_eq!(meshes.len(), origins.len());
+        assert!(meshes
+            .iter()
+            .all(|chunk| chunk.dense.is_some() && chunk.sparse.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_exterior_uses_its_own_mesh_and_atlas() -> Result<()> {
+        let path =
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let package = Package::open(Path::new(&path))?;
+        let key: Tgi = "00B2D882:00B0C507:AE66005049690AF0".parse()?;
+        let model = lot_context::selected_model(&package, key.instance)?;
+        let mut issues = Vec::new();
+        let plan = plan_lot_models(
+            &package,
+            vec![model],
+            TextureOptions {
+                bc: false,
+                max_dimension: 8192,
+            },
+            16 << 20,
+            true,
+            &mut issues,
+        )?;
+        let model = &plan.models[0];
+        let atlas = &plan.images[&key];
+        assert!(issues.is_empty());
+        assert_eq!(model.mesh.triangles.len(), 3010 * 3);
+        assert_eq!(atlas.size, [1024, 512]);
+        let ao: Tgi = "00B2D882:007E7555:AE66005049690AF0".parse()?;
+        assert!(model.ao.iter().all(|binding| *binding == Some(ao)));
+        assert_eq!(plan.images[&ao].size, [512, 256]);
+        assert!(model.albedo.iter().all(|&albedo| albedo == key));
+        assert_eq!(
+            atlas.data.len(),
+            (atlas.size[0] * atlas.size[1] * 4) as usize
+        );
+        println!(
+            "exterior vertices={} triangles={} parts={} atlas={}x{}",
+            model.mesh.vertices.len(),
+            model.mesh.triangles.len() / 3,
+            model.mesh.parts.len(),
+            atlas.size[0],
+            atlas.size[1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_world_context_matches_a_unique_explicit_package() {
+        let sources = [
+            PathBuf::from("unrelated/Studio.world"),
+            PathBuf::from("InstalledWorlds/Scenic Bay.WORLD"),
+            PathBuf::from("other/Scenic Bay.package"),
+        ];
+        let save = Path::new("Saves/scenic bay_0x1234aBcD.NHD");
+        let matching_base_world =
+            |save: &Path, paths: &[PathBuf]| select_base_world(save, paths, &[]).1;
+        assert_eq!(matching_base_world(save, &sources), Some(1));
+        assert_eq!(
+            select_base_world(save, &[], &sources),
+            (Some(sources[1].as_path()), None)
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x12345678.world"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567.nhd"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567z.nhd"), &sources),
+            None
+        );
+        let ambiguous = [
+            sources[1].clone(),
+            PathBuf::from("another/Scenic Bay.world"),
+        ];
+        assert_eq!(matching_base_world(save, &ambiguous), None);
+        assert_eq!(select_base_world(save, &ambiguous, &sources), (None, None));
+        assert_eq!(
+            select_base_world(save, &sources, &ambiguous),
+            (Some(sources[1].as_path()), Some(1))
+        );
+    }
+
+    #[test]
+    fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {
+        let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z);
+        camera.projection = LotProjection::Installed(Some(InstalledCameraProfile {
+            distances: [0.25, 0.75, 200., 3_000.],
+            exponent: 2.0,
+            zoom_close: 100.,
+            zoom_distant: 200.,
+            fog: None,
+        }));
+        camera.aim_at(Vec3::ZERO, Vec3::Z * 150.);
+        let view = camera.view([120, 80])?;
+        assert!(!view.sphere_visible([0., 0., 0.2], 0.));
+        assert!(view.sphere_visible([0., 0., 0.4], 0.));
+        assert!(view.sphere_visible([0., 0., 890.], 0.));
+        assert!(!view.sphere_visible([0., 0., 910.], 0.));
+        assert!(view.sphere_visible([4., 0., 10.], 0.));
+        assert!(!view.sphere_visible([4.3, 0., 10.], 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn focus_point_follows_short_camera_movement() -> Result<()> {
+        let eye = Vec3::new(2., 4., 8.);
+        let target = Vec3::new(2., 4., 20.);
+        let mut camera = LotCamera::facing(eye, target);
+        assert_eq!(camera.view([120, 80])?.target(), target.to_array());
+
+        camera.walk(0., 1., 0., 0.25);
+        camera.dolly(0.5);
+        let offset = Vec3::new(0., 0.25, 0.5);
+        assert_eq!(
+            camera.view([120, 80])?.target(),
+            (target + offset).to_array()
+        );
+
+        let coincident = LotCamera::facing(eye, eye).view([120, 80])?;
+        assert_eq!(coincident.target(), (eye + Vec3::Z).to_array());
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_selection_uses_rotated_world_target_and_world_eye_height() -> Result<()> {
+        let selection = WorldTerrainSelection {
+            settings: TerrainLod::default(),
+            origin: [1010., 1041.],
+            axes: [[0., -1.], [1., 0.]],
+            origin_y: 45.888_916,
+            origins: vec![[1024, 768], [1024, 1024]],
+            current: None,
+        };
+        let target = [17., 0., 14.];
+        let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
+        assert_eq!(selection.near_chunks(&camera(554.)?), 0b10);
+        assert_eq!(selection.near_chunks(&camera(575.)?), 0);
+        Ok(())
     }
 }

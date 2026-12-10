@@ -2,15 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oh_dbpf::Tgi;
 
-use super::{
-    finite_float, read_inline_model_preset, table, CompositorPreset, Error, KeyTable, Reader,
+use super::{finite_float, read_inline_preset, table, CompositorPreset, Error, KeyTable, Reader};
+use crate::{
+    character_materials::{read_step, EmbeddedRecipe, Recipe, Step},
+    speedtree, types,
 };
-use crate::types;
 
 mod animation;
 
-const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
-const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
@@ -127,7 +126,147 @@ pub struct Placement<'a> {
     pub record_bytes: &'a [u8],
 }
 
+impl Placement<'_> {
+    /// Resolves the compact diffuse recipe and the fabrics referenced by its draw steps.
+    /// The diffuse program is identified by the image pass that modulates the color atlas.
+    pub fn diffuse_recipe(
+        &self,
+        rules: &BTreeMap<u32, Step>,
+    ) -> Result<Option<(Tgi, Recipe)>, Error> {
+        let mut result = None;
+        for &(key, raw) in &self.texture_recipes {
+            if key.type_id != types::TXTC {
+                continue;
+            }
+            let mut recipe = compact_recipe(raw, rules)?;
+            if !recipe.steps.iter().any(is_diffuse_multiplier) {
+                continue;
+            }
+            if result.is_some() {
+                return Err(Error::Invalid("multiple object diffuse recipes"));
+            }
+            let mut seen = BTreeSet::new();
+            for step in &recipe.steps {
+                if step.id != Some(0x0342_10a5) {
+                    continue;
+                }
+                let fabric_key = step
+                    .references
+                    .iter()
+                    .find(|reference| reference.property == 0xdcff_6d7b)
+                    .and_then(|reference| reference.key)
+                    .filter(|key| key.type_id == types::TXTF)
+                    .ok_or(Error::Invalid("object diffuse fabric reference"))?;
+                if seen.insert(fabric_key) {
+                    let (_, bytes) = self
+                        .texture_recipes
+                        .iter()
+                        .find(|(key, _)| *key == fabric_key)
+                        .ok_or(Error::Invalid("missing inline object fabric"))?;
+                    recipe.embedded.push(EmbeddedRecipe {
+                        key: Some(fabric_key),
+                        recipe: compact_recipe(bytes, rules)?,
+                    });
+                }
+            }
+            result = Some((key, recipe));
+        }
+        Ok(result)
+    }
+}
+
+fn is_diffuse_multiplier(step: &Step) -> bool {
+    let blend = |property, value: u32| {
+        step.parameters.iter().any(|parameter| {
+            parameter.property == property
+                && parameter.encoding == 3
+                && parameter.value == value.to_le_bytes()
+        })
+    };
+    step.id == Some(0xa152_00b1)
+        && blend(0xe055_ee36, 8)
+        && blend(0x048f_7567, 2)
+        && step.references.iter().any(|reference| {
+            reference.property == 0xf6cc_8471
+                && reference.key.is_some_and(|key| key.type_id == types::DDS)
+        })
+}
+
+fn compact_recipe(raw: &[u8], rules: &BTreeMap<u32, Step>) -> Result<Recipe, Error> {
+    let mut header = Reader::new(raw, "compact object compositor");
+    let version = header.word()?;
+    if version != 8 {
+        return Err(Error::Version {
+            kind: "compact object compositor",
+            version,
+        });
+    }
+    let bytes = header.count()?;
+    let mut body = Reader::new(header.take(bytes)?, "compact object compositor body");
+    if body.array::<1>()? != [0] || header.remaining() != [0] {
+        return Err(Error::Invalid("compact object compositor key tables"));
+    }
+    let pattern_size = body.word()?;
+    let part_type = body.word()?;
+    body.skip(1)?;
+    let count = body.count()?;
+    if body.array::<1>()? != [1] || count.checked_mul(4) != Some(body.remaining().len()) {
+        return Err(Error::Invalid("compact object compositor rule list"));
+    }
+    let steps = (0..count)
+        .map(|_| {
+            rules
+                .get(&body.word()?)
+                .cloned()
+                .ok_or(Error::Invalid("missing object compositor rule"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Recipe {
+        version,
+        pattern_size,
+        part_type,
+        steps,
+        embedded: Vec::new(),
+    })
+}
+
 impl<'a> Placements<'a> {
+    /// Resolves rule references in the model component metadata to the object key table.
+    pub fn parse_texture_rules(&self, keys: &KeyTable<'_>) -> Result<BTreeMap<u32, Step>, Error> {
+        let mut rules = BTreeMap::new();
+        if self.model_metadata.is_empty() {
+            return Ok(rules);
+        }
+        let mut reader = Reader::new(self.model_metadata, "object compositor dictionary");
+        if reader.word()? != 2 || reader.count()? != reader.remaining().len() {
+            return Err(Error::Invalid("object compositor dictionary section"));
+        }
+        let count = reader.count()?;
+        if count > reader.remaining().len() / 8 {
+            return Err(Error::Invalid("object compositor dictionary count"));
+        }
+        for _ in 0..count {
+            let id = reader.word()?;
+            let step = read_step(&mut reader, |reader| {
+                let index = u16::from_le_bytes(reader.array()?);
+                Ok(keys
+                    .keys
+                    .get(&index)
+                    .copied()
+                    .filter(|key| key.type_id != 0))
+            })?;
+            if rules.insert(id, step).is_some() {
+                return Err(Error::Invalid("duplicate object compositor rule"));
+            }
+        }
+        if !reader.remaining().is_empty() {
+            return Err(Error::Invalid(
+                "object compositor dictionary trailing bytes",
+            ));
+        }
+        Ok(rules)
+    }
+
     /// Reads the records in order. Component boundaries depend on the version
     /// table and the types of keys referenced by the model component.
     pub fn read_records(
@@ -360,7 +499,7 @@ fn read_plant_group(
         .keys
         .get(&ordinal)
         .copied()
-        .filter(|key| key.type_id == SPEEDTREE_DEFINITION && key.instance != 0)
+        .filter(|key| key.type_id == speedtree::SPT && key.instance != 0)
     else {
         return Ok(None);
     };
@@ -490,7 +629,7 @@ fn read_model<'a>(
         if let Some(&key) = keys
             .keys
             .get(&index)
-            .filter(|key| matches!(key.type_id, types::TXTC | COMPOSITOR_FABRIC))
+            .filter(|key| matches!(key.type_id, types::TXTC | types::TXTF))
         {
             let start = reader.remaining();
             let layout = reader.word()?;
@@ -509,7 +648,7 @@ fn read_model<'a>(
     }
     let preset = u16::from_le_bytes(reader.array()?);
     let model_preset = (key_type(preset) != 0)
-        .then(|| read_inline_model_preset(reader, preset))
+        .then(|| read_inline_preset(reader, preset, None))
         .transpose()?;
     reader.skip(if version == 14 { 36 } else { 37 })?;
     Ok(model_preset)
@@ -519,6 +658,138 @@ fn read_model<'a>(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    #[test]
+    fn skips_saved_steering_with_or_without_a_pose() {
+        for (flag, length) in [(0, 25), (1, 53)] {
+            let mut data = vec![0; length + 1];
+            data[12] = flag;
+            data[length] = 0xa7;
+            let mut reader = Reader::new(&data, "saved steering");
+            skip_component(&mut reader, 0x61bd_317c, 6).unwrap();
+            assert_eq!(reader.remaining(), [0xa7]);
+            let mut truncated = Reader::new(&data[..length - 1], "saved steering");
+            assert!(skip_component(&mut truncated, 0x61bd_317c, 6).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_saved_model_preset_ends_at_the_material_length() {
+        let mut data: Vec<_> = [2u32, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        data.extend([1, 3, 0, 0xa7]);
+        let mut model = Reader::new(&data, "saved model preset");
+        let preset = read_inline_preset(&mut model, 7, None).unwrap();
+        assert!(preset.references.is_empty());
+        assert_eq!(model.remaining(), [1, 3, 0, 0xa7]);
+
+        let mut surface = Reader::new(&data, "surface preset");
+        let preset = read_inline_preset(&mut surface, 7, Some(2)).unwrap();
+        assert_eq!(preset.references, [3]);
+        assert_eq!(surface.remaining(), [0xa7]);
+    }
+
+    fn inline(rules: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&(15 + rules.len() as u32 * 4).to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(rules.len() as u32).to_le_bytes());
+        bytes.push(1);
+        for rule in rules {
+            bytes.extend_from_slice(&rule.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn resolves_compact_diffuse_and_its_own_fabric_from_the_rule_dictionary() {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let image = key(types::DDS, 5);
+        let fabric = key(types::TXTF, 6);
+        let diffuse = key(types::TXTC, 7);
+        let specular = key(types::TXTC, 8);
+        let keys = KeyTable {
+            keys: BTreeMap::from([(3, image), (4, fabric)]),
+            tail: &[],
+        };
+        let mut entries = Vec::new();
+        let word = |entries: &mut Vec<u8>, id: u32| entries.extend_from_slice(&id.to_le_bytes());
+        let record = |entries: &mut Vec<u8>, id, encoding, bytes: &[u8]| {
+            word(entries, id);
+            entries.extend_from_slice(&[0, encoding]);
+            entries.extend_from_slice(bytes);
+        };
+        word(&mut entries, 1);
+        record(&mut entries, 0x6877_20a6, 7, &0xa152_00b1u32.to_le_bytes());
+        record(&mut entries, 0xe055_ee36, 3, &8u32.to_le_bytes());
+        record(&mut entries, 0x048f_7567, 3, &2u32.to_le_bytes());
+        record(&mut entries, 0xf6cc_8471, 12, &3u16.to_le_bytes());
+        word(&mut entries, 0);
+        word(&mut entries, 2);
+        record(&mut entries, 0x6877_20a6, 7, &0x0342_10a5u32.to_le_bytes());
+        record(&mut entries, 0xdcff_6d7b, 12, &4u16.to_le_bytes());
+        word(&mut entries, 0);
+        word(&mut entries, 3);
+        record(&mut entries, 0x6877_20a6, 7, &0x9cd1_269du32.to_le_bytes());
+        word(&mut entries, 0);
+        let mut metadata = Vec::new();
+        word(&mut metadata, 2);
+        word(&mut metadata, 4 + entries.len() as u32);
+        word(&mut metadata, 3);
+        metadata.extend(entries);
+        let placements = Placements {
+            origin: [0.; 3],
+            heading: 0.,
+            record_count: 0,
+            component_versions: BTreeMap::new(),
+            records: &[],
+            model_metadata: &metadata,
+        };
+        let rules = placements.parse_texture_rules(&keys).unwrap();
+        let first = inline(&[2, 1]);
+        let second = inline(&[2]);
+        let nested = inline(&[3]);
+        let mut placement = Placement {
+            prefix: PlacementPrefix {
+                id: 1,
+                components: Vec::new(),
+                catalog_ref: 0,
+                preset_ref: 0,
+                visual_ref: 0,
+            },
+            transform: None,
+            location: None,
+            physics_visible_for_los: None,
+            lighting_dimmer: None,
+            lighting_ref: None,
+            script: None,
+            record_bytes: &[],
+            plants: None,
+            slots_ref: None,
+            texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
+            model_preset: None,
+        };
+        let (key, recipe) = placement.diffuse_recipe(&rules).unwrap().unwrap();
+        assert_eq!(key, diffuse);
+        assert_eq!(recipe.steps[1].references[0].key, Some(image));
+        assert_eq!(recipe.embedded[0].key, Some(fabric));
+        assert_eq!(recipe.embedded[0].recipe.steps[0].id, Some(0x9cd1_269d));
+        placement.texture_recipes.remove(1);
+        assert!(placement.diffuse_recipe(&rules).is_err());
+        for len in 0..first.len() {
+            assert!(compact_recipe(&first[..len], &rules).is_err());
+        }
+    }
 
     const STEERING_COMPONENT: u32 = 0x61bd_317c;
 
@@ -764,6 +1035,11 @@ mod tests {
             Err(Error::Truncated(_))
         ));
 
+        let mut strict = Reader::new(&data[end + 2..], "test compositor preset");
+        assert!(matches!(
+            read_inline_preset(&mut strict, 3, Some(2)),
+            Err(Error::Invalid("compositor preset version"))
+        ));
         data.extend_from_slice(&[0; 37]);
         let model_component = 0x2954_e734;
         let mut records = 3u64.to_le_bytes().to_vec();
@@ -827,7 +1103,7 @@ mod tests {
     #[test]
     fn reads_cluster_transforms_and_retains_the_common_object_transform() {
         let plant = Tgi {
-            type_id: SPEEDTREE_DEFINITION,
+            type_id: speedtree::SPT,
             group: 7,
             instance: 5,
         };

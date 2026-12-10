@@ -1,23 +1,32 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
 use super::{
-    view::{CameraView, Instance, FOV_Y},
-    PixelLayout, PreparedMesh, PreparedTexture, Vertex,
+    view::{BillboardInstance, CameraView, Instance, InstanceTransform, FOV_Y},
+    PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
 mod scene;
+mod sea;
 mod skinning;
+mod terrain_paint;
+mod world_terrain;
 pub use scene::{
-    PendingSceneTiming, SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneTimes,
-    StaticBatch,
+    PendingSceneTiming, PreparedTerrainShadow, SceneBatches, SceneInstances, SceneLight,
+    SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
+pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
+pub use terrain_paint::TerrainPaintLayer;
+pub use world_terrain::{
+    GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+    WorldTerrainNormalMaps, WorldTerrainPaint,
+};
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
@@ -25,6 +34,9 @@ const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
     vertex_attr_array![3 => Float32x4, 4 => Float32x2];
+const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
+    vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
+const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
 
 /// Orbit controls around a model's bounds.
 #[derive(Debug)]
@@ -80,16 +92,176 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
+    vertex_count: usize,
     triangles: Buffer,
     lines: Buffer,
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
+    bloom_parts: Vec<Option<BindGroup>>,
+    fullbright: Option<FullBrightMesh>,
     draws: Vec<std::ops::Range<u32>>,
+    mirrors: Option<MirrorParts>,
+    terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
+    sea_surface: Option<sea::SeaSurface>,
+    is_terrain: bool,
+    is_baked_lot: bool,
+    baked_lot_parts: Vec<Option<BindGroup>>,
     center: Vec3,
     radius: f32,
 }
 
+struct FullBrightMesh {
+    colors: Buffer,
+    parts: Vec<Option<BindGroup>>,
+}
+
+/// Parameters of a verified authored FullBright part.
+#[derive(Clone, Copy, Debug)]
+pub struct FullBrightPart {
+    /// Multiplier applied to each normalized vertex color component.
+    pub tint_scale: [f32; 3],
+    /// Authored emission weight used by the bloom pass.
+    pub bloom_factor: f32,
+    /// Enables the authored alpha test with a literal threshold when present.
+    pub alpha_threshold: Option<f32>,
+}
+
+struct MirrorParts {
+    ordinals: Vec<usize>,
+    cube: Option<Arc<GpuCube>>,
+    mode: MirrorMode,
+}
+
+/// Color variants of the original FlatMirror material.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MirrorMode {
+    /// Preserve the reflection probe's RGB color.
+    #[default]
+    Sharp,
+    /// Convert the reflection probe's color to grayscale.
+    Exterior,
+}
+
 impl GpuMesh {
+    fn has_solid_part(&self, part: usize) -> bool {
+        (!self.is_baked_lot || self.part_images[part].is_some())
+            && self
+                .mirrors
+                .as_ref()
+                .is_none_or(|mirrors| mirrors.ordinals.binary_search(&part).is_err())
+    }
+
+    /// Marks a ground surface so its baked color can receive terrain fog.
+    pub fn mark_as_terrain(&mut self) {
+        self.is_terrain = true;
+    }
+
+    /// Marks installed distance-lot geometry for the baked atlas color pass.
+    /// Only parts with a bound source atlas are drawn. These meshes do not cast shadows.
+    pub fn mark_as_baked_lot(&mut self) {
+        self.is_baked_lot = true;
+    }
+
+    fn casts_scene_shadows(&self) -> bool {
+        self.casts_terrain_shadows()
+            && !self
+                .terrain_paint
+                .as_ref()
+                .is_some_and(|paint| paint.world_context)
+    }
+
+    fn casts_terrain_shadows(&self) -> bool {
+        !self.is_baked_lot && self.sea_surface.is_none()
+    }
+
+    /// Shares the source ground's world textures and chunk LOD state without its local paint.
+    /// The receiving mesh uses the source mesh's lot-local coordinate frame.
+    /// Returns false if the source has no live world terrain.
+    pub fn inherit_world_terrain(&mut self, source: &GpuMesh) -> bool {
+        let Some(paint) = source
+            .terrain_paint
+            .as_ref()
+            .and_then(terrain_paint::TerrainPaintGpu::world_only)
+        else {
+            return false;
+        };
+        self.terrain_paint = Some(paint);
+        self.mark_as_terrain();
+        true
+    }
+
+    /// Returns whether scene draws use a live terrain paint material on this mesh.
+    pub fn has_terrain_paint(&self) -> bool {
+        self.terrain_paint.is_some()
+    }
+
+    /// Returns the paint payload charged to this mesh, excluding inherited world terrain.
+    pub fn terrain_paint_bytes(&self) -> usize {
+        self.terrain_paint.as_ref().map_or(0, |paint| paint.bytes)
+    }
+
+    /// Returns whether scene draws also use the live world ground beneath local paint.
+    pub fn has_world_terrain_paint(&self) -> bool {
+        self.terrain_paint.as_ref().is_some_and(|paint| paint.world)
+    }
+
+    /// Returns whether authored distant-terrain lighting is resident for this mesh.
+    pub fn has_world_terrain_light_maps(&self) -> bool {
+        self.terrain_paint
+            .as_ref()
+            .is_some_and(|paint| paint.light_maps)
+    }
+
+    /// Returns whether this mesh stores authored normal maps for its distant terrain.
+    pub fn has_world_terrain_normal_maps(&self) -> bool {
+        self.terrain_paint
+            .as_ref()
+            .is_some_and(|paint| paint.normal_maps)
+    }
+
+    /// Selects which source chunks use their nearby color layers for subsequent draws.
+    ///
+    /// Bit order is the same as the nearby chunk list supplied to the upload.
+    pub fn set_world_terrain_near_chunks(&self, queue: &Queue, near_chunks: u8) {
+        if let Some(lod) = self
+            .terrain_paint
+            .as_ref()
+            .and_then(|paint| paint.lod.as_ref())
+        {
+            lod.set_near_chunks(queue, near_chunks);
+        }
+    }
+
+    /// Marks authored mirror parts using the Sharp color mode.
+    pub fn set_mirror_parts(&mut self, parts: &[usize], cube: Option<Arc<GpuCube>>) -> Result<()> {
+        self.set_mirror_parts_with_mode(parts, cube, MirrorMode::Sharp)
+    }
+
+    /// Marks authored mirror parts and attaches an optional shared reflection probe.
+    ///
+    /// The marked parts are omitted from solid color and shadow drawing when the probe
+    /// is unavailable. A probe adds color drawing only. Triangle ordinals stay intact.
+    pub fn set_mirror_parts_with_mode(
+        &mut self,
+        parts: &[usize],
+        cube: Option<Arc<GpuCube>>,
+        mode: MirrorMode,
+    ) -> Result<()> {
+        ensure!(
+            parts.iter().all(|&part| part < self.draws.len()),
+            "unknown mirror part"
+        );
+        let mut ordinals = parts.to_vec();
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        self.mirrors = (!ordinals.is_empty()).then_some(MirrorParts {
+            ordinals,
+            cube,
+            mode,
+        });
+        Ok(())
+    }
+
     /// Returns the world-space eye used to draw this mesh at the given viewport size.
     pub fn camera_eye(&self, camera: &OrbitCamera, [width, height]: [u32; 2]) -> [f32; 3] {
         camera
@@ -102,39 +274,107 @@ impl GpuMesh {
 /// Color bindings shared by the detail levels of a model.
 #[derive(Clone)]
 pub struct GpuMaterials {
-    bindings: Arc<[BindGroup]>,
+    bindings: Arc<[GpuImage]>,
     _composed: Arc<[Arc<ComposedMaterial>]>,
     _terrain: Option<Arc<ComposedTexture>>,
 }
 
 /// One uploaded color image that can be shared across models or detail levels.
-pub struct GpuImage(BindGroup);
+#[derive(Clone)]
+pub struct GpuImage {
+    binding: BindGroup,
+    view: TextureView,
+}
 
-/// Reusable vertex buffer for the instance transforms in one frame.
+/// One uploaded static reflection probe, shared across meshes and detail levels.
+pub struct GpuCube(BindGroup);
+
+/// Reusable instance transform buffer with optional billboard attributes.
 pub struct InstanceBuffer {
     buffer: Buffer,
+    billboards: Option<Buffer>,
     capacity: usize,
 }
 
 impl InstanceBuffer {
-    /// Allocates room for up to the given number of instances.
+    /// Allocates only instance transforms for the given capacity.
     pub fn new(device: &Device, capacity: usize) -> Result<Self> {
-        let size = (capacity.max(1) as u64)
-            .checked_mul(std::mem::size_of::<Instance>() as u64)
-            .filter(|&size| size <= device.limits().max_buffer_size)
-            .ok_or_else(|| anyhow::anyhow!("instance buffer exceeds the GPU limit"))?;
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("Lot instance transforms"),
+        let size = Self::allocation_bytes(capacity, false)?;
+        let buffer = Self::allocate(device, "Lot instance transforms", size)?;
+        Ok(Self {
+            buffer,
+            billboards: None,
+            capacity,
+        })
+    }
+
+    /// Allocates transforms and authored atlas frame selections for the given capacity.
+    pub fn new_with_billboards(device: &Device, capacity: usize) -> Result<Self> {
+        let mut buffer = Self::new(device, capacity)?;
+        buffer.enable_billboards(device)?;
+        Ok(buffer)
+    }
+
+    /// Returns the checked GPU buffer reservation for the specified capacity.
+    pub fn allocation_bytes(capacity: usize, billboards: bool) -> Result<u64> {
+        let count = u64::try_from(capacity.max(1))?;
+        let billboard_stride = if billboards {
+            std::mem::size_of::<BillboardInstance>()
+        } else {
+            0
+        };
+        let stride = std::mem::size_of::<InstanceTransform>() + billboard_stride;
+        count
+            .checked_mul(stride as u64)
+            .context("instance buffer size overflow")
+    }
+
+    /// Allocates billboard attributes on demand without replacing the transform buffer.
+    pub fn enable_billboards(&mut self, device: &Device) -> Result<()> {
+        if self.billboards.is_none() {
+            let size = Self::allocation_bytes(self.capacity, true)? - self.buffer.size();
+            self.billboards = Some(Self::allocate(
+                device,
+                "Lot instance billboard frames",
+                size,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn allocate(device: &Device, label: &str, size: u64) -> Result<Buffer> {
+        ensure!(
+            size <= device.limits().max_buffer_size,
+            "instance buffer exceeds the GPU limit"
+        );
+        Ok(device.create_buffer(&BufferDescriptor {
+            label: Some(label),
             size,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        Ok(Self { buffer, capacity })
+        }))
     }
 
-    /// Returns the number of bytes reserved by the buffer.
+    /// Returns whether this buffer includes inputs for atlas frame selection.
+    pub fn supports_billboards(&self) -> bool {
+        self.billboards.is_some()
+    }
+
+    /// Releases optional atlas data while retaining the transform stream.
+    pub fn disable_billboards(&mut self) {
+        self.billboards = None;
+    }
+
+    /// Returns the number of bytes reserved by both instance buffers.
     pub fn bytes(&self) -> u64 {
-        self.buffer.size()
+        self.buffer.size() + self.billboards.as_ref().map_or(0, Buffer::size)
+    }
+
+    fn bind_billboards(&self, pass: &mut RenderPass<'_>, pipeline: &RenderPipeline) {
+        if let Some(buffer) = &self.billboards {
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(2, buffer.slice(..));
+        }
     }
 
     fn write(
@@ -154,17 +394,60 @@ impl InstanceBuffer {
                     && batch.instances.end as usize <= transforms.len()),
             "invalid instance batch range"
         );
-        if !transforms.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(transforms));
+        write_instance_stream(queue, &self.buffer, transforms, |instance| {
+            &instance.transform
+        })?;
+        if let Some(buffer) = &self.billboards {
+            write_instance_stream(queue, buffer, transforms, |instance| &instance.billboard)?;
         }
         Ok(())
     }
+}
+
+fn write_instance_stream<T: bytemuck::Pod>(
+    queue: &Queue,
+    buffer: &Buffer,
+    transforms: &[Instance],
+    field: impl Fn(&Instance) -> &T,
+) -> Result<()> {
+    let stride = std::mem::size_of::<T>();
+    let Some(size) = BufferSize::new(transforms.len() as u64 * stride as u64) else {
+        return Ok(());
+    };
+    let mut staging = queue
+        .write_buffer_with(buffer, 0, size)
+        .context("cannot stage instance data")?;
+    for (index, instance) in transforms.iter().enumerate() {
+        let start = index * stride;
+        staging
+            .slice(start..start + stride)
+            .copy_from_slice(bytemuck::bytes_of(field(instance)));
+    }
+    Ok(())
 }
 
 /// One mesh and a contiguous range of its transforms in the frame.
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
+}
+
+enum InstanceDraw {
+    Batched(Range<u32>),
+    Individual(Range<u32>),
+}
+
+impl InstanceDraw {
+    fn encode(&self, pass: &mut RenderPass<'_>, indices: &Range<u32>) {
+        match self {
+            Self::Batched(instances) => pass.draw_indexed(indices.clone(), 0, instances.clone()),
+            Self::Individual(instances) => {
+                for instance in instances.clone() {
+                    pass.draw_indexed(indices.clone(), 0, instance..instance + 1);
+                }
+            }
+        }
+    }
 }
 
 /// Color and depth attachments for the model viewport.
@@ -194,16 +477,37 @@ impl RenderTarget {
     }
 }
 
-/// Two wgpu draw pipelines that share geometry and texture bindings.
+/// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
     filled: RenderPipeline,
+    filled_billboards: RenderPipeline,
     wire: RenderPipeline,
+    mirrors: MirrorPipeline,
     matrix: Buffer,
     view: BindGroup,
+    view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
+    terrain_paint_layout: BindGroupLayout,
+    sea_layout: BindGroupLayout,
+    world_only_parameters: Buffer,
+    far_tile_parameters: Buffer,
     sampler: Sampler,
+    bloom_sampler: Sampler,
+    no_bloom: Buffer,
     neutral: BindGroup,
+    neutral_view: TextureView,
     identity: Buffer,
+}
+
+struct MirrorPipeline {
+    sharp: RenderPipeline,
+    exterior: RenderPipeline,
+    sharp_rgb: RenderPipeline,
+    exterior_rgb: RenderPipeline,
+    cube_layout: BindGroupLayout,
+    sampler: Sampler,
+    camera_buffer: Buffer,
+    camera: BindGroup,
 }
 
 enum Draw<'a> {
@@ -261,6 +565,32 @@ impl PreviewRenderer {
                     ty: BindingType::Sampler(SamplerBindingType::Filtering),
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(32),
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -269,19 +599,37 @@ impl PreviewRenderer {
             address_mode_v: AddressMode::Repeat,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let neutral = material(
+        let bloom_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Preview authored bloom sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let no_bloom = material_uniform(device, 0., [1.; 3], None);
+        let neutral_texture = upload(
             device,
             queue,
-            &material_layout,
-            &sampler,
             &PreparedTexture {
                 size: [1, 1],
                 row_pitch: 4,
                 layout: PixelLayout::Rgba8,
                 data: vec![185, 193, 204, 255],
             },
+            true,
+        );
+        let neutral_view = neutral_texture.create_view(&TextureViewDescriptor::default());
+        let neutral = material_binding(
+            device,
+            &material_layout,
+            (&sampler, &bloom_sampler),
+            (&neutral_view, &neutral_view),
+            &no_bloom,
         );
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
@@ -298,6 +646,17 @@ impl PreviewRenderer {
             &shader,
             PrimitiveTopology::TriangleList,
             "surface",
+            false,
+            ColorWrites::ALL,
+        );
+        let filled_billboards = pipeline(
+            device,
+            &layout,
+            &shader,
+            PrimitiveTopology::TriangleList,
+            "surface",
+            true,
+            ColorWrites::ALL,
         );
         let wire = pipeline(
             device,
@@ -305,22 +664,53 @@ impl PreviewRenderer {
             &shader,
             PrimitiveTopology::LineList,
             "wire",
+            false,
+            ColorWrites::ALL,
         );
         let identity = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Preview identity transform"),
-            contents: bytemuck::bytes_of(&Instance::IDENTITY),
+            contents: bytemuck::bytes_of(&Instance::IDENTITY.transform),
             usage: BufferUsages::VERTEX,
         });
+        let mirrors = MirrorPipeline::new(device, &view_layout, &shader);
         Self {
             filled,
+            filled_billboards,
             wire,
+            mirrors,
             matrix,
             view,
+            view_layout,
             material_layout,
+            terrain_paint_layout: terrain_paint::layout(device),
+            sea_layout: sea::layout(device),
+            world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("World-only terrain paint parameters"),
+                contents: bytemuck::bytes_of(&[0.0f32; 4]),
+                usage: BufferUsages::UNIFORM,
+            }),
+            far_tile_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Direct far terrain tile mode"),
+                contents: bytemuck::bytes_of(&[0.0f32, 0., 0., 1.]),
+                usage: BufferUsages::UNIFORM,
+            }),
             sampler,
+            bloom_sampler,
+            no_bloom,
             neutral,
+            neutral_view,
             identity,
         }
+    }
+
+    /// Uploads every authored face and mip of a static RGB reflection probe.
+    pub fn upload_cube(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        cube: &PreparedCube,
+    ) -> Result<Arc<GpuCube>> {
+        self.mirrors.upload(device, queue, cube)
     }
 
     /// Uploads the images shared by all LODs.
@@ -333,7 +723,7 @@ impl PreviewRenderer {
         GpuMaterials {
             bindings: images
                 .iter()
-                .map(|image| material(device, queue, &self.material_layout, &self.sampler, image))
+                .map(|image| self.upload_image(device, queue, image))
                 .collect(),
             _composed: Arc::from([]),
             _terrain: None,
@@ -342,19 +732,23 @@ impl PreviewRenderer {
 
     /// Uploads one sRGB image through the common BC or RGBA path.
     pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
-        GpuImage(material(
-            device,
-            queue,
-            &self.material_layout,
-            &self.sampler,
-            data,
-        ))
+        self.bind_material_texture(device, &upload(device, queue, data, true))
+    }
+
+    /// Uploads a baked-lot atlas for sampling its stored color values directly.
+    pub fn upload_baked_lot_image(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        data: &PreparedTexture,
+    ) -> GpuImage {
+        self.bind_material_texture(device, &upload(device, queue, data, false))
     }
 
     /// Creates indexed material slots from already uploaded color images.
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
         GpuMaterials {
-            bindings: images.into_iter().map(|image| image.0.clone()).collect(),
+            bindings: images.into_iter().cloned().collect(),
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -377,12 +771,7 @@ impl PreviewRenderer {
                 indices.insert(material.slot(), bindings.len()).is_none(),
                 "two composed maps target the same color slot"
             );
-            bindings.push(material_binding(
-                device,
-                &self.material_layout,
-                &self.sampler,
-                material.texture(),
-            ));
+            bindings.push(self.bind_material_texture(device, material.texture()));
             retained.push(material.clone());
         }
         let part_images = slots
@@ -402,15 +791,315 @@ impl PreviewRenderer {
     /// Binds the composed terrain color at index zero and retains its GPU allocation.
     pub fn bind_terrain_color(&self, device: &Device, color: ComposedTexture) -> GpuMaterials {
         GpuMaterials {
-            bindings: Arc::from([material_binding(
-                device,
-                &self.material_layout,
-                &self.sampler,
-                color.texture(),
-            )]),
+            bindings: Arc::from([self.bind_material_texture(device, color.texture())]),
             _composed: Arc::from([]),
             _terrain: Some(Arc::new(color)),
         }
+    }
+
+    fn bind_material_texture(&self, device: &Device, texture: &Texture) -> GpuImage {
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let binding = material_binding(
+            device,
+            &self.material_layout,
+            (&self.sampler, &self.bloom_sampler),
+            (&view, &self.neutral_view),
+            &self.no_bloom,
+        );
+        GpuImage { binding, view }
+    }
+
+    /// Attaches installed AO images by baked-lot draw ordinal, reusing the uploaded albedo.
+    /// An absent AO image leaves the part unoccluded.
+    pub fn set_baked_lot_ao(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        images: &[Option<&GpuImage>],
+    ) -> Result<()> {
+        ensure!(
+            mesh.is_baked_lot && images.len() == mesh.draws.len(),
+            "baked-lot AO images do not match a marked mesh"
+        );
+        mesh.baked_lot_parts = images
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&ao, &albedo)| {
+                let (ao, albedo) = ao.zip(albedo)?;
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[albedo].view, &ao.view),
+                    &self.no_bloom,
+                ))
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Assigns authored bloom factors by mesh draw ordinal for the main bloom-enabled scene.
+    /// Parts with no diffuse image keep the default zero contribution.
+    pub fn set_mesh_bloom_factors(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        factors: &[Option<f32>],
+    ) -> Result<()> {
+        ensure!(
+            factors.len() == mesh.draws.len()
+                && factors
+                    .iter()
+                    .flatten()
+                    .all(|factor| factor.is_finite() && *factor >= 0.),
+            "invalid mesh bloom factors"
+        );
+        mesh.bloom_parts = factors
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&factor, &image)| {
+                let (factor, image) = factor.filter(|&factor| factor > 0.).zip(image)?;
+                let params = material_uniform(device, factor, [1.; 3], None);
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[image].view, &self.neutral_view),
+                    &params,
+                ))
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Attaches unlit FullBright materials to the selected draw ordinals.
+    /// An empty color slice gives every vertex a white tint.
+    pub fn set_mesh_fullbright(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        colors: &[[f32; 3]],
+        parts: &[Option<FullBrightPart>],
+    ) -> Result<()> {
+        ensure!(
+            (colors.is_empty() || colors.len() == mesh.vertex_count)
+                && colors
+                    .iter()
+                    .flatten()
+                    .all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid mesh vertex colors"
+        );
+        ensure!(
+            parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.tint_scale
+                        .into_iter()
+                        .chain([part.bloom_factor])
+                        .all(|value| value.is_finite() && value >= 0.)
+                        && part.alpha_threshold.is_none_or(f32::is_finite)
+                }),
+            "invalid mesh FullBright parameters"
+        );
+        if !parts
+            .iter()
+            .zip(&mesh.part_images)
+            .any(|(part, image)| part.is_some() && image.is_some())
+        {
+            mesh.fullbright = None;
+            return Ok(());
+        }
+        ensure!(
+            mesh.vertex_count as u64 <= device.limits().max_buffer_size / 12,
+            "mesh vertex colors exceed the GPU buffer limit"
+        );
+        let white = colors.is_empty().then(|| vec![[1.; 3]; mesh.vertex_count]);
+        let colors = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Preview FullBright vertex colors"),
+            contents: bytemuck::cast_slice(white.as_deref().unwrap_or(colors)),
+            usage: BufferUsages::VERTEX,
+        });
+        let parts = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let params = material_uniform(
+                    device,
+                    part.bloom_factor,
+                    part.tint_scale,
+                    part.alpha_threshold,
+                );
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[image].view, &self.neutral_view),
+                    &params,
+                ))
+            })
+            .collect();
+        mesh.fullbright = Some(FullBrightMesh { colors, parts });
+        Ok(())
+    }
+
+    /// Uploads shared distant world tile arrays and validates their complete GPU payload budget.
+    pub fn upload_world_far_atlas(
+        &self,
+        gpu: (&Device, &Queue),
+        source: &WorldFarTerrainSource<'_>,
+        budget: usize,
+    ) -> Result<GpuFarTerrainAtlas> {
+        world_terrain::upload_far_atlas(gpu, source, budget)
+    }
+
+    /// Binds one authored chunk from the distant atlas to a mesh with chunk-local UVs.
+    /// The mesh participates in color and probe depth without becoming a shadow caster.
+    pub fn bind_world_far_tile(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        atlas: &GpuFarTerrainAtlas,
+        origin: [u32; 2],
+    ) -> Result<()> {
+        mesh.terrain_paint = Some(terrain_paint::bind_far_tile(
+            device,
+            &self.terrain_paint_layout,
+            &self.far_tile_parameters,
+            atlas,
+            origin,
+        )?);
+        mesh.mark_as_terrain();
+        Ok(())
+    }
+
+    /// Attaches installed reflective water to a static mesh with world XZ UVs and depth in normal X.
+    /// Water uses the main translucent pass and is excluded from shadow and probe captures.
+    pub fn set_sea_surface(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        source: &SeaMaterialSource<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget)?);
+        Ok(())
+    }
+
+    /// Attaches installed paint mip chains and masks to a static terrain mesh.
+    ///
+    /// Scene color and reflection-probe draws composite the paint over the existing
+    /// base material. The shadow pass continues to use the base material alone.
+    pub fn set_terrain_paint(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        budget: usize,
+    ) -> Result<()> {
+        let paint = terrain_paint::upload(
+            gpu,
+            &self.terrain_paint_layout,
+            &self.world_only_parameters,
+            layers,
+            mask_size,
+            (None, None, None, None),
+            budget,
+        )?;
+        mesh.terrain_paint = Some(paint);
+        Ok(())
+    }
+
+    /// Attaches source world ground mips and their signed masks beneath any local paint.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_paint(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        world: &WorldTerrainPaint<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        self.set_world_terrain_sources(gpu, mesh, layers, mask_size, (world, None, None), budget)
+    }
+
+    /// Attaches the nearby layer textures and distant composites for the same world chunks.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_lod_paint(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (near, far): (&WorldTerrainPaint<'_>, &WorldTerrainPaint<'_>),
+        budget: usize,
+    ) -> Result<()> {
+        self.set_world_terrain_sources(
+            gpu,
+            mesh,
+            layers,
+            mask_size,
+            (near, Some(far), None),
+            budget,
+        )
+    }
+
+    /// Attaches world terrain sources and optional authored distant light maps.
+    ///
+    /// The maps affect the scene's distant world color with dynamic shadows disabled.
+    pub fn set_world_terrain_sources(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (primary, far, lights): (
+            &WorldTerrainPaint<'_>,
+            Option<&WorldTerrainPaint<'_>>,
+            Option<&WorldTerrainLightMaps<'_>>,
+        ),
+        budget: usize,
+    ) -> Result<()> {
+        self.set_world_terrain_paint_with_maps(
+            gpu,
+            mesh,
+            layers,
+            mask_size,
+            (primary, far, lights, None),
+            budget,
+        )
+    }
+
+    /// Attaches world ground paint and optional authored distant light and normal maps.
+    ///
+    /// A failed upload leaves the previous terrain material in place.
+    pub fn set_world_terrain_paint_with_maps(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        (primary, far, lights, normals): (
+            &WorldTerrainPaint<'_>,
+            Option<&WorldTerrainPaint<'_>>,
+            Option<&WorldTerrainLightMaps<'_>>,
+            Option<&WorldTerrainNormalMaps<'_>>,
+        ),
+        budget: usize,
+    ) -> Result<()> {
+        mesh.terrain_paint = Some(terrain_paint::upload(
+            gpu,
+            &self.terrain_paint_layout,
+            &self.world_only_parameters,
+            layers,
+            mask_size,
+            (Some(primary), far, lights, normals),
+            budget,
+        )?);
+        Ok(())
     }
 
     /// Uploads one LOD and associates its draw ranges with existing images.
@@ -468,11 +1157,20 @@ impl PreviewRenderer {
         )?;
         Ok(GpuMesh {
             vertex,
+            vertex_count: mesh.vertices.len(),
             triangles,
             lines,
             materials: materials.clone(),
             part_images: part_images.to_vec(),
+            bloom_parts: Vec::new(),
+            fullbright: None,
             draws: mesh.parts.clone(),
+            mirrors: None,
+            terrain_paint: None,
+            sea_surface: None,
+            is_terrain: false,
+            is_baked_lot: false,
+            baked_lot_parts: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -546,7 +1244,7 @@ impl PreviewRenderer {
         view: &CameraView,
         draw: Draw<'_>,
     ) {
-        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&view.matrix));
+        self.write_camera(queue, view, 0.0);
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Preview commands"),
         });
@@ -592,13 +1290,46 @@ impl PreviewRenderer {
                 Draw::Solid(mesh, parts) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    self.draw_solid(&mut pass, mesh, parts, 0..1);
+                    self.draw_solid(
+                        &mut pass,
+                        mesh,
+                        parts,
+                        InstanceDraw::Batched(0..1),
+                        false,
+                        None,
+                    );
+                    self.draw_mirrors(
+                        &mut pass,
+                        mesh,
+                        parts,
+                        InstanceDraw::Batched(0..1),
+                        None,
+                        false,
+                    );
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
                     pass.set_pipeline(&self.filled);
+                    buffer.bind_billboards(&mut pass, &self.filled_billboards);
                     for batch in batches {
-                        self.draw_solid(&mut pass, batch.mesh, None, batch.instances.clone());
+                        self.draw_solid(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            InstanceDraw::Batched(batch.instances.clone()),
+                            false,
+                            None,
+                        );
+                    }
+                    for batch in batches {
+                        self.draw_mirrors(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            InstanceDraw::Batched(batch.instances.clone()),
+                            None,
+                            false,
+                        );
                     }
                 }
             }
@@ -606,21 +1337,92 @@ impl PreviewRenderer {
         queue.submit([encoder.finish()]);
     }
 
+    fn write_camera(&self, queue: &Queue, view: &CameraView, probe_yaw: f32) {
+        queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&view.matrix));
+        let [x, y, z] = view.eye();
+        queue.write_buffer(
+            &self.mirrors.camera_buffer,
+            0,
+            bytemuck::bytes_of(&[x, y, z, probe_yaw]),
+        );
+    }
+
+    fn draw_mirrors(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        parts: Option<&[usize]>,
+        instances: InstanceDraw,
+        probe: Option<&GpuCube>,
+        preserve_alpha: bool,
+    ) {
+        if mesh.sea_surface.is_some() {
+            return;
+        }
+        let Some(mirrors) = &mesh.mirrors else {
+            return;
+        };
+        let Some(cube) = probe.or(mirrors.cube.as_deref()) else {
+            return;
+        };
+        pass.set_pipeline(match (mirrors.mode, preserve_alpha) {
+            (MirrorMode::Sharp, false) => &self.mirrors.sharp,
+            (MirrorMode::Exterior, false) => &self.mirrors.exterior,
+            (MirrorMode::Sharp, true) => &self.mirrors.sharp_rgb,
+            (MirrorMode::Exterior, true) => &self.mirrors.exterior_rgb,
+        });
+        pass.set_bind_group(0, &self.view, &[]);
+        pass.set_bind_group(1, &cube.0, &[]);
+        pass.set_bind_group(2, &self.mirrors.camera, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for &part in &mirrors.ordinals {
+            if parts.is_none_or(|parts| parts.contains(&part)) {
+                instances.encode(pass, &mesh.draws[part]);
+            }
+        }
+    }
+
     fn draw_solid(
         &self,
         pass: &mut RenderPass<'_>,
         mesh: &GpuMesh,
         parts: Option<&[usize]>,
-        instances: std::ops::Range<u32>,
+        instances: InstanceDraw,
+        use_bloom: bool,
+        fullbright_pipelines: Option<(&RenderPipeline, &RenderPipeline)>,
     ) {
+        if mesh.sea_surface.is_some() {
+            return;
+        }
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);
         let draw_part = |part: usize| {
-            let binding = mesh.part_images[part]
-                .map(|index| &mesh.materials.bindings[index])
-                .unwrap_or(&self.neutral);
+            if !mesh.has_solid_part(part) {
+                return;
+            }
+            if let Some(((material, (unlit, regular)), binding)) = fullbright
+                .and_then(|entry| entry.0.parts[part].as_ref().map(|binding| (entry, binding)))
+            {
+                pass.set_pipeline(unlit);
+                pass.set_vertex_buffer(3, material.colors.slice(..));
+                pass.set_bind_group(1, binding, &[]);
+                instances.encode(pass, &mesh.draws[part]);
+                pass.set_pipeline(regular);
+                return;
+            }
+            let binding = if mesh.is_baked_lot {
+                mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
+            } else if use_bloom {
+                mesh.bloom_parts.get(part).and_then(Option::as_ref)
+            } else {
+                None
+            }
+            .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
+            .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
-            pass.draw_indexed(mesh.draws[part].clone(), 0, instances.clone());
+            instances.encode(pass, &mesh.draws[part]);
         };
         if let Some(parts) = parts {
             parts.iter().copied().for_each(draw_part);
@@ -630,21 +1432,236 @@ impl PreviewRenderer {
     }
 }
 
+impl MirrorPipeline {
+    fn new(device: &Device, view_layout: &BindGroupLayout, shader: &ShaderModule) -> Self {
+        let cube_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview mirror cube layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Preview mirror sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let camera_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Preview mirror camera layout"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(16),
+                },
+                count: None,
+            }],
+        });
+        let camera_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("Preview mirror camera"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Preview mirror camera"),
+            layout: &camera_layout,
+            entries: &[BindGroupEntry {
+                binding: 3,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Preview mirror pipeline layout"),
+            bind_group_layouts: &[Some(view_layout), Some(&cube_layout), Some(&camera_layout)],
+            immediate_size: 0,
+        });
+        let mirror_pipeline = |fragment, write_mask| {
+            pipeline(
+                device,
+                &layout,
+                shader,
+                PrimitiveTopology::TriangleList,
+                fragment,
+                false,
+                write_mask,
+            )
+        };
+        let rgb = ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE;
+        Self {
+            sharp: mirror_pipeline("mirror_surface", ColorWrites::ALL),
+            exterior: mirror_pipeline("mirror_surface_exterior", ColorWrites::ALL),
+            sharp_rgb: mirror_pipeline("mirror_surface", rgb),
+            exterior_rgb: mirror_pipeline("mirror_surface_exterior", rgb),
+            cube_layout,
+            sampler,
+            camera_buffer,
+            camera,
+        }
+    }
+
+    fn upload(&self, device: &Device, queue: &Queue, cube: &PreparedCube) -> Result<Arc<GpuCube>> {
+        let texture = upload_cube_texture(device, queue, cube)?;
+        Ok(Arc::new(self.bind_cube(device, &texture)))
+    }
+
+    fn bind_cube(&self, device: &Device, texture: &Texture) -> GpuCube {
+        let view = cube_texture_view(texture);
+        let binding = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Static reflection probe"),
+            layout: &self.cube_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        GpuCube(binding)
+    }
+}
+
+pub(super) fn cube_texture_view(texture: &Texture) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+pub(super) fn upload_cube_texture(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+) -> Result<Texture> {
+    upload_cube_texture_in_format(device, queue, cube, TextureFormat::Rgba8Unorm)
+}
+
+pub(super) fn upload_srgb_cube_texture(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+) -> Result<Texture> {
+    upload_cube_texture_in_format(device, queue, cube, TextureFormat::Rgba8UnormSrgb)
+}
+
+fn upload_cube_texture_in_format(
+    device: &Device,
+    queue: &Queue,
+    cube: &PreparedCube,
+    format: TextureFormat,
+) -> Result<Texture> {
+    let mip_count = cube.faces[0].len();
+    let size = cube.faces[0].first().map_or(0, |mip| mip.size[0]);
+    let limits = device.limits();
+    ensure!(
+        size > 0
+            && size <= limits.max_texture_dimension_2d
+            && limits.max_texture_array_layers >= 6
+            && mip_count <= (u32::BITS - size.leading_zeros()) as usize,
+        "invalid lighting probe dimensions or mip count"
+    );
+    for face in &cube.faces {
+        ensure!(
+            face.len() == mip_count,
+            "inconsistent lighting probe mip counts"
+        );
+        for (index, mip) in face.iter().enumerate() {
+            let side = (size >> index).max(1);
+            let packed_size = u64::from(side) * u64::from(side) * 4;
+            ensure!(
+                mip.layout == PixelLayout::Rgba8
+                    && mip.size == [side; 2]
+                    && u64::from(mip.row_pitch) == u64::from(side) * 4
+                    && mip.data.len() as u64 == packed_size,
+                "invalid lighting probe mip payload"
+            );
+        }
+    }
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("Static lighting probe"),
+        size: Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: mip_count as u32,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    for (face, levels) in cube.faces.iter().enumerate() {
+        for (level, mip) in levels.iter().enumerate() {
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: face as u32,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                &mip.data,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.row_pitch),
+                    rows_per_image: None,
+                },
+                Extent3d {
+                    width: mip.size[0],
+                    height: mip.size[1],
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    Ok(texture)
+}
+
 fn pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,
     topology: PrimitiveTopology,
     fragment: &str,
+    billboards: bool,
+    write_mask: ColorWrites,
 ) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some("vertex"),
+            entry_point: Some(vertex_entry(billboards)),
             compilation_options: Default::default(),
-            buffers: &vertex_layouts(),
+            buffers: &vertex_layouts(billboards),
         },
         primitive: PrimitiveState {
             topology,
@@ -662,14 +1679,25 @@ fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(COLOR.into())],
+            targets: &[Some(ColorTargetState {
+                write_mask,
+                ..COLOR.into()
+            })],
         }),
         multiview_mask: None,
         cache: None,
     })
 }
 
-fn vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 2] {
+fn vertex_entry(billboards: bool) -> &'static str {
+    if billboards {
+        "billboard_vertex"
+    } else {
+        "vertex"
+    }
+}
+
+fn vertex_layouts(billboards: bool) -> [Option<VertexBufferLayout<'static>>; 3] {
     [
         Some(VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -677,43 +1705,105 @@ fn vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 2] {
             attributes: &ATTRIBUTES,
         }),
         Some(VertexBufferLayout {
-            array_stride: std::mem::size_of::<Instance>() as u64,
+            array_stride: std::mem::size_of::<InstanceTransform>() as u64,
             step_mode: VertexStepMode::Instance,
             attributes: &INSTANCE_ATTRIBUTES,
+        }),
+        billboards.then_some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<BillboardInstance>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &BILLBOARD_ATTRIBUTES,
         }),
     ]
 }
 
-fn material(
+fn fullbright_vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 4] {
+    let [vertex, instances, _] = vertex_layouts(false);
+    [
+        vertex,
+        instances,
+        None,
+        Some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &FULLBRIGHT_ATTRIBUTES,
+        }),
+    ]
+}
+
+fn material_uniform(
     device: &Device,
-    queue: &Queue,
-    layout: &BindGroupLayout,
-    sampler: &Sampler,
-    data: &PreparedTexture,
-) -> BindGroup {
-    let texture = upload(device, queue, data, true);
-    material_binding(device, layout, sampler, &texture)
+    factor: f32,
+    [r, g, b]: [f32; 3],
+    alpha_threshold: Option<f32>,
+) -> Buffer {
+    device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Preview bloom material"),
+        contents: bytemuck::bytes_of(&[
+            [factor, r, g, b],
+            [
+                alpha_threshold.unwrap_or(0.),
+                f32::from(u8::from(alpha_threshold.is_some())),
+                0.,
+                0.,
+            ],
+        ]),
+        usage: BufferUsages::UNIFORM,
+    })
 }
 
 fn material_binding(
     device: &Device,
     layout: &BindGroupLayout,
-    sampler: &Sampler,
-    texture: &Texture,
+    (sampler, bloom_sampler): (&Sampler, &Sampler),
+    (view, ao_view): (&TextureView, &TextureView),
+    bloom: &Buffer,
 ) -> BindGroup {
-    let view = texture.create_view(&TextureViewDescriptor::default());
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("Preview diffuse material"),
         layout,
         entries: &[
             BindGroupEntry {
                 binding: 0,
-                resource: BindingResource::TextureView(&view),
+                resource: BindingResource::TextureView(view),
             },
             BindGroupEntry {
                 binding: 1,
                 resource: BindingResource::Sampler(sampler),
             },
+            BindGroupEntry {
+                binding: 4,
+                resource: bloom.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::Sampler(bloom_sampler),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(ao_view),
+            },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 960);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 2560);
+        let instance = Instance::new([1.0, 2.0, 3.0], 2.0, 0.4);
+        let framed =
+            instance.with_billboard_frames([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], 0.0, 0.6);
+        assert!(!instance.uses_billboard_frames());
+        assert!(framed.uses_billboard_frames());
+        assert_eq!(
+            bytemuck::bytes_of(&instance.transform),
+            bytemuck::bytes_of(&framed.transform),
+        );
+        Ok(())
+    }
 }

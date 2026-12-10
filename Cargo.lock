@@ -2484,6 +2484,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracy-client",
 ]
 
 [[package]]
@@ -2630,6 +2631,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracy-client",
  "walkdir",
 ]
 

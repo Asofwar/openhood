@@ -140,16 +140,43 @@ fn previews_extra_legacy_formats_observed_in_packages() {
 }
 
 #[test]
-fn borrows_cubemap_faces_in_storage_order() {
-    let payload: Vec<_> = (0..6).flat_map(|face| [face; 8]).collect();
-    let mut bytes = dxt(4, 4, 1, *b"DXT1", &payload);
+fn borrows_and_decodes_cubemap_faces_and_mips_in_storage_order() {
+    let faces = [
+        [(0xf800_u16, [255, 0, 0, 255]), (0x0800, [8, 0, 0, 255])],
+        [(0x07e0, [0, 255, 0, 255]), (0x0020, [0, 4, 0, 255])],
+        [(0x001f, [0, 0, 255, 255]), (0x0001, [0, 0, 8, 255])],
+        [(0xffe0, [255, 255, 0, 255]), (0x0820, [8, 4, 0, 255])],
+        [(0xf81f, [255, 0, 255, 255]), (0x0801, [8, 0, 8, 255])],
+        [(0x07ff, [0, 255, 255, 255]), (0x0021, [0, 4, 8, 255])],
+    ];
+    let payload: Vec<_> = faces
+        .iter()
+        .flatten()
+        .flat_map(|(color, _)| {
+            let [lo, hi] = color.to_le_bytes();
+            [lo, hi, 0, 0, 0, 0, 0, 0]
+        })
+        .collect();
+    let mut bytes = dxt(4, 4, 2, *b"DXT1", &payload);
     bytes[112..116].copy_from_slice(&0xfe00u32.to_le_bytes());
     let tex = texture::parse(&bytes).unwrap();
     assert_eq!(tex.face_count(), 6);
-    for face in 0..6 {
-        assert_eq!(tex.face_mips(face).unwrap()[0].data(), [face as u8; 8]);
+    for (face, pair) in faces.into_iter().enumerate() {
+        let levels = tex.face_mips(face).unwrap();
+        for (mip, (_, color)) in pair.into_iter().enumerate() {
+            let start = 128 + (face * 2 + mip) * 8;
+            assert_eq!(levels[mip].data().as_ptr(), bytes[start..].as_ptr());
+            let size = 4 >> mip;
+            assert_eq!(
+                tex.to_rgba8_face(face, mip).unwrap(),
+                color.repeat(size * size)
+            );
+        }
     }
     assert!(tex.face_mips(6).is_none());
+    assert!(matches!(tex.to_rgba8_face(6, 0), Err(Error::Face(6))));
+    assert!(matches!(tex.to_rgba8_face(5, 2), Err(Error::Mip(2))));
+    assert_eq!(tex.to_rgba8(1).unwrap(), [8, 0, 0, 255].repeat(4));
 }
 
 proptest! {

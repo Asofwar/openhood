@@ -63,6 +63,7 @@ fn cube_lod(id: u32, divisions: u32) -> Result<PreviewLod> {
         id,
         mesh: prepare_mesh(&mesh)?,
         materials: vec![Some(0)],
+        mirror_parts: Vec::new(),
     })
 }
 

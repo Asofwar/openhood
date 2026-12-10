@@ -1,16 +1,31 @@
 use oh_dbpf::Tgi;
 
-use super::{mesh::TextureBinding, reader::Reader, Error, Rcol, Target};
+use super::{
+    mesh::TextureBinding, reader::Reader, Error, Rcol, Target, DIFFUSE_MAP, FULL_BRIGHT_SHADER,
+};
 
 const UV_SCALES: u32 = 0x4205_20e9;
 const UV_SCALE: u32 = 0x159b_a53e;
 const UV_OFFSET: u32 = 0x5758_2869;
 const POS_SCALE: u32 = 0x4876_48e5;
 const POS_OFFSET: u32 = 0x790e_bf2c;
+const BLOOM_FACTOR: u32 = 0x4168_508b;
+const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
+const ALPHA_MASK_THRESHOLD: u32 = 0xe77a_2b60;
+
+#[derive(Default)]
+pub(super) struct Surface {
+    pub(super) shader: Option<u32>,
+    pub(super) bloom_factor: Option<f32>,
+    pub(super) diffuse: Option<Tgi>,
+    pub(super) vertex_color_scale: Option<[f32; 3]>,
+    pub(super) alpha_threshold: Option<f32>,
+}
 
 pub(super) struct Material {
     pub(super) materials: Vec<Tgi>,
     pub(super) textures: Vec<TextureBinding>,
+    pub(super) surface: Surface,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -23,6 +38,7 @@ impl Default for Material {
         Self {
             materials: Vec::new(),
             textures: Vec::new(),
+            surface: Surface::default(),
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -35,20 +51,25 @@ impl Default for Material {
 impl Material {
     pub(super) fn load(graph: &Rcol<'_>, primary: u32, transform: u32) -> Result<Self, Error> {
         let mut material = Self::default();
-        material.read_ref(graph, primary, true)?;
+        material.surface = material.read_ref(graph, primary, true)?;
         if transform != primary {
-            material.read_ref(graph, transform, false)?;
+            let _ = material.read_ref(graph, transform, false)?;
         }
         Ok(material)
     }
 
-    fn read_ref(&mut self, graph: &Rcol<'_>, reference: u32, allow_set: bool) -> Result<(), Error> {
+    fn read_ref(
+        &mut self,
+        graph: &Rcol<'_>,
+        reference: u32,
+        allow_set: bool,
+    ) -> Result<Surface, Error> {
         let Some(key) = graph.key(reference) else {
-            return Ok(());
+            return Ok(Surface::default());
         };
         self.materials.push(key);
         let Some(Target::Chunk(index)) = graph.resolve(reference) else {
-            return Ok(());
+            return Ok(Surface::default());
         };
         let data = graph.chunks[index].data;
         if allow_set && data.starts_with(b"MTST") {
@@ -59,29 +80,41 @@ impl Material {
             if count > set.remaining().len() / 8 {
                 return Err(Error::Truncated("MTST entries"));
             }
-            self.read_ref(graph, default, false)?;
+            let surface = self.read_ref(graph, default, false)?;
             let uv = self.packed_uv_scale;
             for _ in 0..count {
                 let reference = set.word()?;
                 set.skip(4)?;
                 if reference != default {
-                    self.read_ref(graph, reference, false)?;
+                    let _ = self.read_ref(graph, reference, false)?;
                 }
             }
             self.packed_uv_scale = uv;
+            Ok(surface)
         } else if data.starts_with(b"MATD") {
-            self.read_material(graph, data)?;
+            self.read_material(graph, data)
+        } else {
+            Ok(Surface::default())
         }
-        Ok(())
     }
 
-    fn read_material(&mut self, graph: &Rcol<'_>, data: &[u8]) -> Result<(), Error> {
+    pub(super) fn read_material(
+        &mut self,
+        graph: &Rcol<'_>,
+        data: &[u8],
+    ) -> Result<Surface, Error> {
         let mut header = Reader::tagged(data, b"MATD", "MATD")?;
         let version = header.word()?;
-        header.skip(12)?;
+        header.skip(4)?;
+        let shader = header.word()?;
+        header.skip(4)?;
         if version >= 0x103 {
             header.skip(8)?;
         }
+        let mut surface = Surface {
+            shader: (shader != 0).then_some(shader),
+            ..Surface::default()
+        };
         for parameter in parameters(header.remaining())? {
             let Parameter {
                 hash: parameter,
@@ -96,10 +129,35 @@ impl Material {
                     _ => None,
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
+                    if shader == FULL_BRIGHT_SHADER && parameter == DIFFUSE_MAP {
+                        surface.diffuse.get_or_insert(texture);
+                    }
                     self.textures.push(TextureBinding { parameter, texture });
                 }
             } else if kind == 1 {
                 match parameter {
+                    BLOOM_FACTOR if shader == FULL_BRIGHT_SHADER && words == 1 => {
+                        let factor = f32::from_le_bytes(value.array()?);
+                        if factor.is_finite() && factor >= 0.0 {
+                            surface.bloom_factor = Some(factor);
+                        }
+                    }
+                    VERTEX_COLOR_SCALE if shader == FULL_BRIGHT_SHADER && words == 3 => {
+                        let scale = [
+                            f32::from_le_bytes(value.array()?),
+                            f32::from_le_bytes(value.array()?),
+                            f32::from_le_bytes(value.array()?),
+                        ];
+                        if scale.iter().all(|channel| channel.is_finite()) {
+                            surface.vertex_color_scale = Some(scale);
+                        }
+                    }
+                    ALPHA_MASK_THRESHOLD if shader == FULL_BRIGHT_SHADER && words == 1 => {
+                        let threshold = f32::from_le_bytes(value.array()?);
+                        if threshold.is_finite() {
+                            surface.alpha_threshold = Some(threshold);
+                        }
+                    }
                     UV_SCALES if words >= 1 => {
                         let scale = f32::from_le_bytes(value.array()?);
                         if scale.is_finite() && scale != 0.0 {
@@ -114,7 +172,7 @@ impl Material {
                 }
             }
         }
-        Ok(())
+        Ok(surface)
     }
 }
 
@@ -168,4 +226,232 @@ fn read_components(reader: &mut Reader<'_>, components: &mut [f32]) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        rcol::{Chunk, FLAT_MIRROR_SHADER},
+        types,
+    };
+
+    const EMPTY_KEY: Tgi = Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+
+    fn matd(shader: u32, texture: Tgi, parameter: Option<(u32, u32, &[u32])>) -> Vec<u8> {
+        let mut bytes = b"MATD".to_vec();
+        for word in [0x100_u32, 0, shader, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"MTRL");
+        let count = 1 + u32::from(parameter.is_some());
+        let texture_offset = 16 + count * 16;
+        for word in [0_u32, 0, count, DIFFUSE_MAP, 4, 5, texture_offset] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        if let Some((hash, kind, values)) = parameter {
+            for word in [hash, kind, values.len() as u32, texture_offset + 20] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&texture.instance.to_le_bytes());
+        bytes.extend_from_slice(&texture.type_id.to_le_bytes());
+        bytes.extend_from_slice(&texture.group.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        if let Some((_, _, values)) = parameter {
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn default_shader_ignores_material_set_variants_and_vertex_transforms() {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let textures = [11, 12, 13].map(|id| key(types::DDS, id));
+        let mirror = matd(FLAT_MIRROR_SHADER, textures[0], None);
+        let opaque = matd(
+            2,
+            textures[1],
+            Some((BLOOM_FACTOR, 1, &[0.5_f32.to_bits()])),
+        );
+        let transform = matd(
+            FULL_BRIGHT_SHADER,
+            textures[2],
+            Some((ALPHA_MASK_THRESHOLD, 1, &[1.0_f32.to_bits()])),
+        );
+        let mut set = b"MTST".to_vec();
+        for word in [0_u32, 0, 3, 2, 3, 0, 2, 0] {
+            set.extend_from_slice(&word.to_le_bytes());
+        }
+        let keys = [
+            key(types::MTST, 1),
+            key(types::MATD, 2),
+            key(types::MATD, 3),
+            key(types::MATD, 4),
+        ];
+        let graph = Rcol {
+            version: 3,
+            public: 4,
+            external: Vec::new(),
+            chunks: keys
+                .into_iter()
+                .zip([set.as_slice(), &mirror, &opaque, &transform])
+                .map(|(tgi, data)| Chunk { tgi, data })
+                .collect(),
+        };
+
+        let direct = Material::load(&graph, 2, 4).unwrap();
+        assert_eq!(direct.surface.shader, Some(FLAT_MIRROR_SHADER));
+        assert_eq!(direct.surface.bloom_factor, None);
+        let variants = Material::load(&graph, 1, 4).unwrap();
+        assert_eq!(variants.surface.shader, Some(2));
+        assert_eq!(variants.surface.bloom_factor, None);
+        assert_eq!(variants.surface.alpha_threshold, None);
+        assert_eq!(variants.materials, [keys[0], keys[2], keys[1], keys[3]]);
+        assert_eq!(
+            variants.textures,
+            [textures[1], textures[0], textures[2]].map(|texture| TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture
+            })
+        );
+        let missing = Material::load(&graph, 0, 4).unwrap();
+        assert_eq!(missing.surface.shader, None);
+        assert_eq!(missing.surface.bloom_factor, None);
+    }
+
+    #[test]
+    fn retains_the_default_full_bright_factor_with_variants_and_transforms() {
+        let mut set = b"MTST".to_vec();
+        for word in [0_u32, 0, 2, 2, 2, 0, 3, 0] {
+            set.extend_from_slice(&word.to_le_bytes());
+        }
+        let textures = [1, 2, 3].map(|instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        });
+        let materials = [
+            (0.75_f32, textures[0]),
+            (0.25, textures[1]),
+            (2.0, textures[2]),
+        ]
+        .map(|(factor, texture)| {
+            matd(
+                FULL_BRIGHT_SHADER,
+                texture,
+                Some((BLOOM_FACTOR, 1, &[factor.to_bits()])),
+            )
+        });
+        let graph = Rcol {
+            version: 3,
+            public: 4,
+            external: Vec::new(),
+            chunks: std::iter::once(set.as_slice())
+                .chain(materials.iter().map(Vec::as_slice))
+                .map(|data| Chunk {
+                    tgi: EMPTY_KEY,
+                    data,
+                })
+                .collect(),
+        };
+        let material = Material::load(&graph, 1, 4).unwrap();
+        assert_eq!(material.surface.shader, Some(FULL_BRIGHT_SHADER));
+        assert_eq!(material.surface.bloom_factor, Some(0.75));
+        assert_eq!(material.surface.diffuse, Some(textures[0]));
+        assert_eq!(
+            material.textures,
+            textures.map(|texture| TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture,
+            }),
+        );
+        let direct = Material::load(&graph, 4, 0).unwrap();
+        assert_eq!(direct.surface.bloom_factor, Some(2.0));
+        assert_eq!(direct.surface.diffuse, Some(textures[2]));
+    }
+
+    #[test]
+    fn ignores_malformed_or_invalid_full_bright_factors() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        for (kind, words) in [
+            (2, &[1.0_f32.to_bits()][..]),
+            (1, &[1.0_f32.to_bits(), 0]),
+            (1, &[]),
+            (1, &[f32::NAN.to_bits()]),
+            (1, &[f32::INFINITY.to_bits()]),
+            (1, &[(-1.0_f32).to_bits()]),
+        ] {
+            let bytes = matd(
+                FULL_BRIGHT_SHADER,
+                EMPTY_KEY,
+                Some((BLOOM_FACTOR, kind, words)),
+            );
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.shader, Some(FULL_BRIGHT_SHADER));
+            assert_eq!(surface.bloom_factor, None, "kind={kind}, words={words:?}");
+        }
+    }
+
+    #[test]
+    fn retains_explicit_full_bright_vertex_color_scale_only_when_valid() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        let words = [0.0_f32, 0.25, 2.0].map(f32::to_bits);
+        for (shader, kind, scale, expected) in [
+            (FULL_BRIGHT_SHADER, 1, &words[..], Some([0.0, 0.25, 2.0])),
+            (FULL_BRIGHT_SHADER, 1, &words[..2], None),
+            (FULL_BRIGHT_SHADER, 2, &words[..], None),
+            (FULL_BRIGHT_SHADER, 1, &[0, f32::NAN.to_bits(), 0], None),
+            (FLAT_MIRROR_SHADER, 1, &words[..], None),
+        ] {
+            let bytes = matd(shader, EMPTY_KEY, Some((VERTEX_COLOR_SCALE, kind, scale)));
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.vertex_color_scale, expected);
+        }
+    }
+
+    #[test]
+    fn reads_authored_full_bright_alpha_threshold_without_clamping() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        let zero = [0];
+        let unclamped = [1.25_f32.to_bits()];
+        for (shader, kind, words, expected) in [
+            (FULL_BRIGHT_SHADER, 1, &zero[..], Some(0.0)),
+            (FULL_BRIGHT_SHADER, 1, &unclamped[..], Some(1.25)),
+            (FULL_BRIGHT_SHADER, 1, &[0, 0], None),
+            (FULL_BRIGHT_SHADER, 2, &zero[..], None),
+            (FULL_BRIGHT_SHADER, 1, &[f32::NAN.to_bits()], None),
+            (FULL_BRIGHT_SHADER, 1, &[f32::INFINITY.to_bits()], None),
+            (FLAT_MIRROR_SHADER, 1, &zero[..], None),
+        ] {
+            let bytes = matd(shader, EMPTY_KEY, Some((ALPHA_MASK_THRESHOLD, kind, words)));
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.alpha_threshold, expected);
+        }
+    }
 }
