@@ -17,6 +17,7 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         reader.sounds.set_listener(
             crate::object_audio::audio_position(eye),
             crate::object_audio::audio_position(right),
+            crate::object_audio::audio_position(forward),
         );
         reader.applied_camera = Some(SavedCameraView { eye, target });
         true

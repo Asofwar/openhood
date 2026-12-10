@@ -18,6 +18,9 @@ const ROLLOFF: u32 = 0x2406_A047;
 const OUT_OF_RANGE: u32 = 0x6DD0_8218;
 const POSITIONAL: u32 = 0x12D2_A4D4;
 const OUT_OF_RANGE_FALLBACK: u32 = 0x3C10_C7B9;
+const LOWPASS_CURVE: u32 = 0x0F70_317C;
+const HIGHPASS_CURVE: u32 = 0x09D0_B38E;
+const PRIORITY_CURVE: u32 = 0x1E4D_B1EB;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
 const UTF16: u16 = 0x0013;
@@ -62,6 +65,12 @@ pub struct Tuning {
     pub out_of_range_fallback: Option<bool>,
     /// The voice is placed in the world and heard relative to the listener.
     pub positional: Option<bool>,
+    /// Low-pass cutoff in hertz by listener distance, as `x, y` pairs.
+    pub lowpass_curve: Option<Vec<f32>>,
+    /// High-pass cutoff in hertz by listener distance, as `x, y` pairs.
+    pub highpass_curve: Option<Vec<f32>>,
+    /// Priority weight by normalized distance, as `x, y` pairs.
+    pub priority_curve: Option<Vec<f32>>,
 }
 
 impl Tuning {
@@ -79,6 +88,9 @@ impl Tuning {
         self.out_of_range = self.out_of_range.or(parent.out_of_range);
         self.out_of_range_fallback = self.out_of_range_fallback.or(parent.out_of_range_fallback);
         self.positional = self.positional.or(parent.positional);
+        self.lowpass_curve = self.lowpass_curve.take().or(parent.lowpass_curve);
+        self.highpass_curve = self.highpass_curve.take().or(parent.highpass_curve);
+        self.priority_curve = self.priority_curve.take().or(parent.priority_curve);
     }
 }
 
@@ -126,6 +138,24 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                         _ => &mut tuning.positional,
                     };
                     if flag.replace(value.array::<1>()?[0] != 0).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                LOWPASS_CURVE | HIGHPASS_CURVE | PRIORITY_CURVE => {
+                    if (kind, flags) != (FLOAT, 0x009C) {
+                        return Err(layout());
+                    }
+                    let curve = match key {
+                        LOWPASS_CURVE => &mut tuning.lowpass_curve,
+                        HIGHPASS_CURVE => &mut tuning.highpass_curve,
+                        _ => &mut tuning.priority_curve,
+                    };
+                    let mut values = Vec::with_capacity(length);
+                    for _ in 0..length {
+                        values.push(f32::from_be_bytes(value.array()?));
+                    }
+                    if curve.replace(values).is_some() {
                         return Err(Error::Property(key));
                     }
                     return Ok(());
@@ -331,6 +361,25 @@ mod tests {
         assert!(has_modifier(&make_table(0x97C5_F3EA), "pool_other").unwrap());
         assert!(!has_modifier(&make_table(0x97C5_F3EA), "pool").unwrap());
         assert!(matches!(has_modifier(&[0], "pool"), Err(Error::Truncated)));
+    }
+
+    #[test]
+    fn reads_distance_curves_and_inherits_them_whole() {
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(LOWPASS_CURVE.to_be_bytes());
+        bytes.extend(FLOAT.to_be_bytes());
+        bytes.extend(0x009Cu16.to_be_bytes());
+        bytes.extend(4u32.to_be_bytes());
+        bytes.extend(4u32.to_be_bytes());
+        for value in [0f32, 23_000., 25., 1_000.] {
+            bytes.extend(value.to_be_bytes());
+        }
+        let mut child = Tuning::default();
+        child.inherit(parse(&bytes).unwrap());
+        assert_eq!(child.lowpass_curve, Some(vec![0., 23_000., 25., 1_000.]));
+        assert_eq!(child.highpass_curve, None);
+        bytes[8..10].copy_from_slice(&0u16.to_be_bytes());
+        assert!(matches!(parse(&bytes), Err(Error::Layout { .. })));
     }
 
     #[test]

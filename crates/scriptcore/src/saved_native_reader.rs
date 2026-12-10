@@ -1846,7 +1846,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         }
         crate::object_audio::Source::Resident(voice) => {
             let clip = voice.next_clip();
-            let started = match voice.spatial {
+            let started = match voice.spatial.clone() {
                 Some(spatial) => {
                     let position = reader
                         .world
@@ -1917,7 +1917,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
         }
         crate::object_audio::Source::Resident(voice) => {
             let clip = voice.next_clip();
-            let started = match voice.spatial {
+            let started = match voice.spatial.clone() {
                 Some(spatial) => reader
                     .sounds
                     .play_spatial(None, handle, clip, voice.gain, spatial, None),

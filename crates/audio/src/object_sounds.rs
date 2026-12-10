@@ -1,79 +1,20 @@
 use std::collections::VecDeque;
 
-use crate::{resident::Voice, Clip, ResidentMono};
+use crate::{
+    resident::Voice,
+    spatial::{DistanceFilters, Listener},
+    Clip, ResidentMono, Spatial,
+};
 
 const MIXER_HANDLES: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
-
-/// Distance response of a positional voice, from its resolved audio tuning.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spatial {
-    /// Distance up to which the voice keeps its full level.
-    pub min_distance: f32,
-    /// Distance beyond which a new voice is not started.
-    pub max_distance: f32,
-    /// Strength of the inverse-distance response; zero keeps the level constant.
-    pub rolloff: f32,
-    /// Starts the voice even when the listener is beyond `max_distance`.
-    pub out_of_range: bool,
-}
-
-impl Spatial {
-    /// TS3W 0x869A10: full level inside the near limit, then
-    /// `1 / (rolloff * (distance / min - 1) + 1)` with no far clamp.
-    pub fn attenuation(self, distance: f32) -> f32 {
-        if self.min_distance > distance || self.rolloff == 0. {
-            return 1.;
-        }
-        1. / (self.rolloff * (distance / self.min_distance - 1.) + 1.)
-    }
-
-    /// TS3W 0x8B7C7C: voice creation fails past the far limit.
-    pub fn culls(self, distance: f32) -> bool {
-        !self.out_of_range && distance > self.max_distance
-    }
-
-    fn valid(self) -> bool {
-        self.min_distance.is_finite() && self.max_distance.is_finite() && self.rolloff.is_finite()
-    }
-}
-
-/// Listener position and unit right direction, in the voices' coordinate system.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Listener {
-    position: [f32; 3],
-    right: [f32; 3],
-}
-
-impl Listener {
-    fn distance(&self, source: [f32; 3]) -> f32 {
-        let d: [f32; 3] = std::array::from_fn(|i| source[i] - self.position[i]);
-        d.iter().map(|x| x * x).sum::<f32>().sqrt()
-    }
-
-    /// Stereo levels: the distance response and an equal-power pan by the
-    /// source direction's component along the listener's right axis.
-    fn channels(&self, spatial: Spatial, source: [f32; 3]) -> [f32; 2] {
-        let d: [f32; 3] = std::array::from_fn(|i| source[i] - self.position[i]);
-        let distance = self.distance(source);
-        let pan = if distance > 0. {
-            (d.iter().zip(self.right).map(|(a, b)| a * b).sum::<f32>() / distance).clamp(-1., 1.)
-        } else {
-            0.
-        };
-        let level = spatial.attenuation(distance);
-        [
-            level * ((1. - pan) * 0.5).sqrt(),
-            level * ((1. + pan) * 0.5).sqrt(),
-        ]
-    }
-}
 
 struct Sound {
     owner: Option<u64>,
     effect_position: Option<[f32; 3]>,
     spatial: Option<Spatial>,
     channels: [f32; 2],
+    filters: DistanceFilters,
     handle: u32,
     event: String,
     retain_on_finish: bool,
@@ -146,6 +87,7 @@ impl ObjectSounds {
             effect_position: None,
             spatial: None,
             channels: [1.; 2],
+            filters: DistanceFilters::default(),
             handle,
             event: name.into(),
             retain_on_finish,
@@ -168,6 +110,7 @@ impl ObjectSounds {
             effect_position: Some(position),
             spatial: None,
             channels: [1.; 2],
+            filters: DistanceFilters::default(),
             handle,
             event: name.into(),
             retain_on_finish: false,
@@ -187,7 +130,7 @@ impl ObjectSounds {
     ) -> Option<u32> {
         if !gain.is_finite()
             || !position.iter().all(|x| x.is_finite())
-            || spatial.is_some_and(|s| !s.valid())
+            || spatial.as_ref().is_some_and(|s| !s.valid())
         {
             return None;
         }
@@ -202,6 +145,7 @@ impl ObjectSounds {
             effect_position: Some(position),
             spatial,
             channels: [1.; 2],
+            filters: DistanceFilters::default(),
             handle,
             event: String::new(),
             retain_on_finish: false,
@@ -211,22 +155,29 @@ impl ObjectSounds {
     }
 
     /// Place the listener, in the same coordinates as the voices. A zero
-    /// right direction or a non-finite value is rejected.
-    pub fn set_listener(&mut self, position: [f32; 3], right: [f32; 3]) -> bool {
-        let length = right.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if length == 0. || !position.iter().chain(&right).all(|x| x.is_finite()) {
+    /// axis or a non-finite value is rejected.
+    pub fn set_listener(&mut self, position: [f32; 3], right: [f32; 3], forward: [f32; 3]) -> bool {
+        let unit = |axis: [f32; 3]| {
+            let length = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+            (length > 0. && length.is_finite()).then(|| axis.map(|x| x / length))
+        };
+        let (Some(right), Some(forward)) = (unit(right), unit(forward)) else {
+            return false;
+        };
+        if !position.iter().all(|x| x.is_finite()) {
             return false;
         }
         self.listener = Some(Listener {
             position,
-            right: right.map(|x| x / length),
+            right,
+            forward,
         });
         true
     }
 
     /// Whether a new positional voice at `position` would not be created.
     /// Without a listener nothing is culled.
-    pub fn culls(&self, spatial: Spatial, position: [f32; 3]) -> bool {
+    pub fn culls(&self, spatial: &Spatial, position: [f32; 3]) -> bool {
         self.listener
             .is_some_and(|l| spatial.culls(l.distance(position)))
     }
@@ -492,8 +443,11 @@ impl ObjectSounds {
         self.process_completions();
         let listener = self.listener;
         for sound in &mut self.sounds {
-            sound.channels = match (listener, sound.spatial, sound.effect_position) {
-                (Some(listener), Some(spatial), Some(source)) => listener.channels(spatial, source),
+            sound.channels = match (listener, &sound.spatial, sound.effect_position) {
+                (Some(listener), Some(spatial), Some(source)) => {
+                    sound.filters.update(spatial, listener.distance(source));
+                    listener.channels(spatial, source)
+                }
                 _ => [1.; 2],
             };
         }
@@ -502,7 +456,7 @@ impl ObjectSounds {
                 let State::Playing(voice) = &mut s.state else {
                     return true;
                 };
-                let sample = voice.current();
+                let sample = s.filters.process(voice.current());
                 frame[0] += sample * s.channels[0];
                 frame[1] += sample * s.channels[1];
                 if voice.advance(1).is_none() {

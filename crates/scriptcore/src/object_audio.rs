@@ -229,17 +229,30 @@ pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuni
 }
 
 /// 0x8B7BBA..0x8B7C9C: a positional voice needs both distance limits.
-fn spatial(tuning: &audio_tuning::Tuning) -> Option<Option<oh_audio::Spatial>> {
+/// Distance filters run from mixer quality 2 (0x8AD188); an invalid curve
+/// keeps the stage open, as a failed curve load does.
+fn spatial(
+    tuning: &audio_tuning::Tuning,
+    quality: Option<i32>,
+) -> Option<Option<oh_audio::Spatial>> {
     if !tuning.positional.unwrap_or(false) {
         return Some(None);
     }
     let (min_distance, max_distance) = tuning.min_distance.zip(tuning.max_distance)?;
+    let curve =
+        |values: &Option<Vec<f32>>| values.as_deref().and_then(oh_audio::ResponseCurve::new);
+    let filtered = quality.is_some_and(|q| q >= 2);
+    let filter = |values| if filtered { curve(values) } else { None };
     Some(Some(oh_audio::Spatial {
-        min_distance,
-        max_distance,
-        rolloff: tuning.rolloff.unwrap_or(1.),
-        out_of_range: tuning.out_of_range.unwrap_or(false)
-            || tuning.out_of_range_fallback.unwrap_or(false),
+        lowpass: filter(&tuning.lowpass_curve),
+        highpass: filter(&tuning.highpass_curve),
+        priority: curve(&tuning.priority_curve),
+        ..oh_audio::Spatial::new(
+            min_distance,
+            max_distance,
+            tuning.rolloff.unwrap_or(1.),
+            tuning.out_of_range.unwrap_or(false) || tuning.out_of_range_fallback.unwrap_or(false),
+        )
     }))
 }
 
@@ -250,7 +263,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
     let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
         return Ok(Source::Unsupported);
     };
-    let Some(spatial) = spatial(tuning) else {
+    let Some(spatial) = spatial(tuning, mixer_quality()) else {
         return Ok(Source::Unsupported);
     };
     let mut clips = Vec::with_capacity(samples.len());
@@ -324,6 +337,7 @@ impl PreparedSwarmSound {
             Some(voice)
                 if !voice
                     .spatial
+                    .as_ref()
                     .is_some_and(|spatial| mixer.culls(spatial, source)) =>
             {
                 Some(mixer.play_effect(
@@ -331,7 +345,7 @@ impl PreparedSwarmSound {
                     voice.gain,
                     self.attack_frames,
                     source,
-                    voice.spatial,
+                    voice.spatial.clone(),
                 )?)
             }
             _ => None,
@@ -560,9 +574,11 @@ mod tests {
         let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
         let vfs = Vfs::new(game.sources().to_vec())?;
         let name = "fridge_running_norm_lp";
-        assert_eq!(mixer_quality(), Some(1));
+        // The profile's own setting only has to be a valid level; both
+        // sides of the event's threshold are checked explicitly.
+        assert!(mixer_quality().is_some_and(|q| (1..=3).contains(&q)));
         assert!(matches!(
-            resolve(&vfs, name, mixer_quality())?,
+            resolve(&vfs, name, Some(1))?,
             Source::QualityRejected
         ));
         let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
@@ -659,13 +675,8 @@ mod tests {
         assert_eq!(tuning.max_distance, Some(40.));
         assert_eq!(tuning.min_distance, Some(2.));
         assert_eq!(
-            spatial(&tuning),
-            Some(Some(oh_audio::Spatial {
-                min_distance: 2.,
-                max_distance: 40.,
-                rolloff: 1.,
-                out_of_range: true,
-            }))
+            spatial(&tuning, Some(1)),
+            Some(Some(oh_audio::Spatial::new(2., 40., 1., true)))
         );
         Ok(())
     }

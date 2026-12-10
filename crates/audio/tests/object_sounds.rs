@@ -1,4 +1,4 @@
-use oh_audio::{Clip, ObjectSounds, ResidentMono, Spatial};
+use oh_audio::{Clip, ObjectSounds, ResidentMono, ResponseCurve, Spatial};
 use std::sync::Arc;
 
 #[test]
@@ -137,52 +137,34 @@ fn submission_consumes_reservation_once_and_loop_survives_until_stop() {
 
 #[test]
 fn positional_voice_follows_the_inverse_distance_response_and_pans_by_the_right_axis() {
-    let spatial = Spatial {
-        min_distance: 2.,
-        max_distance: 40.,
-        rolloff: 1.,
-        out_of_range: false,
-    };
+    let spatial = Spatial::new(2., 40., 1., false);
     assert_eq!(spatial.attenuation(1.), 1.);
     assert_eq!(spatial.attenuation(2.), 1.);
     assert_eq!(spatial.attenuation(8.), 0.25);
-    assert_eq!(
-        Spatial {
-            rolloff: 0.,
-            ..spatial
-        }
-        .attenuation(100.),
-        1.
-    );
-    assert_eq!(
-        Spatial {
-            rolloff: 2.,
-            ..spatial
-        }
-        .attenuation(4.),
-        1. / 3.
-    );
+    assert_eq!(Spatial::new(2., 40., 0., false).attenuation(100.), 1.);
+    assert_eq!(Spatial::new(2., 40., 2., false).attenuation(4.), 1. / 3.);
 
     let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let mut sounds = ObjectSounds::default();
-    assert!(!sounds.set_listener([0.; 3], [0.; 3]));
-    assert!(sounds.set_listener([0.; 3], [2., 0., 0.]));
+    assert!(!sounds.set_listener([0.; 3], [0.; 3], [0., 0., 1.]));
+    assert!(!sounds.set_listener([0.; 3], [1., 0., 0.], [0.; 3]));
+    assert!(sounds.set_listener([0.; 3], [2., 0., 0.], [0., 0., 3.]));
     // Straight to the right at four metres: half level, all in the right channel.
     let right = sounds.reserve_positioned("right", [4., 0., 0.]);
-    assert!(sounds.play_spatial(None, right, constant.clone(), 1., spatial, None));
+    assert!(sounds.play_spatial(None, right, constant.clone(), 1., spatial.clone(), None));
     let mut frames = [[0.; 2]; 1];
     sounds.render(&mut frames);
     assert!(frames[0][0].abs() < 1e-6 && (frames[0][1] - 0.5).abs() < 1e-6);
     sounds.stop_handle(right);
 
-    // Ahead, inside the near limit: full level split by equal power.
+    // Ahead, inside the near limit: full level, equal channels.
     let ahead = sounds.reserve(9, "object");
     assert!(sounds.play_spatial(
         Some(9),
         ahead,
         constant.clone(),
         1.,
-        spatial,
+        spatial.clone(),
         Some([0., 0., 1.])
     ));
     let mut frames = [[0.; 2]; 1];
@@ -194,25 +176,104 @@ fn positional_voice_follows_the_inverse_distance_response_and_pans_by_the_right_
     let mut frames = [[0.; 2]; 1];
     sounds.render(&mut frames);
     assert!((frames[0][0] - 0.25).abs() < 1e-6 && frames[0][1].abs() < 1e-6);
+    // 45 degrees ahead-right at the far side of the near limit: the
+    // lateral share is linear before the unit-power scaling.
+    sounds.place_owner(9, [2f32.sqrt(), 0., 2f32.sqrt()]);
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    let pan = half;
+    let (l, r) = ((1. - pan) / 2., (1. + pan) / 2.);
+    let norm = l.hypot(r);
+    assert!((frames[0][0] - l / norm).abs() < 1e-5 && (frames[0][1] - r / norm).abs() < 1e-5);
+    // Inside the near limit the offset is taken over the limit, not the
+    // distance: one metre to the right of a two-metre limit is a half pan.
+    sounds.place_owner(9, [1., 0., 0.]);
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    let norm = 0.25f32.hypot(0.75);
+    assert!((frames[0][0] - 0.25 / norm).abs() < 1e-5 && (frames[0][1] - 0.75 / norm).abs() < 1e-5);
+    // Height along the unused third axis does not move the pan.
+    sounds.place_owner(9, [4., 30., 0.]);
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert!(frames[0][0].abs() < 1e-6 && frames[0][1] > 0.);
+}
+
+#[test]
+fn response_curve_is_constant_outside_and_linear_between_points() {
+    assert!(ResponseCurve::new(&[0., 1.]).is_none());
+    assert!(ResponseCurve::new(&[0., 1., 2.]).is_none());
+    assert!(ResponseCurve::new(&[1., 0., 0., 1.]).is_none());
+    assert!(ResponseCurve::new(&[0., f32::NAN, 1., 1.]).is_none());
+    let curve = ResponseCurve::new(&[0., 1., 0.123, 0.538, 0.339, 0.231, 1., 0.]).unwrap();
+    assert_eq!(curve.evaluate(-1.), 1.);
+    assert_eq!(curve.evaluate(0.), 1.);
+    assert!((curve.evaluate(0.231) - (0.538 + (0.231 - 0.538) * 0.5)).abs() < 1e-6);
+    assert_eq!(curve.evaluate(1.), 0.);
+    assert_eq!(curve.evaluate(5.), 0.);
+    // A repeated x is a step: the later point holds from that x on.
+    let step = ResponseCurve::new(&[0., 0., 1., 0., 1., 10., 2., 10.]).unwrap();
+    assert_eq!(step.evaluate(0.5), 0.);
+    assert_eq!(step.evaluate(1.), 10.);
+}
+
+#[test]
+fn priority_weights_the_gain_by_the_curve_between_the_limits() {
+    let mut spatial = Spatial::new(2., 42., 1., false);
+    assert_eq!(spatial.priority(0.5, 1.), 0.5);
+    assert_eq!(spatial.priority(0.5, 43.), 0.);
+    // Without a curve the weight is the normalized distance itself.
+    assert_eq!(spatial.priority(0.5, 12.), 0.125);
+    spatial.priority = ResponseCurve::new(&[0., 1., 1., 0.]);
+    assert_eq!(spatial.priority(0.5, 12.), 0.375);
+    spatial.rolloff = 0.;
+    assert_eq!(spatial.priority(0.5, 100.), 0.5);
+}
+
+#[test]
+fn distance_filters_follow_their_curves_and_bypass_outside_the_band() {
+    // A 1 kHz tone through a low-pass that closes with distance.
+    let tone: Arc<[f32]> = (0..4800)
+        .map(|i| (i as f32 * std::f32::consts::TAU * 1000. / 48_000.).sin())
+        .collect();
+    let clip = ResidentMono::new(tone, 48_000, Some(0)).unwrap();
+    let level = |spatial: Spatial, position: [f32; 3]| {
+        let mut sounds = ObjectSounds::default();
+        sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+        let handle = sounds.reserve_positioned("tone", position);
+        assert!(sounds.play_spatial(None, handle, clip.clone(), 1., spatial, None));
+        let mut frames = vec![[0.; 2]; 4800];
+        sounds.render(&mut frames);
+        frames[2400..].iter().map(|f| f[0].abs()).fold(0., f32::max)
+    };
+    let open = level(Spatial::new(100., 1000., 1., false), [0., 0., 1.]);
+    assert!((open - 0.5f32.sqrt()).abs() < 1e-3);
+    let mut lowpass = Spatial::new(100., 1000., 1., false);
+    // 96 kHz at the listener is above Nyquist: the stage is bypassed.
+    lowpass.lowpass = ResponseCurve::new(&[0., 96_000., 10., 100.]);
+    assert!((level(lowpass.clone(), [0., 0., 0.]) - open).abs() < 1e-3);
+    // At ten metres the 100 Hz cutoff takes 1 kHz down by about 40 dB
+    // (unit Q, 12 dB per octave).
+    let far = level(lowpass, [0., 0., 10.]);
+    assert!(far < open * 0.02, "{far}");
+    let mut highpass = Spatial::new(100., 1000., 1., false);
+    highpass.highpass = ResponseCurve::new(&[0., 0., 10., 10_000.]);
+    assert!((level(highpass.clone(), [0., 0., 0.]) - open).abs() < 1e-3);
+    assert!(level(highpass, [0., 0., 10.]) < open * 0.02);
 }
 
 #[test]
 fn a_voice_beyond_its_far_limit_completes_unless_it_may_start_out_of_range() {
-    let spatial = Spatial {
-        min_distance: 2.,
-        max_distance: 40.,
-        rolloff: 1.,
-        out_of_range: false,
-    };
+    let spatial = Spatial::new(2., 40., 1., false);
     let clip = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let mut sounds = ObjectSounds::default();
     // Without a listener nothing is culled.
-    assert!(!sounds.culls(spatial, [100., 0., 0.]));
-    sounds.set_listener([0.; 3], [1., 0., 0.]);
-    assert!(sounds.culls(spatial, [41., 0., 0.]));
-    assert!(!sounds.culls(spatial, [40., 0., 0.]));
+    assert!(!sounds.culls(&spatial, [100., 0., 0.]));
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    assert!(sounds.culls(&spatial, [41., 0., 0.]));
+    assert!(!sounds.culls(&spatial, [40., 0., 0.]));
     let far = sounds.reserve_positioned("far", [41., 0., 0.]);
-    assert!(sounds.play_spatial(None, far, clip.clone(), 1., spatial, None));
+    assert!(sounds.play_spatial(None, far, clip.clone(), 1., spatial.clone(), None));
     let mut frames = [[0.; 2]; 4];
     sounds.render(&mut frames);
     assert_eq!(frames, [[0.; 2]; 4]);
@@ -220,7 +281,7 @@ fn a_voice_beyond_its_far_limit_completes_unless_it_may_start_out_of_range() {
         out_of_range: true,
         ..spatial
     };
-    assert!(!sounds.culls(kept, [41., 0., 0.]));
+    assert!(!sounds.culls(&kept, [41., 0., 0.]));
     let audible = sounds.reserve_positioned("kept", [41., 0., 0.]);
     assert!(sounds.play_spatial(None, audible, clip, 1., kept, None));
     let mut frames = [[0.; 2]; 4];
