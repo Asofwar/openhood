@@ -1,8 +1,16 @@
+mod definitions;
 mod inventory;
 mod signature;
 mod tables;
 
-pub use inventory::{inventory, Assembly, LibraryReference, NativeMethod, NativeParameter};
+pub use definitions::{
+    definition_inventory, DefinitionInventory, MemberDefinition, TypeDefinition, TypeForward,
+};
+pub use inventory::{
+    canonical_library_references, inventory, Assembly, CanonicalImports, CanonicalLibraryReference,
+    LibraryReference, NativeMethod, NativeParameter,
+};
+pub use signature::{MemberSignature, MethodShape, NominalKind, PrimitiveType, TypeShape};
 
 use crate::s3sa::{Error, Metadata};
 

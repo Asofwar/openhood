@@ -1,35 +1,192 @@
+use std::fmt;
+
 use super::tables::{byte, compressed};
 use super::Error;
 
 const MAX_NESTING: usize = 48;
 
-pub(super) struct Signature {
-    pub result: String,
-    pub parameters: Vec<String>,
+/// A primitive type encoded directly in a CLI signature.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PrimitiveType {
+    Void,
+    Bool,
+    Char,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    String,
+    TypedRef,
+    NativeInt,
+    NativeUInt,
+    Object,
+}
+
+impl fmt::Display for PrimitiveType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Void => "void",
+            Self::Bool => "bool",
+            Self::Char => "char",
+            Self::I8 => "int8",
+            Self::U8 => "uint8",
+            Self::I16 => "int16",
+            Self::U16 => "uint16",
+            Self::I32 => "int32",
+            Self::U32 => "uint32",
+            Self::I64 => "int64",
+            Self::U64 => "uint64",
+            Self::F32 => "float32",
+            Self::F64 => "float64",
+            Self::String => "string",
+            Self::TypedRef => "typedref",
+            Self::NativeInt => "native int",
+            Self::NativeUInt => "native uint",
+            Self::Object => "object",
+        })
+    }
+}
+
+/// Nominal encoding of a CLI class or value type in a signature.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NominalKind {
+    Class,
+    ValueType,
+}
+
+/// A CLI type in its metadata scope. Assembly names are ASCII-case-folded simple names.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TypeShape {
+    Primitive(PrimitiveType),
+    Named {
+        assembly: Option<String>,
+        name: String,
+    },
+    Nominal {
+        kind: NominalKind,
+        target: Box<TypeShape>,
+    },
+    TypeParameter(u32),
+    MethodParameter(u32),
+    Pointer(Box<TypeShape>),
+    ByRef(Box<TypeShape>),
+    SzArray(Box<TypeShape>),
+    Pinned(Box<TypeShape>),
+    Array {
+        element: Box<TypeShape>,
+        rank: u32,
+        sizes: Vec<u32>,
+        bounds: Vec<i32>,
+    },
+    Generic {
+        kind: NominalKind,
+        definition: Box<TypeShape>,
+        arguments: Vec<TypeShape>,
+    },
+    FunctionPointer(Box<MethodShape>),
+    Modifier {
+        required: bool,
+        modifier: Box<TypeShape>,
+        inner: Box<TypeShape>,
+    },
+}
+
+// Display retains the unscoped spelling used by the S02 report.
+impl fmt::Display for TypeShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Primitive(value) => fmt::Display::fmt(value, f),
+            Self::Named { name, .. } => f.write_str(name),
+            Self::Nominal { target, .. } => fmt::Display::fmt(target, f),
+            Self::TypeParameter(index) => write!(f, "!{index}"),
+            Self::MethodParameter(index) => write!(f, "!!{index}"),
+            Self::Pointer(element) => write!(f, "{element}*"),
+            Self::ByRef(element) => write!(f, "{element}&"),
+            Self::SzArray(element) => write!(f, "{element}[]"),
+            Self::Pinned(element) => write!(f, "{element} pinned"),
+            Self::Array {
+                element,
+                rank,
+                sizes,
+                bounds,
+            } => {
+                write!(
+                    f,
+                    "{element}[rank={rank}, sizes={sizes:?}, bounds={bounds:?}]"
+                )
+            }
+            Self::Generic {
+                definition,
+                arguments,
+                ..
+            } => {
+                write!(f, "{definition}<")?;
+                for (index, argument) in arguments.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    fmt::Display::fmt(argument, f)?;
+                }
+                f.write_str(">")
+            }
+            Self::FunctionPointer(call) => {
+                write!(f, "fnptr({:#04x} {})", call.convention, call.display())
+            }
+            Self::Modifier {
+                required,
+                modifier,
+                inner,
+            } => {
+                let kind = if *required { "modreq" } else { "modopt" };
+                write!(f, "{kind}({modifier}) {inner}")
+            }
+        }
+    }
+}
+
+/// Calling convention and typed shape of a CLI method signature.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MethodShape {
+    pub result: TypeShape,
+    pub parameters: Vec<TypeShape>,
     pub convention: u8,
     pub generic_arity: u32,
     pub vararg_start: Option<usize>,
 }
 
-impl Signature {
+impl MethodShape {
+    /// Formats the unscoped display signature used by the native API inventory.
     pub fn display(&self) -> String {
         let generic = if self.generic_arity == 0 {
             String::new()
         } else {
             format!("<{}>", self.generic_arity)
         };
-        let mut parameters = self.parameters.clone();
+        let mut parameters: Vec<_> = self.parameters.iter().map(ToString::to_string).collect();
         if let Some(start) = self.vararg_start {
-            parameters.insert(start, "...".into());
+            parameters.insert(start.min(parameters.len()), "...".into());
         }
         format!("{}{generic}({})", self.result, parameters.join(", "))
     }
 }
 
+/// Canonical shape of a referenced or declared CLI member.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MemberSignature {
+    Method(MethodShape),
+    Field(TypeShape),
+}
+
 pub(super) fn method(
     data: &[u8],
-    resolve: &impl Fn(u32, usize) -> Result<String, Error>,
-) -> Result<Signature, Error> {
+    resolve: &impl Fn(u32, usize) -> Result<TypeShape, Error>,
+) -> Result<MethodShape, Error> {
     let mut data = data;
     let signature = read_method(&mut data, resolve, 0)?;
     if !data.is_empty() {
@@ -40,8 +197,8 @@ pub(super) fn method(
 
 pub(super) fn field(
     data: &[u8],
-    resolve: &impl Fn(u32, usize) -> Result<String, Error>,
-) -> Result<String, Error> {
+    resolve: &impl Fn(u32, usize) -> Result<TypeShape, Error>,
+) -> Result<TypeShape, Error> {
     let tail = data
         .strip_prefix(&[0x06])
         .ok_or(Error::Invalid("CLI field signature"))?;
@@ -50,9 +207,9 @@ pub(super) fn field(
 
 pub(super) fn type_spec(
     mut data: &[u8],
-    resolve: &impl Fn(u32, usize) -> Result<String, Error>,
+    resolve: &impl Fn(u32, usize) -> Result<TypeShape, Error>,
     depth: usize,
-) -> Result<String, Error> {
+) -> Result<TypeShape, Error> {
     let kind = read_type(&mut data, resolve, depth)?;
     if !data.is_empty() {
         return Err(Error::Invalid("trailing CLI type signature bytes"));
@@ -62,9 +219,9 @@ pub(super) fn type_spec(
 
 fn read_method(
     data: &mut &[u8],
-    resolve: &impl Fn(u32, usize) -> Result<String, Error>,
+    resolve: &impl Fn(u32, usize) -> Result<TypeShape, Error>,
     depth: usize,
-) -> Result<Signature, Error> {
+) -> Result<MethodShape, Error> {
     let convention = byte(data)?;
     if !matches!(convention & 0x0f, 0..=5 | 9 | 11) {
         return Err(Error::Invalid("CLI method calling convention"));
@@ -87,7 +244,7 @@ fn read_method(
         }
         parameters.push(read_type(data, resolve, depth)?);
     }
-    Ok(Signature {
+    Ok(MethodShape {
         convention,
         generic_arity,
         result,
@@ -98,45 +255,49 @@ fn read_method(
 
 fn read_type(
     data: &mut &[u8],
-    resolve: &impl Fn(u32, usize) -> Result<String, Error>,
+    resolve: &impl Fn(u32, usize) -> Result<TypeShape, Error>,
     depth: usize,
-) -> Result<String, Error> {
+) -> Result<TypeShape, Error> {
     if depth >= MAX_NESTING {
         return Err(Error::Invalid("CLI type nesting limit"));
     }
     let element = byte(data)?;
-    let name = match element {
-        0x01 => "void",
-        0x02 => "bool",
-        0x03 => "char",
-        0x04 => "int8",
-        0x05 => "uint8",
-        0x06 => "int16",
-        0x07 => "uint16",
-        0x08 => "int32",
-        0x09 => "uint32",
-        0x0a => "int64",
-        0x0b => "uint64",
-        0x0c => "float32",
-        0x0d => "float64",
-        0x0e => "string",
-        0x16 => "typedref",
-        0x18 => "native int",
-        0x19 => "native uint",
-        0x1c => "object",
+    let kind = match element {
+        0x01 => PrimitiveType::Void,
+        0x02 => PrimitiveType::Bool,
+        0x03 => PrimitiveType::Char,
+        0x04 => PrimitiveType::I8,
+        0x05 => PrimitiveType::U8,
+        0x06 => PrimitiveType::I16,
+        0x07 => PrimitiveType::U16,
+        0x08 => PrimitiveType::I32,
+        0x09 => PrimitiveType::U32,
+        0x0a => PrimitiveType::I64,
+        0x0b => PrimitiveType::U64,
+        0x0c => PrimitiveType::F32,
+        0x0d => PrimitiveType::F64,
+        0x0e => PrimitiveType::String,
+        0x16 => PrimitiveType::TypedRef,
+        0x18 => PrimitiveType::NativeInt,
+        0x19 => PrimitiveType::NativeUInt,
+        0x1c => PrimitiveType::Object,
         0x0f | 0x10 | 0x1d | 0x45 => {
-            let child = read_type(data, resolve, depth + 1)?;
-            let suffix = match element {
-                0x0f => "*",
-                0x10 => "&",
-                0x1d => "[]",
-                _ => " pinned",
-            };
-            return Ok(format!("{child}{suffix}"));
+            let child = Box::new(read_type(data, resolve, depth + 1)?);
+            return Ok(match element {
+                0x0f => TypeShape::Pointer(child),
+                0x10 => TypeShape::ByRef(child),
+                0x1d => TypeShape::SzArray(child),
+                _ => TypeShape::Pinned(child),
+            });
         }
-        0x11 | 0x12 => return resolve(compressed(data)?.0, depth + 1),
-        0x13 => return Ok(format!("!{}", compressed(data)?.0)),
-        0x1e => return Ok(format!("!!{}", compressed(data)?.0)),
+        0x11 | 0x12 => {
+            return Ok(TypeShape::Nominal {
+                kind: nominal_kind(element)?,
+                target: Box::new(resolve(compressed(data)?.0, depth + 1)?),
+            });
+        }
+        0x13 => return Ok(TypeShape::TypeParameter(compressed(data)?.0)),
+        0x1e => return Ok(TypeShape::MethodParameter(compressed(data)?.0)),
         0x14 => {
             let item = read_type(data, resolve, depth + 1)?;
             let rank = compressed(data)?.0;
@@ -151,37 +312,49 @@ fn read_type(
             if rank == 0 || size_count > rank as usize || bound_count > rank as usize {
                 return Err(Error::Invalid("CLI array shape"));
             }
-            return Ok(format!(
-                "{item}[rank={rank}, sizes={sizes:?}, bounds={bounds:?}]"
-            ));
+            return Ok(TypeShape::Array {
+                element: Box::new(item),
+                rank,
+                sizes,
+                bounds,
+            });
         }
         0x15 => {
-            if !matches!(byte(data)?, 0x11 | 0x12) {
-                return Err(Error::Invalid("CLI generic type kind"));
-            }
+            let kind = nominal_kind(byte(data)?)?;
             let base = resolve(compressed(data)?.0, depth + 1)?;
-            let args = (0..count(data)?)
+            let arguments = (0..count(data)?)
                 .map(|_| read_type(data, resolve, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok(format!("{base}<{}>", args.join(", ")));
+            return Ok(TypeShape::Generic {
+                kind,
+                definition: Box::new(base),
+                arguments,
+            });
         }
         0x1b => {
             let call = read_method(data, resolve, depth + 1)?;
-            return Ok(format!(
-                "fnptr({:#04x} {})",
-                call.convention,
-                call.display()
-            ));
+            return Ok(TypeShape::FunctionPointer(Box::new(call)));
         }
         0x1f | 0x20 => {
             let modifier = resolve(compressed(data)?.0, depth + 1)?;
             let child = read_type(data, resolve, depth + 1)?;
-            let kind = if element == 0x1f { "modreq" } else { "modopt" };
-            return Ok(format!("{kind}({modifier}) {child}"));
+            return Ok(TypeShape::Modifier {
+                required: element == 0x1f,
+                modifier: Box::new(modifier),
+                inner: Box::new(child),
+            });
         }
         _ => return Err(Error::Invalid("unsupported CLI signature element")),
     };
-    Ok(name.into())
+    Ok(TypeShape::Primitive(kind))
+}
+
+fn nominal_kind(element: u8) -> Result<NominalKind, Error> {
+    match element {
+        0x11 => Ok(NominalKind::ValueType),
+        0x12 => Ok(NominalKind::Class),
+        _ => Err(Error::Invalid("CLI nominal type kind")),
+    }
 }
 
 fn count(data: &mut &[u8]) -> Result<usize, Error> {
@@ -213,11 +386,39 @@ mod tests {
         ];
         let resolve = |token, _| {
             assert_eq!(token, 5);
-            Ok("Fixture.Element".into())
+            Ok(TypeShape::Named {
+                assembly: Some("Fixture".into()),
+                name: "Fixture.Element".into(),
+            })
         };
         assert_eq!(
             method(&blob, &resolve).unwrap().display(),
             "!!0<1>(int32[]&, Fixture.Element[rank=2, sizes=[3], bounds=[-1, 0]])"
+        );
+        let signature = method(&blob, &resolve).unwrap();
+        assert_eq!(signature.convention, 0x10);
+        assert_eq!(signature.generic_arity, 1);
+        assert_eq!(signature.result, TypeShape::MethodParameter(0));
+        assert_eq!(
+            signature.parameters[0],
+            TypeShape::ByRef(Box::new(TypeShape::SzArray(Box::new(
+                TypeShape::Primitive(PrimitiveType::I32,)
+            ))))
+        );
+        assert_eq!(
+            signature.parameters[1],
+            TypeShape::Array {
+                element: Box::new(TypeShape::Nominal {
+                    kind: NominalKind::Class,
+                    target: Box::new(TypeShape::Named {
+                        assembly: Some("Fixture".into()),
+                        name: "Fixture.Element".into(),
+                    }),
+                }),
+                rank: 2,
+                sizes: vec![3],
+                bounds: vec![-1, 0],
+            }
         );
         for length in 0..blob.len() {
             assert!(method(&blob[..length], &resolve).is_err());

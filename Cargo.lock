@@ -2522,6 +2522,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oh-scripthost"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "oh-dbpf",
+ "oh-formats",
+ "tempfile",
+]
+
+[[package]]
 name = "oh-sim"
 version = "0.0.1"
 dependencies = [
