@@ -61,8 +61,10 @@ impl LotShapeSpaces {
         })
     }
 
-    pub(super) fn confirms_placement_level(&self, owner: u64, level: i32) -> bool {
-        self.placement_levels.get(&owner) == Some(&Some(level))
+    pub(super) fn contradicts_placement_level(&self, owner: u64, level: i32) -> bool {
+        self.placement_levels
+            .get(&owner)
+            .is_some_and(|&registered| registered != Some(level))
     }
 
     fn first_owner_shape(&self, owner: u64) -> Option<u32> {

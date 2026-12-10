@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
+use oh_world::native_objects::NativeWorldPose;
 
 use super::{SavedNativeReader, READERS};
 use crate::{
@@ -64,10 +65,7 @@ impl SavedNativeReader {
 fn with_footprint<R>(
     guid: u64,
     entry: &'static str,
-    apply: impl FnOnce(
-        &mut FootprintState,
-        Option<&mut crate::saved_world_routing::SavedWorldRouting>,
-    ) -> R,
+    apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> R,
 ) -> Lookup<R> {
     let pending = {
         let Ok(mut readers) = READERS.lock() else {
@@ -110,10 +108,15 @@ fn with_footprint<R>(
     if let Some(loaded) = loaded {
         reader.footprints.insert(guid, loaded);
     }
+    let pose = reader.world.world_pose(guid);
     match reader.footprints.get_mut(&guid) {
-        Some(ObjectFootprint::Loaded(state)) => {
-            Lookup::Known(apply(state, reader.routing.as_mut()))
-        }
+        Some(ObjectFootprint::Loaded(state)) => Lookup::Known(apply(
+            state,
+            ShapeContext {
+                routing: reader.routing.as_mut(),
+                pose,
+            },
+        )),
         _ => {
             *reader.unimplemented.entry(entry).or_default() += 1;
             Lookup::Unknown
@@ -121,23 +124,56 @@ fn with_footprint<R>(
     }
 }
 
-/// Marks the owner's saved routing shapes after a footprint change.
-fn mark_shapes(
-    guid: u64,
-    state: &FootprintState,
-    routing: Option<&mut crate::saved_world_routing::SavedWorldRouting>,
-) {
-    if let Some(routing) = routing {
-        routing.set_shapes_current(guid, state.matches_saved());
+/// Saved routing and the owner's world pose, for rebuilding its outline.
+struct ShapeContext<'a> {
+    routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
+    pose: Option<NativeWorldPose>,
+}
+
+/// Rebuilds the owner's saved routing outline after a footprint change.
+///
+/// Areas are object-local XZ polygons; an upright pose maps them to world XZ.
+fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
+    let Some(routing) = context.routing else {
+        return;
+    };
+    let upright = |pose: &NativeWorldPose| {
+        let [x, y, z] = pose.up;
+        x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
+    };
+    let world = |pose: &NativeWorldPose, saved: bool| -> Vec<Vec<[f32; 2]>> {
+        state
+            .routing_outlines(saved)
+            .into_iter()
+            .map(|outline| {
+                outline
+                    .iter()
+                    .map(|&[x, z]| {
+                        let [x, _, z] = pose.transform_point([x, 0.0, z]);
+                        [x, z]
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    if state.matches_saved() {
+        routing.restore_saved_shapes(guid);
+        return;
+    }
+    match context.pose.filter(upright) {
+        Some(pose) => {
+            routing.replace_owner_outline(guid, &world(&pose, true), &world(&pose, false));
+        }
+        None => routing.mark_shapes_stale(guid),
     }
 }
 
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
-    let lookup = with_footprint(guid, ENABLE, |state, routing| {
+    let lookup = with_footprint(guid, ENABLE, |state, context| {
         let changed = state.enable(name, enable);
         if changed {
-            mark_shapes(guid, state, routing);
+            mark_shapes(guid, state, context);
         }
         changed
     });
@@ -165,9 +201,9 @@ pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
 }
 
 pub(crate) fn reset(guid: u64) -> i8 {
-    let lookup = with_footprint(guid, RESET, |state, routing| {
+    let lookup = with_footprint(guid, RESET, |state, context| {
         if state.reset() {
-            mark_shapes(guid, state, routing);
+            mark_shapes(guid, state, context);
         }
     });
     i8::from(!matches!(lookup, Lookup::Absent))

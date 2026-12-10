@@ -862,7 +862,7 @@ fn saved_placed_locations(
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
-    confirms_placement_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
+    accepts_saved_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
 ) -> HashMap<u64, SavedPlacedLocation> {
     let mut room_grids = HashMap::new();
     world
@@ -913,8 +913,10 @@ fn saved_placed_locations(
                 if lot_id != root.group {
                     return None;
                 }
+                // Without 0x80 the loader still keeps the saved level; only the height is
+                // recomputed. A contradicting routing registration leaves it unresolved.
                 if matches!(location.flags, 0 | 2)
-                    && !confirms_placement_level(root.guid, lot_id, local, location.level)
+                    && !accepts_saved_level(root.guid, lot_id, local, location.level)
                 {
                     return None;
                 }
@@ -1210,7 +1212,7 @@ fn stage_native_world(
             &lot_footprints,
             |object, lot, local, level| {
                 routing.as_ref().is_some_and(|routing| {
-                    routing.confirms_placement_level(lot, object, level)
+                    !routing.contradicts_placement_level(lot, object, level)
                         || saved_stair_level(routing, object, lot, local, level)
                 })
             },
@@ -1751,9 +1753,9 @@ mod tests {
         let rooms = saved_room_bytes(package, lot_id).context("missing room grid")?;
         assert_eq!(foot.room(&rooms, local, location.level), Some(0));
         let routing = SavedWorldRouting::open(&slot)?;
-        assert!(routing.confirms_placement_level(lot_id, guid, 0));
-        assert!(!routing.confirms_placement_level(lot_id, guid, 1));
-        assert!(!routing.confirms_placement_level(lot_id + 1, guid, 0));
+        assert!(!routing.contradicts_placement_level(lot_id, guid, 0));
+        assert!(routing.contradicts_placement_level(lot_id, guid, 1));
+        assert!(!routing.contradicts_placement_level(lot_id + 1, guid, 0));
         Ok(())
     }
 

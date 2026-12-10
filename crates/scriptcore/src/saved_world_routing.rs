@@ -27,22 +27,104 @@ pub(crate) struct SavedWorldRouting {
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: HashSet<u64>,
+    /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
+    outlines: HashMap<(u64, u32), Outline>,
 }
 
+/// Closed polygons in lot XZ coordinates.
+type Outline = Vec<Vec<[f32; 2]>>;
+
+/// Largest per-axis distance at which a saved outline vertex matches a rebuilt one.
+///
+/// Saved outline vertices differ from the transformed FTPT vertices by up to
+/// about 0.005 m in P01.
+pub(crate) const OUTLINE_TOLERANCE: f32 = 0.02;
+
 impl SavedWorldRouting {
-    /// Records whether the owner's saved object shapes still describe its footprint.
-    pub(crate) fn set_shapes_current(&mut self, owner: u64, current: bool) {
-        if current {
-            self.stale_shapes.remove(&owner);
-        } else {
-            self.stale_shapes.insert(owner);
-        }
+    /// The owner's flags equal the saved ones again, so its saved shapes apply.
+    pub(crate) fn restore_saved_shapes(&mut self, owner: u64) {
+        self.mark_shapes_stale(owner);
+        self.stale_shapes.remove(&owner);
     }
 
-    pub(super) fn confirms_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
+    /// The owner's saved shapes no longer describe its footprint and cannot be rebuilt.
+    pub(crate) fn mark_shapes_stale(&mut self, owner: u64) {
+        self.stale_shapes.insert(owner);
+        let shape_spaces = &self.shape_spaces;
+        self.outlines.retain(|&(lot, index), _| {
+            shape_spaces
+                .get(&lot)
+                .and_then(|spaces| spaces.geometry.owner(index))
+                != Some(owner)
+        });
+    }
+
+    /// Replaces the first-group outline of the owner's only object shape.
+    ///
+    /// `saved` and `current` are world XZ outlines built from the saved and
+    /// the current footprint flags. The replacement is accepted only when the
+    /// saved outlines reproduce the cached group; otherwise the owner's saved
+    /// shapes stay unusable until its flags return to the saved ones.
+    pub(crate) fn replace_owner_outline(
+        &mut self,
+        owner: u64,
+        saved: &[Vec<[f32; 2]>],
+        current: &[Vec<[f32; 2]>],
+    ) -> bool {
+        let replaced = self.rebuilt_outline(owner, saved, current);
+        self.mark_shapes_stale(owner);
+        let Some((key, outline)) = replaced else {
+            return false;
+        };
+        self.outlines.insert(key, outline);
+        self.stale_shapes.remove(&owner);
+        true
+    }
+
+    fn rebuilt_outline(
+        &self,
+        owner: u64,
+        saved: &[Vec<[f32; 2]>],
+        current: &[Vec<[f32; 2]>],
+    ) -> Option<((u64, u32), Outline)> {
+        let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
+            spaces
+                .geometry
+                .object_shapes()
+                .filter(move |shape| shape.owner == owner)
+                .map(move |shape| (lot, shape))
+        });
+        let (lot_id, shape) = shapes.next()?;
+        if shapes.next().is_some() {
+            return None;
+        }
+        let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
+        let local = |outlines: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
+            outlines
+                .iter()
+                .map(|outline| {
+                    outline
+                        .iter()
+                        .map(|&[x, z]| {
+                            let [x, _, z] = lot.world_to_local([x, 0.0, z]);
+                            [x, z]
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let group = shape.groups.first().filter(|group| group.cached)?;
+        same_outlines(&group.contours, &local(saved))
+            .then(|| ((lot_id, shape.index), local(current)))
+    }
+
+    /// The owner's registered type-4 shapes put it on another level, or disagree.
+    ///
+    /// An owner without registered shapes contradicts no level.
+    pub(super) fn contradicts_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
         self.shape_spaces
             .get(&lot)
-            .is_some_and(|space| space.confirms_placement_level(owner, level))
+            .is_some_and(|space| space.contradicts_placement_level(owner, level))
     }
 
     pub(super) fn modular_stair(
@@ -183,6 +265,7 @@ impl SavedWorldRouting {
             portals,
             shape_spaces,
             stale_shapes: HashSet::new(),
+            outlines: HashMap::new(),
         })
     }
 }
@@ -201,4 +284,50 @@ fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Res
         }
     }
     anyhow::bail!("missing routing resource {key}")
+}
+
+/// Each saved contour has a rebuilt outline with the same vertices in any order.
+fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
+    let close = |a: &[f32; 2], b: &[f32; 2]| {
+        (a[0] - b[0]).abs() <= OUTLINE_TOLERANCE && (a[1] - b[1]).abs() <= OUTLINE_TOLERANCE
+    };
+    let matches = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+        a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| close(p, q)))
+    };
+    let mut unused: Vec<_> = rebuilt.iter().collect();
+    saved.len() == rebuilt.len()
+        && saved.iter().all(|contour| {
+            unused
+                .iter()
+                .position(|outline| matches(contour, outline))
+                .map(|index| unused.swap_remove(index))
+                .is_some()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_outlines;
+
+    #[test]
+    fn matches_outlines_by_vertex_sets_within_tolerance() {
+        let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let rotated = vec![[1.004, 1.0], [0.0, 0.996], [0.0, 0.0], [1.0, 0.0]];
+        let other = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
+        assert!(same_outlines(
+            &[square.clone(), other.clone()],
+            &[other.clone(), rotated]
+        ));
+        assert!(!same_outlines(
+            std::slice::from_ref(&square),
+            &[square.clone(), other.clone()]
+        ));
+        assert!(!same_outlines(
+            &[square.clone(), square.clone()],
+            &[square.clone(), other]
+        ));
+        let shifted = vec![[0.05, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert!(!same_outlines(&[square], &[shifted]));
+        assert!(same_outlines(&[], &[]));
+    }
 }

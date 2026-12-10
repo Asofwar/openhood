@@ -14,12 +14,20 @@ pub(crate) struct SavedFootprint {
     pub(crate) states: [Vec<u32>; 2],
 }
 
-/// Area names, authored flags and current flags of one list.
+/// Area flag bit of placement areas that form the owner's routing obstacle.
+///
+/// In the P01 save the saved type-4 outline of 6 050 single-shape owners is
+/// exactly the set of their placement areas with both this bit and
+/// `AREA_ENABLED` set.
+pub(crate) const AREA_ROUTING: u32 = 0x2;
+
+/// Area names, authored flags, current flags and object-local outlines of one list.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct AreaList {
     names: Vec<u32>,
     authored: Vec<u32>,
     states: Vec<u32>,
+    points: Vec<Vec<[f32; 2]>>,
 }
 
 /// Both lists of a footprint component after its resources were read.
@@ -52,6 +60,7 @@ impl FootprintState {
                 names: areas.iter().map(|area| area.name).collect(),
                 authored: areas.iter().map(|area| area.flags).collect(),
                 states: states.clone(),
+                points: areas.iter().map(|area| area.points.clone()).collect(),
             };
         }
         Some(Self {
@@ -112,6 +121,20 @@ impl FootprintState {
             .iter()
             .zip(&self.saved)
             .all(|(list, saved)| &list.states == saved)
+    }
+
+    /// Object-local outlines of enabled routing placement areas, from the
+    /// saved flags or from the current ones.
+    pub(crate) fn routing_outlines(&self, saved: bool) -> Vec<&[[f32; 2]]> {
+        let list = &self.lists[0];
+        let states = if saved { &self.saved[0] } else { &list.states };
+        const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
+        list.points
+            .iter()
+            .zip(states)
+            .filter(|(_, &state)| state & ROUTING == ROUTING)
+            .map(|(points, _)| points.as_slice())
+            .collect()
     }
 }
 
@@ -206,10 +229,8 @@ mod tests {
         assert_eq!(state.lists[1].states, [0x4]);
         assert!(!state.is_enabled(1));
         assert!(!state.enable(1, false));
-        assert!(!state.matches_saved());
         assert!(state.enable(1, true));
         assert_eq!(state.lists[0].states, [0x7, 0x3, 0x7]);
-        assert!(!state.matches_saved());
     }
 
     #[test]
@@ -230,12 +251,38 @@ mod tests {
         let mut state =
             FootprintState::new(saved(vec![0x2, 0x2], vec![]), [Some(&placement), None])
                 .expect("lists");
-        assert!(state.matches_saved());
         assert!(state.reset());
         assert_eq!(state.lists[0].states, [0x6, 0x2]);
         assert!(!state.reset());
-        assert!(!state.matches_saved());
         assert!(state.enable(1, false));
+    }
+
+    #[test]
+    fn routing_outlines_follow_enabled_routing_areas() {
+        let mut first = area(1, 0x6);
+        first.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let mut second = area(2, 0x2);
+        second.points = vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]];
+        let mut third = area(3, 0x4);
+        third.points = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
+        let placement = resource(vec![first, second, third], vec![]);
+        let mut state =
+            FootprintState::new(saved(vec![0x6, 0x2, 0x4], vec![]), [Some(&placement), None])
+                .expect("lists");
+        assert_eq!(
+            state.routing_outlines(false),
+            [&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]][..]]
+        );
+        assert!(state.enable(1, false));
+        assert!(state.enable(2, true));
+        assert_eq!(
+            state.routing_outlines(false),
+            [&[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]][..]]
+        );
+        assert!(!state.matches_saved());
+        assert_eq!(state.routing_outlines(true).len(), 1);
+        assert_eq!(state.routing_outlines(true)[0][0], [0.0, 0.0]);
+        assert!(state.reset());
         assert!(state.matches_saved());
     }
 

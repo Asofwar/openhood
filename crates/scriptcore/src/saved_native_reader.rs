@@ -1327,7 +1327,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     );
     ensure!(!object.sacs, "saved SACS owner needs its native teardown");
     ensure!(
-        !reader.room_markers.clear_needs_location(guid, false),
+        !reader.room_markers.needs_teardown(guid),
         "saved room marker needs its native teardown"
     );
     let remove_proxy = object.managed_record.is_some();
@@ -2239,7 +2239,10 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
         return;
     }
 
-    let unsupported = if kind != 2 {
+    // A changed kind 2 list must reach the scene. A changed kind 3 list only
+    // updates the lot's view mode and the room overlays drawn for it.
+    let changed_entry = (kind == 2).then_some("World_RoomMarkerRoomsChanged");
+    let unsupported = if !crate::room_markers::MODELLED_KINDS.contains(&kind) {
         Some(if set {
             "World_SetRoomMarkerSeed"
         } else {
@@ -2257,11 +2260,10 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
         {
             Some((lot, room)) => reader
                 .room_markers
-                .set(lot, guid, room)
-                .is_some()
-                .then_some("World_RoomMarkerRoomsChanged"),
+                .set(kind, lot, guid, room)
+                .and(changed_entry),
             None => {
-                reader.room_markers.record_unresolved(guid);
+                reader.room_markers.record_unresolved(kind, guid);
                 Some("World_SetRoomMarkerSeed")
             }
         }
@@ -2269,15 +2271,12 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
         let lot = reader.locations.get(&guid).map(|placed| placed.lot);
         let unresolved = reader
             .room_markers
-            .clear_needs_location(guid, lot.is_some());
-        if lot
-            .and_then(|lot| reader.room_markers.clear(lot, guid))
-            .is_some()
+            .clear_needs_location(kind, guid, lot.is_some());
+        if let Some(entry) = lot
+            .and_then(|lot| reader.room_markers.clear(kind, lot, guid))
+            .and(changed_entry)
         {
-            let count = reader
-                .unimplemented
-                .entry("World_RoomMarkerRoomsChanged")
-                .or_default();
+            let count = reader.unimplemented.entry(entry).or_default();
             *count = count.saturating_add(1);
         }
         unresolved.then_some("World_ClearRoomMarkerSeed")

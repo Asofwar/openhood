@@ -63,7 +63,10 @@ impl SavedWorldRouting {
             .geometry
             .object_shapes()
             .filter(|shape| candidates.remove(&shape.index))
-            .all(|shape| misses_cached_shape(segment, shape))
+            .all(|shape| match self.outlines.get(&(lot.id(), shape.index)) {
+                Some(outline) => misses_outline(segment, shape, outline),
+                None => misses_cached_shape(segment, shape),
+            })
             && candidates.is_empty()
     }
 }
@@ -85,6 +88,25 @@ fn local_segment(lot: &LotPlacement, segment: [[f32; 2]; 2]) -> Option<[[f32; 2]
         .then_some(local)
 }
 
+/// Tests a footprint-rebuilt outline, widened by the rebuild tolerance.
+fn misses_outline(segment: [[f32; 2]; 2], shape: &ObjectShape, outline: &[Vec<[f32; 2]>]) -> bool {
+    let mut points = outline.iter().flatten();
+    let Some(&[x, z]) = points.next() else {
+        return true;
+    };
+    let pad = super::OUTLINE_TOLERANCE;
+    let mut bounds = [x - pad, z - pad, x + pad, z + pad];
+    for &[x, z] in points {
+        bounds = [
+            bounds[0].min(x - pad),
+            bounds[1].min(z - pad),
+            bounds[2].max(x + pad),
+            bounds[3].max(z + pad),
+        ];
+    }
+    misses_bounds(segment, shape, bounds, outline)
+}
+
 fn misses_cached_shape(segment: [[f32; 2]; 2], shape: &ObjectShape) -> bool {
     let Some(group) = shape.groups.first().filter(|group| group.cached) else {
         return false;
@@ -92,6 +114,15 @@ fn misses_cached_shape(segment: [[f32; 2]; 2], shape: &ObjectShape) -> bool {
     if group.contours.iter().all(Vec::is_empty) {
         return true;
     }
+    misses_bounds(segment, shape, group.bounds, &group.contours)
+}
+
+fn misses_bounds(
+    segment: [[f32; 2]; 2],
+    shape: &ObjectShape,
+    bounds: [f32; 4],
+    contours: &[Vec<[f32; 2]>],
+) -> bool {
     let clearance = if shape.flags & 0x0200_0000 != 0 {
         shape.clearance
     } else {
@@ -100,10 +131,9 @@ fn misses_cached_shape(segment: [[f32; 2]; 2], shape: &ObjectShape) -> bool {
     if !clearance.is_finite() || clearance < 0.0 {
         return false;
     }
-    let [min_x, min_z, max_x, max_z] = group.bounds;
-    if !group.bounds.iter().all(|value| value.is_finite())
-        || !group
-            .contours
+    let [min_x, min_z, max_x, max_z] = bounds;
+    if !bounds.iter().all(|value| value.is_finite())
+        || !contours
             .iter()
             .flatten()
             .all(|[x, z]| (min_x..=max_x).contains(x) && (min_z..=max_z).contains(z))
@@ -146,6 +176,29 @@ mod tests {
         assert!(misses_cached_shape([[1.0, 1.5], [4.0, 1.5]], &shape));
         shape.groups[0].cached = false;
         assert!(!misses_cached_shape([[1.0, 1.5], [4.0, 1.5]], &shape));
+    }
+
+    #[test]
+    fn widens_rebuilt_outlines_and_treats_an_empty_one_as_clear() {
+        let shape = ObjectShape {
+            index: 1,
+            lot: 2,
+            owner: 3,
+            flags: 0,
+            clearance: 0.0,
+            level_offset: 0,
+            options: 0,
+            groups: Vec::new(),
+        };
+        let outline = vec![vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]]];
+        assert!(misses_outline([[1.0, 1.95], [4.0, 1.95]], &shape, &outline));
+        assert!(!misses_outline(
+            [[1.0, 1.99], [4.0, 1.99]],
+            &shape,
+            &outline
+        ));
+        assert!(misses_outline([[2.5, 2.5], [2.6, 2.6]], &shape, &[]));
+        assert!(!misses_cached_shape([[1.0, 1.95], [4.0, 1.95]], &shape));
     }
 
     #[test]

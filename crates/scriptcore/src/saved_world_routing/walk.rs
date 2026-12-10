@@ -340,6 +340,7 @@ mod tests {
             stairs: Default::default(),
             shape_spaces: Default::default(),
             stale_shapes: Default::default(),
+            outlines: Default::default(),
         }
     }
 
