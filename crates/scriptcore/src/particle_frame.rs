@@ -56,3 +56,32 @@ pub const SYMBOL_V2: &[u8] = b"openhood_visit_particle_frame_v2\0";
 /// Returns one if the active reader accepted a finite, nonzero direction.
 pub type SetParticleViewV1 = extern "C" fn(f32, f32, f32, f32, f32, f32) -> i32;
 pub const SET_VIEW_SYMBOL_V1: &[u8] = b"openhood_set_swarm_view_v1\0";
+
+/// One model particle: the model key it names, its world transform with the
+/// particle size applied, and its draw inputs. A model missing from the
+/// resource index draws nothing, as in TS3W.
+#[repr(C)]
+pub struct ParticleModelPacketV1 {
+    pub owner: u64,
+    pub lot_id: u64,
+    pub model_type: u32,
+    pub model_group: u32,
+    pub model_instance: u64,
+    /// Row-major world affine transform.
+    pub transform: [[f32; 4]; 3],
+    pub color: [f32; 4],
+    pub sort_offset: f32,
+    pub mode_word: u32,
+    pub flags: u16,
+    pub layer: i16,
+    pub format: u8,
+    pub mode: u8,
+    pub mode_byte: u8,
+    pub buffer: u8,
+}
+
+pub type ParticleModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleModelPacketV1);
+/// Same return values as [`VisitParticleFrameV1`], counting model particles.
+pub type VisitParticleModelsV1 =
+    extern "C" fn(Option<ParticleModelVisitorV1>, *mut c_void) -> isize;
+pub const MODELS_SYMBOL_V1: &[u8] = b"openhood_visit_particle_models_v1\0";

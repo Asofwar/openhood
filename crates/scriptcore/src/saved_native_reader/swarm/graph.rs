@@ -3,12 +3,10 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use oh_assets::swarm::LoadedParticleEffect;
 use oh_audio::ObjectSounds;
-use oh_formats::swarm::{
-    CommandTarget, ComponentPlacement, ParticleComponent, ParticleEffect, VisualCommand,
-};
-use oh_world::particles::{ParticleDrawable, ParticleEffectRuntime, ParticlePose, ParticleRandom};
+use oh_formats::swarm::{CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand};
+use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::{meta, sequence};
+use super::{emitter, meta, sequence};
 use crate::object_audio::{prepare_swarm_sound, PreparedSwarmSound, SwarmSoundInstance};
 
 /// What a visual graph needs from the scene that owns it.
@@ -54,7 +52,7 @@ pub(super) struct View {
 }
 
 enum Child {
-    Particles(ParticleEffectRuntime),
+    Particles(Box<emitter::Emitter>),
     Sound {
         prepared: PreparedSwarmSound,
         voice: Option<SwarmSoundInstance>,
@@ -70,6 +68,8 @@ struct Occurrence {
     selected: bool,
     /// The LOD multipliers of the last selected frame.
     scales: [f32; 3],
+    /// The emitter that continues this emitter's dead particles.
+    link: Option<usize>,
     child: Child,
 }
 
@@ -90,7 +90,7 @@ impl Gate {
             .map(|(a, b)| (a - b) * (a - b))
             .sum::<f32>()
             .sqrt();
-        let last = self.distances.len() - 1;
+        let last = self.distances.len().saturating_sub(1);
         let mut lod = 1;
         while lod < last && distance >= self.distances[lod] {
             lod += 1
@@ -99,9 +99,12 @@ impl Gate {
         if !(lo..hi).contains(&lod) {
             return None;
         }
-        let weight = ((distance - self.distances[lod - 1])
-            / (self.distances[lod] - self.distances[lod - 1]))
-            .clamp(0., 1.);
+        let weight = if self.distances.is_empty() {
+            0.
+        } else {
+            ((distance - self.distances[lod - 1]) / (self.distances[lod] - self.distances[lod - 1]))
+                .clamp(0., 1.)
+        };
         match self.scales.as_slice() {
             [] => Some([1.; 3]),
             [one] => Some(*one),
@@ -163,13 +166,18 @@ impl Graph {
         parents: &[Gate],
         distances: &[f32],
     ) -> Result<()> {
+        // A visual without its own bounds (the butterflies) stays at the
+        // first level: TS3W then reads a table owned by the effect manager,
+        // whose contents are not reproduced (`0x91BDDD`).
         ensure!(
-            distances.len() >= 2
+            distances.len() != 1
                 && distances.iter().all(|v| v.is_finite())
                 && distances.windows(2).all(|pair| pair[0] < pair[1]),
             "unsupported visual LOD thresholds"
         );
         let distances: Arc<[f32]> = distances.into();
+        // The emitter whose deaths the next linked emitter receives.
+        let mut chain: Option<usize> = None;
         for command in commands {
             let placement = &command.placement;
             let [min, max] = placement.options;
@@ -177,6 +185,9 @@ impl Graph {
                 Some(quality) if !(min..=max).contains(&quality) => continue,
                 None if min > 1 || max < 3 => anyhow::bail!("unresolved Swarm graphics quality"),
                 _ => {}
+            }
+            if !matches!(command.target, CommandTarget::Particle(_)) {
+                chain = None;
             }
             let mut gates = parents.to_vec();
             let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
@@ -190,18 +201,26 @@ impl Graph {
                 range: placement.lod,
                 scales: placement.lod_scales.clone(),
             });
-            let mut frame = parent;
+            let frame;
             let child = match command.target {
-                CommandTarget::Particle(emitter) => Child::Particles(
-                    ParticleEffectRuntime::new_placement(
-                        effect.clone(),
-                        ParticleComponent {
-                            emitter,
-                            placement: placement.clone(),
-                        },
-                    )
-                    .with_context(|| format!("Swarm particle emitter {emitter}"))?,
-                ),
+                CommandTarget::Particle(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    let linked = placement.flags & emitter::LINK != 0;
+                    let this = self.occurrences.len();
+                    let child = emitter::Emitter::new(effect.clone(), index, placement)
+                        .with_context(|| format!("Swarm particle emitter {index}"))?;
+                    if linked {
+                        if let Some(previous) = chain {
+                            let source = &mut self.occurrences[previous];
+                            source.link = Some(this);
+                            if let Child::Particles(source) = &mut source.child {
+                                source.set_linked();
+                            }
+                        }
+                    }
+                    chain = (linked && placement.flags & emitter::LINK_END == 0).then_some(this);
+                    Child::Particles(Box::new(child))
+                }
                 CommandTarget::Visual(index) => {
                     ensure_neutral_modifiers(placement)?;
                     let node = effect
@@ -274,6 +293,7 @@ impl Graph {
                 gates,
                 selected: false,
                 scales: [1.; 3],
+                link: None,
                 child,
             });
         }
@@ -301,19 +321,58 @@ impl Graph {
 
     pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
         self.started = false;
-        for occurrence in &mut self.occurrences {
-            occurrence.stop(hard, mixer);
+        for index in 0..self.occurrences.len() {
+            self.occurrences[index].stop(hard, mixer);
+            self.pass_on(index, None);
+        }
+    }
+
+    /// Moves particles an emitter passed on, and its wind-down, to the
+    /// emitter it is linked to (`0x8FD1B0`).
+    fn pass_on(&mut self, index: usize, rng: Option<&mut ParticleRandom>) {
+        let Some(target) = self.occurrences[index].link else {
+            return;
+        };
+        let (handoff, release) = match &mut self.occurrences[index].child {
+            Child::Particles(source) => (
+                std::mem::take(&mut source.handoff),
+                std::mem::take(&mut source.release_link),
+            ),
+            _ => return,
+        };
+        if let Child::Particles(next) = &mut self.occurrences[target].child {
+            match rng {
+                Some(rng) => next.receive(handoff, rng),
+                // A hard stop only passes on particles that already lived
+                // out their lives; a receiver stopped with it drops them.
+                None => drop(handoff),
+            }
+            if release {
+                next.stop(false);
+            }
         }
     }
 
     /// Whether any occurrence still emits, plays or shows something.
     pub(super) fn is_live(&self) -> bool {
         self.occurrences.iter().any(|o| match &o.child {
-            Child::Particles(runtime) => runtime.is_live(),
+            Child::Particles(emitter) => emitter.is_active(),
             Child::Sound { voice, .. } => voice.is_some(),
             Child::Meta(meta) => meta.is_active(),
             Child::Sequence(sequence) => sequence.is_active(),
         })
+    }
+
+    /// Live particles of each emitter occurrence, in authored order.
+    #[cfg(test)]
+    pub(super) fn particle_counts(&self) -> Vec<usize> {
+        self.occurrences
+            .iter()
+            .filter_map(|o| match &o.child {
+                Child::Particles(emitter) => Some(emitter.len()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn set_tint(&mut self, tint: [f32; 4]) {
@@ -329,7 +388,8 @@ impl Graph {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
-        for occurrence in &mut self.occurrences {
+        for index in 0..self.occurrences.len() {
+            let occurrence = &mut self.occurrences[index];
             let scales = occurrence.gates.iter().try_fold([1.; 3], |factor, gate| {
                 let child = gate.sample(pose, view.eye)?;
                 Some(std::array::from_fn(|i| factor[i] * child[i]))
@@ -347,11 +407,13 @@ impl Graph {
             }
             let world = compose(pose, occurrence.parent);
             match &mut occurrence.child {
-                Child::Particles(runtime) => {
-                    if let Some(scales) = scales {
-                        runtime.set_placement_lod(scales);
-                    }
-                    runtime.advance_with_view(seconds, world, random, Some(view.forward))?;
+                Child::Particles(emitter) => {
+                    let frame = meta::Frame {
+                        pose,
+                        local: from_swarm(occurrence.parent),
+                        lod: occurrence.scales,
+                    };
+                    emitter.advance(seconds, &frame, view, random, host)?;
                 }
                 Child::Sound {
                     voice: Some(instance),
@@ -370,6 +432,7 @@ impl Graph {
                     sequence.advance(seconds, world, view, random, mixer, host)?;
                 }
             }
+            self.pass_on(index, Some(random));
         }
         Ok(())
     }
@@ -384,14 +447,7 @@ impl Graph {
         let tint: [f32; 4] = std::array::from_fn(|i| tint[i] * self.tint[i]);
         for occurrence in &self.occurrences {
             match &occurrence.child {
-                Child::Particles(runtime) => {
-                    for mut drawable in runtime.drawables() {
-                        for (value, factor) in drawable.rgba.iter_mut().zip(tint) {
-                            *value *= factor;
-                        }
-                        visit(&self.source, drawable);
-                    }
-                }
+                Child::Particles(emitter) => emitter.visit(&self.source, tint, visit),
                 Child::Sound { .. } => {}
                 Child::Meta(meta) => meta.visit(tint, visit),
                 Child::Sequence(sequence) => sequence.visit(tint, visit),
@@ -408,7 +464,7 @@ impl Occurrence {
         rng: &mut ParticleRandom,
     ) -> Result<()> {
         match &mut self.child {
-            Child::Particles(runtime) => runtime.start(),
+            Child::Particles(emitter) => emitter.start(rng),
             Child::Meta(meta) => meta.start(rng),
             Child::Sequence(sequence) => sequence.start(),
             Child::Sound { prepared, voice } if voice.is_none() => {
@@ -427,7 +483,7 @@ impl Occurrence {
     fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
         let mode = hard || self.force_hard_stop;
         match &mut self.child {
-            Child::Particles(runtime) => runtime.stop(mode),
+            Child::Particles(emitter) => emitter.stop(mode),
             Child::Sound { voice, .. } => {
                 if let Some(live) = voice.take() {
                     live.stop(mixer, mode);
@@ -570,9 +626,12 @@ pub(super) mod tests {
         let mut graph = Graph::new(Arc::new(source), &mut host)?;
         assert_eq!(graph.occurrences.len(), 11);
         assert!(matches!(graph.occurrences[0].child, Child::Sound { .. }));
+        // The first emitter of the nested visual: its own placement
+        // (-0.55, -0.085, 0.225) after the visual's (0, 0.7712, -0.0939).
         let nested = graph.occurrences[3].parent;
-        assert!((nested[1][3] + 0.0939).abs() < 0.0001);
-        assert!((nested[2][3] - 0.7712).abs() < 0.0001);
+        assert!((nested[0][3] - 0.55).abs() < 0.0001);
+        assert!((nested[1][3] - 0.1311).abs() < 0.0001);
+        assert!((nested[2][3] - 0.6862).abs() < 0.0001);
         let mut mixer = ObjectSounds::default();
         let mut random = ParticleRandom::new(1);
         graph.start(&mut mixer, Some(IDENTITY), &mut random)?;

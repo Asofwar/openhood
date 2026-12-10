@@ -178,6 +178,71 @@ time. Each start begins at the first element.
 - **Parameters.** Placement emit, size and alpha parameters do not reach
   sequences.
 
+## Particle emitters
+
+A kind 1 command runs a particle emitter (TS3W 1.67.2 vtable `0x103EDD0`).
+Particles live in the Swarm basis of the effect after the command's own
+placement, and the owner's pose maps them to the world when they are drawn.
+
+- **Start (`0x8F40C0`).** Script starts pass a zero argument, so an emitter
+  never prerolls. Start clears the cycle phase, the emission credit and the
+  wiggle clock. It draws the start delay, or the retrigger gap when no delay
+  is authored. With flag bit 19 it also starts the emitter random walk, which
+  bends the directional force until its timer runs out and is redrawn.
+- **Emission.** Continuous emission (`0x8FE3B0`) uses steps of at most
+  1/100 s. Each step adds the rate curve at the cycle phase to a fractional
+  credit. Flag bits 8, 9 and 10 multiply the rate by the transform scale, its
+  square or its cube. Burst (`0x8FEAB0`) and maintain (`0x8FE010`) work as in
+  metaparticles. Flag bit 27 kills all particles at each cycle boundary, bit 2
+  holds the last cycle, and bit 28 clamps the frame to the current cycle.
+- **Particle setup (`0x8FC540`).** Setup draws, in order:
+  1. the lifetime;
+  2. the start frame of an animated atlas;
+  3. the source point and the velocity, as for metaparticles;
+  4. the size, aspect, alpha and colour variations;
+  5. the rotation variation;
+  6. the per-axis offsets of the model rotation axis.
+
+  With flag bit 31 a path whose first point has time zero replaces steps 3,
+  and a timed last point replaces the lifetime (`0x921F20`). Flag bit 3
+  moves a stretched sprite half its projected length ahead.
+- **Motion.** Physics type 2 follows the path (`0x9228A0`). The particle
+  position is a cubic Hermite curve between the path points around its age,
+  with the volume centre and mean direction as the implicit start point.
+  Type 1, and type 0 with heavy drag, use substeps of 1/100 s with the
+  directional force, the attractor (bits 23 and 24) and drag. Other rows use
+  one trapezoidal step.
+- **Linked emitters (`0x91AF0E`, `0x8FD250`).** Placement flag 2 chains
+  emitters in command order, and placement flag 4 ends a chain. A particle
+  of a linked emitter that lives out its life, or is killed by a cycle,
+  continues in the next emitter. It starts again from age zero with a new
+  lifetime, and the receiver starts if it was idle. When a linked emitter
+  finishes, the receiver stops softly too.
+- **Size and alpha.** Without flag bit 25 the size scale applies at birth.
+  With bit 25 it applies to every draw. Bit 11 also applies the transform
+  scale at birth.
+- **Sprites.** Tiled textures step through their atlas cells by age and
+  frame speed. The screw rate turns a particle about the vertical axis
+  through the emitter, by its height or, with bit 29, by its horizontal
+  distance. Wiggles add sine offsets driven by the emitter clock.
+- **Model particles (flag bit 21, `0x8F7790`).** The draw resource is a
+  model instance in group 1. Alignments 2 to 4 point the model along the
+  velocity; other alignments keep its own axes. The extra float delays the
+  heading change, so the model eases towards a new heading over frames. A
+  quarter turn stands the Y-up model in the Z-up Swarm basis. The model then
+  spins about the authored axis curve plus its variation, and is scaled by
+  the size curve.
+- **Missing resources.** A sprite whose image is missing draws the
+  `birch_leaf` texture (DDS `290777A5194EC6FC`). A sprite whose draw mode
+  uses a material draws the material's diffuse map. A model particle always
+  keeps its model key, and a model missing from the resources draws nothing.
+- **Not reproduced.** OpenHood rejects rows with world gravity or wind,
+  surfaces other than the building floor collider, loop boxes, terrain maps,
+  and the placement selection and time-scale modifiers. Placement flag 8 has
+  no known effect on the emitter and is accepted. A visual without its own
+  LOD bounds keeps its components at the first level; TS3W then uses a table
+  of the effect manager, which OpenHood does not reproduce.
+
 ## Component records
 
 `component_sections` reads every effect section of the binary and types

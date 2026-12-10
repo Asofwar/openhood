@@ -6,6 +6,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
 use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
+mod emitter;
 mod graph;
 mod meta;
 mod sequence;
@@ -369,17 +370,59 @@ pub extern "C" fn openhood_visit_particle_frame_v2(
     visit_particle_frame(|packet| visit(context, packet))
 }
 
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_models_v1(
+    visit: Option<crate::particle_frame::ParticleModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    let Some((_, models, incomplete)) = particle_frame() else {
+        return -1;
+    };
+    for packet in &models {
+        visit(context, packet);
+    }
+    if incomplete {
+        -2
+    } else {
+        models.len() as isize
+    }
+}
+
 fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)) -> isize {
-    use crate::particle_frame::{ParticlePacketV1, ParticlePacketV2};
+    let Some((sprites, _, incomplete)) = particle_frame() else {
+        return -1;
+    };
+    for (packet, _keep_textures_alive) in &sprites {
+        visit(packet);
+    }
+    if incomplete {
+        -2
+    } else {
+        sprites.len() as isize
+    }
+}
+
+type SpritePackets = Vec<(
+    crate::particle_frame::ParticlePacketV2,
+    Arc<oh_assets::swarm::LoadedParticleEffect>,
+)>;
+
+/// A stable copy of the current frame's sprites and model particles, and
+/// whether a started effect could not contribute; `None` when unavailable.
+fn particle_frame() -> Option<(
+    SpritePackets,
+    Vec<crate::particle_frame::ParticleModelPacketV1>,
+    bool,
+)> {
+    use crate::particle_frame::{ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2};
     let mut snapshot = Vec::new();
+    let mut models = Vec::new();
     let mut incomplete = false;
     {
-        let Ok(readers) = READERS.lock() else {
-            return -1;
-        };
-        let Some(reader) = readers.active.as_ref() else {
-            return -1;
-        };
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
         incomplete |= reader
             .particle_scene
             .failed_starts
@@ -413,9 +456,27 @@ fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)
             });
             for (source, particle) in drawables {
                 let draw = particle.draw;
-                let Some(texture) = source.textures.get(&draw.primary) else {
-                    return -1;
-                };
+                if let Some(transform) = particle.model {
+                    models.push(ParticleModelPacketV1 {
+                        owner: guid,
+                        lot_id,
+                        model_type: particle.texture.type_id,
+                        model_group: particle.texture.group,
+                        model_instance: particle.texture.instance,
+                        transform,
+                        color: particle.rgba,
+                        sort_offset: draw.sort_offset,
+                        mode_word: draw.mode_word.unwrap_or_default(),
+                        flags: draw.flags,
+                        layer: draw.layer,
+                        format: draw.format,
+                        mode: draw.mode,
+                        mode_byte: draw.mode_byte.unwrap_or_default(),
+                        buffer: draw.buffer,
+                    });
+                    continue;
+                }
+                let texture = source.textures.get(&draw.primary)?;
                 let [[u0, v0], [u1, v1]] = particle.uv;
                 let packet = ParticlePacketV1 {
                     owner: guid,
@@ -455,14 +516,7 @@ fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)
             }
         }
     }
-    for (packet, _keep_textures_alive) in &snapshot {
-        visit(packet);
-    }
-    if incomplete {
-        -2
-    } else {
-        snapshot.len() as isize
-    }
+    Some((snapshot, models, incomplete))
 }
 
 #[cfg(test)]

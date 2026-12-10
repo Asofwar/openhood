@@ -158,6 +158,14 @@ pub struct ParticleRecord {
     pub uniform_scale: f32,
 }
 
+impl std::ops::Deref for ParticleRecord {
+    type Target = ParticleEmitter;
+
+    fn deref(&self) -> &ParticleEmitter {
+        &self.emitter
+    }
+}
+
 /// A particle whose every instance runs a named child effect.
 #[derive(Debug, PartialEq)]
 pub struct Metaparticle {
@@ -475,6 +483,81 @@ pub fn component_sections(input: &[u8]) -> Result<Vec<ComponentSection>, Error> 
             version,
             rows,
         });
+    }
+}
+
+/// One typed value of a Swarm material.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MaterialValue {
+    Float(f32),
+    Integer(u32),
+    Byte(u8),
+    Floats(Vec<f32>),
+    Integers(Vec<u32>),
+    Bytes(Vec<u8>),
+    Resource(u64),
+}
+
+/// A named material from the resource part of the Swarm binary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub id: u64,
+    pub header: u64,
+    pub properties: Vec<(u64, MaterialValue)>,
+}
+
+/// Reads the material records that follow the effect sections.
+pub fn materials(input: &[u8]) -> Result<Vec<Material>, Error> {
+    let mut reader = Reader::new(input);
+    if reader.u16()? != 2 {
+        return Err(Error::Unsupported("binary"));
+    }
+    loop {
+        let kind = reader.u16()?;
+        if kind == u16::MAX {
+            break;
+        }
+        let version = reader.u16()?;
+        for _ in 0..reader.count()? {
+            skip_effect_row(&mut reader, kind, version)?;
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let kind = reader.u16()?;
+        if kind == u16::MAX {
+            return Ok(out);
+        }
+        let version = reader.u16()?;
+        for _ in 0..reader.count()? {
+            match (kind, version) {
+                (0, 0) => reader.skip(135)?,
+                (1, 0) => {
+                    let id = reader.u64()?;
+                    let header = reader.u64()?;
+                    let properties = reader.values(9, |reader| {
+                        let key = reader.u64()?;
+                        let value = match reader.u8()? {
+                            0 => MaterialValue::Float(reader.float()?),
+                            1 => MaterialValue::Integer(reader.u32()?),
+                            2 => MaterialValue::Byte(reader.u8()?),
+                            3 => MaterialValue::Floats(reader.values(4, Reader::float)?),
+                            4 => MaterialValue::Integers(reader.values(4, Reader::u32)?),
+                            5 => MaterialValue::Bytes(reader.values(1, Reader::u8)?),
+                            6 => MaterialValue::Resource(reader.u64()?),
+                            _ => return Err(Error::Unsupported("material property")),
+                        };
+                        Ok((key, value))
+                    })?;
+                    out.push(Material {
+                        id,
+                        header,
+                        properties,
+                    });
+                }
+                _ => return Err(Error::Unsupported("resource section")),
+            }
+        }
     }
 }
 

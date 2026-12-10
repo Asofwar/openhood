@@ -129,6 +129,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
 }
 
 /// Per-frame inputs of one occurrence.
+#[derive(Clone, Copy)]
 pub(super) struct Frame {
     /// The owner's world pose, in the convention of [`Graph`].
     pub(super) pose: ParticlePose,
@@ -139,8 +140,8 @@ pub(super) struct Frame {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Walk {
-    timer: f32,
+pub(super) struct Walk {
+    pub(super) timer: f32,
     vertical: f32,
     horizontal: f32,
     heading: f32,
@@ -150,7 +151,7 @@ struct Walk {
 
 impl Walk {
     /// `0x921D20`.
-    fn new(
+    pub(super) fn new(
         desc: &RandomWalk,
         direction: [f32; 3],
         scheduled: bool,
@@ -195,7 +196,7 @@ impl Walk {
     }
 
     /// `0x921990`.
-    fn reroll(&mut self, desc: &RandomWalk, rng: &mut ParticleRandom) {
+    pub(super) fn reroll(&mut self, desc: &RandomWalk, rng: &mut ParticleRandom) {
         const TAU: f32 = std::f32::consts::TAU;
         self.timer += rng.uniform(desc.time);
         let strength = rng.uniform(desc.strength);
@@ -233,7 +234,7 @@ impl Walk {
     }
 
     /// `0x921BF0`.
-    fn apply(&self, force: &mut [f32; 3]) {
+    pub(super) fn apply(&self, force: &mut [f32; 3]) {
         let (v, h) = (self.vertical, self.horizontal);
         if v == 0. {
             if h != 0. {
@@ -295,7 +296,6 @@ pub(super) struct Meta {
     active: bool,
     stopping: bool,
     hard_stop: bool,
-    preroll: bool,
     phase: f64,
     cycle: u32,
     credit: f32,
@@ -340,7 +340,6 @@ impl Meta {
             active: false,
             stopping: false,
             hard_stop: false,
-            preroll: false,
             phase: 0.,
             cycle: 0,
             credit: 0.,
@@ -380,8 +379,8 @@ impl Meta {
             0.
         };
         self.hard_stop = false;
-        // The first update after a start also covers the authored preroll.
-        self.preroll = true;
+        // A start from a script passes a zero argument, which never prerolls:
+        // `0x8E5050` keeps the preroll flag only for a nonzero argument.
     }
 
     /// `0x8EAD50`.
@@ -420,10 +419,6 @@ impl Meta {
         }
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
-        if self.preroll {
-            dt += m.emit.preroll;
-            self.preroll = false;
-        }
         if m.flags & CLAMP_TO_CYCLE != 0 && !self.stopping {
             let left = ((1. - self.phase) * f64::from(m.rate_period)) as f32 - 0.01;
             if left <= 0. {
@@ -921,7 +916,7 @@ impl Meta {
 }
 
 /// `0x8C4130`: a curve evaluated at `t` without clamping the key index.
-fn sample(curve: &[f32], t: f32, fallback: f32) -> f32 {
+pub(super) fn sample(curve: &[f32], t: f32, fallback: f32) -> f32 {
     match curve {
         [] => fallback,
         [one] => *one,
@@ -938,7 +933,7 @@ fn sample(curve: &[f32], t: f32, fallback: f32) -> f32 {
     }
 }
 
-fn sample_color(curve: &[[f32; 3]], t: f32) -> [f32; 3] {
+pub(super) fn sample_color(curve: &[[f32; 3]], t: f32) -> [f32; 3] {
     std::array::from_fn(|axis| {
         let channel: Vec<f32> = curve.iter().map(|key| key[axis]).collect();
         sample(&channel, t, 1.)
@@ -946,7 +941,7 @@ fn sample_color(curve: &[[f32; 3]], t: f32) -> [f32; 3] {
 }
 
 /// `0x8E4700`: the polynomial arctangent used for headings.
-fn fast_atan2(y: f32, x: f32) -> f32 {
+pub(super) fn fast_atan2(y: f32, x: f32) -> f32 {
     use std::f32::consts::FRAC_PI_4;
     let ay = y.abs() + 1e-10;
     let r = (ay - x.abs()) / (ay + x.abs());
@@ -964,7 +959,7 @@ fn fast_atan2(y: f32, x: f32) -> f32 {
 }
 
 /// `0x8D97A0`: one draw per axis.
-fn box_sample(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
+pub(super) fn box_sample(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
     let x = rng.uniform([lo[0], hi[0]]);
     let y = rng.uniform([lo[1], hi[1]]);
     let z = rng.uniform([lo[2], hi[2]]);
@@ -972,7 +967,7 @@ fn box_sample(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] 
 }
 
 /// `0x92BEB0`: box draws until one falls inside the inscribed ellipsoid.
-fn ellipsoid(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
+pub(super) fn ellipsoid(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
     let centre: [f32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5);
     let inverse: [f32; 3] = std::array::from_fn(|i| {
         let half = (hi[i] - centre[i]) * (hi[i] - centre[i]);
@@ -994,7 +989,7 @@ fn ellipsoid(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
 }
 
 /// `0x92C0F0`: rejection sampling of a torus of the given tube width.
-fn torus(lo: [f32; 3], hi: [f32; 3], width: f32, rng: &mut ParticleRandom) -> [f32; 3] {
+pub(super) fn torus(lo: [f32; 3], hi: [f32; 3], width: f32, rng: &mut ParticleRandom) -> [f32; 3] {
     loop {
         let x = (rng.unit() * 2. - 1.) as f32;
         let y = (rng.unit() * 2. - 1.) as f32;
@@ -1010,7 +1005,7 @@ fn torus(lo: [f32; 3], hi: [f32; 3], width: f32, rng: &mut ParticleRandom) -> [f
 }
 
 /// Splits a uniformly scaled affine transform into rotation and scale.
-fn split(m: &ParticlePose) -> ([[f32; 3]; 3], f32) {
+pub(super) fn split(m: &ParticlePose) -> ([[f32; 3]; 3], f32) {
     let scale = (0..3).map(|r| m[r][0] * m[r][0]).sum::<f32>().sqrt();
     let inverse = if scale > 0. { 1. / scale } else { 0. };
     (
@@ -1019,11 +1014,11 @@ fn split(m: &ParticlePose) -> ([[f32; 3]; 3], f32) {
     )
 }
 
-fn transform_point(m: &ParticlePose, p: [f32; 3]) -> [f32; 3] {
+pub(super) fn transform_point(m: &ParticlePose, p: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
 }
 
-fn rotate(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(super) fn rotate(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| r[i][0] * v[0] + r[i][1] * v[1] + r[i][2] * v[2])
 }
 
@@ -1039,7 +1034,7 @@ fn placed(position: [f32; 3]) -> ParticlePose {
 }
 
 /// The world pose of a child given its transform in the owner's Swarm basis.
-fn child_pose(owner: ParticlePose, local: &ParticlePose) -> ParticlePose {
+pub(super) fn child_pose(owner: ParticlePose, local: &ParticlePose) -> ParticlePose {
     compose(owner, super::graph::from_swarm(*local))
 }
 
@@ -1050,7 +1045,7 @@ fn heading_frame(turns: f32) -> [[f32; 3]; 3] {
 }
 
 /// `0x8E5DC0` for alignments 2 to 4: an axis follows the velocity.
-fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
+pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
     let length = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
     let mut d = velocity;
     if length > 1e-4 {

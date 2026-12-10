@@ -40,8 +40,8 @@ pub struct ParticleEffect {
     pub components: Vec<ParticleComponent>,
     /// Root commands in authored order, including sound and child visuals.
     pub commands: Vec<VisualCommand>,
-    /// Graph-wide emitters, addressed by `CommandTarget::Particle`.
-    pub emitters: Vec<ParticleEmitter>,
+    /// Graph-wide emitter rows, addressed by `CommandTarget::Particle`.
+    pub emitters: Vec<ParticleRecord>,
     /// Graph-wide sounds, addressed by `CommandTarget::Sound`.
     pub sounds: Vec<SoundEffect>,
     /// Graph-wide child visuals, addressed by `CommandTarget::Visual`.
@@ -545,7 +545,7 @@ struct VisualGraphReader<'a> {
     visual_rows: &'a [&'a [u8]],
     meta_rows: &'a [&'a [u8]],
     sequence_rows: &'a [&'a [u8]],
-    emitters: Vec<ParticleEmitter>,
+    emitters: Vec<ParticleRecord>,
     sounds: Vec<SoundEffect>,
     subvisuals: Vec<VisualNode>,
     metaparticles: Vec<Metaparticle>,
@@ -759,8 +759,11 @@ impl VisualGraphReader<'_> {
     }
 }
 
-fn read_particle(data: &[u8]) -> Result<ParticleEmitter, Error> {
-    read_particle_head(&mut Reader::new(data))
+fn read_particle(data: &[u8]) -> Result<ParticleRecord, Error> {
+    match read_component(1, 5, data)? {
+        Component::Particle(row) => Ok(*row),
+        _ => Err(Error::Invalid("particle row")),
+    }
 }
 
 /// Reads the emitter fields at the start of a kind 1 row.
