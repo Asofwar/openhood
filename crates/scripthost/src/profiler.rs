@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use crate::ffi::ManagedProfileBridge;
 
-const EVENT_CAPACITY: usize = 1 << 20;
+/// Default queue size: room for the bursts of a saved world load.
+const EVENT_CAPACITY: usize = 1 << 22;
+/// Largest accepted `OPENHOOD_PROFILE_EVENT_CAPACITY`.
+const MAX_EVENT_CAPACITY: usize = 1 << 26;
 const GC_EVENT_CAPACITY: usize = 1 << 16;
 static NEXT_THREAD: AtomicUsize = AtomicUsize::new(1);
 
@@ -221,9 +224,21 @@ struct Frame {
     child_ns: u64,
 }
 
+/// Queue size from `OPENHOOD_PROFILE_EVENT_CAPACITY`, or the default.
+fn event_capacity(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|capacity| (1..=MAX_EVENT_CAPACITY).contains(capacity))
+        .unwrap_or(EVENT_CAPACITY)
+}
+
 impl Profiler {
     pub(crate) fn new() -> Self {
-        Self::with_capacity(EVENT_CAPACITY)
+        Self::with_capacity(event_capacity(
+            std::env::var("OPENHOOD_PROFILE_EVENT_CAPACITY")
+                .ok()
+                .as_deref(),
+        ))
     }
 
     fn with_capacity(capacity: usize) -> Self {
@@ -655,6 +670,16 @@ mod tests {
         assert_eq!(profile.capture.repeated_gc_starts, 0);
         assert_eq!(profile.capture.unmatched_gc_ends, 0);
         assert_eq!(profile.capture.open_gc_pauses, 0);
+    }
+
+    #[test]
+    fn event_capacity_is_configurable_within_bounds() {
+        assert_eq!(event_capacity(None), EVENT_CAPACITY);
+        assert_eq!(event_capacity(Some("4096")), 4096);
+        for rejected in ["0", "-1", "x", "", "67108865"] {
+            assert_eq!(event_capacity(Some(rejected)), EVENT_CAPACITY, "{rejected}");
+        }
+        assert_eq!(event_capacity(Some("67108864")), MAX_EVENT_CAPACITY);
     }
 
     #[test]
