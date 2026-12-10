@@ -16,6 +16,7 @@ const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
 const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
 const PHYSICS_COMPONENT: u32 = 0x1a8f_eb14;
+const SIM_COMPONENT: u32 = 0x2270_6efa;
 /// Component tag for an object's native SACS animation owner.
 pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
 
@@ -152,6 +153,10 @@ pub struct Placement<'a> {
     pub animation_ref: Option<u16>,
     /// Saved controller slots in the Animation component's version 1 table.
     pub animation_controller_count: usize,
+    /// Track priorities of the saved slots whose root controller is non-null.
+    pub animation_tracks: Vec<u32>,
+    /// Key ordinals stored by the Sim component: the current outfit and a second key.
+    pub sim_outfit_refs: Option<[u16; 2]>,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
     pub visual_state: Option<(u32, u32)>,
     /// Version-six script metadata if this placement has a verified managed link.
@@ -187,6 +192,8 @@ impl<'a> Placements<'a> {
             let mut model_keys = None;
             let mut animation_ref = None;
             let mut animation_controller_count = 0;
+            let mut animation_tracks = Vec::new();
+            let mut sim_outfit_refs = None;
             let mut visual_state = None;
             let mut script = None;
             let mut footprint = None;
@@ -224,12 +231,24 @@ impl<'a> Placements<'a> {
                             ));
                         })
                         .map_err(Error::from),
-                    (0xee17_c6ad, 7) => {
-                        animation::read_component(&mut reader).map(|(key, count)| {
-                            animation_ref = Some(key);
-                            animation_controller_count = count;
+                    (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
+                        animation_ref = Some(component.rig);
+                        animation_controller_count = component.tracks.len();
+                        animation_tracks = component
+                            .tracks
+                            .into_iter()
+                            .filter_map(|(priority, present)| present.then_some(priority))
+                            .collect();
+                    }),
+                    (SIM_COMPONENT, _) => reader
+                        .array::<4>()
+                        .map(|body| {
+                            sim_outfit_refs = Some([
+                                u16::from_le_bytes([body[0], body[1]]),
+                                u16::from_le_bytes([body[2], body[3]]),
+                            ]);
                         })
-                    }
+                        .map_err(Error::from),
                     (FOOTPRINT_COMPONENT, 3) => {
                         read_footprint(&mut reader).map(|value| footprint = Some(value))
                     }
@@ -283,6 +302,8 @@ impl<'a> Placements<'a> {
                 model_keys,
                 animation_ref,
                 animation_controller_count,
+                animation_tracks,
+                sim_outfit_refs,
                 visual_state,
                 script,
                 footprint,
@@ -548,7 +569,7 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             table(reader, 68, "lot object tree instances")?;
             0
         }
-        (0x2270_6efa, _) | (0x61bd_317c, 1) => 4,
+        (0x61bd_317c, 1) => 4,
         (0x61bd_317c, 2) => {
             reader.skip(4)?;
             usize::from(reader.array::<1>()?[0] != 0) * 28

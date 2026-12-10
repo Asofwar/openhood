@@ -1,0 +1,437 @@
+//! Queries the first loaded Sim makes about its components, slots and lot.
+//!
+//! The rules are described in `docs/scriptcore/Animation.md`, `CASUtils.md`,
+//! `Slots.md` and `World.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use oh_dbpf::Tgi;
+
+use super::{record_unimplemented, saved_point_lot, READERS};
+use crate::saved_world_objects::SavedWorldObject;
+
+/// Track state of a native Animation component.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AnimationTracks {
+    /// Priorities whose saved controller is present.
+    saved: BTreeSet<u32>,
+    /// Poses pushed since the load, by priority.
+    poses: BTreeMap<u32, Tgi>,
+}
+
+impl AnimationTracks {
+    fn has(&self, priority: u32) -> bool {
+        self.saved.contains(&priority) || self.poses.contains_key(&priority)
+    }
+}
+
+/// Saved component state of one placement.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SavedComponents {
+    /// Present when the placement has an Animation component.
+    animation: Option<AnimationTracks>,
+    /// Present when the placement has a Sim component; `None` inside is a null outfit key.
+    sim_outfit: Option<Option<Tgi>>,
+}
+
+impl SavedComponents {
+    pub(crate) fn from_saved(object: &SavedWorldObject) -> Self {
+        let animation_component = object.animation_rig.is_some()
+            || object.animation_has_controllers
+            || !object.animation_tracks.is_empty();
+        Self {
+            animation: animation_component.then(|| AnimationTracks {
+                saved: object.animation_tracks.iter().copied().collect(),
+                poses: BTreeMap::new(),
+            }),
+            sim_outfit: object.sim_component.then_some(object.sim_outfit),
+        }
+    }
+
+    pub(crate) fn has_pose(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(|tracks| !tracks.poses.is_empty())
+    }
+}
+
+/// Native layout of a resource key: type, group, then instance.
+fn key_bytes(key: Option<Tgi>) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    if let Some(key) = key {
+        bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
+        bytes[4..8].copy_from_slice(&key.group.to_le_bytes());
+        bytes[8..].copy_from_slice(&key.instance.to_le_bytes());
+    }
+    bytes
+}
+
+fn key_from_bytes(bytes: [u8; 16]) -> Tgi {
+    Tgi {
+        type_id: u32::from_le_bytes(bytes[..4].try_into().expect("resource type")),
+        group: u32::from_le_bytes(bytes[4..8].try_into().expect("resource group")),
+        instance: u64::from_le_bytes(bytes[8..].try_into().expect("resource instance")),
+    }
+}
+
+/// What the reader knows about an object's components.
+enum Known<T> {
+    /// No such object: the original returns its default.
+    Missing,
+    /// An object created after the load, whose components are not modelled.
+    Unmodelled,
+    Saved(T),
+}
+
+fn with_components<R>(guid: u64, read: impl FnOnce(&mut SavedComponents) -> R) -> Known<R> {
+    let Ok(mut readers) = READERS.lock() else {
+        return Known::Missing;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return Known::Missing;
+    };
+    if reader.world.handle_for_guid(guid).is_none() {
+        return Known::Missing;
+    }
+    match reader.components.get_mut(&guid) {
+        Some(components) => Known::Saved(read(components)),
+        None => Known::Unmodelled,
+    }
+}
+
+/// `Animation_HasAnimation`: a present controller on the track with this priority.
+pub(crate) fn has_animation(guid: u64, priority: u32) -> u8 {
+    match with_components(guid, |components| {
+        components
+            .animation
+            .as_ref()
+            .is_some_and(|tracks| tracks.has(priority))
+    }) {
+        Known::Missing => 0,
+        Known::Saved(present) => u8::from(present),
+        Known::Unmodelled => {
+            record_unimplemented("Animation_HasAnimation");
+            0
+        }
+    }
+}
+
+/// `Animation_PlayPose`: holds the clip on the track with this priority.
+pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
+    let clip = key_from_bytes(clip);
+    let known = with_components(guid, |components| {
+        if let Some(tracks) = components.animation.as_mut() {
+            tracks.poses.insert(priority, clip);
+        }
+    });
+    if matches!(known, Known::Unmodelled) {
+        record_unimplemented("Animation_PlayPose");
+    }
+}
+
+/// `CASUtils_GetOutfitInGameObjectImpl`: the Sim component's current outfit key.
+pub(crate) fn outfit(guid: u64) -> [u8; 16] {
+    match with_components(guid, |components| components.sim_outfit) {
+        Known::Missing => key_bytes(None),
+        Known::Saved(outfit) => key_bytes(outfit.flatten()),
+        Known::Unmodelled => {
+            record_unimplemented("CASUtils_GetOutfitInGameObjectImpl");
+            key_bytes(None)
+        }
+    }
+}
+
+/// `Slots_GetContainedObjectImpl`: the saved child occupying a named slot.
+///
+/// Standalone effects follow a slot without occupying it.
+pub(crate) fn contained_object(parent: u64, slot: u32) -> u64 {
+    if slot == 0 {
+        return 0;
+    }
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0;
+    };
+    let world = &reader.world;
+    let has_slots = world
+        .handle_for_guid(parent)
+        .and_then(|handle| world.get(handle))
+        .is_some_and(|object| object.slot_resource.is_some());
+    if !has_slots {
+        return 0;
+    }
+    occupant(
+        world.iter().filter_map(|object| {
+            let attached = object.transform?.parent?;
+            Some((object.guid, attached.guid, attached.slot_hash))
+        }),
+        |guid| world.effect(guid).is_some(),
+        parent,
+        slot,
+    )
+}
+
+/// First non-effect child attached to `parent` at `slot`, or zero.
+fn occupant(
+    children: impl IntoIterator<Item = (u64, u64, u32)>,
+    is_effect: impl Fn(u64) -> bool,
+    parent: u64,
+    slot: u32,
+) -> u64 {
+    children
+        .into_iter()
+        .find(|&(child, owner, hash)| owner == parent && hash == slot && !is_effect(child))
+        .map_or(0, |(child, _, _)| child)
+}
+
+/// `LotLocation` as the managed structure lays it out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LotLocation {
+    pub(crate) x: i32,
+    pub(crate) z: i32,
+    pub(crate) level: i8,
+    pub(crate) room: i16,
+}
+
+/// Fills the location without touching the room when no lot is found.
+#[allow(unsafe_code)]
+fn write_lot_location(out: *mut c_void, location: LotLocation, with_room: bool) {
+    let out = out.cast::<u8>();
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        out.cast::<[u8; 4]>()
+            .write_unaligned(location.x.to_le_bytes());
+        out.add(4)
+            .cast::<[u8; 4]>()
+            .write_unaligned(location.z.to_le_bytes());
+        out.add(8).write(location.level as u8);
+        if with_room {
+            out.add(10)
+                .cast::<[u8; 2]>()
+                .write_unaligned(location.room.to_le_bytes());
+        }
+    }
+}
+
+/// `World_GetLotLocationImpl`: the lot under a world position and the tile on it.
+pub(crate) fn lot_location(position: [f32; 3], out: *mut c_void, definition: i32) -> u64 {
+    const ENTRY: &str = "World_GetLotLocationImpl";
+    let outside = LotLocation {
+        x: -1,
+        z: -1,
+        level: 0,
+        room: 0,
+    };
+    let Some(found) = saved_point_lot(position) else {
+        record_unimplemented(ENTRY);
+        write_lot_location(out, outside, false);
+        return 0;
+    };
+    let Some((package, lot)) = found else {
+        write_lot_location(out, outside, false);
+        return 0;
+    };
+    let located = crate::save_handles::lot_location_on_lot(&package, lot, position, definition)
+        .ok()
+        .and_then(|([x, z], level, room)| {
+            Some(LotLocation {
+                x,
+                z,
+                level: i8::try_from(level).ok()?,
+                room,
+            })
+        });
+    match located {
+        Some(location) => {
+            write_lot_location(out, location, true);
+            lot
+        }
+        None => {
+            record_unimplemented(ENTRY);
+            write_lot_location(out, outside, false);
+            0
+        }
+    }
+}
+
+/// `World_GetObjectTombRoomIdImpl`: room of definition zero at the object's floor point.
+pub(crate) fn tomb_room(guid: u64) -> i16 {
+    const ENTRY: &str = "World_GetObjectTombRoomIdImpl";
+    let placed = super::with_object(guid, |object| {
+        object.location.is_some() && object.transform.is_some()
+    });
+    if placed != Some(true) {
+        return -1;
+    }
+    let [x, y, z] = super::object_position(guid);
+    let floor = [x, y - super::object_height_above_floor(guid), z];
+    let Some(found) = saved_point_lot(floor) else {
+        record_unimplemented(ENTRY);
+        return -1;
+    };
+    let Some((package, lot)) = found else {
+        return -1;
+    };
+    crate::save_handles::room_at_lot_position(&package, lot, floor, 0).unwrap_or_else(|_| {
+        record_unimplemented(ENTRY);
+        -1
+    })
+}
+
+/// Which text a lot query returns.
+#[derive(Clone, Copy)]
+pub(crate) enum LotText {
+    /// The localized name, or its key when the locale has no string for it.
+    Name,
+    NameKey,
+    AddressKey,
+}
+
+/// 64-bit FNV-1 over the lowercase UTF-16 units of a localization key.
+pub(crate) fn localization_hash(key: &str) -> u64 {
+    key.encode_utf16()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, unit| {
+            let lower = char::from_u32(u32::from(unit))
+                .filter(char::is_ascii_uppercase)
+                .map_or(unit, |c| c.to_ascii_lowercase() as u16);
+            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(lower)
+        })
+}
+
+/// Text of a lot, or `None` for an unknown lot.
+pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
+    let entry = match text {
+        LotText::Name => "World_GetLotName",
+        LotText::NameKey => "World_GetLotNameKey",
+        LotText::AddressKey => "World_GetLotAddressKey",
+    };
+    let known = READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()
+        .is_some_and(|reader| reader.lot_ids.contains(&lot));
+    if !known {
+        return None;
+    }
+    let keys = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .and_then(|package| crate::save_handles::lot_text_keys(&package, lot).ok());
+    let Some([name, _, address]) = keys else {
+        record_unimplemented(entry);
+        return None;
+    };
+    Some(match text {
+        LotText::NameKey => name,
+        LotText::AddressKey => address,
+        LotText::Name if name.is_empty() => name,
+        LotText::Name => match localized(localization_hash(&name)) {
+            Some(Some(localized)) => localized,
+            Some(None) => name,
+            None => {
+                record_unimplemented(entry);
+                name
+            }
+        },
+    })
+}
+
+/// Looks a key up in the game's locale; `None` when the tables cannot be loaded.
+fn localized(key: u64) -> Option<Option<String>> {
+    static STRINGS: OnceLock<Option<oh_assets::catalog::Localization>> = OnceLock::new();
+    let strings = STRINGS.get_or_init(|| {
+        let locale = oh_formats::stbl::locale_id(&crate::game_locale::configured())?;
+        let vfs = crate::resources::player_vfs().ok()?;
+        Some(
+            oh_assets::catalog::Catalog::new(vfs, locale)
+                .ok()?
+                .localization(),
+        )
+    });
+    Some(strings.as_ref()?.text(key).map(str::to_owned))
+}
+
+/// Returns a lot text as a Mono-owned wide string, or null.
+pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
+    let Some(value) = lot_text(lot, text) else {
+        return std::ptr::null_mut();
+    };
+    let units = value.encode_utf16().collect::<Vec<_>>();
+    crate::resources::task_string(&units, 0u16).map_or(std::ptr::null_mut(), |value| value.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_first_saved_child_in_a_slot_but_not_an_effect() {
+        let children = [(1, 9, 5), (2, 9, 7), (3, 9, 7), (4, 8, 7)];
+        assert_eq!(occupant(children, |child| child == 2, 9, 7), 3);
+        assert_eq!(occupant(children, |_| false, 9, 7), 2);
+        assert_eq!(occupant(children, |_| false, 9, 6), 0);
+        assert_eq!(occupant(children, |_| false, 7, 7), 0);
+    }
+
+    #[test]
+    fn tracks_saved_controllers_and_poses_by_priority() {
+        let mut tracks = AnimationTracks {
+            saved: [10_000].into(),
+            poses: BTreeMap::new(),
+        };
+        assert!(tracks.has(10_000));
+        assert!(!tracks.has(5));
+        tracks.poses.insert(5, key_from_bytes([1; 16]));
+        assert!(tracks.has(5));
+    }
+
+    #[test]
+    fn round_trips_the_native_resource_key_layout() {
+        let key = Tgi {
+            type_id: 0x0102_0304,
+            group: 0x0506_0708,
+            instance: 0x090a_0b0c_0d0e_0f10,
+        };
+        let bytes = key_bytes(Some(key));
+        assert_eq!(bytes[..4], [4, 3, 2, 1]);
+        assert_eq!(key_from_bytes(bytes), key);
+        assert_eq!(key_bytes(None), [0; 16]);
+    }
+
+    #[test]
+    fn hashes_localization_keys_case_insensitively() {
+        assert_eq!(
+            localization_hash("DOT08_World/Occupied/LotName:Lot12"),
+            0xa3bc_80f0_84ad_ab21
+        );
+        assert_eq!(
+            localization_hash("dot08_world/occupied/lotname:lot12"),
+            0xa3bc_80f0_84ad_ab21
+        );
+    }
+
+    #[test]
+    fn writes_the_managed_lot_location_layout() {
+        let mut bytes = [0xaau8; 12];
+        let location = LotLocation {
+            x: 3,
+            z: -1,
+            level: -2,
+            room: 0x0102,
+        };
+        write_lot_location(bytes.as_mut_ptr().cast(), location, false);
+        assert_eq!(
+            bytes,
+            [3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xaa, 0xaa, 0xaa]
+        );
+        write_lot_location(bytes.as_mut_ptr().cast(), location, true);
+        assert_eq!(bytes[10..], [2, 1]);
+    }
+}

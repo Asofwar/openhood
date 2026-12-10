@@ -132,6 +132,8 @@ struct Reader {
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
+    components: HashMap<u64, component_queries::SavedComponents>,
+    #[cfg(native_stubs)]
     footprints: HashMap<u64, footprints::ObjectFootprint>,
     world: NativeObjects,
     #[cfg(native_stubs)]
@@ -164,6 +166,8 @@ struct Reader {
 
 #[cfg(native_stubs)]
 pub(crate) mod camera;
+#[cfg(native_stubs)]
+pub(crate) mod component_queries;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
@@ -301,6 +305,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
+            components: HashMap::new(),
+            #[cfg(native_stubs)]
             footprints: HashMap::new(),
             world,
             #[cfg(native_stubs)]
@@ -405,6 +411,24 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        Ok(())
+    }
+
+    /// Installs the saved component state read by the first-Sim queries.
+    #[cfg(native_stubs)]
+    pub(crate) fn set_components(
+        &self,
+        components: HashMap<u64, component_queries::SavedComponents>,
+    ) -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+        readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == self.handle)
+            .context("saved native reader was unmounted")?
+            .components = components;
         Ok(())
     }
 }
@@ -1014,7 +1038,11 @@ pub(super) fn static_slot_rig(guid: u64) -> Option<Tgi> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
     let &(rig, has_controllers) = reader.animation_rigs.get(&guid)?;
-    if has_controllers || reader.time_controllers.contains_key(&guid) {
+    let posed = reader
+        .components
+        .get(&guid)
+        .is_some_and(component_queries::SavedComponents::has_pose);
+    if has_controllers || posed || reader.time_controllers.contains_key(&guid) {
         return None;
     }
     (rig.type_id == oh_formats::types::RIG).then_some(rig)

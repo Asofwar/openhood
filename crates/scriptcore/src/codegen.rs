@@ -407,6 +407,51 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
             ),
+            ("ScriptCore.Slots", "Slots_GetContainedObjectImpl") => (
+                Scalar("u64"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::component_queries::contained_object(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Animation", "Animation_GetClipInstanceIdForAges") => (
+                Scalar("u64"), &[AbiKind::WideString, Scalar("u32"), Scalar("u32")],
+                "crate::clip_ids::clip_instance_id(unsafe { crate::wide_path(_arg0) }, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Animation", "Animation_HasAnimation") => (
+                Scalar("u8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::component_queries::has_animation(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Animation", "Animation_PlayPose") => (
+                Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_GetOutfitInGameObjectImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u64")],
+                "NativeAggregate16(crate::saved_native_reader::component_queries::outfit(_arg0))",
+            ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetOption") => (
+                Scalar("i8"), &[AbiKind::WideString, Pointer],
+                "unsafe { crate::device_config::get_option(crate::wide_path(_arg0), _arg1) }",
+            ),
+            ("ScriptCore.World", "World_IsEditInGameFromWBModeImpl") => (Scalar("i8"), &[], "0"),
+            ("ScriptCore.World", "World_GetLotLocationImpl") => (
+                Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
+                "crate::saved_native_reader::component_queries::lot_location(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetObjectTombRoomIdImpl") => (
+                Scalar("i16"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetLotName") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Name)",
+            ),
+            ("ScriptCore.World", "World_GetLotNameKey") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::NameKey)",
+            ),
+            ("ScriptCore.World", "World_GetLotAddressKey") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::AddressKey)",
+            ),
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
@@ -1231,6 +1276,108 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn binds_the_first_sim_component_and_lot_queries() {
+        let cases = [
+            (
+                "ScriptCore.Slots",
+                "Slots_GetContainedObjectImpl",
+                "u64",
+                json!([{"name": "parent", "kind": "u64"}, {"name": "slot", "kind": "u32"}]),
+                "component_queries::contained_object(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_GetClipInstanceIdForAges",
+                "u64",
+                json!([{"name": "name", "kind": "wstr"}, {"name": "a", "kind": "u32"}, {"name": "b", "kind": "u32"}]),
+                "crate::clip_ids::clip_instance_id(",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_HasAnimation",
+                "u8",
+                json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}]),
+                "component_queries::has_animation(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_PlayPose",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}, {"name": "clip", "kind": "aggregate:16"}]),
+                "component_queries::play_pose(_arg0, _arg1, _arg2.0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_GetOutfitInGameObjectImpl",
+                "aggregate:16",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::outfit(_arg0)",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetOption",
+                "i8",
+                json!([{"name": "name", "kind": "wstr"}, {"name": "value", "kind": "ptr"}]),
+                "crate::device_config::get_option(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsEditInGameFromWBModeImpl",
+                "i8",
+                json!([]),
+                "World_IsEditInGameFromWBModeImpl",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotLocationImpl",
+                "u64",
+                json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
+                "component_queries::lot_location(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetObjectTombRoomIdImpl",
+                "i16",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::tomb_room(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotName",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::Name)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotNameKey",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::NameKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotAddressKey",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::AddressKey)",
+            ),
+        ];
+        for (class, entry, result, arguments, body) in cases {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(body), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

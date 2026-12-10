@@ -538,6 +538,19 @@ pub(super) fn room_at_lot_position(
     position: [f32; 3],
     definition: i32,
 ) -> Result<i16> {
+    Ok(lot_location_on_lot(package, lot_id, position, definition)?.2)
+}
+
+/// Lot-local tile, level and room of a world position on an ordinary saved lot.
+///
+/// The tile is the lot-local position rounded down; the level and room follow
+/// the room lookup's level selection.
+pub(super) fn lot_location_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    definition: i32,
+) -> Result<([i32; 2], i32, i16)> {
     use lot::rooms;
 
     let (local, dimensions, lowest, level) = saved_lot_point(package, lot_id, position, true)?;
@@ -548,7 +561,21 @@ pub(super) fn room_at_lot_position(
         "room grid does not match LDES"
     );
     let layer = u32::try_from(level - lowest)?;
-    Ok(grid.room(local, layer).unwrap_or(0))
+    let room = grid.room(local, layer).unwrap_or(0);
+    Ok((local.map(|value| value.floor() as i32), level, room))
+}
+
+/// Name, description and address keys from a saved lot's descriptor.
+pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[String; 3]> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    Ok(lot::parse_description(&bytes)?.text_keys)
 }
 
 #[derive(Clone, Copy)]
@@ -1296,6 +1323,20 @@ fn stage_native_world(
             .collect();
         handles.set_visual_bindings(bindings, animation_rigs)?;
     }
+    handles.set_components(
+        saved
+            .objects
+            .iter()
+            .map(|object| {
+                (
+                    object.guid,
+                    crate::saved_native_reader::component_queries::SavedComponents::from_saved(
+                        object,
+                    ),
+                )
+            })
+            .collect(),
+    )?;
     handles.set_footprints(
         saved
             .objects

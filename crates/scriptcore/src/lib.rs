@@ -51,7 +51,13 @@ mod boot_events;
 #[allow(unsafe_code)]
 mod catalog_products;
 #[cfg(any(native_stubs, test))]
+mod clip_ids;
+#[cfg(any(native_stubs, test))]
+mod device_config;
+#[cfg(any(native_stubs, test))]
 mod footprints;
+#[cfg(native_stubs)]
+mod game_locale;
 #[cfg(any(native_stubs, test))]
 mod name_guid_lookup;
 #[cfg(native_stubs)]

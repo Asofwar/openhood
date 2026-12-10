@@ -104,6 +104,7 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.class, 1);
         assert_eq!(lot.subtype, (version >= 43).then_some(9));
         assert_eq!(lot.tail, [7, 8]);
+        assert_eq!(lot.text_keys, ["N", "", "A"]);
         for end in 0..bytes.len() - 2 {
             assert!(lot::parse_description(&bytes[..end]).is_err());
         }
@@ -132,6 +133,14 @@ fn compositor_keeps_external_ordinals_and_internal_rule_ids() {
     assert!(lot::parse_compositor(&bytes).is_err());
 }
 
+#[test]
+fn rejects_descriptor_text_that_is_not_utf16() {
+    let mut bytes = descriptor(69);
+    let name = bytes.iter().rposition(|&byte| byte == b'N').unwrap();
+    bytes[name..name + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+    assert!(lot::parse_description(&bytes).is_err());
+}
+
 fn descriptor(version: u16) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
     bytes.extend([0; 24]);
@@ -143,7 +152,11 @@ fn descriptor(version: u16) -> Vec<u8> {
     bytes.extend([10f32, 2., -15., 1.].into_iter().flat_map(f32::to_le_bytes));
     words(&mut bytes, &[25, 40]);
     bytes.extend([0; 24]);
-    words(&mut bytes, &[0, 0, 0, 1]);
+    words(&mut bytes, &[1]);
+    bytes.extend([b'N', 0]);
+    words(&mut bytes, &[0, 1]);
+    bytes.extend([b'A', 0]);
+    words(&mut bytes, &[1]);
     if version >= 43 {
         words(&mut bytes, &[9]);
     }

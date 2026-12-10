@@ -67,6 +67,12 @@ pub(crate) struct SavedWorldObject {
     pub(crate) animation_rig: Option<Tgi>,
     #[cfg(native_stubs)]
     pub(crate) animation_has_controllers: bool,
+    /// Priorities of the saved Animation tracks whose controller is present.
+    #[cfg(native_stubs)]
+    pub(crate) animation_tracks: Vec<u32>,
+    /// Outfit key of the Sim component; `None` without the component or for a null key.
+    #[cfg(native_stubs)]
+    pub(crate) sim_outfit: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
     /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
     #[cfg(native_stubs)]
@@ -354,6 +360,15 @@ fn join_placement(
             .flatten(),
         #[cfg(native_stubs)]
         animation_has_controllers: placement.animation_controller_count != 0,
+        #[cfg(native_stubs)]
+        animation_tracks: placement.animation_tracks.clone(),
+        #[cfg(native_stubs)]
+        sim_outfit: placement
+            .sim_outfit_refs
+            .map(|[outfit, _]| resolve_key(keys, outfit))
+            .transpose()
+            .context("saved Sim outfit reference")?
+            .flatten(),
         model_source: placement
             .model_keys
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())

@@ -4,6 +4,8 @@
 
 `OpenHood.Compat.AssemblyRewriter.Rewrite(byte[])` перенаправляет ссылку `[System]Sims3.Collections.PriorityQueue` на `oh-compat`. Остальные ссылки на `System` сохраняются. Метод работает с потоками в памяти и возвращает исходные байты, если целевой ссылки нет. Загружайте `Mono.Cecil.dll` и `oh-compat.dll` до обработки зависимых сборок. `RegisterDependency(byte[])` передаёт Cecil метаданные зависимостей из памяти. После обработки `ClearDependencies()` освобождает временные метаданные. `VerifyDependencies(byte[])` принимает простое имя в UTF-8 и проверяет разрешение ссылок уже загруженной сборки. `VerifyRewrite(byte[])` проверяет, в какие типы и члены разрешились перенаправленные токены.
 
+`EnumSimpleHash` заменяет нативный импорт `MonoScriptHost_GetEnumSimpleHash` в обёртке `ScriptCore.Simulator.GetEnumSimpleHash`: хэш считается по имени константы через отражение. [Правило](../../docs/scriptcore/Simulator.md)
+
 Для S04 `PInvokeManifest` читает объявления импортов из загруженных сборок. `PInvokeRedirect` разводит конфликты имён по токенам MethodDef и подключает явный маршалер для ссылок, которые Mono без него не передаёт в нативную функцию. [Генерация и проверка](../../docs/script-host.md#нативные-импорты-и-проверка-s04)
 
 ## Сборка и синтетическая проверка в Windows
@@ -26,14 +28,14 @@ $sources = @(
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'WorldReadyBarrier.cs',
-    'TaskPassBudget.cs', 'HostCulture.cs'
+    'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

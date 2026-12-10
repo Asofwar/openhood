@@ -68,6 +68,8 @@ pub struct Description<'a> {
     pub level_range: [i32; 2],
     pub class: u32,
     pub subtype: Option<u32>,
+    /// Localization keys of the lot name, description and street address, in that order.
+    pub text_keys: [String; 3],
     /// Version-specific bytes after the common valuation fields.
     pub tail: &'a [u8],
 }
@@ -105,9 +107,11 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         i32::from_le_bytes(reader.array()?),
     ];
     reader.skip(16)?;
-    for _ in 0..3 {
-        skip_utf16(&mut reader)?;
-    }
+    let text_keys = [
+        read_utf16(&mut reader)?,
+        read_utf16(&mut reader)?,
+        read_utf16(&mut reader)?,
+    ];
     let class = reader.word()?;
     let subtype = if version >= 43 {
         Some(reader.word()?)
@@ -123,6 +127,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         level_range,
         class,
         subtype,
+        text_keys,
         tail: reader.remaining(),
     })
 }
@@ -131,6 +136,21 @@ fn skip_utf16(reader: &mut Reader<'_>) -> Result<(), Error> {
     let count = reader.count()?;
     reader.skip_items(count, 2)?;
     Ok(())
+}
+
+fn read_utf16(reader: &mut Reader<'_>) -> Result<String, Error> {
+    let count = reader.count()?;
+    let bytes = reader.take(
+        count
+            .checked_mul(2)
+            .ok_or(Error::Invalid("LDES text length"))?,
+    )?;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| Error::Invalid("LDES text"))
 }
 
 fn float(reader: &mut Reader<'_>) -> Result<f32, Error> {
