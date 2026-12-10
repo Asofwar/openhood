@@ -8,6 +8,10 @@ use std::{
 use oh_dbpf::Tgi;
 use thiserror::Error;
 
+mod components;
+
+pub use components::*;
+
 /// Primary Swarm binary resource used by the PC installation.
 pub const RESOURCE_KEY: Tgi = Tgi {
     type_id: 0xea51_18b0,
@@ -391,7 +395,7 @@ fn skip_effect_row(reader: &mut Reader<'_>, kind: u16, version: u16) -> Result<(
             reader.skip(4)
         }
         (0x0c, 1) => {
-            reader.skip(80)?;
+            reader.skip(88)?;
             reader.list(4)?;
             reader.skip(10)?;
             for width in [4, 12, 4] {
@@ -689,7 +693,11 @@ impl VisualGraphReader<'_> {
 }
 
 fn read_particle(data: &[u8]) -> Result<ParticleEmitter, Error> {
-    let mut reader = Reader::new(data);
+    read_particle_head(&mut Reader::new(data))
+}
+
+/// Reads the emitter fields at the start of a kind 1 row.
+fn read_particle_head(reader: &mut Reader<'_>) -> Result<ParticleEmitter, Error> {
     Ok(ParticleEmitter {
         flags: reader.u32()?,
         lifetime: reader.floats_le()?,
@@ -715,7 +723,7 @@ fn read_particle(data: &[u8]) -> Result<ParticleEmitter, Error> {
         alpha_variation: reader.float()?,
         color: reader.values(12, Reader::floats_le)?,
         color_variation: reader.floats_le()?,
-        draw: read_draw(&mut reader)?,
+        draw: read_draw(reader)?,
         physics_type: reader.u8()?,
         override_set: reader.u8()?,
         texture_tiles: reader.bytes()?,

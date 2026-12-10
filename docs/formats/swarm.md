@@ -31,8 +31,10 @@ Its five commands have different local transforms and share particle
 row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
-and the original draw flags. The reader supports particle, sound and
-nested visual commands. Non-image draw formats require further support.
+and the original draw flags. The visual graph reader resolves particle,
+sound and nested visual commands. Rows of every other section are typed
+by the component reader below, but the graph does not use them yet.
+Non-image draw formats require further support.
 
 The structure was checked against the installed resource and an
 independent parser.
@@ -98,3 +100,114 @@ captures, and uses the same timestamp-counter source on x86-64 for
 ordinary execution. The effect-time input comes from the active frame.
 The exact native frame scheduling and the GPU blend remain separate
 from the CPU particle data check.
+
+## Component records
+
+`component_sections` reads every effect section of the binary and types
+each row. Row boundaries come from the same layout walker that the visual
+reader uses, and each typed row must consume exactly its bytes. In the
+Steam 1.67.2 library all 30 669 rows of the 14 sections are read this way:
+
+| Kind | Name | Version | Rows |
+|---:|---|---:|---:|
+| 1 | Particle | 5 | 14 502 |
+| 2 | Metaparticle | 1 | 3 733 |
+| 3 | Decal | 2 | 31 |
+| 4 | Sequence | 1 | 10 246 |
+| 5 | Sound | 1 | 2 015 |
+| 6 | Shake | 1 | 1 |
+| 7 | Camera | 1 | 2 |
+| 8 | Model | 1 | 6 |
+| 9 | Screen | 1 | 3 |
+| 11 | Game | 1 | 0 |
+| 12 | Fast particle | 1 | 0 |
+| 13 | Distribute | 1 | 1 |
+| 14 | Ribbon | 2 | 120 |
+| 15 | Sprite | 2 | 9 |
+
+Kind 10 does not occur. Byte order follows the general rule: integers,
+scalars and scalar curves are big-endian; vectors, ranges, bounding boxes,
+orientation rows and RGB values are little-endian floats. A curve is a
+32-bit count followed by its keys. Strings are NUL-terminated.
+
+Shared blocks:
+
+- Emission parameters: lifetime range, preroll, delay range, retrigger
+  range, direction box (two vectors), speed range, source volume box (two
+  vectors) and, except in fast particles, a torus width.
+- Environment (particles and metaparticles): wiggles (rate, rate direction,
+  wiggle direction), four screen-bloom bytes, loop-box color and alpha
+  curves, surfaces, six terrain-map repulsion values, a death probability,
+  an altitude range and the force, emit-rate and emit-color map IDs.
+- Surface: flags, 64-bit ID, bounce, slide, collision radius, death
+  probability, pin offset, two effect names (on hit and on death) and a
+  list of points.
+- Random walk: time and strength ranges, turn range, turn offset, mix,
+  a curve of turn offsets and a loop type byte.
+- Attractor: strength curve, range and kill range. Path points hold a
+  position, a velocity and a time.
+- Draw reference: the layout already described for particles.
+
+Kind-specific content:
+
+- Particle (1): after the emitter fields used by the runtime come the
+  environment, one random walk, the attractor origin and attractor, the
+  path, and the version 2–5 additions: an unnamed vector with a point list,
+  a byte, a float and one scale applied to all axes.
+- Metaparticle (2): a 64-bit flag word, emission parameters, rate curve
+  with its period and cycle count (here a float), size, pitch, roll and
+  heading curves with their variations and offsets, color and alpha with
+  variations. Then the name of the visual started for each particle and
+  the name of the visual started at its death, align mode, directional and
+  global forces, wind, gravity, radial force and its location, drag, screw
+  rate, the environment, two random walks, a preferred direction, align
+  damping, bank amount and restore, attractor origin and attractor, the
+  path and a tractor reset speed. `butterflyMonarchFree` uses row 35,
+  which starts `butterflyMonarch` for each particle and has no death visual.
+- Decal (3): flags, texture instance, three fields of unestablished meaning
+  (byte, word, byte), lifetime, rotation, size, alpha, color and aspect
+  curves, three variations, texture repeat and offset, emit-color map and a
+  final byte present from version 2.
+- Sequence (4): a list of elements, each a time range and a visual name,
+  then a flag word.
+- Sound (5): described above.
+- Shake (6): lifetime, fade time, strength and frequency curves, aspect
+  ratio, base table byte and falloff.
+- Camera (7): flags, 16-bit view flags, lifetime, seven curves (heading,
+  pitch, roll, distance, field of view, near and far clip), camera ID and a
+  16-bit cubemap reference.
+- Model (8): flags, model instance, size, color, alpha, a list of animated
+  channels (length range, curve, curve variation, speed scale, channel and
+  mode bytes), material instance and override set.
+- Screen (9): mode, flags, color, strength and distance curves, lifetime,
+  delay, falloff, distance base, texture, filter passes (kind, destination,
+  source and a byte parameter list), temporary buffers (screen ratio and
+  size), and parameter lists of floats, 3-vectors, 2-vectors and 32-bit
+  resource references.
+- Game (11): flags, message ID, four data words, a message string and a
+  lifetime.
+- Fast particle (12): flags, emission parameters without torus width,
+  rate curve with period, 16-bit cycles and speed scale, size, color and
+  alpha curves, draw reference, align mode and the basic forces. The
+  installation has no rows of this kind, so its layout is not confirmed by
+  data; the walker now uses the published layout, which is eight bytes
+  longer at the start than the earlier assumption.
+- Distribute (13): flags, density, the name of the scattered visual,
+  start, source type and size, a local transform (16-bit flags, scale,
+  three orientation rows and a position), size and orientation curves with
+  variations and offsets, color and alpha, surfaces, emit, color and pin map
+  IDs, altitude range, draw reference, override set and a message ID.
+- Ribbon (14): flags, lifetime range, offset and width curves, taper,
+  fade, alpha decay, color and alpha curves over time, length and edge,
+  start- and end-edge alpha, segment count and length, draw reference, UV
+  tiling, two slip speeds, UV repeat (version 2; one before), directional
+  force, wind, gravity, emit-color and force map IDs and map repulsion.
+- Sprite (15): field meanings are not established. The row holds flags,
+  two words, a float, a 16-bit value, a scalar, color and second scalar
+  curve, three floats, two vectors, sixteen floats, a draw reference and a
+  final byte. OpenHood keeps them under neutral names.
+
+Field names and order were checked against the independent parser cited
+above and against the installed library. Synthetic tests cover every kind,
+the agreement of each typed row with the layout walker and every
+truncation.

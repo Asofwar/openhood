@@ -171,3 +171,57 @@ fn resolves_the_installed_waterfall_visual_graph() -> Result<(), Box<dyn std::er
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with Steam 1.67.2 Swarm resources"]
+fn types_every_row_of_the_installed_swarm() -> Result<(), Box<dyn std::error::Error>> {
+    use oh_formats::swarm::{component_sections, Component};
+
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").ok_or("game dir")?);
+    let package = Package::open(game.join("GameData/Shared/Packages/DeltaBuild0.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == RESOURCE_KEY)
+        .ok_or("missing Swarm resource")?;
+    let sections = component_sections(&package.read(entry)?)?;
+    let counts: Vec<_> = sections
+        .iter()
+        .map(|section| (section.kind, section.version, section.rows.len()))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            (1, 5, 14502),
+            (2, 1, 3733),
+            (3, 2, 31),
+            (4, 1, 10246),
+            (5, 1, 2015),
+            (6, 1, 1),
+            (7, 1, 2),
+            (8, 1, 6),
+            (9, 1, 3),
+            (11, 1, 0),
+            (12, 1, 0),
+            (13, 1, 1),
+            (14, 2, 120),
+            (15, 2, 9),
+        ]
+    );
+    // The butterfly visual's only command is metaparticle row 35.
+    let Component::Metaparticle(butterfly) = &sections[1].rows[35] else {
+        return Err("metaparticle row".into());
+    };
+    assert_eq!(
+        (
+            butterfly.component.as_str(),
+            butterfly.death_component.as_str()
+        ),
+        ("butterflyMonarch", "")
+    );
+    let Component::Sequence(sequence) = &sections[3].rows[0] else {
+        return Err("sequence row".into());
+    };
+    assert!(!sequence.elements.is_empty());
+    Ok(())
+}
