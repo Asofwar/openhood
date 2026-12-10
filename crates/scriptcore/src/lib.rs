@@ -84,6 +84,9 @@ mod save_stream_bridge;
 #[allow(unsafe_code)]
 mod saved_event_queues;
 #[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_frames;
+#[cfg(any(native_stubs, test))]
 mod saved_lot_groups;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
