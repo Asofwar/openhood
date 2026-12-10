@@ -66,6 +66,60 @@ fn distinguishes_complate_texture_inputs() {
 }
 
 #[test]
+fn reads_inline_complate_with_external_keys_and_exact_bounds() {
+    let template = Tgi {
+        type_id: types::XML,
+        group: 0,
+        instance: 1,
+    };
+    let texture = Tgi {
+        type_id: types::DDS,
+        instance: 2,
+        ..template
+    };
+    let mut nodes = vec![0, 0, 0]; // Root template, name and pattern.
+    nodes.extend(0u32.to_le_bytes()); // No root properties.
+    nodes.extend(1u32.to_le_bytes()); // One child.
+    nodes.extend([0, 0, 0]); // Same template, name and pattern.
+    nodes.extend(1u32.to_le_bytes());
+    nodes.extend([0x14, 3, 1]); // Multiplier, external key index 1.
+    nodes.extend(0u32.to_le_bytes()); // No grandchildren.
+
+    let keys = [template, texture];
+    let mut body = 0x42u16.to_le_bytes().to_vec();
+    body.extend(u32::try_from(nodes.len() + 4).unwrap().to_le_bytes());
+    body.extend(4u32.to_le_bytes());
+    body.extend(nodes);
+    body.extend(0u32.to_le_bytes());
+    let material = objd::parse_inline_material(&body, &keys).unwrap();
+    assert_eq!(material.templates, [template]);
+    assert_eq!(material.textures, [texture]);
+    assert_eq!(material.diffuse, [texture]);
+
+    for (keys, kind) in [(&keys[..0], "template"), (&keys[..1], "texture property")] {
+        assert_eq!(
+            objd::parse_inline_material(&body, keys).unwrap_err(),
+            objd::Error::Invalid("inline Complate key index"),
+            "{kind}"
+        );
+    }
+
+    for len in 0..body.len() {
+        assert!(objd::parse_inline_material(&body[..len], &keys).is_err());
+    }
+    for offset in [0, 2, 6, body.len() - 1] {
+        let mut invalid = body.clone();
+        invalid[offset] ^= 1;
+        assert!(objd::parse_inline_material(&invalid, &keys).is_err());
+    }
+    // A correct wrapper length still requires the node stream to end exactly.
+    body.push(0);
+    let size = u32::try_from(body.len() - 10).unwrap();
+    body[2..6].copy_from_slice(&size.to_le_bytes());
+    assert!(objd::parse_inline_material(&body, &keys).is_err());
+}
+
+#[test]
 fn follows_only_the_objk_model_property() {
     let proxy = Tgi {
         type_id: types::VPXY,
@@ -108,6 +162,7 @@ proptest! {
     #[test]
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
+        let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
     }

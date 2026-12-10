@@ -59,11 +59,13 @@ pub struct MaterialSpec {
     pub texture: Option<AssetKey>,
 }
 
-/// A paint layer with coverage aligned to the height samples.
+/// A paint layer with either cell-corner or quarter-cell coverage.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerrainLayer {
     pub material: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_size: Option<[u32; 2]>,
     pub coverage: Vec<u8>,
 }
 
@@ -141,7 +143,16 @@ pub enum Axis {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RoofShape {
     Flat,
-    Gable { axis: Axis, rise: f32 },
+    Gable {
+        axis: Axis,
+        rise: f32,
+    },
+    /// Two roof planes extending past their supporting walls.
+    GableSurface {
+        axis: Axis,
+        rise: f32,
+        overhang: f32,
+    },
 }
 
 /// An independently bounded roof with a vertical offset from its floor elevation.
@@ -255,7 +266,7 @@ impl LotSpec {
         for material in &self.materials {
             if let Some(texture) = material.texture {
                 ensure!(
-                    asset(texture, &[types::DDS, types::ADS]),
+                    asset(texture, &[types::DDS, types::ADS, types::TXTC]),
                     "invalid texture for material {}",
                     material.id
                 );
@@ -267,8 +278,12 @@ impl LotSpec {
             self.terrain.material
         );
         for (index, layer) in self.terrain.layers.iter().enumerate() {
+            let full = self.size.map(|side| side * 4 + 1);
+            let corners = self.size.map(|side| side + 1);
+            let [width, depth] = layer.coverage_size.unwrap_or(corners);
             ensure!(
-                layer.coverage.len() == samples,
+                ([width, depth] == corners || [width, depth] == full)
+                    && layer.coverage.len() == (width * depth) as usize,
                 "invalid coverage samples in terrain layer {index}"
             );
             ensure!(
@@ -373,8 +388,18 @@ impl LotSpec {
                 "invalid offset for roof {}",
                 roof.id
             );
-            if let RoofShape::Gable { rise, .. } = roof.shape {
-                ensure!(positive_height(rise), "invalid rise for roof {}", roof.id);
+            match roof.shape {
+                RoofShape::Flat => {}
+                RoofShape::Gable { rise, .. } => {
+                    ensure!(positive_height(rise), "invalid rise for roof {}", roof.id);
+                }
+                RoofShape::GableSurface { rise, overhang, .. } => {
+                    ensure!(
+                        positive_height(rise) && positive_height(overhang),
+                        "invalid slope or overhang for roof {}",
+                        roof.id
+                    );
+                }
             }
         }
         for object in &self.objects {

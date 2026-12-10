@@ -8,12 +8,15 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    GpuImage, GpuMaterials, GpuMesh, Influence, InstanceBatch, InstanceBuffer, OrbitCamera,
-    PendingSceneTiming, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
-    SceneRenderer, SceneTimes, Skinning, SkinningPipeline, StaticBatch,
+    FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, Influence,
+    InstanceBatch, InstanceBuffer, MirrorMode, OrbitCamera, PendingSceneTiming,
+    PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+    SceneProbe, SceneRenderer, SceneTimes, SeaMaterialSource, SeaProfile, Skinning,
+    SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldFarTerrainSource,
+    WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
 };
-pub use shadows::{camera_cascades, Cascade, CascadeSettings};
-pub use view::{CameraView, Instance};
+pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
+pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};
 pub use wgpu;
 
 /// Interleaved position, surface normal and UV.
@@ -149,6 +152,13 @@ pub struct PreparedTexture {
     pub row_pitch: u32,
     pub layout: PixelLayout,
     pub data: Vec<u8>,
+}
+
+/// A square reflection probe with six authored, largest-first RGBA8 mip chains.
+#[derive(Debug)]
+pub struct PreparedCube {
+    /// Face order is +X, -X, +Y, -Y, +Z, -Z, as in a complete DDS cubemap.
+    pub faces: [Vec<PreparedTexture>; 6],
 }
 
 /// Preserves the original BC1/BC3 payload when supported by the adapter.

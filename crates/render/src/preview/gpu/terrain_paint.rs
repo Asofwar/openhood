@@ -1,0 +1,436 @@
+use anyhow::{ensure, Context, Result};
+use wgpu::{util::DeviceExt, *};
+
+use super::world_terrain::{
+    self, ColorArrayPlan, GpuFarTerrainAtlas, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+    WorldTerrainPaint,
+};
+use super::{PixelLayout, PreparedTexture};
+
+const CHANNELS: usize = 4;
+const PARAMETER_BYTES: usize = std::mem::size_of::<[f32; 4]>();
+
+/// One local terrain paint image and its mask in layer order.
+pub struct TerrainPaintLayer<'a> {
+    /// Authored RGBA8 color levels starting at the largest level.
+    pub mips: &'a [PreparedTexture],
+    /// One byte per unpadded mask texel, with X varying fastest.
+    pub coverage: &'a [u8],
+}
+
+#[derive(Clone)]
+pub(super) struct TerrainPaintGpu {
+    pub(super) binding: BindGroup,
+    world_only_binding: Option<BindGroup>,
+    pub(super) world_context: bool,
+    pub(super) world: bool,
+    pub(super) light_maps: bool,
+    pub(super) normal_maps: bool,
+    pub(super) lod: Option<world_terrain::WorldTerrainLod>,
+    pub(super) bytes: usize,
+}
+
+impl TerrainPaintGpu {
+    pub(super) fn world_only(&self) -> Option<Self> {
+        let binding = self.world_only_binding.clone()?;
+        Some(Self {
+            binding,
+            world_context: true,
+            bytes: 0,
+            ..self.clone()
+        })
+    }
+}
+
+pub(super) fn layout(device: &Device) -> BindGroupLayout {
+    let entry = |binding, ty| BindGroupLayoutEntry {
+        binding,
+        visibility: if binding == 7 {
+            ShaderStages::VERTEX_FRAGMENT
+        } else {
+            ShaderStages::FRAGMENT
+        },
+        ty,
+        count: None,
+    };
+    let texture = |view_dimension| BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension,
+        multisampled: false,
+    };
+    let sampler = BindingType::Sampler(SamplerBindingType::Filtering);
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Terrain paint layout"),
+        entries: &[
+            entry(0, texture(TextureViewDimension::D2Array)),
+            entry(1, sampler),
+            entry(2, texture(TextureViewDimension::D2)),
+            entry(3, sampler),
+            entry(
+                4,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(PARAMETER_BYTES as u64),
+                },
+            ),
+            entry(5, texture(TextureViewDimension::D2Array)),
+            entry(6, texture(TextureViewDimension::D2Array)),
+            entry(
+                7,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(world_terrain::PARAMETER_BYTES as u64),
+                },
+            ),
+            entry(8, sampler),
+            entry(9, texture(TextureViewDimension::D2Array)),
+            entry(10, texture(TextureViewDimension::D2Array)),
+            entry(11, texture(TextureViewDimension::D2Array)),
+        ],
+    })
+}
+
+pub(super) fn bind_far_tile(
+    device: &Device,
+    layout: &BindGroupLayout,
+    far_tile_parameters: &Buffer,
+    atlas: &GpuFarTerrainAtlas,
+    origin: [u32; 2],
+) -> Result<TerrainPaintGpu> {
+    let tile = atlas
+        .tiles
+        .get(&origin)
+        .with_context(|| format!("far terrain atlas has no tile at {origin:?}"))?;
+    let entry = |binding, resource| BindGroupEntry { binding, resource };
+    let colors = BindingResource::TextureView(&atlas.colors);
+    let sampler = BindingResource::Sampler(&atlas.sampler);
+    let binding = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Shared far terrain atlas tile"),
+        layout,
+        entries: &[
+            entry(0, colors.clone()),
+            entry(1, sampler.clone()),
+            entry(2, BindingResource::TextureView(&atlas.unused_local_mask)),
+            entry(3, sampler.clone()),
+            entry(4, far_tile_parameters.as_entire_binding()),
+            entry(5, colors.clone()),
+            entry(6, colors.clone()),
+            entry(7, tile.params.as_entire_binding()),
+            entry(8, sampler),
+            entry(9, colors),
+            entry(
+                10,
+                BindingResource::TextureView(atlas.light_maps.as_ref().unwrap_or(&atlas.colors)),
+            ),
+            entry(
+                11,
+                BindingResource::TextureView(atlas.normal_maps.as_ref().unwrap_or(&atlas.colors)),
+            ),
+        ],
+    });
+    Ok(TerrainPaintGpu {
+        binding,
+        world_only_binding: None,
+        world_context: true,
+        world: true,
+        light_maps: tile.light_map,
+        normal_maps: tile.normal_map,
+        lod: None,
+        bytes: 0,
+    })
+}
+
+struct UploadPlan {
+    colors: ColorArrayPlan,
+    mask_size: [u32; 2],
+    mask_pitch: u32,
+    mask_bytes: usize,
+    bytes: usize,
+}
+
+fn plan(
+    limits: &Limits,
+    layers: &[TerrainPaintLayer<'_>],
+    [mask_width, mask_height]: [u32; 2],
+    budget: usize,
+    fallback: &[PreparedTexture],
+) -> Result<UploadPlan> {
+    ensure!(
+        layers.len() <= CHANNELS && PARAMETER_BYTES as u64 <= limits.max_buffer_size,
+        "terrain paint resources exceed GPU limits"
+    );
+    let max_size = limits.max_texture_dimension_2d;
+    let size_supported =
+        |size: [u32; 2]| size.into_iter().all(|side| (1..=max_size).contains(&side));
+    ensure!(
+        size_supported([mask_width, mask_height]),
+        "invalid terrain paint mask size"
+    );
+    let mask_size = [
+        mask_width
+            .checked_next_power_of_two()
+            .context("terrain paint mask width overflow")?,
+        mask_height
+            .checked_next_power_of_two()
+            .context("terrain paint mask height overflow")?,
+    ];
+    ensure!(
+        size_supported(mask_size),
+        "padded terrain paint mask exceeds the GPU texture limit"
+    );
+    let mask_pitch = mask_size[0]
+        .checked_mul(4)
+        .context("terrain paint mask pitch overflow")?;
+    let mask_bytes = area(mask_pitch, mask_size[1])?;
+    let coverage_bytes = area(mask_width, mask_height)?;
+
+    for layer in layers {
+        ensure!(
+            layer.coverage.len() == coverage_bytes,
+            "terrain paint coverage does not match the mask size"
+        );
+    }
+    let colors = if layers.is_empty() {
+        world_terrain::plan_colors(limits, std::iter::once(fallback), false)?
+    } else {
+        world_terrain::plan_colors(limits, layers.iter().map(|layer| layer.mips), false)?
+    };
+    let bytes = mask_bytes
+        .checked_add(PARAMETER_BYTES)
+        .and_then(|bytes| bytes.checked_add(colors.bytes))
+        .context("terrain paint size overflow")?;
+    ensure!(
+        bytes <= budget,
+        "terrain paint textures exceed the GPU budget"
+    );
+    Ok(UploadPlan {
+        colors,
+        mask_size,
+        mask_pitch,
+        mask_bytes,
+        bytes,
+    })
+}
+
+fn area(width: u32, height: u32) -> Result<usize> {
+    usize::try_from(u64::from(width) * u64::from(height)).context("terrain paint size overflow")
+}
+
+fn pack_mask(
+    layers: &[TerrainPaintLayer<'_>],
+    source: [u32; 2],
+    padded: [u32; 2],
+    bytes: usize,
+) -> Vec<u8> {
+    let [width, height] = source.map(|side| side as usize);
+    let stride = padded[0] as usize;
+    let mut data = vec![0; bytes];
+    for (index, pixel) in data.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+        let x = (index % stride).min(width - 1);
+        let y = (index / stride).min(height - 1);
+        for (channel, layer) in pixel.iter_mut().zip(layers) {
+            *channel = layer.coverage[y * width + x];
+        }
+    }
+    data
+}
+
+pub(super) fn upload(
+    (device, queue): (&Device, &Queue),
+    layout: &BindGroupLayout,
+    world_only_parameters: &Buffer,
+    layers: &[TerrainPaintLayer<'_>],
+    mask_size: [u32; 2],
+    (world, far, lights, normals): (
+        Option<&WorldTerrainPaint<'_>>,
+        Option<&WorldTerrainPaint<'_>>,
+        Option<&WorldTerrainLightMaps<'_>>,
+        Option<&WorldTerrainNormalMaps<'_>>,
+    ),
+    budget: usize,
+) -> Result<TerrainPaintGpu> {
+    ensure!(
+        !layers.is_empty() || world.is_some(),
+        "terrain paint has no layers"
+    );
+    let fallback = [PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![0; 4],
+    }];
+    let mask_size = if layers.is_empty() { [1; 2] } else { mask_size };
+    let plan = plan(&device.limits(), layers, mask_size, budget, &fallback)?;
+    let world_paint = world_terrain::upload(
+        device,
+        queue,
+        world,
+        far,
+        lights,
+        normals,
+        budget - plan.bytes,
+    )?;
+    let mask = PreparedTexture {
+        size: plan.mask_size,
+        row_pitch: plan.mask_pitch,
+        layout: PixelLayout::Rgba8,
+        data: pack_mask(layers, mask_size, plan.mask_size, plan.mask_bytes),
+    };
+    let mask = crate::gpu_texture::upload(device, queue, &mask, false);
+    let mask_view = mask.create_view(&TextureViewDescriptor::default());
+
+    let colors_view = if layers.is_empty() {
+        world_terrain::upload_colors(
+            device,
+            queue,
+            &plan.colors,
+            std::iter::once(fallback.as_slice()),
+        )
+    } else {
+        world_terrain::upload_colors(
+            device,
+            queue,
+            &plan.colors,
+            layers.iter().map(|layer| layer.mips),
+        )
+    };
+
+    let colors_sampler = device.create_sampler(&SamplerDescriptor {
+        label: Some("Terrain paint color sampler"),
+        address_mode_u: AddressMode::Repeat,
+        address_mode_v: AddressMode::Repeat,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
+        ..Default::default()
+    });
+    let mask_sampler = device.create_sampler(&SamplerDescriptor {
+        label: Some("Terrain paint mask sampler"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..Default::default()
+    });
+    let composite_sampler = world_terrain::composite_sampler(device);
+    let parameters = [
+        4. / plan.mask_size[0] as f32,
+        4. / plan.mask_size[1] as f32,
+        layers.len() as f32,
+        0.,
+    ];
+    let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Terrain paint parameters"),
+        contents: bytemuck::cast_slice(&parameters),
+        usage: BufferUsages::UNIFORM,
+    });
+    let bind = |label, parameters: &Buffer| {
+        let entry = |binding, resource| BindGroupEntry { binding, resource };
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                entry(0, BindingResource::TextureView(&colors_view)),
+                entry(1, BindingResource::Sampler(&colors_sampler)),
+                entry(2, BindingResource::TextureView(&mask_view)),
+                entry(3, BindingResource::Sampler(&mask_sampler)),
+                entry(4, parameters.as_entire_binding()),
+                entry(5, BindingResource::TextureView(&world_paint.colors)),
+                entry(6, BindingResource::TextureView(&world_paint.masks)),
+                entry(7, world_paint.params.as_entire_binding()),
+                entry(8, BindingResource::Sampler(&composite_sampler)),
+                entry(9, BindingResource::TextureView(&world_paint.far_colors)),
+                entry(10, BindingResource::TextureView(&world_paint.light_maps)),
+                entry(11, BindingResource::TextureView(&world_paint.normal_maps)),
+            ],
+        })
+    };
+    let binding = bind("Terrain paint", &parameters);
+    let world_only_binding = world.is_some().then(|| {
+        if layers.is_empty() {
+            binding.clone()
+        } else {
+            bind(
+                "World terrain paint without local layers",
+                world_only_parameters,
+            )
+        }
+    });
+    Ok(TerrainPaintGpu {
+        binding,
+        world_only_binding,
+        world_context: false,
+        world: world.is_some(),
+        light_maps: lights.is_some(),
+        normal_maps: normals.is_some(),
+        lod: world_paint.lod,
+        bytes: plan.bytes + world_paint.bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mip(size: [u32; 2]) -> PreparedTexture {
+        PreparedTexture {
+            size,
+            row_pitch: size[0] * 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![0; (size[0] * size[1] * 4) as usize],
+        }
+    }
+
+    #[test]
+    fn accounts_for_all_mips_and_padded_mask_before_upload() -> Result<()> {
+        let mips = [mip([4, 2]), mip([2, 1])];
+        let coverage = [0; 6];
+        let layer = || TerrainPaintLayer {
+            mips: &mips,
+            coverage: &coverage,
+        };
+        let limits = Limits::default();
+        let budget = 2 * (32 + 8) + 4 * 2 * 4 + 16;
+        let upload = plan(&limits, &[layer(), layer()], [3, 2], budget, &[])?;
+        assert_eq!(upload.mask_size, [4, 2]);
+        assert_eq!(upload.mask_bytes, 32);
+        assert!(plan(&limits, &[layer(), layer()], [3, 2], budget - 1, &[]).is_err());
+        assert!(plan(
+            &limits,
+            &[
+                layer(),
+                TerrainPaintLayer {
+                    mips: &mips[..1],
+                    coverage: &coverage,
+                },
+            ],
+            [3, 2],
+            budget,
+            &[],
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pads_mask_edges_and_keeps_unused_channels_zero() {
+        let layers = [
+            TerrainPaintLayer {
+                mips: &[],
+                coverage: &[1, 2, 3, 4, 5, 6],
+            },
+            TerrainPaintLayer {
+                mips: &[],
+                coverage: &[10, 20, 30, 40, 50, 60],
+            },
+        ];
+        let mask = pack_mask(&layers, [3, 2], [4, 4], 64);
+        let expected: Vec<u8> = [1, 2, 3, 3, 4, 5, 6, 6, 4, 5, 6, 6, 4, 5, 6, 6]
+            .into_iter()
+            .flat_map(|value| [value, value * 10, 0, 0])
+            .collect();
+        assert_eq!(mask, expected);
+    }
+}

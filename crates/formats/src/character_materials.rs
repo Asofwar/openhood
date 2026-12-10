@@ -25,17 +25,27 @@ pub enum Error {
 }
 
 /// A TGI property in an ordered compositor step.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PropertyReference {
     pub property: u32,
     pub key: Option<Tgi>,
 }
 
 /// One ordered step, including identifiers without a known interpretation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Step {
     pub id: Option<u32>,
     pub references: Vec<PropertyReference>,
+    /// Non-reference parameters in serialized order.
+    pub parameters: Vec<StepParameter>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StepParameter {
+    pub property: u32,
+    pub encoding: u8,
+    /// The serialized value, excluding its variable-length size field when present.
+    pub value: Vec<u8>,
 }
 
 /// An inline recipe and the key used to address it in its parent.
@@ -108,7 +118,9 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
     }
     let mut steps = Vec::new();
     for _ in 0..count {
-        steps.push(step(&mut body, keys)?);
+        steps.push(read_step(&mut body, |reader| {
+            short_key(keys, byte(reader)?)
+        })?);
     }
     if !body.remaining().is_empty() {
         return Err(Error::Invalid("TXTC body size"));
@@ -122,10 +134,14 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
     })
 }
 
-fn step(body: &mut Reader<'_>, keys: &[Tgi]) -> Result<Step, Error> {
+pub(crate) fn read_step(
+    body: &mut Reader<'_>,
+    mut read_key: impl FnMut(&mut Reader<'_>) -> Result<Option<Tgi>, Error>,
+) -> Result<Step, Error> {
     let mut result = Step {
         id: None,
         references: Vec::new(),
+        parameters: Vec::new(),
     };
     loop {
         let property = body.word()?;
@@ -134,22 +150,31 @@ fn step(body: &mut Reader<'_>, keys: &[Tgi]) -> Result<Step, Error> {
         }
         body.skip(1)?;
         let encoding = byte(body)?;
-        match encoding {
-            7 if property == 0x6877_20a6 => result.id = Some(body.word()?),
-            0 | 1 | 5 => body.skip(1)?,
-            2 | 6 => body.skip(2)?,
-            3 | 7 | 9 => body.skip(4)?,
-            4 | 8 => body.skip(8)?,
-            10 | 11 => body.skip(16)?,
-            12 => result.references.push(PropertyReference {
-                property,
-                key: short_key(keys, byte(body)?)?,
-            }),
-            13 => {
-                let size = u16::from_le_bytes(body.array()?);
-                body.skip(usize::from(size))?;
+        let length = match encoding {
+            0 | 1 | 5 => 1,
+            2 | 6 => 2,
+            3 | 7 | 9 => 4,
+            4 | 8 => 8,
+            10 | 11 => 16,
+            12 => {
+                result.references.push(PropertyReference {
+                    property,
+                    key: read_key(body)?,
+                });
+                continue;
             }
+            13 => usize::from(u16::from_le_bytes(body.array()?)),
             _ => return Err(Error::Property { property, encoding }),
+        };
+        let value = body.take(length)?;
+        if encoding == 7 && property == 0x6877_20a6 {
+            result.id = Some(u32::from_le_bytes([value[0], value[1], value[2], value[3]]));
+        } else {
+            result.parameters.push(StepParameter {
+                property,
+                encoding,
+                value: value.to_vec(),
+            });
         }
     }
 }

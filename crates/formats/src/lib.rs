@@ -26,7 +26,12 @@ pub mod rcol;
 pub mod rig;
 /// Block-encoded managed assemblies and their PE/CLI metadata.
 pub mod s3sa;
+pub mod slots;
+/// SpeedTree metadata and authored billboards.
+pub mod speedtree;
 
+/// Frame tables for animated object textures.
+pub mod animated_texture;
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
 /// Version 2 localization string tables.
