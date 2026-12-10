@@ -353,44 +353,24 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
     Ok(task_string(text.as_bytes(), 0)?)
 }
 
-/// Largest resource the native text conversion behind `Simulator_CountResources` accepts.
-const MAX_COUNTED_RESOURCE_BYTES: usize = 0x1F_4000;
-
 /// Answers `Simulator_CountResources` for an installed key.
 ///
-/// The stock function converts a present, non-empty resource of at most
-/// `MAX_COUNTED_RESOURCE_BYTES` into script text and returns an opaque
-/// non-zero value; otherwise it returns zero. Its only caller discards the
-/// result, so OpenHood reports presence as `1`.
+/// The stock function lists every mounted entry matching the key and returns
+/// how many it found. Its only caller discards the result, so OpenHood
+/// reports whether the winning key exists without counting shadowed copies.
 pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
-    let Some(resources) = XML_RESOURCES.get() else {
-        return 0;
-    };
+    XML_RESOURCES.get().map_or(0, |resources| {
+        counted_resource(&resources.vfs, type_id, group, instance)
+    })
+}
+
+fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {
     let key = Tgi {
         type_id,
         group,
         instance,
     };
-    catch_unwind(|| {
-        let Some(entry) = resources.vfs.get(&key) else {
-            return 0;
-        };
-        match resources.vfs.read(&entry) {
-            Ok(bytes) => counted_resource(bytes.len()),
-            Err(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "Cannot count resource {key}: {error:#}"
-                );
-                0
-            }
-        }
-    })
-    .unwrap_or(0)
-}
-
-fn counted_resource(len: usize) -> u32 {
-    u32::from((1..=MAX_COUNTED_RESOURCE_BYTES).contains(&len))
+    u32::from(vfs.get(&key).is_some())
 }
 
 pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
@@ -494,11 +474,26 @@ mod tests {
     }
 
     #[test]
-    fn counted_resources_follow_the_native_text_size_bounds() {
-        assert_eq!(counted_resource(0), 0);
-        assert_eq!(counted_resource(1), 1);
-        assert_eq!(counted_resource(0x1F_4000), 1);
-        assert_eq!(counted_resource(0x1F_4001), 0);
+    fn counted_resources_report_the_installed_key() -> anyhow::Result<()> {
+        use oh_dbpf::PackageWriter;
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("game/GameData");
+        fs::create_dir_all(&data)?;
+        let key = oh_dbpf::Tgi {
+            type_id: 0x1a32_01cd,
+            group: 0,
+            instance: 7,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key, b"<a/>", false)?;
+        fs::write(data.join("DeltaBuild0.package"), writer.finish()?)?;
+        let vfs =
+            super::mount_player_vfs(&temp.path().join("game"), None, &temp.path().join("index"))?;
+        assert_eq!(counted_resource(&vfs, key.type_id, 0, 7), 1);
+        assert_eq!(counted_resource(&vfs, key.type_id, 0, 8), 0);
+        Ok(())
     }
 
     #[test]
