@@ -155,6 +155,19 @@ pub struct PreparedTexture {
 }
 
 impl PreparedTexture {
+    /// Bytes resident on the GPU after an sRGB color upload, generated levels included.
+    pub fn srgb_upload_bytes(&self) -> u64 {
+        let mut bytes = self.data.len() as u64;
+        if self.layout == PixelLayout::Rgba8 && !self.size.contains(&0) {
+            let mut size = self.size;
+            while size != [1, 1] {
+                size = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
+                bytes += u64::from(size[0]) * u64::from(size[1]) * 4;
+            }
+        }
+        bytes
+    }
+
     /// Returns the smaller levels of a tightly packed sRGB RGBA8 image, largest first.
     ///
     /// Each level halves both sides (never below one texel) and averages up to 2x2

@@ -67,6 +67,12 @@ fn srgb_mip_chain_averages_in_linear_light_down_to_one_texel() {
         data: [row(0), row(255)].concat(),
     };
     let chain = texture.srgb_mip_chain();
+    let generated: usize = chain.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert_eq!(generated, 12);
+    assert_eq!(
+        texture.srgb_upload_bytes(),
+        (texture.data.len() + generated) as u64
+    );
     let sizes: Vec<_> = chain.iter().map(|(size, _)| *size).collect();
     assert_eq!(sizes, [[2, 1], [1, 1]]);
     for (_, bytes) in &chain {
@@ -82,4 +88,5 @@ fn srgb_mip_chain_averages_in_linear_light_down_to_one_texel() {
         data: vec![0; 8],
     };
     assert!(block.srgb_mip_chain().is_empty());
+    assert_eq!(block.srgb_upload_bytes(), 8);
 }
