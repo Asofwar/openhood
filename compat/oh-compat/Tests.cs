@@ -15,6 +15,7 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
+        RestoresInheritedSavedComponentsField();
         ChecksumsNormalizedCil();
         FindsUnambiguousSuspendedCalls();
         DeclinesAnchorsWithUnresolvedCallTokens();
@@ -476,6 +477,53 @@ internal static class Tests
             }
             fixture.Write(stream);
             return stream.ToArray();
+        }
+    }
+
+    private static void RestoresInheritedSavedComponentsField()
+    {
+        using (var gameplay = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("Sims3GameplaySystems", new Version(1, 0)),
+            "Sims3GameplaySystems", ModuleKind.Dll))
+        using (var gameplayImage = new MemoryStream())
+        using (var scriptCore = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore", ModuleKind.Dll))
+        using (var scriptImage = new MemoryStream())
+        {
+            var systems = gameplay.MainModule;
+            var gameObject = new TypeDefinition("Sims3.Gameplay.Abstracts", "GameObject",
+                TypeAttributes.Public, systems.TypeSystem.Object);
+            gameObject.Fields.Add(new FieldDefinition("mObjComponents", FieldAttributes.Private, systems.TypeSystem.Object));
+            systems.Types.Add(gameObject);
+            systems.Types.Add(new TypeDefinition("Fixture", "Actor", TypeAttributes.Public, gameObject));
+            gameplay.Write(gameplayImage);
+            var actor = System.Reflection.Assembly.Load(gameplayImage.ToArray()).GetType("Fixture.Actor");
+
+            var module = scriptCore.MainModule;
+            module.Mvid = new Guid("3af857ee-565f-4f38-9ede-12b34a086c39");
+            var persist = new TypeDefinition("ScriptCore", "Persist", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(persist);
+            var method = new MethodDefinition("LookupField", MethodAttributes.Public | MethodAttributes.Static,
+                module.ImportReference(typeof(System.Reflection.FieldInfo)));
+            method.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+            method.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+            persist.Methods.Add(method);
+            var il = method.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldnull);
+            var ret = il.Create(OpCodes.Ret);
+            il.Emit(OpCodes.Br_S, ret);
+            il.Append(ret);
+            scriptCore.Write(scriptImage);
+
+            var image = AssemblyRewriter.Rewrite(scriptImage.ToArray());
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "components lookup redirected only once");
+            var lookup = System.Reflection.Assembly.Load(image).GetType("ScriptCore.Persist").GetMethod("LookupField");
+            var field = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { actor, "mObjComponents" });
+            Check(field != null && field.IsPrivate && field.DeclaringType == actor.BaseType, "inherited game object components");
+            Check(lookup.Invoke(null, new object[] { actor, "otherField" }) == null, "other fields use original lookup");
+            Check(lookup.Invoke(null, new object[] { typeof(string), "mObjComponents" }) == null, "unrelated hierarchy unchanged");
+            Check(AssemblyRewriter.CompleteSavedComponentsLookup(field, actor, "mObjComponents") == field,
+                "original field takes precedence");
         }
     }
 

@@ -86,12 +86,14 @@ namespace OpenHood.Compat
                 bool selfReferenceBound = BindUnsignedSelfReference(module);
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
+                bool componentsLookupRedirected = RedirectSavedComponentsLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !checksumRedirected && !objectCreationRepaired
+                    && !fieldLookupRedirected && !componentsLookupRedirected
+                    && !checksumRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !continuationRedirected)
                     return image;
 
@@ -310,6 +312,59 @@ namespace OpenHood.Compat
                 changed = true;
             }
             return changed;
+        }
+
+        private static bool RedirectSavedComponentsLookup(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || (module.Mvid != new Guid("3af857ee-565f-4f38-9ede-12b34a086c39")
+                    && module.Mvid != new Guid("68bdb599-81c9-42aa-a5f2-20f2cf7ae4d2")))
+                return false;
+            var persist = module.GetType("ScriptCore.Persist");
+            if (persist == null)
+                return false;
+            var lookup = persist.Methods.SingleOrDefault(method => method.Name == "LookupField"
+                && method.IsStatic && method.HasBody && !method.Body.HasExceptionHandlers
+                && method.ReturnType.FullName == "System.Reflection.FieldInfo" && method.Parameters.Count == 2
+                && method.Parameters[0].ParameterType.FullName == "System.Type"
+                && method.Parameters[1].ParameterType.MetadataType == MetadataType.String);
+            if (lookup == null)
+                return false;
+
+            var returns = lookup.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Ret).ToArray();
+            var fallback = module.ImportReference(typeof(AssemblyRewriter).GetMethod("CompleteSavedComponentsLookup"));
+            if (lookup.Body.Instructions.Any(instruction => instruction.Operand is MethodReference
+                && ((MethodReference)instruction.Operand).FullName == fallback.FullName))
+                return false;
+
+            var il = lookup.Body.GetILProcessor();
+            foreach (var ret in returns)
+            {
+                // Keep branch targets valid by retaining each original return instruction.
+                ret.OpCode = OpCodes.Ldarg_0;
+                var name = il.Create(OpCodes.Ldarg_1);
+                var call = il.Create(OpCodes.Call, fallback);
+                il.InsertAfter(ret, name);
+                il.InsertAfter(name, call);
+                il.InsertAfter(call, il.Create(OpCodes.Ret));
+            }
+            return returns.Length != 0;
+        }
+
+        /// <summary>Recovers the saved GameObject components field missed by inherited reflection.</summary>
+        public static System.Reflection.FieldInfo CompleteSavedComponentsLookup(
+            System.Reflection.FieldInfo field, Type owner, string name)
+        {
+            if (field != null || owner == null || name != "mObjComponents")
+                return field;
+            for (var type = owner.BaseType; type != null; type = type.BaseType)
+            {
+                if (type.FullName == "Sims3.Gameplay.Abstracts.GameObject"
+                    && type.Assembly.GetName().Name == "Sims3GameplaySystems")
+                    return type.GetField(name, System.Reflection.BindingFlags.Instance
+                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+            }
+            return null;
         }
 
         /// <summary>Selects the installed reader's per-field path for a persisted field table.</summary>

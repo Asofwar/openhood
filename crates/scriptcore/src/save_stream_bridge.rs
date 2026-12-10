@@ -55,6 +55,14 @@ pub extern "system" fn oh_save_enable_query_lookup(
     saved_native_reader::register_query_lookup(callback)
 }
 
+/// Registers the managed callback that counts typed saved targets directly.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_query_count_lookup(
+    callback: Option<saved_native_reader::QueryCountLookup>,
+) -> i32 {
+    saved_native_reader::register_query_count_lookup(callback)
+}
+
 /// Records a confirmed human Sim's spatial shape using its saved identity.
 #[no_mangle]
 pub extern "system" fn oh_save_set_human_spatial(guid: u64) -> i32 {

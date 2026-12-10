@@ -21,6 +21,7 @@ namespace OpenHood.Compat
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
+        private static readonly LookupSavedQueryCount savedQueryCountLookup = CountSavedQuery;
         private static readonly CreateObjectProxy createObjectProxy = CreateSavedObjectProxy;
         private static readonly RemoveObjectProxy removeObjectProxy = RemoveSavedObjectProxy;
         private static readonly UTF8Encoding objectClassEncoding = new UTF8Encoding(false, true);
@@ -94,6 +95,10 @@ namespace OpenHood.Compat
             out int status);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate uint LookupSavedQueryCount(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int CreateObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -127,6 +132,9 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_lookup", ExactSpelling = true)]
         private static extern int EnableSavedQueryLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_count_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedQueryCountLookup(IntPtr callback);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create_enable", ExactSpelling = true)]
         private static extern int EnableObjectFactory(IntPtr create, IntPtr remove);
@@ -309,6 +317,8 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved proxy lookup.");
             if (EnableSavedQueryLookup(Marshal.GetFunctionPointerForDelegate(savedQueryLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
+            if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
                 throw new InvalidOperationException("Unable to initialize the object factory.");
@@ -1030,10 +1040,26 @@ namespace OpenHood.Compat
 
         private static IntPtr FindSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount, out int status)
         {
+            IntPtr result;
+            ReadSavedQuery(typeToken, ids, count, confirmedCount, true, out result, out status);
+            return result;
+        }
+
+        private static uint CountSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status)
+        {
+            IntPtr ignored;
+            return ReadSavedQuery(typeToken, ids, count, confirmedCount, false, out ignored, out status);
+        }
+
+        private static uint ReadSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            bool collect, out IntPtr result, out int status)
+        {
+            result = IntPtr.Zero;
             status = -1;
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null)
-                return IntPtr.Zero;
+                return 0;
             try
             {
                 if (count < 0 || count > int.MaxValue / sizeof(ulong) || (count != 0 && ids == IntPtr.Zero)
@@ -1042,7 +1068,7 @@ namespace OpenHood.Compat
                 if (typeToken == IntPtr.Zero)
                 {
                     status = 0;
-                    return IntPtr.Zero;
+                    return 0;
                 }
                 var requestedType = OpaqueReferenceMarshaler.GetInstance(null)
                     .MarshalNativeToManaged(typeToken) as Type;
@@ -1051,6 +1077,7 @@ namespace OpenHood.Compat
 
                 Dictionary<ulong, object> promoted = Volatile.Read(ref scope.Promoted);
                 List<object> matches = null;
+                uint matched = 0;
                 bool unresolved = false;
                 for (int index = 0; index < count; ++index)
                 {
@@ -1071,12 +1098,15 @@ namespace OpenHood.Compat
                         unresolved = true;
                         continue;
                     }
-                    if (matches == null)
-                        matches = new List<object>();
-                    matches.Add(target);
+                    ++matched;
+                    if (collect)
+                    {
+                        if (matches == null)
+                            matches = new List<object>();
+                        matches.Add(target);
+                    }
                 }
 
-                IntPtr result = IntPtr.Zero;
                 if (matches != null)
                 {
                     Array array = Array.CreateInstance(requestedType, matches.Count);
@@ -1085,12 +1115,12 @@ namespace OpenHood.Compat
                     result = OpaqueReferenceMarshaler.TransferResult(array);
                 }
                 status = unresolved ? 1 : 0;
-                return result;
+                return matched;
             }
             catch (Exception error)
             {
                 Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
-                return IntPtr.Zero;
+                return 0;
             }
         }
 

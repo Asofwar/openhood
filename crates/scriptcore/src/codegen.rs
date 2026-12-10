@@ -282,6 +282,11 @@ fn native_forwarder(
                 &[Pointer, Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::query_on_lot(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.Queries", "Query_CountObjectsOnLot") => (
+                Scalar("u32"),
+                &[Pointer, Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::count_on_lot(_arg0, _arg1, _arg2)",
+            ),
             ("ScriptCore.Objects", "Objects_GetPosition") => (
                 AbiKind::Aggregate(12),
                 &[Scalar("u64")],
@@ -868,6 +873,30 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_the_verified_lot_object_count_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_CountObjectsOnLot",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "ptr"},
+            {"name": "lot", "kind": "u64"},
+            {"name": "room", "kind": "i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::count_on_lot(_arg0, _arg1, _arg2)"));
+
+        declaration["result"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

@@ -40,14 +40,24 @@ pub(super) type ProxyLookup = extern "system" fn(u64, i32) -> *mut c_void;
 static PROXY_LOOKUP: OnceLock<ProxyLookup> = OnceLock::new();
 
 #[cfg(native_stubs)]
-pub(super) type QueryLookup =
-    extern "system" fn(*mut c_void, *const u64, i32, i32, *mut i32) -> *mut c_void;
+type QueryCallback<T> = extern "system" fn(*mut c_void, *const u64, i32, i32, *mut i32) -> T;
+#[cfg(native_stubs)]
+pub(super) type QueryLookup = QueryCallback<*mut c_void>;
+#[cfg(native_stubs)]
+pub(super) type QueryCountLookup = QueryCallback<u32>;
 #[cfg(native_stubs)]
 static QUERY_LOOKUP: OnceLock<QueryLookup> = OnceLock::new();
+#[cfg(native_stubs)]
+static QUERY_COUNT_LOOKUP: OnceLock<QueryCountLookup> = OnceLock::new();
 
 #[cfg(native_stubs)]
 pub(super) fn register_query_lookup(callback: Option<QueryLookup>) -> i32 {
     i32::from(callback.is_some_and(|callback| QUERY_LOOKUP.set(callback).is_ok()))
+}
+
+#[cfg(native_stubs)]
+pub(super) fn register_query_count_lookup(callback: Option<QueryCountLookup>) -> i32 {
+    i32::from(callback.is_some_and(|callback| QUERY_COUNT_LOOKUP.set(callback).is_ok()))
 }
 
 #[cfg(native_stubs)]
@@ -918,19 +928,25 @@ impl QueryCandidates {
         Some(candidates)
     }
 
-    fn result(mut self, type_token: *mut c_void, entry_point: &'static str) -> *mut c_void {
+    fn result<T>(
+        mut self,
+        type_token: *mut c_void,
+        entry_point: &'static str,
+        lookup: Option<QueryCallback<T>>,
+        empty: T,
+    ) -> T {
         let confirmed = self.confirmed.len();
         self.confirmed.append(&mut self.uncertain);
         if self.confirmed.is_empty() {
-            return std::ptr::null_mut();
+            return empty;
         }
         if self.confirmed.len() > (i32::MAX as usize) / std::mem::size_of::<u64>() {
             record_unimplemented(entry_point);
-            return std::ptr::null_mut();
+            return empty;
         }
         let confirmed = confirmed as i32;
         let mut status = -1;
-        let result = QUERY_LOOKUP.get().map_or(std::ptr::null_mut(), |lookup| {
+        let result = lookup.map_or(empty, |lookup| {
             lookup(
                 type_token,
                 self.confirmed.as_ptr(),
@@ -946,12 +962,8 @@ impl QueryCandidates {
     }
 }
 
-/// Queries the restored ordinary lot roster in its saved order.
 #[cfg(native_stubs)]
-pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut c_void {
-    if type_token.is_null() {
-        return std::ptr::null_mut();
-    }
+fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
     QueryCandidates::from_reader(|reader, candidates| {
         if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
             return;
@@ -979,8 +991,37 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
             }
         }
     })
-    .map_or(std::ptr::null_mut(), |candidates| {
-        candidates.result(type_token, "Query_GetObjectsOnLot")
+}
+
+/// Queries the restored ordinary lot roster in its saved order.
+#[cfg(native_stubs)]
+pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut c_void {
+    if type_token.is_null() {
+        return std::ptr::null_mut();
+    }
+    lot_query_candidates(lot, room).map_or(std::ptr::null_mut(), |candidates| {
+        candidates.result(
+            type_token,
+            "Query_GetObjectsOnLot",
+            QUERY_LOOKUP.get().copied(),
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Counts targets selected by the same lot roster and type filtering as the array query.
+#[cfg(native_stubs)]
+pub(crate) fn count_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> u32 {
+    if type_token.is_null() {
+        return 0;
+    }
+    lot_query_candidates(lot, room).map_or(0, |candidates| {
+        candidates.result(
+            type_token,
+            "Query_CountObjectsOnLot",
+            QUERY_COUNT_LOOKUP.get().copied(),
+            0,
+        )
     })
 }
 
@@ -1022,7 +1063,12 @@ pub(crate) fn query_in_range(
         }
     })
     .map_or(std::ptr::null_mut(), |candidates| {
-        candidates.result(type_token, ENTRY)
+        candidates.result(
+            type_token,
+            ENTRY,
+            QUERY_LOOKUP.get().copied(),
+            std::ptr::null_mut(),
+        )
     })
 }
 

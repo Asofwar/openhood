@@ -110,7 +110,9 @@ public static class BootTraceTests
         const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
         var type = typeof(BootTrace);
         var query = type.GetMethod("FindSavedQuery", statics);
+        var queryCount = type.GetMethod("CountSavedQuery", statics);
         Require(query != null, "typed query callback is available");
+        Require(queryCount != null, "typed count callback is available");
         var scopeField = type.GetField("postLoadProxyScope", statics);
         var scopeType = scopeField.FieldType;
         var first = new DerivedQueryTarget();
@@ -140,6 +142,17 @@ public static class BootTraceTests
             Require(result.Length == 3 && ReferenceEquals(result.GetValue(0), second)
                 && ReferenceEquals(result.GetValue(1), first) && ReferenceEquals(result.GetValue(2), second),
                 "query preserves resolved identity, order and duplicate entries");
+            Require((uint)InvokeQueryCallback(queryCount, typeof(QueryTarget), 7, out status,
+                2, 90, ulong.MaxValue, 3, 4, 2, 5) == 3 && status == 1,
+                "count matches the result and preserves unresolved candidates");
+            Require((uint)InvokeQueryCallback(queryCount, typeof(DerivedQueryTarget), 3, out status,
+                2, 90, ulong.MaxValue, 4, 5) == 1 && status == 0,
+                "count ignores unsuitable types and missing identifiers");
+            Require((uint)InvokeQueryCallback(queryCount, typeof(QueryTarget), 0, out status,
+                ulong.MaxValue) == 0 && status == 1,
+                "count distinguishes unresolved matches from an empty result");
+            Require((uint)InvokeQueryCallback(queryCount, typeof(QueryTarget), 2, out status,
+                3, 90, 5) == 0 && status == 0, "count accepts a verified empty result");
 
             result = InvokeQuery(query, typeof(DerivedQueryTarget), 3, out status, 2, 90, ulong.MaxValue, 4, 5);
             Require(status == 0 && result != null && result.GetType() == typeof(DerivedQueryTarget[])
@@ -176,6 +189,13 @@ public static class BootTraceTests
     private static Array InvokeQuery(MethodInfo query, object request, int confirmedCount,
         out int status, params ulong[] ids)
     {
+        var result = (IntPtr)InvokeQueryCallback(query, request, confirmedCount, out status, ids);
+        return (Array)OpaqueReferenceMarshaler.GetInstance(null).MarshalNativeToManaged(result);
+    }
+
+    private static object InvokeQueryCallback(MethodInfo query, object request, int confirmedCount,
+        out int status, params ulong[] ids)
+    {
         var marshaler = OpaqueReferenceMarshaler.GetInstance(null);
         IntPtr token = marshaler.MarshalManagedToNative(request);
         IntPtr rows = Marshal.AllocHGlobal(ids.Length * sizeof(ulong));
@@ -184,9 +204,9 @@ public static class BootTraceTests
             for (int index = 0; index < ids.Length; ++index)
                 Marshal.WriteInt64(rows, index * sizeof(ulong), unchecked((long)ids[index]));
             var args = new object[] { token, rows, ids.Length, confirmedCount, 42 };
-            var result = (IntPtr)query.Invoke(null, args);
+            object result = query.Invoke(null, args);
             status = (int)args[4];
-            return (Array)marshaler.MarshalNativeToManaged(result);
+            return result;
         }
         finally
         {
