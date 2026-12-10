@@ -166,6 +166,7 @@ pub(crate) mod camera;
 pub(crate) mod swarm;
 
 /// Resolved position on an ordinary lot, with its room when the grid is available.
+#[derive(Debug)]
 pub(super) struct SavedPlacedLocation {
     pub(super) lot: u64,
     pub(super) level: i32,
@@ -1003,7 +1004,8 @@ pub(super) fn attach_effect_to_slot(
     let attached = world.attach_effect_to_saved_slot(child, offset, slot);
     if attached
         && slot.resting_bone_frame.is_some()
-        && std::env::var_os("OPENHOOD_NATIVE_TRACE_CLASS").is_some_and(|class| class == "ScriptCore.Slots")
+        && std::env::var_os("OPENHOOD_NATIVE_TRACE_CLASS")
+            .is_some_and(|class| class == "ScriptCore.Slots")
     {
         if let Some(pose) = world.world_pose(child) {
             use std::io::{self, Write};
@@ -2301,6 +2303,15 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
         if let Some(room) = placed.room {
             return Some((placed.lot, placed.level, i32::from(room)));
         }
+    }
+    {
+        use std::io::Write;
+        let parent = object.transform.and_then(|transform| transform.parent);
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "BOOT_STAGE\tObjects_GetLocation for {guid:016X} unresolved: {location:?}, placed {:?}, parent {parent:?}",
+            reader.locations.get(&guid)
+        );
     }
     let count = reader
         .unimplemented

@@ -890,8 +890,11 @@ fn saved_placed_locations(
                 if object.group != root.group {
                     return None;
                 }
+                // Bit 2 is a separate persisted boolean; the Location loader ignores it.
                 match location.flags {
-                    0x80 | 0x82 => footprints.get(&root.group)?.local_position(position),
+                    0x80 | 0x82 | 0x84 | 0x86 => {
+                        footprints.get(&root.group)?.local_position(position)
+                    }
                     0 | 2 => saved_local,
                     _ => return None,
                 }
@@ -1244,7 +1247,10 @@ fn stage_native_world(
             .objects
             .iter()
             .filter_map(|object| {
-                Some((object.guid, (object.animation_rig?, object.animation_has_controllers)))
+                Some((
+                    object.guid,
+                    (object.animation_rig?, object.animation_has_controllers),
+                ))
             })
             .collect();
         handles.set_visual_bindings(bindings, animation_rigs)?;
@@ -1946,11 +1952,21 @@ mod tests {
         mismatched.location.as_mut().unwrap().z = 0.75;
         let mut unconfirmed = ordinary.clone();
         unconfirmed.guid = 7;
+        // A restored placement keeps its transform; the independent bit 2 is ignored.
+        let mut flagged = ordinary.clone();
+        flagged.guid = 8;
+        flagged.location = Some(NativeLocation {
+            flags: 0x86,
+            x: 0.75,
+            z: 0.75,
+            level: 0,
+        });
         let world = NativeObjects::from_saved(states.into_iter().chain([
             attached,
             ordinary,
             mismatched,
             unconfirmed,
+            flagged,
         ]))?;
         let locations = saved_placed_locations(
             &package,
@@ -1961,8 +1977,8 @@ mod tests {
                 [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
             },
         );
-        assert_eq!(locations.len(), 4);
-        for guid in [1, 2, 4, 5] {
+        assert_eq!(locations.len(), 5);
+        for guid in [1, 2, 4, 5, 8] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
