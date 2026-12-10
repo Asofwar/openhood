@@ -47,7 +47,7 @@ rtk proxy cargo test --locked -p oh-scripthost --test installed -- --ignored --n
 
 `s3inspect native-stubs` сверяет объявления, прочитанные парсером CLI и Mono, затем генерирует исходник Rust и таблицу перенаправлений. DLL собирается локально под Windows x64. У заглушек типы аргументов и результата соответствуют маршалингу Mono. Для одинаковых исходных имён перенаправление по токену MethodDef сохраняет класс и сигнатуру каждого объявления.
 
-Для 25 объявлений штатные метаданные не задают маршалер для управляемых ссылок, которые выбранная Mono сама не передаёт в P/Invoke. Прослойка передаёт их в виде непрозрачных дескрипторов GCHandle. Заглушки возвращают нулевой указатель, который превращается в управляемый `null`. Явно заданные маршалеры сохраняются. [Правила маршалинга Mono 6.12](https://github.com/mono/mono/blob/mono-6.12.0.206/mono/metadata/marshal-ilgen.c) · [Соглашение Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+Для 25 объявлений штатные метаданные не задают маршалер для управляемых ссылок, которые выбранная Mono сама не передаёт в P/Invoke. Прослойка передаёт их в виде непрозрачных дескрипторов GCHandle. Заглушки возвращают нулевой указатель, который превращается в управляемый `null`. В S07 адаптирован также явный маршалинг результата `VideoRecorder_GetSettings`. [Контракт VideoRecorder](scriptcore/VideoRecorder.md) · [Правила маршалинга Mono 6.12](https://github.com/mono/mono/blob/mono-6.12.0.206/mono/metadata/marshal-ilgen.c) · [Соглашение Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
 
 После сборки [oh-compat](../compat/oh-compat/README.md) выполни в том же окне PowerShell:
 
@@ -80,7 +80,7 @@ rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --noc
 
 `ScriptCore.Simulator` передаёт регистрацию, сон, пробуждение, текущий ID и счётчик тиков в мост. Управляемый callback получает оригинальный `ITask` из заимствованного указателя COM и удерживает задачу на время работы потока. При регистрации с ID 0 мост выделяет свободный ID и устанавливает его через `ITask.ObjectId`. [Границы Simulator](scriptcore/Simulator.md)
 
-В OpenHood сон на ноль тиков переставляет задачу в конец очереди текущего тика, а `uint32::MAX` остаётся конечной задержкой с возможностью досрочного `Wake`. Это правила планировщика OpenHood. Реакция оригинального движка на `assertIfNotSleeping` остаётся вне проверенного набора. У нативного `WakeImpl` возвращаемый тип `void`. Остановка оригинального потока через `DestroyObject` и восстановление стека из сохранения остаются отдельными работами. [TaskControl](scriptcore/TaskControl.md)
+Синтетический `Sleep(0)` ставит задачу в конец очереди текущего тика. Для оригинального адаптера в S07 такой вызов уступает управление до следующего прохода. Реакция оригинального движка на `assertIfNotSleeping` остаётся вне проверенного набора. У нативного `WakeImpl` возвращаемый тип `void`. Остановка оригинального потока через `DestroyObject` и восстановление стека из сохранения остаются отдельными работами. [Simulator](scriptcore/Simulator.md) · [TaskControl](scriptcore/TaskControl.md)
 
 После [сборки DLL-заглушки](#нативные-импорты-и-проверка-s04) запусти тесты в том же окне PowerShell:
 

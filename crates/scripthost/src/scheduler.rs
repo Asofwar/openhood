@@ -47,15 +47,7 @@ enum Pending {
     Ready(QueueKey),
     Sleeping(QueueKey),
     Waiting,
-}
-
-impl Pending {
-    fn queue_key(self) -> Option<QueueKey> {
-        match self {
-            Self::Ready(key) | Self::Sleeping(key) => Some(key),
-            Self::Waiting => None,
-        }
-    }
+    Deferred(u64),
 }
 
 /// Orders tasks by their simulation deadline and then by enqueue order.
@@ -68,6 +60,7 @@ pub struct Scheduler {
     next_sequence: u64,
     running: Option<TaskId>,
     deadlines: BTreeSet<QueueKey>,
+    deferred: BTreeSet<(u64, TaskId)>,
     pending: BTreeMap<TaskId, Pending>,
 }
 
@@ -79,6 +72,7 @@ impl Scheduler {
             next_sequence: 0,
             running: None,
             deadlines: BTreeSet::new(),
+            deferred: BTreeSet::new(),
             pending: BTreeMap::new(),
         }
     }
@@ -103,6 +97,20 @@ impl Scheduler {
         }
         let key = self.next_key(self.now, id)?;
         self.insert_pending(id, Pending::Ready(key));
+        Ok(())
+    }
+
+    /// Readmits workers deferred by the previous pass at the current tick.
+    ///
+    /// Deferred workers retain their yield sequence relative to other workers
+    /// ready at that tick. Starting a pass does not dispatch or advance time.
+    pub fn begin_pass(&mut self) -> Result<(), ScheduleError> {
+        if let Some(id) = self.running {
+            return Err(ScheduleError::TaskRunning(id));
+        }
+        for (sequence, id) in std::mem::take(&mut self.deferred) {
+            self.insert_pending(id, Pending::Ready((self.now, sequence, id)));
+        }
         Ok(())
     }
 
@@ -156,6 +164,15 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Releases the current permit until the driver starts another pass.
+    pub fn yield_until_next_pass(&mut self, id: TaskId) -> Result<(), ScheduleError> {
+        self.check_running(id)?;
+        let (_, sequence, _) = self.next_key(self.now, id)?;
+        self.running = None;
+        self.insert_pending(id, Pending::Deferred(sequence));
+        Ok(())
+    }
+
     /// Suspends the running task until an explicit wake.
     pub fn wait(&mut self, id: TaskId) -> Result<(), ScheduleError> {
         self.check_running(id)?;
@@ -165,7 +182,7 @@ impl Scheduler {
     }
 
     /// Queues a sleeping or waiting task at the current tick.
-    /// Returns false for a task that is absent or already ready/running.
+    /// Returns false for absent, ready, running or deferred tasks.
     pub fn wake(&mut self, id: TaskId) -> Result<bool, ScheduleError> {
         if !matches!(
             self.pending.get(&id),
@@ -212,8 +229,14 @@ impl Scheduler {
     }
 
     fn insert_pending(&mut self, id: TaskId, pending: Pending) {
-        if let Some(key) = pending.queue_key() {
-            self.deadlines.insert(key);
+        match pending {
+            Pending::Ready(key) | Pending::Sleeping(key) => {
+                self.deadlines.insert(key);
+            }
+            Pending::Deferred(sequence) => {
+                self.deferred.insert((sequence, id));
+            }
+            Pending::Waiting => {}
         }
         self.pending.insert(id, pending);
     }
@@ -222,8 +245,14 @@ impl Scheduler {
         let Some(pending) = self.pending.remove(&id) else {
             return false;
         };
-        if let Some(key) = pending.queue_key() {
-            self.deadlines.remove(&key);
+        match pending {
+            Pending::Ready(key) | Pending::Sleeping(key) => {
+                self.deadlines.remove(&key);
+            }
+            Pending::Deferred(sequence) => {
+                self.deferred.remove(&(sequence, id));
+            }
+            Pending::Waiting => {}
         }
         true
     }
@@ -280,6 +309,32 @@ mod tests {
         assert_eq!(scheduler.dispatch(0), Ok(Some(5)));
         scheduler.finish(5).unwrap();
         assert_eq!(scheduler.dispatch(20), Ok(None));
+    }
+
+    #[test]
+    fn next_pass_readmits_yielded_tasks_in_sequence_at_the_current_tick() {
+        let mut scheduler = Scheduler::new(10);
+        for id in [90, 3, 7] {
+            scheduler.enqueue(id).unwrap();
+            assert_eq!(scheduler.dispatch(10), Ok(Some(id)));
+            assert_eq!(scheduler.begin_pass(), Err(ScheduleError::TaskRunning(id)));
+            scheduler.yield_until_next_pass(id).unwrap();
+        }
+        assert_eq!(scheduler.wake(90), Ok(false));
+        assert_eq!(scheduler.enqueue(90), Err(ScheduleError::DuplicateTask(90)));
+        assert_eq!(scheduler.cancel(3), Ok(true));
+        assert_eq!(scheduler.dispatch(10), Ok(None));
+        assert_eq!(scheduler.dispatch(12), Ok(None));
+        scheduler.enqueue(3).unwrap();
+
+        scheduler.begin_pass().unwrap();
+        assert_eq!(scheduler.now(), 12);
+        for id in [90, 7, 3] {
+            assert_eq!(scheduler.dispatch(12), Ok(Some(id)));
+            scheduler.finish(id).unwrap();
+            assert_eq!(scheduler.now(), 12);
+        }
+        assert_eq!(scheduler.dispatch(12), Ok(None));
     }
 
     #[test]

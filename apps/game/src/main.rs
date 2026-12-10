@@ -8,7 +8,7 @@ mod script_boot_report;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
 use eframe::egui;
 use oh_ui::lot_data::household_demo::HouseholdSession;
@@ -40,6 +40,9 @@ struct Args {
     /// Maximum duration of the managed boot process, in seconds.
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=300))]
     script_boot_seconds: Option<u64>,
+    /// Pass an installed world name to the original startup sequence.
+    #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
+    script_boot_world: Option<PathBuf>,
     #[arg(long, hide = true)]
     script_boot_child: bool,
 }
@@ -47,9 +50,17 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.script_boot_trace {
+        if let Some(world) = args.script_boot_world.as_deref() {
+            oh_scriptcore::validate_world_selection(world)?;
+            ensure!(
+                world.file_name() == Some(world.as_os_str()),
+                "pass an installed world name"
+            );
+        }
         return script_boot_report::run(
             args.script_boot_output.as_deref(),
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
+            args.script_boot_world.as_deref(),
         );
     }
     if args.script_boot_child {

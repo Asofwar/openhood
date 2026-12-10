@@ -92,6 +92,7 @@ namespace OpenHood.Compat
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
 
+            RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
             while (count < dispatchLimit)
@@ -314,11 +315,14 @@ namespace OpenHood.Compat
         {
             Exception cause = error.GetBaseException();
             string kind = cause.GetType().FullName;
+            string stack = cause.StackTrace ?? string.Empty;
+            if (stack.Length > 2048)
+                stack = stack.Substring(0, 2048) + "\n...";
             lock (traceSync)
             {
                 if (firstFailure == null)
                     firstFailure = "Managed task " + id.ToString(CultureInfo.InvariantCulture) + " failed: "
-                        + kind + ": " + cause.Message;
+                        + kind + ": " + cause.Message + "\n" + stack;
                 Append("-", id, "error:" + kind);
             }
         }
@@ -345,6 +349,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_dispatch", ExactSpelling = true)]
             internal static extern ulong Dispatch(ulong through);
+
+            [DllImport(Module, EntryPoint = "oh_task_begin_pass", ExactSpelling = true)]
+            internal static extern int BeginPass();
 
             [DllImport(Module, EntryPoint = "oh_task_wait_idle", ExactSpelling = true)]
             internal static extern int WaitUntilIdle(uint timeoutMillis);

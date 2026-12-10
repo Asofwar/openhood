@@ -217,4 +217,8 @@
 
 ## Поведение
 
+`GetAvailableTravelSlot() -> i32` возвращает `PASSPORTSLOT_INVALID` (6) в офлайн-хосте. Значение 0 означает `PASSPORTSLOT_HOST`. `IsPassportUploadOrDownloadActive` возвращает `false`.
+
 ## Статус
+
+Значения и проверка недоступности сверены по метаданным `SimIFace.dll` и оригинальным потребителям Steam 1.67.2. Офлайн-хост не открывает паспортный сеанс.

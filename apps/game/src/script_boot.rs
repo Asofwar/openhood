@@ -78,7 +78,6 @@ pub(crate) fn run() -> Result<()> {
     if !result.is_empty() {
         anyhow::bail!("{}", String::from_utf8_lossy(&result));
     }
-    stage("managed boot returned")?;
     Ok(())
 }
 

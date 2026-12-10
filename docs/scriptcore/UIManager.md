@@ -118,3 +118,7 @@
 ## Поведение
 
 ## Статус
+
+В S07 `UIManager_GetMainWindowImpl() -> u32` возвращает стабильный ненулевой корневой дескриптор headless-хоста. `UIManager_GetClassIDImpl(handle: u32) -> u32` распознаёт корень как `Window` (`0x4EC1B8D8`) по таблице `UIManager.InitInstancePools` из локальной `UI.dll`. Для неизвестных дескрипторов возвращается 0. Оригинальный управляемый код создаёт оболочку окна и хранит делегаты событий. `UIManager_RegisterEventImpl` пока пишет вызовы в трассу. Этот контракт позволяет пройти `OnPostInit` без отрисовки и обработки ввода.
+
+`UIManager_LoadLayoutAndAddToWindowByIDImpl(instance: u64, group: u32, type: u32, parentId: u32) -> u32` открывает ресурс `0x025C95B6` из VFS и читает XML с корнем `graph`. Для экспортов `Window` в непосредственных объектах графа проверяются `cls`, `clsid` и `id`. `UIManager_GetWindowByExportIDImpl(layout: u32, exportId: i32) -> u32` возвращает дескриптор только для подтверждённого экспорта. На установленной копии запрос `0x1234` разрешился в макете `025C95B6:00000000:34E7CAF469BDC224` из `UI.package` и позволил оригинальному `BlackBackground` завершить вызов. Параметры позиции, цвета и привязки родителя не используются в headless-режиме.

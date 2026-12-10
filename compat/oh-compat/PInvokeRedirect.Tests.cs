@@ -1,8 +1,10 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Xml;
 using Mono.Cecil;
 using OpenHood.Compat;
 
@@ -73,8 +75,45 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
+        CheckXmlResult(marshaler);
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
+    }
+
+    private static void CheckXmlResult(ICustomMarshaler marshaler)
+    {
+        var bridge = typeof(OpaqueReferenceMarshaler).Assembly.GetType("OpenHood.Compat.ResourceBridge", true);
+        MethodInfo parse = bridge.GetMethod("Parse", BindingFlags.Static | BindingFlags.NonPublic);
+        byte[] preamble = Encoding.Unicode.GetPreamble();
+        byte[] content = Encoding.Unicode.GetBytes("<?xml version=\"1.0\" encoding=\"utf-16\"?><root>\u0416</root>");
+        byte[] bytes = new byte[preamble.Length + content.Length];
+        Buffer.BlockCopy(preamble, 0, bytes, 0, preamble.Length);
+        Buffer.BlockCopy(content, 0, bytes, preamble.Length, content.Length);
+
+        IntPtr result = ParseXml(parse, bytes);
+        var document = marshaler.MarshalNativeToManaged(result) as XmlDocument;
+        Require(document != null && document.DocumentElement.InnerText == "\u0416", "XML result retains its encoding");
+        Require(marshaler.MarshalNativeToManaged(result) == null, "XML result is consumed on first read");
+
+        IntPtr nextResult = ParseXml(parse, bytes);
+        marshaler.CleanUpNativeData(result);
+        Require(nextResult != result && marshaler.MarshalNativeToManaged(nextResult) is XmlDocument,
+            "late cleanup cannot release a later result");
+        IntPtr rejected = ParseXml(parse, Encoding.UTF8.GetBytes("<!DOCTYPE root [<!ENTITY x 'value'>]><root>&x;</root>"));
+        Require(rejected == IntPtr.Zero, "DTD resource is rejected");
+    }
+
+    private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)
+    {
+        GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        try
+        {
+            return (IntPtr)parse.Invoke(null, new object[] { pin.AddrOfPinnedObject(), new UIntPtr((uint)bytes.Length) });
+        }
+        finally
+        {
+            pin.Free();
+        }
     }
 
     private static bool IsOpaque(MarshalInfo marshal)

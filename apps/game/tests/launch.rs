@@ -57,6 +57,25 @@ fn script_boot_reports_configuration_failure_without_opening_the_game() -> anyho
 }
 
 #[test]
+fn script_boot_rejects_a_save_path_as_a_world_selection() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args([
+            "--script-boot-trace",
+            "--script-boot-world",
+            "Family.sims3",
+            "--script-boot-output",
+        ])
+        .arg(&directory)
+        .output()?;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected a .world selection"));
+    assert!(!directory.exists());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an installed game, Mono, oh-compat and generated Rust stubs"]
 fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -86,5 +105,42 @@ fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()
     let report = fs::read_to_string(directory.join("report.md"))?;
     assert!(report.contains("## Most frequent native calls"));
     assert!(report.contains("## First native calls"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Steam installation, Mono, oh-compat and generated Rust stubs"]
+fn installed_boot_indexes_the_world_requested_by_original_scripts() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("boot");
+    let world = "Sunset Valley.world";
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args([
+            "--script-boot-trace",
+            "--script-boot-world",
+            world,
+            "--script-boot-output",
+        ])
+        .arg(&directory)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("Child completed."), "{report}");
+    assert!(report.contains("Indexed installed world Sunset Valley.world"));
+    assert!(report.contains("6766 resources, 92 lot locations, 92 lot descriptions"));
+
+    let trace = fs::read_to_string(directory.join("native.jsonl"))?;
+    let events = trace
+        .lines()
+        .map(serde_json::from_str::<oh_scriptcore::TraceEvent>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let transition = events
+        .iter()
+        .find(|event| {
+            event.class == "ScriptCore.GameUtils"
+                && event.function == "GameUtils_TransitionToLoadWorldImpl"
+        })
+        .expect("expected the original code to request world loading");
+    assert_eq!(transition.arguments, [serde_json::Value::from(world)]);
     Ok(())
 }

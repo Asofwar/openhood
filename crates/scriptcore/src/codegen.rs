@@ -163,10 +163,17 @@ struct ValidatedImport {
     trace: bool,
     result: AbiKind,
     arguments: Vec<AbiKind>,
-    scheduler: Option<&'static str>,
+    native_body: Option<&'static str>,
 }
 
 impl ValidatedImport {
+    fn requires_abi_alias(&self) -> bool {
+        self.trace
+            && self.row.assembly == "ScriptCore"
+            && self.row.class == "ScriptCore.VideoRecorder"
+            && self.row.entry_point == "VideoRecorder_GetSettings"
+    }
+
     fn new(row: Import, trace: bool) -> Result<Self, String> {
         if let Some(error) = &row.error {
             return Err(error.clone());
@@ -205,18 +212,18 @@ impl ValidatedImport {
                     .map_err(|error| format!("argument {}: {error}", index + 1))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let scheduler = scheduler_forwarder(&row, trace, result, &arguments)?;
+        let native_body = native_forwarder(&row, trace, result, &arguments)?;
         Ok(Self {
             row,
             trace,
             result,
             arguments,
-            scheduler,
+            native_body,
         })
     }
 }
 
-fn scheduler_forwarder(
+fn native_forwarder(
     row: &Import,
     trace: bool,
     result: AbiKind,
@@ -224,38 +231,147 @@ fn scheduler_forwarder(
 ) -> Result<Option<&'static str>, String> {
     use AbiKind::{Pointer, Scalar, Void};
 
-    if !trace || row.assembly != "ScriptCore" || row.class != "ScriptCore.Simulator" {
+    if !trace || row.assembly != "ScriptCore" {
         return Ok(None);
     }
-    let (required_result, required_args, body): (AbiKind, &[AbiKind], _) = match row
-        .entry_point
-        .as_str()
-    {
-        "Simulator_SleepImpl" => (
-            Scalar("i8"),
-            &[Scalar("u32")],
-            "crate::tasks::oh_task_sleep(_arg0)",
+    let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
+        match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::tasks::legacy_sleep(_arg0)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_WakeImpl") => (
+                Void,
+                &[Scalar("u64"), Scalar("i8")],
+                "let _ = crate::tasks::oh_task_wake(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Simulator", "Simulator_GetCurrentTaskImpl") => {
+                (Scalar("u64"), &[], "crate::tasks::oh_task_current()")
+            }
+            ("ScriptCore.Simulator", "Simulator_GetTickCountImpl") => (
+                Scalar("i64"),
+                &[],
+                "i64::try_from(crate::tasks::oh_task_now()).unwrap_or(i64::MAX)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_AddObjectImpl") => (
+                Void,
+                &[Pointer, Scalar("u64")],
+                "let _ = crate::tasks::oh_task_add_legacy_proxy(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Simulator", "Simulator_LoadXmlAsDocument") => (
+                Pointer,
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::load_xml(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_LoadXmlAsString") => (
+                AbiKind::AnsiString,
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::load_xml_text(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetProductFlags") => (
+                Scalar("u32"),
+                &[],
+                "crate::resources::installed_product_flags()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_StartupComplete") => {
+                (Void, &[], "crate::boot_events::startup_complete();")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_TransitionToNotInWorldImpl") => (
+                Void,
+                &[],
+                "crate::boot_events::transition_to_not_in_world();",
+            ),
+        ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
+            Pointer,
+            &[AbiKind::WideString],
+            "crate::resources::command_line_switch(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default())",
         ),
-        "Simulator_WakeImpl" => (
+        ("ScriptCore.GameUtils", "GameUtils_TransitionToLoadWorldImpl") => (
             Void,
-            &[Scalar("u64"), Scalar("i8")],
-            "let _ = crate::tasks::oh_task_wake(_arg0, _arg1);",
+            &[AbiKind::WideString],
+            "crate::world_load::request(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default());",
         ),
-        "Simulator_GetCurrentTaskImpl" => (Scalar("u64"), &[], "crate::tasks::oh_task_current()"),
-        "Simulator_GetTickCountImpl" => (
-            Scalar("i64"),
-            &[],
-            "i64::try_from(crate::tasks::oh_task_now()).unwrap_or(i64::MAX)",
+            ("ScriptCore.World", "World_ResourceExistsImpl") => (
+                Scalar("i8"),
+                &[AbiKind::Aggregate(16)],
+                "crate::resources::resource_exists(_arg0.0)",
+            ),
+            ("ScriptCore.UIManager", "UIManager_GetMainWindowImpl") => {
+                (Scalar("u32"), &[], "crate::windows::main_window()")
+            }
+            ("ScriptCore.UIManager", "UIManager_GetClassIDImpl") => (
+                Scalar("u32"),
+                &[Scalar("u32")],
+                "crate::windows::class_id(_arg0)",
+            ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout(_arg0, _arg1, _arg2)",
         ),
-        "Simulator_AddObjectImpl" => (
-            Void,
-            &[Pointer, Scalar("u64")],
-            "let _ = crate::tasks::oh_task_add_legacy_proxy(_arg0, _arg1);",
+        ("ScriptCore.UIManager", "UIManager_GetWindowByExportIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::exported_window(_arg0, _arg1)",
         ),
-        _ => return Ok(None),
-    };
+            ("ScriptCore.StopWatch", "StopWatch_CreateStopwatch") => (
+                Scalar("u32"),
+                &[Scalar("i32")],
+                "crate::stopwatch::create(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_DestroyStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::destroy(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_StartStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::start(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_StopStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::stop(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_ResetStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::reset(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_RestartStopwatch") => {
+                (Void, &[Scalar("u32")], "crate::stopwatch::restart(_arg0);")
+            }
+            ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeStopwatch") => (
+                Scalar("u32"),
+                &[Scalar("u32")],
+                "crate::stopwatch::elapsed_seconds(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeFloatStopwatch") => (
+                Scalar("f32"),
+                &[Scalar("u32")],
+                "crate::stopwatch::elapsed_seconds_f32(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_IsRunningStopwatch") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::stopwatch::is_running(_arg0)",
+            ),
+            (
+                "ScriptCore.OnlineFeatures",
+                "OnlineFeaturesHost_IsSims3ServiceUnreachable"
+                | "OnlineFeaturesHost_IsStatusUpdateComplete",
+            ) => (Scalar("i8"), &[], "1"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_Login") => (
+                Scalar("u32"),
+                &[AbiKind::WideString, AbiKind::WideString, Pointer],
+                "unsafe { crate::native::offline_login(_arg2) }",
+            ),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetAvailableTravelSlot") => {
+                // Zero denotes an available host slot, not an offline session.
+                (Scalar("i32"), &[], "6")
+            }
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings") => {
+                // The compat marshaler interprets this value as a token, never an address.
+                (Pointer, &[], "1usize as *mut core::ffi::c_void")
+            }
+            _ => return Ok(None),
+        };
     if result != required_result || arguments != required_args {
-        return Err("installed task import has an unsupported scheduler signature".to_owned());
+        return Err("installed native binding has an unsupported signature".to_owned());
     }
     Ok(Some(body))
 }
@@ -343,7 +459,7 @@ fn emit_stubs(
         // of this symbol whenever multiple MethodDefs import it.
         emit_function(&mut rust_source, &imports[0], &symbol, function_index);
         function_index += 1;
-        if imports.len() > 1 {
+        if imports.len() > 1 || imports[0].requires_abi_alias() {
             for import in imports {
                 let symbol = loop {
                     let candidate = format!("__openhood_stub_{symbol_index}");
@@ -422,7 +538,12 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         )
         .unwrap();
     }
-    if let Some(body) = import.scheduler {
+    let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
+        None
+    } else {
+        import.native_body
+    };
+    if let Some(body) = body {
         writeln!(output, "    {body}").unwrap();
     } else {
         let default = import.result.default_result();
@@ -469,15 +590,123 @@ mod tests {
         assert_eq!(
             generated
                 .rust_source
-                .matches("crate::tasks::oh_task_sleep(_arg0)")
+                .matches("crate::tasks::legacy_sleep(_arg0)")
                 .count(),
             2
         );
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
-        assert!(error
-            .to_string()
-            .contains("unsupported scheduler signature"));
+        assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn online_status_checks_report_a_terminal_offline_state() {
+        for name in [
+            "OnlineFeaturesHost_IsSims3ServiceUnreachable",
+            "OnlineFeaturesHost_IsStatusUpdateComplete",
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", name, "i8");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.OnlineFeatures");
+            declaration["arguments"] = json!([]);
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(generated.rust_source.contains("\n    1\n}"));
+
+            declaration["module"] = json!("UTFConnector.dll");
+            let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(silent.rust_source.contains("\n    0\n}"));
+        }
+    }
+
+    #[test]
+    fn online_login_uses_the_verified_offline_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "OnlineFeaturesHost_Login",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.OnlineFeatures");
+        declaration["arguments"] = json!([
+            {"name": "username", "kind": "wstr"},
+            {"name": "password", "kind": "wstr"},
+            {"name": "errorMessage", "kind": "ptr"},
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::native::offline_login(_arg2)"));
+        assert!(generated.rust_source.contains("[REDACTED]"));
+        declaration["arguments"][2]["kind"] = json!("wstr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn offline_passport_does_not_advertise_a_host_slot() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "SocialFeaturesHost_GetAvailableTravelSlot",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.SocialFeatures");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn offline_video_settings_use_a_nonnull_result_token() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "VideoRecorder_GetSettings",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.VideoRecorder");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(original.contains("core::ptr::null_mut()"));
+        assert!(!original.contains("1usize as *mut core::ffi::c_void"));
+        assert!(alias.contains("1usize as *mut core::ffi::c_void"));
+
+        declaration["module"] = json!("UTFConnector.dll");
+        let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(silent.rust_source.contains("core::ptr::null_mut()"));
+    }
+
+    #[test]
+    fn binds_the_xml_import_with_its_exact_resource_key_order() {
+        let mut xml = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Simulator_LoadXmlAsDocument",
+            "ptr",
+        );
+        xml["assembly"] = json!("ScriptCore");
+        xml["class"] = json!("ScriptCore.Simulator");
+        xml["arguments"] = json!([
+            {"name": "instanceId", "kind": "u64"},
+            {"name": "groupId", "kind": "u32"},
+            {"name": "typeId", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([xml.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::resources::load_xml(_arg0, _arg1, _arg2)"));
+        xml["arguments"][0]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([xml]).to_string()).is_err());
     }
 
     #[test]

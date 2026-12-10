@@ -109,6 +109,7 @@ namespace OpenHood.Compat
                 if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
+                AdjustCommandLineReturn(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
@@ -117,7 +118,10 @@ namespace OpenHood.Compat
                         throw new InvalidOperationException("Invalid P/Invoke alias target in "
                             + assembly.Name.Name + " at token 0x" + entry.Key.ToString("x8", CultureInfo.InvariantCulture) + ".");
                     if (entry.Value.Alias.Length != 0)
+                    {
+                        AdjustVideoSettingsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
+                    }
                     foreach (int position in entry.Value.OpaquePositions)
                         ApplyOpaqueMarshal(method, position);
                 }
@@ -129,6 +133,58 @@ namespace OpenHood.Compat
                     pending.Remove(assembly.Name.Name);
                     return rewritten;
                 }
+            }
+        }
+
+        private static void AdjustVideoSettingsReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.VideoRecorder"
+                || import.EntryPoint != "VideoRecorder_GetSettings"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != 0
+                || array == null || array.ElementType != VariantType.I4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(VideoSettingsMarshaler)),
+                Cookie = string.Empty
+            };
+            result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustCommandLineReturn(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var gameUtils = module.GetType("ScriptCore.GameUtils");
+            if (gameUtils == null)
+                return;
+
+            foreach (var method in gameUtils.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "GameUtils_GetCommandLineSwitch"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var result = method.MethodReturnType;
+                var variant = result.MarshalInfo as CustomMarshalInfo;
+                var argument = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                if (method.ReturnType.MetadataType != MetadataType.String || argument == null
+                    || argument.ParameterType.MetadataType != MetadataType.String
+                    || argument.MarshalInfo == null || argument.MarshalInfo.NativeType != NativeType.LPWStr
+                    || variant == null || variant.ManagedType == null
+                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                result.HasFieldMarshal = true;
             }
         }
 
@@ -201,10 +257,15 @@ namespace OpenHood.Compat
             };
         }
 
-        private static bool IsRedirectedModule(string name)
+        private static bool IsEngineImportModule(string name)
         {
             return string.Equals(name, "Sims3Common", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "Sims3Common.dll", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Sims3Common.dll", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsRedirectedModule(string name)
+        {
+            return IsEngineImportModule(name)
                 || string.Equals(name, "UTFConnector", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "UTFConnector.dll", StringComparison.OrdinalIgnoreCase);
         }

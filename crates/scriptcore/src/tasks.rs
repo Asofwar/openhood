@@ -187,6 +187,14 @@ pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
     })
 }
 
+/// Makes legacy tasks that yielded in the previous pass ready at the current tick.
+#[no_mangle]
+pub extern "system" fn oh_task_begin_pass() -> i32 {
+    native(ERROR, || {
+        status(tasks().runtime.begin_pass().map(|()| true))
+    })
+}
+
 /// Waits for the current permit to be released without advancing simulation time.
 #[no_mangle]
 pub extern "system" fn oh_task_wait_idle(milliseconds: u32) -> i32 {
@@ -253,6 +261,20 @@ pub extern "system" fn oh_task_finish() -> i32 {
 /// Sleeps for a finite delay and returns an I1 permit flag on resumption.
 #[no_mangle]
 pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
+    suspend(|task| task.sleep(u64::from(delay)))
+}
+
+/// The original adapter uses zero to yield without entering the timed queue.
+pub(crate) fn legacy_sleep(delay: u32) -> i8 {
+    const MAX_TIMED_SLEEP: u32 = 0xffff_fc17;
+    if delay == 0 {
+        suspend(RunningTask::yield_until_next_pass)
+    } else {
+        suspend(|task| task.sleep(u64::from(delay.min(MAX_TIMED_SLEEP))))
+    }
+}
+
+fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeError>) -> i8 {
     native(0, || {
         WORKER
             .try_with(|worker| {
@@ -262,7 +284,7 @@ pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
                 let Some(active) = slot.as_mut().filter(|active| active.granted) else {
                     return 0;
                 };
-                match active.task.sleep(u64::from(delay)) {
+                match operation(&mut active.task) {
                     Ok(granted) => {
                         active.granted = granted;
                         i8::from(granted)

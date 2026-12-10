@@ -18,7 +18,7 @@ const FIRST_CALLS: usize = 200;
 const TOP_FUNCTIONS: usize = 50;
 const DIAGNOSTIC_BYTES: u64 = 8192;
 
-pub(crate) fn run(output: Option<&Path>, timeout: Duration) -> Result<()> {
+pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
     let directory = if let Some(path) = output {
         fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
@@ -48,6 +48,11 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    if let Some(world) = world {
+        command.env("OPENHOOD_BOOT_WORLD", world);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_WORLD");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
