@@ -155,6 +155,12 @@ impl ScriptHost {
             .context("load Mono.Cecil")?;
         self.load_assembly_from_memory(compatibility)
             .context("load oh-compat")?;
+        // Game code parses tuning numbers with the original runtime's invariant culture.
+        ensure!(
+            self.invoke_static("OpenHood.Compat.HostCulture", "Apply", &[])?
+                == ManagedValue::Bool(true),
+            "oh-compat did not apply the invariant culture"
+        );
 
         let redirect_imports = aliases.is_some();
         if let Some(aliases) = aliases {
