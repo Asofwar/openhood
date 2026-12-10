@@ -55,6 +55,9 @@ struct Args {
         value_name = "DIRECTORY"
     )]
     script_boot_save: Option<PathBuf>,
+    /// Fix the original script host's SimulatorRandomSeed for repeatable runs.
+    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u32).range(1..=4_294_967_294))]
+    script_boot_seed: Option<u32>,
     /// Wait up to 10 seconds for a Tracy capture before managed startup.
     #[arg(long, requires = "script_boot_trace")]
     script_boot_profile: bool,
@@ -82,6 +85,7 @@ fn main() -> Result<()> {
             args.script_boot_save.as_deref(),
             args.script_boot_profile,
             args.script_boot_mono_profile,
+            args.script_boot_seed,
         );
     }
     if args.script_boot_child {

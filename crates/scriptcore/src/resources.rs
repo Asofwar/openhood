@@ -187,6 +187,13 @@ pub(crate) fn installed_product_flags() -> u32 {
 
 /// Supplies an explicitly selected installed world to the original command-line facade.
 pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
+    if flag.eq_ignore_ascii_case("SimulatorRandomSeed") {
+        let Some(seed) = crate::random::configured_seed() else {
+            return null_mut();
+        };
+        let units = (seed as i32).to_string().encode_utf16().collect::<Vec<_>>();
+        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+    }
     if !flag.eq_ignore_ascii_case("worldFile") {
         return null_mut();
     }

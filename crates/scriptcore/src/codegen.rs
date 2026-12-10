@@ -236,6 +236,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Objects", "Objects_SetVisibleForLOS") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::visible_for_los(_arg0, Some(_arg1 as u8 != 0))",
+            ),
+            ("ScriptCore.Objects", "Objects_IsVisibleForLOS") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::visible_for_los(_arg0, None)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetWorldName") => (
+                Scalar("i32"), &[], "crate::world_name::current()",
+            ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
                 Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
@@ -325,6 +335,9 @@ fn native_forwarder(
                 AbiKind::Aggregate(72), &[Scalar("u32")],
                 "NativeAggregate72(crate::saved_native_reader::replan_route(_arg0))",
             ),
+            ("ScriptCore.Random", "Random_NextDoubleImpl") => (
+                Scalar("f64"), &[], "crate::random::next_double()",
+            ),
             ("ScriptCore.Route", "Route_GetPathStartPoint") => (
                 Void, &[Scalar("u32"), Scalar("u32"), Pointer],
                 "unsafe { crate::native::write_route_path_start(_arg0, _arg1, _arg2) }",
@@ -343,6 +356,10 @@ fn native_forwarder(
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddStairPortals") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::add_stair_portals(_arg0)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
@@ -371,6 +388,11 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation") => (
                 Scalar("u32"), &[Scalar("u64"), Pointer, Scalar("f32"), Scalar("u32")],
                 "crate::saved_native_reader::idle_at_current_location(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RoutingBlockerCheck2d") => (
+                Scalar("i32"),
+                &[AbiKind::Aggregate(8), Scalar("i32"), AbiKind::Aggregate(8), Scalar("i32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])",
             ),
             ("ScriptCore.RouteManager", "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies") => (
                 AbiKind::Aggregate(16), &[Scalar("u32")],
@@ -534,6 +556,16 @@ fn native_forwarder(
             &[AbiKind::WideString],
             "crate::world_load::request(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default());",
         ),
+            ("ScriptCore.World", "World_ChangeStairStateImpl") => (
+                Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_LightGetDimmerImpl") => (
+                Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::light_dimmer(_arg0)",
+            ),
+            ("ScriptCore.World", "World_LightSetDimmerImpl") => (
+                Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::set_light_dimmer(_arg0, _arg1)",
+            ),
             ("ScriptCore.World", "World_GetGlobalObjectManagerId") => (
                 Scalar("u64"),
                 &[],
@@ -558,6 +590,14 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ObjectSetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
                 "crate::saved_native_reader::set_detached_position(_arg0, crate::native::read_vector3(_arg1.0));",
+            ),
+            ("ScriptCore.World", "World_SetRoomMarkerSeed") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::set_room_marker_seed(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ClearRoomMarkerSeed") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::clear_room_marker_seed(_arg0, _arg1);",
             ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
@@ -967,6 +1007,33 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::idle_at_current_location(_arg0)"));
+    }
+
+    #[test]
+    fn binds_routing_blocker_with_two_inline_vector2_values() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_RoutingBlockerCheck2d",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "start", "kind": "aggregate:8"},
+            {"name": "startLevel", "kind": "i32"},
+            {"name": "end", "kind": "aggregate:8"},
+            {"name": "endLevel", "kind": "i32"},
+            {"name": "options", "kind": "u64"},
+            {"name": "options2", "kind": "u64"},
+            {"name": "firstIgnore", "kind": "u64"},
+            {"name": "secondIgnore", "kind": "u64"},
+            {"name": "agsFlags", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])"
+        ));
     }
 
     #[test]

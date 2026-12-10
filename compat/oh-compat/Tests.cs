@@ -21,6 +21,7 @@ internal static class Tests
         DeclinesAnchorsWithUnresolvedCallTokens();
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
+        RedirectsOnlyCountedLockKeyImports();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -28,6 +29,62 @@ internal static class Tests
         Check(AssemblyRewriter.ClearDependencies(), "release dependency metadata");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "register dependency again after clearing");
         AssemblyRewriter.ClearDependencies();
+    }
+
+    private static void RedirectsOnlyCountedLockKeyImports()
+    {
+        using (var output = new MemoryStream())
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore", ModuleKind.Dll))
+        {
+            var module = fixture.MainModule;
+            var target = new ModuleReference("Sims3Common");
+            module.ModuleReferences.Add(target);
+            foreach (string typeName in new[] { "Route", "RouteManager" })
+            {
+                bool route = typeName == "Route";
+                var type = new TypeDefinition("ScriptCore", typeName, TypeAttributes.Public, module.TypeSystem.Object);
+                module.Types.Add(type);
+                string wrapperName = route ? "SetLockKeys" : "FootprintSetLockKeys";
+                string nativeName = typeName + "_" + wrapperName;
+                var import = new MethodDefinition(nativeName, MethodAttributes.Private | MethodAttributes.Static
+                    | MethodAttributes.PInvokeImpl, module.TypeSystem.Void);
+                import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, nativeName, target);
+                type.Methods.Add(import);
+                if (!route)
+                    import.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+                import.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+                var array = new ParameterDefinition(new ArrayType(module.TypeSystem.UInt64));
+                array.MarshalInfo = new SafeArrayMarshalInfo { ElementType = route ? VariantType.UI8 : VariantType.I8 };
+                import.Parameters.Add(array);
+
+                var wrapper = new MethodDefinition(wrapperName, MethodAttributes.Public | MethodAttributes.Static,
+                    module.TypeSystem.Void);
+                type.Methods.Add(wrapper);
+                var il = wrapper.Body.GetILProcessor();
+                foreach (var parameter in import.Parameters)
+                {
+                    var argument = new ParameterDefinition(parameter.ParameterType);
+                    wrapper.Parameters.Add(argument);
+                    il.Emit(OpCodes.Ldarg, argument);
+                }
+                il.Emit(OpCodes.Call, import);
+                il.Emit(OpCodes.Ret);
+            }
+            fixture.Write(output);
+            using (var image = new MemoryStream(AssemblyRewriter.Rewrite(output.ToArray())))
+            using (var rewritten = AssemblyDefinition.ReadAssembly(image))
+            {
+                foreach (string typeName in new[] { "Route", "RouteManager" })
+                {
+                    var wrapper = rewritten.MainModule.GetType("ScriptCore." + typeName).Methods[1];
+                    var call = wrapper.Body.Instructions[wrapper.Body.Instructions.Count - 2];
+                    var destination = ((MethodReference)call.Operand).DeclaringType.FullName;
+                    Check(destination == (typeName == "Route" ? typeof(RouteLockBridge).FullName
+                        : "ScriptCore.RouteManager"), "lock array call must match the unsigned 64-bit SAFEARRAY ABI");
+                }
+            }
+        }
     }
 
     private static void RepairsBothObjectCreationReturnStacks()

@@ -53,6 +53,8 @@ public static class BootTraceTests
         }
         VerifySavedSelection(fixture);
         VerifySavedInitializationOrder();
+        VerifySavedPendingAdds();
+        VerifySavedWorldLifetime();
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
@@ -299,12 +301,24 @@ public static class BootTraceTests
 
     private sealed class QueryProxy
     {
-        internal QueryProxy(object target)
+        private readonly object target;
+        private readonly Action read;
+
+        internal QueryProxy(object target, Action read = null)
         {
-            Target = target;
+            this.target = target;
+            this.read = read;
         }
 
-        public object Target { get; private set; }
+        public object Target
+        {
+            get
+            {
+                if (read != null)
+                    read();
+                return target;
+            }
+        }
     }
 
     private static void VerifySavedSpatialTargets(Assembly fixture)
@@ -430,6 +444,109 @@ public static class BootTraceTests
         finally
         {
             scopeField.SetValue(null, null);
+        }
+    }
+
+    private static void VerifySavedPendingAdds()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var publish = boot.GetMethod("PublishSavedPendingAdds", statics);
+        Require(publish != null, "saved PendingAdds publication is available");
+        var scopeField = boot.GetField("postLoadProxyScope", statics);
+        var lookup = boot.GetMethod("FindSavedProxy", statics);
+        var proxies = new Dictionary<ulong, object>();
+        var targets = new List<ulong>();
+        foreach (ulong id in new ulong[] { 3, 1, 6 })
+            proxies.Add(id, new QueryProxy(new QueryTarget(), () => targets.Add(id)));
+        var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+            new object[] { proxies, typeof(QueryProxy).GetProperty("Target") }, null);
+        const ulong createdId = 11;
+        var created = new QueryProxy(new QueryTarget(), () => targets.Add(createdId));
+        Type entryType = boot.GetNestedType("CreatedProxy", BindingFlags.NonPublic);
+        var entry = Activator.CreateInstance(entryType, instance, null, new object[] { created }, null);
+        entryType.GetField("Ready", instance).SetValue(entry, true);
+        var createdRows = (IDictionary)scope.GetType().GetField("Created", instance).GetValue(scope);
+        createdRows.Add(createdId, entry);
+        var createdOrder = (List<ulong>)scope.GetType().GetField("CreatedOrder", instance).GetValue(scope);
+        createdOrder.Add(createdId);
+        var visited = new List<ulong>();
+        var marshaler = OpaqueReferenceMarshaler.GetInstance(null);
+        Func<ulong, int, object> resolve = (id, preInit) => marshaler.MarshalNativeToManaged(
+            (IntPtr)lookup.Invoke(null, new object[] { id, preInit }));
+        Action<ulong, object> register = (id, proxy) =>
+        {
+            Require(ReferenceEquals(proxies[id], proxy) && ReferenceEquals(resolve(id, 0), proxy),
+                "task registration sees the same proxy already published for the current entry");
+            Require(targets[targets.Count - 1] == id, "Target is read before task registration");
+            if (id == 6)
+                Require(resolve(1, 0) == null, "a later bucket row remains staged during registration");
+            visited.Add(id);
+        };
+        var order = new ulong[] { 3, 1, 6 };
+        scopeField.SetValue(null, scope);
+        try
+        {
+            Require(resolve(1, 0) == null && ReferenceEquals(resolve(1, 1), proxies[1]),
+                "bound proxies are staged before PendingAdds");
+            Require((int)publish.Invoke(null, new object[] { scope, order, register }) == 1
+                && ReferenceEquals(resolve(createdId, 0), created),
+                "PendingAdds retains the initialized factory proxy without registering it again");
+            Require(visited.Count == 3 && visited[0] == 6 && visited[1] == 1 && visited[2] == 3,
+                "PendingAdds follows the original hash buckets and reverses an insertion collision");
+            Require(targets.Count == 4 && targets[0] == 6 && targets[1] == 1
+                && targets[2] == createdId && targets[3] == 3,
+                "a factory proxy participates in PendingAdds bucket traversal once");
+            Require(Rejects(publish, new object[] { scope, order, register }) && visited.Count == 3,
+                "PendingAdds cannot register an already published saved proxy twice");
+        }
+        finally
+        {
+            scopeField.SetValue(null, null);
+        }
+    }
+
+    private static void VerifySavedWorldLifetime()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var field = boot.GetField("postLoadProxyScope", statics);
+        var unload = boot.GetMethod("ReleaseSavedObjects", statics);
+        var tryUnload = boot.GetMethod("TryReleaseSavedObjects", statics);
+        Require(unload != null, "prepared save registry supports explicit unload");
+        var scope = Activator.CreateInstance(field.FieldType, instance, null,
+            new object[] { new Dictionary<ulong, object>(), typeof(QueryProxy).GetProperty("Target") }, null);
+        field.FieldType.GetField("Reader", instance).SetValue(scope, 42u);
+        field.FieldType.GetField("Prepared", instance).SetValue(scope, true);
+        var worker = new System.Threading.Thread(() => {});
+        var workers = (Dictionary<ulong, System.Threading.Thread>)field.FieldType
+            .GetField("Workers", instance).GetValue(scope);
+        workers.Add(101, worker);
+        field.SetValue(null, scope);
+        try
+        {
+            Require(Rejects(typeof(ManagedTaskBridge).GetMethod("AdvanceTo"), new object[] { 0L }),
+                "a prepared registry cannot dispatch simulation before scene readiness");
+            Require((int)unload.Invoke(null, new object[] { 41u }) == 0
+                && ReferenceEquals(field.GetValue(null), scope),
+                "a stale reader cannot clear a prepared registry");
+            Action<ulong, System.Threading.Thread> fails = (id, thread) =>
+            {
+                Require(id == 101 && ReferenceEquals(worker, thread), "only the owned worker is retired");
+                throw new InvalidOperationException("Fixture worker retirement failed.");
+            };
+            Require((int)tryUnload.Invoke(null, new object[] { 42u, fails }) == 0
+                && ReferenceEquals(field.GetValue(null), scope),
+                "failed retirement keeps the same registry for retry");
+            Require((int)unload.Invoke(null, new object[] { 42u }) == 1 && field.GetValue(null) == null,
+                "explicit unload clears the registry belonging to the exact reader");
+            Require((int)unload.Invoke(null, new object[] { 42u }) == 0, "duplicate unload has no effect");
+        }
+        finally
+        {
+            field.SetValue(null, null);
         }
     }
 

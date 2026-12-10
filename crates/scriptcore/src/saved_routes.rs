@@ -49,6 +49,13 @@ impl SavedRoute {
         true
     }
 
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn set_lock_keys(&mut self, keys: &[u64]) {
+        let [lock_keys, _] = &mut self.route.filter.leading_lists;
+        lock_keys.clear();
+        lock_keys.extend_from_slice(keys);
+    }
+
     #[cfg(native_stubs)]
     pub(super) fn replan(
         &mut self,
@@ -143,9 +150,9 @@ mod tests {
                 filter_words: [0; 4],
                 filter: Filter {
                     leading_objects: [0x10, 0x80, 0x100],
-                    leading_lists: [Vec::new(), Vec::new()],
+                    leading_lists: [vec![11], vec![7]],
                     trailing_object: 0,
-                    trailing_list: Vec::new(),
+                    trailing_list: vec![23],
                 },
                 flags: u32::from(goal.is_some()),
                 matrix: None,
@@ -180,6 +187,19 @@ mod tests {
         assert_eq!(field(56), 5);
         assert_eq!(field(60), 3);
         assert_eq!(field(64), 2);
+    }
+
+    #[test]
+    fn replacing_route_keys_preserves_order_and_other_filters() {
+        let mut route = fixture(None);
+        let keys = [u64::MAX, 0, 27, 27];
+        route.set_lock_keys(&keys);
+        assert_eq!(route.route.filter.leading_lists[0], keys);
+        route.set_lock_keys(&[]);
+        assert!(route.route.filter.leading_lists[0].is_empty());
+        assert_eq!(route.route.filter.leading_objects[2], 0x100);
+        assert_eq!(route.route.filter.leading_lists[1], [7]);
+        assert_eq!(route.route.filter.trailing_list, [23]);
     }
 
     #[test]

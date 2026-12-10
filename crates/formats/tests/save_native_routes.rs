@@ -25,7 +25,9 @@ fn route_sample() -> Vec<u8> {
     words(&mut bytes, [2, 1, 6, 7, 8, 9, 0x0538_3c7f, 10, 11, 12, 13]);
     bytes.extend(5u16.to_le_bytes());
     objects(&mut bytes, [19, 20, 21]);
-    words(&mut bytes, [0, 2]);
+    words(&mut bytes, [3]);
+    objects(&mut bytes, [u64::MAX, 0, 7]);
+    words(&mut bytes, [2]);
     objects(&mut bytes, [41, 42, 99]);
     words(&mut bytes, [0, 0x0538_3d30, 17]);
     floats(&mut bytes, [0.5; 16]);
@@ -96,6 +98,8 @@ fn decodes_route_using_counted_offsets_and_resolves_exact_goal_type() {
 
     assert_eq!(route.initial_arrays, [vec![5], vec![]]);
     assert_eq!(route.filter.leading_lists[1], [41, 42]);
+    assert_eq!(route.filter.leading_objects, [19, 20, 21]);
+    assert_eq!(route.filter.leading_lists[0], [u64::MAX, 0, 7]);
     assert_eq!(route.filter.trailing_object, 99);
     assert_eq!(route.goal_ordinal, Some(1));
     assert_eq!(route.matrix, Some([0.5; 16]));

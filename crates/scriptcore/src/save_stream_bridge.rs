@@ -27,7 +27,9 @@ type ReadObjects = extern "system" fn(
     *const SavedLotBinding,
     i32,
 ) -> i32;
-static READ_OBJECTS: OnceLock<ReadObjects> = OnceLock::new();
+type ReleaseObjects = extern "system" fn(u32) -> i32;
+static OBJECT_CALLBACKS: OnceLock<(ReadObjects, ReleaseObjects)> = OnceLock::new();
+pub(super) const WORLD_PREPARED: i32 = 3;
 const NULL_REFERENCE: i32 = -6;
 
 #[link(name = "oleaut32")]
@@ -35,10 +37,28 @@ extern "system" {
     fn SysAllocStringLen(source: *const u16, length: u32) -> *mut u16;
 }
 
-/// Registers the managed diagnostic callback for this child process.
+/// Registers the paired managed loader and registry release callbacks.
 #[no_mangle]
-pub extern "system" fn oh_save_enable_object_reader(callback: Option<ReadObjects>) -> i32 {
-    i32::from(callback.is_some_and(|callback| READ_OBJECTS.set(callback).is_ok()))
+pub extern "system" fn oh_save_enable_object_reader(
+    read: Option<ReadObjects>,
+    release: Option<ReleaseObjects>,
+) -> i32 {
+    i32::from(
+        read.zip(release)
+            .is_some_and(|callbacks| OBJECT_CALLBACKS.set(callbacks).is_ok()),
+    )
+}
+
+/// Unloads the prepared world owned by this reader. A stale reader cannot unload it.
+#[no_mangle]
+pub extern "system" fn oh_save_unload_prepared_world(handle: u32) -> i32 {
+    i32::from(crate::save_handles::unload_prepared_world(handle))
+}
+
+pub(super) fn release_objects(handle: u32) -> bool {
+    OBJECT_CALLBACKS
+        .get()
+        .is_some_and(|(_, release)| release(handle) == 1)
 }
 
 /// Registers the managed callback that issues staged proxy transfer tokens.
@@ -105,7 +125,7 @@ pub(super) fn read_objects(
     expected: ActiveHousehold,
     household: &SavedHousehold,
 ) -> AnyResult<i32> {
-    let read = READ_OBJECTS
+    let (read, _) = OBJECT_CALLBACKS
         .get()
         .context("managed saved object reader is not registered")?;
     let record = i32::try_from(household.record_index).context("saved household index")?;

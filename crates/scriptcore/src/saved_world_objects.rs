@@ -16,7 +16,6 @@ const LOT_KEYS: u32 = 0x05ED_1226;
 const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
-const PHYSICS: u32 = 0x1a8f_eb14;
 const STEERING: u32 = 0x61bd_317c;
 const FOOTPRINT: u32 = 0xc807_312a;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
@@ -50,6 +49,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
     pub(crate) spatial: NativeSpatialComponents,
+    pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
     pub(crate) script: Option<SavedScriptLink>,
 }
@@ -288,12 +288,13 @@ fn join_placement(
             level: location.level,
         }),
         spatial: NativeSpatialComponents {
-            physics: prefix.components.contains(&PHYSICS),
+            physics_visible_for_los: placement.physics_visible_for_los,
             sim: prefix.components.contains(&SIM),
             steering: prefix.components.contains(&STEERING),
             footprint: prefix.components.contains(&FOOTPRINT),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
+        lighting_dimmer: placement.lighting_dimmer,
         script,
     })
 }
@@ -503,28 +504,46 @@ mod tests {
         let graph = save_objects::parse(&graph_bytes)?;
         let sim = (0x2270_6efa, 0, &[0, 0, 1, 0][..]);
         let physics = (0x1a8f_eb14, 1, &[0][..]);
+        let physics_true = (0x1a8f_eb14, 1, &[0x80][..]);
+        let legacy_physics = (0x1a8f_eb14, 0, &[][..]);
         let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
         let steering = (0x61bd_317c, 6, &[0; 25][..]);
         let footprint = (0xc807_312a, 3, &[0; 18][..]);
+        let mut light_body = [0; 18];
+        light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
+        let lighting = (0xda6c_50fd, 2, &light_body[..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
             (&[physics][..], (false, true, false, false)),
+            (&[physics_true][..], (false, true, false, false)),
+            (&[legacy_physics][..], (false, true, false, false)),
             (&[sacs][..], (false, false, true, false)),
             (&[steering][..], (false, false, false, true)),
             (
-                &[sim, physics, sacs, steering, footprint][..],
+                &[sim, physics, sacs, steering, footprint, lighting][..],
                 (true, true, true, true),
             ),
         ] {
             let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
             let objects = parse(&package, &graph)?.objects;
             let object = &objects[0];
+            assert_eq!(
+                object.spatial.physics_visible_for_los,
+                components
+                    .iter()
+                    .find(|part| part.0 == physics.0)
+                    .map(|part| part.1 == 0 || part.2[0] != 0)
+            );
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
+            assert_eq!(
+                object.lighting_dimmer,
+                components.contains(&lighting).then_some(1.5)
+            );
             assert_eq!(
                 (
                     object.spatial.sim,
-                    object.spatial.physics,
+                    object.spatial.physics_visible_for_los.is_some(),
                     object.sacs,
                     object.spatial.steering
                 ),

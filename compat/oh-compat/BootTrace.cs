@@ -19,6 +19,7 @@ namespace OpenHood.Compat
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static readonly ReleaseSavedObjectReader releaseSavedObjectReader = ReleaseSavedObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
         private static readonly LookupSavedQueryCount savedQueryCountLookup = CountSavedQuery;
@@ -29,6 +30,8 @@ namespace OpenHood.Compat
         private static MethodInfo endLoadObjects;
         private static Exception savedObjectReadFailure;
         private static SavedProxyScope postLoadProxyScope;
+        private static int readingSavedWorld;
+        private const int SavedWorldPrepared = 3;
         private static readonly SavedCallAnchor proxyCall = new SavedCallAnchor(
             "ScriptCore.ScriptProxy.Simulate", 0xcf53c950u, 39u, 0x34, 0x39);
         private static readonly SavedCallAnchor simCall = new SavedCallAnchor(
@@ -61,6 +64,10 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, object> Proxies;
             internal readonly PropertyInfo Target;
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
+            internal readonly List<ulong> CreatedOrder = new List<ulong>();
+            internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
+            internal uint Reader;
+            internal bool Prepared;
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
             internal bool InitializingSavedObjects;
@@ -91,6 +98,9 @@ namespace OpenHood.Compat
         private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
             ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
             IntPtr scriptBindings, int bindingCount, ulong globalGroup, IntPtr savedLots, int savedLotCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
@@ -130,7 +140,7 @@ namespace OpenHood.Compat
         private static extern bool ReleaseLoadSaveFileInfo(uint handle);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_reader", ExactSpelling = true)]
-        private static extern int EnableSavedObjectReader(IntPtr callback);
+        private static extern int EnableSavedObjectReader(IntPtr read, IntPtr release);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_proxy_lookup", ExactSpelling = true)]
         private static extern int EnableSavedProxyLookup(IntPtr callback);
@@ -337,7 +347,8 @@ namespace OpenHood.Compat
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
                 throw new InvalidOperationException("Unable to initialize the object factory.");
-            if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader)) != 1)
+            if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader),
+                Marshal.GetFunctionPointerForDelegate(releaseSavedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
 
             Stage("open selected save through LoadSaveManager");
@@ -351,6 +362,8 @@ namespace OpenHood.Compat
                     return new byte[0];
                 if (savedObjectReadFailure != null)
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
+                if (HasPreparedSave())
+                    return Encoding.UTF8.GetBytes("The saved world is prepared and awaits native save completion and scene readiness.");
                 return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
             }
             finally
@@ -364,8 +377,13 @@ namespace OpenHood.Compat
             ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
             ulong globalGroup, IntPtr savedLots, int savedLotCount)
         {
+            if (Interlocked.CompareExchange(ref readingSavedWorld, 1, 0) != 0)
+                return 0;
             try
             {
+                if (Volatile.Read(ref postLoadProxyScope) != null)
+                    return 0;
+                savedObjectReadFailure = null;
                 Assembly simInterface = Assembly.Load("SimIFace");
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
@@ -396,9 +414,9 @@ namespace OpenHood.Compat
                         Stage("InitObjects order for host binding sequence (" + initializationOrder.Length
                             + "), first GUID " + initializationOrder[0].ToString("X16"));
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
-                    RunSavedObjectsPostLoad(proxies, taskStacks, initializationOrder,
+                    bool prepared = RunSavedObjectsPostLoad(proxies, taskStacks, boundOrder, initializationOrder,
                         nativeReaderHandle, globalAlarm, gameplay, household);
-                    return 2;
+                    return prepared ? SavedWorldPrepared : 2;
                 }
                 return 1;
             }
@@ -406,6 +424,10 @@ namespace OpenHood.Compat
             {
                 savedObjectReadFailure = error;
                 return 0;
+            }
+            finally
+            {
+                Volatile.Write(ref readingSavedWorld, 0);
             }
         }
 
@@ -654,17 +676,18 @@ namespace OpenHood.Compat
             catch (NotSupportedException) { return false; }
         }
 
-        private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
-            Dictionary<int, object> taskStacks, ulong[] initializationOrder,
+        private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
+            Dictionary<int, object> taskStacks, ulong[] boundOrder, ulong[] initializationOrder,
             uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household)
         {
             var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
-            var scope = new SavedProxyScope(proxies, target);
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
+            bool retained = false;
             try
             {
                 RegisterSavedSpatialTargets(gameplay, scope, SetSavedHumanSpatial, SetSavedLittleDogSpatial);
@@ -691,7 +714,10 @@ namespace OpenHood.Compat
                 if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") != "1")
                 {
                     InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle);
-                    throw new InvalidOperationException("InitObjects completed; the following PendingAdds phase is unavailable.");
+                    CompleteSavedPendingAdds(scope, boundOrder, nativeReaderHandle);
+                    Volatile.Write(ref scope.Prepared, true);
+                    retained = true;
+                    return true;
                 }
                 var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
                 PublishSavedProxies(scope, new[] { marker });
@@ -700,10 +726,12 @@ namespace OpenHood.Compat
                 CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
+                return false;
             }
             finally
             {
-                Volatile.Write(ref postLoadProxyScope, null);
+                if (!retained && ReleaseSavedObjects(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("Could not release the saved world registry.");
                 int saved = Volatile.Read(ref scope.QueriesWaitingForSavedPostLoad);
                 int created = Volatile.Read(ref scope.QueriesWaitingForCreatedProxy);
                 int placement = Volatile.Read(ref scope.QueriesWaitingForPlacement);
@@ -711,6 +739,40 @@ namespace OpenHood.Compat
                     Stage("saved queries awaiting InitObjects (" + saved + "), created proxy publication ("
                         + created + "), placement (" + placement + "); first awaiting InitObjects: "
                         + (Volatile.Read(ref scope.FirstSavedPostLoadQuery) ?? "none"));
+            }
+        }
+
+        private static int ReleaseSavedObjects(uint nativeReaderHandle)
+        {
+            return TryReleaseSavedObjects(nativeReaderHandle, ManagedTaskBridge.RetireParked);
+        }
+
+        internal static bool HasPreparedSave()
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            return scope != null && Volatile.Read(ref scope.Prepared);
+        }
+
+        private static int TryReleaseSavedObjects(uint nativeReaderHandle, Action<ulong, Thread> retire)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || nativeReaderHandle == 0 || scope.Reader != nativeReaderHandle)
+                return 0;
+            lock (scope.Workers)
+            {
+                if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope))
+                    return 0;
+                try
+                {
+                    foreach (var worker in scope.Workers)
+                        retire(worker.Key, worker.Value);
+                    return Interlocked.CompareExchange(ref postLoadProxyScope, null, scope) == scope ? 1 : 0;
+                }
+                catch (Exception error)
+                {
+                    Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                    return 0;
+                }
             }
         }
 
@@ -834,7 +896,7 @@ namespace OpenHood.Compat
             return restore;
         }
 
-        private static void RestoreInitialStack(MethodInfo restore, ulong id, object proxy)
+        private static void RestoreInitialStack(SavedProxyScope scope, MethodInfo restore, ulong id, object proxy)
         {
             if (ReadField(proxy, "mSavedTaskContext") == null)
             {
@@ -844,10 +906,11 @@ namespace OpenHood.Compat
             }
             var type = proxy.GetType();
             var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
-            ManagedTaskBridge.RestoreBeforeFirstPermit(id,
+            Thread worker = ManagedTaskBridge.RestoreBeforeFirstPermit(id,
                 (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate),
                 () => (bool)restore.Invoke(null, new object[] { id })
                     && ReadField(proxy, "mSavedTaskContext") == null);
+            scope.Workers.Add(id, worker);
         }
 
         private static void InitializeSavedObjects(SavedProxyScope scope, ulong[] order, uint nativeReaderHandle)
@@ -875,7 +938,7 @@ namespace OpenHood.Compat
                     ResourceBridge.CheckFailures();
                     if (CanPostLoad(nativeReaderHandle) != 1)
                         throw new InvalidOperationException("PostLoad requested an unsupported native operation.");
-                    RestoreInitialStack(restore, id, proxy);
+                    RestoreInitialStack(scope, restore, id, proxy);
                     if (CanPostLoad(nativeReaderHandle) != 1)
                         throw new InvalidOperationException("RestoreObjectStack requested an unsupported native operation.");
                 }
@@ -887,6 +950,78 @@ namespace OpenHood.Compat
             }
             Volatile.Write(ref scope.InitializingSavedObjects, false);
             Stage("completed original InitObjects callbacks (" + order.Length + ")");
+        }
+
+        private static void CompleteSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
+            uint nativeReaderHandle)
+        {
+            Type proxyType = scope.Target.DeclaringType;
+            var executeType = proxyType.GetProperty("ExecuteType");
+            var simulate = proxyType.GetMethod("Simulate", Type.EmptyTypes);
+            if (executeType == null || simulate == null)
+                throw new InvalidOperationException("The stock PendingAdds task registration contract is unavailable.");
+
+            int parked = 0;
+            int created = PublishSavedPendingAdds(scope, boundOrder, (id, proxy) =>
+            {
+                if (SavedTaskResume.IsScheduled(id))
+                    return;
+                int type = Convert.ToInt32(executeType.GetValue(proxy, null));
+                if (type >= 2 && type <= 4)
+                {
+                    Thread worker = ManagedTaskBridge.StartParked(id,
+                        (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
+                    scope.Workers.Add(id, worker);
+                    ++parked;
+                }
+            });
+            CheckSavedLookupFailure(scope);
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            if (CanPostLoad(nativeReaderHandle) != 1)
+                throw new InvalidOperationException("PendingAdds requested an unsupported native operation.");
+            Stage("completed saved PendingAdds (" + boundOrder.Length + " saved proxies, "
+                + created + " existing created proxies, " + parked + " new parked workers)");
+        }
+
+        private static int PublishSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
+            Action<ulong, object> register)
+        {
+            // Factory rows registered during InitObjects precede the saved promotions in PendingAdds.
+            ulong[] createdOrder;
+            lock (scope.Created)
+                createdOrder = scope.CreatedOrder.ToArray();
+            var insertionOrder = new ulong[checked(createdOrder.Length + boundOrder.Length)];
+            Array.Copy(createdOrder, insertionOrder, createdOrder.Length);
+            Array.Copy(boundOrder, 0, insertionOrder, createdOrder.Length, boundOrder.Length);
+            lock (scope.Proxies)
+            {
+                if (scope.Promoted != null)
+                    throw new InvalidOperationException("Saved PendingAdds has already started.");
+                scope.Promoted = new Dictionary<ulong, object>(boundOrder.Length);
+            }
+
+            int created = 0;
+            foreach (ulong id in GetSavedInitializationOrder(insertionOrder))
+            {
+                object proxy;
+                if (!scope.Proxies.TryGetValue(id, out proxy))
+                {
+                    bool ready;
+                    proxy = FindCreatedProxy(scope, id, out ready);
+                    if (!ready || proxy == null || scope.Target.GetValue(proxy, null) == null)
+                        throw new InvalidOperationException("Created proxy is unavailable in PendingAdds: " + id.ToString("X16") + ".");
+                    ++created;
+                    continue;
+                }
+
+                // The native pass captures Target before inserting the ITask into ObjectMap.
+                scope.Target.GetValue(proxy, null);
+                lock (scope.Proxies)
+                    scope.Promoted.Add(id, proxy);
+                register(id, proxy);
+            }
+            return created;
         }
 
         private static void ProbeSavedTaskContinuations(SavedProxyScope scope,
@@ -937,7 +1072,7 @@ namespace OpenHood.Compat
                 if (kind < 2 || kind > 4)
                     throw new InvalidOperationException("The saved proxy is not a runnable task: " + execution + ".");
 
-                RestoreInitialStack(restore, entry.Key, proxy);
+                RestoreInitialStack(scope, restore, entry.Key, proxy);
             }
             Stage("restored scoped object stacks before first dispatch (" + promoted.Count + ")");
             PublishSavedProxies(scope, promoted);
@@ -1040,11 +1175,23 @@ namespace OpenHood.Compat
 
         private static void PublishSavedProxies(SavedProxyScope scope, IEnumerable<KeyValuePair<ulong, object>> entries)
         {
-            Dictionary<ulong, object> current = Volatile.Read(ref scope.Promoted);
-            var snapshot = current == null ? new Dictionary<ulong, object>() : new Dictionary<ulong, object>(current);
-            foreach (var entry in entries)
-                snapshot.Add(entry.Key, entry.Value);
-            Volatile.Write(ref scope.Promoted, snapshot);
+            lock (scope.Proxies)
+            {
+                var snapshot = scope.Promoted == null ? new Dictionary<ulong, object>()
+                    : new Dictionary<ulong, object>(scope.Promoted);
+                foreach (var entry in entries)
+                    snapshot.Add(entry.Key, entry.Value);
+                scope.Promoted = snapshot;
+            }
+        }
+
+        private static object FindPublishedSavedProxy(SavedProxyScope scope, ulong id)
+        {
+            lock (scope.Proxies)
+            {
+                object proxy;
+                return scope.Promoted != null && scope.Promoted.TryGetValue(id, out proxy) ? proxy : null;
+            }
         }
 
         private static int CreateSavedObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength)
@@ -1109,6 +1256,8 @@ namespace OpenHood.Compat
                         || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
                         return 0;
                     entry.Ready = true;
+                    if (Volatile.Read(ref scope.InitializingSavedObjects))
+                        scope.CreatedOrder.Add(guid);
                     published = true;
                     return 1;
                 }
@@ -1138,7 +1287,12 @@ namespace OpenHood.Compat
             if (scope == null)
                 return 0;
             lock (scope.Created)
-                return scope.Created.Remove(guid) ? 1 : 0;
+            {
+                if (!scope.Created.Remove(guid))
+                    return 0;
+                scope.CreatedOrder.Remove(guid);
+                return 1;
+            }
         }
 
         private static object FindCreatedProxy(SavedProxyScope scope, ulong guid, out bool ready)
@@ -1189,7 +1343,6 @@ namespace OpenHood.Compat
                 if (requestedType == null)
                     throw new InvalidOperationException("Invalid saved query type token.");
 
-                Dictionary<ulong, object> promoted = Volatile.Read(ref scope.Promoted);
                 List<object> matches = null;
                 uint matched = 0;
                 ulong? firstSavedGuid = null;
@@ -1198,8 +1351,8 @@ namespace OpenHood.Compat
                 for (int index = 0; index < count; ++index)
                 {
                     ulong guid = unchecked((ulong)Marshal.ReadInt64(ids, index * sizeof(ulong)));
-                    object proxy = null;
-                    bool registered = promoted != null && promoted.TryGetValue(guid, out proxy);
+                    object proxy = FindPublishedSavedProxy(scope, guid);
+                    bool registered = proxy != null;
                     bool staged = !registered && scope.Proxies.TryGetValue(guid, out proxy);
                     if (!registered && !staged)
                     {
@@ -1268,11 +1421,14 @@ namespace OpenHood.Compat
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null)
                 return IntPtr.Zero;
-            var available = preInit != 0 ? scope.Proxies : Volatile.Read(ref scope.Promoted);
             try
             {
                 object proxy;
-                if (available != null && available.TryGetValue(guid, out proxy))
+                if (preInit != 0)
+                    scope.Proxies.TryGetValue(guid, out proxy);
+                else
+                    proxy = FindPublishedSavedProxy(scope, guid);
+                if (proxy != null)
                     return OpaqueReferenceMarshaler.TransferResult(proxy);
                 bool ready;
                 proxy = FindCreatedProxy(scope, guid, out ready);

@@ -9,9 +9,13 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot_routing, types, world_bounds, world_heightmap, world_routing};
 
-use crate::{save_slot::IndexedSaveSlot, world_load};
+use crate::save_slot::IndexedSaveSlot;
 
+mod blocker;
+mod shape_spaces;
+mod stairs;
 mod walk;
+use shape_spaces::LotShapeSpaces;
 
 pub(crate) struct SavedWorldRouting {
     pub(crate) graph: world_routing::Graph,
@@ -19,9 +23,47 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
+    shape_spaces: HashMap<u64, LotShapeSpaces>,
+    stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
 }
 
 impl SavedWorldRouting {
+    pub(super) fn modular_stair(
+        &self,
+        lot: u64,
+        owner: u64,
+    ) -> Option<&oh_formats::lot::ModularStairPlacement> {
+        self.stairs.get(&(lot, owner))
+    }
+
+    pub(super) fn portals_for_owner(
+        &self,
+        lot: u64,
+        owner: u64,
+    ) -> impl Iterator<Item = &lot_routing::PortalCost> {
+        self.portals
+            .get(&lot)
+            .into_iter()
+            .flatten()
+            .filter(move |portal| portal.owner == owner)
+    }
+
+    pub(super) fn stair_portals_unchanged(&self, lot: u64, owner: u64) -> bool {
+        self.modular_stair(lot, owner)
+            .is_some_and(|stair| stairs::unchanged(stair, self.portals_for_owner(lot, owner)))
+    }
+
+    pub(super) fn update_saved_footprint_lock(
+        &mut self,
+        lot: u64,
+        owner: u64,
+        created: bool,
+    ) -> bool {
+        self.shape_spaces
+            .get_mut(&lot)
+            .is_some_and(|spaces| spaces.update_lock(owner, created))
+    }
+
     pub(super) fn set_portal_cost(&mut self, lot: u64, owner: u64, cost: f32) -> bool {
         let Some(portals) = self.portals.get_mut(&lot) else {
             return false;
@@ -43,8 +85,8 @@ impl SavedWorldRouting {
     }
 
     pub(crate) fn open(slot: &IndexedSaveSlot) -> Result<Self> {
-        let installed = world_load::open_saved_world_base(slot)?;
-        let load = |type_id| resource(slot.active_world(), &installed, type_id);
+        let installed = slot.installed_base()?;
+        let load = |type_id| resource(slot.active_world(), installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
@@ -63,6 +105,7 @@ impl SavedWorldRouting {
             .collect();
         let mut lots = Vec::with_capacity(lot_ids.len());
         let mut portals = HashMap::with_capacity(lot_ids.len());
+        let mut shape_spaces = HashMap::with_capacity(lot_ids.len());
         for entry in saved
             .entries()
             .iter()
@@ -78,6 +121,15 @@ impl SavedWorldRouting {
                 entry.tgi
             );
             lots.push(lot);
+            match LotShapeSpaces::read(&routing) {
+                Ok(spaces) => {
+                    shape_spaces.insert(lot.id(), spaces);
+                }
+                Err(error) => eprintln!(
+                    "Saved lot {} routing shapes unavailable: {error:#}",
+                    entry.tgi
+                ),
+            }
             portals.insert(
                 lot.id(),
                 routing
@@ -90,11 +142,13 @@ impl SavedWorldRouting {
             "saved lots are missing routing locations"
         );
         Ok(Self {
+            stairs: stairs::read(saved),
             graph,
             bounds,
             heightmap,
             lots,
             portals,
+            shape_spaces,
         })
     }
 }

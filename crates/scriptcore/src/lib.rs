@@ -11,6 +11,9 @@ use serde_json::Value;
 
 pub mod codegen;
 
+#[cfg(any(native_stubs, test))]
+mod random;
+
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod profile;
@@ -56,6 +59,11 @@ mod object_factory;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod resources;
+#[cfg(any(native_stubs, test))]
+mod room_markers;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod route_lock_bridge;
 #[cfg(native_stubs)]
 mod save_handles;
 #[cfg(any(native_stubs, test))]
@@ -97,6 +105,8 @@ mod windows;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod world_load;
+#[cfg(any(native_stubs, test))]
+mod world_name;
 #[cfg(native_stubs)]
 pub(crate) use native::{
     ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,

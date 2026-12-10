@@ -1,14 +1,22 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
 };
 
 use anyhow::{ensure, Context, Result};
-use bevy_ecs::{component::Component, entity::Entity, world::World};
+use bevy_ecs::{
+    component::Component, entity::Entity, event::Event, observer::Trigger, world::World,
+};
 use oh_dbpf::Tgi;
 
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
+
+#[derive(Event)]
+struct LightDimmerChanged {
+    owner: u64,
+    value: f32,
+}
 
 // Preserve handle identity across world replacements and across failed lookups on old worlds.
 static NEXT_HANDLE: Mutex<u32> = Mutex::new(1);
@@ -56,8 +64,8 @@ pub struct NativeGroupFrame {
 /// Native components that determine which spatial shape can be restored.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NativeSpatialComponents {
-    /// The placement contains a native Physics component.
-    pub physics: bool,
+    /// Physics component flag for line-of-sight ray filtering, absent without that component.
+    pub physics_visible_for_los: Option<bool>,
     /// The placement contains a native Sim component.
     pub sim: bool,
     /// The placement contains a native Steering component.
@@ -68,7 +76,9 @@ pub struct NativeSpatialComponents {
 
 /// Key update requested through the native routing API.
 #[derive(Clone, Copy)]
-pub enum FootprintLockChange {
+pub enum FootprintLockChange<'a> {
+    /// Replace the selector's keys verbatim, retaining the supplied order and duplicates.
+    Set(u32, &'a [u64]),
     /// Insert a key in the specified set.
     Add(u32, u64),
     /// Erase a key from the specified set.
@@ -79,7 +89,45 @@ pub enum FootprintLockChange {
 
 // Native LockType indexes must-have (0) and must-not-have (1).
 #[derive(Component, Default)]
-struct FootprintLock([BTreeSet<u64>; 2]);
+struct FootprintLock([Vec<u64>; 2]);
+
+impl FootprintLock {
+    fn rejects(&self, context: FootprintRouteContext<'_>) -> bool {
+        let has_key = |key: &u64| {
+            *key != 0
+                && (*key == context.special_key
+                    || context.keys.get(lock_key_index(context.keys, *key)) == Some(key))
+        };
+        !self.0[0].iter().all(has_key) || self.0[1].iter().any(has_key)
+    }
+}
+
+// The native lower-bound routine is also used after Set has supplied unsorted input.
+fn lock_key_index(keys: &[u64], key: u64) -> usize {
+    let mut first = 0;
+    let mut count = keys.len();
+    while count != 0 {
+        let half = count / 2;
+        if keys[first + half] < key {
+            first += half + 1;
+            count -= half + 1;
+        } else {
+            count = half;
+        }
+    }
+    first
+}
+
+/// Route query context used by the native obstacle-type filter.
+#[derive(Clone, Copy, Default)]
+pub struct FootprintRouteContext<'a> {
+    /// The individually accepted nonzero key in the routing options.
+    pub special_key: u64,
+    /// Other credentials carried by the route.
+    pub keys: &'a [u64],
+    /// Owners whose obstacles the route ignores before testing locks.
+    pub ignored_owners: &'a [u64],
+}
 
 #[derive(Component)]
 struct SteeringDebugIdentifier(Vec<u8>);
@@ -99,6 +147,8 @@ pub struct NativeObjectState {
     pub destination_frame: Option<NativeGroupFrame>,
     /// Spatial components observed in the original placement record.
     pub spatial: NativeSpatialComponents,
+    /// Current dimmer from the owner's native Lighting component, if present.
+    pub lighting_dimmer: Option<f32>,
     /// The saved placement contains the native SACS component.
     pub sacs: bool,
     /// Exact catalog resource key if the placement stores one.
@@ -368,7 +418,7 @@ impl NativeObjects {
     }
 
     /// Returns whether a routing geometry update may be observable, including first allocation.
-    pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange) -> bool {
+    pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange<'_>) -> bool {
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -384,7 +434,10 @@ impl NativeObjects {
         }
         let created = self.world.get::<FootprintLock>(entity).is_none();
         if created {
-            if !matches!(change, FootprintLockChange::Add(..)) {
+            if !matches!(
+                change,
+                FootprintLockChange::Add(..) | FootprintLockChange::Set(..)
+            ) {
                 return false;
             }
             self.world
@@ -396,17 +449,39 @@ impl NativeObjects {
             .get_mut::<FootprintLock>(entity)
             .expect("existing footprint lock");
         let changed = match change {
-            FootprintLockChange::Add(kind, key) => lock
-                .0
-                .get_mut(kind as usize)
-                .is_some_and(|keys| keys.insert(key)),
-            FootprintLockChange::Remove(kind, key) => lock
-                .0
-                .get_mut(kind as usize)
-                .is_some_and(|keys| keys.remove(&key)),
+            FootprintLockChange::Set(kind, replacement) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    if keys.as_slice() == replacement {
+                        return false;
+                    }
+                    keys.clear();
+                    keys.extend_from_slice(replacement);
+                    true
+                })
+            }
+            FootprintLockChange::Add(kind, key) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    let index = lock_key_index(keys, key);
+                    if keys.get(index) == Some(&key) {
+                        return false;
+                    }
+                    keys.insert(index, key);
+                    true
+                })
+            }
+            FootprintLockChange::Remove(kind, key) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    let index = lock_key_index(keys, key);
+                    if keys.get(index) != Some(&key) {
+                        return false;
+                    }
+                    keys.remove(index);
+                    true
+                })
+            }
             FootprintLockChange::Clear => {
                 let changed = lock.0.iter().any(|keys| !keys.is_empty());
-                lock.0.iter_mut().for_each(BTreeSet::clear);
+                lock.0.iter_mut().for_each(Vec::clear);
                 changed
             }
         };
@@ -421,7 +496,121 @@ impl NativeObjects {
         entity
             .and_then(|entity| self.world.get::<FootprintLock>(entity))
             .and_then(|lock| lock.0.get(kind as usize))
-            .is_some_and(|keys| keys.contains(&key))
+            .is_some_and(|keys| keys.get(lock_key_index(keys, key)) == Some(&key))
+    }
+
+    /// Evaluates the effective obstacle type of a registered owner-linked routing shape.
+    /// A null query preserves its saved base type. A query without options uses an empty context.
+    pub fn footprint_obstacle_type(
+        &self,
+        owner: u64,
+        base_type: i8,
+        context: Option<FootprintRouteContext<'_>>,
+    ) -> i8 {
+        let Some(context) = context else {
+            return base_type;
+        };
+        if context.ignored_owners.contains(&owner) {
+            return 0;
+        }
+        let Some(lock) = self.footprint_lock(owner) else {
+            return base_type;
+        };
+        if lock.0.iter().all(Vec::is_empty) {
+            return base_type;
+        }
+        if lock.rejects(context) {
+            6
+        } else {
+            0
+        }
+    }
+
+    /// Category-one obstruction query after geometry intersection and the caller's flag checks.
+    /// A missing lock counts as obstructing, while an allocated empty lock admits the caller.
+    pub fn footprint_blocks_category_one(
+        &self,
+        owner: u64,
+        context: FootprintRouteContext<'_>,
+    ) -> bool {
+        self.footprint_lock(owner)
+            .map_or(true, |lock| lock.rejects(context))
+    }
+
+    /// Whether the component owns an allocated lock, including one with two empty key arrays.
+    pub fn has_footprint_lock(&self, owner: u64) -> bool {
+        self.footprint_lock(owner).is_some()
+    }
+
+    /// Returns whether the object's Physics shape participates in line-of-sight rays.
+    pub fn visible_for_los(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|handle| self.get(handle)?.spatial.physics_visible_for_los)
+            .unwrap_or(false)
+    }
+
+    /// Updates Physics ray visibility. An existing object without Physics is already invisible.
+    pub fn set_visible_for_los(&mut self, owner: u64, visible: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(entity) else {
+            return false;
+        };
+        match state.spatial.physics_visible_for_los {
+            Some(flag) => {
+                if flag != visible {
+                    state.spatial.physics_visible_for_los = Some(visible);
+                }
+                true
+            }
+            None => !visible,
+        }
+    }
+
+    /// Returns the Lighting component's dimmer or zero for a missing component.
+    pub fn light_dimmer(&self, owner: u64) -> f32 {
+        self.handle_for_guid(owner)
+            .and_then(|handle| self.get(handle)?.lighting_dimmer)
+            .unwrap_or(0.0)
+    }
+
+    /// Stores the value before delivering the native dimmer notification, even when it is unchanged.
+    pub fn set_light_dimmer(&mut self, owner: u64, value: f32) {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) else {
+            return;
+        };
+        if object.lighting_dimmer.is_none() {
+            return;
+        }
+        object.lighting_dimmer = Some(value);
+        self.world.trigger(LightDimmerChanged { owner, value });
+    }
+
+    /// Receives synchronous dimmer notifications for the scene attached to this world.
+    pub fn observe_light_dimmer(
+        &mut self,
+        mut observer: impl FnMut(u64, f32) + Send + Sync + 'static,
+    ) {
+        self.world
+            .add_observer(move |trigger: Trigger<LightDimmerChanged>| {
+                observer(trigger.event().owner, trigger.event().value);
+            });
+        self.world.flush();
+    }
+
+    fn footprint_lock(&self, owner: u64) -> Option<&FootprintLock> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        self.world.get::<FootprintLock>(entity)
     }
 
     /// Replaces the diagnostic label of the object's native Steering component.
@@ -596,6 +785,130 @@ fn compose(parent: &Affine, local: &Affine) -> Affine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn distinguishes_missing_objects_and_physics_for_line_of_sight() -> Result<()> {
+        let mut curtain = object(17, None);
+        curtain.spatial.physics_visible_for_los = Some(true);
+        let mut world = NativeObjects::from_saved([curtain, object(18, None)])?;
+        assert!(world.visible_for_los(17));
+        assert!(world.set_visible_for_los(17, false));
+        assert!(world.set_visible_for_los(17, false));
+        assert!(!world.visible_for_los(17));
+        assert!(world.set_visible_for_los(17, true));
+        assert!(world.visible_for_los(17));
+        assert!(world.set_visible_for_los(18, false));
+        assert!(!world.set_visible_for_los(18, true));
+        assert!(!world.visible_for_los(18));
+        assert!(!world.set_visible_for_los(19, false));
+        assert!(!world.visible_for_los(19));
+        Ok(())
+    }
+
+    #[test]
+    fn lighting_dimmer_round_trips_and_notifies_even_on_an_equal_write() -> Result<()> {
+        use std::sync::Arc;
+        let mut light = object(17, None);
+        light.lighting_dimmer = Some(1.5);
+        let mut world = NativeObjects::from_saved([light, object(18, None)])?;
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let captured = writes.clone();
+        world.observe_light_dimmer(move |owner, value| {
+            captured.lock().unwrap().push((owner, value))
+        });
+        assert_eq!(world.light_dimmer(17), 1.5);
+        world.set_light_dimmer(17, 1.5);
+        world.set_light_dimmer(17, -3.0);
+        world.set_light_dimmer(18, 4.0);
+        world.set_light_dimmer(19, 4.0);
+        assert_eq!(world.light_dimmer(17), -3.0);
+        assert_eq!(world.light_dimmer(18), 0.0);
+        assert_eq!(world.light_dimmer(19), 0.0);
+        assert_eq!(*writes.lock().unwrap(), [(17, 1.5), (17, -3.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_footprint_keys_preserve_sequence_for_native_lower_bound() -> Result<()> {
+        use FootprintLockChange::{Add, Remove, Set};
+        let mut door = object(1, None);
+        door.spatial.footprint = true;
+        let mut world = NativeObjects::from_saved([door])?;
+        let ctx = FootprintRouteContext::default();
+        assert!(!world.has_footprint_lock(1));
+        assert!(world.footprint_blocks_category_one(1, ctx));
+        assert!(world.change_footprint_lock(1, Set(8, &[])));
+        assert!(world.has_footprint_lock(1));
+        assert!(!world.footprint_blocks_category_one(1, ctx));
+        assert!(world.change_footprint_lock(1, Set(0, &[7, 2, 2])));
+        assert!(!world.change_footprint_lock(1, Set(0, &[7, 2, 2])));
+        assert!(!world.footprint_has_lock_key(1, 0, 7));
+        assert!(!world.footprint_has_lock_key(1, 0, 2));
+        assert!(!world.change_footprint_lock(1, Remove(0, 7)));
+        assert!(world.change_footprint_lock(1, Add(0, 7)));
+        assert!(world.footprint_has_lock_key(1, 0, 7));
+        assert!(world.footprint_blocks_category_one(1, ctx));
+        assert!(!world.footprint_blocks_category_one(
+            1,
+            FootprintRouteContext {
+                keys: &[2, 7],
+                ..ctx
+            }
+        ));
+        assert!(world.change_footprint_lock(1, Set(0, &[2, 2])));
+        assert!(world.change_footprint_lock(1, Remove(0, 2)));
+        assert!(world.footprint_has_lock_key(1, 0, 2));
+        assert!(world.change_footprint_lock(1, Set(0, &[])));
+        assert!(!world.footprint_blocks_category_one(1, ctx));
+        Ok(())
+    }
+
+    #[test]
+    fn registered_footprint_obstacle_uses_route_credentials_and_owner_exceptions() -> Result<()> {
+        use FootprintLockChange::{Add, Clear, Remove};
+        let owner = 0x880f_00e0_9464_10b0;
+        let mut door = object(owner, None);
+        door.spatial.footprint = true;
+        let mut objects = NativeObjects::from_saved([door])?;
+        let context = FootprintRouteContext {
+            special_key: owner,
+            keys: &[0, 7],
+            ignored_owners: &[],
+        };
+        assert_eq!(
+            objects.footprint_obstacle_type(owner, -1, Some(context)),
+            -1
+        );
+        objects.change_footprint_lock(owner, Add(0, owner));
+        objects.change_footprint_lock(owner, Add(0, 7));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, None), 4);
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 0);
+        assert_eq!(
+            objects.footprint_obstacle_type(owner, 4, Some(Default::default())),
+            6
+        );
+        objects.change_footprint_lock(owner, Add(1, 0));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 0);
+        objects.change_footprint_lock(owner, Add(1, 7));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 6);
+        assert_eq!(
+            objects.footprint_obstacle_type(
+                owner,
+                4,
+                Some(FootprintRouteContext {
+                    ignored_owners: &[owner],
+                    ..context
+                })
+            ),
+            0
+        );
+        objects.change_footprint_lock(owner, Remove(1, 7));
+        objects.change_footprint_lock(owner, Add(0, 0));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 6);
+        objects.change_footprint_lock(owner, Clear);
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 4);
+        Ok(())
+    }
+
     fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
         NativeObjectState {
             guid,
@@ -604,6 +917,7 @@ mod tests {
             group_heading: 0.,
             destination_frame: Some(NativeGroupFrame::default()),
             spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
             sacs: false,
             catalog: Some(Tgi {
                 type_id: 1,

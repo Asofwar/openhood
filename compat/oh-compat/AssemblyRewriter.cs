@@ -90,11 +90,12 @@ namespace OpenHood.Compat
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
+                bool lockKeysRedirected = RouteLockBridge.Redirect(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !componentsLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !continuationRedirected)
+                    && !objectCreationRedirected && !lockKeysRedirected && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())

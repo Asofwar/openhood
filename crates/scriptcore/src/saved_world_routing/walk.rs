@@ -337,6 +337,8 @@ mod tests {
             heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
             lots: Vec::new(),
             portals: Default::default(),
+            stairs: Default::default(),
+            shape_spaces: Default::default(),
         }
     }
 
@@ -348,14 +350,17 @@ mod tests {
             PortalCost {
                 owner: 7,
                 cost: 1.0,
+                ..Default::default()
             },
             PortalCost {
                 owner: 8,
                 cost: 2.0,
+                ..Default::default()
             },
             PortalCost {
                 owner: 7,
                 cost: 3.0,
+                ..Default::default()
             },
         ];
         world.portals.insert(10, portals.clone());

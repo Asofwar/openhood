@@ -94,18 +94,26 @@ namespace OpenHood.Compat
         /// <summary>Registers an action and starts a worker that waits for its first permit.</summary>
         public static void Start(ulong id, Action action)
         {
+            StartParked(id, action);
+        }
+
+        internal static Thread StartParked(ulong id, Action action)
+        {
             if (id == 0)
                 throw new ArgumentOutOfRangeException("id");
-            StartCore(id, action, null);
+            Thread worker;
+            StartCore(id, action, null, out worker);
+            return worker;
         }
 
         /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
         public static ulong StartManaged(Action action)
         {
-            return StartCore(0, action, null);
+            Thread worker;
+            return StartCore(0, action, null, out worker);
         }
 
-        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId)
+        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker)
         {
             if (action == null)
                 throw new ArgumentNullException("action");
@@ -130,7 +138,7 @@ namespace OpenHood.Compat
                 {
                     if (assignId != null)
                         assignId(id);
-                    StartWorker(id, action);
+                    worker = StartWorker(id, action);
                     return id;
                 }
                 catch
@@ -141,10 +149,11 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void StartWorker(ulong id, Action action)
+        private static Thread StartWorker(ulong id, Action action)
         {
             var worker = new Thread(() => Run(id, action)) { IsBackground = true };
             worker.Start();
+            return worker;
         }
 
         internal static void RunInitialization(ulong id, Action callback)
@@ -174,7 +183,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
         }
 
-        internal static void RestoreBeforeFirstPermit(ulong id, Action action, Func<bool> restore)
+        internal static Thread RestoreBeforeFirstPermit(ulong id, Action action, Func<bool> restore)
         {
             lock (dispatchSync)
             {
@@ -186,7 +195,7 @@ namespace OpenHood.Compat
                 {
                     if (!restore() || !SavedTaskResume.IsScheduled(id))
                         throw new InvalidOperationException("The initial saved task restore was rejected: " + id + ".");
-                    StartWorker(id, action);
+                    return StartWorker(id, action);
                 }
                 catch
                 {
@@ -199,6 +208,16 @@ namespace OpenHood.Compat
                     restoringBeforeFirstPermit = 0;
                 }
             }
+        }
+
+        internal static void RetireParked(ulong id, Thread worker)
+        {
+            if (worker.IsAlive)
+            {
+                if (Native.Cancel(id) < 0 || !worker.Join(StartupTimeoutMillis()))
+                    throw new InvalidOperationException("A saved worker could not be retired: " + id + ".");
+            }
+            SavedTaskResume.Discard(id);
         }
 
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
@@ -218,6 +237,8 @@ namespace OpenHood.Compat
         {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
+            if (BootTrace.HasPreparedSave())
+                throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
@@ -366,11 +387,12 @@ namespace OpenHood.Compat
                     object previous = objectId.GetValue(task, null);
                     try
                     {
+                        Thread worker;
                         StartCore(0, action, assigned =>
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
-                        });
+                        }, out worker);
                     }
                     catch
                     {

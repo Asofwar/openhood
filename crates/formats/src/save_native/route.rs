@@ -48,9 +48,13 @@ impl Route {
 /// Route filter record version 5.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Filter {
+    /// Primary and secondary option banks, followed by the follower's lock key.
     pub leading_objects: [u64; 3],
+    /// Lock keys in their original order, then owners ignored along the route.
     pub leading_lists: [Vec<u64>; 2],
+    /// Preferred portal GUID.
     pub trailing_object: u64,
+    /// Owners ignored when turning at the end of the route.
     pub trailing_list: Vec<u64>,
 }
 

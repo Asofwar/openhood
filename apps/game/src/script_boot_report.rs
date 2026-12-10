@@ -25,6 +25,7 @@ pub(crate) fn run(
     save: Option<&Path>,
     profile: bool,
     mono_profile: bool,
+    seed: Option<u32>,
 ) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
     let save = save.map(resolve_save_directory).transpose()?;
@@ -64,6 +65,11 @@ pub(crate) fn run(
         command.env("OPENHOOD_NATIVE_TRACE", &trace_path);
     } else {
         command.env_remove("OPENHOOD_NATIVE_TRACE");
+    }
+    if let Some(seed) = seed {
+        command.env("OPENHOOD_BOOT_RANDOM_SEED", seed.to_string());
+    } else {
+        command.env_remove("OPENHOOD_BOOT_RANDOM_SEED");
     }
     if let Some(world) = world {
         command.env("OPENHOOD_BOOT_WORLD", world);
@@ -116,6 +122,9 @@ pub(crate) fn run(
         Stop::TimedOut => format!("Child timed out after {:.3} seconds", timeout.as_secs_f64()),
     };
     writeln!(report, "# Script boot trace\n\n{outcome}.")?;
+    if let Some(seed) = seed {
+        writeln!(report, "\nSimulatorRandomSeed: {seed}")?;
+    }
     if let Some(stage) = &stage {
         writeln!(report, "\nLast stage\n\n    {}", stage.escape_debug())?;
     }

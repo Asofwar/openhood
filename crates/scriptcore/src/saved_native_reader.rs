@@ -2,13 +2,15 @@
 
 #[cfg(native_stubs)]
 use crate::saved_world_routing::SavedWorldRouting;
-#[cfg(native_stubs)]
-use std::{collections::BTreeSet, ffi::c_void, sync::OnceLock};
+#[cfg(any(native_stubs, test))]
+use std::collections::BTreeSet;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU32, Ordering},
     sync::{Mutex, PoisonError},
 };
+#[cfg(native_stubs)]
+use std::{ffi::c_void, sync::OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::{
@@ -107,9 +109,11 @@ struct Reader {
     routing: Option<SavedWorldRouting>,
     global_object_group: u64,
     locations: HashMap<u64, SavedPlacedLocation>,
+    #[cfg(native_stubs)]
+    room_markers: crate::room_markers::RoomMarkers,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
-    #[cfg(native_stubs)]
+    #[cfg(any(native_stubs, test))]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
@@ -224,7 +228,9 @@ impl SavedNativeReader {
         #[cfg(native_stubs)]
         let spatial_guids = world
             .iter()
-            .filter(|object| object.spatial.physics && object.managed_record.is_some())
+            .filter(|object| {
+                object.spatial.physics_visible_for_los.is_some() && object.managed_record.is_some()
+            })
             .map(|object| object.guid)
             .collect();
         readers.active = Some(Reader {
@@ -234,9 +240,11 @@ impl SavedNativeReader {
             routing,
             global_object_group,
             locations,
+            #[cfg(native_stubs)]
+            room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
-            #[cfg(native_stubs)]
+            #[cfg(any(native_stubs, test))]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
@@ -409,6 +417,11 @@ pub(super) fn with_route<R>(handle: u32, action: impl FnOnce(&mut SavedRoute) ->
         SavedPayload::Route(route) => Some(action(route)),
         _ => None,
     })
+}
+
+#[cfg(native_stubs)]
+pub(super) fn set_route_lock_keys(handle: u32, keys: &[u64]) {
+    with_route(handle, |route| route.set_lock_keys(keys));
 }
 
 #[cfg(native_stubs)]
@@ -678,6 +691,7 @@ pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedOb
         group_heading: 0.0,
         destination_frame: None,
         spatial: Default::default(),
+        lighting_dimmer: None,
         sacs: false,
         catalog: Some(catalog),
         preset: None,
@@ -880,6 +894,107 @@ pub(crate) fn object_is_valid(guid: u64) -> i8 {
     i8::from(with_object(guid, |_| ()).is_some())
 }
 
+#[cfg(any(native_stubs, test))]
+pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if reader.dynamic.contains_key(&guid) {
+        // Dynamic catalog prototypes do not yet expose their native Physics component.
+        let name = if set.is_some() {
+            "Objects_SetVisibleForLOS"
+        } else {
+            "Objects_IsVisibleForLOS"
+        };
+        *reader.unimplemented.entry(name).or_default() += 1;
+        return 0;
+    }
+    i8::from(match set {
+        Some(visible) => {
+            let before = reader.world.visible_for_los(guid);
+            let success = reader.world.set_visible_for_los(guid, visible);
+            if success && before != visible {
+                // The component changed. Body binding and its ray mask are not restored yet.
+                *reader
+                    .unimplemented
+                    .entry("Objects_SetVisibleForLOS")
+                    .or_default() += 1;
+            }
+            success
+        }
+        None => reader.world.visible_for_los(guid),
+    })
+}
+
+#[cfg(any(native_stubs, test))]
+pub(crate) fn light_dimmer(owner: u64) -> f32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0.0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0.0;
+    };
+    if reader.dynamic.contains_key(&owner) {
+        *reader
+            .unimplemented
+            .entry("World_LightGetDimmerImpl")
+            .or_default() += 1;
+    }
+    reader.world.light_dimmer(owner)
+}
+
+#[cfg(any(native_stubs, test))]
+pub(crate) fn set_light_dimmer(owner: u64, value: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.dynamic.contains_key(&owner) {
+        *reader
+            .unimplemented
+            .entry("World_LightSetDimmerImpl")
+            .or_default() += 1;
+    }
+    reader.world.set_light_dimmer(owner, value);
+}
+
+/// The lot lookup precedes every read of the native stair manager or staircase GUID.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn change_stair_state(lot: u64, stair: u64, enabled: i8) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if lot == 0 || (lot != reader.global_object_group && !reader.lot_ids.contains(&lot)) {
+        return;
+    }
+    #[cfg(native_stubs)]
+    if let Some(placement) = reader
+        .routing
+        .as_ref()
+        .and_then(|world| world.modular_stair(lot, stair))
+    {
+        if placement.change_state_is_noop(enabled != 0) {
+            return;
+        }
+    }
+    #[cfg(not(native_stubs))]
+    let _ = (stair, enabled);
+    // Effective changes also update Build/Buy and the staircase's dependent geometry.
+    let count = reader
+        .unimplemented
+        .entry("World_ChangeStairStateImpl")
+        .or_default();
+    *count = count.saturating_add(1);
+}
+
 /// Returns the immediate Transform parent's GUID, including before a script proxy is published.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn parent_id(guid: u64) -> u64 {
@@ -888,6 +1003,37 @@ pub(crate) fn parent_id(guid: u64) -> u64 {
     })
     .flatten()
     .unwrap_or(0)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn add_stair_portals(guid: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+    else {
+        return 0;
+    };
+    let lot = object.group;
+    if lot != reader.global_object_group
+        && !reader
+            .routing
+            .as_ref()
+            .is_some_and(|routing| routing.stair_portals_unchanged(lot, guid))
+    {
+        *reader
+            .unimplemented
+            .entry("RouteManager_AddStairPortals")
+            .or_default() += 1;
+    }
+    // The native result counts successful additions and removals.
+    0
 }
 
 #[cfg(native_stubs)]
@@ -919,7 +1065,7 @@ pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
 #[cfg(any(native_stubs, test))]
 pub(crate) fn change_footprint_lock(
     guid: u64,
-    change: oh_world::native_objects::FootprintLockChange,
+    change: oh_world::native_objects::FootprintLockChange<'_>,
 ) {
     use oh_world::native_objects::FootprintLockChange::*;
     let Ok(mut readers) = READERS.lock() else {
@@ -928,9 +1074,25 @@ pub(crate) fn change_footprint_lock(
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.world.change_footprint_lock(guid, change) || reader.dynamic.contains_key(&guid) {
-        // Route geometry registration and its consumers still need this mutation.
+    #[cfg(native_stubs)]
+    let had_lock = reader.world.has_footprint_lock(guid);
+    let affected = reader.world.change_footprint_lock(guid, change);
+    #[cfg(native_stubs)]
+    if affected && !reader.dynamic.contains_key(&guid) {
+        let lot = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+            .map(|object| object.group);
+        if let Some((lot, routing)) = lot.zip(reader.routing.as_mut()) {
+            if routing.update_saved_footprint_lock(lot, guid, !had_lock) {
+                return;
+            }
+        }
+    }
+    if affected || reader.dynamic.contains_key(&guid) {
         let entry = match change {
+            Set(..) => "RouteManager_FootprintSetLockKeys",
             Add(..) => "RouteManager_FootprintAddLockKey",
             Remove(..) => "RouteManager_FootprintRemoveLockKey",
             Clear => "RouteManager_FootprintClearLockKeys",
@@ -938,6 +1100,12 @@ pub(crate) fn change_footprint_lock(
         let count = reader.unimplemented.entry(entry).or_default();
         *count = count.saturating_add(1);
     }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn set_footprint_lock_keys(owner: u64, selector: u32, keys: &[u64]) {
+    use oh_world::native_objects::FootprintLockChange::Set;
+    change_footprint_lock(owner, Set(selector, keys));
 }
 
 #[cfg(any(native_stubs, test))]
@@ -956,6 +1124,48 @@ pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
         *count = count.saturating_add(1);
     }
     i8::from(reader.world.footprint_has_lock_key(guid, kind, key))
+}
+
+/// Answers a saved floor query whose candidates are all known to miss.
+#[cfg(native_stubs)]
+pub(crate) fn routing_blocker_check_2d(
+    points: [[u8; 8]; 2],
+    floors: [i32; 2],
+    options: [u64; 2],
+    mut ignored: [u64; 2],
+) -> i32 {
+    const UNAVAILABLE: i32 = 8;
+    let Ok(mut readers) = READERS.lock() else {
+        return UNAVAILABLE;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return UNAVAILABLE;
+    };
+    if reader.world.handle_for_guid(ignored[0]).is_none() {
+        ignored[0] = 0;
+    }
+    let segment = points.map(|point| {
+        let (x, z) = point.split_at(4);
+        [
+            f32::from_le_bytes(x.try_into().unwrap()),
+            f32::from_le_bytes(z.try_into().unwrap()),
+        ]
+    });
+    if floors[0] == floors[1]
+        && options == [0; 2]
+        && reader
+            .routing
+            .as_ref()
+            .is_some_and(|routing| routing.blocker_clear(segment, floors[0], ignored))
+    {
+        return 0;
+    }
+    let count = reader
+        .unimplemented
+        .entry("RouteManager_RoutingBlockerCheck2d")
+        .or_default();
+    *count = count.saturating_add(1);
+    UNAVAILABLE
 }
 
 /// The original idle query returns zero before reading its ignore list when
@@ -994,6 +1204,89 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
 
 fn unplaced_location(location: NativeLocation) -> bool {
     location.flags == 0 && location.x == 0.0 && location.z == 0.0 && location.level == i32::MAX
+}
+
+/// Updates the room-marker seed map using a detached object's resolved Location.
+#[cfg(native_stubs)]
+pub(crate) fn set_room_marker_seed(guid: u64, kind: u32) {
+    update_room_marker(guid, kind, true);
+}
+
+/// Removes the room-marker seed belonging to the object on its current lot.
+#[cfg(native_stubs)]
+pub(crate) fn clear_room_marker_seed(guid: u64, kind: u32) {
+    update_room_marker(guid, kind, false);
+}
+
+#[cfg(native_stubs)]
+fn update_room_marker(guid: u64, kind: u32, set: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return;
+    };
+    let Some(location) = object.location else {
+        return;
+    };
+    if reader.dynamic.contains_key(&guid) || unplaced_location(location) {
+        return;
+    }
+
+    let unsupported = if kind != 2 {
+        Some(if set {
+            "World_SetRoomMarkerSeed"
+        } else {
+            "World_ClearRoomMarkerSeed"
+        })
+    } else if set {
+        let detached = object
+            .transform
+            .is_some_and(|transform| transform.parent.is_none());
+        match reader
+            .locations
+            .get(&guid)
+            .filter(|_| detached)
+            .and_then(|placed| Some((placed.lot, placed.room?)))
+        {
+            Some((lot, room)) => reader
+                .room_markers
+                .set(lot, guid, room)
+                .is_some()
+                .then_some("World_RoomMarkerRoomsChanged"),
+            None => {
+                reader.room_markers.record_unresolved(guid);
+                Some("World_SetRoomMarkerSeed")
+            }
+        }
+    } else {
+        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
+        let unresolved = reader
+            .room_markers
+            .clear_needs_location(guid, lot.is_some());
+        if lot
+            .and_then(|lot| reader.room_markers.clear(lot, guid))
+            .is_some()
+        {
+            let count = reader
+                .unimplemented
+                .entry("World_RoomMarkerRoomsChanged")
+                .or_default();
+            *count = count.saturating_add(1);
+        }
+        unresolved.then_some("World_ClearRoomMarkerSeed")
+    };
+    if let Some(entry_point) = unsupported {
+        let count = reader.unimplemented.entry(entry_point).or_default();
+        *count = count.saturating_add(1);
+    }
 }
 
 /// Returns the verified saved lot, level and room in the native output format.
@@ -1109,7 +1402,10 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     else {
         return 0;
     };
-    if !object.spatial.sim || !object.spatial.physics || object.managed_record.is_none() {
+    if !object.spatial.sim
+        || object.spatial.physics_visible_for_los.is_none()
+        || object.managed_record.is_none()
+    {
         return 0;
     }
     reader.spatial_shapes.insert(guid, shape);
@@ -1387,9 +1683,11 @@ mod tests {
                 spatial: NativeSpatialComponents {
                     steering,
                     footprint: true,
+                    physics_visible_for_los: Some(false),
                     ..Default::default()
                 },
                 sacs,
+                lighting_dimmer: Some(1.5),
                 catalog: Some(Tgi {
                     type_id: 0x1122_3344,
                     group: 0x5566_7788,
@@ -1432,7 +1730,11 @@ mod tests {
                 Some(SavedPayload::Unsupported(0x3344)),
             ],
             57,
-            vec![],
+            vec![SavedLotBinding {
+                id: 99,
+                editable: 1,
+                reserved: 0,
+            }],
             HashMap::new(),
             #[cfg(native_stubs)]
             None,
@@ -1440,6 +1742,10 @@ mod tests {
         let handle = reader.handle();
         assert!(can_post_load(handle));
         assert_eq!(global_object_manager_id(), 57);
+        change_stair_state(0, guid, 1);
+        change_stair_state(u64::MAX, guid, 0);
+        change_stair_state(guid, 99, 1); // A placed object ID cannot substitute for the lot ID.
+        assert!(can_post_load(handle));
         let jazz = Tgi {
             type_id: oh_formats::save_native::sacs::GRAPH_TYPE,
             group: 2,
@@ -1454,6 +1760,11 @@ mod tests {
             (-8_i32) as u32
         );
         assert_eq!(object_is_valid(guid), 1);
+        assert_eq!(light_dimmer(guid), 1.5);
+        assert_eq!(light_dimmer(guid + 1), 0.0);
+        set_light_dimmer(guid, 1.5);
+        set_light_dimmer(guid, 2.0);
+        assert_eq!(light_dimmer(guid), 2.0);
         assert_eq!(parent_id(guid), 0);
         assert_eq!(parent_id(guid + 1), 0);
         assert_eq!(parent_id(guid + 2), guid);
@@ -1469,7 +1780,10 @@ mod tests {
             [0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 8, 7, 6, 5, 4, 3, 2, 1]
         );
         assert_eq!(reader.bindings(), [binding]);
-        assert!(reader.lots().is_empty());
+        assert_eq!(
+            reader.lots().iter().map(|lot| lot.id).collect::<Vec<_>>(),
+            [99]
+        );
         assert_eq!(reader.object_count(), 2);
         assert_eq!(handle >> 24, 0x41);
         assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
@@ -1483,6 +1797,14 @@ mod tests {
         assert_eq!(unresolved.missing, 2);
         assert_eq!(unresolved.unrestored, [(0x1122, 2), (0x3344, 1)].into());
         assert!(!can_post_load(handle));
+        change_stair_state(99, guid, 1);
+        change_stair_state(57, guid, 0);
+        assert_eq!(
+            reader
+                .unsupported_calls()?
+                .get("World_ChangeStairStateImpl"),
+            Some(&2)
+        );
         use oh_world::native_objects::FootprintLockChange::{Add, Clear, Remove};
         let high_key = 0x880f_00e0_9464_10b0;
         change_footprint_lock(guid + 1, Add(0, high_key));
@@ -1741,6 +2063,15 @@ mod tests {
         assert!(can_post_load(next.handle()));
         assert!(!begin_initialization(replacement_handle));
         assert!(begin_initialization(next.handle()));
+        assert_eq!(visible_for_los(guid, Some(false)), 1);
+        assert_eq!(visible_for_los(guid, None), 0);
+        assert!(can_post_load(next.handle()));
+        assert_eq!(visible_for_los(guid, Some(true)), 1);
+        assert_eq!(visible_for_los(guid, None), 1);
+        assert_eq!(
+            next.unsupported_calls()?.get("Objects_SetVisibleForLOS"),
+            Some(&1)
+        );
         record_initialization_stub("unimplemented test import");
         assert_eq!(
             next.unsupported_calls()?.get("unimplemented test import"),

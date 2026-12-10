@@ -14,6 +14,7 @@ const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
+const PHYSICS_COMPONENT: u32 = 0x1a8f_eb14;
 /// Component tag for an object's native SACS animation owner.
 pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
 
@@ -106,6 +107,8 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
+    /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
+    pub physics_visible_for_los: Option<bool>,
     /// Saved dimmer from the version 2 Lighting component.
     pub lighting_dimmer: Option<f32>,
     /// Lot key ordinal of the Lighting component's resource.
@@ -138,6 +141,7 @@ impl<'a> Placements<'a> {
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
             let mut location = None;
+            let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
             let mut lighting_ref = None;
             let mut plants = None;
@@ -166,6 +170,16 @@ impl<'a> Placements<'a> {
                             .map(|preset| model_preset = preset)
                     }
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
+                    (PHYSICS_COMPONENT, 0) => {
+                        physics_visible_for_los = Some(true);
+                        Ok(())
+                    }
+                    (PHYSICS_COMPONENT, 1) => reader
+                        .array()
+                        .map(|[value]| {
+                            physics_visible_for_los = Some(value != 0);
+                        })
+                        .map_err(Error::from),
                     (LIGHTING_COMPONENT, 2) => reader
                         .array::<18>()
                         .map(|body| {
@@ -194,6 +208,7 @@ impl<'a> Placements<'a> {
                 prefix,
                 transform,
                 location,
+                physics_visible_for_los,
                 lighting_dimmer,
                 lighting_ref,
                 plants,
@@ -417,7 +432,6 @@ fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocat
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
         (0xee17_c6ad, 7) => return animation::read_component(reader),
-        (0x1a8f_eb14, 1) => 1,
         (SACS_COMPONENT, 0x101) => {
             reader.skip(2)?;
             let marker = reader.array::<1>()?[0];

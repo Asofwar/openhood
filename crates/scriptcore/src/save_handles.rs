@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io::{self, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -40,6 +40,57 @@ static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
     last_id: 0,
     selected: None,
 });
+
+struct PreparedSave {
+    managed: ManagedSaveLease,
+    reader: SavedNativeReader,
+    _resources: save_resource_scope::SavedWorldMount,
+}
+
+struct ManagedSaveLease(u32);
+
+impl ManagedSaveLease {
+    fn release(&mut self, release_objects: impl FnOnce(u32) -> bool) -> bool {
+        if self.0 != 0 && !release_objects(self.0) {
+            return false;
+        }
+        self.0 = 0;
+        true
+    }
+}
+
+impl Drop for ManagedSaveLease {
+    fn drop(&mut self) {
+        if !self.release(save_stream_bridge::release_objects) {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Could not release the managed saved world."
+            );
+        }
+    }
+}
+
+static PREPARED_SAVE: Mutex<Option<PreparedSave>> = Mutex::new(None);
+
+pub(super) fn unload_prepared_world(handle: u32) -> bool {
+    let mut world = {
+        let mut prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !prepared
+            .as_ref()
+            .is_some_and(|world| world.reader.handle() == handle)
+        {
+            return false;
+        }
+        prepared.take().expect("checked prepared reader")
+    };
+    if !world.managed.release(save_stream_bridge::release_objects) {
+        // The reader and resource leases still exclude another load during managed release.
+        *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(world);
+        return false;
+    }
+    drop(world);
+    true
+}
 
 pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
     if !id.is_some_and(configured_slot_matches) {
@@ -106,11 +157,18 @@ pub(crate) fn load(id: u32) -> i8 {
             "Could not restore the selected save: {error:#}"
         );
     }
-    // A scoped managed load still needs an active-world owner and simulation loop.
+    // A prepared world still needs the native save completion and scene-ready phases.
     0
 }
 
 fn read_saved_objects(id: u32) -> Result<()> {
+    ensure!(
+        PREPARED_SAVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none(),
+        "unload the already prepared save before opening another world"
+    );
     let saves = SAVES
         .lock()
         .map_err(|_| anyhow!("save lock was poisoned"))?;
@@ -153,7 +211,18 @@ fn read_saved_objects(id: u32) -> Result<()> {
     };
     let stream = SaveStream::open(objects.into_owned())
         .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
-    save_resource_scope::with_saved_world(package, || {
+    let world_name = match crate::world_name::for_save(slot) {
+        Ok(name) => Some(name),
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot identify the active save world: {error:#}"
+            );
+            None
+        }
+    };
+    let mount = save_resource_scope::mount_saved_world(package, world_name)?;
+    {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.
         drop(saves);
@@ -164,48 +233,80 @@ fn read_saved_objects(id: u32) -> Result<()> {
             &saved_household,
         )?;
         let reader = native_reader.context("selected save has no staged native reader")?;
-        let resolved = reader.resolved_counts()?;
-        if !resolved.is_empty() {
-            let rendered = resolved
-                .iter()
-                .map(|(type_id, count)| format!("{type_id:08X}={count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+        let managed = (status == save_stream_bridge::WORLD_PREPARED)
+            .then(|| ManagedSaveLease(reader.handle()));
+        let verification = verify_managed_load(&reader, status);
+        if let Some(managed) = managed {
+            let handle = reader.handle();
+            *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
+                managed,
+                reader,
+                _resources: mount,
+            });
+            if let Err(error) = verification {
+                if !unload_prepared_world(handle) {
+                    return Err(error.context(
+                        "validation failed and the prepared owner is still awaiting unload",
+                    ));
+                }
+                return Err(error);
+            }
             let _ = writeln!(
                 io::stdout().lock(),
-                "BOOT_STAGE\tRestored scoped native handles ({rendered})"
+                "BOOT_STAGE\tPrepared saved world retained for deferred save completion and scene readiness"
             );
+            return Ok(());
         }
-        let unresolved = reader.unresolved()?;
-        ensure!(
-            unresolved.is_empty(),
-            "unresolved native payload references during managed load ({} missing, unrestored by type: {})",
-            unresolved.missing,
-            unresolved
-                .unrestored
-                .iter()
-                .map(|(type_id, count)| format!("{type_id:08X}={count}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        let unsupported = reader.unsupported_calls()?;
-        ensure!(
-            unsupported.is_empty(),
-            "managed save load requested unsupported native operations ({})",
-            unsupported
-                .iter()
-                .map(|(entry_point, count)| format!("{entry_point}={count}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        ensure!(status == 2, "managed object post-load did not finish");
+        verification?;
+        anyhow::bail!("scoped saved-object probe did not activate the world")
+    }
+}
+
+fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
+    let resolved = reader.resolved_counts()?;
+    if !resolved.is_empty() {
+        let rendered = resolved
+            .iter()
+            .map(|(type_id, count)| format!("{type_id:08X}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let _ = writeln!(
             io::stdout().lock(),
-            "BOOT_STAGE\tCompleted saved object post-load with {} staged entities and {} script proxies",
-            reader.object_count(), reader.bindings().len()
+            "BOOT_STAGE\tRestored scoped native handles ({rendered})"
         );
-        anyhow::bail!("saved world requires task restoration and scene activation")
-    })
+    }
+    let unresolved = reader.unresolved()?;
+    ensure!(
+        unresolved.is_empty(),
+        "unresolved native payload references during managed load ({} missing, unrestored by type: {})",
+        unresolved.missing,
+        unresolved
+            .unrestored
+            .iter()
+            .map(|(type_id, count)| format!("{type_id:08X}={count}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let unsupported = reader.unsupported_calls()?;
+    ensure!(
+        unsupported.is_empty(),
+        "managed save load requested unsupported native operations ({})",
+        unsupported
+            .iter()
+            .map(|(entry_point, count)| format!("{entry_point}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    ensure!(
+        status == 2 || status == save_stream_bridge::WORLD_PREPARED,
+        "managed object post-load did not finish"
+    );
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tCompleted saved object post-load with {} staged entities and {} script proxies",
+        reader.object_count(), reader.bindings().len()
+    );
+    Ok(())
 }
 
 type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
@@ -315,6 +416,7 @@ fn saved_placed_locations(
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
+    confirms_stair_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
 ) -> HashMap<u64, SavedPlacedLocation> {
     let mut room_grids = HashMap::new();
     world
@@ -339,10 +441,14 @@ fn saved_placed_locations(
             let saved_local = [location.x, location.z];
             let ordinary = root.group != global_group;
             let local = if ordinary {
-                if object.group != root.group || !matches!(location.flags, 0x80 | 0x82) {
+                if object.group != root.group {
                     return None;
                 }
-                footprints.get(&root.group)?.local_position(position)
+                match location.flags {
+                    0x80 | 0x82 => footprints.get(&root.group)?.local_position(position),
+                    0 | 2 => saved_local,
+                    _ => return None,
+                }
             } else {
                 if object.group != global_group
                     || !object.spatial.sim
@@ -354,8 +460,15 @@ fn saved_placed_locations(
                 saved_local
             };
             let (lot_id, lot) = saved_lot_at_position(footprints, position, local)?;
-            if ordinary && lot_id != root.group {
-                return None;
+            if ordinary {
+                if lot_id != root.group {
+                    return None;
+                }
+                if matches!(location.flags, 0 | 2)
+                    && !confirms_stair_level(root.guid, lot_id, local, location.level)
+                {
+                    return None;
+                }
             }
             let [min_level, max_level] = lot.level_range;
             if !(min_level..=max_level).contains(&location.level) {
@@ -375,6 +488,32 @@ fn saved_placed_locations(
             ))
         })
         .collect()
+}
+
+fn saved_stair_level(
+    routing: &SavedWorldRouting,
+    object: u64,
+    lot: u64,
+    local: [f32; 2],
+    level: i32,
+) -> bool {
+    let Some(stair) = routing.modular_stair(lot, object) else {
+        return false;
+    };
+    if stair.from.level != level || stair.to.level != level {
+        return false;
+    }
+    let mut position_matches = false;
+    for portal in routing.portals_for_owner(lot, object) {
+        for endpoint in [&portal.start, &portal.end] {
+            if endpoint.level != level {
+                return false;
+            }
+            position_matches |=
+                (endpoint.x - local[0]).abs() <= 0.005 && (endpoint.z - local[1]).abs() <= 0.005;
+        }
+    }
+    position_matches
 }
 
 fn stage_native_world(
@@ -463,6 +602,7 @@ fn stage_native_world(
                 group_heading,
                 destination_frame,
                 spatial: object.spatial,
+                lighting_dimmer: object.lighting_dimmer,
                 sacs: object.sacs,
                 catalog: object.catalog,
                 preset: object.preset,
@@ -483,16 +623,6 @@ fn stage_native_world(
         .collect::<Result<Vec<_>>>()?;
     let slots = saved_static_slots(&saved);
     let world = NativeObjects::from_saved_with_slots(objects, slots)?;
-    let locations = if lot_footprints.len() == saved_lots.len() {
-        saved_placed_locations(
-            slot.active_world(),
-            &world,
-            global_object_group,
-            &lot_footprints,
-        )
-    } else {
-        HashMap::new()
-    };
     let restored_attachments = world
         .iter()
         .filter(|object| {
@@ -531,6 +661,21 @@ fn stage_native_world(
             routing.lots.len(),
         );
     }
+    let locations = if lot_footprints.len() == saved_lots.len() {
+        saved_placed_locations(
+            slot.active_world(),
+            &world,
+            global_object_group,
+            &lot_footprints,
+            |object, lot, local, level| {
+                routing
+                    .as_ref()
+                    .is_some_and(|routing| saved_stair_level(routing, object, lot, local, level))
+            },
+        )
+    } else {
+        HashMap::new()
+    };
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world))
@@ -560,6 +705,17 @@ mod tests {
     use super::*;
     use oh_dbpf::{Package, PackageWriter};
     use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+
+    #[test]
+    fn failed_managed_release_keeps_the_same_token_for_retry() {
+        let mut lease = ManagedSaveLease(42);
+        assert!(!lease.release(|handle| {
+            assert_eq!(handle, 42);
+            false
+        }));
+        assert!(lease.release(|handle| handle == 42));
+        assert!(lease.release(|_| panic!("a released reader cannot be released again")));
+    }
 
     #[test]
     #[ignore = "requires the P01 Aurora Skies save"]
@@ -608,7 +764,59 @@ mod tests {
     }
 
     #[test]
-    fn saved_sim_location_resolves_loaded_flags_and_inherits_the_root_room() -> Result<()> {
+    #[ignore = "requires the P01 Aurora Skies save and installed world"]
+    fn saved_lot_stair_location_agrees_with_saved_portals() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        let guid = 0x59e7_0050_90af_c0c0;
+        let stair = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == guid)
+            .context("missing stairs")?;
+        let location = stair.location.context("missing stair location")?;
+        let transform = stair
+            .transform
+            .as_ref()
+            .context("missing stair transform")?;
+        assert_eq!(stair.group_id, 0xae66_0050_4969_0a80);
+        assert_eq!((location.flags, location.level), (2, 0));
+
+        let key = slot
+            .active_lot_key(stair.group_id)
+            .context("missing stair lot")?;
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .context("missing stair LDES")?;
+        let description = package.read(entry)?;
+        let desc = lot::parse_description(&description)?;
+        let footprint = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        };
+        let local = footprint.local_position(transform.position);
+        assert_eq!(local, [location.x, location.z]);
+        let grid = saved_room_bytes(package, stair.group_id).context("missing room grid")?;
+        assert_eq!(footprint.room(&grid, local, location.level), Some(0));
+
+        let routing = SavedWorldRouting::open(&slot)?;
+        assert!(saved_stair_level(&routing, guid, stair.group_id, local, 0));
+        assert!(!saved_stair_level(&routing, guid, stair.group_id, local, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_locations_resolve_loaded_flags_and_inherit_the_root_room() -> Result<()> {
         let lot_id = 42;
         let group = 90;
         let frame = NativeGroupFrame::default();
@@ -639,6 +847,7 @@ mod tests {
                     ..NativeSpatialComponents::default()
                 },
                 sacs: false,
+                lighting_dimmer: None,
                 catalog: None,
                 preset: None,
                 visual: None,
@@ -669,11 +878,32 @@ mod tests {
             z: 0.75,
             level: -1,
         });
-        let world = NativeObjects::from_saved(states.into_iter().chain([attached]))?;
-        let locations =
-            saved_placed_locations(&package, &world, group, &HashMap::from([(lot_id, lot)]));
-        assert_eq!(locations.len(), 3);
-        for guid in [1, 2, 4] {
+        let mut ordinary = states[1].clone();
+        ordinary.guid = 5;
+        ordinary.group = lot_id;
+        ordinary.spatial.sim = false;
+        let mut mismatched = ordinary.clone();
+        mismatched.guid = 6;
+        mismatched.location.as_mut().unwrap().z = 0.75;
+        let mut unconfirmed = ordinary.clone();
+        unconfirmed.guid = 7;
+        let world = NativeObjects::from_saved(states.into_iter().chain([
+            attached,
+            ordinary,
+            mismatched,
+            unconfirmed,
+        ]))?;
+        let locations = saved_placed_locations(
+            &package,
+            &world,
+            group,
+            &HashMap::from([(lot_id, lot)]),
+            |guid, id, local, level| {
+                [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
+            },
+        );
+        assert_eq!(locations.len(), 4);
+        for guid in [1, 2, 4, 5] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),

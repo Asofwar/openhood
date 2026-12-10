@@ -22,6 +22,8 @@ const SAVE_OBJECTS_KEY: Tgi = Tgi {
 };
 
 pub(crate) struct IndexedSaveSlot {
+    #[cfg(native_stubs)]
+    installed_base: std::sync::OnceLock<std::result::Result<Package, String>>,
     worlds: Vec<SaveWorld>,
     companions: Vec<Package>,
     active_world: usize,
@@ -85,6 +87,8 @@ impl IndexedSaveSlot {
         ensure!(!worlds.is_empty(), "save directory contains no .nhd worlds");
         let active_world = select_world(&worlds, marker.as_deref())?;
         Ok(Self {
+            #[cfg(native_stubs)]
+            installed_base: std::sync::OnceLock::new(),
             worlds,
             companions,
             active_world,
@@ -94,6 +98,16 @@ impl IndexedSaveSlot {
 
     pub(crate) fn active_world(&self) -> &Package {
         &self.worlds[self.active_world].package
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn installed_base(&self) -> Result<&Package> {
+        self.installed_base
+            .get_or_init(|| {
+                crate::world_load::open_saved_world_base(self).map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
     #[cfg(native_stubs)]
