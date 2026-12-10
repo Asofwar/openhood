@@ -196,6 +196,60 @@ pub(super) struct FloorDetail {
     pub sectors: Option<[Option<u32>; 4]>,
 }
 
+/// Marks terrain cells that a ground-level floor covers completely in the terrain's own plane.
+///
+/// Such a floor shares its depth with the ground under it, so drawing both lets the ground
+/// paint show through the tiles. Cells with partial sector coverage or a floor that is not
+/// coplanar with the terrain keep their ground. The result has one entry per cell, X fastest.
+pub(super) fn floor_covered_terrain_cells(
+    lot: &LotSpec,
+    floor_details: &BTreeMap<u32, FloorDetail>,
+) -> Vec<bool> {
+    const TOLERANCE: f32 = 1e-4;
+    let [width, depth] = lot.size;
+    let mut holes = vec![false; (width * depth) as usize];
+    let ground = |x: u32, z: u32| {
+        lot.terrain
+            .heights
+            .get((z * (width + 1) + x) as usize)
+            .copied()
+    };
+    for floor in lot.floors.iter().filter(|floor| floor.level == 0) {
+        let detail = floor_details.get(&floor.id);
+        if detail
+            .and_then(|detail| detail.sectors)
+            .is_some_and(|sectors| sectors.contains(&None))
+        {
+            continue;
+        }
+        let Some(level) = lot.levels.iter().find(|level| level.id == floor.level) else {
+            continue;
+        };
+        let [min_x, min_z] = floor.bounds.min;
+        let [max_x, max_z] = floor.bounds.max;
+        let explicit = detail.and_then(|detail| detail.elevations);
+        if explicit.is_some() && (max_x - min_x, max_z - min_z) != (1, 1) {
+            continue;
+        }
+        for z in min_z..max_z.min(depth) {
+            for x in min_x..max_x.min(width) {
+                let floor_heights = explicit.unwrap_or([level.elevation; 4]);
+                let corners = [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]];
+                let coplanar = corners
+                    .iter()
+                    .zip(floor_heights)
+                    .all(|(&[cx, cz], height)| {
+                        ground(cx, cz).is_some_and(|ground| (ground - height).abs() <= TOLERANCE)
+                    });
+                if coplanar {
+                    holes[(z * width + x) as usize] = true;
+                }
+            }
+        }
+    }
+    holes
+}
+
 pub(super) fn prepare_structures_with_details(
     lot: &LotSpec,
     roof_walls: &[RoofWalls],
@@ -848,5 +902,60 @@ mod tests {
             assert!(vertices.contains(&[(min.x + max.x) * 0.5, expected_y, (min.y + max.y) * 0.5]));
         }
         Ok(())
+    }
+    #[test]
+    fn only_full_coplanar_ground_floors_hide_their_terrain_cells() {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let [width, depth] = lot.size;
+        let ground = 0.25;
+        lot.levels = vec![
+            oh_world::lot::LevelSpec {
+                id: 0,
+                elevation: ground,
+            },
+            oh_world::lot::LevelSpec {
+                id: 1,
+                elevation: 3.,
+            },
+        ];
+        lot.terrain.heights = vec![ground; ((width + 1) * (depth + 1)) as usize];
+        let template = lot.floors[0].clone();
+        let cell = |id, level, x, z| oh_world::lot::FloorSpec {
+            id,
+            level,
+            bounds: GridRect {
+                min: [x, z],
+                max: [x + 1, z + 1],
+            },
+            ..template.clone()
+        };
+        lot.floors = vec![
+            cell(0, 0, 0, 0),
+            cell(1, 0, 1, 0),
+            cell(2, 0, 2, 0),
+            cell(3, 1, 3, 0),
+        ];
+        let details = BTreeMap::from([
+            (
+                1,
+                FloorDetail {
+                    sectors: Some([Some(0), None, Some(0), Some(0)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                FloorDetail {
+                    elevations: Some([ground + 0.5; 4]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let holes = floor_covered_terrain_cells(&lot, &details);
+        assert_eq!(holes.len(), (width * depth) as usize);
+        assert_eq!(&holes[..4], [true, false, false, false]);
+        assert_eq!(holes.iter().filter(|hole| **hole).count(), 1);
+        lot.terrain.heights[1] = ground + 0.01;
+        assert!(!floor_covered_terrain_cells(&lot, &details)[0]);
     }
 }

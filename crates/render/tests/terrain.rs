@@ -36,3 +36,18 @@ fn a_sloped_grid_has_identical_positions_uvs_and_normals_across_chunks() -> anyh
     assert!(TerrainGrid::new([2, 1], 2.0, &[f32::NAN; 6]).is_err());
     Ok(())
 }
+
+#[test]
+fn holes_omit_only_their_cells_and_keep_chunk_ranges() -> anyhow::Result<()> {
+    let grid = TerrainGrid::new([2, 1], 2.0, &[3.; 6])?;
+    let mesh = grid.mesh_with_holes(1, &[true, false])?;
+    assert_eq!(mesh.parts, [0..0, 0..6]);
+    assert_eq!(mesh.triangles, [1, 4, 2, 2, 4, 5]);
+    assert_eq!(mesh.vertices.len(), 6);
+    assert_eq!(
+        grid.mesh_with_holes(1, &[])?.triangles,
+        grid.mesh(1)?.triangles
+    );
+    assert!(grid.mesh_with_holes(1, &[true]).is_err());
+    Ok(())
+}

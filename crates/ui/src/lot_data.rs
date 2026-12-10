@@ -98,9 +98,19 @@ pub fn prepare_terrain(
     chunk_cells: u32,
     load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
 ) -> Result<TerrainPreview<'_>> {
+    prepare_terrain_with_holes(lot, chunk_cells, &[], load_texture)
+}
+
+/// Like [`prepare_terrain`], without the cells marked in `holes` (X fastest, or empty).
+pub fn prepare_terrain_with_holes<'a>(
+    lot: &'a LotSpec,
+    chunk_cells: u32,
+    holes: &[bool],
+    load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+) -> Result<TerrainPreview<'a>> {
     lot.validate()?;
-    let mesh =
-        TerrainGrid::new(lot.size, lot.cell_size, &lot.terrain.heights)?.mesh(chunk_cells)?;
+    let mesh = TerrainGrid::new(lot.size, lot.cell_size, &lot.terrain.heights)?
+        .mesh_with_holes(chunk_cells, holes)?;
     let base = lot.terrain.material;
     let layers: Vec<_> = lot
         .terrain
