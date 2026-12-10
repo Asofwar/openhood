@@ -29,6 +29,9 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
             .tempdir()?
             .keep()
     };
+    // The first boot on a new cache compiles it with visible progress; later
+    // boots find it complete and continue at once.
+    crate::aot::precompile_in_child();
     let trace_path = directory.join("native.jsonl");
     let trace = File::create_new(&trace_path)
         .with_context(|| format!("create {}", trace_path.display()))?;

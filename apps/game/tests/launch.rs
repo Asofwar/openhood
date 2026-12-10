@@ -144,3 +144,15 @@ fn installed_boot_indexes_the_world_requested_by_original_scripts() -> anyhow::R
     assert_eq!(transition.arguments, [serde_json::Value::from(world)]);
     Ok(())
 }
+
+#[test]
+fn precompile_reports_missing_configuration() -> anyhow::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .arg("--precompile")
+        .env_remove("OPENHOOD_BOOT_SCRATCH")
+        .env_remove("OPENHOOD_GAME_DIR")
+        .output()?;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("set OPENHOOD_GAME_DIR"));
+    Ok(())
+}

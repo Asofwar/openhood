@@ -12,7 +12,10 @@ use std::{
     ptr::{copy_nonoverlapping, null, null_mut, NonNull},
     rc::Rc,
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -44,6 +47,53 @@ const MAX_ARRAY_LENGTH: usize = i32::MAX as usize;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+/// Upper bound of retained AOT trace messages; the loader logs a few per image.
+const MAX_AOT_MESSAGES: usize = 4096;
+static AOT_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+type LogCallback =
+    unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_int, *mut c_void);
+
+/// Receives Mono's log output after initialization. Keeps the `aot` trace for
+/// [`Runtime::take_aot_messages`] and prints every other message like Mono's
+/// default handler.
+unsafe extern "C" fn log_message(
+    domain: *const c_char,
+    _level: *const c_char,
+    message: *const c_char,
+    fatal: c_int,
+    _user_data: *mut c_void,
+) {
+    let text = |pointer: *const c_char| {
+        if pointer.is_null() {
+            String::new()
+        } else {
+            // Mono passes NUL-terminated strings that live for the call.
+            unsafe { CStr::from_ptr(pointer) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let message = text(message);
+    if fatal == 0 && message.starts_with("AOT: ") {
+        if let Ok(mut messages) = AOT_MESSAGES.lock() {
+            if messages.len() < MAX_AOT_MESSAGES {
+                messages.push(message);
+            }
+        }
+        return;
+    }
+    let domain = text(domain);
+    if domain.is_empty() {
+        eprintln!("{message}");
+    } else {
+        eprintln!("{domain}: {message}");
+    }
+    if fatal != 0 {
+        std::process::abort();
+    }
+}
+
 macro_rules! mono_api {
     ($($symbol:ident($($argument:ty),*) $(-> $result:ty)?;)+) => {
         struct Api {
@@ -74,7 +124,11 @@ mono_api! {
     mono_jit_init_version(*const c_char, *const c_char) -> *mut MonoDomain;
     mono_dllmap_insert(*mut MonoImage, *const c_char, *const c_char, *const c_char, *const c_char);
     mono_image_open_from_data_full(*mut c_char, u32, c_int, *mut c_int, c_int) -> *mut MonoImage;
+    mono_image_open_from_data_with_name(*mut c_char, u32, c_int, *mut c_int, c_int, *const c_char) -> *mut MonoImage;
     mono_image_close(*mut MonoImage);
+    mono_trace_set_log_handler(LogCallback, *mut c_void);
+    mono_trace_set_level_string(*const c_char);
+    mono_trace_set_mask_string(*const c_char);
     mono_image_strerror(c_int) -> *const c_char;
     mono_image_get_table_info(*mut MonoImage, c_int) -> *const MonoTableInfo;
     mono_image_get_table_rows(*mut MonoImage, c_int) -> c_int;
@@ -155,7 +209,13 @@ impl Runtime {
         let domain = unsafe {
             (api.mono_set_dirs)(assemblies.as_ptr(), config.as_ptr());
             (api.mono_config_parse)(null());
-            (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr())
+            let domain = (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr());
+            // Record which precompiled modules the loader accepts. The mask limits
+            // the extra informational output to the AOT loader.
+            (api.mono_trace_set_log_handler)(log_message, null_mut());
+            (api.mono_trace_set_mask_string)(c"aot".as_ptr());
+            (api.mono_trace_set_level_string)(c"info".as_ptr());
+            domain
         };
         Ok(Self {
             api,
@@ -187,21 +247,45 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn load_assembly(&self, bytes: &[u8], name: &str) -> Result<Assembly> {
+    /// Loads an image from memory. With `image_name`, Mono names the image after
+    /// that path and looks for a precompiled module next to it.
+    pub(crate) fn load_assembly(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        image_name: Option<&Path>,
+    ) -> Result<Assembly> {
         ensure!(!bytes.is_empty(), "assembly {name} was empty");
         let length = u32::try_from(bytes.len()).context("assembly exceeds the Mono image limit")?;
-        let filename = CString::new(name)?;
+        let image_name = image_name
+            .map(|path| CString::new(normalize_loader_path(&path.to_string_lossy()).as_ref()))
+            .transpose()?;
+        let filename = match &image_name {
+            Some(path) => path.clone(),
+            None => CString::new(name)?,
+        };
         let mut status = IMAGE_OK;
-        // Copy the input and let Mono key the image by its own storage address.
-        // Distinct assemblies may share the same metadata module name.
+        // Copy the input. Without a name Mono keys the image by its own storage
+        // address: distinct assemblies may share the same metadata module name.
+        // Named images use unique cache paths.
         let image = unsafe {
-            (self.api.mono_image_open_from_data_full)(
-                bytes.as_ptr().cast_mut().cast(),
-                length,
-                1,
-                &mut status,
-                0,
-            )
+            match &image_name {
+                Some(image_name) => (self.api.mono_image_open_from_data_with_name)(
+                    bytes.as_ptr().cast_mut().cast(),
+                    length,
+                    1,
+                    &mut status,
+                    0,
+                    image_name.as_ptr(),
+                ),
+                None => (self.api.mono_image_open_from_data_full)(
+                    bytes.as_ptr().cast_mut().cast(),
+                    length,
+                    1,
+                    &mut status,
+                    0,
+                ),
+            }
         };
         if image.is_null() {
             bail!(
@@ -477,6 +561,14 @@ impl Runtime {
         } else {
             format!("{namespace}.{name}")
         }
+    }
+
+    /// Returns and clears the AOT loader messages recorded so far.
+    pub(crate) fn take_aot_messages(&self) -> Vec<String> {
+        AOT_MESSAGES
+            .lock()
+            .map(|mut messages| std::mem::take(&mut *messages))
+            .unwrap_or_default()
     }
 
     fn image_error(&self, status: c_int) -> String {

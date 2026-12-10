@@ -1,17 +1,39 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{ensure, Context, Result};
 use oh_formats::{s3sa, types};
-use oh_scripthost::{ManagedValue, ScriptHost};
+use oh_scripthost::{aot::AotCache, LegacyLoadReport, ManagedValue, ScriptHost};
 use oh_vfs::{GameInstall, Vfs};
 
 pub(crate) fn run() -> Result<()> {
     stage("read host configuration")?;
     let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?;
+    let (mut host, load, cache) = load_host(&scratch, true)?;
+    if let Some(cache) = &cache {
+        crate::aot::report_load(&mut host, cache, &load.aot)?;
+    }
+
+    stage("enter managed boot")?;
+    let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[])?;
+    let ManagedValue::Bytes(result) = result else {
+        anyhow::bail!("expected the managed boot result as UTF-8 bytes");
+    };
+    if !result.is_empty() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&result));
+    }
+    Ok(())
+}
+
+/// Reads the installed assemblies and registers them with Mono, naming them after
+/// their entries in the local AOT cache when `aot` is set and the cache is enabled.
+pub(crate) fn load_host(
+    scratch: &Path,
+    aot: bool,
+) -> Result<(ScriptHost, LegacyLoadReport, Option<AotCache>)> {
     let root = configured_path("OPENHOOD_GAME_DIR")?.canonicalize()?;
     let library = configured_path("OPENHOOD_NATIVE_LIBRARY")?;
     let cecil = fs::read(configured_path("OPENHOOD_MONO_CECIL")?).context("read Mono.Cecil")?;
@@ -19,6 +41,7 @@ pub(crate) fn run() -> Result<()> {
         fs::read(configured_path("OPENHOOD_MONO_COMPAT")?).context("read oh-compat")?;
     let aliases =
         fs::read(configured_path("OPENHOOD_NATIVE_ALIASES")?).context("read native redirects")?;
+    let cache = if aot { crate::aot::cache()? } else { None };
 
     stage("mount installation VFS")?;
     let installation = GameInstall::discover(&root)?;
@@ -62,32 +85,36 @@ pub(crate) fn run() -> Result<()> {
     ] {
         host.map_native_library(module, &library)?;
     }
-    let load =
-        host.load_legacy_assemblies_with_native_aliases(images, &cecil, &compatibility, aliases)?;
+    let load = match &cache {
+        Some(cache) => host.load_legacy_assemblies_cached(
+            images,
+            &cecil,
+            &compatibility,
+            Some(aliases),
+            cache,
+        )?,
+        None => host.load_legacy_assemblies_with_native_aliases(
+            images,
+            &cecil,
+            &compatibility,
+            aliases,
+        )?,
+    };
     let imports = host.resolve_mapped_native_imports()?;
     println!(
         "Loaded {} application images and resolved {imports} native imports",
         load.application_images
     );
-
-    stage("enter managed boot")?;
-    let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[])?;
-    let ManagedValue::Bytes(result) = result else {
-        anyhow::bail!("expected the managed boot result as UTF-8 bytes");
-    };
-    if !result.is_empty() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&result));
-    }
-    Ok(())
+    Ok((host, load, cache))
 }
 
-fn stage(name: &str) -> Result<()> {
+pub(crate) fn stage(name: &str) -> Result<()> {
     let mut output = io::stdout().lock();
     writeln!(output, "BOOT_STAGE\t{name}")?;
     output.flush().context("flush boot stage")
 }
 
-fn configured_path(name: &str) -> Result<PathBuf> {
+pub(crate) fn configured_path(name: &str) -> Result<PathBuf> {
     std::env::var_os(name)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
