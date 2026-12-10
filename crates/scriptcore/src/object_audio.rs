@@ -1,4 +1,4 @@
-//! Resolution of ordinary looping object samples in the player's mounted packages.
+//! Resolution of resident object samples in the player's mounted packages.
 use anyhow::{Context, Result};
 use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
@@ -303,10 +303,9 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             return Ok(Source::Unsupported);
         }
         let resource = vfs.get(&key).context("missing resident object sound")?;
+        // The sample's own loop flag decides between a loop and a one-shot
+        // voice; a one-shot completes the event when its last frame plays.
         let audio = audio_snr::decode(&vfs.read(&resource)?)?;
-        if audio.loop_start.is_none() {
-            return Ok(Source::Unsupported);
-        }
         clips.push(
             ResidentPcm::interleaved(
                 audio.samples.into(),
@@ -636,6 +635,56 @@ mod tests {
         value.extend(u32::MAX.to_le_bytes());
         value.extend(0u32.to_le_bytes());
         value
+    }
+
+    #[test]
+    fn one_shot_samples_play_once_and_complete_the_event() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("door_test_close");
+        let sample = Tgi {
+            type_id: AUDIO_SNR,
+            group: event.group,
+            instance: 0x77,
+        };
+        let mut samples = 1u32.to_be_bytes().to_vec();
+        samples.extend(16u32.to_be_bytes());
+        samples.extend(sample.instance.to_le_bytes());
+        samples.extend(u32::MAX.to_le_bytes());
+        samples.extend(0u32.to_le_bytes());
+        let record = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.5f32.to_be_bytes()),
+            (0x701E_D91E, 0x03E8, 0x009C, &samples),
+        ]);
+        // Mono XAS at 48 kHz without the loop flag: 100 frames, one packet.
+        let mut snr = Vec::new();
+        for word in [0x0400_bb80u32, 100, 84, 100] {
+            snr.extend(word.to_be_bytes());
+        }
+        snr.resize(92, 0);
+        snr[17] = 0x40;
+        let mut package = PackageWriter::new();
+        package.add(event, &record, false)?;
+        package.add(sample, &snr, false)?;
+        let file = scratch.path().join("one_shot.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let Source::Resident(voice) = resolve(&vfs, "door_test_close", Some(1))? else {
+            panic!("a one-shot sample resolves to a resident voice");
+        };
+        assert_eq!(voice.gain, 0.5);
+        let mut sounds = ObjectSounds::default();
+        let handle = sounds.reserve_event(7, "door_test_close", false);
+        assert!(sounds.play_resident(7, handle, voice.next_clip(), voice.gain));
+        let mut frames = vec![[0f32; 2]; 120];
+        sounds.render(&mut frames);
+        // The first frame carries the sample; after 100 frames the voice is
+        // gone and its handle is free again.
+        assert!(frames[0][0] != 0.);
+        assert!(frames[100..].iter().all(|f| *f == [0., 0.]));
+        assert_eq!(sounds.reserve(8, "next"), handle + 1);
+        sounds.advance_frames(1);
+        assert!(!sounds.stop_handle(handle));
+        Ok(())
     }
 
     #[test]
