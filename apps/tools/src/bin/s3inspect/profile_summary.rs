@@ -76,6 +76,15 @@ struct MemoryReport {
 }
 
 #[derive(Deserialize)]
+struct SavedWindow {
+    target_ticks: i64,
+    elapsed_ticks: i64,
+    elapsed_wall_ns: u128,
+    before_workload: Option<Memory>,
+    after_workload: Option<Memory>,
+}
+
+#[derive(Deserialize)]
 struct Memory {
     private_commit_bytes: u64,
     working_set_bytes: u64,
@@ -87,6 +96,7 @@ pub(super) fn run(
     tracy_path: &Path,
     tracy_timeline_path: Option<&Path>,
     memory_path: Option<&Path>,
+    saved_window_path: Option<&Path>,
     output: &mut impl Write,
 ) -> Result<()> {
     let mut mono: MonoReport = read_json(mono_path)?;
@@ -98,28 +108,48 @@ pub(super) fn run(
     let tracy = tracy::read(tracy_path)?;
     let timeline = tracy_timeline_path.map(timeline::read).transpose()?;
     let memory: Option<MemoryReport> = memory_path.map(read_json).transpose()?;
+    let saved_window: Option<SavedWindow> = saved_window_path.map(read_json).transpose()?;
+    if let Some(window) = &saved_window {
+        ensure!(
+            window.target_ticks > 0
+                && window.elapsed_ticks >= window.target_ticks
+                && window.elapsed_wall_ns > 0,
+            "saved workload did not complete its profiling window"
+        );
+    }
 
     writeln!(output, "# Profile summary")?;
     writeln!(
         output,
         "\nEach table ranks elapsed durations from its own capture. Nested and concurrent intervals can overlap. Use the default inclusive CPU aggregate export for Tracy."
     )?;
+    if let Some(window) = &saved_window {
+        writeln!(output, "\n## Saved workload window\n")?;
+        writeln!(output, "- Target simulation ticks: {}", window.target_ticks)?;
+        writeln!(
+            output,
+            "- Observed simulation ticks: {}",
+            window.elapsed_ticks
+        )?;
+        writeln!(
+            output,
+            "- Workload wall time: {} ms",
+            milliseconds(window.elapsed_wall_ns)
+        )?;
+    }
     write_coverage(output, &mono.capture)?;
 
+    mono.methods.retain(|method| method.completed_calls > 0);
     mono.methods.sort_unstable_by(|a, b| {
         b.exclusive_elapsed_ns
             .cmp(&a.exclusive_elapsed_ns)
             .then_with(|| a.identity().cmp(&b.identity()))
     });
     writeln!(output, "\n## Mono methods by exclusive elapsed time\n")?;
+    write_concentration(output, &mono.methods, &mono.capture)?;
     writeln!(output, "| Assembly | Method | Token | Completed calls | Exclusive ms | Inclusive ms | Allocated bytes |")?;
     writeln!(output, "| --- | --- | --- | ---: | ---: | ---: | ---: |")?;
-    for method in mono
-        .methods
-        .iter()
-        .filter(|method| method.completed_calls > 0)
-        .take(TOP_ROWS)
-    {
+    for method in mono.methods.iter().take(TOP_ROWS) {
         writeln!(
             output,
             "| {} | {} | 0x{:08x} | {} | {} | {} | {} |",
@@ -160,8 +190,74 @@ pub(super) fn run(
     }
 
     if let Some(memory) = memory {
-        write_memory(output, &memory)?;
+        write_memory(
+            output,
+            &memory.before_managed_entry,
+            &memory.after_managed_return,
+            "Before managed entry",
+            "After managed return",
+        )?;
     }
+    if let Some(window) = saved_window {
+        if let (Some(before), Some(after)) = (window.before_workload, window.after_workload) {
+            write_memory(
+                output,
+                &before,
+                &after,
+                "Before saved workload",
+                "After saved workload",
+            )?;
+        } else {
+            writeln!(
+                output,
+                "\nNo paired process memory snapshots for the saved workload."
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_concentration(
+    output: &mut impl Write,
+    methods: &[Method],
+    capture: &Capture,
+) -> Result<()> {
+    let total: u128 = methods
+        .iter()
+        .map(|method| u128::from(method.exclusive_elapsed_ns))
+        .sum();
+    if total == 0 {
+        return Ok(());
+    }
+    for limit in [5, 10] {
+        let count = limit.min(methods.len());
+        let subtotal: u128 = methods[..count]
+            .iter()
+            .map(|method| u128::from(method.exclusive_elapsed_ns))
+            .sum();
+        writeln!(
+            output,
+            "- Top {count} of {} methods: {:.2}% of observed exclusive elapsed time.",
+            methods.len(),
+            100.0 * subtotal as f64 / total as f64
+        )?;
+        if count == methods.len() {
+            break;
+        }
+    }
+    if capture.discarded_events_after_capacity > 0
+        || capture.thread_event_gaps > 0
+        || capture.reserved_events_outside_published_prefix > 0
+        || capture.invalidated_method_frames > 0
+        || capture.methods_without_metadata > 0
+    {
+        writeln!(output, "\nMethod capture is incomplete. Event loss or invalidated frames may change the ranking.")?;
+    }
+    writeln!(
+        output,
+        "\nDurations are summed across threads and may include native calls and waits."
+    )?;
+    writeln!(output)?;
     Ok(())
 }
 
@@ -227,13 +323,17 @@ fn write_zones(output: &mut impl Write, title: &str, zones: &[tracy::Zone]) -> R
     Ok(())
 }
 
-fn write_memory(output: &mut impl Write, memory: &MemoryReport) -> Result<()> {
-    let before = &memory.before_managed_entry;
-    let after = &memory.after_managed_return;
+fn write_memory(
+    output: &mut impl Write,
+    before: &Memory,
+    after: &Memory,
+    before_label: &str,
+    after_label: &str,
+) -> Result<()> {
     writeln!(output, "\n## Process memory\n")?;
     writeln!(
         output,
-        "| Counter (bytes) | Before managed entry | After managed return | Change |"
+        "| Counter (bytes) | {before_label} | {after_label} | Change |"
     )?;
     writeln!(output, "| --- | ---: | ---: | ---: |")?;
     for (label, before, after) in [
