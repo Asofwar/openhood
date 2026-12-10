@@ -410,28 +410,46 @@ impl SavedLotFootprint {
     }
 }
 
-/// Classifies a point inside an ordinary saved lot using its terrain, roof and room resources.
-pub(super) fn position_is_outside_on_lot(
+fn read_lot_resource(package: &oh_dbpf::Package, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .with_context(|| format!("missing saved lot resource {key}"))?;
+    Ok(package.read(entry)?)
+}
+
+fn saved_lot_point(
     package: &oh_dbpf::Package,
     lot_id: u64,
     position: [f32; 3],
-) -> Result<bool> {
-    use lot::{floors, rooms};
+    for_room: bool,
+) -> Result<([f32; 2], [u32; 3], i32, i32)> {
+    use lot::floors;
 
-    let read = |key| {
-        let entry = package
-            .entries()
-            .iter()
-            .find(|entry| entry.tgi == key)
-            .with_context(|| format!("missing saved lot resource {key}"))?;
-        Ok::<_, anyhow::Error>(package.read(entry)?)
-    };
+    let read = |key| read_lot_resource(package, key);
     let bytes = read(Tgi {
         type_id: types::LDES,
         group: 0,
         instance: lot_id,
     })?;
     let desc = lot::parse_description(&bytes)?;
+    let diving_lot = (desc.class, desc.subtype) == (1, Some(0x50));
+    if for_room {
+        let submerged_boundary = if desc.version >= 58 {
+            *desc
+                .tail
+                .get(9)
+                .context("truncated LDES floor boundary flag")?
+                != 0
+        } else {
+            false
+        };
+        ensure!(
+            !diving_lot && !submerged_boundary,
+            "unsupported water-aware room level selection"
+        );
+    }
     let lot = SavedLotFootprint {
         frame: NativeGroupFrame {
             origin: desc.origin,
@@ -458,7 +476,7 @@ pub(super) fn position_is_outside_on_lot(
             && terrain.dimensions() == vertices,
         "lot elevation grids do not match LDES"
     );
-    let ground = if (desc.class, desc.subtype) == (1, Some(0x50)) {
+    let ground = if diving_lot {
         None
     } else {
         Some(
@@ -467,10 +485,136 @@ pub(super) fn position_is_outside_on_lot(
                 .context("missing terrain height at position")?,
         )
     };
-    let level = heights
-        .level_at([x, y, z], lowest, ground)
-        .context("no geometric level at position")?;
-    let roof = crate::roof_volumes::covers(package, lot_id, desc.dimensions, [x, z], level)?;
+    let level = if for_room {
+        heights.nearest_level([x, y, z], lowest, ground)
+    } else {
+        heights.level_at([x, y, z], lowest, ground)
+    }
+    .context("no geometric level at position")?;
+    Ok(([x, z], [width, depth, levels], lowest, level))
+}
+
+/// Looks up the selected room definition at an ordinary lot's closest level.
+pub(super) fn room_at_lot_position(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    definition: i32,
+) -> Result<i16> {
+    use lot::rooms;
+
+    let (local, dimensions, lowest, level) = saved_lot_point(package, lot_id, position, true)?;
+    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let grid = rooms::parse(&bytes)?;
+    ensure!(
+        grid.dimensions() == dimensions,
+        "room grid does not match LDES"
+    );
+    let layer = u32::try_from(level - lowest)?;
+    Ok(grid.room(local, layer).unwrap_or(0))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DoorRoomPose {
+    pub(super) xz: [f32; 2],
+    pub(super) level: i32,
+    pub(super) octant: i32,
+}
+
+/// Samples the ordered room pairs separated by the door's directed wall cutouts.
+pub(super) fn door_rooms_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    pose: DoorRoomPose,
+    definition: i32,
+    cutouts: &[oh_formats::objd::WallCutout],
+) -> Result<Vec<u32>> {
+    use lot::rooms;
+
+    ensure!(
+        (0..=3).contains(&definition),
+        "invalid door room definition"
+    );
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let description = lot::parse_description(&bytes)?;
+    let [min, max] = description.level_range;
+    let [width, depth] = description.dimensions;
+    let layers = u32::try_from(i64::from(max) - i64::from(min) + 1)?;
+    let layer = u32::try_from(pose.level - min)?;
+    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let grid = rooms::parse(&bytes)?;
+    ensure!(
+        grid.dimensions() == [width, depth, layers],
+        "door room grid does not match LDES"
+    );
+    ensure!(
+        pose.xz.into_iter().all(f32::is_finite),
+        "invalid door placement"
+    );
+
+    let rotate: fn([f32; 2]) -> [f32; 2] = match pose.octant {
+        0 => |[x, z]: [f32; 2]| [x, z],
+        2 => |[x, z]: [f32; 2]| [z, -x],
+        4 => |[x, z]: [f32; 2]| [-x, -z],
+        6 => |[x, z]: [f32; 2]| [-z, x],
+        _ => anyhow::bail!("unsupported diagonal door placement"),
+    };
+    let vertex = |offset| -> Result<[i32; 2]> {
+        let delta = rotate(offset);
+        let point = std::array::from_fn(|axis| (pose.xz[axis] + delta[axis]).round_ties_even());
+        ensure!(
+            point
+                .into_iter()
+                .all(|axis| (-128.0..128.0).contains(&axis)),
+            "door vertex outside native coordinate range"
+        );
+        Ok(point.map(|axis| axis as i32))
+    };
+    let mut pairs = Vec::with_capacity(cutouts.len().div_ceil(2) * 2);
+    for cutout in cutouts.iter().step_by(2) {
+        ensure!(cutout.mode == 0, "unsupported wall cutout mode");
+        let [a, b] = [vertex(cutout.start)?, vertex(cutout.end)?];
+        ensure!(
+            (a[0] == b[0]) != (a[1] == b[1]),
+            "unsupported wall cutout segment"
+        );
+        for ([x0, z0], [x1, z1]) in [(a, b), (b, a)] {
+            let (tile, sector) = if x0 == x1 {
+                if z1 > z0 {
+                    ([x0 - 1, z0], 1)
+                } else {
+                    ([x0, z1], 3)
+                }
+            } else if x1 > x0 {
+                ([x0, z0], 0)
+            } else {
+                ([x1, z0 - 1], 2)
+            };
+            pairs.push(i32::from(grid.room_in_sector(tile, layer, sector).unwrap_or(0)) as u32);
+        }
+    }
+    Ok(pairs)
+}
+
+/// Classifies a point inside an ordinary saved lot using its terrain, roof and room resources.
+pub(super) fn position_is_outside_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<bool> {
+    use lot::rooms;
+
+    let ([x, z], [width, depth, levels], lowest, level) =
+        saved_lot_point(package, lot_id, position, false)?;
+    let read = |key| read_lot_resource(package, key);
+    let roof = crate::roof_volumes::covers(package, lot_id, [width, depth], [x, z], level)?;
     if roof == Some(true) {
         return Ok(false);
     }
@@ -525,6 +669,51 @@ fn junkyard_room_and_roof_query_resolves_saved_levels() -> Result<()> {
         lot,
         [986.6253, 14.722595, 1717.5427]
     )?);
+    let inside = [983.652, 11.722595, 1719.0948];
+    assert_eq!(room_at_lot_position(&package, lot, inside, 0)?, 26);
+    assert_eq!(room_at_lot_position(&package, lot, inside, 1)?, 26);
+    assert_eq!(
+        room_at_lot_position(&package, lot, inside, 2)?,
+        room_at_lot_position(&package, lot, inside, -1)?
+    );
+    assert_eq!(
+        room_at_lot_position(&package, lot, [1002.16925, 10.972595, 1691.2676], 0)?,
+        0
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world and installed catalog"]
+fn junkyard_garage_door_preserves_directed_rooms_for_each_cutout_pair() -> Result<()> {
+    let save = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let save = oh_dbpf::Package::open(std::path::PathBuf::from(save))?;
+    let game = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?;
+    let catalog = oh_dbpf::Package::open(
+        std::path::PathBuf::from(game).join("GameData/Shared/Packages/DeltaBuild0.package"),
+    )?;
+    let key = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x0cc3,
+    };
+    let data = read_lot_resource(&catalog, key)?;
+    let cutouts = oh_formats::objd::wall_cutouts(&data)?;
+    let pose = DoorRoomPose {
+        xz: [58.5, 13.5],
+        level: 0,
+        octant: 4,
+    };
+    let lot = 0xae66_0050_4969_0af0;
+    assert_eq!(cutouts.len(), 8);
+    assert_eq!(
+        door_rooms_on_lot(&save, lot, pose, 0, &cutouts)?,
+        [0, 5, 0, 5, 0, 5, 0, 5]
+    );
+    assert_eq!(door_rooms_on_lot(&save, lot, pose, 3, &cutouts)?, [0; 8]);
+    let diagonal = DoorRoomPose { octant: 1, ..pose };
+    assert!(door_rooms_on_lot(&save, lot, diagonal, 0, &cutouts).is_err());
     Ok(())
 }
 
@@ -955,6 +1144,9 @@ fn stage_native_world(
     for object in &saved.objects {
         if object.effect {
             world.mark_saved_effect(object.guid);
+        }
+        if object.effect || object.sim_component {
+            world.exclude_snow_scene(object.guid);
         }
         if object.model_material.is_some() || object.visual_state.is_some() {
             world.restore_appearance(

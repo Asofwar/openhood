@@ -79,6 +79,7 @@ internal static class PInvokeRedirectTests
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
         CheckSlotNamesResult();
+        CheckRoomIdsResult();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -118,6 +119,17 @@ internal static class PInvokeRedirectTests
         var names = (uint[])marshaler.MarshalNativeToManaged(buffer);
         Require(names.Length == 3 && names[0] == uint.MaxValue && names[1] == 0 && names[2] == 14,
             "slot result preserves order and unsigned values");
+    }
+
+    private static void CheckRoomIdsResult()
+    {
+        var marshaler = SlotNamesMarshaler.GetInstance("room-ids");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "empty door result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) * 4);
+        Marshal.Copy(new[] { 3, -1, 0, 5 }, 0, buffer, 4);
+        var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
+        Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
+            "door results preserve direction and signed IDs");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)

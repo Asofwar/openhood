@@ -32,6 +32,9 @@ pub struct ModelDrawState {
     pub bound_geometry: Vec<oh_formats::rcol::mlod::GeometryVariant>,
 }
 
+#[derive(Component)]
+struct SnowSceneExcluded;
+
 #[derive(Component, Clone)]
 pub struct CatalogMaterials {
     pub base_geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
@@ -184,6 +187,15 @@ pub struct Changes {
 }
 
 impl NativeObjects {
+    /// Native snow notifications skip owners with the Sim or Effect component.
+    pub fn exclude_snow_scene(&mut self, guid: u64) {
+        if let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            self.world.entity_mut(entity).insert(SnowSceneExcluded);
+        }
+    }
     pub fn has_visual_state(&self, owner: u64) -> bool {
         self.handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -192,27 +204,28 @@ impl NativeObjects {
     }
 
     /// The version-eight loader clears the propagate-fade bit before PostLoad.
-    pub fn propagate_fade(&mut self, owner: u64, enabled: bool) {
+    pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
         else {
-            return;
+            return false;
         };
         let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
-            return;
+            return false;
         };
         let Some(visual) = appearance.visual.as_mut() else {
-            return;
+            return false;
         };
         if visual.propagate_fade == enabled {
-            return;
+            return false;
         }
         visual.propagate_fade = enabled;
         if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
             draw.propagate_fade = enabled;
             draw.revision = draw.revision.wrapping_add(1);
         }
+        true
     }
 
     pub fn remove_visual_override(&mut self, owner: u64, kind: u16) -> bool {
@@ -282,7 +295,10 @@ impl NativeObjects {
             visual.snow_blockers |= 1 << 19
         }
         let after = visual.snow_blockers;
-        if seasons {
+        if seasons
+            && self.world.get::<SnowSceneExcluded>(entity).is_none()
+            && self.effect(owner).is_none()
+        {
             if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
                 // Restore the catalog exclusion when the scene first binds to the model.
                 if (before == 0) != (after == 0)

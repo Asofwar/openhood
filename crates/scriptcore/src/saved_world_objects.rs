@@ -58,6 +58,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) audio: bool,
     #[cfg(native_stubs)]
     pub(crate) effect: bool,
+    #[cfg(native_stubs)]
+    pub(crate) sim_component: bool,
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
     #[cfg(native_stubs)]
@@ -334,6 +336,8 @@ fn join_placement(
         audio: prefix.components.contains(&0x3fc4_0859),
         #[cfg(native_stubs)]
         effect: prefix.components.contains(&0x80d9_1e9e),
+        #[cfg(native_stubs)]
+        sim_component: prefix.components.contains(&0x2270_6efa),
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
         #[cfg(native_stubs)]

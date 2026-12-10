@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub mod codegen;
 pub mod particle_frame;
+pub mod saved_camera;
 
 #[cfg(any(native_stubs, test))]
 mod random;

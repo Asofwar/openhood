@@ -1,0 +1,43 @@
+use crate::saved_camera::SavedCameraView;
+
+use super::{record_initialization_stub, READERS};
+
+pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
+    let accepted = READERS.lock().is_ok_and(|mut readers| {
+        let Some(reader) = readers.active.as_mut() else {
+            return true;
+        };
+        let forward = std::array::from_fn(|axis| target[axis] - eye[axis]);
+        if !reader.particle_scene.set_view(eye, forward) {
+            return false;
+        }
+        reader.applied_camera = Some(SavedCameraView { eye, target });
+        true
+    });
+    if !accepted {
+        record_initialization_stub("Camera_SetPositionAndTarget");
+    }
+}
+
+/// # Safety
+///
+/// A non-null `out` must be writable for one `SavedCameraView`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v1(out: *mut SavedCameraView) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(view) = readers
+        .active
+        .as_ref()
+        .and_then(|reader| reader.applied_camera)
+    else {
+        return 0;
+    };
+    unsafe { out.write_unaligned(view) };
+    1
+}

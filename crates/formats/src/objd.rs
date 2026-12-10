@@ -44,6 +44,15 @@ pub enum Cutout {
     Floor,
 }
 
+/// One directed wall cutout segment in catalog coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallCutout {
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub mode: u32,
+    pub mask_key_index: u32,
+}
+
 impl Object {
     /// Visible entries with a Buy Mode category appear in the purchase catalog.
     pub fn in_buy_catalog(&self) -> bool {
@@ -53,25 +62,48 @@ impl Object {
 
 /// Reads catalog fields, the object key and material presets from a PC OBJD.
 pub fn parse(data: &[u8]) -> Result<Object, Error> {
-    parse_catalog(data, true)
+    Ok(parse_catalog(data, true)?.0)
 }
 
 /// Reads an OBJD's indexed model link without decoding its material presets.
 pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
-    Ok(parse_catalog(data, false)?.model_link)
+    Ok(parse_catalog(data, false)?.0.model_link)
 }
 
 /// Reads the spatial cutout selector without decoding material presets.
 pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
-    Ok(parse_catalog(data, false)?.cutout)
+    Ok(parse_catalog(data, false)?.0.cutout)
+}
+
+/// Reads the directed cutout rows in their serialized order.
+pub fn wall_cutouts(data: &[u8]) -> Result<Vec<WallCutout>, Error> {
+    let (_, records) = parse_catalog(data, false)?;
+    records
+        .chunks_exact(24)
+        .map(|row| {
+            let mut row = Reader(row);
+            let mut point = || Ok([f32::from_bits(row.word()?), f32::from_bits(row.word()?)]);
+            let start = point()?;
+            let end = point()?;
+            if !start.into_iter().chain(end).all(f32::is_finite) {
+                return Err(Error::Invalid("wall cutout coordinates"));
+            }
+            Ok(WallCutout {
+                start,
+                end,
+                mode: row.word()?,
+                mask_key_index: row.word()?,
+            })
+        })
+        .collect()
 }
 
 /// VisualState uses bit thirteen of the secondary catalog flags when restoring snow.
 pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
-    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 13) != 0)
+    Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 13) != 0)
 }
 
-fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
+fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
@@ -111,30 +143,34 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let secondary_flags = if version >= 0x1a { body.word()? } else { 0 };
     body.skip(16)?;
     let cutouts = usize::from(body.byte()?);
-    body.skip(cutouts * 24 + 9)?; // Wall cutouts, script flag, diagonal key and ambience.
+    let wall_cutouts = body.take(cutouts * 24)?;
+    body.skip(9)?; // Script flag, diagonal key and ambience.
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     body.skip(if version >= 0x1c { 24 } else { 16 })?;
     let build_categories = body.word()?;
-    Ok(Object {
-        name_key,
-        internal_name,
-        price,
-        show_in_catalog,
-        secondary_flags,
-        function_categories,
-        room_categories,
-        build_categories,
-        model_link,
-        cutout: if cutouts > 0 {
-            Some(Cutout::Wall)
-        } else if object_flags & (1 << 25) != 0 {
-            Some(Cutout::Floor)
-        } else {
-            None
+    Ok((
+        Object {
+            name_key,
+            internal_name,
+            price,
+            show_in_catalog,
+            secondary_flags,
+            function_categories,
+            room_categories,
+            build_categories,
+            model_link,
+            cutout: if cutouts > 0 {
+                Some(Cutout::Wall)
+            } else if object_flags & (1 << 25) != 0 {
+                Some(Cutout::Floor)
+            } else {
+                None
+            },
+            materials,
         },
-        materials,
-    })
+        wall_cutouts,
+    ))
 }
 
 /// Reads the modelKey property of a version 7 OBJK without executing its script.

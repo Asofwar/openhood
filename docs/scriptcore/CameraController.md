@@ -51,4 +51,22 @@
 
 ## Поведение
 
+При сохранении `Camera.OnObjectGroupSaving` помещает `Camera+PersistedData`
+в список объектов глобальной группы. Поля `mPosition` и `mTarget`
+содержат две позиции в координатах мира. При загрузке
+`ToInWorldState.OnWorldLoadFinished` сначала вызывает
+`Camera.RestorePersistedState`, затем ставит в очередь `SceneReadyTask`.
+Событие `OnWorldLoadFinished` следует за барьером стартовых объектов
+`PendingAdds`. Ранние вызовы `Swarm_StartVisualEffect` из `InitObjects`
+могут предшествовать применению позиции из сохранения.
+
+`Camera.RestorePersistedState` передаёт обе позиции штатному
+`Camera_SetPositionAndTarget` при наличии сохранённой камеры и отсутствии
+параметров запуска `campos` и `camtarget`. В Steam 1.67.2 импорт
+принимает два `Vector3` по 12 байт (`TS3W.exe`, VA `0x73D550`).
+
 ## Статус
+
+Мост передаёт принятые координаты активному миру, игровой сцене через
+`openhood_get_saved_camera_v1` и Swarm через направление `target - eye`.
+До вызова штатного сеттера и после освобождения мира запрос возвращает 0.

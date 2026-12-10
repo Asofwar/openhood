@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetDoorRoomsImpl")
                     | (
                         "ScriptCore.Slots",
                         "Slots_GetRoutingSlotNamesImpl" | "Slots_GetContainmentSlotNamesImpl"
@@ -632,6 +633,11 @@ fn native_forwarder(
             &[AbiKind::WideString],
             "crate::world_load::request(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default());",
         ),
+        ("ScriptCore.CameraController", "Camera_SetPositionAndTarget") => (
+            Void,
+            &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+            "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
+        ),
             ("ScriptCore.World", "World_ChangeStairStateImpl") => (
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
@@ -701,6 +707,14 @@ fn native_forwarder(
             ("ScriptCore.World", "World_IsPositionOutsideImpl") => (
                 Scalar("i8"), &[AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::is_position_outside(crate::native::read_vector3(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_GetRoomIdAtPosImpl") => (
+                Scalar("i16"), &[AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::room_at_position(crate::native::read_vector3(_arg0.0), _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetDoorRoomsImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::door_rooms(_arg0, _arg1)",
             ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
@@ -1008,6 +1022,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 index
                             ),
                             ("ScriptCore.Queries", "Query_GetObjectsInRange", 1)
+                                | ("ScriptCore.CameraController", "Camera_SetPositionAndTarget", 0 | 1)
                                 | ("ScriptCore.Objects", "Objects_SetPosition", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
@@ -1016,6 +1031,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     2 | 4
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
+                                | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");
@@ -1250,6 +1266,31 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_both_camera_vectors_for_the_live_camera() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Camera_SetPositionAndTarget",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CameraController");
+        declaration["arguments"] = json!([
+            {"name": "position", "kind": "aggregate:12"},
+            {"name": "target", "kind": "aggregate:12"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::camera::set_position_and_target"));
+        for index in [0, 1] {
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::native::vector3_argument(_arg{index}.0)")));
+        }
     }
 
     #[test]

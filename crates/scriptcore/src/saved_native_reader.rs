@@ -124,6 +124,8 @@ struct Reader {
     #[cfg(native_stubs)]
     particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
+    applied_camera: Option<crate::saved_camera::SavedCameraView>,
+    #[cfg(native_stubs)]
     time_controllers: HashMap<u64, crate::time_controller::TimeController>,
     #[cfg(native_stubs)]
     visual_bindings: HashMap<u64, VisualBinding>,
@@ -158,6 +160,8 @@ struct Reader {
     unresolved: UnresolvedPayloads,
 }
 
+#[cfg(native_stubs)]
+pub(crate) mod camera;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 
@@ -279,6 +283,8 @@ impl SavedNativeReader {
             scene_clock: std::time::Instant::now(),
             #[cfg(native_stubs)]
             particle_scene: swarm::Scene::default(),
+            #[cfg(native_stubs)]
+            applied_camera: None,
             #[cfg(native_stubs)]
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
@@ -438,7 +444,25 @@ pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    reader.world.propagate_fade(guid, enabled);
+    if reader.world.propagate_fade(guid, enabled)
+        && has_attached_children(&reader.world, guid)
+        && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle
+    {
+        *reader
+            .unimplemented
+            .entry("World_ObjectPropagateFade")
+            .or_default() += 1;
+    }
+}
+
+#[cfg(native_stubs)]
+fn has_attached_children(world: &NativeObjects, guid: u64) -> bool {
+    world.iter().any(|child| {
+        child
+            .transform
+            .and_then(|t| t.parent)
+            .is_some_and(|p| p.guid == guid)
+    })
 }
 
 #[cfg(native_stubs)]
@@ -474,10 +498,7 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
     }
     let supported = (|| -> Result<()> {
         ensure!(
-            !reader.world.iter().any(|child| child
-                .transform
-                .and_then(|t| t.parent)
-                .is_some_and(|p| p.guid == guid)),
+            !has_attached_children(&reader.world, guid),
             "snow propagation to child objects"
         );
         let mut chain = Vec::new();
@@ -503,6 +524,10 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
             let Some(parent) = obj.transform.and_then(|t| t.parent) else {
                 break;
             };
+            ensure!(
+                reader.world.handle_for_guid(parent.guid).is_some(),
+                "unresolved snow parent"
+            );
             current = parent.guid;
         }
         let mut inherited = false;
@@ -1470,25 +1495,10 @@ fn manager_for_position(
 #[cfg(native_stubs)]
 pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
-        let Some(package) = crate::save_resource_scope::active_package().ok()? else {
+        let Some((package, lot)) = saved_point_lot(position)? else {
             return Some(true);
         };
-        let selection = {
-            let readers = READERS.lock().ok()?;
-            let reader = readers.active.as_ref()?;
-            let id = manager_for_position(
-                reader.global_object_group,
-                &reader.lot_ids,
-                reader.routing.as_ref(),
-                0,
-                position,
-            )?;
-            (id, reader.global_object_group)
-        };
-        if selection.0 == selection.1 {
-            return Some(true);
-        }
-        crate::save_handles::position_is_outside_on_lot(&package, selection.0, position).ok()
+        crate::save_handles::position_is_outside_on_lot(&package, lot, position).ok()
     };
     match classify() {
         Some(outside) => i8::from(outside),
@@ -1497,6 +1507,103 @@ pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
             0
         }
     }
+}
+
+#[cfg(native_stubs)]
+type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
+
+#[cfg(native_stubs)]
+fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
+    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
+        return Some(None);
+    };
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let lot = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        position,
+    )?;
+    Some((lot != reader.global_object_group).then_some((package, lot)))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn room_at_position(position: [f32; 3], definition: i32) -> i16 {
+    let room = || -> Option<i16> {
+        let Some((package, lot)) = saved_point_lot(position)? else {
+            return Some(-1);
+        };
+        crate::save_handles::room_at_lot_position(&package, lot, position, definition).ok()
+    };
+    room().unwrap_or_else(|| {
+        record_unimplemented("World_GetRoomIdAtPosImpl");
+        -1
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn door_rooms(guid: u64, definition: i32) -> *mut c_void {
+    let lookup = || -> Result<*mut c_void> {
+        let Some(package) = crate::save_resource_scope::active_package()? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let (catalog, lot, pose) = {
+            let readers = READERS
+                .lock()
+                .map_err(|_| anyhow!("saved reader lock is poisoned"))?;
+            let reader = readers.active.as_ref().context("missing saved reader")?;
+            let Some(handle) = reader.world.handle_for_guid(guid) else {
+                return Ok(std::ptr::null_mut());
+            };
+            let object = reader.world.get(handle).context("missing door object")?;
+            let catalog = object.catalog.context("missing door catalog key")?;
+            let transform = object
+                .world_transform()
+                .context("missing root door transform")?;
+            let location = object.location.context("missing door Location")?;
+            let placed = reader
+                .locations
+                .get(&guid)
+                .context("missing saved door room location")?;
+            ensure!(
+                object.group == placed.lot
+                    && location.level == placed.level
+                    && matches!(location.flags, 0x80 | 0x82),
+                "unsupported non-wall door placement"
+            );
+            let [qx, qy, qz, qw] = transform.rotation;
+            ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+            let heading = object
+                .destination_frame
+                .context("missing door lot frame")?
+                .heading;
+            let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
+            ensure!(yaw.is_finite(), "invalid door yaw");
+            let octant =
+                ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
+            (
+                catalog,
+                placed.lot,
+                crate::save_handles::DoorRoomPose {
+                    xz: [location.x, location.z],
+                    level: location.level,
+                    octant,
+                },
+            )
+        };
+        let data = crate::object_factory::saved_or_catalog(catalog)?
+            .context("missing door catalog resource")?;
+        let cutouts = oh_formats::objd::wall_cutouts(&data)?;
+        let rows =
+            crate::save_handles::door_rooms_on_lot(&package, lot, pose, definition, &cutouts)?;
+        crate::slots::allocate_words(&rows)
+    };
+    lookup().unwrap_or_else(|_| {
+        record_unimplemented("World_GetDoorRoomsImpl");
+        std::ptr::null_mut()
+    })
 }
 
 #[cfg(native_stubs)]
@@ -2760,6 +2867,27 @@ mod tests {
         )?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
+        #[cfg(native_stubs)]
+        #[allow(unsafe_code)]
+        let mut camera_view = {
+            use crate::saved_camera::SavedCameraView;
+            use camera::{openhood_get_saved_camera_v1, set_position_and_target};
+
+            let eye = [5.0, 4.0, 3.0];
+            let target = [7.0, 6.0, 8.0];
+            let mut pose = SavedCameraView {
+                eye: [0.0; 3],
+                target: [0.0; 3],
+            };
+            assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 0);
+            set_position_and_target(eye, target);
+            assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
+            assert_eq!(pose, SavedCameraView { eye, target });
+            set_position_and_target(target, target);
+            assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
+            assert_eq!(pose, SavedCameraView { eye, target });
+            pose
+        };
         assert_eq!(global_object_manager_id(), 57);
         change_stair_state(0, guid, 1);
         change_stair_state(u64::MAX, guid, 0);
@@ -2882,6 +3010,14 @@ mod tests {
             Some(&1)
         );
         drop(reader);
+        #[cfg(native_stubs)]
+        #[allow(unsafe_code)]
+        {
+            assert_eq!(
+                unsafe { camera::openhood_get_saved_camera_v1(&mut camera_view) },
+                0
+            );
+        }
         assert_eq!(global_object_manager_id(), 0);
         assert_eq!(object_is_valid(guid), 0);
         assert_eq!(object_resource_key(guid), [0; 16]);

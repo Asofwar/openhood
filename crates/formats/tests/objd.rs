@@ -64,6 +64,31 @@ fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
 }
 
 #[test]
+fn preserves_directed_wall_cutout_rows_in_catalog_order() {
+    let version = 0x19;
+    let mut body = 0u32.to_le_bytes().to_vec();
+    let flags_offset = catalog_fields(&mut body, version);
+    let count = flags_offset + 20;
+    body[count] = 2;
+    let mut records = Vec::new();
+    for x in [-0.5_f32, 0.5] {
+        for value in [x, -0.5, -x, -0.5] {
+            records.extend(value.to_le_bytes());
+        }
+        records.extend(0_u32.to_le_bytes());
+        records.extend(0_u32.to_le_bytes());
+    }
+    body.splice(count + 1..count + 1, records);
+    let bytes = keyed_resource(version, body, &[OBJK]);
+    let cutouts = objd::wall_cutouts(&bytes).unwrap();
+    assert_eq!(cutouts[0].start, [-0.5, -0.5]);
+    assert_eq!(cutouts[0].end, [0.5, -0.5]);
+    assert_eq!(cutouts[1].start, cutouts[0].end);
+    assert_eq!(cutouts[1].end, cutouts[0].start);
+    assert_eq!(cutouts[1].mode, 0);
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
 fn installed_library_books_have_no_architectural_cutouts() -> Result<(), Box<dyn std::error::Error>>
 {

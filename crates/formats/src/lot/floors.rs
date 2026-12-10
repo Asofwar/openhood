@@ -142,6 +142,37 @@ impl<'a> HeightGrid<'a> {
         }
         Some(lowest)
     }
+
+    /// Selects the ordinary lot's closest geometric level for room queries.
+    pub fn nearest_level(
+        &self,
+        [x, y, z]: [f32; 3],
+        lowest: i32,
+        terrain: Option<f64>,
+    ) -> Option<i32> {
+        if !y.is_finite() || terrain.is_some_and(|height| !height.is_finite()) {
+            return None;
+        }
+        let terrain_limit = terrain.map_or(-10_000.0, |height| {
+            (height + f64::from(HEIGHT_TOLERANCE)) as f32
+        });
+        let mut upper = f32::MAX;
+        for layer in (0..self.dimensions[2]).rev() {
+            let level = lowest.checked_add(i32::try_from(layer).ok()?)?;
+            let floor = self.height([x, z], layer)?;
+            if f64::from(y) >= floor && (level <= 0 || y > terrain_limit) {
+                let floor = if level == 0 {
+                    (floor as f32).max(terrain_limit)
+                } else {
+                    floor as f32
+                };
+                let midpoint = (floor + upper) * 0.5;
+                return level.checked_add(i32::from(y > midpoint));
+            }
+            upper = floor as f32;
+        }
+        Some(lowest)
+    }
 }
 
 /// Version-one terrain vertices of the lot, distinct from its floor elevations.

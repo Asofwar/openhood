@@ -132,6 +132,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustSlotNamesReturn(method, import);
+                        AdjustDoorRoomsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -192,6 +193,30 @@ namespace OpenHood.Compat
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
                 Cookie = string.Empty
+            };
+            result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustDoorRoomsReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.World"
+                || import.EntryPoint != "World_GetDoorRoomsImpl"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != 2
+                || method.Parameters[0].ParameterType.FullName != "System.UInt64"
+                || method.Parameters[1].ParameterType.FullName != "Sims3.SimIFace.eRoomDefinition"
+                || array == null || array.ElementType != VariantType.I4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
+                Cookie = "room-ids"
             };
             result.HasFieldMarshal = true;
         }
