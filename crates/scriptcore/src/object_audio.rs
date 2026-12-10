@@ -360,6 +360,83 @@ fn polyphony(tuning: &audio_tuning::Tuning, type_limit: u32) -> oh_audio::Polyph
     }
 }
 
+/// The ambient layers of a world, from the `ambiencemanager` record's list
+/// for the world (name without spaces) and the installed `suffixes`, such
+/// as `_pets` and `_seasons`. Names whose record is missing, deleted or not
+/// a layer are skipped, as the mixer creates no layer for them.
+// Wired into the world update by the host once world inputs exist.
+#[cfg_attr(native_stubs, allow(dead_code))]
+pub(crate) fn ambient_layers(
+    vfs: &Vfs,
+    world: Option<&str>,
+    suffixes: &[&str],
+) -> Result<Vec<oh_audio::ambience::Layer>> {
+    use oh_audio::ambience::{Layer, Placement, Switch, Target};
+    use oh_formats::audio_layers;
+    let Some(manager) = vfs.get(&audio_tuning::event_key("ambiencemanager")) else {
+        return Ok(Vec::new());
+    };
+    let names = audio_layers::layer_list_names(world, suffixes);
+    let Some(list) = audio_layers::layer_list(&vfs.read(&manager)?, &names)? else {
+        return Ok(Vec::new());
+    };
+    let mut layers = Vec::new();
+    for name in list {
+        let key = audio_tuning::event_key(&name);
+        // Expansion content keeps the audio group in the low 24 bits and
+        // adds its own high byte; the base record wins when both exist.
+        let Some(resource) = vfs.get(&key).or_else(|| {
+            vfs.iter_type(key.type_id).find(|r| {
+                r.tgi().instance == key.instance && r.tgi().group & 0x00FF_FFFF == key.group
+            })
+        }) else {
+            continue;
+        };
+        let bytes = match vfs.read(&resource) {
+            Ok(bytes) => bytes,
+            Err(error) if suppressed(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(layer) = audio_layers::parse_layer(&bytes)? else {
+            continue;
+        };
+        let switches = layer
+            .primitives
+            .iter()
+            .filter_map(|primitive| {
+                let target = match primitive.target {
+                    audio_layers::IS_ENABLED => Target::Enabled,
+                    audio_layers::POLYPHONY_TARGET => Target::Polyphony,
+                    _ => return None,
+                };
+                let curve = match &primitive.curve {
+                    Some(values) => Some(oh_audio::ResponseCurve::new(values)?),
+                    None => None,
+                };
+                Some(Switch {
+                    target,
+                    input: primitive.input.clone(),
+                    curve,
+                })
+            })
+            .collect();
+        layers.push(Layer {
+            placement: match layer.kind {
+                audio_layers::LayerKind::Global => Placement::Global,
+                audio_layers::LayerKind::Distributed { emitter, radius } => {
+                    Placement::Distributed { emitter, radius }
+                }
+            },
+            event: layer.sound,
+            delay: layer.delay,
+            polyphony: layer.polyphony,
+            stop_when_disabled: layer.stop_when_disabled,
+            switches,
+        });
+    }
+    Ok(layers)
+}
+
 /// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
 #[derive(Clone)]
 pub(crate) struct PreparedSwarmSound {
@@ -720,6 +797,132 @@ mod tests {
         assert_eq!(sounds.reserve(8, "next"), handle + 1);
         sounds.advance_frames(1);
         assert!(!sounds.stop_handle(handle));
+        Ok(())
+    }
+
+    fn strings(texts: &[&str]) -> Vec<u8> {
+        let mut value = (texts.len() as u32).to_be_bytes().to_vec();
+        value.extend(16u32.to_be_bytes());
+        for text in texts {
+            value.extend((text.len() as u32).to_be_bytes());
+            value.extend(text.as_bytes());
+        }
+        value
+    }
+
+    #[test]
+    fn ambient_layers_follow_the_world_list() -> Result<()> {
+        use oh_audio::ambience::{Placement, Target};
+        use oh_formats::audio_layers::name_hash;
+        let scratch = tempfile::tempdir()?;
+        let manager = tuning_record(&[
+            (
+                name_hash("layers"),
+                0x12,
+                0x009C,
+                &strings(&["layer_plain"]),
+            ),
+            (
+                name_hash("layers_IslaParadiso_seasons"),
+                0x12,
+                0x009C,
+                &strings(&["layer_rain", "layer_missing", "layer_plain"]),
+            ),
+        ]);
+        let mut sound = 1u32.to_be_bytes().to_vec();
+        sound.extend(16u32.to_be_bytes());
+        sound.extend(parent_value(0xC0FFEE));
+        let curve = {
+            let mut v = 4u32.to_be_bytes().to_vec();
+            v.extend(4u32.to_be_bytes());
+            for x in [0f32, 1., 1., 0.] {
+                v.extend(x.to_be_bytes());
+            }
+            v
+        };
+        let rain = tuning_record(&[
+            (
+                name_hash("type"),
+                0x0A,
+                0,
+                &name_hash("global").to_be_bytes(),
+            ),
+            (name_hash("sound"), 0x03E8, 0x001C, &sound),
+            (name_hash("delay"), 0x0D, 0, &1f32.to_be_bytes()),
+            (name_hash("polyphony"), 0x0D, 0, &1f32.to_be_bytes()),
+            (
+                name_hash("primitives"),
+                0x12,
+                0x009C,
+                &strings(&["isenabled:israin", "isenabled:undersea:underseacurve"]),
+            ),
+            (name_hash("underseacurve"), 0x0D, 0x009C, &curve),
+        ]);
+        let plain = tuning_record(&[(name_hash("gain"), 0x0D, 0, &1f32.to_be_bytes())]);
+        let mut package = PackageWriter::new();
+        package.add(audio_tuning::event_key("ambiencemanager"), &manager, false)?;
+        package.add(audio_tuning::event_key("layer_rain"), &rain, false)?;
+        package.add(audio_tuning::event_key("layer_plain"), &plain, false)?;
+        let file = scratch.path().join("ambience.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let layers = ambient_layers(&vfs, Some("Isla Paradiso"), &["_seasons"])?;
+        // The missing name and the record that is not a layer are skipped.
+        assert_eq!(layers.len(), 1);
+        let layer = &layers[0];
+        assert_eq!(layer.placement, Placement::Global);
+        assert_eq!(
+            (layer.event, layer.delay, layer.polyphony),
+            (0xC0FFEE, 1., 1)
+        );
+        assert_eq!(layer.switches.len(), 2);
+        assert!(layer.switches.iter().all(|s| s.target == Target::Enabled));
+        assert!(layer.switches[0].curve.is_none());
+        assert_eq!(
+            layer.switches[1].curve.as_ref().map(|c| c.evaluate(1.)),
+            Some(0.)
+        );
+        // Another world falls back to the plain list.
+        assert!(ambient_layers(&vfs, Some("Riverview"), &[])?.is_empty());
+        Ok(())
+    }
+
+    /// Every installed world list resolves; prints only counts.
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_ambient_layers_parse() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        for world in [
+            None,
+            Some("Bridgeport"),
+            Some("France"),
+            Some("China"),
+            Some("Egypt"),
+            Some("Isla Paradiso"),
+            Some("Oasis Landing"),
+        ] {
+            let layers = ambient_layers(&vfs, world, &["_pets", "_seasons"])?;
+            let distributed = layers
+                .iter()
+                .filter(|l| {
+                    matches!(
+                        l.placement,
+                        oh_audio::ambience::Placement::Distributed { .. }
+                    )
+                })
+                .count();
+            let switches: usize = layers.iter().map(|l| l.switches.len()).sum();
+            println!(
+                "{world:?}: {} layers, {distributed} distributed, {switches} switches",
+                layers.len()
+            );
+            assert!(!layers.is_empty());
+        }
         Ok(())
     }
 

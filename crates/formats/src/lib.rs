@@ -4,6 +4,8 @@
 
 /// Resident EA Layer 3 audio stored in SNR resources.
 pub mod audio_ealayer3;
+/// Ambient sound layers of a world and their per-world lists.
+pub mod audio_layers;
 /// Resident SNR audio of either codec.
 pub mod audio_snr;
 /// Resources selected by named object sound events.
