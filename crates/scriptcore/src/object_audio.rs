@@ -272,13 +272,11 @@ pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuni
             type_id: key.type_id,
             ..next
         };
-        // How the original treats a parent that no package supplies is not
-        // traced yet; such an event stays unsupported.
+        // A parent record that fails to load leaves the event without a
+        // parent: absent properties then keep their defaults.
         match catalog_record(vfs, parent)? {
             CatalogRecord::Present(_, parent) => tuning.inherit(parent),
-            CatalogRecord::Deleted | CatalogRecord::Missing => {
-                anyhow::bail!("missing parent audio tuning {:016X}", parent.instance)
-            }
+            CatalogRecord::Deleted | CatalogRecord::Missing => tuning.parent = None,
         }
     }
     Ok(Some(tuning))
@@ -988,6 +986,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_parent_that_no_package_supplies_ends_the_chain() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("orphan_test");
+        let mut parent = 1u32.to_be_bytes().to_vec();
+        parent.extend(16u32.to_be_bytes());
+        parent.extend(parent_value(0x5150));
+        let record = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.75f32.to_be_bytes()),
+            (0x5F63_17D5, 0x03E8, 0x001C, &parent),
+        ]);
+        let mut package = PackageWriter::new();
+        package.add(event, &record, false)?;
+        let file = scratch.path().join("orphan.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let tuning = inherited(&vfs, event)?.context("own properties remain")?;
+        assert_eq!(tuning.gain, Some(0.75));
+        assert_eq!(tuning.parent, None);
+        assert_eq!(tuning.max_distance, None);
+        Ok(())
+    }
+
     /// Every installed audio record in the audio group of any pack is
     /// looked up by instance; prints only counts.
     #[test]
@@ -1065,11 +1086,7 @@ mod tests {
         for (reason, (count, first)) in &broken {
             println!("broken chain: {count} x {reason} (first {first:016X})");
         }
-        // Parents absent from every package (154 events in 1.67.2) are the
-        // only accepted break.
-        assert!(broken
-            .keys()
-            .all(|reason| reason.starts_with("missing parent audio tuning")));
+        assert!(broken.is_empty());
         Ok(())
     }
 
