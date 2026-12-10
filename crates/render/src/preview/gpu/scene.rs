@@ -15,6 +15,8 @@ use crate::preview::TerrainFog;
 mod bloom;
 mod diffuse_probe;
 mod gamma;
+mod particles;
+pub use particles::{ParticlePass, ParticleSprite};
 mod probe;
 mod probe_mips;
 mod resources;
@@ -225,6 +227,7 @@ impl SceneRenderer {
                 probe_yaw,
                 probe,
                 terrain_shadow.map(TerrainShadow::Inline),
+                None,
             ),
             scene,
             light,
@@ -291,6 +294,38 @@ impl SceneRenderer {
                 probe_yaw,
                 probe,
                 terrain_shadow.map(TerrainShadow::Prepared),
+                None,
+            ),
+            scene,
+            light,
+        )
+    }
+
+    /// Submits live Swarm particles in the lot's color pass.
+    pub fn draw_with_particles(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, yaw, probe, shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<PreparedTerrainShadow<'_>>,
+        ),
+        scene: &SceneBatches<'_>,
+        (light, particles): (SceneLight, Option<&ParticlePass>),
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_scene(
+            gpu,
+            preview,
+            target,
+            (
+                camera,
+                yaw,
+                probe,
+                shadow.map(TerrainShadow::Prepared),
+                particles,
             ),
             scene,
             light,
@@ -302,11 +337,12 @@ impl SceneRenderer {
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
         target: &RenderTarget,
-        (camera, probe_yaw, probe, terrain_shadow): (
+        (camera, probe_yaw, probe, terrain_shadow, particles): (
             &CameraView,
             f32,
             Option<&SceneProbe>,
             Option<TerrainShadow<'_>>,
+            Option<&ParticlePass>,
         ),
         scene: &SceneBatches<'_>,
         light: SceneLight,
@@ -520,6 +556,9 @@ impl SceneRenderer {
                 for (batch, surface) in sea {
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
+            }
+            if let Some(particles) = particles {
+                particles.draw(&mut pass);
             }
         }
         if let Some(gamma) = gamma {

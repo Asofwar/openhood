@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use oh_assets::AssetServer;
 use oh_dbpf::{Package, Tgi};
 use oh_render::{
@@ -369,6 +369,7 @@ pub struct OpenLot {
     pub is_demo: bool,
     world_source: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
+    lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
@@ -1221,6 +1222,7 @@ fn prepare_open_lot(
     Ok(OpenLot {
         world_source,
         world_origin,
+        lot_extent: [width, depth],
         terrain_elevation,
         title,
         levels,
@@ -1962,6 +1964,30 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_with_particles(gpu, preview, renderer, target, camera, (options, None))
+    }
+
+    /// Maps a saved world-space effect into the active lot's rendering coordinates.
+    pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
+        let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);
+        let local = Quat::from_rotation_y(-self.probe_yaw) * relative;
+        let [width, depth] = self.lot_extent;
+        (local.is_finite()
+            && (!require_inside
+                || ((0. ..=width).contains(&local.x) && (0. ..=depth).contains(&local.z))))
+        .then_some(local.to_array())
+    }
+
+    /// Draws published particles with the active lot, ahead of scene postprocessing.
+    pub fn draw_with_particles(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
@@ -2258,7 +2284,7 @@ impl OpenLot {
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
-        let timing = renderer.draw_with_prepared_terrain_shadow(
+        let timing = renderer.draw_with_particles(
             gpu,
             preview,
             target,
@@ -2272,7 +2298,7 @@ impl OpenLot {
                 surfaces: &surfaces,
                 objects: Some(instances),
             },
-            options.light,
+            (options.light, particles),
         )?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
