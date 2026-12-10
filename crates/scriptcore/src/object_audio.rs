@@ -1002,6 +1002,7 @@ mod tests {
             .map(|r| r.tgi().instance)
             .collect();
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let mut broken = std::collections::BTreeMap::<String, (usize, u64)>::new();
         for &instance in &instances {
             let key = Tgi { instance, ..base };
             let exact_only = vfs.instance_matches(base.type_id, instance).len() == 1
@@ -1027,10 +1028,17 @@ mod tests {
                                         .is_some()
                                     })
                                 };
+                                let elsewhere = || {
+                                    samples.iter().all(|sample| {
+                                        !vfs.instance_matches(AUDIO_SNR, sample.instance).is_empty()
+                                    })
+                                };
                                 if at(resource.tgi().group) {
                                     "samples in record group"
                                 } else if at(base.group) {
                                     "samples only in base group"
+                                } else if elsewhere() {
+                                    "samples in another group"
                                 } else {
                                     "samples missing"
                                 }
@@ -1038,13 +1046,21 @@ mod tests {
                             _ => "no samples",
                         },
                         Ok(None) => "property set parent",
-                        Err(_) => "broken parent chain",
+                        Err(error) => {
+                            let reason = format!("{error:#}");
+                            let seen = broken.entry(reason).or_insert((0, instance));
+                            seen.0 += 1;
+                            "broken parent chain"
+                        }
                     }
                 }
             };
             *counts.entry(found).or_default() += 1;
         }
         println!("{} instances: {counts:?}", instances.len());
+        for (reason, (count, first)) in &broken {
+            println!("broken chain: {count} x {reason} (first {first:016X})");
+        }
         assert_eq!(counts.get("broken parent chain"), None);
         Ok(())
     }
