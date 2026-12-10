@@ -1255,6 +1255,13 @@ fn stage_native_world(
             .collect();
         handles.set_visual_bindings(bindings, animation_rigs)?;
     }
+    handles.set_footprints(
+        saved
+            .objects
+            .iter()
+            .filter_map(|object| Some((object.guid, object.footprint.clone()?)))
+            .collect(),
+    )?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",

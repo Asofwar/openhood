@@ -28,6 +28,7 @@ internal static class Tests
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
+        RedirectsTheFootprintEnableImport();
         ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
@@ -148,6 +149,49 @@ internal static class Tests
                     Check(destination == (typeName == "Route" ? typeof(RouteLockBridge).FullName
                         : "ScriptCore.RouteManager"), "lock array call must match the unsigned 64-bit SAFEARRAY ABI");
                 }
+            }
+        }
+    }
+
+    private static void RedirectsTheFootprintEnableImport()
+    {
+        using (var output = new MemoryStream())
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore", ModuleKind.Dll))
+        {
+            var module = fixture.MainModule;
+            var target = new ModuleReference("Sims3Common");
+            module.ModuleReferences.Add(target);
+            var type = new TypeDefinition("ScriptCore", "World", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(type);
+            var import = new MethodDefinition("World_ObjectEnableFootprint", MethodAttributes.Private
+                | MethodAttributes.Static | MethodAttributes.PInvokeImpl, module.TypeSystem.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, import.Name, target);
+            foreach (var parameterType in new[] { module.TypeSystem.UInt64, module.TypeSystem.UInt32,
+                module.TypeSystem.Boolean })
+                import.Parameters.Add(new ParameterDefinition(parameterType));
+            type.Methods.Add(import);
+            var wrapper = new MethodDefinition("ObjectEnableFootprint", MethodAttributes.Public
+                | MethodAttributes.Static, module.TypeSystem.Boolean);
+            type.Methods.Add(wrapper);
+            var il = wrapper.Body.GetILProcessor();
+            foreach (var parameter in import.Parameters)
+            {
+                var argument = new ParameterDefinition(parameter.ParameterType);
+                wrapper.Parameters.Add(argument);
+                il.Emit(OpCodes.Ldarg, argument);
+            }
+            il.Emit(OpCodes.Call, import);
+            il.Emit(OpCodes.Ret);
+            fixture.Write(output);
+            using (var image = new MemoryStream(AssemblyRewriter.Rewrite(output.ToArray())))
+            using (var rewritten = AssemblyDefinition.ReadAssembly(image))
+            {
+                var rewrittenWrapper = rewritten.MainModule.GetType("ScriptCore.World").Methods[1];
+                var call = rewrittenWrapper.Body.Instructions[rewrittenWrapper.Body.Instructions.Count - 2];
+                var destination = (MethodReference)call.Operand;
+                Check(destination.DeclaringType.FullName == typeof(FootprintBridge).FullName
+                    && destination.Name == "EnableFootprint", "footprint enable must raise the managed event");
             }
         }
     }

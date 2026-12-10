@@ -25,9 +25,20 @@ pub(crate) struct SavedWorldRouting {
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
+    /// Owners whose footprint flags differ from those their saved shapes were built from.
+    stale_shapes: HashSet<u64>,
 }
 
 impl SavedWorldRouting {
+    /// Records whether the owner's saved object shapes still describe its footprint.
+    pub(crate) fn set_shapes_current(&mut self, owner: u64, current: bool) {
+        if current {
+            self.stale_shapes.remove(&owner);
+        } else {
+            self.stale_shapes.insert(owner);
+        }
+    }
+
     pub(super) fn confirms_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
         self.shape_spaces
             .get(&lot)
@@ -171,6 +182,7 @@ impl SavedWorldRouting {
             lots,
             portals,
             shape_spaces,
+            stale_shapes: HashSet::new(),
         })
     }
 }

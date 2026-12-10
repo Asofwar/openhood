@@ -339,6 +339,7 @@ mod tests {
             portals: Default::default(),
             stairs: Default::default(),
             shape_spaces: Default::default(),
+            stale_shapes: Default::default(),
         }
     }
 

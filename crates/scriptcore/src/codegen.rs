@@ -749,6 +749,18 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32")],
                 "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::Opacity{target:_arg1,duration:_arg2}), \"World_ObjectSetOpacity\");",
             ),
+            ("ScriptCore.World", "World_ObjectEnableFootprint") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("i8")],
+                "crate::saved_native_reader::footprints::enable_import(_arg0, _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.World", "World_ObjectIsFootprintEnabled") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::footprints::is_enabled(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_ObjectResetFootprintState") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::footprints::reset(_arg0)",
+            ),
             ("ScriptCore.World", "World_ObjectGetHiddenFlags") => (
                 Scalar("u32"), &[Scalar("u64")],
                 "crate::saved_native_reader::dynamic_hidden(_arg0)",

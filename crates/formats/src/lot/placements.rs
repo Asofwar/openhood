@@ -13,6 +13,7 @@ const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
 const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
+const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
 const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
 const PHYSICS_COMPONENT: u32 = 0x1a8f_eb14;
 /// Component tag for an object's native SACS animation owner.
@@ -87,6 +88,28 @@ pub struct PlantInstance {
     pub instance_factor: f32,
 }
 
+/// Saved state of the version 3 Footprint component.
+///
+/// Each state list runs parallel to the polygon list of the referenced
+/// footprint resource and holds the current per-polygon flag word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementFootprint {
+    /// Component flags byte (bit 0 marks a footprint registered for routing).
+    pub flags: u8,
+    /// Lot key ordinal of the primary footprint resource.
+    pub primary_ref: u16,
+    /// Current flag words of the primary resource's polygons.
+    pub primary_states: Vec<u32>,
+    /// Lot key ordinal of the secondary footprint resource.
+    pub secondary_ref: u16,
+    /// Current flag words of the secondary resource's polygons.
+    pub secondary_states: Vec<u32>,
+    /// Trailing options byte.
+    pub options: u8,
+    /// Trailing scalar field.
+    pub value: f32,
+}
+
 /// The saved link between a native placement and the managed object graph.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlacementScript<'a> {
@@ -133,6 +156,8 @@ pub struct Placement<'a> {
     pub visual_state: Option<(u32, u32)>,
     /// Version-six script metadata if this placement has a verified managed link.
     pub script: Option<PlacementScript<'a>>,
+    /// Saved per-polygon state of the Footprint component, when present.
+    pub footprint: Option<PlacementFootprint>,
     /// Original record bytes, including its common prefix and all components.
     pub record_bytes: &'a [u8],
 }
@@ -164,6 +189,7 @@ impl<'a> Placements<'a> {
             let mut animation_controller_count = 0;
             let mut visual_state = None;
             let mut script = None;
+            let mut footprint = None;
             for hash in &prefix.components {
                 let version = self
                     .component_versions
@@ -203,6 +229,9 @@ impl<'a> Placements<'a> {
                             animation_ref = Some(key);
                             animation_controller_count = count;
                         })
+                    }
+                    (FOOTPRINT_COMPONENT, 3) => {
+                        read_footprint(&mut reader).map(|value| footprint = Some(value))
                     }
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
                     (PHYSICS_COMPONENT, 0) => {
@@ -256,6 +285,7 @@ impl<'a> Placements<'a> {
                 animation_controller_count,
                 visual_state,
                 script,
+                footprint,
                 record_bytes: &records[..records.len() - reader.remaining().len()],
             });
             records = reader.remaining();
@@ -457,6 +487,32 @@ fn read_script<'a>(reader: &mut Reader<'a>) -> Result<Option<PlacementScript<'a>
     }))
 }
 
+fn read_footprint(reader: &mut Reader<'_>) -> Result<PlacementFootprint, Error> {
+    let states = |reader: &mut Reader<'_>| -> Result<Vec<u32>, Error> {
+        let mut rows = table(reader, 4, "lot object footprint list")?;
+        let mut values = Vec::with_capacity(rows.remaining().len() / 4);
+        while !rows.remaining().is_empty() {
+            values.push(rows.word()?);
+        }
+        Ok(values)
+    };
+    let [flags] = reader.array()?;
+    let primary_ref = u16::from_le_bytes(reader.array()?);
+    let primary_states = states(reader)?;
+    let secondary_ref = u16::from_le_bytes(reader.array()?);
+    let secondary_states = states(reader)?;
+    let [options] = reader.array()?;
+    Ok(PlacementFootprint {
+        flags,
+        primary_ref,
+        primary_states,
+        secondary_ref,
+        secondary_states,
+        options,
+        value: f32::from_le_bytes(reader.array()?),
+    })
+}
+
 fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocation, Error> {
     let location = PlacementLocation {
         flags: u32::from_le_bytes(reader.array()?),
@@ -481,13 +537,6 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             };
             rows.checked_mul((usize::from(columns) + 1) * 4)
                 .ok_or(Error::Invalid("lot object SACS array size"))?
-        }
-        (0xc807_312a, 3) => {
-            reader.skip(3)?;
-            table(reader, 4, "lot object footprint list")?;
-            reader.skip(2)?;
-            table(reader, 4, "lot object footprint list")?;
-            5
         }
         (0x3fc4_0859, 2) => 0,
         (0x80d9_1e9e, 3) => {
@@ -618,6 +667,47 @@ mod tests {
             })
             .unwrap();
         assert_eq!(dimmers, [(42, Some(21), Some(1.5)), (43, None, None)]);
+    }
+
+    #[test]
+    fn reads_both_footprint_state_lists_without_consuming_the_next_record() {
+        let mut first = record(42, &[FOOTPRINT_COMPONENT]);
+        first.push(1);
+        first.extend(7u16.to_le_bytes());
+        first.extend(2u32.to_le_bytes());
+        first.extend([0x6u32, 0x2].iter().flat_map(|word| word.to_le_bytes()));
+        first.extend(9u16.to_le_bytes());
+        first.extend(1u32.to_le_bytes());
+        first.extend(0x4u32.to_le_bytes());
+        first.push(3);
+        first.extend(0.5f32.to_le_bytes());
+        let second = record(43, &[]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(&records, 2, &[(FOOTPRINT_COMPONENT, 3)]);
+        let placements = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut found = Vec::new();
+        placements
+            .read_records(&keys, |row| found.push(row))
+            .unwrap();
+        assert_eq!(
+            found[0].footprint,
+            Some(PlacementFootprint {
+                flags: 1,
+                primary_ref: 7,
+                primary_states: vec![0x6, 0x2],
+                secondary_ref: 9,
+                secondary_states: vec![0x4],
+                options: 3,
+                value: 0.5,
+            })
+        );
+        assert_eq!(found[0].record_bytes, first);
+        assert_eq!(found[1].prefix.id, 43);
+        assert!(found[1].footprint.is_none());
     }
 
     #[test]

@@ -51,6 +51,8 @@ mod boot_events;
 #[allow(unsafe_code)]
 mod catalog_products;
 #[cfg(any(native_stubs, test))]
+mod footprints;
+#[cfg(any(native_stubs, test))]
 mod name_guid_lookup;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

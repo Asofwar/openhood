@@ -67,6 +67,9 @@ pub(crate) struct SavedWorldObject {
     #[cfg(native_stubs)]
     pub(crate) animation_has_controllers: bool,
     pub(crate) visual_state: Option<(u32, u32)>,
+    /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
+    #[cfg(native_stubs)]
+    pub(crate) footprint: Option<crate::footprints::SavedFootprint>,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -354,6 +357,14 @@ fn join_placement(
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())
             .filter(|k| k.type_id != 0),
         visual_state: placement.visual_state,
+        #[cfg(native_stubs)]
+        footprint: placement.footprint.and_then(|footprint| {
+            let key = |ordinal| resolve_key(keys, ordinal).ok();
+            Some(crate::footprints::SavedFootprint {
+                resources: [key(footprint.primary_ref)?, key(footprint.secondary_ref)?],
+                states: [footprint.primary_states, footprint.secondary_states],
+            })
+        }),
         script,
     })
 }

@@ -131,6 +131,8 @@ struct Reader {
     visual_bindings: HashMap<u64, VisualBinding>,
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
+    #[cfg(native_stubs)]
+    footprints: HashMap<u64, footprints::ObjectFootprint>,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -162,6 +164,8 @@ struct Reader {
 
 #[cfg(native_stubs)]
 pub(crate) mod camera;
+#[cfg(native_stubs)]
+pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 
@@ -292,6 +296,8 @@ impl SavedNativeReader {
             visual_bindings: HashMap::new(),
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
+            #[cfg(native_stubs)]
+            footprints: HashMap::new(),
             world,
             #[cfg(native_stubs)]
             routing,

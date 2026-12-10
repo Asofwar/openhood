@@ -14,6 +14,8 @@ pub mod character_materials;
 pub mod clip;
 /// ECMA-335 metadata from managed PE images.
 pub mod clr;
+/// Object footprint areas and slot areas.
+pub mod footprint;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
