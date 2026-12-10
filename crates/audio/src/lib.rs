@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Ambient sound layers of a world.
+pub mod ambience;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod device;
 mod mixer;

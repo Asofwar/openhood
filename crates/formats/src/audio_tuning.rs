@@ -42,6 +42,7 @@ pub const POLYPHONY_BLOCK: u32 = 0xEE83_47B0;
 pub const POLYPHONY_STEAL: u32 = 0x556F_EA66;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
+const ASCII: u16 = 0x0012;
 const UTF16: u16 = 0x0013;
 const REFERENCE: u16 = 0x03E8;
 
@@ -336,15 +337,15 @@ pub fn has_modifier(bytes: &[u8], name: &str) -> Result<bool, Error> {
     Ok(found)
 }
 
-struct Property<'a> {
-    key: u32,
-    kind: u16,
-    flags: u16,
-    length: usize,
-    bytes: &'a [u8],
+pub(crate) struct Property<'a> {
+    pub(crate) key: u32,
+    pub(crate) kind: u16,
+    pub(crate) flags: u16,
+    pub(crate) length: usize,
+    pub(crate) bytes: &'a [u8],
 }
 
-fn properties<'a>(
+pub(crate) fn properties<'a>(
     bytes: &'a [u8],
     mut visit: impl FnMut(Property<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -358,7 +359,7 @@ fn properties<'a>(
         let item_size = match (kind, flags) {
             (1, 0) => 1,
             (0x0009, 0) | (UNSIGNED | FLOAT, 0 | 0x009C) => 4,
-            (UTF16, 0x009C) | (REFERENCE, 0x001C | 0x009C) => 16,
+            (ASCII | UTF16, 0x001D | 0x009C) | (REFERENCE, 0x001C | 0x009C) => 16,
             _ => return Err(layout()),
         };
         let length = if flags == 0 {
@@ -370,11 +371,12 @@ fn properties<'a>(
             }
             count
         };
-        let bytes = if kind == UTF16 {
+        let bytes = if matches!(kind, ASCII | UTF16) {
+            let unit = if kind == UTF16 { 2 } else { 1 };
             let start = reader.0;
             for _ in 0..length {
                 let units = u32::from_be_bytes(reader.array()?) as usize;
-                reader.take(units.checked_mul(2).ok_or_else(layout)?)?;
+                reader.take(units.checked_mul(unit).ok_or_else(layout)?)?;
             }
             &start[..start.len() - reader.0.len()]
         } else {
@@ -394,16 +396,16 @@ fn properties<'a>(
     Ok(())
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
         let (value, tail) = self.0.split_at_checked(length).ok_or(Error::Truncated)?;
         self.0 = tail;
         Ok(value)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         self.take(N)?.try_into().map_err(|_| Error::Truncated)
     }
 }
