@@ -2,9 +2,13 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Resident EA Layer 3 audio stored in SNR resources.
+pub mod audio_ealayer3;
+/// Resident SNR audio of either codec.
+pub mod audio_snr;
 /// Resources selected by named object sound events.
 pub mod audio_tuning;
-/// Inline mono EA XAS audio stored in SNR resources.
+/// Inline EA XAS audio stored in SNR resources.
 pub mod audio_xas;
 /// Character part catalog metadata and resource references.
 pub mod casp;
@@ -18,6 +22,8 @@ pub mod clr;
 pub mod footprint;
 /// Character geometry, skinning attributes and local material bindings.
 pub mod geom;
+/// MPEG-1 Layer III granule decoding for EA Layer 3.
+mod layer3;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
 pub mod lot;
 /// Lot placement and boundary portal decoding.

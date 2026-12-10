@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
-use oh_formats::{audio_tuning, audio_xas, types::AUDIO_SNR};
+use oh_formats::{audio_snr, audio_tuning, types::AUDIO_SNR};
 use oh_vfs::{ResourceRef, Vfs};
 use std::sync::{Arc, Mutex};
 
@@ -303,7 +303,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             return Ok(Source::Unsupported);
         }
         let resource = vfs.get(&key).context("missing resident object sound")?;
-        let audio = audio_xas::decode(&vfs.read(&resource)?)?;
+        let audio = audio_snr::decode(&vfs.read(&resource)?)?;
         if audio.loop_start.is_none() {
             return Ok(Source::Unsupported);
         }
