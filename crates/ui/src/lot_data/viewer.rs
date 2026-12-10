@@ -653,7 +653,12 @@ fn prepare_open_lot(
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
-        let opening_issues = installed::openings::apply(&mut lot, &vfs);
+        let opening_issues = installed::openings::apply(
+            &mut lot,
+            &vfs,
+            parts.lowest_level,
+            &object_appearance.wall_locations,
+        );
         if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }

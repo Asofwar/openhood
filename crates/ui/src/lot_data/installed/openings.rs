@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 use glam::{Mat2, Vec2};
 use oh_dbpf::Tgi;
+use oh_formats::lot::PlacementLocation;
 use oh_formats::objd::{self, WallCutout};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
@@ -14,7 +15,12 @@ const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
 const ALPHA_CUTOFF: u8 = 77;
 
-pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> Vec<String> {
+pub(in crate::lot_data) fn apply(
+    lot: &mut LotSpec,
+    vfs: &Vfs,
+    lowest_level: i32,
+    locations: &BTreeMap<u32, PlacementLocation>,
+) -> Vec<String> {
     let mut definitions = BTreeMap::new();
     let mut masks = BTreeMap::new();
     let mut issues = Vec::new();
@@ -39,7 +45,10 @@ pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> Vec<String> {
             }) {
                 continue;
             }
-            let Some((level, a, b)) = cut_line(object, cut) else {
+            let line = locations
+                .get(&object.id)
+                .and_then(|location| cut_line(object, *location, lowest_level, cut));
+            let Some((level, a, b)) = line else {
                 issues.push(format!(
                     "Object {}: unsupported wall mask placement {texture}",
                     object.id
@@ -81,14 +90,19 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Vec<WallCutout>> {
     Ok(objd::parse(&vfs.read(&entry)?)?.wall_cutouts)
 }
 
-fn cut_line(object: &ObjectSpec, cut: &WallCutout) -> Option<(u32, Vec2, Vec2)> {
-    if object.position[1].abs() > GRID_EPSILON {
-        return None;
-    }
-    let level = object.level.checked_add_signed(cut.level_offset)?;
+fn cut_line(
+    object: &ObjectSpec,
+    location: PlacementLocation,
+    lowest_level: i32,
+    cut: &WallCutout,
+) -> Option<(u32, Vec2, Vec2)> {
+    let level = location
+        .level
+        .checked_add(cut.level_offset)?
+        .checked_sub(lowest_level)?;
+    let level = u32::try_from(level).ok()?;
     let [ax, az, bx, bz] = cut.bounds;
-    let [x, _, z] = object.position;
-    let origin = Vec2::new(x, z);
+    let origin = Vec2::new(location.x, location.z);
     let rotation = Mat2::from_angle(-object.yaw);
     let map = |x, z| {
         (origin + rotation * Vec2::new(x, z) * object.scale).map(|value| {
@@ -191,4 +205,206 @@ fn read_mask(vfs: &Vfs, key: Tgi) -> Result<Vec<Opening>> {
             ],
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_render::preview::{
+        wgpu, CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+        SceneRenderer, StaticBatch,
+    };
+
+    #[test]
+    fn cutout_floor_is_relative_to_the_saved_lot_range() {
+        let mut object = crate::lot_data::demo::courtyard().objects.remove(0);
+        object.position = [40., 6.75, 30.];
+        object.yaw = 0.;
+        object.scale = 1.;
+        let location = PlacementLocation {
+            flags: 130,
+            x: 4.5,
+            z: 3.5,
+            level: 1,
+        };
+        let cut = WallCutout {
+            bounds: [-0.5, 0.5, 0.5, 0.5],
+            level_offset: -1,
+            mask: None,
+        };
+        assert_eq!(
+            cut_line(&object, location, -1, &cut),
+            Some((1, Vec2::new(4., 4.), Vec2::new(5., 4.)))
+        );
+        assert!(cut_line(&object, location, 1, &cut).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires installed game and the Aurora Skies NHD"]
+    fn aurora_wall_masks_follow_the_saved_location() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set saved NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set game directory")?;
+        let user = std::env::var_os("OPENHOOD_USER_DIR");
+        let world = std::path::PathBuf::from(world);
+        let lot_key: Tgi = "D063545B:00000000:AE66005049690AF0".parse()?;
+        let mut installed = super::super::read_lot(&world, lot_key)?;
+        let install = oh_vfs::GameInstall::discover_with_user_content(
+            std::path::Path::new(&game),
+            user.as_deref().map(std::path::Path::new),
+        )?;
+        let mut sources = install.sources().to_vec();
+        sources.push(oh_vfs::Source::new(world, 0));
+        let vfs = Vfs::new(sources)?;
+        let issues = apply(
+            &mut installed.spec,
+            &vfs,
+            installed.catalog.lowest_level,
+            &installed.catalog.object_appearance.wall_locations,
+        );
+        let opened = installed
+            .spec
+            .walls
+            .iter()
+            .filter(|wall| !wall.openings.is_empty())
+            .count();
+        assert!(
+            issues.is_empty(),
+            "{} errors: {:?}",
+            issues.len(),
+            &issues[..issues.len().min(8)]
+        );
+        assert_eq!(opened, 287);
+        let wall_id = 2771;
+        installed.spec.walls.retain(|wall| wall.id == wall_id);
+        installed.spec.objects.clear();
+        installed.spec.floors.clear();
+        installed.spec.roofs.clear();
+        let wall = installed
+            .spec
+            .walls
+            .first()
+            .context("missing mask witness wall")?;
+        let opening = wall
+            .openings
+            .iter()
+            .max_by(|a, b| {
+                let area = |run: &Opening| {
+                    (run.along[1] - run.along[0]) * (run.vertical[1] - run.vertical[0])
+                };
+                area(a).total_cmp(&area(b))
+            })
+            .context("no transparent area in the witness wall")?;
+        let along = (opening.along[0] + opening.along[1]) * 0.5;
+        let up = (opening.vertical[0] + opening.vertical[1]) * 0.5 / wall.height;
+        let heights = installed.catalog.wall_heights[&wall_id];
+        let [start_y, end_y] =
+            std::array::from_fn(|i| heights.bottom[i] + (heights.top[i] - heights.bottom[i]) * up);
+        let grid = |point: [u32; 2]| Vec2::new(point[0] as f32, point[1] as f32);
+        let start = grid(wall.from);
+        let end = grid(wall.to);
+        let center = start.lerp(end, along);
+        let normal = (end - start).perp().normalize();
+        let y = start_y + (end_y - start_y) * along;
+        let eye = center + normal * 2.;
+        let camera =
+            CameraView::look_at([eye.x, y, eye.y], [center.x, y, center.y], 1., [0.1, 20.])?;
+        let prepare = |spec: &LotSpec| -> Result<_> {
+            crate::lot_data::structures::prepare_structures_with_details(
+                spec,
+                &crate::lot_data::structures::RoofDetails::default(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &installed.catalog.wall_heights,
+            )?
+            .context("witness wall has no drawable geometry")
+        };
+        let open = prepare(&installed.spec)?;
+        installed.spec.walls[0].openings.clear();
+        let closed = prepare(&installed.spec)?;
+
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let target = RenderTarget::new(&device, [33, 33]);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let light = SceneLight {
+            shadows: false,
+            ..Default::default()
+        };
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &camera,
+            &SceneBatches::default(),
+            light,
+        )?;
+        let empty_pixel = center_pixel(&device, &queue, target.color.texture())?;
+        let draw = |geometry: &crate::lot_data::structures::Structures| {
+            let (mesh, errors) = geometry.upload(&device, &queue, &preview, |_| {
+                anyhow::bail!("the witness uses the wall's untextured material");
+            })?;
+            assert!(errors.is_empty());
+            let surfaces = [StaticBatch {
+                mesh: &mesh,
+                parts: None,
+            }];
+            let scene = SceneBatches {
+                surfaces: &surfaces,
+                objects: None,
+            };
+            renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+            center_pixel(&device, &queue, target.color.texture())
+        };
+        assert_eq!(draw(&open)?, empty_pixel);
+        assert_ne!(draw(&closed)?, empty_pixel);
+        assert!(pollster::block_on(validation.pop()).is_none());
+        eprintln!("{opened} authored openings and a verified GPU opening on wall {wall_id}");
+        Ok(())
+    }
+
+    fn center_pixel(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> Result<[u8; 4]> {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Wall mask verification"),
+            size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut source = texture.as_image_copy();
+        source.origin.x = texture.width() / 2;
+        source.origin.y = texture.height() / 2;
+        encoder.copy_texture_to_buffer(
+            source,
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: Default::default(),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        receiver.recv()??;
+        let mapped = buffer.slice(..).get_mapped_range()?;
+        Ok(mapped[..4].try_into()?)
+    }
 }

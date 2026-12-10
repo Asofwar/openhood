@@ -97,6 +97,7 @@ pub struct InstalledLot {
 }
 
 pub(super) struct CatalogParts {
+    pub lowest_level: i32,
     pub instance: u64,
     pub heading: f32,
     pub origin: [f32; 3],
@@ -303,6 +304,7 @@ pub(super) fn read_lot_with_ground_context(
         spec,
         issues,
         catalog: CatalogParts {
+            lowest_level: descriptor.level_range[0],
             instance: key.instance,
             heading: descriptor.heading,
             origin: descriptor.origin,
@@ -661,6 +663,7 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
     pub native_ids: BTreeMap<u32, u64>,
+    pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
     placements: usize,
     textures: BTreeSet<Tgi>,
     fabrics: BTreeSet<Tgi>,
@@ -766,6 +769,9 @@ fn read_objects(
             .copied()
             .filter(|key| key.type_id == types::RSLT);
         recipes.native_ids.insert(index, placement.prefix.id);
+        if let Some(location) = placement.location {
+            recipes.wall_locations.insert(index, location);
+        }
         let owner = attachments::Owner {
             native_id: placement.prefix.id,
             id: index,
