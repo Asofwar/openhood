@@ -286,6 +286,16 @@ impl NativeWorldPose {
         compose(&world, &local)
     }
 
+    /// World-space local X axis, the native transform's right row.
+    pub fn x_axis(&self) -> [f32; 3] {
+        self.x_axis
+    }
+
+    /// World-space local Z axis, the native transform's forward row.
+    pub fn z_axis(&self) -> [f32; 3] {
+        self.z_axis
+    }
+
     /// Maps a point from the object's local coordinates to world coordinates.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|axis| {

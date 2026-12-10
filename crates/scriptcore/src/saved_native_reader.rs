@@ -2617,6 +2617,82 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     }
 }
 
+/// World pose of a saved or created object for the transform queries.
+///
+/// `Ok(None)` is an absent object or one without Transform, for which the
+/// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
+#[cfg(native_stubs)]
+fn queried_pose(guid: u64) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    let Ok(readers) = READERS.lock() else {
+        return Ok(None);
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return Ok(None);
+    };
+    let world = &reader.world;
+    let has_transform = match reader.dynamic.get(&guid) {
+        Some(dynamic) => dynamic.has_transform,
+        None => match world
+            .handle_for_guid(guid)
+            .and_then(|handle| world.get(handle))
+        {
+            Some(object) => object.transform.is_some(),
+            None => return Ok(None),
+        },
+    };
+    if !has_transform {
+        return Ok(None);
+    }
+    world.world_pose(guid).map(Some).ok_or(())
+}
+
+/// Returns the world forward axis; `(0, 0, 1)` without an object or Transform.
+#[cfg(native_stubs)]
+pub(crate) fn object_forward(guid: u64) -> [f32; 3] {
+    match queried_pose(guid) {
+        Ok(pose) => pose.map_or([0.0, 0.0, 1.0], |pose| pose.z_axis()),
+        Err(()) => {
+            record_unimplemented("Objects_GetForward");
+            [0.0, 0.0, 1.0]
+        }
+    }
+}
+
+/// Returns the world matrix rows right, up, forward and position, or identity.
+#[cfg(native_stubs)]
+pub(crate) fn object_transform(guid: u64) -> [u8; 64] {
+    let rows = match queried_pose(guid) {
+        Ok(pose) => pose.map(transform_rows),
+        Err(()) => {
+            record_unimplemented("Objects_GetTransform");
+            None
+        }
+    }
+    .unwrap_or([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let mut bytes = [0; 64];
+    for (value, bytes) in rows.into_iter().flatten().zip(bytes.chunks_exact_mut(4)) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Native row-vector layout: axes with `w = 0`, then the position with `w = 1`.
+#[cfg(any(native_stubs, test))]
+fn transform_rows(pose: oh_world::native_objects::NativeWorldPose) -> [[f32; 4]; 4] {
+    let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
+    [
+        row(pose.x_axis(), 0.0),
+        row(pose.up, 0.0),
+        row(pose.z_axis(), 0.0),
+        row(pose.position, 1.0),
+    ]
+}
+
 pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = with_object(guid, |object| object.catalog).flatten() {
@@ -2881,9 +2957,53 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use oh_dbpf::Tgi;
     use oh_world::native_objects::NativeSpatialComponents;
+
+    #[test]
+    fn transform_rows_follow_the_native_row_layout() -> Result<()> {
+        use anyhow::Context as _;
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeTransform};
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        // A quarter turn about Y maps local +Z to world +X.
+        let world = NativeObjects::from_saved([NativeObjectState {
+            guid: 11,
+            group: 99,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: Some(oh_world::native_objects::NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            location: None,
+            transform: Some(NativeTransform {
+                position: [1.0, 2.0, 3.0],
+                rotation: [0.0, half, 0.0, half],
+                parent: None,
+            }),
+        }])?;
+        let rows = transform_rows(world.world_pose(11).context("pose")?);
+        let expected = [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        for (row, expected) in rows.iter().zip(expected) {
+            for (value, expected) in row.iter().zip(expected) {
+                assert!((value - expected).abs() < 1e-5, "{rows:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn box_query_uses_only_the_shape_center_and_includes_the_boundary() {

@@ -339,6 +339,16 @@ fn native_forwarder(
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPostReachingValidSpatialConfiguration\");",
             ),
+            ("ScriptCore.Objects", "Objects_GetForward") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_forward(_arg0)))",
+            ),
+            ("ScriptCore.Objects", "Objects_GetTransform") => (
+                AbiKind::Aggregate(64),
+                &[Scalar("u64")],
+                "NativeAggregate64(crate::saved_native_reader::object_transform(_arg0))",
+            ),
             ("ScriptCore.Objects", "Objects_SetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",

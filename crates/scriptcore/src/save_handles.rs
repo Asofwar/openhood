@@ -886,8 +886,10 @@ fn saved_placed_locations(
                 .filter(|position| position[1].is_finite())?;
             let saved_local = [location.x, location.z];
             let ordinary = root.group != global_group;
+            // An attached object may belong to another group, such as a
+            // household boat docked at a lot. TS3W still takes the root's Location.
             let local = if ordinary {
-                if object.group != root.group {
+                if object.guid == root.guid && object.group != root.group {
                     return None;
                 }
                 // Bit 2 is a separate persisted boolean; the Location loader ignores it.
@@ -1970,12 +1972,30 @@ mod tests {
             z: 0.75,
             level: 0,
         });
+        // A household boat docked on the lot keeps its own group and takes
+        // the lot from its root; an unattached object of another group does not.
+        let mut docked = attached.clone();
+        docked.guid = 9;
+        docked.group = 777;
+        docked
+            .transform
+            .as_mut()
+            .unwrap()
+            .parent
+            .as_mut()
+            .unwrap()
+            .guid = 5;
+        let mut foreign = ordinary.clone();
+        foreign.guid = 10;
+        foreign.group = 777;
         let world = NativeObjects::from_saved(states.into_iter().chain([
             attached,
             ordinary,
             mismatched,
             unconfirmed,
             flagged,
+            docked,
+            foreign,
         ]))?;
         let locations = saved_placed_locations(
             &package,
@@ -1986,8 +2006,8 @@ mod tests {
                 [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
             },
         );
-        assert_eq!(locations.len(), 5);
-        for guid in [1, 2, 4, 5, 8] {
+        assert_eq!(locations.len(), 6);
+        for guid in [1, 2, 4, 5, 8, 9] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
