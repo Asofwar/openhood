@@ -272,10 +272,15 @@ pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuni
             type_id: key.type_id,
             ..next
         };
-        let CatalogRecord::Present(_, parent) = catalog_record(vfs, parent)? else {
-            anyhow::bail!("missing parent audio tuning");
-        };
-        tuning.inherit(parent);
+        match catalog_record(vfs, parent)? {
+            CatalogRecord::Present(_, parent) => tuning.inherit(parent),
+            CatalogRecord::Deleted => {
+                anyhow::bail!("deleted parent audio tuning {:016X}", parent.instance)
+            }
+            CatalogRecord::Missing => {
+                anyhow::bail!("missing parent audio tuning {:016X}", parent.instance)
+            }
+        }
     }
     Ok(Some(tuning))
 }
