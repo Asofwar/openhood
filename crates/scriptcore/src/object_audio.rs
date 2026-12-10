@@ -122,6 +122,10 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
     if current < required {
         return Ok(Source::QualityRejected);
     }
+    resident_source(vfs, descriptor.tgi(), &tuning)
+}
+
+fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
     let Some([sample]) = tuning.samples.as_deref() else {
         return Ok(Source::Unsupported);
     };
@@ -134,7 +138,7 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
     // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
     let key = Tgi {
         type_id: AUDIO_SNR,
-        group: descriptor.tgi().group,
+        group: descriptor.group,
         instance: sample.instance,
     };
     if vfs
@@ -154,6 +158,161 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
     let clip = ResidentMono::new(audio.samples.into(), audio.sample_rate, audio.loop_start)
         .context("invalid resident PCM")?;
     Ok(Source::Resident { clip, gain })
+}
+
+/// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
+#[derive(Clone)]
+pub(crate) struct PreparedSwarmSound {
+    voice: Option<(ResidentMono, f32)>,
+    interval: f32,
+    attack_frames: u64,
+    release_frames: u64,
+}
+
+impl std::fmt::Debug for PreparedSwarmSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSwarmSound")
+            .field("gain", &self.voice.as_ref().map(|(_, gain)| gain))
+            .finish()
+    }
+}
+
+impl PreparedSwarmSound {
+    pub(crate) fn start(
+        &self,
+        mixer: &mut oh_audio::ObjectSounds,
+        position: [f32; 3],
+    ) -> Option<SwarmSoundInstance> {
+        if !position.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let handle = match &self.voice {
+            Some((clip, gain)) => Some(mixer.play_effect(
+                clip.clone(),
+                *gain,
+                self.attack_frames,
+                audio_position(position),
+            )?),
+            None => None,
+        };
+        Some(SwarmSoundInstance {
+            handle,
+            interval: self.interval,
+            release_frames: self.release_frames,
+            elapsed: 0.,
+            next_update: 0.,
+            position,
+        })
+    }
+}
+
+fn audio_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-x, z, y]
+}
+
+/// One occurrence of a sound component in an effect graph.
+#[derive(Debug)]
+pub(crate) struct SwarmSoundInstance {
+    handle: Option<u32>,
+    release_frames: u64,
+    interval: f32,
+    elapsed: f32,
+    next_update: f32,
+    position: [f32; 3],
+}
+
+impl SwarmSoundInstance {
+    pub(crate) fn update(
+        &mut self,
+        mixer: &mut oh_audio::ObjectSounds,
+        dt: f32,
+        position: [f32; 3],
+    ) {
+        self.elapsed += dt;
+        if self.interval <= 0. || self.elapsed <= self.next_update {
+            return;
+        }
+        self.next_update = self.elapsed + self.interval;
+        // TS3W 0x912228 compares each coordinate to 2^-16.
+        if position
+            .into_iter()
+            .zip(self.position)
+            .any(|(new, old)| (new - old).abs() > 1. / 65536.)
+        {
+            if let Some(handle) = self.handle {
+                mixer.move_effect(handle, audio_position(position));
+            }
+            self.position = position;
+        }
+    }
+
+    pub(crate) fn stop(self, mixer: &mut oh_audio::ObjectSounds, hard: bool) {
+        if let Some(handle) = self.handle {
+            mixer.stop_effect(handle, if hard { 0 } else { self.release_frames });
+        }
+    }
+}
+
+pub(crate) fn prepare_swarm_sound(
+    vfs: &Vfs,
+    event: u64,
+    flags: u32,
+    location_update_delta: f32,
+) -> Result<PreparedSwarmSound> {
+    anyhow::ensure!(
+        location_update_delta.is_finite(),
+        "invalid Swarm location update interval"
+    );
+    anyhow::ensure!(flags == 2, "unsupported Swarm sound flags {flags:#x}");
+    let key = Tgi {
+        instance: event,
+        ..audio_tuning::event_key("")
+    };
+    let resource = vfs.get(&key).context("missing Swarm sound AUDT")?;
+    let tuning = audio_tuning::parse(&vfs.read(&resource)?)?;
+    let mut parent = tuning.parent;
+    let mut required = tuning.minimum_quality;
+    let mut visited = std::collections::HashSet::from([key]);
+    while required.is_none() {
+        let Some(mut next) = parent else { break };
+        // In the audio catalog the default parent key refers to another AUDT.
+        anyhow::ensure!(
+            next.type_id == 0x02B9_F662 && vfs.get(&next).is_none(),
+            "unsupported Swarm property set {next:?}"
+        );
+        next.type_id = key.type_id;
+        anyhow::ensure!(visited.insert(next), "cyclic Swarm sound tuning");
+        let resource = vfs.get(&next).context("missing parent audio tuning")?;
+        let inherited = audio_tuning::parse(&vfs.read(&resource)?)?;
+        required = inherited.minimum_quality;
+        parent = inherited.parent;
+    }
+    // The native comparison (0x8B9EA5) only runs after a successful lookup.
+    if let Some(required) = required {
+        if mixer_quality().context("unknown profile audio quality")? < required {
+            return Ok(PreparedSwarmSound {
+                voice: None,
+                interval: location_update_delta,
+                attack_frames: 0,
+                release_frames: 0,
+            });
+        }
+    }
+    let frames = |seconds: Option<f32>| -> Result<u64> {
+        let seconds = seconds
+            .filter(|s| *s >= 0.)
+            .context("unsupported Swarm sound envelope")?;
+        Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
+    };
+    let Source::Resident { clip, gain } = resident_source(vfs, key, &tuning)? else {
+        anyhow::bail!("unsupported Swarm resident sound {event:016X}");
+    };
+    Ok(PreparedSwarmSound {
+        voice: Some((clip, gain)),
+        interval: location_update_delta,
+        attack_frames: frames(tuning.attack)?,
+        release_frames: frames(tuning.release)?,
+    })
 }
 
 #[cfg(test)]
@@ -202,6 +361,75 @@ mod tests {
                 assert!(matches!(high?, Source::Unsupported));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed EP10 waterfall audio"]
+    fn installed_swarm_sound_instances_mix_and_stop_independently() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = Vfs::new(game.sources().to_vec())?;
+        let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 2, 0.25)?;
+        assert_eq!(sound.voice.as_ref().unwrap().1, 0.3);
+        let mut mixer = ObjectSounds::default();
+        let mut reference = ObjectSounds::default();
+        let mut first = sound.start(&mut mixer, [0.; 3]).unwrap();
+        let second = sound.start(&mut mixer, [0.; 3]).unwrap();
+        assert_ne!(first.handle, second.handle);
+        assert_eq!(mixer.reserve(99, "ordinary"), 1);
+        first.update(&mut mixer, 0.125, [1., 2., 3.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-1., 3., 2.])
+        );
+        first.update(&mut mixer, 0.25, [4., 5., 6.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-1., 3., 2.])
+        );
+        first.update(&mut mixer, 0.125, [4., 5., 6.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-4., 6., 5.])
+        );
+        sound.start(&mut reference, [0.; 3]).unwrap();
+        let mut both = [[0.; 2]; 128];
+        let mut one = [[0.; 2]; 128];
+        mixer.render(&mut both);
+        reference.render(&mut one);
+        assert!(one.iter().any(|frame| frame[0] != 0.));
+        assert!(both
+            .iter()
+            .zip(one)
+            .all(|(two, single)| two[0] == single[0] * 2.));
+        assert_eq!(
+            (sound.attack_frames, sound.release_frames),
+            (28_800, 36_000)
+        );
+        // Let both resident voices finish their linear attack before checking the tail.
+        mixer.advance_frames(sound.attack_frames);
+        reference.advance_frames(sound.attack_frames);
+        first.stop(&mut mixer, false);
+        let mut early = [[0.; 2]; 64];
+        let mut solo = [[0.; 2]; 64];
+        mixer.render(&mut early);
+        reference.render(&mut solo);
+        for (n, (actual, base)) in early.iter().zip(solo).enumerate() {
+            let expected = base[0] * (2. - n as f32 / sound.release_frames as f32);
+            assert!((actual[0] - expected).abs() < 0.000001);
+        }
+        mixer.advance_frames(sound.release_frames - 64);
+        reference.advance_frames(sound.release_frames - 64);
+        let mut remaining = [[0.; 2]; 128];
+        let mut expected = [[0.; 2]; 128];
+        mixer.render(&mut remaining);
+        reference.render(&mut expected);
+        assert_eq!(remaining, expected);
+        second.stop(&mut mixer, true);
+        let mut stopped = [[0.; 2]; 128];
+        mixer.render(&mut stopped);
+        assert_eq!(stopped, [[0.; 2]; 128]);
         Ok(())
     }
 

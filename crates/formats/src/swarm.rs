@@ -1,5 +1,10 @@
 //! Selected particle effects from the installed Swarm binary.
 
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Deref,
+};
+
 use oh_dbpf::Tgi;
 use thiserror::Error;
 
@@ -20,22 +25,43 @@ pub enum Error {
     Invalid(&'static str),
 }
 
-/// One ordinary particle effect with its components in authored order.
+/// One authored visual effect and its referenced Swarm records.
 #[derive(Debug, PartialEq)]
 pub struct ParticleEffect {
     pub flags: u32,
     pub seed: u32,
     pub lod_distances: Vec<f32>,
     pub extended_lod_weights: [f32; 3],
+    /// Direct particle instances of the root visual, for particle-only consumers.
     pub components: Vec<ParticleComponent>,
-    /// Distinct emitters, indexed by `ParticleComponent::emitter`.
+    /// Root commands in authored order, including sound and child visuals.
+    pub commands: Vec<VisualCommand>,
+    /// Graph-wide emitters, addressed by `CommandTarget::Particle`.
     pub emitters: Vec<ParticleEmitter>,
+    /// Graph-wide sounds, addressed by `CommandTarget::Sound`.
+    pub sounds: Vec<SoundEffect>,
+    /// Graph-wide child visuals, addressed by `CommandTarget::Visual`.
+    pub subvisuals: Vec<VisualNode>,
 }
 
 /// An authored instance of a particle emitter.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParticleComponent {
     pub emitter: usize,
+    pub placement: ComponentPlacement,
+}
+
+impl Deref for ParticleComponent {
+    type Target = ComponentPlacement;
+
+    fn deref(&self) -> &Self::Target {
+        &self.placement
+    }
+}
+
+/// Local transform and selection controls shared by all visual command kinds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentPlacement {
     pub flags: u32,
     pub transform_flags: u16,
     pub scale: f32,
@@ -53,6 +79,41 @@ pub struct ParticleComponent {
     pub selection_chance: u16,
     pub time_scale: f32,
     pub options: [u8; 2],
+}
+
+/// One command in a visual's authored order.
+#[derive(Debug, PartialEq)]
+pub struct VisualCommand {
+    pub placement: ComponentPlacement,
+    pub target: CommandTarget,
+}
+
+/// The table and graph-wide index referenced by a visual command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandTarget {
+    Particle(usize),
+    Sound(usize),
+    Visual(usize),
+}
+
+/// A complete child visual with independent LOD and clock inputs.
+#[derive(Debug, PartialEq)]
+pub struct VisualNode {
+    pub flags: u32,
+    pub seed: u32,
+    pub lod_distances: Vec<f32>,
+    pub extended_lod_weights: [f32; 3],
+    pub commands: Vec<VisualCommand>,
+}
+
+/// One v1 Swarm audio command record, including its authored playback flags.
+#[derive(Debug, PartialEq)]
+pub struct SoundEffect {
+    pub flags: u32,
+    pub sound_id: u64,
+    pub location_update_delta: f32,
+    pub play_time: f32,
+    pub volume: f32,
 }
 
 /// Authored emission and appearance parameters.
@@ -116,7 +177,7 @@ pub struct ParticleDraw {
     pub sort_offset: f32,
 }
 
-/// Looks up a named visual effect and loads its ordinary particle emitters.
+/// Looks up a named visual and resolves particle, sound and child visual commands.
 ///
 /// All directory and row boundaries come from the binary. Unsupported
 /// component types in the selected visual return an error.
@@ -126,7 +187,9 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
         return Err(Error::Unsupported("binary"));
     }
     let mut particles = Vec::new();
+    let mut sounds = Vec::new();
     let mut particle_version = None;
+    let mut sound_version = None;
     loop {
         let kind = reader.u16()?;
         if kind == u16::MAX {
@@ -142,11 +205,22 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
                 return Err(Error::Unsupported("particle"));
             }
         }
+        if kind == 5 {
+            if sound_version.replace(version).is_some() {
+                return Err(Error::Invalid("duplicate sound section"));
+            }
+            if version != 1 {
+                return Err(Error::Unsupported("sound"));
+            }
+        }
         for _ in 0..count {
             let start = reader.offset;
             skip_effect_row(&mut reader, kind, version)?;
             if kind == 1 {
                 particles.push(&input[start..reader.offset]);
+            }
+            if kind == 5 {
+                sounds.push(&input[start..reader.offset]);
             }
         }
     }
@@ -191,10 +265,20 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
     let Some(index) = found else {
         return Ok(None);
     };
-    let visual = visuals
-        .get(index as usize)
-        .ok_or(Error::Invalid("visual index"))?;
-    read_visual(visual, &particles).map(Some)
+    VisualGraphReader {
+        particles: &particles,
+        sound_rows: &sounds,
+        visual_rows: &visuals,
+        emitters: Vec::new(),
+        sounds: Vec::new(),
+        subvisuals: Vec::new(),
+        particle_indices: HashMap::new(),
+        sound_indices: HashMap::new(),
+        visual_indices: HashMap::new(),
+        visiting: HashSet::new(),
+    }
+    .read(index as usize)
+    .map(Some)
 }
 
 fn skip_effect_row(reader: &mut Reader<'_>, kind: u16, version: u16) -> Result<(), Error> {
@@ -428,82 +512,180 @@ fn skip_resources(reader: &mut Reader<'_>) -> Result<(), Error> {
     }
 }
 
-fn read_visual(data: &[u8], particles: &[&[u8]]) -> Result<ParticleEffect, Error> {
-    let mut reader = Reader::new(data);
-    let flags = reader.u32()?;
-    reader.skip(21)?;
-    let lod_distances = reader.values(4, Reader::float)?;
-    let extended_lod_weights = reader.floats_le()?;
-    let seed = reader.u32()?;
-    let count = reader.count()?;
-    let mut components = Vec::new();
-    let mut emitters = Vec::new();
-    let mut indices = std::collections::HashMap::<usize, usize>::new();
-    for _ in 0..count {
-        if reader.u8()? != 1 {
-            return Err(Error::Unsupported("selected visual component"));
-        }
-        let component_flags = reader.u32()?;
-        let transform_flags = reader.u16()?;
-        let scale = reader.float()?;
-        let orientation = [
-            reader.floats_le()?,
-            reader.floats_le()?,
-            reader.floats_le()?,
-        ];
-        let position = reader.floats_le()?;
-        let lod = reader.bytes()?;
-        let lod_scales = reader.values(12, Reader::floats)?;
-        let emit_scale = reader.floats()?;
-        let size_scale = reader.floats()?;
-        let alpha_scale = reader.floats()?;
-        let app_flags = reader.u32()?;
-        let app_flags_mask = reader.u32()?;
-        let selection_group = reader.u16()?;
-        let selection_chance = reader.u16()?;
-        let time_scale = reader.float()?;
-        let index = reader.count()?;
-        let options = reader.bytes()?;
-        let emitter = match indices.get(&index) {
-            Some(&existing) => existing,
-            None => {
-                let data = particles
-                    .get(index)
-                    .ok_or(Error::Invalid("particle index"))?;
-                let id = emitters.len();
-                emitters.push(read_particle(data)?);
-                indices.insert(index, id);
-                id
-            }
-        };
-        components.push(ParticleComponent {
-            emitter,
-            flags: component_flags,
-            transform_flags,
-            scale,
-            orientation,
-            position,
-            lod,
-            lod_scales,
-            emit_scale,
-            size_scale,
-            alpha_scale,
-            app_flags,
-            app_flags_mask,
-            selection_group,
-            selection_chance,
-            time_scale,
-            options,
-        });
+struct VisualGraphReader<'a> {
+    particles: &'a [&'a [u8]],
+    sound_rows: &'a [&'a [u8]],
+    visual_rows: &'a [&'a [u8]],
+    emitters: Vec<ParticleEmitter>,
+    sounds: Vec<SoundEffect>,
+    subvisuals: Vec<VisualNode>,
+    particle_indices: HashMap<usize, usize>,
+    sound_indices: HashMap<usize, usize>,
+    visual_indices: HashMap<usize, usize>,
+    visiting: HashSet<usize>,
+}
+
+impl VisualGraphReader<'_> {
+    fn read(mut self, index: usize) -> Result<ParticleEffect, Error> {
+        let root = self.read_node(index)?;
+        let components = root
+            .commands
+            .iter()
+            .filter_map(|command| {
+                if let CommandTarget::Particle(emitter) = command.target {
+                    Some(ParticleComponent {
+                        emitter,
+                        placement: command.placement.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        Ok(ParticleEffect {
+            flags: root.flags,
+            seed: root.seed,
+            lod_distances: root.lod_distances,
+            extended_lod_weights: root.extended_lod_weights,
+            components,
+            commands: root.commands,
+            emitters: self.emitters,
+            sounds: self.sounds,
+            subvisuals: self.subvisuals,
+        })
     }
-    Ok(ParticleEffect {
-        flags,
-        seed,
-        lod_distances,
-        extended_lod_weights,
-        components,
-        emitters,
-    })
+
+    fn read_node(&mut self, index: usize) -> Result<VisualNode, Error> {
+        // Independent of row count, limit recursion for malformed inputs.
+        if self.visiting.len() == 128 {
+            return Err(Error::Unsupported("visual nesting depth"));
+        }
+        if !self.visiting.insert(index) {
+            return Err(Error::Invalid("recursive visual index"));
+        }
+        let data = self
+            .visual_rows
+            .get(index)
+            .ok_or(Error::Invalid("visual index"))?;
+        let mut reader = Reader::new(data);
+        let flags = reader.u32()?;
+        reader.skip(21)?;
+        let lod_distances = reader.values(4, Reader::float)?;
+        let extended_lod_weights = reader.floats_le()?;
+        let seed = reader.u32()?;
+        let count = reader.count()?;
+        let mut commands = Vec::new();
+        for _ in 0..count {
+            let kind = reader.u8()?;
+            let flags = reader.u32()?;
+            let transform_flags = reader.u16()?;
+            let scale = reader.float()?;
+            let orientation = [
+                reader.floats_le()?,
+                reader.floats_le()?,
+                reader.floats_le()?,
+            ];
+            let position = reader.floats_le()?;
+            let lod = reader.bytes()?;
+            let lod_scales = reader.values(12, Reader::floats)?;
+            let emit_scale = reader.floats()?;
+            let size_scale = reader.floats()?;
+            let alpha_scale = reader.floats()?;
+            let app_flags = reader.u32()?;
+            let app_flags_mask = reader.u32()?;
+            let selection_group = reader.u16()?;
+            let selection_chance = reader.u16()?;
+            let time_scale = reader.float()?;
+            let target_index = reader.count()?;
+            let options = reader.bytes()?;
+            let target = self.target(kind, target_index)?;
+            commands.push(VisualCommand {
+                placement: ComponentPlacement {
+                    flags,
+                    transform_flags,
+                    scale,
+                    orientation,
+                    position,
+                    lod,
+                    lod_scales,
+                    emit_scale,
+                    size_scale,
+                    alpha_scale,
+                    app_flags,
+                    app_flags_mask,
+                    selection_group,
+                    selection_chance,
+                    time_scale,
+                    options,
+                },
+                target,
+            });
+        }
+        self.visiting.remove(&index);
+        Ok(VisualNode {
+            flags,
+            seed,
+            lod_distances,
+            extended_lod_weights,
+            commands,
+        })
+    }
+
+    fn target(&mut self, kind: u8, index: usize) -> Result<CommandTarget, Error> {
+        use std::collections::hash_map::Entry;
+
+        match kind {
+            0 => {
+                if let Some(&id) = self.visual_indices.get(&index) {
+                    return Ok(CommandTarget::Visual(id));
+                }
+                let child = self.read_node(index)?;
+                let id = self.subvisuals.len();
+                self.subvisuals.push(child);
+                self.visual_indices.insert(index, id);
+                Ok(CommandTarget::Visual(id))
+            }
+            1 => {
+                let id = match self.particle_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .particles
+                            .get(index)
+                            .ok_or(Error::Invalid("particle index"))?;
+                        let id = self.emitters.len();
+                        self.emitters.push(read_particle(data)?);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Particle(id))
+            }
+            5 => {
+                let id = match self.sound_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .sound_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("sound index"))?;
+                        let mut reader = Reader::new(data);
+                        let id = self.sounds.len();
+                        self.sounds.push(SoundEffect {
+                            flags: reader.u32()?,
+                            sound_id: reader.u64()?,
+                            location_update_delta: reader.float()?,
+                            play_time: reader.float()?,
+                            volume: reader.float()?,
+                        });
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Sound(id))
+            }
+            _ => Err(Error::Unsupported("selected visual component")),
+        }
+    }
 }
 
 fn read_particle(data: &[u8]) -> Result<ParticleEmitter, Error> {
