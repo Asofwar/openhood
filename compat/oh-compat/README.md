@@ -6,6 +6,8 @@
 
 Для S04 `PInvokeManifest` читает объявления импортов из загруженных сборок. `PInvokeRedirect` разводит конфликты имён по токенам MethodDef и подключает явный маршалер для ссылок, которые Mono без него не передаёт в нативную функцию. [Генерация и проверка](../../docs/script-host.md#нативные-импорты-и-проверка-s04)
 
+Для P03 `MethodReplacement` переписывает в памяти выбранные методы игры: исходное тело уходит в закрытый метод `Имя$oh_original`, а сам метод по режиму из `ReplacementGate` вызывает оригинал, замену из `oh-compat` или обе с проверкой. `ReplacementReplay` и `ReplacementBench` повторяют записанные вызовы для дифференциальной проверки и замера. [Подмена горячих методов](../../docs/perf/replacements/README.md)
+
 ## Сборка и синтетическая проверка в Windows
 
 В PowerShell из корня репозитория укажите локальную папку Mono через `OPENHOOD_MONO_DIR` и путь к `Mono.Cecil.dll` через `OPENHOOD_CECIL_DLL`. Для Cecil подходит библиотека из поставки Mono или сборка `lib/net40` из пакета 0.11.1. [Пакет Mono.Cecil](https://www.nuget.org/packages/Mono.Cecil/0.11.1) · [Лицензия MIT](https://github.com/jbevain/cecil/blob/0.11.1/LICENSE.txt)
@@ -23,14 +25,15 @@ $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
-    'VideoSettingsMarshaler.cs'
+    'VideoSettingsMarshaler.cs', 'MethodReplacement.cs', 'ReplacementGate.cs', 'ReplacementValues.cs',
+    'ReplacementCatalog.cs', 'ReplacementBench.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'MethodReplacement.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

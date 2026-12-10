@@ -8,6 +8,10 @@ use crate::{ManagedValue, ScriptHost};
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
+const REPLACEMENTS: &str = "OpenHood.Compat.MethodReplacement";
+const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
+const REPLACEMENT_REPLAY: &str = "OpenHood.Compat.ReplacementReplay";
+const REPLACEMENT_BENCH: &str = "OpenHood.Compat.ReplacementBench";
 
 /// In-memory bootstrap and resolution counts for a group of legacy CLI images.
 #[derive(Debug)]
@@ -17,6 +21,22 @@ pub struct LegacyLoadReport {
     pub application_images: usize,
     pub resolved_assembly_references: usize,
     pub resolved_compatibility_references: usize,
+    /// Methods rewritten to dispatch to an oh-compat replacement.
+    pub replaced_methods: usize,
+}
+
+/// State of one installed method replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementStatus {
+    pub id: String,
+    /// `on`, `off`, `shadow` or `record`.
+    pub mode: String,
+    /// Calls that ran both bodies in shadow or record mode.
+    pub observed: u64,
+    /// Observed calls whose results differed.
+    pub mismatches: u64,
+    /// Calls written to the record log.
+    pub recorded: u64,
 }
 
 struct Image {
@@ -50,6 +70,83 @@ impl ScriptHost {
         aliases: Vec<u8>,
     ) -> Result<LegacyLoadReport> {
         self.load_legacy(source, cecil, compatibility, Some(aliases))
+    }
+
+    /// Sets the method replacement configuration for the next legacy load, replacing the
+    /// value read from [`crate::METHOD_REPLACEMENTS_ENV`]. `None` loads images unchanged.
+    pub fn set_method_replacements(&mut self, configuration: Option<String>) {
+        self.method_replacements = configuration.filter(|config| !config.trim().is_empty());
+    }
+
+    /// Changes modes of installed replacements at run time, with the configuration syntax.
+    pub fn set_method_replacement_modes(&mut self, configuration: &str) -> Result<()> {
+        let result = self.invoke_static(
+            REPLACEMENT_GATE,
+            "SetModes",
+            &[ManagedValue::Bytes(configuration.as_bytes().to_vec())],
+        )?;
+        ensure!(
+            result == ManagedValue::Bool(true),
+            "oh-compat rejected replacement modes"
+        );
+        Ok(())
+    }
+
+    /// Reads modes and shadow counters of every installed replacement.
+    pub fn method_replacement_status(&mut self) -> Result<Vec<ReplacementStatus>> {
+        let text = self.managed_text(REPLACEMENT_GATE, "Report", &[])?;
+        text.lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                ensure!(fields.len() == 5, "malformed replacement report line");
+                Ok(ReplacementStatus {
+                    id: fields[0].to_owned(),
+                    mode: fields[1].to_owned(),
+                    observed: fields[2].parse()?,
+                    mismatches: fields[3].parse()?,
+                    recorded: fields[4].parse()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Replays a record-mode log through the original bodies and the replacements.
+    /// Returns tab-separated lines `id, replayed, mismatches, skipped`.
+    pub fn replay_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_REPLAY,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    /// Times original bodies against replacements on the inputs of a record-mode log.
+    /// Returns tab-separated lines `id, calls, rounds, original ns/call, replacement ns/call, speedup`.
+    pub fn bench_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_BENCH,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    fn managed_text(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &[ManagedValue],
+    ) -> Result<String> {
+        let ManagedValue::Bytes(bytes) = self.invoke_static(type_name, method, args)? else {
+            anyhow::bail!("{type_name}.{method} must return UTF-8 bytes");
+        };
+        String::from_utf8(bytes)
+            .with_context(|| format!("{type_name}.{method} returned invalid UTF-8"))
     }
 
     fn load_legacy(
@@ -107,11 +204,40 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
-        let report = self.load_legacy_applications(images, &order, redirect_imports);
+        let replace_methods = match self.method_replacements.clone() {
+            Some(configuration) => {
+                ensure!(
+                    self.invoke_static(
+                        REPLACEMENTS,
+                        "Configure",
+                        &[ManagedValue::Bytes(configuration.into_bytes())]
+                    )? == ManagedValue::Bool(true),
+                    "oh-compat rejected the method replacement configuration"
+                );
+                true
+            }
+            None => false,
+        };
+        let report =
+            self.load_legacy_applications(images, &order, redirect_imports, replace_methods);
+        let missing_replacements =
+            replace_methods.then(|| self.managed_text(REPLACEMENTS, "Clear", &[]));
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
         let (resolved_assembly_references, resolved_compatibility_references) = report?;
+        let replaced_methods = match missing_replacements {
+            Some(missing) => {
+                let missing = missing?;
+                ensure!(
+                    missing.is_empty(),
+                    "method replacement targets not found: {}",
+                    missing.trim_end().replace('\n', ", ")
+                );
+                self.method_replacement_status()?.len()
+            }
+            None => 0,
+        };
         ensure!(
             cleared? == ManagedValue::Bool(true),
             "oh-compat did not release metadata"
@@ -128,6 +254,7 @@ impl ScriptHost {
             application_images: order.len(),
             resolved_assembly_references,
             resolved_compatibility_references,
+            replaced_methods,
         })
     }
 
@@ -136,6 +263,7 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
+        replace_methods: bool,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -145,7 +273,7 @@ impl ScriptHost {
                     && reference.class == "Sims3.Collections.PriorityQueue"
             })
         };
-        if redirect_imports || images.values().any(needs_rewrite) {
+        if redirect_imports || replace_methods || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
                     REWRITER,
@@ -165,11 +293,14 @@ impl ScriptHost {
                 .remove(name)
                 .context("legacy load plan lost an image")?;
             let rewrite_compatibility = needs_rewrite(&image);
-            let bytes = if redirect_imports {
+            let mut bytes = if redirect_imports {
                 self.rewrite_image(PINVOKE_REDIRECT, image.bytes)?
             } else {
                 image.bytes
             };
+            if replace_methods {
+                bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
+            }
             if rewrite_compatibility {
                 let rewritten = self.rewrite_image(REWRITER, bytes)?;
                 self.load_assembly_from_memory(&rewritten)
