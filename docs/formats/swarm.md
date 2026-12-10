@@ -80,16 +80,15 @@ the entries at `ordinal - start` and the following index (VA
 
 A visual whose own LOD bound list is empty uses a list owned by the
 effect manager instead. When TS3W attaches a visual descriptor to an
-instance it records whether the descriptor's bound count is non-zero
-(VA `0x92D030`); the world update reads the descriptor's list when that
-mark is set and the manager's list otherwise (VA `0x91BDCD`). The manager
-constructor fills its list with three bounds `[0, 100, 200]` (VA
-`0x91A265`). No other write to that list was found in the Swarm code
-(VA range `0x900000`–`0x960000`), so the list is treated as fixed. With
-these bounds a visual stays at ordinal 1 below 100 and uses ordinal 2 from
-100 onwards; the interpolation factor runs from 0 to 1 over `[0, 100)`
-and over `[100, 200]`, and stays at 1 beyond 200. The installed
-butterflies (`butterflyMonarchFree` and its child visuals) take this path.
+instance it records whether the descriptor has any bounds of its own; the
+world update reads the descriptor's list when it has, and the manager's
+list otherwise. The manager fills its list with three bounds
+`[0, 100, 200]` when it is built, and no later change to that list was
+found, so it is treated as fixed. With these bounds a visual stays at
+ordinal 1 below 100 and uses ordinal 2 from 100 onwards; the
+interpolation factor runs from 0 to 1 over `[0, 100)` and over
+`[100, 200]`, and stays at 1 beyond 200. The installed butterflies
+(`butterflyMonarchFree` and its child visuals) take this path.
 
 ## Runtime input and output
 
