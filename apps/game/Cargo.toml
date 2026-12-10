@@ -17,6 +17,7 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 glam = "0.30"
 libloading = "0.8"
 oh-anim = { path = "../../crates/anim" }
+oh-dbpf = { path = "../../crates/dbpf" }
 oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }
 oh-scriptcore = { path = "../../crates/scriptcore" }

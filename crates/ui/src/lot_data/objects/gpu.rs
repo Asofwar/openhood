@@ -10,8 +10,9 @@ use oh_render::preview::{
     InstanceBuffer, MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
-use super::{BatchKey, ObjectFrame, TextureFrame};
+use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame};
 use crate::viewer_data::ColorLod;
+use oh_render::preview::{Influence, Skinning, SkinningPipeline, Vertex};
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,7 +33,8 @@ pub struct LotObjectGpu {
     buffer: InstanceBuffer,
     transforms: Vec<Instance>,
     shadow_transforms: Vec<Instance>,
-    meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
+    meshes: BTreeMap<BatchKey, (GpuMesh, u64, Option<Skinning>)>,
+    skinning: Option<SkinningPipeline>,
     images: BTreeMap<TextureFrame, (GpuImage, u64)>,
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
     mirror_mode: MirrorMode,
@@ -73,7 +75,7 @@ struct DrawPlan {
 }
 
 struct CachePlan<'a> {
-    meshes: BTreeMap<BatchKey, &'a ColorLod>,
+    meshes: BTreeMap<BatchKey, (&'a ColorLod, Option<&'a PosedClock>)>,
     images: BTreeMap<TextureFrame, (u64, Option<&'a PreparedTexture>)>,
     bytes: u64,
 }
@@ -88,6 +90,10 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
     // Each selected material uses the shared two-vec4 uniform layout.
     lod.mesh.buffer_bytes() as u64
         + vertex_bytes
+        + key.clock.map_or(0, |(_, _, joints)| {
+            lod.mesh.vertices.len() as u64 * (size_of::<Vertex>() + size_of::<Influence>()) as u64
+                + joints as u64 * 2 * size_of::<[f32; 16]>() as u64
+        })
         + parts.count() as u64 * std::mem::size_of::<[f32; 8]>() as u64
 }
 
@@ -128,7 +134,9 @@ impl<'a> CachePlan<'a> {
                 continue;
             }
             self.bytes = bytes;
-            self.meshes.entry(key.clone()).or_insert(lod);
+            self.meshes
+                .entry(key.clone())
+                .or_insert((lod, group.clock.as_ref()));
             for image in image_keys {
                 self.images
                     .entry(image)
@@ -172,6 +180,7 @@ impl LotObjectGpu {
             transforms: Vec::new(),
             shadow_transforms: Vec::new(),
             meshes: BTreeMap::new(),
+            skinning: None,
             images: BTreeMap::new(),
             reflection_probe: None,
             mirror_mode: MirrorMode::Sharp,
@@ -295,7 +304,7 @@ impl LotObjectGpu {
             .meshes
             .iter()
             .filter(|(key, _)| !self.meshes.contains_key(*key))
-            .map(|(key, lod)| mesh_bytes(lod, key))
+            .map(|(key, (lod, _))| mesh_bytes(lod, key))
             .sum();
         let new_image_bytes: u64 = shared
             .images
@@ -325,8 +334,13 @@ impl LotObjectGpu {
                 entry.insert((renderer.upload_image(device, queue, data), bytes));
             }
         }
-        for (key, lod) in shared.meshes {
-            if self.meshes.contains_key(&key) {
+        for (key, (lod, clock)) in shared.meshes {
+            if let Some((_, _, buffers)) = self.meshes.get(&key) {
+                if let (Some(clock), Some(buffers), Some(pipeline)) =
+                    (clock, buffers, &self.skinning)
+                {
+                    pipeline.dispatch(device, queue, buffers, &clock.palette)?;
+                }
                 continue;
             }
             let mut slots = Vec::new();
@@ -344,7 +358,30 @@ impl LotObjectGpu {
                 })
                 .collect();
             let materials = renderer.bind_images(slots);
-            let mut mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
+            let (mut mesh, skin) = if let Some(clock) = clock {
+                if self.skinning.is_none() {
+                    self.skinning = Some(SkinningPipeline::new(device)?);
+                }
+                let pipeline = self
+                    .skinning
+                    .as_ref()
+                    .expect("skinning pipeline initialized");
+                let (mesh, buffers) = pipeline.upload(
+                    device,
+                    renderer,
+                    &lod.mesh,
+                    (&materials, &assignments),
+                    &clock.weights()?,
+                    clock.palette.len(),
+                )?;
+                pipeline.dispatch(device, queue, &buffers, &clock.palette)?;
+                (mesh, Some(buffers))
+            } else {
+                (
+                    renderer.upload(device, &lod.mesh, &materials, &assignments)?,
+                    None,
+                )
+            };
             let parts =
                 (0..lod.fullbright_parts.len()).map(|index| key.fullbright_part(lod, index));
             if parts
@@ -388,7 +425,7 @@ impl LotObjectGpu {
                 )?;
             }
             let bytes = mesh_bytes(lod, &key);
-            self.meshes.insert(key, (mesh, bytes));
+            self.meshes.insert(key, (mesh, bytes, skin));
             main.stats.mesh_uploads += 1;
         }
         Ok((
@@ -423,7 +460,7 @@ impl LotObjectGpu {
 
     fn resident_bytes(&self) -> u64 {
         self.fixed_bytes()
-            + self.meshes.values().map(|(_, bytes)| bytes).sum::<u64>()
+            + self.meshes.values().map(|(_, bytes, _)| bytes).sum::<u64>()
             + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
     }
 
@@ -600,6 +637,7 @@ mod tests {
         let authored = texture(types::ANIM, 1);
         let fallback = texture(types::DDS, 2);
         let mut group = ObjectGroup {
+            clock: None,
             key: mesh,
             lod: 0,
             instances: Vec::new(),
@@ -712,6 +750,177 @@ mod tests {
         assert_eq!(camera_transforms.len(), 1);
         assert_eq!(main.stats.omitted_by_budget, 0);
         assert_eq!(cache.meshes.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed P01 packages, the saved Aurora Skies world and a GPU"]
+    fn saved_alarm_clock_updates_only_its_own_gpu_vertices() -> Result<()> {
+        use crate::lot_data::{
+            installed,
+            objects::{open_assets, ClockPose},
+        };
+        use anyhow::Context;
+        use glam::{Quat, Vec3};
+        use oh_vfs::{GameInstall, Source};
+        use std::path::PathBuf;
+
+        let world = PathBuf::from(
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved world")?,
+        );
+        let game =
+            PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("missing installation")?);
+        let mut sources = GameInstall::discover_with_user_content(&game, None)?
+            .sources()
+            .to_vec();
+        sources.push(Source::new(&world, 0));
+        let vfs = Vfs::new(sources)?;
+        let mut lot = installed::read_lot(&world, "D063545B:00000000:AE660050496909A0".parse()?)?;
+        let _ = lot.catalog.attachments.apply(&mut lot.spec, &vfs);
+        let guid = 0xae66_0050_4bbb_9fe0;
+        let other = guid ^ (1u64 << 48);
+        let mut ids = lot.catalog.object_appearance.native_ids;
+        let id = *ids
+            .iter()
+            .find(|(_, value)| **value == guid)
+            .context("missing saved GUID")?
+            .0;
+        lot.spec.objects.retain(|object| object.id == id);
+        let saved = lot
+            .spec
+            .objects
+            .first()
+            .context("missing rendered clock placement")?;
+        assert_eq!(saved.model.0.instance, 0x518);
+        let mut control = saved.clone();
+        control.id = u32::MAX;
+        ids.insert(control.id, other);
+        lot.spec.objects.push(control);
+        let mut objects = LotObjects::new(&lot.spec, 32.)?;
+        objects.bind_native_ids(&ids);
+        let center = objects.placements[0].position;
+        let camera = CameraView::look_at(
+            (center + Vec3::Z * 2.).to_array(),
+            center.to_array(),
+            1.,
+            [0.01, 30.],
+        )?;
+        let assets = open_assets(
+            vfs,
+            2,
+            128 << 20,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 2048,
+            },
+        )?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let renderer = PreviewRenderer::new(&device, &queue);
+        let mut gpu = LotObjectGpu::new(&device, 2, 128 << 20)?;
+        for (n, world_seconds) in [0.0_f32, 900.0, 44_148.8].into_iter().enumerate() {
+            let angle = |period_minutes: f32| {
+                -std::f32::consts::TAU * ((world_seconds / (period_minutes * 60.0)) % 1.0)
+            };
+            let rig = "8EAF13DE:00000000:47FE78D410D24705".parse()?;
+            objects.set_clock_poses(&[ClockPose {
+                guid,
+                rig,
+                rotations: vec![
+                    (0x257e78e0, Quat::from_rotation_z(angle(60.)).to_array()),
+                    (0x4ee4847a, Quat::from_rotation_z(angle(720.)).to_array()),
+                ],
+            }]);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let frame = loop {
+                let frame = objects.update(&assets, &camera);
+                if frame.groups.len() == 2 {
+                    break frame;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "clock failed to load: {:?}",
+                    frame.objects
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let group = frame.groups.iter().find(|g| g.clock.is_some()).unwrap();
+            let model = &frame.models[&group.key];
+            let lod = &model.lods[group.lod_index];
+            let key = group.batch_key(model);
+            let clock = group.clock.as_ref().unwrap();
+            let prepared = gpu.prepare((&device, &queue), &renderer, &frame)?;
+            assert_eq!(prepared.stats.instances, 2);
+            assert_eq!(prepared.stats.batches, 2);
+            assert_eq!(prepared.stats.mesh_uploads, if n == 0 { 2 } else { 0 });
+            let buffers = gpu.meshes[&key].2.as_ref().unwrap();
+            assert_eq!(
+                gpu.meshes
+                    .values()
+                    .filter(|(_, _, skin)| skin.is_some())
+                    .count(),
+                1
+            );
+            let size = size_of_val(lod.mesh.vertices.as_slice()) as u64;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("P01 clock readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(buffers.vertices(), 0, &readback, 0, size);
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let bytes = slice.get_mapped_range()?;
+            let actual: &[Vertex] = bytemuck::cast_slice(&bytes);
+            let mut moved = 0;
+            for ((vertex, bind), (bones, weights)) in actual
+                .iter()
+                .zip(&lod.mesh.vertices)
+                .zip(clock.skin.influences())
+            {
+                let pos = Vec3::from_array(bind.position);
+                let normal = Vec3::from_array(bind.normal);
+                let mut expected = pos;
+                let mut expected_normal = normal;
+                if weights.iter().any(|&w| w > 0.) {
+                    expected = Vec3::ZERO;
+                    expected_normal = Vec3::ZERO;
+                    for (&bone, &weight) in bones.iter().zip(weights) {
+                        let matrix = clock.palette[bone as usize];
+                        expected += matrix.transform_point3(pos) * weight;
+                        expected_normal +=
+                            matrix.inverse().transpose().transform_vector3(normal) * weight;
+                    }
+                    expected_normal = expected_normal.normalize_or_zero();
+                }
+                assert!(Vec3::from_array(vertex.position).abs_diff_eq(expected, 1e-5));
+                assert!(Vec3::from_array(vertex.normal).abs_diff_eq(expected_normal, 1e-5));
+                assert_eq!(vertex.uv, bind.uv);
+                moved += usize::from(!Vec3::from_array(vertex.position).abs_diff_eq(pos, 1e-5));
+            }
+            eprintln!(
+                "{} at {world_seconds}s: {moved}/{} vertices moved",
+                adapter.get_info().name,
+                actual.len()
+            );
+            if n == 0 {
+                assert_eq!(moved, 0);
+            } else {
+                assert!((30..=38).contains(&moved), "{moved} moved clock vertices");
+            }
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
         Ok(())
     }
 

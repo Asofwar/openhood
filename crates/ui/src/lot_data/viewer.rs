@@ -36,7 +36,8 @@ use super::{
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
     structures::{
-        prepare_structures_with_details, BuildingView, RoofVisibility, StructureKind, Structures,
+        prepare_structures_with_details, BuildingView, RoofDetails, RoofVisibility, StructureKind,
+        Structures,
     },
 };
 use crate::viewer_data::{
@@ -383,10 +384,13 @@ pub struct OpenLot {
     clear_noon_lighting: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
+    saved_roofs: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
+    room_lighting: LotDetailStatus,
+    lot_lighting: Option<installed::lighting_scene::LotLighting>,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -597,9 +601,7 @@ fn prepare_open_lot(
     let vfs = Vfs::new(sources)?;
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
-    let mut roof_walls = Vec::new();
-    let mut atlas_gable = None;
-    let mut roof_atlas = None;
+    let mut roof_details = RoofDetails::default();
     let mut world_heading = None;
     let mut world_origin = None;
     let mut world_color = None;
@@ -610,6 +612,8 @@ fn prepare_open_lot(
     let mut wall_cutaways = BTreeMap::new();
     let mut wall_heights = BTreeMap::new();
     let mut wall_geometry = LotDetailStatus::Unknown;
+    let mut room_lighting = LotDetailStatus::Unknown;
+    let mut lot_lighting = None;
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -654,19 +658,50 @@ fn prepare_open_lot(
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
+        if let Some(grid) = parts.room_grid {
+            let prepared = (|| -> Result<_> {
+                let inventory =
+                    object_appearance.lighting.resolve(&lot, &vfs, &grid, parts.lowest_level)?;
+                if let Some(first) = inventory.errors.first() {
+                    structure_issues.push(format!(
+                        "{} unresolved light placements; {first}",
+                        inventory.errors.len()
+                    ));
+                }
+                let package =
+                    Package::open(world_source.as_deref().context("missing lighting package")?)?;
+                let key = Tgi {
+                    type_id: oh_formats::types::LDES,
+                    group: 0,
+                    instance: parts.instance,
+                };
+                installed::lighting_scene::LotLighting::prepare(
+                    (&package, key), grid, parts.lowest_level, &inventory, &vfs, gpu, preview,
+                )
+            })();
+            match prepared {
+                Ok(lighting) => lot_lighting = Some(lighting),
+                Err(error) => {
+                    room_lighting = LotDetailStatus::Failed;
+                    structure_issues.push(format!("Lot room lighting: {error:#}"));
+                }
+            }
+        }
         let opening_issues = installed::openings::apply(&mut lot, &vfs);
         if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
         structure_issues.extend(opening_issues);
         if let Some(roof) = parts.roof {
-            let (issues, gable) = roof.apply(&mut lot, &vfs);
+            let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
-            atlas_gable = gable;
+            roof_details = details;
             match roof.gable_walls(&mut lot, &parts.upper_edges) {
                 Ok(gables) => {
-                    roof_walls = gables.walls;
-                    roof_atlas = gables.atlas;
+                    roof_details.walls = gables.walls;
+                    if gables.atlas.is_some() {
+                        roof_details.atlas = gables.atlas;
+                    }
                     if gables.skipped > 0 {
                         if wall_geometry == LotDetailStatus::Complete {
                             wall_geometry = LotDetailStatus::Unknown;
@@ -704,7 +739,7 @@ fn prepare_open_lot(
         )?
     };
     let load_texture = |key, options| {
-        if let Some((atlas, bytes)) = &roof_atlas {
+        if let Some((atlas, bytes)) = &roof_details.atlas {
             if key == *atlas {
                 return decode_image(bytes, options);
             }
@@ -1012,6 +1047,7 @@ fn prepare_open_lot(
         .saturating_sub(terrain_base_bytes)
         .saturating_sub(terrain.terrain_paint_bytes());
     let mut saved_exterior = None;
+    let mut saved_roofs = None;
     if let Some((path, instance)) = world_source
         .as_deref()
         .filter(|path| {
@@ -1020,10 +1056,10 @@ fn prepare_open_lot(
         })
         .zip(installed_lot_instance)
     {
-        let load = || -> Result<_> {
+        let mut load = || -> Result<_> {
             let package = Package::open(path)?;
             let model = lot_context::selected_model(&package, instance)?;
-            let plan = plan_lot_models(
+            let mut plan = plan_lot_models(
                 &package,
                 vec![model],
                 textures,
@@ -1031,15 +1067,26 @@ fn prepare_open_lot(
                 true,
                 &mut Vec::new(),
             )?;
+            if let Some(model) = roof_details.saved.take() {
+                append_lot_models(
+                    &mut plan,
+                    &package,
+                    vec![model],
+                    textures,
+                    false,
+                    &mut structure_issues,
+                )?;
+            }
             let remaining = plan.remaining_bytes;
-            let mesh = upload_neighborhood_lods(gpu, preview, plan, true, &mut Vec::new())?
-                .pop()
-                .context("empty saved exterior model")?;
-            Ok((mesh, remaining))
+            let mut meshes =
+                upload_neighborhood_lods(gpu, preview, plan, true, &mut Vec::new())?.into_iter();
+            let exterior = meshes.next().context("empty saved exterior model")?;
+            Ok((exterior, meshes.next(), remaining))
         };
         match load() {
-            Ok((mesh, remaining)) => {
+            Ok((mesh, roofs, remaining)) => {
                 saved_exterior = Some(mesh);
+                saved_roofs = roofs;
                 context_budget = remaining;
             }
             Err(error) => structure_issues.push(format!("Saved lot exterior: {error:#}")),
@@ -1146,16 +1193,21 @@ fn prepare_open_lot(
     }
     let structures = prepare_structures_with_details(
         &lot,
-        &roof_walls,
+        &roof_details,
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
         &wall_heights,
-        atlas_gable,
     )?
     .map(|structures| -> Result<_> {
-        let (mesh, issues) =
+        let (mut mesh, issues) =
             structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        if let Some(lighting) = &mut lot_lighting {
+            if let Err(error) = lighting.bind(&structures, &mut mesh, gpu, preview) {
+                room_lighting = LotDetailStatus::Failed;
+                structure_issues.push(format!("Lot light-map bindings: {error:#}"));
+            }
+        }
         structure_issues.extend(
             issues
                 .into_iter()
@@ -1181,6 +1233,7 @@ fn prepare_open_lot(
     }
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
+    objects.bind_native_ids(&object_appearance.native_ids);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
@@ -1202,6 +1255,7 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let mut objects = LotObjects::new(&lot, 32.)?;
+            objects.bind_native_ids(&object_appearance.native_ids);
             objects.apply_placement_appearance(
                 &object_appearance.diffuse,
                 &object_appearance.plant_models,
@@ -1273,10 +1327,13 @@ fn prepare_open_lot(
         clear_noon_lighting: false,
         neighborhood_lods,
         saved_exterior,
+        saved_roofs,
         world_terrain_selection,
         world_terrain_shadow,
         structures,
         wall_geometry,
+        room_lighting,
+        lot_lighting,
         objects,
         assets,
         object_gpu,
@@ -1535,7 +1592,7 @@ fn plan_lot_models(
     package: &Package,
     models: Vec<lot_context::ContextModel>,
     textures: TextureOptions,
-    mut remaining: usize,
+    remaining: usize,
     complete: bool,
     issues: &mut Vec<String>,
 ) -> Result<NeighborhoodPlan> {
@@ -1543,6 +1600,19 @@ fn plan_lot_models(
         remaining_bytes: remaining,
         ..Default::default()
     };
+    append_lot_models(&mut plan, package, models, textures, complete, issues)?;
+    Ok(plan)
+}
+
+fn append_lot_models(
+    plan: &mut NeighborhoodPlan,
+    package: &Package,
+    models: Vec<lot_context::ContextModel>,
+    textures: TextureOptions,
+    complete: bool,
+    issues: &mut Vec<String>,
+) -> Result<()> {
+    let mut remaining = plan.remaining_bytes;
     // The atlas is part of the same saved model, even if the VFS has an override.
     for model in models {
         let lot_instance = model.instance;
@@ -1629,7 +1699,7 @@ fn plan_lot_models(
         }
     }
     plan.remaining_bytes = remaining;
-    Ok(plan)
+    Ok(())
 }
 
 fn upload_neighborhood_lods(
@@ -1746,15 +1816,30 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+pub use super::objects::ClockPose;
+
 impl OpenLot {
-    /// Reports whether the selected lot's room lighting has been built.
+    /// Residency of the selected lot's interior lighting resources.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
-        LotDetailStatus::Unknown
+        if self.room_lighting == LotDetailStatus::Failed {
+            return LotDetailStatus::Failed;
+        }
+        self.lot_lighting
+            .as_ref()
+            .map_or(self.room_lighting, installed::lighting_scene::LotLighting::readiness)
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
     pub fn wall_geometry_readiness(&self) -> LotDetailStatus {
         self.wall_geometry
+    }
+
+    /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
+    pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
+        self.objects.set_clock_poses(poses);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_clock_poses(poses);
+        }
     }
 
     /// Submits instances separately for comparison with the viewer's batched draws.
@@ -2097,6 +2182,14 @@ impl OpenLot {
                 parts: Some(&self.visible_parts),
             });
         }
+        if options.roofs.shows_in(options.view) {
+            if let Some(roof) = &self.saved_roofs {
+                surfaces.push(StaticBatch {
+                    mesh: &roof.mesh,
+                    parts: None,
+                });
+            }
+        }
         let selected = match options.view {
             BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
@@ -2185,6 +2278,12 @@ impl OpenLot {
                     capture_surfaces.push(StaticBatch {
                         mesh,
                         parts: Some(&visible_parts),
+                    });
+                }
+                if let Some(roof) = &self.saved_roofs {
+                    capture_surfaces.push(StaticBatch {
+                        mesh: &roof.mesh,
+                        parts: None,
                     });
                 }
                 capture_surfaces.extend(self.characters.values().filter_map(|(mesh, visible)| {

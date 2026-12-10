@@ -107,6 +107,7 @@ pub fn load_preview(
 }
 
 pub(crate) struct ColorLod {
+    pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
     pub mesh: PreparedMesh,
@@ -251,7 +252,12 @@ pub(crate) fn load_geometry(
     let mut seen_lods = BTreeSet::new();
     let mut last_error = None;
     for model in models {
-        if model.type_id == types::SPT2 {
+        if matches!(model.type_id, types::SPT2 | oh_formats::speedtree::SPT) {
+            // Direct catalog _SPT links use the same authored billboard bounds as SPT2 links.
+            let model = Tgi {
+                type_id: types::SPT2,
+                ..model
+            };
             match vegetation::load(vfs, model) {
                 Ok(lod) if seen_lods.insert(lod.key) => {
                     if lods.is_empty() {
@@ -356,6 +362,7 @@ pub(crate) fn load_geometry(
                 Box::default()
             };
             lods.push(ColorLod {
+                source: model,
                 id: lod.id,
                 key: lod.key,
                 mesh,
@@ -447,6 +454,92 @@ mod tests {
     use oh_vfs::GameInstall;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires OPENHOOD_SAVED_LOT_NHD, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
+    fn saved_direct_speedtree_models_use_their_authored_billboards() -> Result<()> {
+        let path = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .with_context(|| format!("missing {name}"))
+        };
+        let game = path("OPENHOOD_GAME_DIR")?;
+        let user = path("OPENHOOD_USER_DIR")?;
+        let nhd = path("OPENHOOD_SAVED_LOT_NHD")?;
+        let install = GameInstall::discover_with_user_content(&game, Some(&user))?;
+        let mut sources = install.sources().to_vec();
+        sources.push(oh_vfs::Source::new(
+            user.join("InstalledWorlds/Aurora Skies.world"),
+            -1,
+        ));
+        sources.push(oh_vfs::Source::new(&nhd, 0));
+        let vfs = Vfs::new(sources)?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let imported = crate::lot_data::installed::read_lot(
+            &nhd,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let keys: BTreeSet<_> = imported
+            .spec
+            .objects
+            .into_iter()
+            .map(|object| object.model.0)
+            .collect();
+        let mut ready = 0;
+        let mut unbaked = 0;
+        for key in keys.into_iter().filter(|key| key.type_id == types::OBJD) {
+            let (_, object) = catalog.describe(key)?;
+            if object.speedtree.is_some() {
+                continue;
+            }
+            let models = object
+                .model_link
+                .map_or_else(Vec::new, |link| catalog.model_keys(link));
+            let [spt] = models.as_slice() else { continue };
+            if spt.type_id != oh_formats::speedtree::SPT {
+                continue;
+            }
+            let source = vfs.get(spt).with_context(|| format!("missing {spt}"))?;
+            let atlas = oh_formats::speedtree::billboard(&vfs.read(&source)?, spt.group)?;
+            if let Some(atlas) = atlas {
+                let (model, _, lods) = load_geometry(&vfs, &catalog, key)?;
+                assert_eq!(
+                    model,
+                    Tgi {
+                        type_id: types::SPT2,
+                        ..*spt
+                    }
+                );
+                let [lod] = lods.as_slice() else {
+                    anyhow::bail!("expected the one authored billboard for {key}");
+                };
+                let billboard = lod
+                    .vertical_billboard
+                    .as_ref()
+                    .context("missing authored billboard")?;
+                assert_eq!(billboard.frames, atlas.frames);
+                assert_eq!(lod.colors, [vec![atlas.texture]]);
+                let image = read_texture(
+                    &vfs,
+                    atlas.texture,
+                    TextureOptions {
+                        bc: false,
+                        max_dimension: 4096,
+                    },
+                )?;
+                assert!(!image.data.is_empty());
+                ready += 1;
+            } else {
+                let Err(error) = load_geometry(&vfs, &catalog, key) else {
+                    anyhow::bail!("unexpected baked billboard for {key}");
+                };
+                assert!(format!("{error:#}").contains("has no baked vertical billboard"));
+                unbaked += 1;
+            }
+        }
+        assert_eq!((ready, unbaked), (4, 7));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]

@@ -47,11 +47,13 @@ pub struct RoomIndex {
     pub large: Vec<u16>,
 }
 
-/// Reads both label lists from the version-nine Room Index in stored order.
+/// Reads both authoritative label lists in stored order (versions 8 through 13).
 pub fn parse_index(bytes: &[u8]) -> Result<RoomIndex, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 9 {
+    // TS3W 1.67.2 reads these two arrays starting at version 7, marks
+    // versions below 8 for recomputation, and writes version 13.
+    if !(8..=13).contains(&version) {
         return Err(Error::Version {
             kind: "lot room index",
             version: u32::from(version),
@@ -113,8 +115,39 @@ mod tests {
         wrong_count[8] = 2;
         assert!(parse_index(&wrong_count).is_err());
         let mut wrong_version = bytes;
-        wrong_version[0] = 8;
+        wrong_version[0] = 7;
         assert!(parse_index(&wrong_version).is_err());
+        wrong_version[0] = 14;
+        assert!(parse_index(&wrong_version).is_err());
+        for version in 8..=13 {
+            let mut supported = bytes;
+            supported[0] = version;
+            assert_eq!(parse_index(&supported).unwrap().large, [5, 1, 7]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 saved world"]
+    fn reads_version_thirteen_home_lot_room_index() {
+        let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").unwrap();
+        let package = oh_dbpf::Package::open(std::path::PathBuf::from(path)).unwrap();
+        let key = oh_dbpf::Tgi {
+            type_id: crate::types::ROOM_INDEX,
+            group: INDEX_GROUP,
+            instance: 0xae66_0050_4969_0af0,
+        };
+        let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+        let bytes = package.read(entry).unwrap();
+        assert_eq!(bytes[..2], 13u16.to_le_bytes());
+        let index = parse_index(&bytes).unwrap();
+        assert_eq!(index.exterior, [0, 1, 17, 27]);
+        assert_eq!(
+            index.large,
+            [
+                1, 2, 3, 4, 5, 17, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                39
+            ]
+        );
     }
 
     #[test]

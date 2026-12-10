@@ -3,6 +3,8 @@ use thiserror::Error;
 
 /// Index buffer chunks.
 pub mod ibuf;
+/// Authored light sources and occluders.
+pub mod lite;
 /// Mesh group chunks.
 pub mod mlod;
 /// Model LOD directory chunks.
@@ -15,8 +17,10 @@ pub mod vrtf;
 pub(crate) mod material;
 mod mesh;
 pub(crate) mod reader;
+mod skin;
 
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use skin::{MeshSkin, SkinJoint};
 
 use reader::Reader;
 

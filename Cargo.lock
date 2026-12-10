@@ -2467,7 +2467,9 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "glam",
+ "oh-dbpf",
  "oh-formats",
+ "oh-vfs",
  "proptest",
  "serde",
  "serde_json",
@@ -2640,6 +2642,7 @@ name = "oh-ui"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "eframe",
  "egui",
  "glam",
@@ -2655,6 +2658,7 @@ dependencies = [
  "oh-sim",
  "oh-vfs",
  "oh-world",
+ "pollster",
  "serde",
  "tempfile",
 ]
@@ -2710,8 +2714,9 @@ dependencies = [
  "clap",
  "eframe",
  "glam",
- "libloading 0.8.9",
+ "libloading",
  "oh-anim",
+ "oh-dbpf",
  "oh-formats",
  "oh-render",
  "oh-scriptcore",

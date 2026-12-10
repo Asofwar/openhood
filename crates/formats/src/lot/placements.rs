@@ -110,6 +110,8 @@ pub struct Placement<'a> {
     pub physics_visible_for_los: Option<bool>,
     /// Saved dimmer from the version 2 Lighting component.
     pub lighting_dimmer: Option<f32>,
+    /// Saved RGB multiplier from the version 2 Lighting component.
+    pub lighting_color: Option<[f32; 3]>,
     /// Lot key ordinal of the Lighting component's resource.
     pub lighting_ref: Option<u16>,
     /// Whole-plant transforms from the legacy SpeedTree component, when available.
@@ -124,6 +126,8 @@ pub struct Placement<'a> {
     pub model_material: Option<u32>,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
     pub visual_state: Option<(u32, u32)>,
+    /// VisualState v8 flags bit 0, used by the renderer when enabling the object's emitters.
+    pub visual_visible: Option<bool>,
     /// Version-six script metadata if this placement has a verified managed link.
     pub script: Option<PlacementScript<'a>>,
     /// Original record bytes, including its common prefix and all components.
@@ -286,6 +290,7 @@ impl<'a> Placements<'a> {
             let mut location = None;
             let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
+            let mut lighting_color = None;
             let mut lighting_ref = None;
             let mut plants = None;
             let mut slots_ref = None;
@@ -293,6 +298,7 @@ impl<'a> Placements<'a> {
             let mut model_preset = None;
             let mut model_material = None;
             let mut visual_state = None;
+            let mut visual_visible = None;
             let mut script = None;
             for hash in &prefix.components {
                 let version = self
@@ -321,6 +327,7 @@ impl<'a> Placements<'a> {
                     (0x50b3_d17c, 8) => reader
                         .array::<10>()
                         .map(|body| {
+                            visual_visible = Some(u16::from_le_bytes([body[0], body[1]]) & 1 != 0);
                             visual_state = Some((
                                 u32::from_le_bytes(body[2..6].try_into().unwrap()),
                                 u32::from_le_bytes(body[6..10].try_into().unwrap()),
@@ -343,8 +350,11 @@ impl<'a> Placements<'a> {
                         .map(|body| {
                             // The key ordinal occupies two bytes, followed by dimmer and RGB.
                             lighting_ref = Some(u16::from_le_bytes([body[0], body[1]]));
-                            lighting_dimmer =
-                                Some(f32::from_le_bytes([body[2], body[3], body[4], body[5]]));
+                            let scalar = |offset| {
+                                f32::from_le_bytes(std::array::from_fn(|i| body[offset + i]))
+                            };
+                            lighting_dimmer = Some(scalar(2));
+                            lighting_color = Some([scalar(6), scalar(10), scalar(14)]);
                         })
                         .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
@@ -368,6 +378,7 @@ impl<'a> Placements<'a> {
                 location,
                 physics_visible_for_los,
                 lighting_dimmer,
+                lighting_color,
                 lighting_ref,
                 plants,
                 slots_ref,
@@ -375,6 +386,7 @@ impl<'a> Placements<'a> {
                 model_preset,
                 model_material,
                 visual_state,
+                visual_visible,
                 script,
                 record_bytes: &records[..records.len() - reader.remaining().len()],
             });
@@ -793,6 +805,7 @@ mod tests {
             location: None,
             physics_visible_for_los: None,
             lighting_dimmer: None,
+            lighting_color: None,
             lighting_ref: None,
             script: None,
             record_bytes: &[],
@@ -802,6 +815,7 @@ mod tests {
             model_preset: None,
             model_material: None,
             visual_state: None,
+            visual_visible: None,
         };
         let (key, recipe) = placement.diffuse_recipe(&rules).unwrap().unwrap();
         assert_eq!(key, diffuse);
@@ -865,10 +879,21 @@ mod tests {
         let mut dimmers = Vec::new();
         placements
             .read_records(&keys, |p| {
-                dimmers.push((p.prefix.id, p.lighting_ref, p.lighting_dimmer))
+                dimmers.push((
+                    p.prefix.id,
+                    p.lighting_ref,
+                    p.lighting_dimmer,
+                    p.lighting_color,
+                ))
             })
             .unwrap();
-        assert_eq!(dimmers, [(42, Some(21), Some(1.5)), (43, None, None)]);
+        assert_eq!(
+            dimmers,
+            [
+                (42, Some(21), Some(1.5), Some([1.0, 0.812, 0.565])),
+                (43, None, None, None)
+            ]
+        );
     }
 
     #[test]

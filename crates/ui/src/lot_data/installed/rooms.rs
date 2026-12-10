@@ -20,6 +20,7 @@ pub(super) fn read(
     key: Tgi,
     spec: &mut LotSpec,
     wall_labels: &BTreeMap<u32, [u32; 2]>,
+    grid_bytes: &[u8],
 ) -> Result<RoomMembership> {
     let index = room_grid::parse_index(&resource(
         package,
@@ -33,14 +34,7 @@ pub(super) fn read(
         active.len() == index.large.len() && !active.contains(&0),
         "room index contains a duplicate or exterior ID"
     );
-    let raw = resource(
-        package,
-        Tgi {
-            group: room_grid::GROUP,
-            ..lot::companion_key(key, types::LOT_GRID)
-        },
-    )?;
-    let grid = room_grid::parse(&raw)?;
+    let grid = room_grid::parse(grid_bytes)?;
     ensure!(grid.size == spec.size, "room grid does not match the lot");
     let [width, depth] = grid.size;
     let mut rooms = BTreeMap::<u16, RoomSpec>::new();

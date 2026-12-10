@@ -24,10 +24,12 @@ struct SceneLight {
 struct AuthoredMaterial {
     bloom_and_tint: vec4<f32>,
     alpha_test: vec4<f32>,
+    lightmap_uv: array<vec4<f32>, 2>,
+    room_ambient: vec4<f32>,
 }
 @group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
-@group(1) @binding(6) var baked_lot_ao: texture_2d<f32>;
+@group(1) @binding(6) var surface_light_map: texture_2d<f32>;
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
     return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
@@ -97,6 +99,26 @@ fn shade_scene_material(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32, handedness: f32,
     bloom_alpha: f32,
 ) -> vec4<f32> {
+    if authored_material.room_ambient.w != 0.0 {
+        let position = vec4(input.world, 1.0);
+        let uv = vec2(dot(authored_material.lightmap_uv[0], position), dot(authored_material.lightmap_uv[1], position));
+        let solved = textureSample(surface_light_map, material_bloom_sampler, uv);
+        if authored_material.room_ambient.w == 4.0 {
+            let albedo = textureSample(diffuse, diffuse_sampler, input.world.xz);
+            return vec4(encode_scene_lighting(albedo.rgb * solved.rgb, 0.0).rgb, 0.0);
+        }
+        if color.a < 0.3 { discard; }
+        if authored_material.room_ambient.w == 2.0 || authored_material.room_ambient.w == 3.0 {
+            // The roof technique applies AOMap.r to diffuse lighting before its specular term.
+            let diffuse_light = shade_material_linear(
+                input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
+            );
+            let ao = select(solved.r, 0.5 + 0.5 * solved.r, authored_material.room_ambient.w == 3.0);
+            return encode_scene_lighting(diffuse_light * ao, bloom_alpha);
+        }
+        let lit = color.rgb * (solved.rgb + solved.a * authored_material.room_ambient.rgb);
+        return encode_scene_lighting(lit, bloom_alpha);
+    }
     let lit = shade_material_linear(
         input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
     );
@@ -168,7 +190,7 @@ fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility:
 @fragment
 fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
-    let occlusion = textureSample(baked_lot_ao, diffuse_sampler, input.uv).a;
+    let occlusion = textureSample(surface_light_map, diffuse_sampler, input.uv).a;
     let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
     let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     if albedo.a < 0.5 { discard; }

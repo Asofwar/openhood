@@ -107,6 +107,7 @@ pub struct GpuMesh {
     is_terrain: bool,
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
+    building_light_parts: Vec<Option<(BuildingLight, BindGroup)>>,
     center: Vec3,
     radius: f32,
 }
@@ -114,6 +115,32 @@ pub struct GpuMesh {
 struct FullBrightMesh {
     colors: Buffer,
     parts: Vec<Option<BindGroup>>,
+}
+
+/// Light solver output for one planar wall side or floor draw.
+pub struct InteriorSurfaceLightMap<'a> {
+    /// Linear RGB is the solved local light. Alpha weights the room ambient color.
+    pub image: &'a GpuImage,
+    /// Surface position dotted with each plane, including its offset, gives map UV.
+    pub uv_planes: [[f32; 4]; 2],
+    /// Linear InteriorBuildingAmbientColor supplied by the room solver.
+    pub ambient: [f32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum BuildingLight {
+    Interior = 1,
+    Roof,
+    ExteriorWall,
+    Ceiling,
+}
+
+/// A planar light map sampled in surface space by the corresponding building material.
+pub struct SurfaceLightMap<'a> {
+    pub image: &'a GpuImage,
+    /// Dot with the surface position (including the homogeneous offset) to obtain map UV.
+    pub uv_planes: [[f32; 4]; 2],
 }
 
 /// Parameters of a verified authored FullBright part.
@@ -572,7 +599,9 @@ impl PreviewRenderer {
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(32),
+                        min_binding_size: BufferSize::new(
+                            std::mem::size_of::<MaterialParameters>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -808,6 +837,168 @@ impl PreviewRenderer {
             &self.no_bloom,
         );
         GpuImage { binding, view }
+    }
+
+    /// Binds room light maps to individual interior surfaces in mesh draw order.
+    /// Supplied parts must have an albedo material and finite UV and ambient parameters.
+    pub fn set_interior_light_maps(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        parts: &[Option<InteriorSurfaceLightMap<'_>>],
+    ) -> Result<()> {
+        let maps = parts
+            .iter()
+            .map(|part| part.as_ref().map(|p| (p.image, p.uv_planes, p.ambient)));
+        self.set_building_light(device, mesh, BuildingLight::Interior, maps)
+    }
+
+    /// Uploads the solver's per-level, square 8-bit roof AO image without expanding it to RGBA.
+    pub fn upload_roof_ao(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        side: u32,
+        texels: &[u8],
+    ) -> Result<GpuImage> {
+        self.upload_surface_ao(device, queue, [side; 2], texels)
+    }
+
+    /// Uploads a linear single-channel AO atlas, including rectangular exterior wall atlases.
+    pub fn upload_surface_ao(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        [width, height]: [u32; 2],
+        texels: &[u8],
+    ) -> Result<GpuImage> {
+        let limit = device.limits().max_texture_dimension_2d;
+        ensure!(
+            (1..=limit).contains(&width)
+                && (1..=limit).contains(&height)
+                && u64::from(width) * u64::from(height) == texels.len() as u64,
+            "AO atlas dimensions differ from texels or exceed the device limit"
+        );
+        let texture = image(
+            device,
+            [width, height],
+            TextureFormat::R8Unorm,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            texture.as_image_copy(),
+            texels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        Ok(self.bind_material_texture(device, &texture))
+    }
+
+    /// Binds AO to selected roof draws. Other parts keep their surface material bindings.
+    pub fn set_roof_ao_maps(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        parts: &[Option<SurfaceLightMap<'_>>],
+    ) -> Result<()> {
+        self.set_projected_light(device, mesh, BuildingLight::Roof, parts)
+    }
+
+    /// Binds exterior wall AO atlases to selected wall sides in mesh draw order.
+    pub fn set_wall_ao_maps(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        parts: &[Option<SurfaceLightMap<'_>>],
+    ) -> Result<()> {
+        self.set_projected_light(device, mesh, BuildingLight::ExteriorWall, parts)
+    }
+
+    /// Binds solved ceiling light maps to the corresponding ceiling material draws.
+    pub fn set_ceiling_light_maps(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        parts: &[Option<SurfaceLightMap<'_>>],
+    ) -> Result<()> {
+        self.set_projected_light(device, mesh, BuildingLight::Ceiling, parts)
+    }
+
+    fn set_projected_light(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        kind: BuildingLight,
+        parts: &[Option<SurfaceLightMap<'_>>],
+    ) -> Result<()> {
+        let maps = parts
+            .iter()
+            .map(|part| part.as_ref().map(|p| (p.image, p.uv_planes, [0.; 3])));
+        self.set_building_light(device, mesh, kind, maps)
+    }
+
+    fn set_building_light<'a>(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        kind: BuildingLight,
+        maps: impl ExactSizeIterator<Item = Option<(&'a GpuImage, [[f32; 4]; 2], [f32; 3])>>,
+    ) -> Result<()> {
+        ensure!(
+            maps.len() == mesh.draws.len(),
+            "surface light map count differs from draw count"
+        );
+        ensure!(
+            !mesh.is_baked_lot
+                && !mesh.is_terrain
+                && mesh.sea_surface.is_none()
+                && mesh.terrain_paint.is_none(),
+            "surface light maps require a building surface"
+        );
+        let mut bindings = Vec::with_capacity(maps.len());
+        for (ordinal, (part, &albedo)) in maps.zip(&mesh.part_images).enumerate() {
+            let other = mesh
+                .building_light_parts
+                .get(ordinal)
+                .and_then(Option::as_ref)
+                .filter(|(existing, _)| *existing != kind);
+            let Some((map, planes, ambient)) = part else {
+                bindings.push(other.cloned());
+                continue;
+            };
+            ensure!(
+                other.is_none(),
+                "draw already has a different surface light map"
+            );
+            let albedo = albedo.context("surface light map requires a surface material")?;
+            ensure!(
+                ambient
+                    .iter()
+                    .chain(planes.iter().flatten())
+                    .all(|v| v.is_finite()),
+                "nonfinite surface light map parameters"
+            );
+            let mut parameters = MaterialParameters::new(0., [1.; 3], None);
+            parameters.uv_planes = planes;
+            parameters.room_ambient = [ambient[0], ambient[1], ambient[2], f32::from(kind as u8)];
+            let uniform = parameters.upload(device);
+            bindings.push(Some((
+                kind,
+                material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[albedo].view, &map.view),
+                    &uniform,
+                ),
+            )));
+        }
+        mesh.building_light_parts = bindings;
+        Ok(())
     }
 
     /// Attaches installed AO images by baked-lot draw ordinal, reusing the uploaded albedo.
@@ -1172,6 +1363,7 @@ impl PreviewRenderer {
             is_terrain: false,
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
+            building_light_parts: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -1413,15 +1605,27 @@ impl PreviewRenderer {
                 pass.set_pipeline(regular);
                 return;
             }
-            let binding = if mesh.is_baked_lot {
-                mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
-            } else if use_bloom {
-                mesh.bloom_parts.get(part).and_then(Option::as_ref)
-            } else {
-                None
-            }
-            .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
-            .unwrap_or(&self.neutral);
+            let binding = mesh
+                .baked_lot_parts
+                .get(part)
+                .and_then(Option::as_ref)
+                .or_else(|| {
+                    mesh.building_light_parts
+                        .get(part)
+                        .and_then(Option::as_ref)
+                        .map(|(_, binding)| binding)
+                })
+                .or_else(|| {
+                    if use_bloom && !mesh.is_baked_lot {
+                        mesh.bloom_parts.get(part).and_then(Option::as_ref)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding)
+                })
+                .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
             instances.encode(pass, &mesh.draws[part]);
         };
@@ -1738,19 +1942,40 @@ fn material_uniform(
     [r, g, b]: [f32; 3],
     alpha_threshold: Option<f32>,
 ) -> Buffer {
-    device.create_buffer_init(&util::BufferInitDescriptor {
-        label: Some("Preview bloom material"),
-        contents: bytemuck::bytes_of(&[
-            [factor, r, g, b],
-            [
+    MaterialParameters::new(factor, [r, g, b], alpha_threshold).upload(device)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaterialParameters {
+    bloom_and_tint: [f32; 4],
+    alpha_test: [f32; 4],
+    uv_planes: [[f32; 4]; 2],
+    room_ambient: [f32; 4],
+}
+
+impl MaterialParameters {
+    fn new(factor: f32, [r, g, b]: [f32; 3], alpha_threshold: Option<f32>) -> Self {
+        Self {
+            bloom_and_tint: [factor, r, g, b],
+            alpha_test: [
                 alpha_threshold.unwrap_or(0.),
                 f32::from(u8::from(alpha_threshold.is_some())),
                 0.,
                 0.,
             ],
-        ]),
-        usage: BufferUsages::UNIFORM,
-    })
+            uv_planes: [[0.; 4]; 2],
+            room_ambient: [0.; 4],
+        }
+    }
+
+    fn upload(&self, device: &Device) -> Buffer {
+        device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Surface material parameters"),
+            contents: bytemuck::bytes_of(self),
+            usage: BufferUsages::UNIFORM,
+        })
+    }
 }
 
 fn material_binding(

@@ -18,18 +18,27 @@ use super::structures::WallHeights;
 
 mod attachments;
 pub(super) mod camera_profile;
+mod ceiling_light;
 pub(super) mod daylight;
 pub(super) mod finishes;
+pub(super) mod floor_light;
+pub(super) mod lighting;
+pub(super) mod lighting_scene;
+mod lighting_membership;
+mod lighting_publish;
 pub(super) mod lot_context;
 pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod paint_mip;
+pub(super) mod roof_ao;
+mod roof_grid;
 pub(super) mod roofs;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
+pub(super) mod wall_ao;
 pub mod world_ground;
 pub(super) mod world_mesh;
 
@@ -96,6 +105,8 @@ pub struct InstalledLot {
 }
 
 pub(super) struct CatalogParts {
+    pub lowest_level: i32,
+    pub room_grid: Option<Vec<u8>>,
     pub instance: u64,
     pub heading: f32,
     pub origin: [f32; 3],
@@ -283,14 +294,16 @@ pub(super) fn read_lot_with_ground_context(
     for object in &mut spec.objects {
         object.position[1] -= floor_origin;
     }
-    let rooms = match rooms::read(&package, key, &mut spec, &wall_labels) {
+    let room_grid = resource(&package, lot::rooms::resource_key(key.instance));
+    let rooms = match room_grid.as_deref().map_err(|error| anyhow::anyhow!("{error:#}"))
+        .and_then(|bytes| rooms::read(&package, key, &mut spec, &wall_labels, bytes)) {
         Ok(rooms) => Some(rooms),
         Err(error) => {
             issues.push(format!("World lot rooms: {error:#}"));
             None
         }
     };
-    let roof = match roofs::read(&package, world, key) {
+    let roof = match roofs::read(&package, world, key, &heights, descriptor.level_range[0]) {
         Ok(roof) => Some(roof),
         Err(error) => {
             issues.push(format!("World lot roof: {error:#}"));
@@ -302,6 +315,8 @@ pub(super) fn read_lot_with_ground_context(
         spec,
         issues,
         catalog: CatalogParts {
+            lowest_level: descriptor.level_range[0],
+            room_grid: room_grid.ok().map(Cow::into_owned),
             instance: key.instance,
             heading: descriptor.heading,
             origin: descriptor.origin,
@@ -659,6 +674,8 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
+    pub lighting: lighting::SavedSources,
+    pub native_ids: BTreeMap<u32, u64>,
     placements: usize,
     textures: BTreeSet<Tgi>,
     fabrics: BTreeSet<Tgi>,
@@ -696,6 +713,7 @@ fn read_objects(
     let mut index = 0;
     let decoded = placements.read_records(&keys, |placement| {
         index += 1;
+        recipes.lighting.record(index, &placement, &keys, origin, world_to_lot);
         if let Some(preset) = placement
             .model_preset
             .as_ref()
@@ -763,6 +781,7 @@ fn read_objects(
             .and_then(|ordinal| keys.keys.get(&ordinal))
             .copied()
             .filter(|key| key.type_id == types::RSLT);
+        recipes.native_ids.insert(index, placement.prefix.id);
         let owner = attachments::Owner {
             native_id: placement.prefix.id,
             id: index,
@@ -819,6 +838,7 @@ fn read_objects(
             placements.record_count
         )
     })?;
+    recipes.lighting.complete = true;
     Ok(placements.record_count as usize - out.len() - attachments.pending())
 }
 

@@ -1276,23 +1276,6 @@ mod tests {
     }
 
     #[test]
-    fn game_utils_world_type_uses_the_saved_world_scope() {
-        let mut declaration = import(
-            0x0600_0001,
-            "Sims3Common.dll",
-            "GameUtils_GetWorldType",
-            "i32",
-        );
-        declaration["assembly"] = json!("ScriptCore");
-        declaration["class"] = json!("ScriptCore.GameUtils");
-        declaration["arguments"] = json!([]);
-        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
-        assert!(generated
-            .rust_source
-            .contains("crate::world_name::current_type()"));
-    }
-
-    #[test]
     fn verifies_game_time_scale_and_speed_level_abis() {
         for (entry, result, argument, target) in [
             (
@@ -1325,6 +1308,23 @@ mod tests {
                 .rust_source
                 .contains(&format!("crate::game_time::{target}")));
         }
+    }
+
+    #[test]
+    fn game_utils_world_type_uses_the_saved_world_scope() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "GameUtils_GetWorldType",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.GameUtils");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::world_name::current_type()"));
     }
 
     #[test]

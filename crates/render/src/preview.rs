@@ -9,12 +9,13 @@ mod view;
 
 pub use gpu::{
     FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, Influence,
-    InstanceBatch, InstanceBuffer, MirrorMode, OrbitCamera, ParticlePass, ParticleSprite,
-    PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, SeaMaterialSource,
-    SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame,
-    WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-    WorldTerrainPaint,
+    InstanceBatch, InstanceBuffer, InteriorSurfaceLightMap, MirrorMode, OrbitCamera, ParticlePass,
+    ParticleSprite, PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
+    SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes,
+    SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, SurfaceLightMap,
+    SurfaceLightMap as RoofAoMap, SurfaceLightMap as WallAoMap, SurfaceLightMap as CeilingLightMap,
+    TerrainPaintLayer, TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk,
+    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};

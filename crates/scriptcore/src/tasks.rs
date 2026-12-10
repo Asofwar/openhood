@@ -338,12 +338,31 @@ pub extern "system" fn oh_task_wait_saved_frame(lot_id: u64) -> i8 {
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_saved_frame", || {
         vec![lot_id.into()]
     });
+    wait_saved_frame(lot_id, || {
+        crate::saved_frames::oh_saved_produce_frame(lot_id)
+    })
+}
+
+/// Waits for a frame sampled at the managed calendar time of the requesting task.
+#[no_mangle]
+pub extern "system" fn oh_task_wait_timed_saved_frame(lot_id: u64, world_seconds: f32) -> i8 {
+    crate::record_native_call(
+        "OpenHoodTaskBridge",
+        "oh_task_wait_timed_saved_frame",
+        || vec![lot_id.into(), world_seconds.into()],
+    );
+    wait_saved_frame(lot_id, || {
+        crate::saved_frames::oh_saved_produce_timed_frame(lot_id, world_seconds)
+    })
+}
+
+fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
     if lot_id == 0 || !crate::saved_frames::has_frame_producer() {
         return 0;
     }
     let mut completed = false;
     let resumed = suspend(|task| {
-        let frame = task.external(|| crate::saved_frames::oh_saved_produce_frame(lot_id))?;
+        let frame = task.external(render)?;
         completed = frame.is_some_and(|number| number != 0);
         Ok(frame.is_some())
     });

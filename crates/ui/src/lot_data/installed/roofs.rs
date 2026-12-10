@@ -4,13 +4,15 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+use glam::{Vec2, Vec3};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, objd, rcol, texture, types};
+use oh_render::preview::prepare_mesh;
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
 
-use super::{grid_point, resource};
-use crate::lot_data::structures::{RoofWallFace, RoofWalls};
+use super::{grid_point, lot_context, resource, roof_grid::RoofSurfaceGrid};
+use crate::lot_data::structures::{RoofDetails, RoofWallFace, RoofWalls};
 
 const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
 
@@ -24,6 +26,7 @@ pub(crate) struct RoofResources {
     keys: BTreeMap<u16, Tgi>,
     instance: u64,
     world: PathBuf,
+    elevations: Vec<Option<f32>>,
 }
 
 #[derive(Default)]
@@ -33,28 +36,70 @@ pub(crate) struct Gables {
     pub atlas: Option<(Tgi, Vec<u8>)>,
 }
 
-pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofResources> {
+pub(crate) fn read(
+    package: &Package,
+    world: &Path,
+    key: Tgi,
+    heights: &lot::HeightGrid<'_>,
+    lowest_level: i32,
+) -> Result<RoofResources> {
     let roof = lot::parse_roof(&resource(
         package,
         lot::companion_key(key, types::LOT_ROOF),
     )?)?;
     let bytes = resource(package, lot::companion_key(key, types::LOT_KEYS))?;
     let keys = lot::parse_key_table(&bytes)?.keys;
+    let size = heights.size.map(|nodes| nodes - 1);
+    let elevations = roof
+        .pieces
+        .iter()
+        .map(|piece| {
+            let [start, end] = piece.floors;
+            if start != end {
+                return None;
+            }
+            let layer = u32::try_from(start.checked_sub(lowest_level)?).ok()?;
+            let [x, z] = grid_point(piece.start, size)?;
+            heights.sample(layer, x, z)
+        })
+        .collect();
     Ok(RoofResources {
         roof,
         keys,
         instance: key.instance,
         world: world.to_path_buf(),
+        elevations,
     })
 }
 
 impl RoofResources {
     /// Imports the supported roof shapes and identifies a gable with a verified atlas.
-    pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, Option<u32>) {
+    pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, RoofDetails) {
         let mut issues = Vec::new();
-        let mut atlas_gable = None;
-        for piece in &self.roof.pieces {
-            match self.surface(world, vfs, piece) {
+        let mut details = RoofDetails::default();
+        let mut saved_surfaces = Vec::new();
+        for (piece, elevation) in self.roof.pieces.iter().zip(&self.elevations) {
+            let style = match self.style(vfs, piece) {
+                Ok(style) => style,
+                Err(error) => {
+                    issues.push(format!("Roof {}: {error:#}", piece.id));
+                    continue;
+                }
+            };
+            if self.is_saved_world() && style.flags == 0 && matches!(style.kind, 1 | 5 | 6) {
+                let verified = (|| -> Result<_> {
+                    let base = elevation.context("missing authored roof elevation")?;
+                    let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?
+                        .context("unsupported authored roof grid")?;
+                    Ok((piece.id, grid))
+                })();
+                match verified {
+                    Ok(surface) => saved_surfaces.push(surface),
+                    Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
+                }
+                continue;
+            }
+            match self.surface(world, vfs, piece, style) {
                 Ok((mut roof, texture)) => {
                     let material = world.materials.len() as u32;
                     world.materials.push(MaterialSpec {
@@ -66,7 +111,7 @@ impl RoofResources {
                     // The atlas layout is known for an unobstructed TallGable.
                     if self.roof.pieces.len() == 1 {
                         match check_gable_atlas(vfs, texture) {
-                            Ok(()) => atlas_gable = Some(roof.id),
+                            Ok(()) => details.atlas_gable = Some(roof.id),
                             Err(error) => issues.push(format!("Roof {} atlas: {error:#}", roof.id)),
                         }
                     }
@@ -75,7 +120,94 @@ impl RoofResources {
                 Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
             }
         }
-        (issues, atlas_gable)
+        if !saved_surfaces.is_empty() {
+            if let Err(error) = self.saved_surface_faces(saved_surfaces, &mut details, &mut issues)
+            {
+                issues.push(format!("Saved roof surfaces: {error:#}"));
+            }
+        }
+        (issues, details)
+    }
+
+    fn is_saved_world(&self) -> bool {
+        self.world
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("nhd"))
+    }
+
+    fn saved_surface_faces(
+        &self,
+        grids: Vec<(u32, RoofSurfaceGrid)>,
+        details: &mut RoofDetails,
+        issues: &mut Vec<String>,
+    ) -> Result<()> {
+        let package = Package::open(&self.world)?;
+        let model = lot_context::read_opaque_distance(&package, self.instance)?;
+        let atlas = Tgi {
+            type_id: types::DDS,
+            group: DISTANCE_MODEL_GROUP,
+            instance: self.instance,
+        };
+        ensure!(
+            model.textures.iter().flatten().all(|key| *key == atlas),
+            "saved roof triangles need their original lot atlas"
+        );
+        let mut covered = vec![false; grids.len()];
+        let mut mesh = rcol::Mesh::default();
+        let mut textures = Vec::new();
+        let mut ao_textures = Vec::new();
+        for (draw, mut part) in model.mesh.parts.into_iter().enumerate() {
+            let first = mesh.indices.len();
+            for triangle in model.mesh.indices[part.indices.clone()].as_chunks::<3>().0 {
+                let indices = triangle.map(|index| index as usize);
+                let positions = indices.map(|index| model.mesh.positions[index]);
+                let [a, b, c] = positions.map(Vec3::from_array);
+                let area = (b - a).cross(c - a).y * 0.5;
+                if area <= 0. || (a.y == b.y && b.y == c.y) {
+                    continue;
+                }
+                let Some(ordinal) = grids
+                    .iter()
+                    .position(|(_, grid)| matches_surface(grid, positions))
+                else {
+                    continue;
+                };
+                covered[ordinal] = true;
+                #[cfg(test)]
+                {
+                    *details.saved_areas.entry(grids[ordinal].0).or_default() += area;
+                }
+                let base = u32::try_from(mesh.positions.len())?;
+                mesh.positions.extend(positions);
+                mesh.normals
+                    .extend(indices.map(|index| model.mesh.normals[index]));
+                mesh.uvs.extend(indices.map(|index| model.mesh.uvs[index]));
+                if !model.mesh.vertex_colors.is_empty() {
+                    mesh.vertex_colors
+                        .extend(indices.map(|index| model.mesh.vertex_colors[index]));
+                }
+                mesh.indices.extend([base, base + 1, base + 2]);
+            }
+            if mesh.indices.len() > first {
+                part.indices = first..mesh.indices.len();
+                mesh.parts.push(part);
+                textures.push(model.textures[draw]);
+                ao_textures.push(model.ao_textures[draw]);
+            }
+        }
+        for ((id, _), covered) in grids.into_iter().zip(covered) {
+            if !covered {
+                issues.push(format!("Roof {id}: no verified saved triangles"));
+            }
+        }
+        ensure!(!mesh.parts.is_empty(), "no verified saved roof surfaces");
+        details.saved = Some(lot_context::ContextModel {
+            instance: self.instance,
+            mesh: prepare_mesh(&mesh)?,
+            textures,
+            ao_textures,
+        });
+        Ok(())
     }
 
     pub(in crate::lot_data) fn gable_walls(
@@ -176,11 +308,8 @@ impl RoofResources {
         world: &LotSpec,
         vfs: &Vfs,
         piece: &lot::RoofPiece,
+        style: objd::RoofStyle,
     ) -> Result<(RoofSpec, Tgi)> {
-        let style_key = self
-            .key(piece.shape_ref, types::ROOF_STYLE)
-            .context("missing roof style")?;
-        let style = objd::parse_roof_style(&read_catalog(vfs, style_key)?)?;
         ensure!(
             style.kind == 2 && style.flags == 0,
             "unsupported roof shape {}",
@@ -240,12 +369,63 @@ impl RoofResources {
         Ok((roof, texture.texture))
     }
 
+    fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {
+        let key = self
+            .key(piece.shape_ref, types::ROOF_STYLE)
+            .context("missing roof style")?;
+        Ok(objd::parse_roof_style(&read_catalog(vfs, key)?)?)
+    }
+
     fn key(&self, ordinal: u16, type_id: u32) -> Option<Tgi> {
         self.keys
             .get(&ordinal)
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+fn matches_surface(grid: &RoofSurfaceGrid, points: [[f32; 3]; 3]) -> bool {
+    // The stored position and interpolated elevation agree within one millimetre.
+    const TOLERANCE: f32 = 0.001;
+    let width = grid.max[0] - grid.min[0];
+    let depth = grid.max[1] - grid.min[1];
+    if !points.iter().all(|&[x, y, z]| {
+        let u = 2. * x - grid.min[0] as f32;
+        let v = 2. * z - grid.min[1] as f32;
+        let [u_node, v_node] = [u.round(), v.round()];
+        (0. ..=width as f32).contains(&u_node)
+            && (0. ..=depth as f32).contains(&v_node)
+            && (u - u_node).abs() < TOLERANCE
+            && (v - v_node).abs() < TOLERANCE
+            && (grid.vertex(u_node as usize, v_node as usize)[1] - y).abs() < TOLERANCE
+    }) {
+        return false;
+    }
+    let center = points.map(Vec3::from_array).into_iter().sum::<Vec3>() / 3.;
+    let local = Vec2::new(
+        2. * center.x - grid.min[0] as f32,
+        2. * center.z - grid.min[1] as f32,
+    );
+    let x = (local.x.floor() as usize).min(width - 1);
+    let z = (local.y.floor() as usize).min(depth - 1);
+    grid.cell_triangles(x, z).into_iter().any(|corners| {
+        let [a, b, c] = corners.map(|[x, z]| Vec2::new(x as f32, z as f32));
+        let offset = local - a;
+        let area = (b - a).perp_dot(c - a);
+        let u = offset.perp_dot(c - a) / area;
+        let v = (b - a).perp_dot(offset) / area;
+        let w = 1. - u - v;
+        let weights = [w, u, v];
+        weights.iter().all(|&weight| weight >= -TOLERANCE)
+            && ((corners
+                .into_iter()
+                .zip(weights)
+                .map(|([x, z], weight)| grid.vertex(x, z)[1] * weight)
+                .sum::<f32>())
+                - center.y)
+                .abs()
+                < TOLERANCE
+    })
 }
 
 fn check_gable_atlas(vfs: &Vfs, key: Tgi) -> Result<()> {
@@ -324,6 +504,63 @@ fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 save and installed roof catalog"]
+    fn saved_aurora_building_restores_every_detailed_roof() -> Result<()> {
+        let save = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game directory")?;
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 0xae66_0050_4969_0af0,
+        };
+        let mut installed = super::super::read_lot(Path::new(&save), key)?;
+        let roof = installed
+            .catalog
+            .roof
+            .take()
+            .context("missing saved roof")?;
+        assert_eq!(roof.roof.pieces.len(), 17);
+        let game = oh_vfs::GameInstall::discover_with_user_content(Path::new(&game), None)?;
+        let vfs = Vfs::new(game.sources().to_vec())?;
+        let (issues, details) = roof.apply(&mut installed.spec, &vfs);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(details.saved_areas.len(), 17);
+        let model = details.saved.context("missing saved roof mesh")?;
+        let [Some(key)] = model.textures.as_slice() else {
+            anyhow::bail!("expected one saved roof atlas");
+        };
+        assert_eq!(key.instance, 0xae66_0050_4969_0af0);
+        assert_eq!(key.group, DISTANCE_MODEL_GROUP);
+        assert!(matches!(model.ao_textures.as_slice(), [Some(_)]));
+        let package = Package::open(Path::new(&save))?;
+        let bytes = resource(&package, *key)?;
+        let atlas = texture::parse(&bytes)?;
+        assert_eq!(atlas.mips()[0].dimensions(), (1024, 512));
+        let triangle_count = model.mesh.triangles.len() / 3;
+        eprintln!("{triangle_count} verified saved roof triangles, atlas {key}");
+        assert_eq!(triangle_count, 98);
+        let mut shared_area = [0.; 2];
+        for (piece, elevation) in roof.roof.pieces.iter().zip(&roof.elevations) {
+            let base = elevation.context("missing roof elevation")?;
+            let style = roof.style(&vfs, piece)?;
+            let grid = RoofSurfaceGrid::new(installed.spec.size, piece, style.kind, base)?
+                .context("missing roof surface grid")?;
+            let area = details.saved_areas[&piece.id];
+            let bounds_area = (grid.max[0] - grid.min[0]) * (grid.max[1] - grid.min[1]);
+            let expected = bounds_area as f32 * 0.25;
+            if matches!(piece.id, 132 | 133) {
+                // Both pieces match one triangle on their common plane.
+                shared_area[0] += area;
+                shared_area[1] += expected;
+            } else {
+                assert!((area - expected).abs() < 0.001, "roof {}", piece.id);
+            }
+        }
+        assert_eq!(shared_area, [432.; 2]);
+        Ok(())
+    }
 
     #[test]
     fn gable_faces_keep_the_original_uvs_and_require_a_complete_profile() {

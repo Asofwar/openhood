@@ -24,8 +24,7 @@ use oh_world::lot_detail::{Components, Registry as LotDetails, Request as Detail
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
-type ProduceFrame = extern "system" fn(u64) -> u64;
-type SetFrameProducer = extern "system" fn(Option<ProduceFrame>) -> i32;
+type SetFrameProducer = extern "system" fn(Option<extern "system" fn(u64, f32) -> u64>) -> i32;
 type LotDetailCallback = extern "system" fn(u64, u32) -> i32;
 type SetLotDetailCallback = extern "system" fn(Option<LotDetailCallback>) -> i32;
 type LotSpatialReadiness = extern "system" fn(u64) -> i32;
@@ -47,7 +46,7 @@ impl SavedSceneBinding {
         let library = unsafe { libloading::Library::new(library) }
             .context("open the frame producer library mapped into Mono")?;
         // SAFETY: this export is defined as SetFrameProducer by oh-scriptcore.
-        let setter = *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_frame_producer") }
+        let setter = *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_timed_frame_producer") }
             .context("find the saved frame registration export")?;
         // SAFETY: both exports carry the LotDetailCallback ABI defined by oh-scriptcore.
         let detail_status_setter =
@@ -109,7 +108,7 @@ impl Drop for SavedSceneBinding {
     }
 }
 
-extern "system" fn produce_frame(lot_id: u64) -> u64 {
+extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
     catch_unwind(AssertUnwindSafe(|| {
         let result = REQUESTS
             .lock()
@@ -118,7 +117,7 @@ extern "system" fn produce_frame(lot_id: u64) -> u64 {
                 requests
                     .as_ref()
                     .context("saved scene producer is unavailable")
-                    .and_then(|requests| request_frame(requests, lot_id))
+                    .and_then(|requests| request_frame(requests, lot_id, world_seconds.is_finite().then_some(world_seconds)))
             });
         match result {
             Ok(frame) => {
@@ -186,6 +185,7 @@ struct CompletedSavedFrame {
 
 struct FrameRequest {
     lot_id: u64,
+    world_seconds: Option<f32>,
     reply: Sender<Result<CompletedSavedFrame>>,
 }
 
@@ -322,11 +322,11 @@ impl Drop for SavedSceneWorker {
     }
 }
 
-fn request_frame(requests: &SceneRequests, lot_id: u64) -> Result<CompletedSavedFrame> {
+fn request_frame(requests: &SceneRequests, lot_id: u64, world_seconds: Option<f32>) -> Result<CompletedSavedFrame> {
     let (reply, frame) = mpsc::channel();
     requests
         .sender
-        .send(SceneRequest::Frame(FrameRequest { lot_id, reply }))
+        .send(SceneRequest::Frame(FrameRequest { lot_id, world_seconds, reply }))
         .context("submit a saved-lot render request")?;
     frame
         .recv()
@@ -585,7 +585,7 @@ mod tests {
         // SAFETY: the test explicitly selects its locally generated oh-scriptcore DLL.
         let library = unsafe { libloading::Library::new(&dll) }?;
         // SAFETY: the oh-scriptcore export accepts a lot ID and returns a frame number.
-        let produce = unsafe { library.get::<ProduceFrame>(b"oh_saved_produce_frame") }?;
+        let produce = unsafe { library.get::<extern "system" fn(u64) -> u64>(b"oh_saved_produce_frame") }?;
         assert_eq!(produce(lot_id), 0);
         {
             let binding =
@@ -598,7 +598,7 @@ mod tests {
 
             let started = std::time::Instant::now();
             loop {
-                let frame = request_frame(requests, lot_id)?;
+                let frame = request_frame(requests, lot_id, None)?;
                 let detail = requests.details.lock().unwrap().status(0, 0);
                 assert_ne!(detail, Status::Complete, "a standalone renderer has no native lot");
                 let elapsed = started.elapsed();

@@ -33,6 +33,7 @@ fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
             if object.prefix.id == 0xae66_0050_4b91_4040 {
                 found.push((
                     object.lighting_dimmer,
+                    object.lighting_color,
                     keys.keys[&object.lighting_ref.unwrap()],
                 ));
             }
@@ -42,6 +43,7 @@ fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
         found,
         [(
             Some(1.5),
+            Some([1.0, 0.812, 0.565]),
             Tgi {
                 type_id: 0x03b4_c61d,
                 group: 0,

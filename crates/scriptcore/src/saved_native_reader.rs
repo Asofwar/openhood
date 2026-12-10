@@ -824,6 +824,26 @@ pub(super) fn set_time_controller_period(guid: u64, bone: u32, period: f32) -> O
         .map(|controller| controller.set_period(bone, period))
 }
 
+#[cfg(native_stubs)]
+pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_frame::ClockTrackV1>> {
+    let readers = READERS.lock().ok()?;
+    let mut tracks = Vec::new();
+    let Some(reader) = readers.active.as_ref() else {
+        return Some(tracks);
+    };
+    for (&guid, controller) in &reader.time_controllers {
+        let belongs_to_lot = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+            .is_some_and(|object| object.group == lot);
+        if belongs_to_lot {
+            controller.frame_tracks(guid, seconds, &mut tracks);
+        }
+    }
+    Some(tracks)
+}
+
 /// Samples a loaded object's registered clock channel at the given world time of day.
 ///
 /// The result is a local-space quaternion in XYZW order.
