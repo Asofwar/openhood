@@ -4,10 +4,10 @@ use super::{table, Error, Reader};
 
 const MAX_CONTROLLER_DEPTH: u8 = 32;
 
-pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<u16, Error> {
+pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<(u16, usize), Error> {
     let rig = u16::from_le_bytes(reader.array()?);
     if reader.array::<1>()? == [0] {
-        return Ok(rig);
+        return Ok((rig, 0));
     }
     read_version(reader, 1, "lot animation controller table")?;
     let count = bounded_count(reader, 12)?;
@@ -15,7 +15,7 @@ pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<u16, Error> {
         reader.skip(4)?; // Controller slot.
         read_controller(reader, 0)?;
     }
-    Ok(rig)
+    Ok((rig, count))
 }
 
 fn read_controller(reader: &mut Reader<'_>, depth: u8) -> Result<(), Error> {
@@ -157,7 +157,7 @@ mod tests {
         }
         data.push(0xff);
         let mut reader = Reader::new(&data, "test animation");
-        read_component(&mut reader).unwrap();
+        assert_eq!(read_component(&mut reader).unwrap(), (0, 1));
         assert_eq!(reader.remaining(), [0xff]);
     }
 
@@ -177,7 +177,14 @@ mod tests {
         data.push(0xff);
 
         let mut reader = Reader::new(&data, "test animation actor controller");
-        read_component(&mut reader).unwrap();
+        assert_eq!(read_component(&mut reader).unwrap(), (0, 1));
+        assert_eq!(reader.remaining(), [0xff]);
+    }
+
+    #[test]
+    fn reads_an_animator_without_saved_controller_slots() {
+        let mut reader = Reader::new(&[0x34, 0x12, 0, 0xff], "test static animator");
+        assert_eq!(read_component(&mut reader).unwrap(), (0x1234, 0));
         assert_eq!(reader.remaining(), [0xff]);
     }
 }

@@ -74,6 +74,7 @@ pub struct Skeleton {
     parents: Vec<Option<usize>>,
     order: Vec<usize>,
     inverse_bind: Vec<Mat4>,
+    shape_corrections: Option<Vec<Mat4>>,
 }
 
 impl Skeleton {
@@ -85,7 +86,7 @@ impl Skeleton {
             "unsupported skeleton version {}",
             file.version
         );
-        Self::from_joints(file.joints)
+        Self::from_joints(file.joints, None)
     }
 
     /// Builds the pose and inverse binds using a rig's stored bone hashes as joint IDs.
@@ -106,19 +107,24 @@ impl Skeleton {
                 Ok(Joint {
                     id: bone.hash,
                     parent,
-                    name: bone.name.to_owned(),
+                    name: bone.name.to_string(),
                     rest: Transform {
                         translation: Vec3::from_array(bone.translation),
                         rotation: Quat::from_array(bone.rotation),
-                        scale: Vec3::from_array(bone.scale),
+                        scale: if bone.scale_shear.is_some() && bone.scale.iter().any(|s| *s <= 0.)
+                        {
+                            Vec3::ONE
+                        } else {
+                            Vec3::from_array(bone.scale)
+                        },
                     },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::from_joints(joints)
+        Self::from_joints(joints, Some(rig))
     }
 
-    fn from_joints(mut joints: Vec<Joint>) -> Result<Self> {
+    fn from_joints(mut joints: Vec<Joint>, rig: Option<&Rig<'_>>) -> Result<Self> {
         let mut indices = BTreeMap::new();
         for (slot, joint) in joints.iter_mut().enumerate() {
             ensure!(
@@ -165,13 +171,43 @@ impl Skeleton {
             visit += 1;
         }
         ensure!(order.len() == joints.len(), "disconnected joint cycle");
+        let shape_corrections = rig
+            .filter(|rig| rig.bones.iter().any(|bone| bone.scale_shear.is_some()))
+            .map(|rig| {
+                rig.bones
+                    .iter()
+                    .zip(&joints)
+                    .map(|(bone, joint)| {
+                        let Some(rows) = bone.scale_shear else {
+                            return Mat4::IDENTITY;
+                        };
+                        let [x, y, z] = joint.rest.scale.to_array();
+                        let cols = [
+                            [rows[0][0] / x, rows[1][0] / y, rows[2][0] / z, 0.],
+                            [rows[0][1] / x, rows[1][1] / y, rows[2][1] / z, 0.],
+                            [rows[0][2] / x, rows[1][2] / y, rows[2][2] / z, 0.],
+                            [0., 0., 0., 1.],
+                        ];
+                        Mat4::from_cols_array_2d(&cols)
+                    })
+                    .collect::<Vec<_>>()
+            });
         let rest: Vec<_> = joints.iter().map(|joint| joint.rest).collect();
-        let rest_world = world_matrices(&rest, &parents, &order)?;
+        let rest_world = world_matrices(&rest, &parents, &order, shape_corrections.as_deref())?;
         let inverse_bind = rest_world
             .iter()
-            .map(|matrix| {
-                let inverse = Mat4::from(Affine3A::from_mat4(*matrix).inverse());
-                ensure!(inverse.is_finite(), "non-finite inverse bind");
+            .enumerate()
+            .map(|(slot, matrix)| {
+                let inverse = rig
+                    .and_then(|rig| rig.bones[slot].inverse_bind)
+                    .map_or_else(
+                        || Mat4::from(Affine3A::from_mat4(*matrix).inverse()),
+                        |bind| Mat4::from_cols_array_2d(&bind),
+                    );
+                ensure!(
+                    inverse.is_finite() && inverse.determinant() != 0.,
+                    "invalid inverse bind"
+                );
                 Ok(inverse)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -181,6 +217,7 @@ impl Skeleton {
             parents,
             order,
             inverse_bind,
+            shape_corrections,
         })
     }
 
@@ -263,7 +300,12 @@ impl Skeleton {
     }
 
     pub(super) fn evaluate_owned(&self, local: Vec<Transform>) -> Result<Pose> {
-        let world = world_matrices(&local, &self.parents, &self.order)?;
+        let world = world_matrices(
+            &local,
+            &self.parents,
+            &self.order,
+            self.shape_corrections.as_deref(),
+        )?;
         let skinning: Vec<_> = world
             .iter()
             .zip(&self.inverse_bind)
@@ -285,11 +327,14 @@ fn world_matrices(
     local: &[Transform],
     parents: &[Option<usize>],
     order: &[usize],
+    shape_corrections: Option<&[Mat4]>,
 ) -> Result<Vec<Mat4>> {
     let mut matrices = vec![Mat4::IDENTITY; local.len()];
     for &slot in order {
-        let matrix =
-            parents[slot].map_or(Mat4::IDENTITY, |parent| matrices[parent]) * local[slot].matrix();
+        let local_matrix = local[slot].matrix();
+        let local_matrix =
+            shape_corrections.map_or(local_matrix, |corrections| local_matrix * corrections[slot]);
+        let matrix = parents[slot].map_or(Mat4::IDENTITY, |parent| matrices[parent]) * local_matrix;
         let determinant = matrix.determinant();
         ensure!(
             matrix.is_finite() && determinant.is_finite() && determinant != 0.,

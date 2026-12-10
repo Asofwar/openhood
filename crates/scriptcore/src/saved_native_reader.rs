@@ -128,7 +128,7 @@ struct Reader {
     #[cfg(native_stubs)]
     visual_bindings: HashMap<u64, VisualBinding>,
     #[cfg(native_stubs)]
-    animation_rigs: HashMap<u64, Tgi>,
+    animation_rigs: HashMap<u64, (Tgi, bool)>,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -376,7 +376,7 @@ impl SavedNativeReader {
     pub(crate) fn set_visual_bindings(
         &self,
         bindings: HashMap<u64, VisualBinding>,
-        animation_rigs: HashMap<u64, Tgi>,
+        animation_rigs: HashMap<u64, (Tgi, bool)>,
     ) -> Result<()> {
         let mut readers = READERS
             .lock()
@@ -923,6 +923,17 @@ pub(super) fn object_slot_resource(guid: u64) -> Option<Tgi> {
 }
 
 #[cfg(native_stubs)]
+pub(super) fn static_slot_rig(guid: u64) -> Option<Tgi> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let &(rig, has_controllers) = reader.animation_rigs.get(&guid)?;
+    if has_controllers || reader.time_controllers.contains_key(&guid) {
+        return None;
+    }
+    (rig.type_id == oh_formats::types::RIG).then_some(rig)
+}
+
+#[cfg(native_stubs)]
 pub(super) fn attach_effect_to_slot(
     child: u64,
     key: Tgi,
@@ -964,7 +975,22 @@ pub(super) fn attach_effect_to_slot(
         parent_key == Some(key),
         "attachment parent slot resource changed"
     );
-    Ok(world.attach_effect_to_saved_slot(child, offset, slot))
+    let attached = world.attach_effect_to_saved_slot(child, offset, slot);
+    if attached
+        && slot.resting_bone_frame.is_some()
+        && std::env::var_os("OPENHOOD_NATIVE_TRACE_CLASS").is_some_and(|class| class == "ScriptCore.Slots")
+    {
+        if let Some(pose) = world.world_pose(child) {
+            use std::io::{self, Write};
+            let [x, y, z] = pose.position;
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\tAttached effect {child:016X} to object {parent:016X} bone {:08X} at [{x:.5}, {y:.5}, {z:.5}]",
+                slot.bone_hash
+            );
+        }
+    }
+    Ok(attached)
 }
 
 #[cfg(native_stubs)]
@@ -999,7 +1025,7 @@ pub(super) fn object_time_controller_source(
     let rig = reader
         .animation_rigs
         .get(&guid)
-        .copied()
+        .map(|&(rig, _)| rig)
         .filter(|_| !reader.dynamic.contains_key(&guid));
     Some((
         reader.handle,
@@ -1022,6 +1048,7 @@ pub(super) fn install_time_controller(
         .filter(|reader| reader.handle == handle && reader.world.handle_for_guid(guid).is_some())
     {
         reader.time_controllers.insert(guid, controller);
+        reader.world.invalidate_resting_attachment_bones(guid);
     }
 }
 

@@ -127,6 +127,8 @@ pub struct Placement<'a> {
     pub model_keys: Option<[u16; 3]>,
     /// Resource ordinal stored by the native Animation component.
     pub animation_ref: Option<u16>,
+    /// Saved controller slots in the Animation component's version 1 table.
+    pub animation_controller_count: usize,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
     pub visual_state: Option<(u32, u32)>,
     /// Version-six script metadata if this placement has a verified managed link.
@@ -159,6 +161,7 @@ impl<'a> Placements<'a> {
             let mut model_material = None;
             let mut model_keys = None;
             let mut animation_ref = None;
+            let mut animation_controller_count = 0;
             let mut visual_state = None;
             let mut script = None;
             for hash in &prefix.components {
@@ -196,7 +199,10 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (0xee17_c6ad, 7) => {
-                        animation::read_component(&mut reader).map(|key| animation_ref = Some(key))
+                        animation::read_component(&mut reader).map(|(key, count)| {
+                            animation_ref = Some(key);
+                            animation_controller_count = count;
+                        })
                     }
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
                     (PHYSICS_COMPONENT, 0) => {
@@ -247,6 +253,7 @@ impl<'a> Placements<'a> {
                 model_material,
                 model_keys,
                 animation_ref,
+                animation_controller_count,
                 visual_state,
                 script,
                 record_bytes: &records[..records.len() - reader.remaining().len()],

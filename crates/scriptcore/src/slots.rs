@@ -10,7 +10,10 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::lot;
-use oh_world::native_objects::{attachment::NativeSlotFrame, NativeParent, NativeTransform};
+use oh_world::native_objects::{
+    attachment::{resting_bone_frame, NativeSlotFrame},
+    NativeParent, NativeTransform,
+};
 
 use crate::{resources, save_resource_scope, saved_native_reader};
 
@@ -61,7 +64,7 @@ pub(super) fn slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
         return ptr::null_mut();
     };
     let result = read_slot_resource(key, |bytes| category.parse_names(bytes))
-        .and_then(|names| allocate_names(&names));
+        .and_then(|names| allocate_words(&names));
     match result {
         Ok(buffer) => buffer,
         Err(_) => {
@@ -177,6 +180,7 @@ pub(super) unsafe fn attach_to_slot_with_offset(
         else {
             return Ok(false);
         };
+        let resting_bone_frame = resolve_resting_slot_bone(parent, slot.bone_hash);
         saved_native_reader::attach_effect_to_slot(
             child,
             key,
@@ -192,6 +196,7 @@ pub(super) unsafe fn attach_to_slot_with_offset(
             NativeSlotFrame {
                 matrix: slot.matrix,
                 bone_hash: slot.bone_hash,
+                resting_bone_frame,
             },
         )
     };
@@ -204,6 +209,30 @@ pub(super) unsafe fn attach_to_slot_with_offset(
                 "Cannot attach effect {child:016X} to slot {name:08X} on {parent:016X}: {error:#}"
             );
             0
+        }
+    }
+}
+
+fn resolve_resting_slot_bone(parent: u64, bone: u32) -> Option<[[f32; 4]; 3]> {
+    if bone == 0 {
+        return None;
+    }
+    let key = saved_native_reader::static_slot_rig(parent)?;
+    let decoded = (|| -> Result<_> {
+        let Some(bytes) = crate::object_factory::saved_or_catalog(key)? else {
+            return Ok(None);
+        };
+        let rig = oh_formats::rig::parse(&bytes)?;
+        Ok(resting_bone_frame(&rig, bone))
+    })();
+    match decoded {
+        Ok(frame) => frame,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot resolve slot pose on {parent:016X} from rig {key}: {error:#}"
+            );
+            None
         }
     }
 }
@@ -225,7 +254,7 @@ fn attachment_rotation(axis: [f32; 3], radians: f32) -> Result<[f32; 4]> {
     Ok([axis[0] * sin, axis[1] * sin, axis[2] * sin, cos])
 }
 
-fn allocate_names(names: &[u32]) -> Result<*mut c_void> {
+pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
     if names.is_empty() {
         return Ok(ptr::null_mut());
     }

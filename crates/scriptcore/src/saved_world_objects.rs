@@ -62,6 +62,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) model_source: Option<Tgi>,
     #[cfg(native_stubs)]
     pub(crate) animation_rig: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) animation_has_controllers: bool,
     pub(crate) visual_state: Option<(u32, u32)>,
     pub(crate) script: Option<SavedScriptLink>,
 }
@@ -341,6 +343,8 @@ fn join_placement(
             .transpose()
             .context("saved animation resource reference")?
             .flatten(),
+        #[cfg(native_stubs)]
+        animation_has_controllers: placement.animation_controller_count != 0,
         model_source: placement
             .model_keys
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())

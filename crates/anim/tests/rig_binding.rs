@@ -1,30 +1,34 @@
 use glam::{Mat4, Vec3};
-use oh_anim::Skeleton;
+use oh_anim::{Clip, Playback, Skeleton};
 use oh_formats::morphs::BoneDelta;
 use oh_formats::rig::{Bone, Rig};
 
 #[test]
 fn resolves_forward_parent_by_hash_and_evaluates_the_rest_pose() {
     let root = Bone {
-        name: "base",
+        name: "base".into(),
         hash: 0xf123_0001,
         parent: None,
         translation: [0., 2., 0.],
         rotation: [0., 0., 0.5, 0.5],
         scale: [1., 1., 1.],
+        scale_shear: None,
+        inverse_bind: None,
     };
     let tip = Bone {
-        name: "tip",
+        name: "tip".into(),
         hash: 0x8123_abcd,
         parent: Some(1),
         translation: [1., 0., 0.],
         rotation: [0., 0., 0., 1.],
         scale: [1., 2., 1.],
+        scale_shear: None,
+        inverse_bind: None,
     };
     let mut rig = Rig {
         major: 4,
         minor: 2,
-        name: "example",
+        name: "example".into(),
         bones: vec![tip, root],
     };
     let skeleton = Skeleton::from_rig(&rig).unwrap();
@@ -41,6 +45,50 @@ fn resolves_forward_parent_by_hash_and_evaluates_the_rest_pose() {
 
     rig.bones[0].hash = rig.bones[1].hash;
     assert!(Skeleton::from_rig(&rig).is_err());
+}
+
+#[test]
+fn granny_pose_preserves_the_shear_and_authored_inverse_bind() {
+    let inverse = Mat4::from_translation(Vec3::new(9., 8., 7.));
+    let root = Bone {
+        name: "fixture".into(),
+        hash: 1,
+        parent: None,
+        translation: [1., 2., 3.],
+        rotation: [
+            0.,
+            0.,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+        scale: [2., 3., 4.],
+        scale_shear: Some([[2., 0.5, 0.], [0., 3., 0.], [0., 0., 4.]]),
+        inverse_bind: Some(inverse.to_cols_array_2d()),
+    };
+    let rig = Rig {
+        major: 6,
+        minor: 0,
+        name: "example".into(),
+        bones: vec![root],
+    };
+    let skeleton = Skeleton::from_rig(&rig).unwrap();
+    let pose = skeleton.rest_pose().unwrap();
+    assert!(pose.world()[0]
+        .transform_point3(Vec3::Y)
+        .abs_diff_eq(Vec3::new(-2., 2.5, 3.), 0.0001));
+    assert_eq!(skeleton.inverse_bind(), [inverse]);
+    assert_eq!(pose.skinning()[0], pose.world()[0] * inverse);
+
+    let clip = Clip::from_json(
+        br#"{"version":1,"duration":1,"tracks":[{"joint":1,"translation":[{"time":1,"value":[4,5,6]}]}]}"#,
+        &skeleton,
+    )
+    .unwrap();
+    let animated = clip.sample(&skeleton, 1., Playback::Clamp).unwrap();
+    assert!(animated.world()[0]
+        .transform_point3(Vec3::Y)
+        .abs_diff_eq(Vec3::new(1., 5.5, 6.), 0.0001));
+    assert_eq!(animated.skinning()[0], animated.world()[0] * inverse);
 }
 
 #[test]

@@ -1051,7 +1051,9 @@ fn stage_native_world(
         let animation_rigs = saved
             .objects
             .iter()
-            .filter_map(|object| Some((object.guid, object.animation_rig?)))
+            .filter_map(|object| {
+                Some((object.guid, (object.animation_rig?, object.animation_has_controllers)))
+            })
             .collect();
         handles.set_visual_bindings(bindings, animation_rigs)?;
     }

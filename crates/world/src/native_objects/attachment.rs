@@ -3,7 +3,7 @@
 use bevy_ecs::component::Component;
 
 use super::{
-    affine, compose, finite_matrix, NativeObjectState, NativeObjects, NativeTransform,
+    affine, compose, finite_matrix, Affine, NativeObjectState, NativeObjects, NativeTransform,
     NativeWorldPose,
 };
 
@@ -14,9 +14,27 @@ pub struct NativeSlotFrame {
     pub matrix: [[f32; 4]; 3],
     /// Nonzero when this slot follows a named animation bone.
     pub bone_hash: u32,
+    /// Current model-space bone frame when the saved animator is at rest.
+    pub resting_bone_frame: Option<[[f32; 4]; 3]>,
 }
 
 impl NativeObjects {
+    /// Stops using the rest pose for slots whose parent has started animation.
+    pub fn invalidate_resting_attachment_bones(&mut self, parent: u64) {
+        for child in self.dynamic.values() {
+            let follows_parent = self
+                .world
+                .get::<NativeObjectState>(child.entity)
+                .and_then(|state| state.transform?.parent)
+                .is_some_and(|link| link.guid == parent);
+            if follows_parent {
+                if let Some(mut slot) = self.world.get_mut::<NativeSlotFrame>(child.entity) {
+                    slot.resting_bone_frame = None;
+                }
+            }
+        }
+    }
+
     /// Attaches an effect's Transform to a slot of a saved object.
     ///
     /// Reattaching to the same slot updates the offset and returns false, as native does.
@@ -39,6 +57,10 @@ impl NativeObjects {
             || parent_state.transform.is_none()
             || self.effect(guid).is_none()
             || !finite_matrix(&slot.matrix)
+            || slot
+                .resting_bone_frame
+                .as_ref()
+                .is_some_and(|bone| !finite_matrix(bone))
             || !finite_matrix(&affine(offset))
         {
             return false;
@@ -67,13 +89,50 @@ impl NativeObjects {
         transform: NativeTransform,
         slot: &NativeSlotFrame,
     ) -> Option<NativeWorldPose> {
-        if slot.bone_hash != 0 {
-            // Live animation is the position authority for a bone-driven slot.
-            return None;
-        }
         let parent = self.world_pose(transform.parent?.guid)?;
         let local = compose(&slot.matrix, &affine(transform));
+        let local = if slot.bone_hash != 0 {
+            compose(&slot.resting_bone_frame?, &local)
+        } else {
+            local
+        };
         let world = parent.transform_affine(local);
         finite_matrix(&world).then(|| NativeWorldPose::from_affine(world))
     }
+}
+
+/// Composes the authored rest transforms from the root to the selected bone.
+pub fn resting_bone_frame(rig: &oh_formats::rig::Rig<'_>, hash: u32) -> Option<[[f32; 4]; 3]> {
+    let mut matches = rig.bones.iter().filter(|bone| bone.hash == hash);
+    let mut bone = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mut matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    for _ in 0..rig.bones.len() {
+        matrix = compose(&local_bone_frame(bone)?, &matrix);
+        let Some(parent) = bone.parent else {
+            return finite_matrix(&matrix).then_some(matrix);
+        };
+        bone = rig.bones.get(parent)?;
+    }
+    None
+}
+
+fn local_bone_frame(bone: &oh_formats::rig::Bone<'_>) -> Option<Affine> {
+    let norm = bone.rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !(norm.is_finite() && norm > 0.) {
+        return None;
+    }
+    let transform = affine(NativeTransform {
+        position: bone.translation,
+        rotation: bone.rotation.map(|v| v / norm),
+        parent: None,
+    });
+    let shape = bone.scale_shear.unwrap_or_else(|| {
+        let [x, y, z] = bone.scale;
+        [[x, 0., 0.], [0., y, 0.], [0., 0., z]]
+    });
+    let scaled = shape.map(|[x, y, z]| [x, y, z, 0.]);
+    Some(compose(&transform, &scaled))
 }

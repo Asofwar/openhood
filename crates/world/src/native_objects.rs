@@ -1273,6 +1273,7 @@ mod tests {
         let frame = NativeSlotFrame {
             matrix: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
             bone_hash: 0,
+            resting_bone_frame: None,
         };
         assert!(world.attach_effect_to_saved_slot(2, child, frame));
         assert_eq!(world.get(effect).unwrap().transform, Some(child));
@@ -1291,6 +1292,18 @@ mod tests {
             }
         ));
         assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert!(world.world_pose(2).is_none());
+        assert!(!world.attach_effect_to_saved_slot(
+            2,
+            child,
+            NativeSlotFrame {
+                bone_hash: 8,
+                resting_bone_frame: Some([[2., 0., 0., 5.], [0., 1., 0., 0.], [0., 0., 1., 0.]]),
+                ..frame
+            }
+        ));
+        assert_eq!(world.world_pose(2).unwrap().position, [10., 5., 7.]);
+        world.invalidate_resting_attachment_bones(1);
         assert!(world.world_pose(2).is_none());
         assert!(world.remove_dynamic(effect));
         assert!(world.handle_for_guid(2).is_none());

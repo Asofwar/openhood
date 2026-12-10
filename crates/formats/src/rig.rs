@@ -1,4 +1,7 @@
-use std::str;
+use std::{borrow::Cow, str};
+
+mod granny;
+mod oodle1;
 
 const GRANNY_MAGIC: [[u8; 16]; 5] = [
     0xb867b0caf86db10f84728c7e5e19001eu128.to_be_bytes(),
@@ -13,6 +16,10 @@ const GRANNY_MAGIC: [[u8; 16]; 5] = [
 pub enum Error {
     #[error("legacy Granny container")]
     LegacyGranny,
+    #[error("invalid Granny rig {0}")]
+    GrannyData(&'static str),
+    #[error("unsupported Granny compression {0}")]
+    GrannyCompression(u32),
     #[error("legacy rig wrapper")]
     LegacyWrapper,
     #[error("unsupported rig major version {0}")]
@@ -32,7 +39,7 @@ pub enum Error {
 /// A bone's identifier and parent-relative rest transform in resource coordinates.
 #[derive(Debug, PartialEq)]
 pub struct Bone<'a> {
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
     /// Index into the original bone table. A root stores no parent.
     pub parent: Option<usize>,
     /// Stored identifier used by GEOM skinning palettes.
@@ -41,20 +48,27 @@ pub struct Bone<'a> {
     /// Quaternion in XYZW order.
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
+    /// Full row-major scale and shear matrix for Granny rigs.
+    pub scale_shear: Option<[[f32; 3]; 3]>,
+    /// The authored column-major inverse model-space bind matrix.
+    pub inverse_bind: Option<[[f32; 4]; 4]>,
 }
 
-/// The clear part of a version 3 or 4 rig.
+/// Skeleton data from a clear resource or a supported Granny container.
 #[derive(Debug)]
 pub struct Rig<'a> {
     pub major: u32,
     pub minor: u32,
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
     pub bones: Vec<Bone<'a>>,
 }
 
 /// Reads the bone table and skeleton name. The optional IK data is outside this
 /// reader's scope. An animation consumer validates the complete joint graph.
 pub fn parse(data: &[u8]) -> Result<Rig<'_>, Error> {
+    if data.starts_with(&GRANNY_MAGIC[0]) && data.len() > GRANNY_MAGIC[0].len() {
+        return granny::parse(data);
+    }
     if GRANNY_MAGIC.iter().any(|magic| data.starts_with(magic)) {
         return Err(Error::LegacyGranny);
     }
@@ -100,19 +114,21 @@ pub fn parse(data: &[u8]) -> Result<Rig<'_>, Error> {
         let hash = reader.word("bone hash")?;
         reader.word("bone flags")?;
         bones.push(Bone {
-            name,
+            name: name.into(),
             parent,
             hash,
             translation,
             rotation,
             scale,
+            scale_shear: None,
+            inverse_bind: None,
         });
     }
     let name = reader.name("skeleton name")?;
     Ok(Rig {
         major,
         minor,
-        name,
+        name: name.into(),
         bones,
     })
 }
