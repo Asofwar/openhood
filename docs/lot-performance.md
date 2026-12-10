@@ -7,11 +7,11 @@
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
 $env:OPENHOOD_USER_DIR = 'C:/Users/Admin/OneDrive/Documents/Electronic Arts/The Sims 3'
-rtk proxy cargo build --locked --release -p oh-tools --bin lot-profile --features profiling
-rtk proxy .\target\release\lot-profile.exe --list-adapters --backend vulkan
-rtk proxy .\target\release\lot-profile.exe --adapter 'RTX 5080' --output lot-monotone.json
-rtk proxy .\target\release\lot-profile.exe --adapter 'RTX 5080' --renders-per-sample 4 --output lot-monotone-load.json
-rtk proxy .\target\release\lot-profile.exe --scenario courtyard --adapter 'RTX 5080' --output lot-courtyard.json
+cargo build --locked --release -p oh-tools --bin lot-profile --features profiling
+.\target\release\lot-profile.exe --list-adapters --backend vulkan
+.\target\release\lot-profile.exe --adapter 'RTX 5080' --output lot-monotone.json
+.\target\release\lot-profile.exe --adapter 'RTX 5080' --renders-per-sample 4 --output lot-monotone-load.json
+.\target\release\lot-profile.exe --scenario courtyard --adapter 'RTX 5080' --output lot-courtyard.json
 ```
 
 Используются Vulkan, 1920 × 1080 и три каскада теней по 1024 × 1024 с дальностью 64 м. После открытия и завершения фоновой загрузки каждый прогон прогревается полными кругами по 120 позиций минимум 1500 мс. Затем измеряется 600 позиций камеры. Режимы с тенями и инстансингом, без теней и с отдельными вызовами чередуются между тремя повторениями. Ещё 60 отдельных кадров измеряются с таймстампами GPU, включая выделенный проход теней рельефа.
@@ -23,7 +23,7 @@ rtk proxy .\target\release\lot-profile.exe --scenario courtyard --adapter 'RTX 5
 Инструменты [Tracy 0.15.0](https://github.com/wolfpld/tracy/releases/tag/v0.15.0) подключаются локально. Запусти `tracy-capture -a 127.0.0.1 -o monotone.tracy`, затем в другом окне PowerShell с теми же переменными окружения выполни:
 
 ```powershell
-rtk proxy .\target\release\lot-profile.exe --adapter 'RTX 5080' --mode baseline --runs 1 --capture-wait 30 --output monotone-trace.json
+.\target\release\lot-profile.exe --adapter 'RTX 5080' --mode baseline --runs 1 --capture-wait 30 --output monotone-trace.json
 ```
 
 Экспорт `tracy-csvexport monotone.tracy` подтвердил одну зону открытия участка, 93 декодирования ресурсов, 600 замеров CPU и ожиданий GPU и 60 замеров таймстампов GPU.
