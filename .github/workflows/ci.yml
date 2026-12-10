@@ -37,10 +37,14 @@ jobs:
           # branch, and eight of them at once pushed main's cache out of
           # the 10 GB repository limit.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: image
+        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/alsa-debs
+          key: alsa-debs-${{ steps.image.outputs.version }}-${{ hashFiles('.github/scripts/install-alsa.sh') }}
       - name: Install ALSA development headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev
+        run: ./.github/scripts/install-alsa.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -56,10 +60,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - id: image
+        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/alsa-debs
+          key: alsa-debs-${{ steps.image.outputs.version }}-${{ hashFiles('.github/scripts/install-alsa.sh') }}
       - name: Install ALSA development headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev
+        run: ./.github/scripts/install-alsa.sh
       - name: Build tests
         run: cargo nextest run --workspace --no-run
       # nextest runs test binaries in parallel; `cargo test` ran them one
