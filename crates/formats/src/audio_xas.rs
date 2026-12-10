@@ -1,4 +1,4 @@
-//! EA AudioCore version 0 inline mono XAS with a single data block.
+//! EA AudioCore version 0 inline XAS: one to six channels in resident data blocks.
 
 use thiserror::Error;
 
@@ -15,7 +15,7 @@ const COEFFICIENTS: [[f32; 2]; 4] = [
 pub enum Error {
     #[error("truncated or inconsistent inline SNR")]
     Layout,
-    #[error("expected a mono, single-block, resident XAS v1 stream")]
+    #[error("expected a resident XAS v1 stream")]
     Unsupported,
     #[error("invalid XAS predictor index {0}")]
     Predictor(u8),
@@ -25,6 +25,9 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Decoded {
     pub sample_rate: u32,
+    /// Channels in the mixer's order (see `docs/formats/audio.md`).
+    pub channels: usize,
+    /// Interleaved frames, `channels` samples each.
     pub samples: Vec<f32>,
     /// A present value repeats from this frame to the end.
     pub loop_start: Option<usize>,
@@ -35,12 +38,16 @@ fn word(data: &[u8], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
 }
 
-/// Decode the inline layout observed in resident fridge motor loops.
+/// Decode the inline layout of resident SNR resources.
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     let format = word(bytes, 0)?;
     let info = word(bytes, 4)?;
-    // Only v0, codec 4, one channel, resident data.
-    if format & !0x3_ffff != 0x0400_0000 || info >> 30 != 0 {
+    // Version 0, codec 4 (XAS v1); bits 18..24 hold the channel count minus one.
+    if format >> 24 != 0x04 || info >> 30 != 0 {
+        return Err(Error::Unsupported);
+    }
+    let channels = ((format >> 18) & 0x3f) as usize + 1;
+    if channels > 6 {
         return Err(Error::Unsupported);
     }
     let sample_rate = format & 0x3_ffff;
@@ -49,7 +56,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
         return Err(Error::Layout);
     }
     let looping = info & 0x2000_0000 != 0;
-    let start = if looping {
+    let mut at = if looping {
         if word(bytes, 8)? != 0 {
             return Err(Error::Unsupported);
         }
@@ -57,53 +64,84 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     } else {
         8
     };
-    let block = word(bytes, start)?;
-    if block >> 24 != 0 {
-        return Err(Error::Unsupported);
-    }
-    let storage = &bytes[start..];
-    let expected = frames.div_ceil(PACKET_FRAMES) * PACKET_BYTES;
-    if block as usize != storage.len()
-        || word(storage, 4)? as usize != frames
-        || storage.len() != 8 + expected
-    {
-        return Err(Error::Layout);
-    }
-    let mut samples = Vec::with_capacity(frames);
-    for packet in storage[8..].chunks_exact(PACKET_BYTES) {
-        let mut output = [0.; PACKET_FRAMES];
-        for (group, dest) in output.chunks_exact_mut(32).enumerate() {
-            let at = 4 * group;
-            let predictor = packet[at] & 15;
-            let &[first, second] = COEFFICIENTS
-                .get(usize::from(predictor))
-                .ok_or(Error::Predictor(predictor))?;
-            let history =
-                |i| f32::from(i16::from_le_bytes([packet[i] & 0xf0, packet[i + 1]])) / 32768.;
-            dest[0] = history(at);
-            dest[1] = history(at + 2);
-            let shift = packet[at + 2] & 15;
-            let scale = if shift <= 12 {
-                0.125 / (1u32 << shift) as f32
-            } else {
-                0.
-            };
-            for i in 2..32 {
-                let packed = packet[16 + group + 4 * ((i - 2) / 2)];
-                let nibble = if i % 2 == 0 {
-                    (packed as i8) >> 4
-                } else {
-                    ((packed << 4) as i8) >> 4
-                };
-                let excitation = f32::from(nibble) * scale;
-                dest[i] = (excitation + first * dest[i - 1]) + second * dest[i - 2];
-            }
+    let mut samples = Vec::with_capacity(frames * channels);
+    let mut decoded = 0;
+    // Data blocks follow until the header's frame count is reached; the
+    // last one may carry the end flag 0x80 in its top byte.
+    while decoded < frames {
+        let block = word(bytes, at)?;
+        let last = match block >> 24 {
+            0x00 => false,
+            0x80 => true,
+            _ => return Err(Error::Unsupported),
+        };
+        let size = (block & 0xff_ffff) as usize;
+        let block_frames = word(bytes, at + 4)? as usize;
+        let payload = block_frames.div_ceil(PACKET_FRAMES) * PACKET_BYTES * channels;
+        if block_frames == 0
+            || block_frames > frames - decoded
+            || size != 8 + payload
+            || bytes.len() < at + size
+        {
+            return Err(Error::Layout);
         }
-        samples.extend_from_slice(&output[..(frames - samples.len()).min(PACKET_FRAMES)]);
+        let mut packets = bytes[at + 8..at + size].chunks_exact(PACKET_BYTES);
+        let mut left = block_frames;
+        let mut step = vec![[0.; PACKET_FRAMES]; channels];
+        while left > 0 {
+            // One packet per channel covers the next 128 frames.
+            for output in &mut step {
+                decode_packet(packets.next().ok_or(Error::Layout)?, output)?;
+            }
+            let take = left.min(PACKET_FRAMES);
+            for i in 0..take {
+                samples.extend(step.iter().map(|channel| channel[i]));
+            }
+            left -= take;
+        }
+        decoded += block_frames;
+        at += size;
+        if last && decoded < frames {
+            return Err(Error::Layout);
+        }
+    }
+    if at != bytes.len() {
+        return Err(Error::Layout);
     }
     Ok(Decoded {
         samples,
+        channels,
         sample_rate,
         loop_start: looping.then_some(0),
     })
+}
+
+fn decode_packet(packet: &[u8], output: &mut [f32; PACKET_FRAMES]) -> Result<(), Error> {
+    for (group, dest) in output.chunks_exact_mut(32).enumerate() {
+        let at = 4 * group;
+        let predictor = packet[at] & 15;
+        let &[first, second] = COEFFICIENTS
+            .get(usize::from(predictor))
+            .ok_or(Error::Predictor(predictor))?;
+        let history = |i| f32::from(i16::from_le_bytes([packet[i] & 0xf0, packet[i + 1]])) / 32768.;
+        dest[0] = history(at);
+        dest[1] = history(at + 2);
+        let shift = packet[at + 2] & 15;
+        let scale = if shift <= 12 {
+            0.125 / (1u32 << shift) as f32
+        } else {
+            0.
+        };
+        for i in 2..32 {
+            let packed = packet[16 + group + 4 * ((i - 2) / 2)];
+            let nibble = if i % 2 == 0 {
+                (packed as i8) >> 4
+            } else {
+                ((packed << 4) as i8) >> 4
+            };
+            let excitation = f32::from(nibble) * scale;
+            dest[i] = (excitation + first * dest[i - 1]) + second * dest[i - 2];
+        }
+    }
+    Ok(())
 }

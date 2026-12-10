@@ -2,34 +2,54 @@ use std::sync::Arc;
 
 use crate::{Clip, SAMPLE_RATE};
 
-/// Shared mono f32 PCM at the source's authored rate.
+/// Shared f32 PCM at the source's authored rate: one to six interleaved
+/// channels in the mixer's order.
 #[derive(Clone)]
-pub struct ResidentMono {
+pub struct ResidentPcm {
     samples: Arc<[f32]>,
+    channels: usize,
     rate: u32,
     loop_start: Option<usize>,
 }
 
-impl ResidentMono {
+impl ResidentPcm {
     /// Validate once when loading a resource; each voice has an independent cursor.
     pub fn new(samples: Arc<[f32]>, rate: u32, loop_start: Option<usize>) -> Option<Self> {
+        Self::interleaved(samples, 1, rate, loop_start)
+    }
+
+    /// Interleaved frames of `channels` samples; `loop_start` counts frames.
+    pub fn interleaved(
+        samples: Arc<[f32]>,
+        channels: usize,
+        rate: u32,
+        loop_start: Option<usize>,
+    ) -> Option<Self> {
         if samples.is_empty()
+            || !(1..=6).contains(&channels)
+            || samples.len() % channels != 0
             || rate == 0
-            || loop_start.is_some_and(|i| i >= samples.len())
+            || loop_start.is_some_and(|i| i >= samples.len() / channels)
             || !samples.iter().all(|s| s.is_finite())
         {
             return None;
         }
         Some(Self {
             samples,
+            channels,
             rate,
             loop_start,
         })
     }
+
+    /// Channels per frame.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 }
 
 enum Source {
-    Resident(ResidentMono),
+    Resident(ResidentPcm),
     Pcm16(Clip),
 }
 
@@ -60,10 +80,10 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub(crate) fn resident(clip: ResidentMono, gain: f32) -> Self {
+    pub(crate) fn resident(clip: ResidentPcm, gain: f32) -> Self {
         Self {
             rate: clip.rate,
-            length: clip.samples.len(),
+            length: clip.samples.len() / clip.channels,
             loop_start: clip.loop_start,
             gain,
             ramp: None,
@@ -107,18 +127,27 @@ impl Voice {
         });
     }
 
-    fn sample(&self, index: usize) -> f32 {
+    /// Channels per frame.
+    pub(crate) fn channels(&self) -> usize {
         match &self.source {
-            Source::Resident(clip) => clip.samples[index],
+            Source::Resident(clip) => clip.channels,
+            Source::Pcm16(_) => 1,
+        }
+    }
+
+    fn sample(&self, index: usize, channel: usize) -> f32 {
+        match &self.source {
+            Source::Resident(clip) => clip.samples[index * clip.channels + channel],
             Source::Pcm16(clip) => clip.sample(index).expect("valid playback cursor"),
         }
     }
 
-    /// Linear reconstruction for dry output between adjacent source samples.
-    pub(crate) fn current(&self) -> f32 {
+    /// Linear reconstruction of one channel for dry output between
+    /// adjacent source frames.
+    pub(crate) fn current(&self, channel: usize) -> f32 {
         let denominator = u128::from(SAMPLE_RATE);
         let index = (self.phase / denominator) as usize;
-        let a = self.sample(index);
+        let a = self.sample(index, channel);
         let remainder = self.phase % denominator;
         let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
         if remainder == 0 {
@@ -129,7 +158,7 @@ impl Voice {
         } else {
             self.loop_start.unwrap_or(index)
         };
-        (a + (self.sample(next) - a) * (remainder as f32 / SAMPLE_RATE as f32)) * gain
+        (a + (self.sample(next, channel) - a) * (remainder as f32 / SAMPLE_RATE as f32)) * gain
     }
 
     /// Move in output-frame units. A one-shot returns its exact completion
