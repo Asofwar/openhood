@@ -27,6 +27,19 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn reads_model_link_without_decoding_the_material_preset() {
+    let mut body = 1u32.to_le_bytes().to_vec();
+    body.push(1);
+    body.extend(1u32.to_le_bytes()); // Declared preset size.
+    body.push(0); // Preset payload too short for a Complate.
+    body.extend(0u32.to_le_bytes()); // Preset trailer.
+    catalog_fields(&mut body, 0x21);
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    assert!(objd::parse(&bytes).is_err());
+    assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
+}
+
+#[test]
 fn distinguishes_complate_texture_inputs() {
     let diffuse = Tgi {
         type_id: types::DDS,

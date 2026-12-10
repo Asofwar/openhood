@@ -42,11 +42,23 @@ impl Object {
 
 /// Reads catalog fields, the object key and material presets from a PC OBJD.
 pub fn parse(data: &[u8]) -> Result<Object, Error> {
+    parse_catalog(data, true)
+}
+
+/// Reads an OBJD's indexed model link without decoding its material presets.
+pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    Ok(parse_catalog(data, false)?.model_link)
+}
+
+fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
     for _ in 0..material_count {
-        materials.push(parse_material(&mut body)?);
+        let preset = material_preset(&mut body)?;
+        if decode_presets {
+            materials.push(parse_material(preset)?);
+        }
     }
     let instance_name = if version >= 0x16 {
         body.catalog_string()?
@@ -217,13 +229,17 @@ pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error>
     Ok(references)
 }
 
-fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
+fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {
     if body.byte()? != 1 {
         body.skip(4)?;
     }
     let size = body.count()?;
-    let mut preset = Reader(body.take(size)?);
+    let preset = Reader(body.take(size)?);
     body.skip(4)?; // Preset trailer.
+    Ok(preset)
+}
+
+fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
     preset.skip(2)?;
     let (mut block, keys) = key_section(preset, false)?;
 
