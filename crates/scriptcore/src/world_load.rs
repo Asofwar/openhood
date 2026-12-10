@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, Write};
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
@@ -18,38 +18,50 @@ struct IndexedWorld {
     lot_descriptions: usize,
 }
 
-static WORLD_LOAD: OnceLock<Result<IndexedWorld>> = OnceLock::new();
+/// The outcome of the most recent world request. Each request replaces it,
+/// so a later transition (travel, returning to the menu) indexes its own world.
+static WORLD_LOAD: Mutex<Option<Result<IndexedWorld>>> = Mutex::new(None);
 
-/// Resolves one installed world request and indexes the selected package.
+/// Resolves an installed world request and indexes the selected package.
 pub(crate) fn request(name: &str) {
-    let _ = WORLD_LOAD.get_or_init(|| {
-        let outcome = catch_unwind(|| index_world(name))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
-        match outcome {
-            Ok(world) => {
-                let name = world.path.file_name().unwrap_or(world.path.as_os_str());
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
-                    name.to_string_lossy(),
-                    world.entries,
-                    world.lot_locations,
-                    world.lot_descriptions
-                );
-                Ok(world)
-            }
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "Cannot index requested world: {error:#}");
-                Err(error)
-            }
+    // Clear the previous outcome first so status polling never reports a
+    // finished stale world while this request is still indexing.
+    store(None);
+    let outcome = catch_unwind(|| index_world(name))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
+    match &outcome {
+        Ok(world) => {
+            let name = world.path.file_name().unwrap_or(world.path.as_os_str());
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
+                name.to_string_lossy(),
+                world.entries,
+                world.lot_locations,
+                world.lot_descriptions
+            );
         }
-    });
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot index requested world: {error:#}"
+            );
+        }
+    }
+    store(Some(outcome));
 }
 
-/// Returns 0 before a request finishes, 1 for an indexed package, or -1 on failure.
+fn store(outcome: Option<Result<IndexedWorld>>) {
+    // A poisoned lock only means an earlier writer panicked; the slot is
+    // overwritten wholesale, so its previous contents are irrelevant.
+    *WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
+}
+
+/// Returns 0 while no request has finished, 1 when the latest request indexed
+/// its package, or -1 when it failed.
 #[no_mangle]
 pub extern "system" fn oh_world_load_status() -> i32 {
-    match WORLD_LOAD.get() {
+    match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
         None => 0,
         Some(Ok(_)) => 1,
         Some(Err(_)) => -1,
@@ -131,6 +143,24 @@ fn absolute_key(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_later_request_replaces_the_previous_outcome() {
+        store(Some(Ok(IndexedWorld {
+            path: PathBuf::from("Earlier.world"),
+            entries: 1,
+            lot_locations: 0,
+            lot_descriptions: 0,
+        })));
+        assert_eq!(oh_world_load_status(), 1);
+        // An invalid selection fails before any filesystem access.
+        request("");
+        assert_eq!(oh_world_load_status(), -1);
+        store(None);
+        assert_eq!(oh_world_load_status(), 0);
+    }
+
+    // The fixtures use Windows path semantics (drive letters, verbatim prefixes).
+    #[cfg(windows)]
     #[test]
     fn selects_only_one_discovered_world_without_following_requested_paths() {
         let first = Path::new(r"\\?\D:\Game\Base\Sample.world");
