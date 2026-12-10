@@ -32,6 +32,8 @@ pub struct StructurePart {
 /// Shows the full building or opens a particular level by its authored ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildingView {
+    /// Uses the lot-wide exterior model baked by the game in the save.
+    SavedExterior,
     Exterior,
     Cutaway(u32),
 }
@@ -111,6 +113,10 @@ impl Structures {
     ) -> Result<()> {
         let selected = match view {
             BuildingView::Exterior => None,
+            BuildingView::SavedExterior => {
+                visible.clear();
+                return Ok(());
+            }
             BuildingView::Cutaway(level) => Some((
                 level,
                 *self
@@ -706,6 +712,20 @@ mod tests {
             assert_eq!(mesh.uvs[index], expected.map(|texel| texel / 512.));
             assert!(mesh.normals[index][1] > 0.);
         }
+    }
+
+    #[test]
+    fn saved_exterior_omits_all_separately_drawn_building_parts() -> Result<()> {
+        let structures = prepare_structures(&crate::lot_data::demo::courtyard())?.unwrap();
+        let mut visible = vec![0, 1];
+        structures.visible_parts(
+            [0.; 3],
+            BuildingView::SavedExterior,
+            RoofVisibility::Always,
+            &mut visible,
+        )?;
+        assert!(visible.is_empty());
+        Ok(())
     }
 
     #[test]

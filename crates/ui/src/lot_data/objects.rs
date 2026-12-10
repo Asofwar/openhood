@@ -289,6 +289,7 @@ impl ObjectGroup {
 }
 
 /// Ready draw batches and statuses from a nonblocking scene update.
+#[derive(Default)]
 pub struct ObjectFrame {
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
@@ -508,13 +509,7 @@ impl LotObjects {
         now: Instant,
         visible: impl Fn(CullVolume) -> bool,
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
-        let mut frame = ObjectFrame {
-            groups: Vec::new(),
-            objects: BTreeMap::new(),
-            missing_textures: BTreeMap::new(),
-            models: BTreeMap::new(),
-            images: BTreeMap::new(),
-        };
+        let mut frame = ObjectFrame::default();
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
         for placement in self
             .placements
