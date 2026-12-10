@@ -1164,7 +1164,12 @@ mod tests {
 
     #[test]
     fn game_utils_world_type_uses_the_saved_world_scope() {
-        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "GameUtils_GetWorldType", "i32");
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "GameUtils_GetWorldType",
+            "i32",
+        );
         declaration["assembly"] = json!("ScriptCore");
         declaration["class"] = json!("ScriptCore.GameUtils");
         declaration["arguments"] = json!([]);

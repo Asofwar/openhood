@@ -309,10 +309,8 @@ mod tests {
         let Some(resource) = vfs.get(&key) else {
             anyhow::bail!("InsectSpawner5 script key absent");
         };
-        assert!(
-            objd::parse_objk_script_class(&vfs.read(&resource)?)?
-                .is_some_and(|class| class.ends_with(".InsectSpawner5"))
-        );
+        assert!(objd::parse_objk_script_class(&vfs.read(&resource)?)?
+            .is_some_and(|class| class.ends_with(".InsectSpawner5")));
         let handle = get(OBJECT_PRODUCT, key.instance, key.group, key.type_id);
         assert_eq!(handle >> 24, 0x45);
         let mut products = PRODUCTS.lock().unwrap();
