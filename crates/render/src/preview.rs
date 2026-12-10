@@ -154,6 +154,89 @@ pub struct PreparedTexture {
     pub data: Vec<u8>,
 }
 
+impl PreparedTexture {
+    /// Returns the smaller levels of a tightly packed sRGB RGBA8 image, largest first.
+    ///
+    /// Each level halves both sides (never below one texel) and averages up to 2x2
+    /// parents in linear light, so minified finishes keep their mean brightness.
+    /// Other layouts have no generated levels.
+    pub fn srgb_mip_chain(&self) -> Vec<([u32; 2], Vec<u8>)> {
+        if self.layout != PixelLayout::Rgba8 || self.size.contains(&0) {
+            return Vec::new();
+        }
+        let [width, height] = self.size;
+        let mut linear = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height {
+            let start = (row * self.row_pitch) as usize;
+            for texel in self.data[start..start + (width * 4) as usize]
+                .as_chunks::<4>()
+                .0
+            {
+                linear.extend(texel[..3].iter().map(|&c| srgb_to_linear(c)));
+                linear.push(f32::from(texel[3]) / 255.);
+            }
+        }
+        let mut size = self.size;
+        let mut levels = Vec::new();
+        while size != [1, 1] {
+            let next = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
+            let mut reduced = Vec::with_capacity((next[0] * next[1] * 4) as usize);
+            for y in 0..next[1] {
+                for x in 0..next[0] {
+                    let mut sum = [0_f32; 4];
+                    let xs = [2 * x, (2 * x + 1).min(size[0] - 1)];
+                    let ys = [2 * y, (2 * y + 1).min(size[1] - 1)];
+                    for sy in ys {
+                        for sx in xs {
+                            let at = ((sy * size[0] + sx) * 4) as usize;
+                            for (total, value) in sum.iter_mut().zip(&linear[at..at + 4]) {
+                                *total += value;
+                            }
+                        }
+                    }
+                    reduced.extend(sum.map(|total| total / 4.));
+                }
+            }
+            let bytes = reduced
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|texel| {
+                    [
+                        linear_to_srgb(texel[0]),
+                        linear_to_srgb(texel[1]),
+                        linear_to_srgb(texel[2]),
+                        (texel[3] * 255.).round() as u8,
+                    ]
+                })
+                .collect();
+            levels.push((next, bytes));
+            linear = reduced;
+            size = next;
+        }
+        levels
+    }
+}
+
+fn srgb_to_linear(value: u8) -> f32 {
+    let c = f32::from(value) / 255.;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    let c = value.clamp(0., 1.);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1. / 2.4) - 0.055
+    };
+    (s * 255.).round() as u8
+}
+
 /// A square reflection probe with six authored, largest-first RGBA8 mip chains.
 #[derive(Debug)]
 pub struct PreparedCube {

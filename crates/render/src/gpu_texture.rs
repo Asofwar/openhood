@@ -8,10 +8,20 @@ pub(crate) fn image(
     format: TextureFormat,
     usage: TextureUsages,
 ) -> Texture {
+    image_with_mips(device, size, format, usage, 1)
+}
+
+fn image_with_mips(
+    device: &Device,
+    size: [u32; 2],
+    format: TextureFormat,
+    usage: TextureUsages,
+    mip_level_count: u32,
+) -> Texture {
     device.create_texture(&TextureDescriptor {
         label: Some("Model texture"),
         size: extent(size),
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: TextureDimension::D2,
         format,
@@ -34,11 +44,19 @@ pub(crate) fn upload(
         (PixelLayout::Rgba8, true) => TextureFormat::Rgba8UnormSrgb,
         (PixelLayout::Rgba8, false) => TextureFormat::Rgba8Unorm,
     };
-    let texture = image(
+    // Color images get a linear-light box chain so trilinear sampling can minify
+    // finishes without aliasing. BC data keeps its single authored level.
+    let mips = if srgb {
+        data.srgb_mip_chain()
+    } else {
+        Vec::new()
+    };
+    let texture = image_with_mips(
         device,
         data.size,
         format,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        1 + mips.len() as u32,
     );
     queue.write_texture(
         texture.as_image_copy(),
@@ -50,6 +68,23 @@ pub(crate) fn upload(
         },
         extent(data.size),
     );
+    for (level, (size, bytes)) in mips.iter().enumerate() {
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32 + 1,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            bytes,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * 4),
+                rows_per_image: None,
+            },
+            extent(*size),
+        );
+    }
     texture
 }
 

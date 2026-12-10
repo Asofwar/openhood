@@ -995,3 +995,77 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and a local wgpu adapter"]
+fn minified_monotone_carpet_does_not_alias() -> anyhow::Result<()> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
+    let world = std::path::PathBuf::from(root)
+        .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let preset = format!(
+        "world:{}#D063545B:00000000:6C11001BA64BDAF0",
+        world.display()
+    );
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [1024, 768]);
+    let mut lot = open_lot(
+        &preset,
+        &[],
+        0,
+        256 * 1024 * 1024,
+        (&device, &queue),
+        &preview,
+    )?;
+    let noon = lot.configure_clear_noon_lighting()?;
+    let mut camera = lot.start;
+    camera.aim_at([6., 15.3, -8.4].into(), [9., 0., 8.].into());
+    let view = camera.view(target.size)?;
+    let options = LotFrameOptions {
+        view: BuildingView::Cutaway(0),
+        roofs: RoofVisibility::Hidden,
+        light: SceneLight {
+            toward_light: noon,
+            ..SceneLight::default()
+        },
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let (status, _) = lot.draw(
+            (&device, &queue),
+            &preview,
+            &renderer,
+            &target,
+            &view,
+            &options,
+        )?;
+        if status.pending_resources == 0 && status.loading == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "lot did not finish loading"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+    // The living-room carpet seen from the street: a patterned finish minified about
+    // eight times. Without a mip chain neighbouring pixels jump by ~28 levels (moiré);
+    // the filtered chain keeps them near 8.
+    let (mut total, mut count) = (0., 0);
+    for y in 240..300 {
+        for x in 660..779 {
+            let a = pixels[y * 1024 + x];
+            let b = pixels[y * 1024 + x + 1];
+            total += (0..3).map(|c| f32::from(a[c].abs_diff(b[c]))).sum::<f32>() / 3.;
+            count += 1;
+        }
+    }
+    let contrast = total / count as f32;
+    assert!(contrast < 15., "carpet neighbour contrast {contrast}");
+    Ok(())
+}
