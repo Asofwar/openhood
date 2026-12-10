@@ -1142,7 +1142,7 @@ fn prepare_open_lot(
     .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
-    objects.apply_placement_diffuse(&object_appearance.diffuse);
+    objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
     } else {
@@ -1163,7 +1163,10 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let mut objects = LotObjects::new(&lot, 32.)?;
-            objects.apply_placement_diffuse(&object_appearance.diffuse);
+            objects.apply_placement_appearance(
+                &object_appearance.diffuse,
+                &object_appearance.plant_models,
+            );
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {

@@ -361,9 +361,16 @@ impl LotObjects {
         Ok(result)
     }
 
-    pub(super) fn apply_placement_diffuse(&mut self, materials: &BTreeMap<u32, Tgi>) {
+    pub(super) fn apply_placement_appearance(
+        &mut self,
+        materials: &BTreeMap<u32, Tgi>,
+        plants: &BTreeMap<u32, Tgi>,
+    ) {
         for placement in &mut self.placements {
             placement.diffuse = materials.get(&placement.id).copied();
+            if let Some(model) = plants.get(&placement.id) {
+                placement.key = *model;
+            }
         }
     }
 
@@ -783,4 +790,59 @@ fn select_lod(previous: Option<usize>, count: usize, distance: f32, first: f32) 
         lod -= 1;
     }
     lod
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_vfs::GameInstall;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires the installed EPs and OPENHOOD_SAVED_LOT_NHD for Aurora Skies"]
+    fn saved_aurora_tree_models_use_their_authored_atlases() -> Result<()> {
+        let world = PathBuf::from(
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing save world")?,
+        );
+        let root = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?,
+        );
+        let user_dir = std::env::var_os("OPENHOOD_USER_DIR").map(PathBuf::from);
+        let mut sources = GameInstall::discover_with_user_content(&root, user_dir.as_deref())?
+            .sources()
+            .to_vec();
+        sources.push(oh_vfs::Source::new(&world, 0));
+        let vfs = Vfs::new(sources)?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let lot = crate::lot_data::installed::read_lot(
+            &world,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let appearance = &lot.catalog.object_appearance;
+        let mut objects = LotObjects::new(&lot.spec, 32.)?;
+        objects.apply_placement_appearance(&appearance.diffuse, &appearance.plant_models);
+        let mut resolved = BTreeSet::new();
+        let expected = BTreeSet::from([0x989ddc, 0x989de1, 0x98a1b7, 0x98a887]);
+        for (object, placement) in lot.spec.objects.iter().zip(objects.placements) {
+            if !expected.contains(&object.model.0.instance) {
+                continue;
+            }
+            let (tree, _, lods) = load_geometry(&vfs, &catalog, placement.key)?;
+            assert_eq!(tree.type_id, types::SPT2);
+            let lod = &lods[0];
+            assert!(lod.vertical_billboard.is_some());
+            let atlas = read_texture(
+                &vfs,
+                lod.colors[0][0],
+                TextureOptions {
+                    bc: true,
+                    max_dimension: 8192,
+                },
+            )?;
+            assert!(!atlas.data.is_empty());
+            resolved.insert(object.model.0.instance);
+        }
+        assert_eq!(resolved, expected);
+        Ok(())
+    }
 }

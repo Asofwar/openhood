@@ -621,6 +621,7 @@ pub(super) struct ObjectAppearance {
     textures: BTreeSet<Tgi>,
     fabrics: BTreeSet<Tgi>,
     pub diffuse: BTreeMap<u32, Tgi>,
+    pub plant_models: BTreeMap<u32, Tgi>,
     pub recipes: BTreeMap<Tgi, Recipe>,
 }
 
@@ -747,15 +748,24 @@ fn read_objects(
             world_to_lot * (position - origin),
             world_to_lot * rotation,
         ) {
-            let scale = placement.plants.and_then(|group| {
-                let [plant] = group.instances.as_slice() else {
-                    return None;
-                };
-                (group.object_id_low == owner.native_id as u32
-                    && (0.001..=1000.).contains(&plant.instance_factor))
-                .then_some(plant.instance_factor)
-            });
-            object.scale = scale.unwrap_or(object.scale);
+            if let Some(group) = placement.plants {
+                // OBJN selects the plant's SPT. The companion TREE metadata
+                // uses the same group and instance in the installed package.
+                recipes.plant_models.insert(
+                    index,
+                    Tgi {
+                        type_id: types::SPT2,
+                        ..group.model
+                    },
+                );
+                if let [plant] = group.instances.as_slice() {
+                    if group.object_id_low == owner.native_id as u32
+                        && (0.001..=1000.).contains(&plant.instance_factor)
+                    {
+                        object.scale = plant.instance_factor;
+                    }
+                }
+            }
             out.push(object);
             attachments.add_root(owner);
         }
