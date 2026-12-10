@@ -12,6 +12,10 @@ pub const DRIVER_TYPE: u32 = 0x2860_B6D5;
 /// Resource type of the JAZZ state machine definition.
 pub const GRAPH_TYPE: u32 = 0x02D5_DF13;
 const DECISION_GRAPH_TYPE: u32 = 0x02EE_DB18;
+const PLAY_NODE_TYPE: u32 = 0x02EE_DB5F;
+const ACTOR_DEFINITION_TYPE: u32 = 0x02EE_DB2F;
+/// State flag of a state an actor may be placed in directly.
+const ENTRY_STATE: u32 = 0x2;
 
 /// A driver recovered from the native payload directory.
 #[derive(Debug, Eq, PartialEq)]
@@ -113,6 +117,27 @@ pub struct GraphDefinitions {
     pub states: BTreeSet<u32>,
     /// States whose internal decision graph declares no operations or roots.
     pub empty_states: BTreeSet<u32>,
+    /// Entry states whose decision graph only starts independent clips,
+    /// with those clips in root order.
+    pub play_states: BTreeMap<u32, Vec<PlayNode>>,
+}
+
+/// A decision graph node that starts one clip on one actor and has no successors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayNode {
+    /// The `CLIP` resource.
+    pub clip: Tgi,
+    /// Name hash of the actor the clip plays on.
+    pub actor: u32,
+    /// Authored playback flags, kept as stored.
+    pub flags: u32,
+}
+
+/// What a state's decision graph is known to do.
+enum Decision {
+    Empty,
+    Plays(Vec<PlayNode>),
+    Unknown,
 }
 
 /// Invalid saved native driver or JAZZ declaration.
@@ -297,11 +322,18 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         .collect();
     let parameters = definition_rows(&graph, &mut root, b"S_PD", 0x100, |chunk| chunk.word())?;
     let state_rows = definition_rows(&graph, &mut root, b"S_St", 0x101, |chunk| {
-        Ok(has_empty_decision_graph(&graph, chunk).unwrap_or(false))
+        Ok(decision_graph(&graph, chunk).unwrap_or((0, Decision::Unknown)))
     })?;
     let empty_states = state_rows
         .iter()
-        .filter_map(|(&name, &empty)| empty.then_some(name))
+        .filter_map(|(&name, (_, decision))| matches!(decision, Decision::Empty).then_some(name))
+        .collect();
+    let play_states = state_rows
+        .iter()
+        .filter_map(|(&name, (flags, decision))| match decision {
+            Decision::Plays(nodes) if flags & ENTRY_STATE != 0 => Some((name, nodes.clone())),
+            _ => None,
+        })
         .collect();
     let states = state_rows.into_keys().collect();
     let animation_count = root.count()?;
@@ -319,36 +351,110 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         parameters,
         states,
         empty_states,
+        play_states,
     })
 }
 
-fn has_empty_decision_graph(
+fn decision_graph(
     graph: &rcol::Rcol<'_>,
     state: &mut Reader<'_>,
-) -> Result<bool, rcol::Error> {
-    state.skip(4)?; // State flags.
+) -> Result<(u32, Decision), rcol::Error> {
+    let flags = state.word()?;
     let link = state.word()?;
     let successors = state.count()?;
     state.skip_items(successors, 4)?;
     state.skip(4)?; // The state ends with one word after the successor list.
     if !state.remaining().is_empty() {
-        return Ok(false);
+        return Ok((flags, Decision::Unknown));
     }
-
-    let Some(Target::Chunk(index)) = graph.resolve(link) else {
-        return Ok(false);
+    let Some(index) = chunk_of(graph, link, DECISION_GRAPH_TYPE) else {
+        return Ok((flags, Decision::Unknown));
     };
-    let chunk = &graph.chunks[index];
-    if chunk.tgi.type_id != DECISION_GRAPH_TYPE {
-        return Ok(false);
+    let mut decision = Reader::tagged(graph.chunks[index].data, b"S_DG", "JAZZ decision graph")?;
+    if decision.word()? != 0x101 || decision.word()? != 0 {
+        return Ok((flags, Decision::Unknown));
     }
-    let mut decision = Reader::tagged(chunk.data, b"S_DG", "JAZZ decision graph")?;
-    Ok(decision.word()? == 0x101
-        && decision.word()? == 0
-        && decision.count()? == 0
-        && decision.count()? == 0
-        && decision.word()? == 0xdead_beef
-        && decision.remaining().is_empty())
+    let count = decision.count()?;
+    let nodes = (0..count)
+        .map(|_| decision.word())
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = decision.count()?;
+    let roots = (0..count)
+        .map(|_| decision.word())
+        .collect::<Result<Vec<_>, _>>()?;
+    if decision.word()? != 0xdead_beef || !decision.remaining().is_empty() {
+        return Ok((flags, Decision::Unknown));
+    }
+    if nodes.is_empty() && roots.is_empty() {
+        return Ok((flags, Decision::Empty));
+    }
+    // Only a graph whose every node is a root without successors runs
+    // without decisions: each root starts its clip.
+    let mut sorted = nodes.clone();
+    sorted.sort_unstable();
+    let mut sorted_roots = roots.clone();
+    sorted_roots.sort_unstable();
+    sorted_roots.dedup();
+    if sorted != sorted_roots || sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Ok((flags, Decision::Unknown));
+    }
+    let mut plays = Vec::with_capacity(roots.len());
+    for root in roots {
+        match play_node(graph, root)? {
+            Some(node) => plays.push(node),
+            None => return Ok((flags, Decision::Unknown)),
+        }
+    }
+    Ok((flags, Decision::Plays(plays)))
+}
+
+fn chunk_of(graph: &rcol::Rcol<'_>, reference: u32, type_id: u32) -> Option<usize> {
+    let Some(Target::Chunk(index)) = graph.resolve(reference) else {
+        return None;
+    };
+    (graph.chunks[index].tgi.type_id == type_id).then_some(index)
+}
+
+/// The layout of a play node without successors, as every installed one
+/// of this version is stored.
+fn play_node(graph: &rcol::Rcol<'_>, reference: u32) -> Result<Option<PlayNode>, rcol::Error> {
+    let Some(index) = chunk_of(graph, reference, PLAY_NODE_TYPE) else {
+        return Ok(None);
+    };
+    let mut node = Reader::tagged(graph.chunks[index].data, b"Play", "JAZZ play node")?;
+    if node.word()? != 0x105 {
+        return Ok(None);
+    }
+    let clip = node.itg()?;
+    node.skip(16)?; // Optional companion resource key.
+    node.skip(20)?;
+    let first_end = node.word()?;
+    node.skip(24)?;
+    let second_end = node.word()?;
+    let flags = node.word()?;
+    node.skip(24)?; // Timing and blend values.
+    let actor = node.word()?;
+    node.skip(28)?; // Priority and layer values.
+    let third_end = node.word()?;
+    let successors = node.count()?;
+    if [first_end, second_end, third_end] != [0xdead_beef; 3]
+        || successors != 0
+        || node.remaining() != b"/DGN"
+    {
+        return Ok(None);
+    }
+    let Some(actor) = chunk_of(graph, actor, ACTOR_DEFINITION_TYPE) else {
+        return Ok(None);
+    };
+    let mut definition = Reader::tagged(graph.chunks[actor].data, b"S_AD", "JAZZ actor")?;
+    if definition.word()? != 0x100 {
+        return Ok(None);
+    }
+    Ok(Some(PlayNode {
+        clip,
+        actor: definition.word()?,
+        flags,
+    }))
 }
 
 fn definition_rows<T>(

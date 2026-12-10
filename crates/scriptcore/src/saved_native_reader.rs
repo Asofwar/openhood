@@ -780,7 +780,13 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
         return;
     };
     let world = &reader.world;
-    let queued = reader.runtime_drivers.get_mut(&handle).and_then(|driver| {
+    let queued = live_driver(
+        &mut reader.runtime_drivers,
+        &reader.object_handles,
+        &mut reader.payloads,
+        handle,
+    )
+    .and_then(|driver| {
         driver.queue_initial_enter(actor, state, |guid| world.handle_for_guid(guid).is_some())
     });
     match queued {
@@ -790,6 +796,22 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
             let count = reader.unimplemented.entry(SACS_ENTER_STATE).or_default();
             *count = count.saturating_add(1);
         }
+    }
+}
+
+/// A driver acquired at runtime or restored from the save.
+fn live_driver<'a>(
+    runtime: &'a mut HashMap<u32, SavedDriver>,
+    handles: &HashMap<u32, usize>,
+    payloads: &'a mut [Option<SavedPayload>],
+    handle: u32,
+) -> Option<&'a mut SavedDriver> {
+    if let Some(driver) = runtime.get_mut(&handle) {
+        return Some(driver);
+    }
+    match payloads.get_mut(*handles.get(&handle)?)?.as_mut()? {
+        SavedPayload::Driver(driver) => Some(driver),
+        _ => None,
     }
 }
 
@@ -804,7 +826,12 @@ pub(crate) fn update_sacs() -> usize {
     let mut applied = 0;
     for handle in reader.pending_sacs_entries.drain(..) {
         // A released driver has no live state to update.
-        let Some(driver) = reader.runtime_drivers.get_mut(&handle) else {
+        let Some(driver) = live_driver(
+            &mut reader.runtime_drivers,
+            &reader.object_handles,
+            &mut reader.payloads,
+            handle,
+        ) else {
             continue;
         };
         if driver.apply_initial_enter(|guid| reader.world.handle_for_guid(guid).is_some()) {
@@ -821,10 +848,10 @@ pub(crate) fn update_sacs() -> usize {
 pub(crate) fn has_pending_sacs() -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {
-            reader
-                .pending_sacs_entries
-                .iter()
-                .any(|handle| reader.runtime_drivers.contains_key(handle))
+            reader.pending_sacs_entries.iter().any(|handle| {
+                reader.runtime_drivers.contains_key(handle)
+                    || reader.object_handles.contains_key(handle)
+            })
         })
     })
 }
@@ -3197,6 +3224,7 @@ mod tests {
             parameters: [(3, 4)].into(),
             states: Default::default(),
             empty_states: Default::default(),
+            play_states: Default::default(),
         });
         let driver = SavedDriver::new(
             Driver {
@@ -3362,6 +3390,7 @@ mod tests {
                 parameters: BTreeMap::new(),
                 states: [enter].into(),
                 empty_states: [enter].into(),
+                play_states: Default::default(),
             })))
         });
         let cancelled = acquire_driver_with(guid, facial_idle, -2, |_| unreachable!());

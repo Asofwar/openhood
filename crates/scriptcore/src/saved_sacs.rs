@@ -20,6 +20,8 @@ const FACIAL_IDLE: Tgi = Tgi {
 };
 const FACIAL_IDLE_ACTOR: u32 = 0x050c_5d67;
 const ENTER_STATE: u32 = 0x8d31_b469;
+/// `kSacsEventMessage`, the subtype the managed wrapper subscribes to on acquire.
+const MESSAGE_EVENT: u32 = 2;
 
 #[derive(Debug, Eq, PartialEq)]
 struct EventFilter {
@@ -32,9 +34,19 @@ enum DriverSource {
     Runtime {
         key: Tgi,
         _priority: i32,
-        pending: Option<u64>,
+        pending: Option<Entry>,
         active: Option<u32>,
+        /// Clips the active state started, with the objects they play on.
+        clips: Vec<(Tgi, u64)>,
     },
+}
+
+/// A requested `EnterState`, committed during the next animation update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Entry {
+    actor: u32,
+    object: u64,
+    state: u32,
 }
 
 /// Owned driver with independent live bindings and shared graph declarations.
@@ -94,6 +106,7 @@ impl SavedDriver {
                 },
                 pending: None,
                 active: None,
+                clips: Vec::new(),
             },
             graph,
             bindings: BTreeMap::new(),
@@ -113,56 +126,130 @@ impl SavedDriver {
         self.event_queue.is_some()
     }
 
-    /// Queues the verified initial facial idle transition.
+    /// Queues an initial `EnterState` whose effect is proven: the facial
+    /// idle graph's empty `Enter` state, or an entry state whose decision
+    /// graph only starts clips on bound actors.
     ///
-    /// Returns whether the driver was newly added to the update list. This phase
-    /// is limited to a fresh driver without an event sink.
+    /// Returns whether the driver was newly added to the update list. This
+    /// phase is limited to a driver without an active state, or a restored
+    /// one whose other actors are idle, and to an entry that delivers no event.
     pub(super) fn queue_initial_enter(
         &mut self,
         actor: u32,
         state: u32,
-        is_live: impl FnOnce(u64) -> bool,
+        is_live: impl Fn(u64) -> bool,
     ) -> Option<bool> {
-        let DriverSource::Runtime {
-            key,
-            pending,
-            active,
-            ..
-        } = &mut self.source
-        else {
-            return None;
+        let (key, first) = match &self.source {
+            DriverSource::Runtime {
+                key,
+                pending,
+                active: None,
+                ..
+            } => (*key, pending.is_none()),
+            DriverSource::Runtime { .. } => return None,
+            // The original resets the entering actor's execution state, so
+            // its saved animation is replaced. Other saved actors must be idle.
+            DriverSource::Saved(saved) => {
+                if !saved
+                    .actors
+                    .iter()
+                    .all(|saved| saved.name == actor || actor_is_idle(saved))
+                {
+                    return None;
+                }
+                (saved.graph, true)
+            }
         };
-        if *key != FACIAL_IDLE
-            || actor != FACIAL_IDLE_ACTOR
-            || state != ENTER_STATE
-            || !self.graph.empty_states.contains(&state)
-            || active.is_some()
-            || self.event_queue.is_some()
+        let facial_idle = key == FACIAL_IDLE
+            && actor == FACIAL_IDLE_ACTOR
+            && state == ENTER_STATE
+            && self.graph.empty_states.contains(&state);
+        if !(facial_idle || self.graph.play_states.contains_key(&state))
+            || !self.entry_events_are_silent()
         {
             return None;
         }
-        let bound = *self.bindings.get(&actor)?;
-        (bound != 0 && is_live(bound)).then(|| pending.replace(bound).is_none())
+        let entry = Entry {
+            actor,
+            object: *self.bindings.get(&actor)?,
+            state,
+        };
+        if !self.entry_is_live(entry, &is_live) {
+            return None;
+        }
+        match &mut self.source {
+            DriverSource::Runtime { pending, .. } => *pending = Some(entry),
+            DriverSource::Saved(saved) => {
+                let priority = saved.priority.unwrap_or(DEFAULT_PRIORITY);
+                self.source = DriverSource::Runtime {
+                    key,
+                    _priority: if priority < 0 {
+                        DEFAULT_PRIORITY
+                    } else {
+                        priority
+                    },
+                    pending: Some(entry),
+                    active: None,
+                    clips: Vec::new(),
+                };
+            }
+        }
+        Some(first)
+    }
+
+    /// A proven entry posts no event the sink would receive. Without a sink
+    /// nothing is delivered. With one, the filters must pass only message
+    /// events: the original posts a message only for an undefined actor or a
+    /// driver in an error state, and a proven entry has neither.
+    fn entry_events_are_silent(&self) -> bool {
+        self.event_queue.is_none()
+            || self
+                .filters
+                .iter()
+                .all(|filter| filter.key[1] == MESSAGE_EVENT)
+    }
+
+    /// The entering actor and every actor a clip plays on are bound to live objects.
+    fn entry_is_live(&self, entry: Entry, is_live: &impl Fn(u64) -> bool) -> bool {
+        let bound_live = |object: u64| object != 0 && is_live(object);
+        bound_live(entry.object)
+            && self.bindings.get(&entry.actor) == Some(&entry.object)
+            && self
+                .graph
+                .play_states
+                .get(&entry.state)
+                .into_iter()
+                .flatten()
+                .all(|play| {
+                    self.bindings
+                        .get(&play.actor)
+                        .is_some_and(|&o| bound_live(o))
+                })
     }
 
     /// Commits one queued entry during the separate animation update pass.
-    pub(super) fn apply_initial_enter(&mut self, is_live: impl FnOnce(u64) -> bool) -> bool {
-        let DriverSource::Runtime {
-            pending, active, ..
-        } = &mut self.source
-        else {
+    pub(super) fn apply_initial_enter(&mut self, is_live: impl Fn(u64) -> bool) -> bool {
+        let DriverSource::Runtime { pending, .. } = &mut self.source else {
             return false;
         };
-        let Some(bound) = pending.take() else {
+        let Some(entry) = pending.take() else {
             return false;
         };
-        if self.event_queue.is_some()
-            || self.bindings.get(&FACIAL_IDLE_ACTOR) != Some(&bound)
-            || !is_live(bound)
-        {
+        if !self.entry_events_are_silent() || !self.entry_is_live(entry, &is_live) {
             return false;
         }
-        *active = Some(ENTER_STATE);
+        let started = self
+            .graph
+            .play_states
+            .get(&entry.state)
+            .into_iter()
+            .flatten()
+            .map(|play| (play.clip, self.bindings[&play.actor]))
+            .collect();
+        if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
+            *active = Some(entry.state);
+            *clips = started;
+        }
         true
     }
 
@@ -236,6 +323,14 @@ impl SavedDriver {
     }
 }
 
+/// A restored actor with no state, queued work or animation layer.
+fn actor_is_idle(actor: &oh_formats::save_native::sacs::Actor) -> bool {
+    actor.states == [0; 6]
+        && actor.queued_states.is_empty()
+        && actor.operations.is_empty()
+        && actor.track.layers.is_empty()
+}
+
 fn text_number(units: &[u16]) -> Result<u32> {
     let units = units.split(|unit| *unit == 0).next().unwrap_or_default();
     if let Some(prefix) = units
@@ -273,6 +368,7 @@ mod tests {
             actors: [22, 23].into(),
             parameters: [(10, 17), (11, 12), (13, 14)].into(),
             empty_states: Default::default(),
+            play_states: Default::default(),
             states: [1].into(),
         });
         let saved = Driver {
@@ -388,6 +484,7 @@ mod tests {
             parameters: BTreeMap::new(),
             states: [ENTER_STATE].into(),
             empty_states: empty.then_some(ENTER_STATE).into_iter().collect(),
+            play_states: Default::default(),
         })
     }
 
@@ -426,6 +523,160 @@ mod tests {
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             None,
         );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn entering_a_play_state_starts_its_clips_on_bound_actors_during_update() -> Result<()> {
+        use crate::saved_event_queues::{create, release, retain};
+        use oh_formats::save_native::sacs::PlayNode;
+        const ACTOR: u32 = 0xf94f_d9b6;
+        const POSE: u32 = 0x60e2_831a;
+        let clip = Tgi {
+            type_id: 0x6b20_c4f3,
+            group: 0,
+            instance: 0x5505_54d6_d614_6e2e,
+        };
+        let graph = Arc::new(GraphDefinitions {
+            name: 0,
+            actors: [ACTOR].into(),
+            parameters: BTreeMap::new(),
+            states: [POSE, ENTER_STATE].into(),
+            empty_states: [ENTER_STATE].into(),
+            play_states: [(
+                POSE,
+                vec![PlayNode {
+                    clip,
+                    actor: ACTOR,
+                    flags: 0x20e7,
+                }],
+            )]
+            .into(),
+        });
+        let key = Tgi {
+            instance: 1,
+            ..FACIAL_IDLE
+        };
+        let mut driver = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
+        let is_live = |guid| guid == 77;
+        // Unbound actor, an empty state outside the facial idle graph and
+        // a dead object are not proven entries.
+        assert_eq!(driver.queue_initial_enter(ACTOR, POSE, is_live), None);
+        driver.set_actor(ACTOR, 77);
+        assert_eq!(
+            driver.queue_initial_enter(ACTOR, ENTER_STATE, is_live),
+            None
+        );
+        assert_eq!(driver.queue_initial_enter(ACTOR, POSE, |_| false), None);
+        assert_eq!(driver.queue_initial_enter(ACTOR, POSE, is_live), Some(true));
+        assert!(matches!(
+            &driver.source,
+            DriverSource::Runtime { active: None, clips, .. } if clips.is_empty()
+        ));
+        assert!(driver.apply_initial_enter(is_live));
+        assert!(matches!(
+            &driver.source,
+            DriverSource::Runtime { active: Some(POSE), clips, .. } if clips == &[(clip, 77)]
+        ));
+        assert_eq!(driver.queue_initial_enter(ACTOR, POSE, is_live), None);
+
+        // The object must still be live when the update commits the entry.
+        let mut gone = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
+        gone.set_actor(ACTOR, 77);
+        assert_eq!(gone.queue_initial_enter(ACTOR, POSE, is_live), Some(true));
+        assert!(!gone.apply_initial_enter(|_| false));
+        assert!(matches!(
+            gone.source,
+            DriverSource::Runtime { active: None, .. }
+        ));
+
+        // The managed wrapper's sink subscribes only to messages on acquire.
+        let mut with_sink = SavedDriver::new_runtime(key, graph, -2);
+        let queue = unsafe { create(std::ptr::null_mut()) };
+        with_sink.attach_queue(retain(queue));
+        release(queue);
+        with_sink.update_event_filter(0, MESSAGE_EVENT, 0, 1);
+        with_sink.set_actor(ACTOR, 77);
+        assert_eq!(
+            with_sink.queue_initial_enter(ACTOR, POSE, is_live),
+            Some(true)
+        );
+        assert!(with_sink.apply_initial_enter(is_live));
+        Ok(())
+    }
+
+    #[test]
+    fn entering_a_play_state_replaces_the_restored_actor_animation() -> Result<()> {
+        use oh_formats::save_native::sacs::PlayNode;
+        let clip = Tgi {
+            type_id: 0x6b20_c4f3,
+            group: 0,
+            instance: 9,
+        };
+        let graph = Arc::new(GraphDefinitions {
+            name: 4,
+            actors: [22, 23].into(),
+            parameters: BTreeMap::new(),
+            states: [1].into(),
+            empty_states: Default::default(),
+            play_states: [(
+                1,
+                vec![PlayNode {
+                    clip,
+                    actor: 22,
+                    flags: 0,
+                }],
+            )]
+            .into(),
+        });
+        let is_live = |guid| guid == 801;
+
+        // The restored driver already plays state 1 on actor 22; entering it
+        // again resets that actor, as the original does.
+        let mut driver = fixture()?;
+        driver.graph = Arc::clone(&graph);
+        assert_eq!(driver.queue_initial_enter(22, 1, is_live), Some(true));
+        assert!(matches!(
+            driver.source,
+            DriverSource::Runtime {
+                _priority: 10000,
+                pending: Some(_),
+                active: None,
+                ..
+            }
+        ));
+        assert!(driver.apply_initial_enter(is_live));
+        assert!(matches!(
+            &driver.source,
+            DriverSource::Runtime { active: Some(1), clips, .. } if clips == &[(clip, 801)]
+        ));
+
+        // Another restored actor with saved state is not reset by the entry.
+        let mut busy = fixture()?;
+        busy.graph = graph;
+        if let DriverSource::Saved(saved) = &mut busy.source {
+            saved.actors.push(Actor {
+                name: 23,
+                version: 0,
+                object: 0,
+                extra_options: vec![],
+                extension: None,
+                states: [1, 0, 0, 0, 0, 0],
+                flags: 0,
+                control: 0,
+                queued_states: vec![],
+                operations: vec![],
+                track: Track {
+                    flags: [0; 2],
+                    options: vec![],
+                    layers: vec![],
+                    counter: 0,
+                },
+            });
+        }
+        assert_eq!(busy.queue_initial_enter(22, 1, is_live), None);
+        assert!(matches!(busy.source, DriverSource::Saved(_)));
+        Ok(())
     }
 
     #[test]
@@ -491,6 +742,10 @@ mod tests {
         let queue = unsafe { create(std::ptr::null_mut()) };
         driver.attach_queue(retain(queue));
         release(queue);
+        // A sink that only takes messages still receives nothing; one that
+        // takes animation-done events may observe the entry.
+        driver.update_event_filter(0, MESSAGE_EVENT, 0, 1);
+        driver.update_event_filter(0x50, 5, 0, 1);
         assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),

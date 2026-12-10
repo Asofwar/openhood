@@ -175,6 +175,140 @@ fn retains_state_declarations_when_emptiness_is_unproven() {
     }
 }
 
+fn play_graph(state_flags: u32, play_words: &[u32], tail: &[u8]) -> Vec<u8> {
+    const TYPES: [u32; 6] = [
+        sacs::GRAPH_TYPE,
+        0x02ee_db2f,
+        0x02ee_db46,
+        0x02ee_dafe,
+        0x02ee_db18,
+        0x02ee_db5f,
+    ];
+    let mut root = b"S_SM".to_vec();
+    put_words(
+        &mut root,
+        &[
+            0x202,
+            9,
+            1,
+            0x1000_0001,
+            1,
+            0x1000_0002,
+            1,
+            0x1000_0003,
+            0,
+            0xdead_beef,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut actor = b"S_AD".to_vec();
+    put_words(&mut actor, &[0x100, 0xf94f_d9b6, 0]);
+    let mut parameter = b"S_PD".to_vec();
+    put_words(&mut parameter, &[0x100, 2, 77]);
+    let mut state = b"S_St".to_vec();
+    put_words(
+        &mut state,
+        &[0x101, 0x60e2_831a, state_flags, 0x1000_0004, 0, 6],
+    );
+    let mut decision = b"S_DG".to_vec();
+    put_words(
+        &mut decision,
+        &[0x101, 0, 1, 0x1000_0005, 1, 0x1000_0005, 0xdead_beef],
+    );
+    let mut play = b"Play".to_vec();
+    put_words(&mut play, play_words);
+    play.extend(tail);
+
+    let mut rcol = Vec::new();
+    put_words(&mut rcol, &[3, 1, 0, 0, 6]);
+    for type_id in TYPES {
+        put_words(&mut rcol, &[0, 0, type_id, 0]);
+    }
+    let chunks = [root, actor, parameter, state, decision, play];
+    let mut start = rcol.len() as u32 + chunks.len() as u32 * 8;
+    for chunk in &chunks {
+        put_words(&mut rcol, &[start, chunk.len() as u32]);
+        start += chunk.len() as u32;
+    }
+    rcol.extend(chunks.into_iter().flatten());
+    rcol
+}
+
+fn play_words(actor: u32, successors: u32) -> Vec<u32> {
+    let mut words = vec![0x105, 0xd614_6e2e, 0x5505_54d6, 0x6b20_c4f3, 0];
+    words.extend([0; 9]);
+    words.push(0xdead_beef);
+    words.extend([0; 6]);
+    words.push(0xdead_beef);
+    words.extend([0x20e7, 0x1770, 0, 0, 0, 0, 0x3f80_0000, actor]);
+    words.extend([0x2710, 0x10, 0, 0, 0, 0, 0, 0xdead_beef, successors]);
+    words
+}
+
+#[test]
+fn reads_the_clips_an_entry_state_starts() {
+    let graph =
+        sacs::parse_graph_definitions(&play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGN"))
+            .unwrap();
+    assert_eq!(
+        graph.play_states.get(&0x60e2_831a),
+        Some(&vec![sacs::PlayNode {
+            clip: oh_dbpf::Tgi {
+                type_id: 0x6b20_c4f3,
+                group: 0,
+                instance: 0x5505_54d6_d614_6e2e,
+            },
+            actor: 0xf94f_d9b6,
+            flags: 0x20e7,
+        }])
+    );
+    // Not an entry state, an actor reference to another chunk type, a node
+    // with successors or a different tail is not a proven clip start.
+    for bytes in [
+        play_graph(0x101, &play_words(0x1000_0001, 0), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0002, 0), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0001, 1), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGX"),
+    ] {
+        let graph = sacs::parse_graph_definitions(&bytes).unwrap();
+        assert!(graph.states.contains(&0x60e2_831a));
+        assert!(graph.play_states.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires the locally installed JAZZ package"]
+fn installed_stuffed_animal_pose_plays_one_clip() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let key = oh_dbpf::Tgi {
+        type_id: sacs::GRAPH_TYPE,
+        group: 0,
+        instance: 0xc05b_85f5_33cd_5ba3,
+    };
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .ok_or("missing installed stuffedanimalcarry graph")?;
+    let graph = sacs::parse_graph_definitions(&package.read(entry)?)?;
+    let pose = graph
+        .play_states
+        .get(&0x60e2_831a)
+        .ok_or("Pose is not a play state")?;
+    assert_eq!(pose.len(), 1);
+    assert_eq!(pose[0].clip.instance, 0x5505_54d6_d614_6e2e);
+    assert_eq!(pose[0].actor, 0xf94f_d9b6);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the locally installed JAZZ package"]
 fn installed_facial_idle_declares_an_empty_enter_state() -> Result<(), Box<dyn std::error::Error>> {
