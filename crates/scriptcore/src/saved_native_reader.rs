@@ -132,6 +132,8 @@ struct Reader {
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
+    #[cfg(native_stubs)]
+    inventory_managers: HashMap<u64, u64>,
     #[cfg(any(native_stubs, test))]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
@@ -277,6 +279,8 @@ impl SavedNativeReader {
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
+            #[cfg(native_stubs)]
+            inventory_managers: HashMap::new(),
             #[cfg(any(native_stubs, test))]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -418,16 +422,70 @@ pub(crate) fn update_appearance(
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    // Dynamic objects have a different component construction path.
-    let visual_work = if reader.dynamic.contains_key(&guid) {
-        true
-    } else if reader.world.handle_for_guid(guid).is_none() {
+    let visual_work = if reader.world.handle_for_guid(guid).is_none() {
         false
     } else {
         command.map_or(true, |c| {
+            use oh_world::native_objects::appearance::Command;
+            let material = match &c {
+                Command::Material {
+                    name,
+                    transition: true,
+                    ..
+                } => Some(*name),
+                _ => None,
+            };
+            let geometry = match &c {
+                Command::Geometry(name) => Some(*name),
+                _ => None,
+            };
             let changes = reader.world.update_appearance(guid, c);
-            changes.material
-                || changes.geometry
+            let dynamic = reader.dynamic.contains_key(&guid);
+            if (changes.material || changes.geometry)
+                && !dynamic
+                && reader.world.catalog_bindings(guid).is_none()
+            {
+                let object = reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|h| reader.world.get(h));
+                let visual = object.and_then(|o| match reader.visual_bindings.get(&guid)? {
+                    VisualBinding::Stored => reader.world.saved_model_source(guid),
+                    VisualBinding::RefreshPrimary => crate::time_controller::catalog_proxy(
+                        o.catalog?,
+                        &mut crate::object_factory::saved_or_catalog,
+                    )
+                    .ok(),
+                    VisualBinding::Unresolved => None,
+                });
+                match visual.context("unresolved visual resource").and_then(|k| {
+                    crate::object_factory::read_model_bindings(
+                        k,
+                        crate::object_factory::saved_or_catalog,
+                    )
+                    .with_context(|| format!("visual {k}"))
+                }) {
+                    Ok(bindings) => reader.world.bind_catalog_materials(guid, bindings),
+                    Err(error) => eprintln!(
+                        "Cannot bind appearance for {guid:016X} ({:?}): {error:#}",
+                        reader.visual_bindings.get(&guid)
+                    ),
+                }
+            }
+            let can_bind = material.is_some_and(|name| {
+                reader.world.can_bind_material(guid, name, |texture| {
+                    let read = if dynamic {
+                        crate::object_factory::catalog_resource
+                    } else {
+                        crate::object_factory::saved_or_catalog
+                    };
+                    matches!(read(texture), Ok(Some(_)))
+                })
+            });
+            let can_bind_geometry =
+                geometry.is_some_and(|name| reader.world.can_bind_geometry(guid, name));
+            (changes.material && !can_bind)
+                || (changes.geometry && !can_bind_geometry)
                 || changes.opacity.is_some()
                 || changes
                     .blend
@@ -819,6 +877,22 @@ pub(super) struct StagedObject {
     handle: u32,
 }
 
+#[cfg(native_stubs)]
+pub(super) fn bind_catalog_materials(
+    object: StagedObject,
+    materials: oh_world::native_objects::appearance::CatalogMaterials,
+) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers
+            .active
+            .as_mut()
+            .filter(|r| r.handle == object.reader)
+        {
+            reader.world.bind_catalog_materials(object.guid, materials);
+        }
+    }
+}
+
 #[cfg(any(native_stubs, test))]
 #[derive(Default)]
 struct DynamicObject {
@@ -835,7 +909,9 @@ struct DynamicObject {
 pub(super) fn stage_object(
     catalog: Tgi,
     visual: Option<Tgi>,
+    slot_resource: Option<Tgi>,
     #[cfg_attr(not(native_stubs), allow(unused_variables))] has_transform: bool,
+    appearance: oh_world::native_objects::appearance::Appearance,
 ) -> Result<StagedObject> {
     let mut readers = READERS
         .lock()
@@ -867,7 +943,7 @@ pub(super) fn stage_object(
         catalog: Some(catalog),
         preset: None,
         visual,
-        slot_resource: None,
+        slot_resource,
         managed_record: None,
         transform: None,
         location: Some(NativeLocation {
@@ -877,6 +953,7 @@ pub(super) fn stage_object(
             level: i32::MAX,
         }),
     })?;
+    reader.world.restore_appearance(guid, appearance);
     reader.dynamic.insert(
         guid,
         DynamicObject {
@@ -930,6 +1007,7 @@ pub(super) fn rollback_object(object: StagedObject) {
             {
                 #[cfg(native_stubs)]
                 reader.time_controllers.remove(&object.guid);
+                reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
             }
         }
@@ -1133,15 +1211,63 @@ fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn dynamic_manager(guid: u64) -> u64 {
+pub(crate) fn object_manager_id(guid: u64) -> u64 {
     READERS
         .lock()
         .ok()
-        .and_then(|readers| {
-            let reader = readers.active.as_ref()?;
-            reader.dynamic.get(&guid)?.manager
-        })
+        .and_then(|readers| manager_of_object(readers.active.as_ref()?, guid))
         .unwrap_or(0)
+}
+
+#[cfg(native_stubs)]
+fn manager_of_object(reader: &Reader, guid: u64) -> Option<u64> {
+    if let Some(dynamic) = reader.dynamic.get(&guid) {
+        return Some(dynamic.manager.unwrap_or(0));
+    }
+    if let Some(&manager) = reader.inventory_managers.get(&guid) {
+        return Some(manager);
+    }
+    let group = reader.world.get(reader.world.handle_for_guid(guid)?)?.group;
+    (group == reader.global_object_group || reader.lot_ids.contains(&group)).then_some(group)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return;
+    };
+    let source = manager_of_object(reader, guid);
+    if source == Some(destination) {
+        return;
+    }
+    // An inventory item transferred from the world group remains out of world.
+    if source == Some(reader.global_object_group)
+        && reader.lot_ids.contains(&destination)
+        && object.managed_record.is_some()
+        && object.location.is_some_and(unplaced_location)
+        && object.transform.is_some_and(|transform| {
+            transform.parent.is_none() && transform.position == DETACHED_POSITION
+        })
+        && !reader.locations.contains_key(&guid)
+    {
+        reader.inventory_managers.insert(guid, destination);
+        return;
+    }
+    let count = reader
+        .unimplemented
+        .entry("World_MoveObjectToObjectManager")
+        .or_default();
+    *count = count.saturating_add(1);
 }
 
 #[cfg(native_stubs)]
@@ -1395,6 +1521,32 @@ pub(crate) fn parent_id(guid: u64) -> u64 {
     })
     .flatten()
     .unwrap_or(0)
+}
+
+/// Handles the stock failure when a native object has no parent to detach from.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn detach_from_parent(guid: u64) -> u8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let has_parent = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .and_then(|object| object.transform)
+        .is_some_and(|transform| transform.parent.is_some());
+    if has_parent {
+        // The positive path must also remove slot occupancy and dispatch the native detach event.
+        let count = reader
+            .unimplemented
+            .entry("Slots_DetachFromParentImpl")
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+    0
 }
 
 #[cfg(native_stubs)]
@@ -1696,7 +1848,11 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
         return Some((0, location.level, -1));
     }
     if unplaced_location(location) {
-        return Some((0, location.level, -1));
+        #[cfg(native_stubs)]
+        let lot = reader.inventory_managers.get(&guid).copied().unwrap_or(0);
+        #[cfg(not(native_stubs))]
+        let lot = 0;
+        return Some((lot, location.level, -1));
     }
     if let Some(placed) = reader.locations.get(&guid) {
         if let Some(room) = placed.room {
@@ -1709,6 +1865,51 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
         .or_default();
     *count = count.saturating_add(1);
     None
+}
+
+/// Both spatial transitions reach the same catalog-selected wall or floor cutout service.
+#[cfg(native_stubs)]
+pub(crate) fn spatial_cutout_transition(guid: u64, entry: &'static str) {
+    let key = {
+        let Ok(readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_ref() else {
+            return;
+        };
+        let Some(object) = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+        else {
+            return;
+        };
+        // Both cutout services stop at an absent Location or an unregistered owner.
+        if object.location.is_none()
+            || reader
+                .dynamic
+                .get(&guid)
+                .is_some_and(|dynamic| dynamic.manager.is_none())
+        {
+            return;
+        }
+        object.catalog
+    };
+    let result = (|| -> Result<bool> {
+        let key = key
+            .filter(|key| key.type_id == oh_formats::types::OBJD)
+            .context("unknown spatial catalog key")?;
+        if let Some(cutout) = crate::save_resource_scope::with_resource(&key, |bytes| {
+            Ok(oh_formats::objd::spatial_cutout(bytes)?)
+        })? {
+            return Ok(cutout.is_some());
+        }
+        let bytes = crate::resources::read_installed_resource(key)?;
+        Ok(oh_formats::objd::spatial_cutout(&bytes)?.is_some())
+    })();
+    if !matches!(result, Ok(false)) {
+        record_unimplemented(entry);
+    }
 }
 
 /// Writes the physical world transform and checks the separate Location update.
@@ -2183,7 +2384,19 @@ mod tests {
                 }),
                 ..root.clone()
             };
-            NativeObjects::from_saved([root, child])
+            let inventory = NativeObjectState {
+                guid: guid + 4,
+                group: 59,
+                managed_record: Some(12),
+                location: Some(unplaced),
+                transform: Some(oh_world::native_objects::NativeTransform {
+                    position: [-20_000.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    parent: None,
+                }),
+                ..root.clone()
+            };
+            NativeObjects::from_saved([root, child].into_iter().chain(sacs.then_some(inventory)))
         };
         let binding = SavedScriptBinding {
             guid,
@@ -2245,6 +2458,14 @@ mod tests {
         assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(guid + 2), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(0), None);
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(object_manager_id(guid), 99);
+            move_object_to_manager(guid + 2, 99);
+            move_object_to_manager(0, 99);
+            assert_eq!(parent_id(guid + 2), guid);
+            assert_eq!(object_manager_id(guid + 2), 99);
+        }
         assert!(can_post_load(handle));
         assert_eq!(
             object_resource_key(guid),
@@ -2276,6 +2497,17 @@ mod tests {
                 .get("World_ChangeStairStateImpl"),
             Some(&2)
         );
+        #[cfg(native_stubs)]
+        {
+            move_object_to_manager(guid + 2, 57);
+            assert_eq!(object_manager_id(guid + 2), 99);
+            assert_eq!(
+                reader
+                    .unsupported_calls()?
+                    .get("World_MoveObjectToObjectManager"),
+                Some(&1)
+            );
+        }
         use oh_world::native_objects::FootprintLockChange::{Add, Clear, Remove};
         let high_key = 0x880f_00e0_9464_10b0;
         change_footprint_lock(guid + 1, Add(0, high_key));
@@ -2379,7 +2611,11 @@ mod tests {
                 Some(SavedPayload::Driver(driver)),
             ],
             59,
-            vec![],
+            vec![SavedLotBinding {
+                id: 99,
+                editable: 1,
+                reserved: 0,
+            }],
             HashMap::from([(
                 guid,
                 SavedPlacedLocation {
@@ -2396,6 +2632,23 @@ mod tests {
         assert_eq!(object_location(guid), Some((99, -2, -1)));
         assert_eq!(load_object(handle, 17), INVALID_NATIVE_OBJECT);
         assert!(replacement.unresolved()?.is_empty());
+        #[cfg(native_stubs)]
+        {
+            let book = guid + 4;
+            assert_eq!(object_manager_id(book), 59);
+            assert_eq!(object_location(book), Some((0, i32::MAX, -1)));
+            move_object_to_manager(book, 99);
+            move_object_to_manager(book, 99);
+            assert_eq!(object_manager_id(book), 99);
+            assert_eq!(object_location(book), Some((99, i32::MAX, -1)));
+            assert_eq!(parent_id(book), 0);
+            let object = with_object(book, |state| (state.group, state.transform)).unwrap();
+            assert_eq!(object.0, 59);
+            assert_eq!(object.1.unwrap().position, DETACHED_POSITION);
+            assert!(!replacement
+                .unsupported_calls()?
+                .contains_key("World_MoveObjectToObjectManager"));
+        }
 
         let route = load_object(replacement_handle, 0);
         let other_route = load_object(replacement_handle, 0);
@@ -2416,7 +2669,10 @@ mod tests {
             Some(false)
         );
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
-        let first = stage_object(jazz, None, false)?;
+        let appearance =
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
+        let first = stage_object(jazz, None, None, false, appearance)?;
+        assert_eq!(detach_from_parent(first.guid), 0);
         assert_eq!(parent_id(first.guid), 0);
         assert_eq!(first.guid & 15, 0);
         assert!(can_get_proxy(first.guid, true));
@@ -2426,19 +2682,29 @@ mod tests {
         assert_eq!(object_is_valid(first.guid), 0);
         assert!(!publish_object(first));
 
-        let created = stage_object(jazz, None, true)?;
+        let slot_resource = Tgi {
+            type_id: oh_formats::lot::RSLT_TYPE,
+            ..jazz
+        };
+        let created = stage_object(jazz, None, Some(slot_resource), true, appearance)?;
         assert_ne!(created.guid, first.guid);
         assert!(publish_object(created));
+        assert_eq!(detach_from_parent(created.guid), 0);
+        assert_eq!(
+            with_object(created.guid, |object| object.slot_resource),
+            Some(Some(slot_resource))
+        );
+        assert!(can_post_load(replacement_handle));
         assert!(can_get_proxy(created.guid, false));
         #[cfg(native_stubs)]
         {
-            assert_eq!(dynamic_manager(created.guid), 0);
+            assert_eq!(object_manager_id(created.guid), 0);
             let position = [33.0, 9.0, 12.0];
             assert_eq!(
                 add_object_to_managers(created.guid, 59, position, [-1.0, 0.0, 0.0],),
                 1
             );
-            assert_eq!(dynamic_manager(created.guid), 59);
+            assert_eq!(object_manager_id(created.guid), 59);
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
             assert_eq!(object_position(created.guid), position);
@@ -2502,6 +2768,16 @@ mod tests {
 
         assert!(replacement.unresolved()?.is_empty());
         assert!(can_post_load(replacement_handle));
+        assert_eq!(detach_from_parent(guid + 1), 0);
+        assert!(can_post_load(replacement_handle));
+        assert_eq!(detach_from_parent(guid + 2), 0);
+        assert_eq!(parent_id(guid + 2), guid);
+        assert_eq!(
+            replacement
+                .unsupported_calls()?
+                .get("Slots_DetachFromParentImpl"),
+            Some(&1)
+        );
         record_unimplemented("SACS_RequestStateImpl");
         assert!(!can_post_load(replacement_handle));
         release_object(route, 0x20);

@@ -55,7 +55,7 @@ impl TimeController {
     }
 }
 
-fn catalog_proxy<'a>(
+pub(super) fn catalog_proxy<'a>(
     catalog: Tgi,
     read: &mut impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
 ) -> Result<Tgi> {
@@ -201,7 +201,6 @@ mod tests {
             vfs.get(&key)
                 .map(|entry| vfs.read(&entry))
                 .transpose()
-                .map_err(Into::into)
         };
         let authored = city_hall.visual.context("City Hall has no saved visual")?;
         assert!(read(authored)?.is_none());

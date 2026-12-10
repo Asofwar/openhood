@@ -146,6 +146,16 @@ pub(crate) struct ObjnSubstitutions {
     pub(crate) unresolved: usize,
 }
 
+impl ObjnSubstitutions {
+    /// The verified contribution of modern OBJN groups to the save completion payload.
+    pub(crate) fn confirmed_count(&self) -> Option<u32> {
+        if self.unresolved != 0 {
+            return None;
+        }
+        u32::try_from(self.substitutions.len()).ok()
+    }
+}
+
 pub(crate) fn audit(
     requests: &[SubstitutionRequest],
     world: &Package,
@@ -381,6 +391,15 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_requests_prevent_a_confirmed_count() {
+        let report = ObjnSubstitutions {
+            unresolved: 1,
+            ..ObjnSubstitutions::default()
+        };
+        assert_eq!(report.confirmed_count(), None);
+    }
+
+    #[test]
     #[ignore = "requires the P01 Aurora Skies save, installed packages, and user content"]
     fn installed_objn_substitution_inputs() -> Result<()> {
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
@@ -428,6 +447,7 @@ mod tests {
             (314, 24, 0)
         );
         assert_eq!(base.substitutions.len(), 268);
+        assert_eq!(base.confirmed_count(), Some(268));
         assert_eq!(
             (
                 player.matching_signatures,
@@ -437,6 +457,7 @@ mod tests {
             (314, 292, 0)
         );
         assert!(player.substitutions.is_empty());
+        assert_eq!(player.confirmed_count(), Some(0));
         Ok(())
     }
 }

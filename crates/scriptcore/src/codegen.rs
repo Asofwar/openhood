@@ -326,6 +326,14 @@ fn native_forwarder(
                 &[Scalar("u64")],
                 "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
             ),
+            ("ScriptCore.Objects", "Objects_DoPreLeavingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPreLeavingValidSpatialConfiguration\");",
+            ),
+            ("ScriptCore.Objects", "Objects_DoPostReachingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPostReachingValidSpatialConfiguration\");",
+            ),
             ("ScriptCore.Objects", "Objects_SetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
@@ -376,6 +384,10 @@ fn native_forwarder(
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_DetachFromParentImpl") => (
+                Scalar("u8"), &[Scalar("u64")],
+                "crate::saved_native_reader::detach_from_parent(_arg0)",
             ),
             ("ScriptCore.Slots", "Slots_GetRoutingSlotNamesImpl") => (
                 Pointer,
@@ -637,7 +649,11 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_GetManagerIdForObject") => (
                 Scalar("u64"), &[Scalar("u64")],
-                "crate::saved_native_reader::dynamic_manager(_arg0)",
+                "crate::saved_native_reader::object_manager_id(_arg0)",
+            ),
+            ("ScriptCore.World", "World_MoveObjectToObjectManager") => (
+                Void, &[Scalar("u64"), Scalar("u64")],
+                "crate::saved_native_reader::move_object_to_manager(_arg0, _arg1);",
             ),
             ("ScriptCore.World", "World_ObjectSetHiddenFlags") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
@@ -1052,6 +1068,23 @@ mod tests {
             .rust_source
             .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn binds_detach_from_parent_with_a_one_byte_result() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Slots_DetachFromParentImpl",
+            "u8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([{"name": "child", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
     }
 
     #[test]

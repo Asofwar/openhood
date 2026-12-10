@@ -56,6 +56,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) sacs: bool,
     pub(crate) audio: bool,
     pub(crate) model_material: Option<u32>,
+    pub(crate) model_source: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
     pub(crate) script: Option<SavedScriptLink>,
 }
@@ -324,6 +325,10 @@ fn join_placement(
         audio: prefix.components.contains(&0x3fc4_0859),
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
+        model_source: placement
+            .model_keys
+            .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())
+            .filter(|k| k.type_id != 0),
         visual_state: placement.visual_state,
         script,
     })

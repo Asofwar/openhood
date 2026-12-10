@@ -30,7 +30,16 @@ pub struct Object {
     pub room_categories: u32,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
+    /// Building surface affected when the object leaves or reaches a spatial configuration.
+    pub cutout: Option<Cutout>,
     pub materials: Vec<Material>,
+}
+
+/// Catalog-controlled opening in a building surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutout {
+    Wall,
+    Floor,
 }
 
 impl Object {
@@ -48,6 +57,11 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
 /// Reads an OBJD's indexed model link without decoding its material presets.
 pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
     Ok(parse_catalog(data, false)?.model_link)
+}
+
+/// Reads the spatial cutout selector without decoding material presets.
+pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
+    Ok(parse_catalog(data, false)?.cutout)
 }
 
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
@@ -86,7 +100,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     }
 
     let model_link = lookup(&keys, body.count()?)?;
-    body.skip(if version >= 0x1a { 24 } else { 20 })?;
+    let object_flags = body.word()?;
+    body.skip(if version >= 0x1a { 20 } else { 16 })?;
     let cutouts = usize::from(body.byte()?);
     body.skip(cutouts * 24 + 9)?; // Wall cutouts, script flag, diagonal key and ambience.
     let room_categories = body.word()?;
@@ -102,6 +117,13 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         room_categories,
         build_categories,
         model_link,
+        cutout: if cutouts > 0 {
+            Some(Cutout::Wall)
+        } else if object_flags & (1 << 25) != 0 {
+            Some(Cutout::Floor)
+        } else {
+            None
+        },
         materials,
     })
 }
@@ -116,6 +138,26 @@ pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
         Ok(())
     })?;
     Ok(model)
+}
+
+/// Reads the explicitly declared Slot resource of a version 7 OBJK.
+///
+/// An absent property permits a reference from VPXY. An explicit null reference
+/// is retained as `Some(None)`.
+pub fn parse_objk_slot_key(data: &[u8]) -> Result<Option<Option<Tgi>>, Error> {
+    let mut slot_key = None;
+    read_objk(data, |name, property, keys| {
+        if name.eq_ignore_ascii_case(b"slotKey") {
+            let ObjkProperty::Reference(index) = property else {
+                return Err(Error::Invalid("OBJK slot key type"));
+            };
+            if slot_key.replace(lookup(keys, index)?).is_some() {
+                return Err(Error::Invalid("duplicate OBJK slot key"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(slot_key)
 }
 
 /// Reads the catalog ScriptProxy class name from version 7 OBJK properties.

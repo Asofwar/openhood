@@ -16,6 +16,7 @@ pub(crate) mod material;
 mod mesh;
 pub(crate) mod reader;
 
+pub use material::MaterialVariant;
 pub use mesh::{Mesh, MeshPart, TextureBinding};
 
 use reader::Reader;
