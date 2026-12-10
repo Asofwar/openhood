@@ -13,6 +13,11 @@ use oh_vfs::Vfs;
 use super::SavedWorldObject;
 
 const SIGNATURE_MAP: u32 = 0x94c5_d14a;
+const WORLD_LOAD_HEADER: Tgi = Tgi {
+    type_id: 0x9062_4c1b,
+    group: 0,
+    instance: 1,
+};
 
 type Signatures = HashMap<u64, u32>;
 
@@ -154,6 +159,26 @@ impl ObjnSubstitutions {
         }
         u32::try_from(self.substitutions.len()).ok()
     }
+}
+
+/// Reads the base-world selector tested by LoadGame before loading object groups.
+pub(crate) fn world_load_version(base_world: &Package) -> Result<u16> {
+    let mut headers = base_world
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi == WORLD_LOAD_HEADER);
+    let entry = headers.next().context("missing base world load header")?;
+    ensure!(headers.next().is_none(), "duplicate base world load header");
+    let bytes = base_world.read(entry)?;
+    let version = bytes
+        .first_chunk::<2>()
+        .context("truncated base world load header")?;
+    Ok(u16::from_le_bytes(*version))
+}
+
+/// LoadGame routes version 7 and later to the modern world group loader.
+pub(crate) fn uses_modern_group_reader(world_load_version: u16) -> bool {
+    world_load_version >= 7
 }
 
 pub(crate) fn audit(
@@ -400,6 +425,21 @@ mod tests {
     }
 
     #[test]
+    fn base_world_selects_legacy_or_modern_group_reader_at_version_seven() -> Result<()> {
+        for version in [6u16, 7, 14] {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            writer.add(WORLD_LOAD_HEADER, &version.to_le_bytes(), false)?;
+            let base = Package::from_bytes(writer.finish()?)?;
+            assert_eq!(world_load_version(&base)?, version);
+            assert_eq!(uses_modern_group_reader(version), version != 6);
+        }
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(WORLD_LOAD_HEADER, &[14], false)?;
+        assert!(world_load_version(&Package::from_bytes(writer.finish()?)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the P01 Aurora Skies save, installed packages, and user content"]
     fn installed_objn_substitution_inputs() -> Result<()> {
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
@@ -410,6 +450,11 @@ mod tests {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
         let user = std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?;
         let install = oh_vfs::GameInstall::discover(Path::new(&game))?;
+        let base_world =
+            Package::open(Path::new(&user).join("InstalledWorlds/Aurora Skies.world"))?;
+        let world_version = world_load_version(&base_world)?;
+        assert_eq!(world_version, 14);
+        assert!(uses_modern_group_reader(world_version));
         assert_eq!((saved.groups.len(), saved.objects.len()), (96, 14_247));
         assert_eq!(saved.substitution_requests.len(), 606);
         let city_hall = saved

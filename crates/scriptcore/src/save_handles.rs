@@ -669,10 +669,23 @@ fn stage_native_world(
                 signatures,
             )
         });
-    let objn_substitutions = substitutions
-        .as_ref()
-        .ok()
-        .and_then(resource_substitutions::ObjnSubstitutions::confirmed_count);
+    let world_load_version = slot
+        .installed_base()
+        .and_then(resource_substitutions::world_load_version);
+    let objn_substitutions = match world_load_version {
+        Ok(version) if resource_substitutions::uses_modern_group_reader(version) => substitutions
+            .as_ref()
+            .ok()
+            .and_then(resource_substitutions::ObjnSubstitutions::confirmed_count),
+        Ok(_) => None,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Saved world group reader could not be identified: {error:#}"
+            );
+            None
+        }
+    };
     match substitutions {
         Ok(report) => {
             let _ = writeln!(
