@@ -2159,7 +2159,7 @@ impl OpenLot {
         }) {
             let result = (|| -> Result<()> {
                 let views = SceneProbe::views(camera, self.probe_yaw)?;
-                let frame = probe.objects.update_probe(&self.assets, &views);
+                let frame = probe.objects.update_probe(&self.assets, &views, &self.object_gpu);
                 if frame
                     .objects
                     .values()
@@ -2257,6 +2257,7 @@ impl OpenLot {
                 shadow_frustum.as_ref(),
                 selected,
                 Instant::now(),
+                Some(&self.object_gpu),
             )
         };
         let shadow_redraw = casters.as_ref().and_then(|casters| {

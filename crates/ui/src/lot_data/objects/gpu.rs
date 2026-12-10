@@ -76,7 +76,7 @@ struct DrawPlan {
 
 struct CachePlan<'a> {
     meshes: BTreeMap<BatchKey, (&'a ColorLod, Option<&'a PosedClock>)>,
-    images: BTreeMap<TextureFrame, &'a PreparedTexture>,
+    images: BTreeMap<TextureFrame, (u64, Option<&'a PreparedTexture>)>,
     bytes: u64,
 }
 
@@ -123,7 +123,7 @@ impl<'a> CachePlan<'a> {
             let images_bytes: u64 = image_keys
                 .iter()
                 .filter(|key| !self.images.contains_key(*key))
-                .map(|&key| frame.image(key).data.len() as u64)
+                .map(|&key| frame.planned_image(key).0)
                 .sum();
             let bytes = self
                 .bytes
@@ -140,7 +140,7 @@ impl<'a> CachePlan<'a> {
             for image in image_keys {
                 self.images
                     .entry(image)
-                    .or_insert_with(|| frame.image(image));
+                    .or_insert_with(|| frame.planned_image(image));
             }
             let start = transforms.len() as u32;
             transforms.extend(
@@ -158,6 +158,12 @@ impl<'a> CachePlan<'a> {
 }
 
 impl LotObjectGpu {
+    pub(super) fn resident_static_image(&self, frame: TextureFrame) -> Option<u64> {
+        (frame.key.type_id != oh_formats::types::ANIM)
+            .then(|| self.images.get(&frame).map(|(_, bytes)| *bytes))
+            .flatten()
+    }
+
     /// Reserves instance space inside the given total GPU payload budget.
     pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
         let capacity = capacity as usize;
@@ -304,7 +310,7 @@ impl LotObjectGpu {
             .images
             .iter()
             .filter(|(key, _)| !self.images.contains_key(*key))
-            .map(|(_, image)| image.data.len() as u64)
+            .map(|(_, (bytes, _))| *bytes)
             .sum();
         if self
             .resident_bytes()
@@ -319,14 +325,14 @@ impl LotObjectGpu {
         if new_buffer_bytes > 0 {
             self.buffer.enable_billboards(device)?;
         }
-        for (key, data) in shared.images {
-            self.images.entry(key).or_insert_with(|| {
+        for (key, (bytes, data)) in shared.images {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.images.entry(key) {
+                let data = data.ok_or_else(|| {
+                    anyhow::anyhow!("evicted texture still needed by the GPU draw plan")
+                })?;
                 main.stats.texture_uploads += 1;
-                (
-                    renderer.upload_image(device, queue, data),
-                    data.data.len() as u64,
-                )
-            });
+                entry.insert((renderer.upload_image(device, queue, data), bytes));
+            }
         }
         for (key, (lod, clock)) in shared.meshes {
             if let Some((_, _, buffers)) = self.meshes.get(&key) {
@@ -485,6 +491,136 @@ mod tests {
         },
         viewer_data::{PartFullBright, TextureOptions},
     };
+
+    #[test]
+    fn plans_a_gpu_resident_texture_without_a_cpu_payload() {
+        let key = TextureFrame {
+            key: Tgi {
+                type_id: types::DDS,
+                group: 0,
+                instance: 1,
+            },
+            index: 0,
+        };
+        let mut frame = ObjectFrame::default();
+        frame.resident_images.insert(key, 16);
+        let (bytes, upload) = frame.planned_image(key);
+        assert_eq!(bytes, 16);
+        assert!(upload.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the installed game, Aurora save, and a wgpu adapter"]
+    fn streams_the_aurora_family_lot_within_its_cpu_budget() -> Result<()> {
+        use crate::lot_data::{
+            structures::{BuildingView, RoofVisibility},
+            viewer::{open_lot_with_install, LotFrameOptions},
+        };
+        use anyhow::Context;
+        use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
+        use std::path::Path;
+
+        let package =
+            std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let spec = format!("world:{package}#D063545B:00000000:AE66005049690AF0");
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::PRIMARY;
+        let gpu = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                ..Default::default()
+            }))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, [640, 360]);
+        let budget = 256 << 20;
+        let started = Instant::now();
+        let mut lot = open_lot_with_install(
+            &spec,
+            &[],
+            (Some(Path::new(&game)), None),
+            0,
+            budget,
+            (&device, &queue),
+            &preview,
+        )?;
+        let camera = lot.start.view(target.size)?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let mut cpu_peak = 0;
+        let mut gpu_peak = 0;
+        let mut checkpoint = Instant::now();
+        loop {
+            let (status, _) = lot.draw(
+                (&device, &queue),
+                &preview,
+                &renderer,
+                &target,
+                &camera,
+                &options,
+            )?;
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            cpu_peak = cpu_peak.max(status.cpu_cache_bytes);
+            gpu_peak = gpu_peak.max(status.object_gpu_bytes);
+            assert!(cpu_peak <= budget);
+            if checkpoint.elapsed() >= Duration::from_secs(45) {
+                eprintln!(
+                    "Aurora assets after {:.1}s: {} drawn, {} loading, {} pending, CPU {} resident, GPU {} resident, {} over GPU budget",
+                    started.elapsed().as_secs_f64(), status.drawn, status.loading, status.pending_resources,
+                    status.cpu_cache_bytes, status.object_gpu_bytes, status.over_budget,
+                );
+                checkpoint = Instant::now();
+            }
+            if status.loading == 0 && status.pending_resources == 0 {
+                let budget_failures = status
+                    .issues
+                    .iter()
+                    .filter(|issue| issue.contains("resident asset budget exceeded"))
+                    .count();
+                println!(
+                    "Aurora asset stream {:.2}s, CPU resident peak={cpu_peak}, GPU peak={gpu_peak}, draws={}, placements={}, loads={}, issues={}, over GPU budget={}, resident budget failures={budget_failures}",
+                    started.elapsed().as_secs_f64(),
+                    status.drawn,
+                    status.placed,
+                    status.resource_loads,
+                    status.issues.len(),
+                    status.over_budget,
+                );
+                assert!(status.drawn > 0);
+                assert_eq!(budget_failures, 0);
+                let stable_loads = status.resource_loads;
+                for _ in 0..3 {
+                    let (steady, _) = lot.draw(
+                        (&device, &queue),
+                        &preview,
+                        &renderer,
+                        &target,
+                        &camera,
+                        &options,
+                    )?;
+                    device.poll(wgpu::PollType::wait_indefinitely())?;
+                    assert_eq!(
+                        steady.resource_loads, stable_loads,
+                        "resident GPU textures must not decode again"
+                    );
+                }
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(550),
+                "object assets did not settle ({} loading, {} pending, CPU peak={cpu_peak})",
+                status.loading,
+                status.pending_resources
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn fullbright_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
