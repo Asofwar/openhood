@@ -57,6 +57,7 @@ public static class BootTraceTests
         VerifySavedPendingDeletion();
         VerifySavedWorldLifetime();
         VerifyWorldReadyBarrier();
+        VerifySavedWorldActivation();
         VerifySavedWorldNotifications();
         VerifySavedStackAttachment();
         VerifySavedQuery();
@@ -670,6 +671,65 @@ public static class BootTraceTests
         call("Unblock", new object[0]);
         Require(pending() == int.MinValue && !(bool)call("TryTakeSignal", new object[] { true, true }),
             "signed overflow does not look like a completed native barrier");
+    }
+
+    private static void VerifySavedWorldActivation()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var assembly = typeof(BootTrace).Assembly;
+        var barrierType = assembly.GetType("OpenHood.Compat.WorldReadyBarrier", true);
+        var activationType = assembly.GetType("OpenHood.Compat.SavedWorldActivation", true);
+        var activation = Activator.CreateInstance(activationType, true);
+        var barrier = Activator.CreateInstance(barrierType, true);
+        var notify = activationType.GetMethod("Notify", instance);
+        var confirm = activationType.GetMethod("ConfirmLive", instance);
+        var pending = activationType.GetProperty("ScenePending", instance);
+        var notifications = new List<uint>();
+        Action<uint> saveFinished = count => { notifications.Add(10); notifications.Add(count); };
+        Action worldFinished = () => notifications.Add(7);
+        Func<long, bool, bool> activate = (payload, producer) => (bool)notify.Invoke(activation,
+            new object[] { barrier, payload, producer, saveFinished, worldFinished });
+        Action<string, object[]> updateBarrier = (name, args) => barrierType.GetMethod(name, instance)
+            .Invoke(barrier, args);
+
+        updateBarrier("Block", new object[0]);
+        updateBarrier("ObserveDeferredCatalogChanges", new object[] { 0 });
+        updateBarrier("AddSaved", new object[] { 42UL });
+        updateBarrier("Unblock", new object[0]);
+        Require(!activate(0, true) && notifications.Count == 0,
+            "unpublished saved objects prevent notifications");
+        updateBarrier("CompletePublished", new object[] { new ulong[] { 42 } });
+        Require(!activate(-1, true) && !activate(0, false) && notifications.Count == 0,
+            "unknown substitution counts and missing frame producers retain the prepared state");
+
+        var household = new object();
+        Require(activate(268, true) && notifications.Count == 3
+            && notifications[0] == 10 && notifications[1] == 268 && notifications[2] == 7
+            && !activate(268, true) && (bool)pending.GetValue(activation, null),
+            "the two original notifications are delivered once, in order, with the verified count");
+        Require(!(bool)confirm.Invoke(activation, new object[] { false, household, household })
+            && (bool)pending.GetValue(activation, null),
+            "notifications alone leave the world awaiting the original live state");
+        bool rejected = false;
+        try { confirm.Invoke(activation, new object[] { true, household, new object() }); }
+        catch (TargetInvocationException error) { rejected = error.InnerException is InvalidOperationException; }
+        Require(rejected && (bool)pending.GetValue(activation, null),
+            "the live state must select the exact restored household");
+        Require((bool)confirm.Invoke(activation, new object[] { true, household, household })
+            && !(bool)pending.GetValue(activation, null)
+            && !(bool)confirm.Invoke(activation, new object[] { true, household, household }),
+            "the original live state confirms activation once");
+
+        foreach (int changes in new[] { -1, 1 })
+        {
+            activation = Activator.CreateInstance(activationType, true);
+            barrier = Activator.CreateInstance(barrierType, true);
+            updateBarrier("Block", new object[0]);
+            updateBarrier("ObserveDeferredCatalogChanges", new object[] { changes });
+            updateBarrier("Unblock", new object[0]);
+            Require(!activate(0, true) && notifications.Count == 3,
+                "unknown or pending deferred catalog work prevents activation");
+        }
     }
 
     private static void VerifyCreatedProxyRegistration()

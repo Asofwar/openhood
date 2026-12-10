@@ -235,15 +235,29 @@ namespace OpenHood.Compat
 
         internal static int AdvanceAtMost(long through, int dispatchLimit, int timeoutMillis = DriveTimeoutMillis)
         {
+            return Advance(through, dispatchLimit, timeoutMillis, null);
+        }
+
+        internal static int AdvanceSavedActivation(long through, int dispatchLimit, int timeoutMillis, Func<bool> enteredLiveState)
+        {
+            if (enteredLiveState == null)
+                throw new ArgumentNullException("enteredLiveState");
+            if (!BootTrace.HasPendingSavedActivation())
+                throw new InvalidOperationException("The saved scene is not awaiting activation.");
+            return Advance(through, dispatchLimit, timeoutMillis, enteredLiveState);
+        }
+
+        private static int Advance(long through, int dispatchLimit, int timeoutMillis, Func<bool> enteredLiveState)
+        {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
-            if (BootTrace.HasPreparedSave())
+            if (enteredLiveState == null && BootTrace.HasPreparedSave())
                 throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
-            while (count < dispatchLimit)
+            while (count < dispatchLimit && (enteredLiveState == null || !enteredLiveState()))
             {
                 CheckFailures();
                 long remaining = timeoutMillis - timer.ElapsedMilliseconds;
