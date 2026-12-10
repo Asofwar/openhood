@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Resources selected by named object sound events.
+pub mod audio_tuning;
 /// Character part catalog metadata and resource references.
 pub mod casp;
 /// Read-only texture recipe and skin tone reference tables.

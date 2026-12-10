@@ -1,0 +1,278 @@
+//! Object sound event keys and supported AUDT properties.
+
+use oh_dbpf::Tgi;
+
+use crate::types::AUDT;
+
+const AUDIO_GROUP: u32 = 0x0014_07EC;
+const PROPERTY_SET: u32 = 0x02B9_F662;
+const MAX_DISTANCE: u32 = 0x0359_3710;
+const MIN_DISTANCE: u32 = 0x0F61_6B72;
+const GAIN: u32 = 0x25DF_0108;
+const PARENT: u32 = 0x5F63_17D5;
+const UNSIGNED: u16 = 0x000A;
+const FLOAT: u16 = 0x000D;
+const UTF16: u16 = 0x0013;
+const REFERENCE: u16 = 0x03E8;
+
+/// Returns the catalog key of an ASCII sound event name.
+pub fn event_key(name: &str) -> Tgi {
+    let instance = name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+        hash.wrapping_mul(0x0100_0000_01B3) ^ u64::from(byte.to_ascii_lowercase())
+    });
+    Tgi {
+        type_id: AUDT,
+        group: AUDIO_GROUP,
+        instance,
+    }
+}
+
+/// Literal, locally defined properties. Absent properties may come from a parent.
+#[derive(Debug, Default, PartialEq)]
+pub struct Tuning {
+    /// Gain multiplier.
+    pub gain: Option<f32>,
+    /// Near limit of the sound's distance response.
+    pub min_distance: Option<f32>,
+    /// Far limit of the sound's distance response.
+    pub max_distance: Option<f32>,
+    /// The property resource used as a parent by the native resolver.
+    pub parent: Option<Tgi>,
+}
+
+/// A tuning layout outside the validated subset or an invalid value.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("truncated audio tuning data")]
+    Truncated,
+    #[error("unrecognized audio property layout (property {key:08X}, type {kind:04X}, flags {flags:04X})")]
+    Layout { key: u32, kind: u16, flags: u16 },
+    #[error("invalid or repeated audio tuning property {0:08X}")]
+    Property(u32),
+    #[error("trailing data after audio tuning properties")]
+    Trailing,
+}
+
+/// Reads known properties and validates record boundaries without resolving inheritance.
+pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
+    let mut tuning = Tuning::default();
+    properties(
+        bytes,
+        |Property {
+             key,
+             kind,
+             flags,
+             length,
+             bytes,
+         }| {
+            let layout = || Error::Layout { key, kind, flags };
+            let mut value = Reader(bytes);
+            let destination = match key {
+                GAIN => &mut tuning.gain,
+                MIN_DISTANCE => &mut tuning.min_distance,
+                MAX_DISTANCE => &mut tuning.max_distance,
+                PARENT => {
+                    if (kind, flags, length) != (REFERENCE, 0x001C, 1) {
+                        return Err(layout());
+                    }
+                    let instance = u64::from_le_bytes(value.array()?);
+                    let type_id = u32::from_le_bytes(value.array()?);
+                    let group = u32::from_le_bytes(value.array()?);
+                    let parent = Tgi {
+                        type_id: if matches!(type_id, 0 | u32::MAX) {
+                            PROPERTY_SET
+                        } else {
+                            type_id
+                        },
+                        group: if group & 0x00FF_FFFF == 0 || group == u32::MAX {
+                            AUDIO_GROUP
+                        } else {
+                            group
+                        },
+                        instance,
+                    };
+                    if tuning.parent.replace(parent).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            };
+            if (kind, flags) != (FLOAT, 0) {
+                return Err(layout());
+            }
+            let number = f32::from_be_bytes(value.array()?);
+            if !number.is_finite() || destination.replace(number).is_some() {
+                return Err(Error::Property(key));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(tuning)
+}
+
+/// Checks whether the installed modifiers table can change the given ASCII event name.
+///
+/// The mixer tests the complete name, then the prefix through its first underscore.
+pub fn has_modifier(bytes: &[u8], name: &str) -> Result<bool, Error> {
+    let hash = |text: &str| {
+        text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+            hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+        })
+    };
+    let full = hash(name);
+    let prefix = name.find('_').map(|split| hash(&name[..=split]));
+    let mut found = false;
+    properties(bytes, |property| {
+        if property.kind == UNSIGNED
+            && property.flags == 0x009C
+            && property.length != 0
+            && (property.key == full || Some(property.key) == prefix)
+        {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+struct Property<'a> {
+    key: u32,
+    kind: u16,
+    flags: u16,
+    length: usize,
+    bytes: &'a [u8],
+}
+
+fn properties<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(Property<'a>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut reader = Reader(bytes);
+    let count = u32::from_be_bytes(reader.array()?);
+    for _ in 0..count {
+        let key = u32::from_be_bytes(reader.array()?);
+        let kind = u16::from_be_bytes(reader.array()?);
+        let flags = u16::from_be_bytes(reader.array()?);
+        let layout = || Error::Layout { key, kind, flags };
+        let item_size = match (kind, flags) {
+            (1, 0) => 1,
+            (UNSIGNED | FLOAT, 0 | 0x009C) => 4,
+            (UTF16, 0x009C) | (REFERENCE, 0x001C) => 16,
+            _ => return Err(layout()),
+        };
+        let length = if flags == 0 {
+            1
+        } else {
+            let count = u32::from_be_bytes(reader.array()?) as usize;
+            if u32::from_be_bytes(reader.array()?) as usize != item_size {
+                return Err(layout());
+            }
+            count
+        };
+        let bytes = if kind == UTF16 {
+            let start = reader.0;
+            for _ in 0..length {
+                let units = u32::from_be_bytes(reader.array()?) as usize;
+                reader.take(units.checked_mul(2).ok_or_else(layout)?)?;
+            }
+            &start[..start.len() - reader.0.len()]
+        } else {
+            reader.take(length.checked_mul(item_size).ok_or_else(layout)?)?
+        };
+        visit(Property {
+            key,
+            kind,
+            flags,
+            length,
+            bytes,
+        })?;
+    }
+    if !reader.0.is_empty() {
+        return Err(Error::Trailing);
+    }
+    Ok(())
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+        let (value, tail) = self.0.split_at_checked(length).ok_or(Error::Truncated)?;
+        self.0 = tail;
+        Ok(value)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        self.take(N)?.try_into().map_err(|_| Error::Truncated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_pool_catalog_key() {
+        let key = event_key("pool_water_loop");
+        assert_eq!(
+            key,
+            Tgi {
+                type_id: AUDT,
+                group: AUDIO_GROUP,
+                instance: 0x59EC_B820_F7E2_C900,
+            }
+        );
+        assert_eq!(event_key("Pool_Water_Loop"), key);
+    }
+
+    #[test]
+    fn matches_full_or_prefixed_modifier_keys() {
+        let make_table = |key: u32| {
+            let mut bytes = 1u32.to_be_bytes().to_vec();
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(UNSIGNED.to_be_bytes());
+            bytes.extend(0x009Cu16.to_be_bytes());
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(4u32.to_be_bytes());
+            bytes.extend(0x1234_5678u32.to_be_bytes());
+            bytes
+        };
+        assert!(has_modifier(&make_table(0xD34E_26E0), "Pool_Water_Loop").unwrap());
+        assert!(has_modifier(&make_table(0x97C5_F3EA), "pool_other").unwrap());
+        assert!(!has_modifier(&make_table(0x97C5_F3EA), "pool").unwrap());
+        assert!(matches!(has_modifier(&[0], "pool"), Err(Error::Truncated)));
+    }
+
+    #[test]
+    fn parses_named_scalars_and_the_little_endian_parent_key() {
+        let mut bytes = 2u32.to_be_bytes().to_vec();
+        bytes.extend(GAIN.to_be_bytes());
+        bytes.extend(FLOAT.to_be_bytes());
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend(0.75f32.to_be_bytes());
+        bytes.extend(PARENT.to_be_bytes());
+        bytes.extend(REFERENCE.to_be_bytes());
+        bytes.extend(0x001Cu16.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(16u32.to_be_bytes());
+        bytes.extend(0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        let tuning = parse(&bytes).unwrap();
+        assert_eq!(tuning.gain, Some(0.75));
+        assert_eq!(
+            tuning.parent,
+            Some(Tgi {
+                type_id: PROPERTY_SET,
+                group: AUDIO_GROUP,
+                instance: 0x0123_4567_89AB_CDEF,
+            })
+        );
+        assert!(matches!(
+            parse(&bytes[..bytes.len() - 1]),
+            Err(Error::Truncated)
+        ));
+        assert!(matches!(parse(&[0]), Err(Error::Truncated)));
+    }
+}
