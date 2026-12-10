@@ -379,6 +379,30 @@ mod tests {
         assert_eq!(world.portals[&11], portals);
     }
 
+    #[test]
+    fn removes_all_owner_portals_in_only_the_selected_lot() {
+        use oh_formats::lot_routing::PortalCost;
+
+        let portal = |owner| PortalCost {
+            owner,
+            ..Default::default()
+        };
+        let mut world = fixture(0, false);
+        let owner = 0x880F_00E0_85F2_AC20;
+        let near_match = owner ^ (1 << 32);
+        let rows = vec![portal(owner), portal(8), portal(owner), portal(near_match)];
+        world.portals.insert(10, rows.clone());
+        world.portals.insert(11, rows.clone());
+
+        assert!(!world.remove_portals(12, owner));
+        assert!(world.remove_portals(10, owner));
+        assert!(!world.remove_portals(10, owner));
+        assert!(world.portals_for_owner(10, owner).next().is_none());
+        assert!(!world.set_portal_cost(10, owner, 5.0));
+        assert_eq!(world.portals[&10], [portal(near_match), portal(8)]);
+        assert_eq!(world.portals[&11], rows);
+    }
+
     fn radial_goal() -> RouteGoal {
         RouteGoal {
             destination_version: 4,

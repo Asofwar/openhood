@@ -438,6 +438,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::add_stair_portals(_arg0)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::remove_portals(_arg0)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
@@ -445,6 +449,22 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_SetDebugIdentifier") => (
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarSpeed") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Speed(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarAcceleration") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Acceleration(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetFadePriority") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::FadePriority(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetRouteSoundSpec") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, AbiKind::WideString],
+                "unsafe { crate::native::set_route_sound_spec(_arg0, _arg1, _arg2) };",
             ),
             ("ScriptCore.RouteManager", "RouteManager_FootprintAddLockKey") => (
                 Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
@@ -636,6 +656,18 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ChangeStairStateImpl") => (
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_ObjectPropagateFade") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_ObjectRemoveVisualOverride") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("u32")],
+                "crate::saved_native_reader::object_remove_visual_override(_arg0,_arg1 as u16)",
+            ),
+            ("ScriptCore.World", "World_SetObjectSnowImpl") => (
+                Void, &[Scalar("u64"),Scalar("i8")],
+                "crate::saved_native_reader::set_object_snow(_arg0,_arg1!=0);",
             ),
             ("ScriptCore.VisualEffect", "Swarm_CreateVisualEffect") => (
                 Scalar("u64"), &[AbiKind::WideString], "crate::saved_native_reader::swarm::create(unsafe {crate::native::effect_name(_arg0)})",

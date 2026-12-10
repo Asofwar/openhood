@@ -12,6 +12,7 @@ use oh_dbpf::Tgi;
 pub mod appearance;
 pub mod attachment;
 pub mod effect;
+pub mod vehicle;
 
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
@@ -1167,6 +1168,59 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn vehicle_visual_commands_update_the_selected_model_properties() -> Result<()> {
+        use super::appearance::{Appearance, ModelDrawState};
+        let owner = 77;
+        let mut world = NativeObjects::from_saved([object(owner, None)])?;
+        assert!(!world.remove_visual_override(owner, 8));
+        world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        let entity = world
+            .entity_for_handle(world.handle_for_guid(owner).unwrap())
+            .unwrap();
+        {
+            let mut draw = world.world.get_mut::<ModelDrawState>(entity).unwrap();
+            draw.visual_overrides.insert(0x0d64_6e03, vec![]);
+            draw.visual_overrides.insert(0x2463_ae7d, vec![2.]);
+        }
+        world.propagate_fade(owner, true);
+        world.propagate_fade(owner, true);
+        assert_eq!(world.model_draw_state(owner).unwrap().revision, 1);
+        assert!(world.remove_visual_override(owner, 8));
+        assert!(!world.restore_snow_reasons(owner, false, false));
+        world.set_leaf_snow(owner, false, true);
+        let draw = world.model_draw_state(owner).unwrap();
+        assert!(draw.propagate_fade);
+        assert_eq!(
+            draw.visual_overrides.keys().copied().collect::<Vec<_>>(),
+            [0x2463_ae7d]
+        );
+        assert_eq!(draw.shader_switches.get(&0x7bfe_f7db), Some(&true));
+        assert_eq!(draw.shader_switches.get(&0x38dd_71a4), Some(&true));
+        assert!(world.restore_snow_reasons(owner, false, true));
+        world.set_leaf_snow(owner, true, true);
+        assert_eq!(
+            world
+                .model_draw_state(owner)
+                .unwrap()
+                .shader_switches
+                .get(&0x7bfe_f7db),
+            Some(&true)
+        );
+        world.restore_snow_reasons(owner, false, false);
+        world.set_leaf_snow(owner, false, true);
+        world.set_leaf_snow(owner, true, true);
+        assert_eq!(
+            world
+                .model_draw_state(owner)
+                .unwrap()
+                .shader_switches
+                .get(&0x7bfe_f7db),
+            Some(&false)
+        );
+        Ok(())
+    }
+
     fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
         NativeObjectState {
             guid,
@@ -1271,6 +1325,53 @@ mod tests {
         assert!(native.remove_dynamic(handle));
         native.insert_dynamic(dynamic)?;
         assert_eq!(native.steering_debug_identifier(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn vehicle_route_settings_follow_the_steering_component() -> Result<()> {
+        use super::vehicle::{RouteSoundSpec, VehicleRouteUpdate};
+
+        let mut saved = object(1, None);
+        saved.spatial.steering = true;
+        let mut world = NativeObjects::from_saved([saved, object(3, None)])?;
+        let mut dynamic = object(2, None);
+        dynamic.spatial.steering = true;
+        let handle = world.insert_dynamic(dynamic.clone())?;
+
+        let defaults = world.vehicle_route_settings(1).unwrap().clone();
+        assert_eq!(defaults.speed, 5.0);
+        assert_eq!(defaults.acceleration, 5.0);
+        assert_eq!(defaults.fade_priority, 0);
+        assert_eq!(defaults.audio, RouteSoundSpec::default());
+
+        let pickup = RouteSoundSpec {
+            start_loop: "veh_start_loop_pickup".encode_utf16().collect(),
+            stop: "veh_stop_pickup".encode_utf16().collect(),
+        };
+        world.update_vehicle_route(2, VehicleRouteUpdate::Speed(35.0));
+        world.update_vehicle_route(2, VehicleRouteUpdate::Acceleration(9.0));
+        world.update_vehicle_route(2, VehicleRouteUpdate::FadePriority(10));
+        world.update_vehicle_route(2, VehicleRouteUpdate::Sound(pickup.clone()));
+        let configured = world.vehicle_route_settings(2).unwrap();
+        assert_eq!(configured.speed, 35.0);
+        assert_eq!(configured.acceleration, 9.0);
+        assert_eq!(configured.fade_priority, 10);
+        assert_eq!(configured.audio, pickup);
+        assert_eq!(world.vehicle_route_settings(1), Some(&defaults));
+
+        world.update_vehicle_route(2, VehicleRouteUpdate::Sound(RouteSoundSpec::default()));
+        assert_eq!(
+            world.vehicle_route_settings(2).unwrap().audio,
+            RouteSoundSpec::default()
+        );
+        for guid in [0, 3] {
+            world.update_vehicle_route(guid, VehicleRouteUpdate::Speed(35.0));
+            assert!(world.vehicle_route_settings(guid).is_none());
+        }
+        assert!(world.remove_dynamic(handle));
+        world.insert_dynamic(dynamic)?;
+        assert_eq!(world.vehicle_route_settings(2), Some(&defaults));
         Ok(())
     }
 

@@ -82,6 +82,22 @@ impl SavedWorldRouting {
         changed
     }
 
+    pub(super) fn remove_portals(&mut self, lot: u64, owner: u64) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let before = portals.len();
+        let mut index = 0;
+        while index < portals.len() {
+            if portals[index].owner == owner {
+                portals.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        portals.len() != before
+    }
+
     pub(super) fn plan_walk(
         &self,
         start: [f32; 3],

@@ -21,6 +21,10 @@ enum SceneAction {
 /// A revision change invalidates each drawable bound to this model.
 #[derive(Component, Debug, Default)]
 pub struct ModelDrawState {
+    pub propagate_fade: bool,
+    /// Named shader property switches and visual override effects of the scene model.
+    pub shader_switches: std::collections::BTreeMap<u32, bool>,
+    pub visual_overrides: std::collections::BTreeMap<u32, Vec<f32>>,
     pub blend_weight: Option<f32>,
     pub revision: u64,
     /// Per-group shader inputs selected from the model's MTST.
@@ -45,6 +49,8 @@ pub struct Appearance {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
+    pub propagate_fade: bool,
+    snow_blockers: u32,
     pub geometry: u32,
     pub argb: u32,
     pub material_target: f32,
@@ -97,6 +103,8 @@ impl Appearance {
             model_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
+                propagate_fade: false,
+                snow_blockers: 0,
                 geometry,
                 argb,
                 material_target: 1.,
@@ -176,6 +184,119 @@ pub struct Changes {
 }
 
 impl NativeObjects {
+    pub fn has_visual_state(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+            .and_then(|e| self.world.get::<Appearance>(e))
+            .is_some_and(|a| a.visual.is_some())
+    }
+
+    /// The version-eight loader clears the propagate-fade bit before PostLoad.
+    pub fn propagate_fade(&mut self, owner: u64, enabled: bool) {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return;
+        };
+        if visual.propagate_fade == enabled {
+            return;
+        }
+        visual.propagate_fade = enabled;
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.propagate_fade = enabled;
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn remove_visual_override(&mut self, owner: u64, kind: u16) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self.has_visual_state(owner) {
+            return false;
+        }
+        let property = match kind {
+            1 => 0x0954_9326,
+            2 => 0x09ff_7876,
+            3 => 0x0a8a_2eb5,
+            4 => 0x0c92_9e36,
+            6 => 0x0cd3_7d4a,
+            7 | 10 => 0x2463_ae7d,
+            8 => 0x0d64_6e03,
+            _ => return true,
+        };
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.visual_overrides.remove(&property);
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// A script changes reason 2. Catalog reason 3 survives every script toggle.
+    /// The scene's two independent snow switches use the aggregate mask.
+    pub fn restore_snow_reasons(&mut self, owner: u64, catalog: bool, parent: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        visual.snow_blockers &= !0x140000;
+        visual.snow_blockers |= (u32::from(catalog) << 20) | (u32::from(parent) << 18);
+        visual.snow_blockers != 0
+    }
+
+    pub fn set_leaf_snow(&mut self, owner: u64, enabled: bool, seasons: bool) {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return;
+        };
+        let before = visual.snow_blockers;
+        if enabled {
+            visual.snow_blockers &= !(1 << 19)
+        } else {
+            visual.snow_blockers |= 1 << 19
+        }
+        let after = visual.snow_blockers;
+        if seasons {
+            if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+                // Restore the catalog exclusion when the scene first binds to the model.
+                if (before == 0) != (after == 0)
+                    || (before != 0 && !draw.shader_switches.contains_key(&0x7bfe_f7db))
+                {
+                    draw.shader_switches
+                        .insert(0x7bfe_f7db, after & 0x1e0000 != 0);
+                    draw.shader_switches
+                        .insert(0x38dd_71a4, after & 0x1c0000 != 0);
+                    draw.revision = draw.revision.wrapping_add(1);
+                }
+            }
+        }
+    }
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
         if let Some(entity) = self
             .handle_for_guid(owner)

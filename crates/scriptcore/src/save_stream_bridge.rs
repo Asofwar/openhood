@@ -56,6 +56,15 @@ pub extern "system" fn oh_save_unload_prepared_world(handle: u32) -> i32 {
     i32::from(crate::save_handles::unload_prepared_world(handle))
 }
 
+/// Returns the completion payload for the verified modern save reader, or -1.
+#[no_mangle]
+pub extern "system" fn oh_save_completion_payload(handle: u32) -> i64 {
+    if !saved_native_reader::can_post_load(handle) {
+        return -1;
+    }
+    crate::save_handles::prepared_objn_substitutions(handle).map_or(-1, i64::from)
+}
+
 pub(super) fn release_objects(handle: u32) -> bool {
     OBJECT_CALLBACKS
         .get()

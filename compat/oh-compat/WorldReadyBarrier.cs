@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace OpenHood.Compat
 {
@@ -124,6 +126,12 @@ namespace OpenHood.Compat
             }
         }
 
+        internal bool CanDeliver(bool allNativeSourcesObserved)
+        {
+            lock (counted)
+                return !retired && allNativeSourcesObserved && deferredCatalogCovered && signalQueued;
+        }
+
         internal void Rollback()
         {
             lock (counted)
@@ -133,6 +141,41 @@ namespace OpenHood.Compat
                 retired = true;
                 pending = 0;
             }
+        }
+    }
+
+    internal sealed class SavedWorldActivation
+    {
+        private int notificationsStarted;
+        private bool scenePending;
+        private bool active;
+
+        internal bool ScenePending { get { return Volatile.Read(ref scenePending); } }
+
+        internal bool Notify(WorldReadyBarrier barrier, long payload, bool producerRegistered,
+            Action<uint> finishSave, Action finishWorld)
+        {
+            bool sourcesObserved = payload >= 0 && payload <= uint.MaxValue;
+            if (!producerRegistered || !barrier.CanDeliver(sourcesObserved)
+                || Interlocked.CompareExchange(ref notificationsStarted, 1, 0) != 0)
+                return false;
+            finishSave((uint)payload);
+            if (!barrier.TryTakeSignal(true, sourcesObserved))
+                throw new InvalidOperationException("The saved world readiness signal is no longer available.");
+            finishWorld();
+            Volatile.Write(ref scenePending, true);
+            return true;
+        }
+
+        internal bool ConfirmLive(bool originalLiveState, object expectedHousehold, object activeHousehold)
+        {
+            if (!ScenePending || !originalLiveState || active)
+                return false;
+            if (expectedHousehold == null || !ReferenceEquals(expectedHousehold, activeHousehold))
+                throw new InvalidOperationException("The original live state selected a different saved household.");
+            active = true;
+            Volatile.Write(ref scenePending, false);
+            return true;
         }
     }
 }

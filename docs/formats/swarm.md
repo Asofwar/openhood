@@ -41,7 +41,7 @@ independent parser.
 
 ## Runtime input and output
 
-The installed sparkle uses stationary particles from a bounded source
+The installed sparkle uses stationary particles from a toroidal source
 volume. The effect has no authored seed, no forces, and no animated
 texture tiles. Both delay fields carry negative sentinels. Its flat
 emission curve repeats, while the size and opacity curves describe the
@@ -54,9 +54,12 @@ Steam 1.67.2 uses `(-x, z, y)` when moving between the world and Swarm
 coordinate bases. The runtime applies this change of basis to the
 assembled component and emitter offsets before the parent world pose.
 
-The compatibility runtime receives effect time and a seed from the
-caller. Native seed generation and the exact random sequence require
-separate validation.
+The original shares one random state among its unseeded emitters. At
+first use, a zero state is initialized from the low word of the processor
+timestamp counter. Subsequent samples use the game's 32-bit multiplicative
+generator. OpenHood supplies the configured P01 seed for reproducible
+captures, and uses the same timestamp-counter source on x86-64 for
+ordinary execution. The effect-time input comes from the active frame.
 
 The saved-lot renderer reads versioned particle packets from the ScriptCore
 DLL on published frames. The validated junk-pile row uses camera-aligned

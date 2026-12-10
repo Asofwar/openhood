@@ -68,6 +68,8 @@ namespace OpenHood.Compat
             internal readonly List<ulong> CreatedOrder = new List<ulong>();
             internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
             internal WorldReadyBarrier Readiness;
+            internal readonly SavedWorldActivation Activation = new SavedWorldActivation();
+            internal object Household;
             internal uint Reader;
             internal bool Prepared;
             internal object Household;
@@ -188,6 +190,12 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_begin_pending_adds", ExactSpelling = true)]
         private static extern int BeginSavedPendingAdds(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_completion_payload", ExactSpelling = true)]
+        private static extern long SaveCompletionPayload(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_has_frame_producer", ExactSpelling = true)]
+        private static extern int HasSavedFrameProducer();
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
         private static extern ulong UpdateSavedSacs();
@@ -416,8 +424,11 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 if (HasPreparedSave())
                 {
-                    VerifySavedWorldNotifications(Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true));
-                    Stage("verified original saved-world notification signatures");
+                    if (TryActivatePreparedSave(Volatile.Read(ref postLoadProxyScope)))
+                    {
+                        RegisterLiveSavedProfile();
+                        return new byte[0];
+                    }
                     return Encoding.UTF8.GetBytes("The saved world is prepared and awaits native save completion and scene readiness.");
                 }
                 return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
@@ -446,14 +457,92 @@ namespace OpenHood.Compat
 
         private static void VerifySavedWorldNotifications(Type world)
         {
+            SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) });
+            SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes);
+        }
+
+        private static MethodInfo SavedWorldNotification(Type world, string name, Type[] arguments)
+        {
             const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic
                 | BindingFlags.DeclaredOnly | BindingFlags.ExactBinding;
-            var saved = world.GetMethod("OnFinishedLoadingSaveGame", flags, null, new[] { typeof(uint) }, null);
-            if (saved == null || !saved.IsPrivate || saved.ContainsGenericParameters || saved.ReturnType != typeof(void))
-                throw new InvalidOperationException("The original save completion handler World.OnFinishedLoadingSaveGame(uint) is unavailable.");
-            var finished = world.GetMethod("OnWorldLoadFinished", flags, null, Type.EmptyTypes, null);
-            if (finished == null || !finished.IsPrivate || finished.ContainsGenericParameters || finished.ReturnType != typeof(void))
-                throw new InvalidOperationException("The original world completion handler World.OnWorldLoadFinished() is unavailable.");
+            var method = world.GetMethod(name, flags, null, arguments, null);
+            if (method == null || !method.IsPrivate || method.ContainsGenericParameters || method.ReturnType != typeof(void))
+                throw new InvalidOperationException("The original World." + name + " handler is unavailable.");
+            return method;
+        }
+
+        private static bool TryActivatePreparedSave(SavedProxyScope scope)
+        {
+            Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
+            VerifySavedWorldNotifications(world);
+            Stage("verified original saved-world notification signatures");
+            bool producer;
+            try { producer = HasSavedFrameProducer() == 1; }
+            catch (EntryPointNotFoundException) { return false; }
+            if (!producer || scope == null || !ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                || !Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                return false;
+
+            Type gameStates = scope.Household.GetType().Assembly.GetType("Sims3.Gameplay.GameStates", true);
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+            var liveProperty = gameStates.GetProperty("IsLiveState", flags);
+            var householdProperty = scope.Household.GetType().GetProperty("ActiveHousehold", flags);
+            if (liveProperty == null || liveProperty.PropertyType != typeof(bool) || liveProperty.GetGetMethod() == null
+                || householdProperty == null || householdProperty.GetGetMethod() == null)
+                throw new InvalidOperationException("The original live household state is unavailable.");
+            var isLive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), liveProperty.GetGetMethod());
+            if (isLive())
+                throw new InvalidOperationException("The original live state was entered before saved-world activation.");
+
+            long payload = SaveCompletionPayload(scope.Reader);
+            if (!scope.Activation.Notify(scope.Readiness, payload, producer,
+                count =>
+                {
+                    SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count });
+                    CheckSavedActivationCallbacks(scope);
+                    Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
+                },
+                () =>
+                {
+                    SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null);
+                    CheckSavedActivationCallbacks(scope);
+                    Stage("delivered original World.OnWorldLoadFinished");
+                }))
+                return false;
+
+            int timeout = ManagedTaskBridge.StartupTimeoutMillis();
+            var stopwatch = Stopwatch.StartNew();
+            long loadingTick = ManagedTaskBridge.Now();
+            while (stopwatch.ElapsedMilliseconds < timeout)
+            {
+                int remaining = timeout - (int)stopwatch.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    break;
+                int dispatched = ManagedTaskBridge.AdvanceSavedActivation(loadingTick, InitialTickDispatchLimit, remaining, isLive);
+                ManagedTaskBridge.VerifySimClock();
+                CheckSavedActivationCallbacks(scope);
+                bool live = isLive();
+                if (scope.Activation.ConfirmLive(live, scope.Household, live ? householdProperty.GetValue(null, null) : null))
+                {
+                    Volatile.Write(ref scope.Prepared, false);
+                    Stage("entered original InWorld live state with the restored active household");
+                    return true;
+                }
+                // Loading waits on frame and scene events. Future simulation ticks
+                // are driven after the original live state has started.
+                if (dispatched == 0)
+                    Thread.Sleep(1);
+            }
+            return false;
+        }
+
+        private static void CheckSavedActivationCallbacks(SavedProxyScope scope)
+        {
+            CheckSavedLookupFailure(scope);
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            if (CanPostLoad(scope.Reader) != 1)
+                throw new InvalidOperationException("Saved world activation requested an unsupported native operation.");
         }
 
         private static void TraceRestoredCalendar(Assembly gameplay)
@@ -866,6 +955,12 @@ namespace OpenHood.Compat
         {
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             return scope != null && Volatile.Read(ref scope.Prepared);
+        }
+
+        internal static bool HasPendingSavedActivation()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            return scope != null && Volatile.Read(ref scope.Prepared) && scope.Activation.ScenePending;
         }
 
         private static int TryReleaseSavedObjects(uint nativeReaderHandle, Action<ulong, Thread> retire)

@@ -117,6 +117,20 @@ pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
     (units.len() < 32_767).then(|| OsString::from_wide(&units))
 }
 
+/// Records the two event names passed to native car locomotion.
+///
+/// Non-null pointers must reference NUL-terminated UTF-16 strings owned by Mono.
+pub(super) unsafe fn set_route_sound_spec(guid: u64, start: *const u16, stop: *const u16) {
+    use oh_world::native_objects::vehicle::{RouteSoundSpec, VehicleRouteUpdate};
+
+    let start_loop = unsafe { read_string(start, usize::MAX) }.unwrap_or_default();
+    let stop = unsafe { read_string(stop, usize::MAX) }.unwrap_or_default();
+    crate::saved_native_reader::update_vehicle_route(
+        guid,
+        VehicleRouteUpdate::Sound(RouteSoundSpec { start_loop, stop }),
+    );
+}
+
 pub(crate) unsafe fn start_object_sound(
     owner: u64,
     name: *const u16,
