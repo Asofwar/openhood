@@ -56,6 +56,13 @@ impl SavedRoute {
         lock_keys.extend_from_slice(keys);
     }
 
+    #[cfg(any(native_stubs, test))]
+    fn allows_pedestrian_planning(&self) -> bool {
+        // The primary RouteOption.DisablePlanningAsPedestrian flag also
+        // applies to car routes created with BeginAsCar and EndAsCar.
+        !self.get_option(0x20, false)
+    }
+
     #[cfg(native_stubs)]
     pub(super) fn replan(
         &mut self,
@@ -63,6 +70,9 @@ impl SavedRoute {
         world: Option<&SavedWorldRouting>,
     ) -> Option<[u8; 72]> {
         self.path.clear();
+        if !self.allows_pedestrian_planning() {
+            return None;
+        }
         let guid = self.route.object_fields[0];
         let object = objects.get(objects.handle_for_guid(guid)?)?;
         let transform = object.transform?;
@@ -213,6 +223,17 @@ mod tests {
         assert!(!route.get_option(0x10, false));
         assert!(route.get_option(0x20, true));
         assert!(!route.get_option(0x20, false));
+    }
+
+    #[test]
+    fn car_route_options_prohibit_pedestrian_replanning() {
+        let mut route = fixture(None);
+        assert!(route.allows_pedestrian_planning());
+        assert!(route.set_option(0x2000F0, true, false));
+        assert!(!route.allows_pedestrian_planning());
+        assert!(route.set_option(0x20, false, false));
+        assert!(route.set_option(0x20, true, true));
+        assert!(route.allows_pedestrian_planning());
     }
 
     #[test]

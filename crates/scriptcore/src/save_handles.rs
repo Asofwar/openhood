@@ -1480,11 +1480,19 @@ mod tests {
                     .is_some_and(|p| p.object_id == guid)
             })
             .count();
-        eprintln!(
-            "pickup catalog={:?} visual={:?} states={:?} children={children}",
-            pickup.catalog, pickup.visual, pickup.visual_state
-        );
-        assert!(pickup.visual_state.is_some());
+        let catalog = pickup.catalog.context("missing truck catalog")?;
+        assert_eq!(catalog.instance, 1398);
+        assert_eq!(pickup.visual_state, Some((0, u32::MAX)));
+        assert_eq!(children, 0);
+        let parent = pickup
+            .transform
+            .as_ref()
+            .and_then(|t| t.parent.as_ref())
+            .context("missing saved truck attachment")?;
+        assert_eq!(parent.object_id, 0x880f_00e0_8440_54f0);
+        let bytes = crate::object_factory::saved_or_catalog(catalog)?
+            .context("missing installed truck catalog")?;
+        assert!(!oh_formats::objd::catalog_blocks_snow(&bytes)?);
         Ok(())
     }
 

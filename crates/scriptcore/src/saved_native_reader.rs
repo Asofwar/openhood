@@ -431,6 +431,105 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    reader.world.propagate_fade(guid, enabled);
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_remove_visual_override(guid: u64, kind: u16) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if kind == 9
+        && reader.world.has_visual_state(guid)
+        && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle
+    {
+        *reader
+            .unimplemented
+            .entry("World_ObjectRemoveVisualOverride")
+            .or_default() += 1;
+    }
+    reader.world.remove_visual_override(guid, kind) as i8
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if !reader.world.has_visual_state(guid) {
+        return;
+    }
+    let supported = (|| -> Result<()> {
+        ensure!(
+            !reader.world.iter().any(|child| child
+                .transform
+                .and_then(|t| t.parent)
+                .is_some_and(|p| p.guid == guid)),
+            "snow propagation to child objects"
+        );
+        let mut chain = Vec::new();
+        let mut current = guid;
+        while reader.world.has_visual_state(current) {
+            ensure!(
+                !chain.iter().any(|&(id, _)| id == current),
+                "cycle in snow attachment chain"
+            );
+            let obj = reader
+                .world
+                .handle_for_guid(current)
+                .and_then(|h| reader.world.get(h))
+                .context("missing attachment")?;
+            let catalog = obj.catalog.context("missing visual object catalog")?;
+            ensure!(
+                catalog.type_id == oh_formats::types::OBJD,
+                "unresolved snow exclusion"
+            );
+            let bytes = crate::object_factory::saved_or_catalog(catalog)?
+                .context("missing object definition")?;
+            chain.push((current, oh_formats::objd::catalog_blocks_snow(&bytes)?));
+            let Some(parent) = obj.transform.and_then(|t| t.parent) else {
+                break;
+            };
+            current = parent.guid;
+        }
+        let mut inherited = false;
+        for &(owner, catalog_blocks) in chain.iter().rev() {
+            inherited = reader
+                .world
+                .restore_snow_reasons(owner, catalog_blocks, inherited);
+        }
+        reader.world.set_leaf_snow(
+            guid,
+            enabled,
+            crate::resources::installed_product_flags() & 0x8000 != 0,
+        );
+        Ok(())
+    })();
+    if let Err(error) = supported {
+        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+            eprintln!("Snow state {guid:#018X}: {error:#}");
+            *reader
+                .unimplemented
+                .entry("World_SetObjectSnowImpl")
+                .or_default() += 1;
+        }
+    }
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn update_appearance(
     guid: u64,
     command: Option<oh_world::native_objects::appearance::Command>,
@@ -589,6 +688,18 @@ pub(super) fn set_steering_debug_identifier(guid: u64, identifier: Vec<u8>) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             reader.world.set_steering_debug_identifier(guid, identifier);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn update_vehicle_route(
+    guid: u64,
+    update: oh_world::native_objects::vehicle::VehicleRouteUpdate,
+) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.update_vehicle_route(guid, update);
         }
     }
 }

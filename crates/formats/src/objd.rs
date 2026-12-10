@@ -26,6 +26,8 @@ pub struct Object {
     pub internal_name: String,
     pub price: f32,
     pub show_in_catalog: bool,
+    /// Secondary OBJD flags introduced in version 0x1A, including snow exclusion.
+    pub secondary_flags: u32,
     pub function_categories: u32,
     pub room_categories: u32,
     pub build_categories: u32,
@@ -62,6 +64,11 @@ pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
 /// Reads the spatial cutout selector without decoding material presets.
 pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
     Ok(parse_catalog(data, false)?.cutout)
+}
+
+/// VisualState uses bit thirteen of the secondary catalog flags when restoring snow.
+pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 13) != 0)
 }
 
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
@@ -101,7 +108,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
 
     let model_link = lookup(&keys, body.count()?)?;
     let object_flags = body.word()?;
-    body.skip(if version >= 0x1a { 20 } else { 16 })?;
+    let secondary_flags = if version >= 0x1a { body.word()? } else { 0 };
+    body.skip(16)?;
     let cutouts = usize::from(body.byte()?);
     body.skip(cutouts * 24 + 9)?; // Wall cutouts, script flag, diagonal key and ambience.
     let room_categories = body.word()?;
@@ -113,6 +121,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         internal_name,
         price,
         show_in_catalog,
+        secondary_flags,
         function_categories,
         room_categories,
         build_categories,
