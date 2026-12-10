@@ -2,6 +2,47 @@ use oh_formats::{lot, types};
 use proptest::prelude::*;
 
 #[test]
+fn roof_versions_preserve_directed_corners_and_require_complete_records() {
+    for (version, header_tail) in [(4u32, 5), (6, 10)] {
+        let mut bytes = version.to_le_bytes().to_vec();
+        bytes.extend([5u16, 9].into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend(0.5f32.to_le_bytes());
+        bytes.resize(bytes.len() + header_tail, 0x55);
+        words(
+            &mut bytes,
+            &[
+                1,
+                7,
+                18f32.to_bits(),
+                9f32.to_bits(),
+                2,
+                3f32.to_bits(),
+                6f32.to_bits(),
+                2,
+            ],
+        );
+        bytes.extend(8u16.to_le_bytes());
+        bytes.extend(0.25f32.to_le_bytes());
+        let roof = lot::parse_roof(&bytes).unwrap();
+        assert_eq!(roof.material_refs, [5, 9]);
+        let [piece] = roof.pieces.as_slice() else {
+            panic!("expected one roof piece");
+        };
+        assert_eq!(piece.id, 7);
+        assert_eq!(piece.start, [18.0, 9.0]);
+        assert_eq!(piece.end, [3.0, 6.0]);
+        assert_eq!(piece.floors, [2, 2]);
+        assert_eq!(piece.shape_ref, 8);
+        assert_eq!(piece.height, 0.25);
+        for end in 0..bytes.len() {
+            assert!(lot::parse_roof(&bytes[..end]).is_err());
+        }
+        bytes.push(1);
+        assert!(lot::parse_roof(&bytes).is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires the Aurora Skies P01 saved world"]
 fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
     use oh_dbpf::{Package, Tgi};
@@ -466,5 +507,111 @@ proptest! {
         if let Ok(rcol) = oh_formats::rcol::parse(&bytes) {
             let _ = oh_formats::slots::parse_containment(&rcol);
         }
+        let _ = lot::floors::HeightGrid::parse(&bytes);
+        let _ = lot::floors::TerrainGrid::parse(&bytes);
+    }
+}
+#[test]
+fn samples_lot_floor_triangles_and_selects_a_level() {
+    use oh_formats::lot::floors::HeightGrid;
+
+    let mut data = Vec::new();
+    for field in [1_u32, 2, 2, 3] {
+        data.extend(field.to_le_bytes());
+    }
+    for height in [
+        -3.0_f32, -3.0, -3.0, -3.0, 0.0, 1.0, 2.0, 6.0, 3.0, 5.0, 5.0, 4.0,
+    ] {
+        data.extend(height.to_le_bytes());
+    }
+    let grid = HeightGrid::parse(&data).unwrap();
+    assert_eq!(grid.dimensions(), [2, 2, 3]);
+    assert_eq!(grid.height([0.75, 0.25], 1), Some(2.5));
+    assert_eq!(grid.height([0.25, 0.75], 1), Some(2.0));
+    assert_eq!(grid.height([0.25, 0.25], 2), Some(4.0));
+    assert_eq!(grid.height([0.75, 0.75], 2), Some(4.5));
+    assert_eq!(grid.height([1.0, 1.0], 1), Some(6.0));
+    assert_eq!(grid.level_at([0.75, 4.45, 0.75], -1, Some(4.0)), Some(1));
+    assert_eq!(grid.level_at([0.75, 4.45, 0.75], -1, Some(4.5)), Some(0));
+    assert_eq!(grid.level_at([0.25, -4.0, 0.25], -1, None), Some(-1));
+    assert_eq!(grid.level_at([0.0, f32::NAN, 0.0], -1, None), None);
+    assert!(HeightGrid::parse(&data[..data.len() - 1]).is_err());
+}
+
+#[test]
+fn samples_lot_terrain_along_its_fixed_diagonal() {
+    use oh_formats::lot::floors::TerrainGrid;
+
+    let mut data = Vec::new();
+    for field in [1_u32, 2, 2] {
+        data.extend(field.to_le_bytes());
+    }
+    for height in [3.0_f32, 5.0, 5.0, 4.0] {
+        data.extend(height.to_le_bytes());
+    }
+    let grid = TerrainGrid::parse(&data).unwrap();
+    assert_eq!(grid.dimensions(), [2, 2]);
+    assert_eq!(grid.height([0.25, 0.25]), Some(3.25));
+    assert!((grid.height([0.4, 0.75]).unwrap() - 4.1).abs() < 1e-7);
+    assert_eq!(grid.height([1.0, 1.0]), Some(4.0));
+    assert_eq!(grid.height([1.01, 0.0]), None);
+    assert!(TerrainGrid::parse(&data[..data.len() - 2]).is_err());
+}
+
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn selects_saved_junkyard_levels_from_lot_elevations() {
+    use lot::floors::{height_grid_key, terrain_grid_key, HeightGrid, TerrainGrid};
+    use oh_dbpf::{Package, Tgi};
+
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("set OPENHOOD_TEST_SAVE_WORLD");
+    let package = Package::open(std::path::PathBuf::from(path)).unwrap();
+    let id = 0xae66_0050_4969_0af0;
+    let read = |key| {
+        package
+            .read(
+                package
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.tgi == key)
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    let lot_key = |type_id, group| Tgi {
+        type_id,
+        group,
+        instance: id,
+    };
+    let description = read(lot_key(oh_formats::types::LDES, 0));
+    let description = lot::parse_description(&description).unwrap();
+    let floors = read(height_grid_key(id));
+    let floors = HeightGrid::parse(&floors).unwrap();
+    let terrain = read(terrain_grid_key(id));
+    let terrain = TerrainGrid::parse(&terrain).unwrap();
+    assert_eq!(floors.dimensions(), [65, 65, 5]);
+    assert_eq!(terrain.dimensions(), [65, 65]);
+    let keys = read(lot_key(0x05ed_1226, 0x00f0_b54d));
+    let keys = lot::parse_key_table(&keys).unwrap();
+    let placements = read(lot_key(0x4d1a_5589, 0));
+    let mut saved = Vec::new();
+    lot::parse_placements(&placements)
+        .unwrap()
+        .read_records(&keys, |object| {
+            if let (Some(transform), Some(location)) = (object.transform, object.location) {
+                if transform.parent.is_none() && location.flags == 0x82 {
+                    saved.push((object.prefix.id, transform.position, location.level));
+                }
+            }
+        })
+        .unwrap();
+    let (sin, cos) = description.heading.sin_cos();
+    assert!(saved.len() >= 12);
+    for (guid, world, expected) in saved.into_iter().take(12) {
+        let [x, y, z] = std::array::from_fn(|axis| world[axis] - description.origin[axis]);
+        let [x, z] = [cos * x - sin * z, sin * x + cos * z];
+        let ground = terrain.height([x, z]).unwrap();
+        let level = floors.level_at([x, y, z], description.level_range[0], Some(ground));
+        assert_eq!(level, Some(expected), "saved placement {guid:016X}");
     }
 }

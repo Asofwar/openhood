@@ -7,6 +7,8 @@ use crate::{
     types,
 };
 
+/// Elevation samples and level selection for ordinary lots.
+pub mod floors;
 pub mod managers;
 mod placements;
 pub mod room_grid;
@@ -359,7 +361,6 @@ pub fn parse_walls(bytes: &[u8]) -> Result<Walls, Error> {
         edges,
     })
 }
-
 fn table<'a>(
     reader: &mut Reader<'a>,
     width: usize,

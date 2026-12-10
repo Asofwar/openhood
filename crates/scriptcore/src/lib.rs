@@ -66,6 +66,8 @@ mod object_factory;
 #[allow(unsafe_code)]
 mod resources;
 #[cfg(any(native_stubs, test))]
+mod roof_volumes;
+#[cfg(any(native_stubs, test))]
 mod room_markers;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

@@ -687,6 +687,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_GetSunsetTime") => (
                 Scalar("f32"), &[], "crate::sky_time::sunset()",
             ),
+            ("ScriptCore.World", "World_IsPositionOutsideImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::is_position_outside(crate::native::read_vector3(_arg0.0))",
+            ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
@@ -1004,6 +1008,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     "World_AddObjectToObjectManagersImpl",
                                     2 | 4
                                 )
+                                | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");
