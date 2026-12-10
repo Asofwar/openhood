@@ -1,8 +1,8 @@
 use oh_dbpf::Package;
-use oh_formats::swarm::{particle_effect, RESOURCE_KEY};
+use oh_formats::swarm::{particle_effect, CommandTarget, Error, RESOURCE_KEY};
 use proptest::prelude::*;
 
-fn synthetic_swarm() -> Vec<u8> {
+fn synthetic_swarm(component_kind: u8) -> Vec<u8> {
     let mut data = Vec::new();
     for word in [2u16, 1, 5] {
         data.extend(word.to_be_bytes());
@@ -21,7 +21,7 @@ fn synthetic_swarm() -> Vec<u8> {
     data.extend(1u32.to_be_bytes());
     data.extend([0; 25 + 4 + 16]); // Visual header and empty LOD distance list.
     data.extend(1u32.to_be_bytes());
-    data.push(1); // Ordinary particle component.
+    data.push(component_kind);
     data.extend([0; 60 + 4 + 46]);
     data.extend(u32::MAX.to_be_bytes()); // End of ID list.
     data.extend(0u32.to_be_bytes());
@@ -32,7 +32,7 @@ fn synthetic_swarm() -> Vec<u8> {
 
 #[test]
 fn binds_named_visual_components_to_particle_rows() {
-    let data = synthetic_swarm();
+    let data = synthetic_swarm(1);
     let selected = particle_effect(&data, "Fixture_Effect").unwrap().unwrap();
     assert_eq!(selected.components.len(), 1);
     assert_eq!(selected.components[0].emitter, 0);
@@ -42,13 +42,21 @@ fn binds_named_visual_components_to_particle_rows() {
 
 #[test]
 fn rejects_each_truncation_of_a_complete_swarm() {
-    let data = synthetic_swarm();
+    let data = synthetic_swarm(1);
     for end in 0..data.len() {
         assert!(
             particle_effect(&data[..end], "fixture_effect").is_err(),
             "{end}"
         );
     }
+}
+
+#[test]
+fn rejects_a_visual_that_references_itself() {
+    assert_eq!(
+        particle_effect(&synthetic_swarm(0), "fixture_effect"),
+        Err(Error::Invalid("recursive visual index"))
+    );
 }
 
 proptest! {
@@ -93,5 +101,73 @@ fn resolves_the_installed_junk_pile_particle_effect() -> Result<(), Box<dyn std:
         .components
         .windows(2)
         .all(|rows| rows[0].position != rows[1].position));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with Steam 1.67.2 Swarm resources"]
+fn resolves_the_installed_waterfall_visual_graph() -> Result<(), Box<dyn std::error::Error>> {
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").ok_or("game dir")?);
+    let package = Package::open(game.join("GameData/Shared/Packages/DeltaBuild0.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == RESOURCE_KEY)
+        .ok_or("missing Swarm resource")?;
+    let data = package.read(entry)?;
+    let effect =
+        particle_effect(&data, "ep10PoolWaterfallModern")?.ok_or("missing named visual")?;
+    assert_eq!(
+        effect
+            .commands
+            .iter()
+            .map(|command| command.target)
+            .collect::<Vec<_>>(),
+        [
+            CommandTarget::Sound(0),
+            CommandTarget::Particle(0),
+            CommandTarget::Particle(0),
+            CommandTarget::Visual(0)
+        ]
+    );
+    assert_eq!(effect.sounds.len(), 1);
+    assert_eq!(effect.sounds[0].sound_id, 0x7c97_319a_25c3_9cda);
+    assert_eq!(effect.sounds[0].flags, 2);
+    assert_eq!(effect.sounds[0].location_update_delta, 0.25);
+    assert_eq!(effect.commands[0].placement.position, [0.; 3]);
+    assert_eq!(effect.subvisuals.len(), 1);
+    assert_eq!(effect.commands[3].placement.position, [0., 0.7712, -0.0939]);
+    let child = &effect.subvisuals[0];
+    assert_eq!((effect.flags, child.flags), (0xa0, 0xa0));
+    assert_eq!((effect.seed, child.seed), (0, 0));
+    assert_eq!(effect.lod_distances, [10., 40., 120., 200.]);
+    assert_eq!(effect.lod_distances, child.lod_distances);
+    assert_eq!(effect.commands[0].placement.lod, [1, 2]);
+    assert_eq!(effect.commands[3].placement.lod, [1, 3]);
+    assert_eq!(effect.sounds[0].play_time, 0.);
+    assert_eq!(effect.sounds[0].volume, 0.);
+    assert_eq!(
+        child
+            .commands
+            .iter()
+            .map(|command| command.target)
+            .collect::<Vec<_>>(),
+        [1, 1, 1, 2, 3, 4, 5, 6].map(CommandTarget::Particle)
+    );
+    assert_eq!(child.commands[0].placement.transform_flags, 6);
+    assert_eq!(child.commands[0].placement.orientation[2][1], -1.);
+    assert_eq!(child.commands[7].placement.orientation[2], [0., 0., 1.]);
+    assert_eq!(effect.emitters.len(), 7);
+    assert!(effect.emitters.iter().all(|emitter| {
+        emitter.draw.primary == 0x258d_44d0_5737_57ff && emitter.texture_tiles == [4, 2]
+    }));
+    assert_eq!(
+        effect
+            .emitters
+            .iter()
+            .map(|emitter| emitter.first_frame)
+            .collect::<Vec<_>>(),
+        [3, 6, 0, 0, 1, 4, 5]
+    );
     Ok(())
 }

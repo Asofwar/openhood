@@ -31,13 +31,49 @@ Its five commands have different local transforms and share particle
 row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
-and the original draw flags. Visual components of other kinds and
-non-image draw formats require further support.
+and the original draw flags. The reader supports particle, sound and
+nested visual commands. Non-image draw formats require further support.
 
 The structure was checked against the installed resource and an
 independent parser.
 [Swarm binary format](https://modthesims.info/wiki.php?title=Sims_3%3A0xEA5118B0) ·
 [S3PI effect reader](https://github.com/ChaosMageX/s3pi-wrappers/tree/master/s3piwrappers.EffectResource)
+
+## Pool waterfall
+
+`ep10PoolWaterfallModern` is visual row 19293 in the same library.
+Its v2 command list contains a sound, two instances of particle row
+11773, and an instance of child visual row 19290. Kind 0 indexes the
+visual table. The child's local transforms are relative to its parent
+command. Authored orientation is stored as the three local basis
+columns, followed by the local position. The runtime uses this frame
+when composing the child commands.
+
+The child visual contains eight particle commands. The full graph
+therefore uses seven distinct particle records across ten commands.
+The emitters share `00B2D882:00000000:258D44D0573757FF` from
+DeltaBuild2, a four-column, two-row atlas. Particle records specify
+the selected tile and alignment mode individually. Texture resolution
+uses each emitter's original DDS reference.
+
+Sound kind 5 v1 rows occupy 24 bytes. In order they contain the
+32-bit flags, 64-bit event instance, and three 32-bit floats for
+location update interval, play time and volume. The waterfall
+references v1 sound row 1671 with event instance `7C97319A25C39CDA`.
+Playback resolves that event through the audio system.
+
+The Swarm library uses a half-open component LOD range. TS3W Steam
+1.67.2.024037 selects a component when its stored start is at most the
+current ordinal and its stored end is larger (VA `0x91B545`).
+The regular world update computes the distance from the view position
+to the effect position (VA `0x91BC22`). It starts the ordinal at 1 and
+increments it while the distance reaches the threshold at that ordinal
+and another distance bound remains (VA `0x91BDE3`). The waterfall's
+bounds `[10, 40, 120, 200]` select ordinals 1, 2 and 3 at the thresholds
+40 and 120. The bounds at consecutive indices determine the clamped
+interpolation factor. A component with multiple scale triples selects
+the entries at `ordinal - start` and the following index (VA
+`0x919AD0`).
 
 ## Runtime input and output
 
