@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    pan::{fold_to_stereo, RampedGains},
+    pan::{fold_to_stereo, rechannel, RampedGains},
     resident::Voice,
     spatial::{DistanceFilters, Listener},
     Clip, OutputMode, Pan2D1, ResidentMono, Spatial,
@@ -491,7 +491,7 @@ impl ObjectSounds {
 
     /// Positional voices take their level, pan and filters from the
     /// listener once per call; a changed gain ramps over 64 frames. The
-    /// others mix dry onto the front pair.
+    /// others are converted from mono to the layout as the send does.
     fn update_gains(&mut self) {
         self.process_completions();
         let listener = self.listener;
@@ -506,16 +506,9 @@ impl ObjectSounds {
                     let row = panner.gains(&listener.pan(spatial, source, 1))[0];
                     row.map(|g| g * level)
                 }
-                _ => {
-                    let mut dry = [0.; 6];
-                    match mode {
-                        OutputMode::Mono => dry[0] = 1.,
-                        // Front left and right of every layout.
-                        OutputMode::Surround => (dry[0], dry[2]) = (1., 1.),
-                        _ => (dry[0], dry[1]) = (1., 1.),
-                    }
-                    dry
-                }
+                // A voice without the panner reaches the mixer through the
+                // channel conversion of its send.
+                _ => rechannel(1, mode)[0],
             };
             debug_assert!(target[channels..].iter().all(|g| *g == 0.));
             sound.gains.set(target);
