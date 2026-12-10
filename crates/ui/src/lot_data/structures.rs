@@ -178,6 +178,21 @@ pub(super) enum WallSide {
     Back,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WallHeights {
+    pub bottom: [f32; 2],
+    pub top: [f32; 2],
+}
+
+impl WallHeights {
+    fn sample(self, along: f32, up: f32) -> f32 {
+        let [start, end] = std::array::from_fn(|i| {
+            self.bottom[i] + (self.top[i] - self.bottom[i]) * up
+        });
+        start + (end - start) * along
+    }
+}
+
 pub(super) type RoofWallFace = ([[f32; 3]; 3], [[f32; 2]; 3]);
 
 pub(super) struct RoofWalls {
@@ -202,7 +217,7 @@ pub(super) fn prepare_structures_with_details(
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
-    wall_elevations: &BTreeMap<u32, f32>,
+    wall_heights: &BTreeMap<u32, WallHeights>,
     atlas_gable: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
@@ -255,13 +270,17 @@ pub(super) fn prepare_structures_with_details(
                 (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
             }
         };
-        let elevation = wall_elevations
+        let elevation = elevations[&wall.level];
+        let heights = wall_heights
             .get(&wall.id)
             .copied()
-            .unwrap_or(elevations[&wall.level]);
+            .unwrap_or(WallHeights {
+                bottom: [elevation; 2],
+                top: [elevation + wall.height; 2],
+            });
         let mut face = |material, facing, back| {
             let first = mesh.indices.len();
-            wall_faces(&mut mesh, wall, from, to, elevation, back);
+            wall_faces(&mut mesh, wall, from, to, heights, back);
             push_part(
                 &mut mesh,
                 &mut parts,
@@ -410,7 +429,7 @@ fn wall_faces(
     wall: &WallSpec,
     from: Vec2,
     to: Vec2,
-    elevation: f32,
+    heights: WallHeights,
     reverse_winding: bool,
 ) {
     let mut columns = vec![0., 1.];
@@ -432,14 +451,16 @@ fn wall_faces(
         let mut bottom = 0.;
         for [top, next] in gaps.chain([[wall.height, wall.height]]) {
             if top > bottom {
+                let bottom = bottom / wall.height;
+                let top = top / wall.height;
                 let mut positions = [
-                    xyz(front, elevation + bottom),
-                    xyz(back, elevation + bottom),
-                    xyz(back, elevation + top),
-                    xyz(front, elevation + top),
+                    xyz(front, heights.sample(left, bottom)),
+                    xyz(back, heights.sample(right, bottom)),
+                    xyz(back, heights.sample(right, top)),
+                    xyz(front, heights.sample(left, top)),
                 ];
-                let v_bottom = 1. - bottom / wall.height;
-                let v_top = 1. - top / wall.height;
+                let v_bottom = 1. - bottom;
+                let v_top = 1. - top;
                 let mut uv = [
                     [left, v_bottom],
                     [right, v_bottom],
@@ -780,7 +801,13 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &BTreeMap::from([(id, 0.75)]),
+            &BTreeMap::from([(
+                id,
+                WallHeights {
+                    bottom: [0.75; 2],
+                    top: [0.75 + lot.walls[0].height; 2],
+                },
+            )]),
             None,
         )?
         .unwrap();

@@ -19,7 +19,7 @@ use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
 };
-use oh_world::lot_detail::{Registry as LotDetails, Request as DetailRequest, Status};
+use oh_world::lot_detail::{Components, Registry as LotDetails, Request as DetailRequest, Status};
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
@@ -28,6 +28,7 @@ type ProduceFrame = extern "system" fn(u64) -> u64;
 type SetFrameProducer = extern "system" fn(Option<ProduceFrame>) -> i32;
 type LotDetailCallback = extern "system" fn(u64, u32) -> i32;
 type SetLotDetailCallback = extern "system" fn(Option<LotDetailCallback>) -> i32;
+type LotSpatialReadiness = extern "system" fn(u64) -> i32;
 
 static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 
@@ -36,8 +37,8 @@ pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
     detail_status_setter: SetLotDetailCallback,
     detail_priority_setter: SetLotDetailCallback,
-    _library: libloading::Library,
     _worker: SavedSceneWorker,
+    _library: libloading::Library,
 }
 
 impl SavedSceneBinding {
@@ -56,7 +57,12 @@ impl SavedSceneBinding {
             library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_priority_sink")
         }
         .context("find the saved lot detail priority registration export")?;
-        let worker = SavedSceneWorker::start(game, save)?;
+        // SAFETY: the saved native reader export accepts one lot GUID and returns a detail status.
+        let spatial_readiness = *unsafe {
+            library.get::<LotSpatialReadiness>(b"oh_saved_lot_spatial_readiness")
+        }
+        .context("find the saved lot spatial readiness export")?;
+        let worker = SavedSceneWorker::start(game, save, spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
             .map_err(|_| anyhow::anyhow!("frame lock poisoned"))?;
@@ -174,6 +180,8 @@ struct CompletedSavedFrame {
     number: u64,
     lot_id: u64,
     status: LotFrameStatus,
+    wall_geometry: Status,
+    room_lighting: Status,
 }
 
 struct FrameRequest {
@@ -211,7 +219,7 @@ struct SavedSceneWorker {
 }
 
 impl SavedSceneWorker {
-    fn start(game: &Path, save: &Path) -> Result<Self> {
+    fn start(game: &Path, save: &Path, spatial_readiness: LotSpatialReadiness) -> Result<Self> {
         let selection = SavedLotSelection::open(save).context("select the saved household lot")?;
         let active_lot = selection.key.instance;
         let selections: BTreeMap<_, _> = selection
@@ -259,7 +267,12 @@ impl SavedSceneWorker {
                                 draw_lot(&mut renderer, &game, selection, revision, true)
                             })();
                             if let Some(detail_request) = detail_request {
-                                complete_detail_frame(&worker_details, detail_request, &result);
+                                complete_detail_frame(
+                                    &worker_details,
+                                    detail_request,
+                                    &result,
+                                    spatial_readiness,
+                                );
                             }
                             let _ = request.reply.send(result);
                         }
@@ -276,7 +289,12 @@ impl SavedSceneWorker {
                                     request.revision,
                                     false,
                                 );
-                                complete_detail_frame(&worker_details, request, &result);
+                                complete_detail_frame(
+                                    &worker_details,
+                                    request,
+                                    &result,
+                                    spatial_readiness,
+                                );
                             }
                         }
                         SceneRequest::Evict(lot) => {
@@ -315,29 +333,32 @@ fn request_frame(requests: &SceneRequests, lot_id: u64) -> Result<CompletedSaved
         .context("receive the completed saved-lot frame")?
 }
 
-fn detail_status_from_frame(status: &LotFrameStatus) -> Status {
-    if status.loading != 0 || status.pending_resources != 0 {
-        return Status::Pending;
-    }
-    if status.over_budget != 0 || status.detail_load_failures != 0 {
-        return Status::Failed;
-    }
-    Status::Complete
-}
-
 fn complete_detail_frame(
     details: &Mutex<LotDetails>,
     request: DetailRequest,
     result: &Result<CompletedSavedFrame>,
+    spatial_readiness: LotSpatialReadiness,
 ) {
     let outcome = match result {
         Ok(frame) => {
-            let outcome = detail_status_from_frame(&frame.status);
-            if outcome == Status::Failed {
-                let _ = writeln!(io::stderr().lock(),
-                    "Saved lot {:016X} detail load failed ({} failed resources, {} over budget): {}",
-                    frame.lot_id, frame.status.detail_load_failures, frame.status.over_budget,
-                    frame.status.issues.join("; "));
+            let spatial_updates = match spatial_readiness(request.lot) {
+                value if value == Status::Complete as i32 => Status::Complete,
+                value if value == Status::Pending as i32 => Status::Pending,
+                value if value == Status::Failed as i32 => Status::Failed,
+                _ => Status::Unknown,
+            };
+            let components = Components {
+                spatial_updates,
+                wall_geometry: frame.wall_geometry,
+                room_lighting: frame.room_lighting,
+            };
+            let outcome = components.status();
+            if matches!(outcome, Status::Unknown | Status::Failed) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved lot {:016X} detail: {outcome:?} {components:?}",
+                    frame.lot_id,
+                );
             }
             outcome
         }
@@ -481,6 +502,8 @@ impl SavedSceneRenderer {
             number: self.frames,
             lot_id,
             status,
+            wall_geometry: lot.wall_geometry_readiness(),
+            room_lighting: lot.lot_lighting_readiness(),
         })
     }
 }
@@ -506,24 +529,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detail_completion_requires_settled_frame_resources() {
-        let mut status = LotFrameStatus {
-            drawn: 2,
-            pending_resources: 1,
-            ..Default::default()
-        };
-        assert_eq!(detail_status_from_frame(&status), Status::Pending);
-        status.pending_resources = 0;
-        status.loading = 1;
-        assert_eq!(detail_status_from_frame(&status), Status::Pending);
-        status.loading = 0;
-        status.detail_load_failures = 1;
-        assert_eq!(detail_status_from_frame(&status), Status::Failed);
-        status.detail_load_failures = 0;
-        status.over_budget = 1;
-        assert_eq!(detail_status_from_frame(&status), Status::Failed);
-        status.over_budget = 0;
-        assert_eq!(detail_status_from_frame(&status), Status::Complete);
+    fn detail_completion_uses_the_stock_components() {
+        extern "system" fn spatial_ready(_: u64) -> i32 {
+            Status::Complete as i32
+        }
+
+        for (walls, lighting, expected) in [
+            (Status::Complete, Status::Complete, Status::Complete),
+            (Status::Complete, Status::Pending, Status::Pending),
+            (Status::Complete, Status::Unknown, Status::Unknown),
+            (Status::Failed, Status::Pending, Status::Failed),
+        ] {
+            let mut details = LotDetails::new([1], 1);
+            let request = details.next_frame(1).unwrap();
+            let details = Mutex::new(details);
+            let frame = CompletedSavedFrame {
+                number: 1,
+                lot_id: 1,
+                status: LotFrameStatus {
+                    loading: 2,
+                    pending_resources: 1,
+                    detail_load_failures: 1,
+                    ..Default::default()
+                },
+                wall_geometry: walls,
+                room_lighting: lighting,
+            };
+            complete_detail_frame(&details, request, &Ok(frame), spatial_ready);
+            assert_eq!(details.lock().unwrap().status(1, 0), expected);
+        }
     }
 
     #[test]
@@ -566,18 +600,18 @@ mod tests {
             loop {
                 let frame = request_frame(requests, lot_id)?;
                 let detail = requests.details.lock().unwrap().status(0, 0);
-                ensure!(detail != Status::Failed, "saved lot detail failed: {}", frame.status.issues.join("; "));
-                if detail == Status::Complete {
-                    ensure!(frame.status.drawn > 0, "no placements reached the selected lot frame");
+                assert_ne!(detail, Status::Complete, "a standalone renderer has no native lot");
+                let elapsed = started.elapsed();
+                if frame.status.drawn > 0 {
                     eprintln!(
-                        "Saved lot {:016X}, frame {}, {} placements, {} drawn, {} loading, {} pending",
+                        "{elapsed:?}: saved lot {:016X}, frame {}, {} placements, {} drawn, {} loading, {} pending, detail {detail:?}",
                         frame.lot_id, frame.number, frame.status.placed, frame.status.drawn,
-                        frame.status.loading, frame.status.pending_resources,
+                        frame.status.loading, frame.status.pending_resources
                     );
                     break;
                 }
                 ensure!(
-                    started.elapsed() < std::time::Duration::from_secs(45),
+                    elapsed < std::time::Duration::from_secs(45),
                     "saved objects never reached a GPU frame ({} loading, {} pending)",
                     frame.status.loading,
                     frame.status.pending_resources,
