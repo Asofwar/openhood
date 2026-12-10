@@ -108,6 +108,7 @@ public static class ReplacementsTests
 {
     private static void Main()
     {
+        Environment.SetEnvironmentVariable("OPENHOOD_REPLACEMENT_CACHE", "off");
         ParsesIntegersLikeTheGameRuntime();
         ParsesBooleansLikeTheGameRuntime();
         ParsesFloatsLikeTheGameRuntime();
@@ -242,8 +243,30 @@ public static class ReplacementsTests
         Check(Autonomy.Count == 4, "registry restored");
 
         ScoringFunctionsReplacement.FindAllScoringFunctions();
-        Check(Autonomy.Get("Shared")(null, null) == Autonomy.Get("Shared")(null, null), "callable delegate");
+        Check(Autonomy.Get("Shared")(null, null) == 5, "last name wins");
         Check(Autonomy.Get("Inner")(null, null) == 6, "nested internal method");
+
+        // Indexed path: tokens as the host lists them from metadata, in ascending order.
+        var assembly = typeof(Autonomy).Assembly;
+        var tokens = new List<int>();
+        foreach (var type in assembly.GetTypes())
+            foreach (var method in type.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                if (method.IsDefined(typeof(ScoringFunctionAttribute), false))
+                    tokens.Add(method.MetadataToken);
+        tokens.Sort();
+        Check(tokens.Count == 5, "marked methods: " + tokens.Count);
+        var listed = new List<string>();
+        foreach (var token in tokens)
+            listed.Add(token.ToString("x8", CultureInfo.InvariantCulture));
+        string line = ScoringFunctionsReplacement.MarkerType + "\t" + assembly.GetName().Name + "\t";
+        MarkedMethods.Set(Encoding.UTF8.GetBytes(line + string.Join(",", listed.ToArray())));
+        check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
+        Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "indexed differential check: " + check);
+        MarkedMethods.Set(Encoding.UTF8.GetBytes(line + listed[0]));
+        check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
+        Check(check.StartsWith("mismatch", StringComparison.Ordinal), "the index is used: " + check);
+        MarkedMethods.Set(new byte[0]);
     }
 
     // Installs the whole catalog on game-shaped images built in memory, so a signature

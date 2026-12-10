@@ -21,7 +21,10 @@ use oh_scripthost::{ManagedValue, ScriptHost};
 #[ignore = "requires the installed game, Mono and the locally built oh-compat"]
 fn replacements_match_original_methods() -> Result<()> {
     let (mut host, report) = load_installed("all=off")?;
-    println!("Installed {} method replacements.", report.replaced_methods);
+    println!(
+        "Installed {} method replacements; rewriting took {:?}.",
+        report.replaced_methods, report.replacement_rewrite
+    );
 
     let result = host.invoke_static(
         "OpenHood.Compat.Replacements.ScoringFunctionsCheck",

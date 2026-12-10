@@ -13,8 +13,12 @@ public static class MethodReplacementTests
 {
     private static int fixtures;
 
-    private static void Main()
+    private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "cache-child")
+            return CacheChild(args[1]);
+        Environment.SetEnvironmentVariable("OPENHOOD_REPLACEMENT_CACHE", "off");
+        CachesRewrittenImagesAcrossProcesses();
         ParsesConfiguration();
         DispatchesByModeAndSwitchesAtRunTime();
         ShadowModeReportsMismatches();
@@ -23,7 +27,80 @@ public static class MethodReplacementTests
         RejectsIncompatibleReplacements();
         LeavesUnconfiguredImagesUntouched();
         EncodesValuesLosslessly();
+        ReportsThePlan();
         Console.WriteLine("Method replacement tests passed.");
+        return 0;
+    }
+
+    private static void ReportsThePlan()
+    {
+        string name = NextName();
+        RegisterAll(name, false);
+        MethodReplacement.Register(new ReplacementTarget(name + "-marked", name, "Fixture.Hashing", "Twice",
+            "System.Int32(System.Int32)", typeof(MethodReplacementTests).GetMethod("Twice"), false, "Fixture.Marks.Score"));
+        MethodReplacement.Configure(Encoding.UTF8.GetBytes(name + "-fold," + name + "-marked"));
+        string plan = Encoding.UTF8.GetString(MethodReplacement.Plan());
+        MethodReplacement.Clear();
+        Check(plan == "assembly\t" + name + "\nmarker\tFixture.Marks\tScore\n", "plan: " + plan);
+        Throws<FormatException>(() => MarkedMethods.Set(Encoding.UTF8.GetBytes("A\tB\t06000002,06000001")), "unsorted tokens");
+        Throws<FormatException>(() => MarkedMethods.Set(Encoding.UTF8.GetBytes("A\tB\t02000001")), "not a method token");
+        MarkedMethods.Set(Encoding.UTF8.GetBytes("A\tB\t06000001,0600000a\nA\tC\t\n"));
+        int[] tokens;
+        Check(MarkedMethods.TryGet("A", "B", out tokens) && tokens.Length == 2 && tokens[1] == 0x0600000a, "indexed tokens");
+        Check(MarkedMethods.TryGet("A", "C", out tokens) && tokens.Length == 0, "indexed empty assembly");
+        Check(!MarkedMethods.TryGet("A", "D", out tokens), "unindexed assembly");
+        MarkedMethods.Set(new byte[0]);
+    }
+
+    // Slot numbers are part of the cache key, so the cache is checked in fresh processes.
+    private static void CachesRewrittenImagesAcrossProcesses()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "oh-replacement-cache-" + Guid.NewGuid().ToString("N"));
+        string image = Path.Combine(directory, "fixture.bin");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllBytes(image, CreateFixture("ReplacementCacheFixture"));
+            Check(RunChild(image) == "miss 7", "first process rewrites");
+            Check(Directory.GetFiles(directory, "*.img").Length == 1, "cache entry stored");
+            Check(RunChild(image) == "hit 7", "second process reuses the cache");
+            File.WriteAllBytes(Directory.GetFiles(directory, "*.img")[0], new byte[] { 1, 2, 3 });
+            Check(RunChild(image) == "miss 7", "damaged entry ignored");
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    private static string RunChild(string image)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(
+            System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName,
+            "\"" + typeof(MethodReplacementTests).Assembly.Location + "\" cache-child \"" + image + "\"");
+        start.UseShellExecute = false;
+        start.RedirectStandardOutput = true;
+        start.EnvironmentVariables["OPENHOOD_REPLACEMENT_CACHE"] = Path.GetDirectoryName(image);
+        using (var child = System.Diagnostics.Process.Start(start))
+        {
+            string output = child.StandardOutput.ReadToEnd().Trim();
+            child.WaitForExit();
+            Check(child.ExitCode == 0, "cache child failed: " + output);
+            return output;
+        }
+    }
+
+    private static int CacheChild(string image)
+    {
+        MethodReplacement.Register(Target("cache-fold", "ReplacementCacheFixture", "Fixture.Hashing", "Fold",
+            "System.UInt64(System.String)", "FoldWrong", true));
+        MethodReplacement.Configure(Encoding.UTF8.GetBytes("cache-fold=off"));
+        var rewritten = MethodReplacement.Rewrite(File.ReadAllBytes(image));
+        Check(MethodReplacement.Clear().Length == 0, "cached target installed");
+        var fold = Method(Assembly.Load(rewritten), "Fixture.Hashing", "Fold");
+        ulong result = (ulong)fold.Invoke(null, new object[] { "abc" });
+        Console.WriteLine((MethodReplacement.CacheHits == 1 ? "hit " : "miss ") + result);
+        return 0;
     }
 
     // Replacements used by the fixture targets.

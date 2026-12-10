@@ -27,7 +27,7 @@ $sources = @(
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
     'VideoSettingsMarshaler.cs', 'MethodReplacement.cs', 'ReplacementGate.cs', 'ReplacementValues.cs',
     'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs', 'ResourceHashReplacement.cs',
-    'ScoringFunctionsReplacement.cs'
+    'ScoringFunctionsReplacement.cs', 'ReplacementCache.cs', 'MarkedMethods.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources

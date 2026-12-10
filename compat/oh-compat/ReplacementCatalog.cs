@@ -15,8 +15,10 @@ namespace OpenHood.Compat
 
         internal static IEnumerable<ReplacementTarget> Builtin()
         {
-            yield return Entry("scoring-functions", Gameplay, "Sims3.Gameplay.Autonomy.Autonomy", "FindAllScoringFunctions",
-                "System.Void()", typeof(ScoringFunctionsReplacement), false);
+            yield return new ReplacementTarget("scoring-functions", Gameplay, "Sims3.Gameplay.Autonomy.Autonomy",
+                "FindAllScoringFunctions", "System.Void()",
+                typeof(ScoringFunctionsReplacement).GetMethod("FindAllScoringFunctions"), false,
+                ScoringFunctionsReplacement.MarkerType);
             yield return Entry("parse-float", Gameplay, Parsers, "ParseFloat",
                 "System.Single(System.String,System.Single)", typeof(ParserReplacements), true);
             yield return Entry("parse-int", Gameplay, Parsers, "ParseInt",

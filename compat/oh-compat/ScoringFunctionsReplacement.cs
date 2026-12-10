@@ -17,7 +17,8 @@ namespace OpenHood.Compat.Replacements
         internal const string AutonomyType = "Sims3.Gameplay.Autonomy.Autonomy";
         internal const string RegistryField = "sScoringFunctions";
         private const string TunableType = "Sims3.SimIFace.TunableAttribute";
-        private const string MarkerType = "Sims3.Gameplay.Autonomy.ScoringFunctionAttribute";
+        /// <summary>Attribute that marks scoring functions; the host indexes it from metadata.</summary>
+        public const string MarkerType = "Sims3.Gameplay.Autonomy.ScoringFunctionAttribute";
         private const string DelegateType = "Sims3.Gameplay.Autonomy.ScoringFunctionDelegate";
         private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -38,6 +39,12 @@ namespace OpenHood.Compat.Replacements
             {
                 if (!assembly.IsDefined(tunable, true))
                     continue;
+                int[] tokens;
+                if (MarkedMethods.TryGet(MarkerType, assembly.GetName().Name, out tokens))
+                {
+                    AddIndexed(assembly, tokens, marker, signature, registry);
+                    continue;
+                }
                 Type[] types;
                 try
                 {
@@ -52,24 +59,37 @@ namespace OpenHood.Compat.Replacements
                         + "' - this assembly may be dependent on another that was not loaded");
                 }
                 foreach (var type in types)
-                {
                     foreach (var method in type.GetMethods(StaticMethods))
-                    {
-                        if (!method.IsDefined(marker, true))
-                            continue;
-                        Delegate function;
-                        try
-                        {
-                            function = Delegate.CreateDelegate(signature, method);
-                        }
-                        catch
-                        {
-                            function = null;
-                        }
-                        registry[method.Name] = function;
-                    }
-                }
+                        if (method.IsDefined(marker, true))
+                            Add(registry, signature, method);
             }
+        }
+
+        // Metadata lists methods in TypeDef order with each type's methods contiguous, which is
+        // the order of GetTypes followed by GetMethods, so "last name wins" is preserved.
+        private static void AddIndexed(Assembly assembly, int[] tokens, Type marker, Type signature, IDictionary registry)
+        {
+            var module = assembly.ManifestModule;
+            foreach (int token in tokens)
+            {
+                var method = module.ResolveMethod(token) as MethodInfo;
+                if (method != null && method.IsStatic && method.IsDefined(marker, true))
+                    Add(registry, signature, method);
+            }
+        }
+
+        private static void Add(IDictionary registry, Type signature, MethodInfo method)
+        {
+            Delegate function;
+            try
+            {
+                function = Delegate.CreateDelegate(signature, method);
+            }
+            catch
+            {
+                function = null;
+            }
+            registry[method.Name] = function;
         }
 
         internal static IDictionary Registry(Assembly[] assemblies)

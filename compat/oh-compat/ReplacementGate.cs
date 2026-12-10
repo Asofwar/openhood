@@ -28,6 +28,11 @@ namespace OpenHood.Compat
         private static bool logOpened;
         private static long recordLimit = 100000;
 
+        internal static int SlotCount
+        {
+            get { lock (sync) return slots.Count; }
+        }
+
         internal static int Allocate(ReplacementTarget target, ReplacementMode mode)
         {
             lock (sync)

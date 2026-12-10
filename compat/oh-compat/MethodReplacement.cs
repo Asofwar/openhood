@@ -44,9 +44,20 @@ namespace OpenHood.Compat
         /// which shadow and record modes require.
         /// </summary>
         public readonly bool Pure;
+        /// <summary>
+        /// Full name of an attribute whose marked methods the host should list from metadata
+        /// before loading (see <see cref="MarkedMethods"/>), or null.
+        /// </summary>
+        public readonly string MarkerAttribute;
 
         public ReplacementTarget(string id, string assembly, string type, string method, string signature,
             MethodInfo replacement, bool pure)
+            : this(id, assembly, type, method, signature, replacement, pure, null)
+        {
+        }
+
+        public ReplacementTarget(string id, string assembly, string type, string method, string signature,
+            MethodInfo replacement, bool pure, string markerAttribute)
         {
             if (string.IsNullOrEmpty(id) || id.IndexOfAny(new[] { ',', ';', '=', '\t', '\n', ' ' }) >= 0
                 || id == "all" || id[0] == '-')
@@ -61,6 +72,7 @@ namespace OpenHood.Compat
             Signature = signature;
             Replacement = replacement;
             Pure = pure;
+            MarkerAttribute = markerAttribute;
         }
     }
 
@@ -79,6 +91,13 @@ namespace OpenHood.Compat
         private static readonly List<ReplacementTarget> registry = new List<ReplacementTarget>(ReplacementCatalog.Builtin());
         private static Dictionary<string, ReplacementMode> pending;
         private static readonly HashSet<string> applied = new HashSet<string>(StringComparer.Ordinal);
+        private static int cacheHits;
+
+        /// <summary>Images served from the local rewrite cache in this process.</summary>
+        public static int CacheHits
+        {
+            get { lock (sync) return cacheHits; }
+        }
 
         /// <summary>Adds a registry entry, for tests and locally built catalogs.</summary>
         public static void Register(ReplacementTarget target)
@@ -129,6 +148,38 @@ namespace OpenHood.Compat
             return true;
         }
 
+        /// <summary>
+        /// Describes the configured set for the host as UTF-8 lines: <c>assembly\tName</c> for
+        /// each assembly that declares a configured target (only those images need rewriting)
+        /// and <c>marker\tNamespace\tName</c> for each attribute whose marked methods the host
+        /// should pass to <see cref="MarkedMethods.Set"/>.
+        /// </summary>
+        public static byte[] Plan()
+        {
+            lock (sync)
+            {
+                if (pending == null)
+                    throw new InvalidOperationException("Configure method replacements first.");
+                var lines = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var target in registry)
+                {
+                    if (!pending.ContainsKey(target.Id))
+                        continue;
+                    lines.Add("assembly\t" + target.Assembly);
+                    if (target.MarkerAttribute != null)
+                    {
+                        int dot = target.MarkerAttribute.LastIndexOf('.');
+                        lines.Add("marker\t" + target.MarkerAttribute.Substring(0, Math.Max(dot, 0)) + "\t"
+                            + target.MarkerAttribute.Substring(dot + 1));
+                    }
+                }
+                var text = new StringBuilder();
+                foreach (var line in lines)
+                    text.Append(line).Append('\n');
+                return Encoding.UTF8.GetBytes(text.ToString());
+            }
+        }
+
         /// <summary>Rewrites every configured target declared in the image. Returns the input when there is none.</summary>
         public static byte[] Rewrite(byte[] image)
         {
@@ -140,7 +191,32 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Configure method replacements before rewriting.");
                 if (pending.Count == 0)
                     return image;
-                return AssemblyRewriter.WithDependencies(resolver => RewriteLocked(image, resolver));
+                var cache = ReplacementCache.Open(pending.Keys, ReplacementGate.SlotCount);
+                ReplacementTarget[] cachedTargets = null;
+                byte[] cached = cache == null ? null : cache.TryLoad(image, registry, out cachedTargets);
+                if (cached != null)
+                {
+                    cacheHits++;
+                    foreach (var target in cachedTargets)
+                    {
+                        if (applied.Contains(target.Id))
+                            throw new InvalidOperationException("Replacement " + target.Id + " matched twice.");
+                        ReplacementGate.Allocate(target, pending[target.Id]);
+                        applied.Add(target.Id);
+                    }
+                    return cached;
+                }
+                var before = new List<string>(applied);
+                var rewritten = AssemblyRewriter.WithDependencies(resolver => RewriteLocked(image, resolver));
+                if (cache != null && !ReferenceEquals(rewritten, image))
+                {
+                    var installed = new List<string>();
+                    foreach (var target in registry)
+                        if (applied.Contains(target.Id) && !before.Contains(target.Id))
+                            installed.Add(target.Id);
+                    cache.Store(image, installed, rewritten);
+                }
+                return rewritten;
             }
         }
 

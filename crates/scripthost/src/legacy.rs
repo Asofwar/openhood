@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use oh_formats::{clr, s3sa::ScriptAssembly};
@@ -9,6 +10,7 @@ const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
 const REPLACEMENTS: &str = "OpenHood.Compat.MethodReplacement";
+const MARKED_METHODS: &str = "OpenHood.Compat.MarkedMethods";
 const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
 const REPLACEMENT_REPLAY: &str = "OpenHood.Compat.ReplacementReplay";
 const REPLACEMENT_BENCH: &str = "OpenHood.Compat.ReplacementBench";
@@ -23,6 +25,8 @@ pub struct LegacyLoadReport {
     pub resolved_compatibility_references: usize,
     /// Methods rewritten to dispatch to an oh-compat replacement.
     pub replaced_methods: usize,
+    /// Time spent rewriting images for method replacements, cache hits included.
+    pub replacement_rewrite: Duration,
 }
 
 /// State of one installed method replacement.
@@ -204,22 +208,19 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
-        let replace_methods = match self.method_replacements.clone() {
-            Some(configuration) => {
-                ensure!(
-                    self.invoke_static(
-                        REPLACEMENTS,
-                        "Configure",
-                        &[ManagedValue::Bytes(configuration.into_bytes())]
-                    )? == ManagedValue::Bool(true),
-                    "oh-compat rejected the method replacement configuration"
-                );
-                true
-            }
-            None => false,
+        let plan = match self.method_replacements.clone() {
+            Some(configuration) => Some(self.plan_method_replacements(configuration, &images)?),
+            None => None,
         };
-        let report =
-            self.load_legacy_applications(images, &order, redirect_imports, replace_methods);
+        let replace_methods = plan.is_some();
+        let mut replacement_rewrite = Duration::ZERO;
+        let report = self.load_legacy_applications(
+            images,
+            &order,
+            redirect_imports,
+            plan.as_ref(),
+            &mut replacement_rewrite,
+        );
         let missing_replacements =
             replace_methods.then(|| self.managed_text(REPLACEMENTS, "Clear", &[]));
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
@@ -255,7 +256,59 @@ impl ScriptHost {
             resolved_assembly_references,
             resolved_compatibility_references,
             replaced_methods,
+            replacement_rewrite,
         })
+    }
+
+    /// Configures oh-compat and returns the assemblies that declare configured targets.
+    /// Also lists, from each image's metadata, the methods that carry the attributes the
+    /// configured replacements ask for, so they need not enumerate types at run time.
+    fn plan_method_replacements(
+        &mut self,
+        configuration: String,
+        images: &BTreeMap<String, Image>,
+    ) -> Result<BTreeSet<String>> {
+        ensure!(
+            self.invoke_static(
+                REPLACEMENTS,
+                "Configure",
+                &[ManagedValue::Bytes(configuration.into_bytes())]
+            )? == ManagedValue::Bool(true),
+            "oh-compat rejected the method replacement configuration"
+        );
+        let plan = self.managed_text(REPLACEMENTS, "Plan", &[])?;
+        let mut assemblies = BTreeSet::new();
+        let mut index = String::new();
+        for line in plan.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["assembly", name] => {
+                    assemblies.insert((*name).to_owned());
+                }
+                ["marker", namespace, name] => {
+                    for (assembly, image) in images {
+                        let tokens = clr::methods_with_attribute(&image.bytes, namespace, name)
+                            .with_context(|| format!("list marked methods in {assembly}"))?;
+                        let tokens: Vec<String> =
+                            tokens.iter().map(|token| format!("{token:08x}")).collect();
+                        index.push_str(&format!(
+                            "{namespace}.{name}\t{assembly}\t{}\n",
+                            tokens.join(",")
+                        ));
+                    }
+                }
+                _ => anyhow::bail!("malformed method replacement plan line"),
+            }
+        }
+        ensure!(
+            self.invoke_static(
+                MARKED_METHODS,
+                "Set",
+                &[ManagedValue::Bytes(index.into_bytes())]
+            )? == ManagedValue::Bool(true),
+            "oh-compat rejected the marked method index"
+        );
+        Ok(assemblies)
     }
 
     fn load_legacy_applications(
@@ -263,7 +316,8 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
-        replace_methods: bool,
+        replacements: Option<&BTreeSet<String>>,
+        replacement_rewrite: &mut Duration,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -273,7 +327,7 @@ impl ScriptHost {
                     && reference.class == "Sims3.Collections.PriorityQueue"
             })
         };
-        if redirect_imports || replace_methods || images.values().any(needs_rewrite) {
+        if redirect_imports || replacements.is_some() || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
                     REWRITER,
@@ -298,8 +352,10 @@ impl ScriptHost {
             } else {
                 image.bytes
             };
-            if replace_methods {
+            if replacements.is_some_and(|assemblies| assemblies.contains(name)) {
+                let started = Instant::now();
                 bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
+                *replacement_rewrite += started.elapsed();
             }
             if rewrite_compatibility {
                 let rewritten = self.rewrite_image(REWRITER, bytes)?;
