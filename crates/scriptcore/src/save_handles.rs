@@ -80,7 +80,9 @@ static PREPARED_SAVE: Mutex<Option<PreparedSave>> = Mutex::new(None);
 
 fn prepared_objn_substitutions(handle: u32) -> Option<u32> {
     let prepared = PREPARED_SAVE.lock().ok()?;
-    let world = prepared.as_ref().filter(|world| world.reader.handle() == handle)?;
+    let world = prepared
+        .as_ref()
+        .filter(|world| world.reader.handle() == handle)?;
     world.objn_substitutions
 }
 

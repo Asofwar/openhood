@@ -12,6 +12,41 @@ pub struct GeometryVariant {
 }
 
 impl super::Rcol<'_> {
+    /// Native draw ranges selected when this group has no entry for a nonzero state hash.
+    pub fn base_geometry_for(&self, key: Tgi) -> Result<Vec<GeometryVariant>, Error> {
+        let lod = self.mlod_chunk(Some(key))?;
+        let mut groups = Vec::new();
+        for (group, mesh) in parse(lod.data)?.into_iter().enumerate() {
+            if mesh.primitive != 3 {
+                return Err(Error::Primitive(mesh.primitive));
+            }
+            let count = mesh
+                .primitive_count
+                .checked_mul(3)
+                .ok_or(Error::Invalid("base geometry triangles"))?;
+            let mut indices = if count == 0 {
+                Vec::new()
+            } else {
+                let index = super::ibuf::parse(
+                    self.chunk(mesh.index_buffer, b"IBUF", "base geometry indices")?
+                        .data,
+                )?;
+                index.read(mesh.start_index, count)?
+            };
+            let bias = super::mesh::rebasing_offset(&indices, &mesh)?;
+            for index in &mut indices {
+                *index -= bias;
+            }
+            groups.push(GeometryVariant {
+                lod: key,
+                group,
+                name: 0,
+                indices,
+            });
+        }
+        Ok(groups)
+    }
+
     /// Decodes named geometry states of the first MLOD block.
     pub fn geometry_variants(&self) -> Result<Vec<GeometryVariant>, Error> {
         self.geometry_variants_from(self.mlod_chunk(None)?)

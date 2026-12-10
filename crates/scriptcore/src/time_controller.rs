@@ -198,9 +198,7 @@ mod tests {
                     .map(Some)
                     .map_err(Into::into);
             }
-            vfs.get(&key)
-                .map(|entry| vfs.read(&entry))
-                .transpose()
+            vfs.get(&key).map(|entry| vfs.read(&entry)).transpose()
         };
         let authored = city_hall.visual.context("City Hall has no saved visual")?;
         assert!(read(authored)?.is_none());

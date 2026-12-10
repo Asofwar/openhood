@@ -1078,15 +1078,21 @@ mod tests {
         };
         let mut world = NativeObjects::from_saved([object(guid, None)])?;
         world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        let base = GeometryVariant {
+            name: 0,
+            indices: vec![1, 2, 3],
+            ..geometry.clone()
+        };
         world.bind_catalog_materials(
             guid,
             CatalogMaterials {
                 materials: vec![material.clone()].into(),
                 geometry: vec![geometry.clone()].into(),
+                base_geometry: vec![base.clone()].into(),
             },
         );
         assert!(world.can_bind_geometry(guid, 5));
-        assert!(!world.can_bind_geometry(guid, 77));
+        assert!(world.can_bind_geometry(guid, 77));
         assert!(!world.can_bind_material(guid, 7, |_| false));
         assert!(world.can_bind_material(guid, 7, |key| key == tex));
         world.update_appearance(guid, Command::Geometry(5));
@@ -1116,6 +1122,9 @@ mod tests {
         assert_eq!(draw.bound_geometry, [geometry]);
         assert_eq!(draw.bound_materials, [material]);
         assert_eq!(draw.blend_weight, Some(1.));
+        world.update_appearance(guid, Command::Geometry(77));
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(guid).unwrap().bound_geometry, [base]);
         Ok(())
     }
 

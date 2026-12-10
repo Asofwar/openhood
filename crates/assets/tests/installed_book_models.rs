@@ -37,6 +37,7 @@ fn dynamic_books_use_catalog_visual_components() -> Result<()> {
             };
             let states = child.geometry_variants()?;
             child.material_variants()?;
+            assert!(!child.base_geometry_for(lod.target)?.is_empty());
             assert!(states.iter().all(|s| s.lod == lod.target && s.group == 0));
             let expected = match lod.id {
                 0 => vec![966, 888, 1032],
@@ -104,6 +105,35 @@ fn dynamic_books_use_catalog_visual_components() -> Result<()> {
             }
         }
     }
+    let modern = read(Tgi {
+        type_id: types::MODL,
+        group: 1,
+        instance: 0xE4AB1,
+    })?;
+    let model = oh_formats::rcol::parse(&modern)?;
+    let mut base_count = 0;
+    for lod in model.lods()? {
+        let external;
+        let child;
+        let source = if lod.is_external() {
+            external = read(lod.target)?;
+            child = oh_formats::rcol::parse(&external)?;
+            &child
+        } else {
+            &model
+        };
+        let states = source.geometry_variants_for(lod.target)?;
+        assert!(
+            states.iter().all(|v| v.name != 2510516222),
+            "unexpected Full state"
+        );
+        base_count += source
+            .base_geometry_for(lod.target)?
+            .iter()
+            .map(|g| g.indices.len())
+            .sum::<usize>();
+    }
+    assert!(base_count > 0);
     Ok(())
 }
 
@@ -113,6 +143,7 @@ fn saved_book_component_inventory() -> Result<()> {
     let package = oh_dbpf::Package::open(std::env::var_os("OPENHOOD_TEST_NHD").context("save")?)?;
     let mut counts = std::collections::BTreeMap::new();
     let mut shelves = 0;
+    let mut modern = 0;
     for entry in package
         .entries()
         .iter()
@@ -142,6 +173,18 @@ fn saved_book_component_inventory() -> Result<()> {
                 assert_eq!(keys.keys[&row.prefix.visual_ref].instance, 0x31CA4D);
                 assert_eq!(row.visual_state, Some((2510516222, u32::MAX)));
             }
+            if row.prefix.id == 0x2A9E0050D2C45850 {
+                modern += 1;
+                assert_eq!(
+                    keys.keys[&row.model_keys.unwrap()[0]],
+                    Tgi {
+                        type_id: types::MODL,
+                        group: 1,
+                        instance: 0xE4AB1
+                    }
+                );
+                assert_eq!(row.visual_state, Some((2322353721, u32::MAX)));
+            }
             if let Some(k) = keys.keys.get(&row.prefix.catalog_ref) {
                 if k.type_id == types::OBJD && matches!(k.instance, 0x3a6 | 0x3d3 | 0x9af) {
                     *counts
@@ -164,5 +207,6 @@ fn saved_book_component_inventory() -> Result<()> {
         ]
     );
     assert_eq!(shelves, 1, "saved library bookshelf");
+    assert_eq!(modern, 1, "saved modern bookshelf");
     Ok(())
 }

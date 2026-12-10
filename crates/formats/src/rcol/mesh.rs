@@ -146,7 +146,7 @@ fn index_count(primitive: u8, count: usize) -> Result<usize, Error> {
     .ok_or(Error::Invalid("primitive count"))
 }
 
-fn rebasing_offset(indices: &[u32], group: &mlod::Group) -> Result<u32, Error> {
+pub(super) fn rebasing_offset(indices: &[u32], group: &mlod::Group) -> Result<u32, Error> {
     let count = group.vertex_count;
     let min = indices.iter().copied().min().unwrap_or(0) as usize;
     let max = indices.iter().copied().max().unwrap_or(0) as usize;

@@ -579,6 +579,10 @@ mod tests {
             );
             assert_eq!(object.audio, components.contains(&audio));
             assert_eq!(
+                object.model_source,
+                components.contains(&model).then_some(CATALOG)
+            );
+            assert_eq!(
                 object.model_material,
                 components.contains(&model).then_some(123)
             );

@@ -218,6 +218,7 @@ pub(super) fn read_model_bindings<'a>(
     let graph = oh_formats::rcol::parse(&bytes)?;
     let mut materials = Vec::new();
     let mut geometry = Vec::new();
+    let mut base_geometry = Vec::new();
     for lod in graph.lods()? {
         let external;
         let child;
@@ -229,11 +230,13 @@ pub(super) fn read_model_bindings<'a>(
             &graph
         };
         geometry.extend(source.geometry_variants_for(lod.target)?);
+        base_geometry.extend(source.base_geometry_for(lod.target)?);
         materials.extend(source.material_variants_for(lod.target)?);
     }
     Ok(oh_world::native_objects::appearance::CatalogMaterials {
         materials: materials.into(),
         geometry: geometry.into(),
+        base_geometry: base_geometry.into(),
     })
 }
 

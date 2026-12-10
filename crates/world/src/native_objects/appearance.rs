@@ -30,6 +30,7 @@ pub struct ModelDrawState {
 
 #[derive(Component, Clone)]
 pub struct CatalogMaterials {
+    pub base_geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
     pub materials: std::sync::Arc<[oh_formats::rcol::MaterialVariant]>,
     pub geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
 }
@@ -255,7 +256,7 @@ impl NativeObjects {
 
     pub fn can_bind_geometry(&self, owner: u64, name: u32) -> bool {
         self.catalog_bindings(owner)
-            .is_some_and(|m| m.geometry.iter().any(|v| v.name == name))
+            .is_some_and(|m| name != 0 && !m.base_geometry.is_empty())
     }
 
     pub fn catalog_bindings(&self, owner: u64) -> Option<&CatalogMaterials> {
@@ -305,10 +306,18 @@ impl NativeObjects {
                     }
                     SceneAction::Geometry(name) => {
                         let groups: Vec<_> = variants
-                            .geometry
+                            .base_geometry
                             .iter()
-                            .filter(|v| v.name == name)
-                            .cloned()
+                            .map(|base| {
+                                variants
+                                    .geometry
+                                    .iter()
+                                    .find(|v| {
+                                        v.name == name && v.group == base.group && v.lod == base.lod
+                                    })
+                                    .unwrap_or(base)
+                                    .clone()
+                            })
                             .collect();
                         if groups.is_empty() {
                             continue;
