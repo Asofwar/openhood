@@ -1316,6 +1316,46 @@ mod tests {
     }
 
     #[test]
+    fn snow_reaches_children_only_when_the_aggregate_changes() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;
+        for guid in [1, 2] {
+            world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        }
+        world.restore_snow_reasons(1, false, false);
+        assert_eq!(world.set_leaf_snow(1, false, true), Some(true));
+        assert_eq!(world.set_leaf_snow(1, false, true), Some(false));
+        assert_eq!(world.snow_blocked(1), Some(true));
+        // The child keeps its own catalog reason and takes the parent's aggregate.
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), true, true),
+            Some(true)
+        );
+        assert_eq!(world.snow_blocked(2), Some(true));
+        assert_eq!(world.set_leaf_snow(1, true, true), Some(true));
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(true), false, true),
+            Some(false)
+        );
+        assert_eq!(world.snow_blocked(2), Some(true));
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), false, true),
+            Some(true)
+        );
+        assert_eq!(world.snow_blocked(2), Some(false));
+        // An effect child keeps the catalog reason it already has.
+        assert_eq!(world.inherit_parent_snow(2, None, true, true), Some(true));
+        assert_eq!(world.inherit_parent_snow(2, None, false, true), Some(true));
+        world.exclude_snow_scene(2);
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), true, true),
+            Some(false)
+        );
+        assert_eq!(world.snow_blocked(9), None);
+        Ok(())
+    }
+
+    #[test]
     fn vehicle_visual_commands_update_the_selected_model_properties() -> Result<()> {
         use super::appearance::{Appearance, ModelDrawState};
         let owner = 77;

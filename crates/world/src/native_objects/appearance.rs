@@ -275,35 +275,69 @@ impl NativeObjects {
         visual.snow_blockers != 0
     }
 
-    pub fn set_leaf_snow(&mut self, owner: u64, enabled: bool, seasons: bool) {
-        let Some(entity) = self
+    /// Sets the script reason and returns whether attached children must follow.
+    ///
+    /// A changed aggregate also reaches the children of an owner without the
+    /// Sim or Effect component: their parent reason takes the new aggregate.
+    pub fn set_leaf_snow(&mut self, owner: u64, enabled: bool, seasons: bool) -> Option<bool> {
+        self.change_snow(owner, seasons, |blockers| {
+            if enabled {
+                blockers & !(1 << 19)
+            } else {
+                blockers | 1 << 19
+            }
+        })
+    }
+
+    /// Takes the parent's aggregate as reason 1, restoring the catalog reason when given.
+    ///
+    /// Returns, like [`Self::set_leaf_snow`], whether this child's children must follow.
+    pub fn inherit_parent_snow(
+        &mut self,
+        owner: u64,
+        catalog: Option<bool>,
+        parent_blocked: bool,
+        seasons: bool,
+    ) -> Option<bool> {
+        self.change_snow(owner, seasons, |blockers| {
+            let blockers = match catalog {
+                Some(catalog) => (blockers & !(1 << 20)) | u32::from(catalog) << 20,
+                None => blockers,
+            };
+            (blockers & !(1 << 18)) | u32::from(parent_blocked) << 18
+        })
+    }
+
+    /// The aggregate snow block of a VisualState owner.
+    pub fn snow_blocked(&self, owner: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let visual = self.world.get::<Appearance>(entity)?.visual.as_ref()?;
+        Some(visual.snow_blockers & 0x1e0000 != 0)
+    }
+
+    fn change_snow(
+        &mut self,
+        owner: u64,
+        seasons: bool,
+        change: impl FnOnce(u32) -> u32,
+    ) -> Option<bool> {
+        let entity = self
             .handle_for_guid(owner)
-            .and_then(|h| self.entity_for_handle(h))
-        else {
-            return;
-        };
-        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
-            return;
-        };
-        let Some(visual) = appearance.visual.as_mut() else {
-            return;
-        };
+            .and_then(|h| self.entity_for_handle(h))?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
         let before = visual.snow_blockers;
-        if enabled {
-            visual.snow_blockers &= !(1 << 19)
-        } else {
-            visual.snow_blockers |= 1 << 19
-        }
+        visual.snow_blockers = change(before);
         let after = visual.snow_blockers;
-        if seasons
-            && self.world.get::<SnowSceneExcluded>(entity).is_none()
-            && self.effect(owner).is_none()
-        {
+        // Native notifications skip owners with the Sim or Effect component entirely.
+        if self.world.get::<SnowSceneExcluded>(entity).is_some() || self.effect(owner).is_some() {
+            return Some(false);
+        }
+        let changed = (before & 0x1e0000 == 0) != (after & 0x1e0000 == 0);
+        if seasons {
             if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
                 // Restore the catalog exclusion when the scene first binds to the model.
-                if (before == 0) != (after == 0)
-                    || (before != 0 && !draw.shader_switches.contains_key(&0x7bfe_f7db))
-                {
+                if changed || (before != 0 && !draw.shader_switches.contains_key(&0x7bfe_f7db)) {
                     draw.shader_switches
                         .insert(0x7bfe_f7db, after & 0x1e0000 != 0);
                     draw.shader_switches
@@ -312,7 +346,9 @@ impl NativeObjects {
                 }
             }
         }
+        Some(changed)
     }
+
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
         if let Some(entity) = self
             .handle_for_guid(owner)

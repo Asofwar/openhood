@@ -455,25 +455,8 @@ pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.world.propagate_fade(guid, enabled)
-        && has_attached_children(&reader.world, guid)
-        && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle
-    {
-        *reader
-            .unimplemented
-            .entry("World_ObjectPropagateFade")
-            .or_default() += 1;
-    }
-}
-
-#[cfg(native_stubs)]
-fn has_attached_children(world: &NativeObjects, guid: u64) -> bool {
-    world.iter().any(|child| {
-        child
-            .transform
-            .and_then(|t| t.parent)
-            .is_some_and(|p| p.guid == guid)
-    })
+    // The flag only marks this model; the scene applies it to attached children.
+    reader.world.propagate_fade(guid, enabled);
 }
 
 #[cfg(native_stubs)]
@@ -508,10 +491,6 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
         return;
     }
     let supported = (|| -> Result<()> {
-        ensure!(
-            !has_attached_children(&reader.world, guid),
-            "snow propagation to child objects"
-        );
         let mut chain = Vec::new();
         let mut current = guid;
         while reader.world.has_visual_state(current) {
@@ -527,7 +506,7 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
             let catalog = obj.catalog.context("missing visual object catalog")?;
             ensure!(
                 catalog.type_id == oh_formats::types::OBJD,
-                "unresolved snow exclusion"
+                "unresolved snow exclusion of {current:#018X} ({catalog:?})"
             );
             let bytes = crate::object_factory::saved_or_catalog(catalog)?
                 .context("missing object definition")?;
@@ -547,11 +526,56 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
                 .world
                 .restore_snow_reasons(owner, catalog_blocks, inherited);
         }
-        reader.world.set_leaf_snow(
-            guid,
-            enabled,
-            crate::resources::installed_product_flags() & 0x8000 != 0,
-        );
+        let seasons = crate::resources::installed_product_flags() & 0x8000 != 0;
+        let mut pending = Vec::new();
+        if reader.world.set_leaf_snow(guid, enabled, seasons) == Some(true) {
+            pending.push(guid);
+        }
+        // A changed aggregate reaches attached children through their parent reason.
+        let mut visited = vec![guid];
+        while let Some(parent) = pending.pop() {
+            let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
+            let children: Vec<_> = reader
+                .world
+                .iter()
+                .filter(|child| {
+                    child
+                        .transform
+                        .and_then(|t| t.parent)
+                        .is_some_and(|p| p.guid == parent)
+                        && reader.world.has_visual_state(child.guid)
+                })
+                .map(|child| (child.guid, child.catalog))
+                .collect();
+            for (child, catalog) in children {
+                ensure!(
+                    !visited.contains(&child),
+                    "cycle in snow attachment children"
+                );
+                visited.push(child);
+                let catalog = catalog.context("missing visual object catalog")?;
+                // Effect objects have no definition flags; their catalog reason stays as loaded.
+                let catalog_blocks =
+                    if catalog.type_id == oh_world::native_objects::effect::EFFECT_OBJECT {
+                        None
+                    } else {
+                        ensure!(
+                            catalog.type_id == oh_formats::types::OBJD,
+                            "unresolved snow exclusion of child {child:#018X} ({catalog:?})"
+                        );
+                        let bytes = crate::object_factory::saved_or_catalog(catalog)?
+                            .context("missing object definition")?;
+                        Some(oh_formats::objd::catalog_blocks_snow(&bytes)?)
+                    };
+                if reader
+                    .world
+                    .inherit_parent_snow(child, catalog_blocks, blocked, seasons)
+                    == Some(true)
+                {
+                    pending.push(child);
+                }
+            }
+        }
         Ok(())
     })();
     if let Err(error) = supported {
@@ -2690,6 +2714,7 @@ pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
+#[cfg(native_stubs)]
 pub(crate) fn enable_drop_shadow(guid: u64, enabled: bool) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
