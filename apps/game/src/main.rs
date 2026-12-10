@@ -2,8 +2,11 @@
 
 mod app;
 mod city;
+mod script_boot;
+mod script_boot_report;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -28,10 +31,30 @@ struct Args {
     /// Store Cedar Landing lot edits in this directory.
     #[arg(long, requires = "city", value_name = "DIRECTORY")]
     city_edits: Option<PathBuf>,
+    /// Run the local managed boot trace without opening a game window.
+    #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
+    script_boot_trace: bool,
+    /// Write the boot trace and report to a new directory.
+    #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
+    script_boot_output: Option<PathBuf>,
+    /// Maximum duration of the managed boot process, in seconds.
+    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=300))]
+    script_boot_seconds: Option<u64>,
+    #[arg(long, hide = true)]
+    script_boot_child: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.script_boot_trace {
+        return script_boot_report::run(
+            args.script_boot_output.as_deref(),
+            Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
+        );
+    }
+    if args.script_boot_child {
+        return script_boot::run();
+    }
     let tuning = args
         .tuning_install
         .as_deref()

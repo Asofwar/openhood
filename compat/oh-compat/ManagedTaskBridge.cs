@@ -84,12 +84,17 @@ namespace OpenHood.Compat
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
         public static int AdvanceTo(long through)
         {
+            return AdvanceAtMost(through, int.MaxValue);
+        }
+
+        internal static int AdvanceAtMost(long through, int dispatchLimit)
+        {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
 
             var timer = Stopwatch.StartNew();
             int count = 0;
-            while (true)
+            while (count < dispatchLimit)
             {
                 CheckFailures();
                 long remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
@@ -111,6 +116,8 @@ namespace OpenHood.Compat
                 RequireSuccess(idle, "wait for worker");
                 count = checked(count + 1);
             }
+            CheckFailures();
+            return count;
         }
 
         /// <summary>Returns the current scheduler tick.</summary>

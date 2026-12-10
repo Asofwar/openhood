@@ -2664,11 +2664,16 @@ dependencies = [
  "eframe",
  "glam",
  "oh-anim",
+ "oh-formats",
  "oh-render",
+ "oh-scriptcore",
+ "oh-scripthost",
  "oh-sim",
  "oh-ui",
  "oh-vfs",
  "oh-world",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
