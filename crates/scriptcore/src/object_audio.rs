@@ -1,4 +1,4 @@
-//! Resolution of ordinary looping object samples in the player's mounted packages.
+//! Resolution of resident object samples in the player's mounted packages.
 use anyhow::{Context, Result};
 use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
@@ -30,6 +30,8 @@ pub(crate) struct Resident {
     pub(crate) gain: f32,
     /// `None` for a voice that is not placed in the world.
     pub(crate) spatial: Option<oh_audio::Spatial>,
+    /// The event's voice limit, applied when a voice starts.
+    pub(crate) polyphony: oh_audio::Polyphony,
 }
 
 struct Samples {
@@ -303,10 +305,9 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             return Ok(Source::Unsupported);
         }
         let resource = vfs.get(&key).context("missing resident object sound")?;
+        // The sample's own loop flag decides between a loop and a one-shot
+        // voice; a one-shot completes the event when its last frame plays.
         let audio = audio_snr::decode(&vfs.read(&resource)?)?;
-        if audio.loop_start.is_none() {
-            return Ok(Source::Unsupported);
-        }
         clips.push(
             ResidentPcm::interleaved(
                 audio.samples.into(),
@@ -324,7 +325,39 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         }),
         gain,
         spatial,
+        polyphony: polyphony(tuning, type_limit(vfs, tuning, mixer_quality())?),
     }))
+}
+
+/// The mixer's limit for the event's voice type, read from the `polyphony`
+/// record in the column of the mixer quality. Without a known quality or
+/// a loaded entry the type is not limited.
+fn type_limit(vfs: &Vfs, tuning: &audio_tuning::Tuning, quality: Option<i32>) -> Result<u32> {
+    let Some(column) = quality.and_then(|q| usize::try_from(q - 1).ok()) else {
+        return Ok(u32::MAX);
+    };
+    let Some(table) = vfs.get(&audio_tuning::event_key("polyphony")) else {
+        return Ok(u32::MAX);
+    };
+    let limits = audio_tuning::sound_type_limits(&vfs.read(&table)?)?;
+    Ok(limits[audio_tuning::sound_type_index(tuning.sound_type)]
+        .and_then(|row| row.get(column).copied())
+        .unwrap_or(u32::MAX))
+}
+
+/// The voice limit as the voice reads it: two voices and blocking unless
+/// the tuning says otherwise; every mode other than blocking steals.
+fn polyphony(tuning: &audio_tuning::Tuning, type_limit: u32) -> oh_audio::Polyphony {
+    let defaults = oh_audio::Polyphony::default();
+    oh_audio::Polyphony {
+        sound_type: audio_tuning::sound_type_index(tuning.sound_type),
+        type_limit,
+        limit: tuning.polyphony.unwrap_or(defaults.limit),
+        steal: tuning
+            .polyphony_mode
+            .is_some_and(|mode| mode != audio_tuning::POLYPHONY_BLOCK),
+        virtual_voice: tuning.is_virtual.unwrap_or(defaults.virtual_voice),
+    }
 }
 
 /// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
@@ -636,6 +669,120 @@ mod tests {
         value.extend(u32::MAX.to_le_bytes());
         value.extend(0u32.to_le_bytes());
         value
+    }
+
+    #[test]
+    fn one_shot_samples_play_once_and_complete_the_event() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("door_test_close");
+        let sample = Tgi {
+            type_id: AUDIO_SNR,
+            group: event.group,
+            instance: 0x77,
+        };
+        let mut samples = 1u32.to_be_bytes().to_vec();
+        samples.extend(16u32.to_be_bytes());
+        samples.extend(sample.instance.to_le_bytes());
+        samples.extend(u32::MAX.to_le_bytes());
+        samples.extend(0u32.to_le_bytes());
+        let record = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.5f32.to_be_bytes()),
+            (0x701E_D91E, 0x03E8, 0x009C, &samples),
+        ]);
+        // Mono XAS at 48 kHz without the loop flag: 100 frames, one packet.
+        let mut snr = Vec::new();
+        for word in [0x0400_bb80u32, 100, 84, 100] {
+            snr.extend(word.to_be_bytes());
+        }
+        snr.resize(92, 0);
+        snr[17] = 0x40;
+        let mut package = PackageWriter::new();
+        package.add(event, &record, false)?;
+        package.add(sample, &snr, false)?;
+        let file = scratch.path().join("one_shot.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let Source::Resident(voice) = resolve(&vfs, "door_test_close", Some(1))? else {
+            panic!("a one-shot sample resolves to a resident voice");
+        };
+        assert_eq!(voice.gain, 0.5);
+        // Without voice-limit properties the event keeps the defaults.
+        assert_eq!(voice.polyphony, oh_audio::Polyphony::default());
+        let mut sounds = ObjectSounds::default();
+        let handle = sounds.reserve_event(7, "door_test_close", false);
+        assert!(sounds.play_resident(7, handle, voice.next_clip(), voice.gain));
+        let mut frames = vec![[0f32; 2]; 120];
+        sounds.render(&mut frames);
+        // The first frame carries the sample; after 100 frames the voice is
+        // gone and its handle is free again.
+        assert!(frames[0][0] != 0.);
+        assert!(frames[100..].iter().all(|f| *f == [0., 0.]));
+        assert_eq!(sounds.reserve(8, "next"), handle + 1);
+        sounds.advance_frames(1);
+        assert!(!sounds.stop_handle(handle));
+        Ok(())
+    }
+
+    #[test]
+    fn voice_limits_follow_the_tuning() {
+        let tuning = |polyphony, mode, is_virtual| audio_tuning::Tuning {
+            polyphony,
+            polyphony_mode: mode,
+            is_virtual,
+            ..Default::default()
+        };
+        let limit = |limit, steal, virtual_voice| oh_audio::Polyphony {
+            limit,
+            steal,
+            virtual_voice,
+            ..Default::default()
+        };
+        let polyphony = |tuning: &audio_tuning::Tuning| polyphony(tuning, u32::MAX);
+        assert_eq!(polyphony(&tuning(None, None, None)), limit(2, false, false));
+        assert_eq!(
+            polyphony(&tuning(Some(4), Some(audio_tuning::POLYPHONY_STEAL), None)),
+            limit(4, true, false)
+        );
+        assert_eq!(
+            polyphony(&tuning(
+                Some(1),
+                Some(audio_tuning::POLYPHONY_BLOCK),
+                Some(true)
+            )),
+            limit(1, false, true)
+        );
+        // Any mode other than blocking steals.
+        assert!(polyphony(&tuning(None, Some(0x1234), Some(false))).steal);
+    }
+
+    #[test]
+    fn the_type_limit_comes_from_the_polyphony_record_by_quality() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let footstep = audio_tuning::SOUND_TYPES[2];
+        let mut row = 3u32.to_be_bytes().to_vec();
+        row.extend(4u32.to_be_bytes());
+        for value in [2u32, 4, 10] {
+            row.extend(value.to_be_bytes());
+        }
+        let table = tuning_record(&[(footstep, 0x000A, 0x009C, &row)]);
+        let mut package = PackageWriter::new();
+        package.add(audio_tuning::event_key("polyphony"), &table, false)?;
+        let file = scratch.path().join("polyphony.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let steps = audio_tuning::Tuning {
+            sound_type: Some(footstep),
+            ..Default::default()
+        };
+        assert_eq!(type_limit(&vfs, &steps, Some(1))?, 2);
+        assert_eq!(type_limit(&vfs, &steps, Some(3))?, 10);
+        assert_eq!(type_limit(&vfs, &steps, None)?, u32::MAX);
+        // The default type has no entry in this table.
+        let plain = audio_tuning::Tuning::default();
+        assert_eq!(type_limit(&vfs, &plain, Some(2))?, u32::MAX);
+        let limits = polyphony(&steps, 4);
+        assert_eq!((limits.sound_type, limits.type_limit), (2, 4));
+        Ok(())
     }
 
     #[test]

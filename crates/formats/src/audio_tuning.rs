@@ -21,6 +21,25 @@ const OUT_OF_RANGE_FALLBACK: u32 = 0x3C10_C7B9;
 const LOWPASS_CURVE: u32 = 0x0F70_317C;
 const HIGHPASS_CURVE: u32 = 0x09D0_B38E;
 const PRIORITY_CURVE: u32 = 0x1E4D_B1EB;
+const POLYPHONY: u32 = 0xBAF7_F4F9;
+const POLYPHONY_MODE: u32 = 0x07F2_8ACC;
+const IS_VIRTUAL: u32 = 0xBA13_4192;
+const SOUND_TYPE: u32 = 0x5199_7DB2;
+/// Name hashes of the mixer's voice types, by type index: `default`,
+/// `ambience`, `footstep`, `music`, `sting`, an unnamed type and `vox`.
+pub const SOUND_TYPES: [u32; 7] = [
+    0x2EA8_FB98,
+    0x0517_4939,
+    0x6F39_4B77,
+    0xEDF0_36D6,
+    0x687A_9528,
+    0x5C77_0DB7,
+    0x2068_1CD4,
+];
+/// `polyphonymode` value that refuses a voice past the limit.
+pub const POLYPHONY_BLOCK: u32 = 0xEE83_47B0;
+/// `polyphonymode` value that replaces a playing voice past the limit.
+pub const POLYPHONY_STEAL: u32 = 0x556F_EA66;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
 const UTF16: u16 = 0x0013;
@@ -71,6 +90,15 @@ pub struct Tuning {
     pub highpass_curve: Option<Vec<f32>>,
     /// Priority weight by normalized distance, as `x, y` pairs.
     pub priority_curve: Option<Vec<f32>>,
+    /// Voices of the event that may sound at once (`polyphony`).
+    pub polyphony: Option<u32>,
+    /// Name hash of the action past the limit (`polyphonymode`), such as
+    /// [`POLYPHONY_BLOCK`] or [`POLYPHONY_STEAL`].
+    pub polyphony_mode: Option<u32>,
+    /// The voice ignores voice limits and is never replaced (`isvirtual`).
+    pub is_virtual: Option<bool>,
+    /// Name hash of the voice type (`soundtype`), one of [`SOUND_TYPES`].
+    pub sound_type: Option<u32>,
 }
 
 impl Tuning {
@@ -91,7 +119,42 @@ impl Tuning {
         self.lowpass_curve = self.lowpass_curve.take().or(parent.lowpass_curve);
         self.highpass_curve = self.highpass_curve.take().or(parent.highpass_curve);
         self.priority_curve = self.priority_curve.take().or(parent.priority_curve);
+        self.polyphony = self.polyphony.or(parent.polyphony);
+        self.polyphony_mode = self.polyphony_mode.or(parent.polyphony_mode);
+        self.is_virtual = self.is_virtual.or(parent.is_virtual);
+        self.sound_type = self.sound_type.or(parent.sound_type);
     }
+}
+
+/// The type index of a `soundtype` value; an absent or unknown type is
+/// the `default` type 0.
+pub fn sound_type_index(sound_type: Option<u32>) -> usize {
+    sound_type
+        .and_then(|hash| SOUND_TYPES.iter().position(|&known| known == hash))
+        .unwrap_or(0)
+}
+
+/// Reads the mixer's voice limits per type from the `polyphony` record:
+/// for each of [`SOUND_TYPES`], three unsigned limits for mixer quality
+/// 1, 2 and 3. Entries of another shape are not loaded.
+pub fn sound_type_limits(bytes: &[u8]) -> Result<[Option<[u32; 3]>; 7], Error> {
+    let mut limits = [None; 7];
+    properties(bytes, |property| {
+        let Some(index) = SOUND_TYPES.iter().position(|&key| key == property.key) else {
+            return Ok(());
+        };
+        if property.kind != UNSIGNED || property.flags & 0x30 == 0 || property.length != 3 {
+            return Ok(());
+        }
+        let mut value = Reader(property.bytes);
+        limits[index] = Some([
+            u32::from_be_bytes(value.array()?),
+            u32::from_be_bytes(value.array()?),
+            u32::from_be_bytes(value.array()?),
+        ]);
+        Ok(())
+    })?;
+    Ok(limits)
 }
 
 /// A tuning layout outside the validated subset or an invalid value.
@@ -128,13 +191,31 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 MIN_DISTANCE => &mut tuning.min_distance,
                 MAX_DISTANCE => &mut tuning.max_distance,
                 ROLLOFF => &mut tuning.rolloff,
-                OUT_OF_RANGE | OUT_OF_RANGE_FALLBACK | POSITIONAL => {
+                // The voice reads these with unsigned lookups, which skip
+                // other value types (float polyphony, a reference as the
+                // mode); the voice then keeps its defaults.
+                POLYPHONY | POLYPHONY_MODE | SOUND_TYPE => {
+                    if (kind, flags) != (UNSIGNED, 0) {
+                        return Ok(());
+                    }
+                    let field = match key {
+                        POLYPHONY => &mut tuning.polyphony,
+                        POLYPHONY_MODE => &mut tuning.polyphony_mode,
+                        _ => &mut tuning.sound_type,
+                    };
+                    if field.replace(u32::from_be_bytes(value.array()?)).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                OUT_OF_RANGE | OUT_OF_RANGE_FALLBACK | POSITIONAL | IS_VIRTUAL => {
                     if (kind, flags) != (1, 0) {
                         return Err(layout());
                     }
                     let flag = match key {
                         OUT_OF_RANGE => &mut tuning.out_of_range,
                         OUT_OF_RANGE_FALLBACK => &mut tuning.out_of_range_fallback,
+                        IS_VIRTUAL => &mut tuning.is_virtual,
                         _ => &mut tuning.positional,
                     };
                     if flag.replace(value.array::<1>()?[0] != 0).is_some() {
@@ -412,5 +493,109 @@ mod tests {
             Err(Error::Truncated)
         ));
         assert!(matches!(parse(&[0]), Err(Error::Truncated)));
+    }
+
+    #[test]
+    fn reads_voice_limits_and_skips_other_value_types() {
+        let scalar = |bytes: &mut Vec<u8>, key: u32, kind: u16, value: &[u8]| {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(kind.to_be_bytes());
+            bytes.extend(0u16.to_be_bytes());
+            bytes.extend(value);
+        };
+        // The FNV-1 names the voice looks these properties up by.
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        assert_eq!(name("polyphony"), POLYPHONY);
+        assert_eq!(name("polyphonymode"), POLYPHONY_MODE);
+        assert_eq!(name("isvirtual"), IS_VIRTUAL);
+        assert_eq!(name("block"), POLYPHONY_BLOCK);
+        assert_eq!(name("steal"), POLYPHONY_STEAL);
+
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        scalar(&mut bytes, POLYPHONY, UNSIGNED, &4u32.to_be_bytes());
+        scalar(
+            &mut bytes,
+            POLYPHONY_MODE,
+            UNSIGNED,
+            &POLYPHONY_STEAL.to_be_bytes(),
+        );
+        scalar(&mut bytes, IS_VIRTUAL, 1, &[1]);
+        let tuning = parse(&bytes).unwrap();
+        assert_eq!(tuning.polyphony, Some(4));
+        assert_eq!(tuning.polyphony_mode, Some(POLYPHONY_STEAL));
+        assert_eq!(tuning.is_virtual, Some(true));
+
+        // A float count and a reference mode are not read as unsigned values.
+        let mut bytes = 2u32.to_be_bytes().to_vec();
+        scalar(&mut bytes, POLYPHONY, FLOAT, &1f32.to_be_bytes());
+        bytes.extend(POLYPHONY_MODE.to_be_bytes());
+        bytes.extend(REFERENCE.to_be_bytes());
+        bytes.extend(0x001Cu16.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(16u32.to_be_bytes());
+        bytes.extend([0x11; 16]);
+        let mut child = parse(&bytes).unwrap();
+        assert_eq!((child.polyphony, child.polyphony_mode), (None, None));
+        child.inherit(tuning);
+        assert_eq!(child.polyphony, Some(4));
+        assert_eq!(child.polyphony_mode, Some(POLYPHONY_STEAL));
+        assert_eq!(child.is_virtual, Some(true));
+
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        scalar(&mut bytes, IS_VIRTUAL, FLOAT, &1f32.to_be_bytes());
+        assert!(matches!(parse(&bytes), Err(Error::Layout { .. })));
+    }
+
+    #[test]
+    fn reads_sound_types_and_their_limit_table() {
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        assert_eq!(name("soundtype"), SOUND_TYPE);
+        for (index, type_name) in [
+            (0, "default"),
+            (1, "ambience"),
+            (2, "footstep"),
+            (3, "music"),
+            (4, "sting"),
+            (6, "vox"),
+        ] {
+            assert_eq!(SOUND_TYPES[index], name(type_name));
+            assert_eq!(sound_type_index(Some(name(type_name))), index);
+        }
+        assert_eq!(sound_type_index(None), 0);
+        assert_eq!(sound_type_index(Some(0x1234)), 0);
+
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(SOUND_TYPE.to_be_bytes());
+        bytes.extend(UNSIGNED.to_be_bytes());
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend(SOUND_TYPES[2].to_be_bytes());
+        assert_eq!(parse(&bytes).unwrap().sound_type, Some(SOUND_TYPES[2]));
+
+        let array = |bytes: &mut Vec<u8>, key: u32, values: &[u32]| {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(UNSIGNED.to_be_bytes());
+            bytes.extend(0x009Cu16.to_be_bytes());
+            bytes.extend((values.len() as u32).to_be_bytes());
+            bytes.extend(4u32.to_be_bytes());
+            for value in values {
+                bytes.extend(value.to_be_bytes());
+            }
+        };
+        let mut table = 3u32.to_be_bytes().to_vec();
+        array(&mut table, SOUND_TYPES[2], &[2, 4, 10]);
+        array(&mut table, SOUND_TYPES[4], &[1, 1]);
+        array(&mut table, 0x1234_5678, &[9, 9, 9]);
+        let limits = sound_type_limits(&table).unwrap();
+        assert_eq!(limits[2], Some([2, 4, 10]));
+        assert_eq!(limits[4], None);
+        assert_eq!(limits.iter().flatten().count(), 1);
     }
 }

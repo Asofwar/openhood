@@ -1948,6 +1948,9 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
             }
         }
         crate::object_audio::Source::Resident(voice) => {
+            reader
+                .sounds
+                .limit_voices(Some(owner), handle, voice.polyphony);
             let clip = voice.next_clip();
             let started = match voice.spatial.clone() {
                 Some(spatial) => {
@@ -2019,6 +2022,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
             reader.sounds.submit_positioned_unavailable(handle);
         }
         crate::object_audio::Source::Resident(voice) => {
+            reader.sounds.limit_voices(None, handle, voice.polyphony);
             let clip = voice.next_clip();
             let started = match voice.spatial.clone() {
                 Some(spatial) => reader
