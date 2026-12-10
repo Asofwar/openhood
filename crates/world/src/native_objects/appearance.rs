@@ -1,0 +1,284 @@
+use bevy_ecs::component::Component;
+
+use super::NativeObjects;
+
+pub(super) struct BlendMessage {
+    entity: bevy_ecs::entity::Entity,
+    target: f32,
+    duration: f32,
+    reset: bool,
+}
+
+/// Render-facing material weight after scene updates, indexed by the full saved GUID.
+/// A revision change invalidates each drawable bound to this model.
+#[derive(Component, Debug, Default)]
+pub struct ModelDrawState {
+    pub blend_weight: Option<f32>,
+    pub revision: u64,
+}
+
+/// Restored Model and VisualState fields, owned by the object's ECS entity.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Appearance {
+    pub material: Option<u32>,
+    pub visual: Option<VisualState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VisualState {
+    pub geometry: u32,
+    pub argb: u32,
+    pub material_target: f32,
+}
+
+/// Scene-side interpolation established by a VisualState material-blend message.
+#[derive(Component, Debug)]
+pub struct MaterialBlend {
+    pub weight: f32,
+    start: f32,
+    target: f32,
+    duration: f32,
+    elapsed: f32,
+}
+
+impl MaterialBlend {
+    fn new(target: f32, duration: f32, reset: bool, current: f32) -> Self {
+        let start = if reset { 0. } else { current };
+        Self {
+            weight: start,
+            start,
+            target: target.clamp(0., 1.),
+            duration: duration.max(0.01),
+            elapsed: 0.,
+        }
+    }
+
+    fn advance(&mut self, seconds: f32) {
+        self.elapsed = (self.elapsed + seconds).clamp(0., self.duration);
+        let t = self.elapsed / self.duration;
+        self.weight = if t >= 0.98 {
+            self.target
+        } else {
+            (1. - t) * self.start + t * self.target
+        };
+    }
+}
+
+impl Appearance {
+    pub fn from_saved(material: Option<u32>, visual: Option<(u32, u32)>) -> Self {
+        Self {
+            material,
+            visual: visual.map(|(geometry, argb)| VisualState {
+                geometry,
+                argb,
+                material_target: 1.,
+            }),
+        }
+    }
+
+    /// Publish the native component changes and identify any downstream scene work.
+    pub fn apply(&mut self, command: Command) -> Changes {
+        let mut dirty = Changes::default();
+        match command {
+            Command::Material {
+                name,
+                duration,
+                transition,
+            } => {
+                if let Some(material) = self.material.as_mut() {
+                    if let Some(visual) = self.visual.as_mut() {
+                        let target = if transition { 1. } else { 0. };
+                        if visual.material_target != target || transition {
+                            visual.material_target = target;
+                            dirty.blend = Some((target, duration, transition));
+                        }
+                    }
+                    if *material != name {
+                        *material = name;
+                        dirty.material = true;
+                    }
+                }
+            }
+            Command::Geometry(name) => {
+                if let Some(visual) = self.visual.as_mut() {
+                    if name != 0 && visual.geometry != name {
+                        visual.geometry = name;
+                        dirty.geometry = true;
+                    }
+                }
+            }
+            Command::Opacity { target, duration } => {
+                if let Some(visual) = self.visual.as_mut() {
+                    // 0x95F580 rounds to even at the f32 exponent used by the native
+                    // quantizer. Retain the three existing color channels.
+                    let packed = (target * 0.99609375 + 49152.)
+                        .to_bits()
+                        .wrapping_sub(0x47400000) as i32;
+                    let argb = (visual.argb & 0x00ff_ffff) | ((packed.clamp(0, 255) as u32) << 24);
+                    if visual.argb != argb {
+                        visual.argb = argb;
+                        dirty.opacity = Some(duration);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+}
+
+pub enum Command {
+    Material {
+        name: u32,
+        duration: f32,
+        transition: bool,
+    },
+    Geometry(u32),
+    Opacity {
+        target: f32,
+        duration: f32,
+    },
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Changes {
+    pub material: bool,
+    pub geometry: bool,
+    pub opacity: Option<f32>,
+    pub blend: Option<(f32, f32, bool)>,
+}
+
+impl NativeObjects {
+    pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
+        if let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            if appearance.material.is_some() {
+                self.world
+                    .entity_mut(entity)
+                    .insert(ModelDrawState::default());
+            }
+            self.world.entity_mut(entity).insert(appearance);
+        }
+    }
+
+    pub fn update_appearance(&mut self, owner: u64, command: Command) -> Changes {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return Changes::default();
+        };
+        let Some(mut state) = self.world.get_mut::<Appearance>(entity) else {
+            return Changes::default();
+        };
+        let changes = state.apply(command);
+        if let Some((target, duration, reset)) = changes.blend {
+            self.material_messages.push_back(BlendMessage {
+                entity,
+                target,
+                duration,
+                reset,
+            });
+        }
+        changes
+    }
+
+    pub fn model_draw_state(&self, owner: u64) -> Option<&ModelDrawState> {
+        self.world
+            .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
+    }
+
+    /// Deliver FIFO scene messages before advancing the current frame's weights.
+    pub fn advance_material_blends(&mut self, seconds: f32) {
+        while let Some(message) = self.material_messages.pop_front() {
+            let Some(draw) = self.world.get::<ModelDrawState>(message.entity) else {
+                continue;
+            };
+            let current = self
+                .world
+                .get::<MaterialBlend>(message.entity)
+                .map(|blend| blend.weight)
+                .or(draw.blend_weight);
+            if let Some(current) = current.or(message.reset.then_some(0.)) {
+                self.world
+                    .entity_mut(message.entity)
+                    .insert(MaterialBlend::new(
+                        message.target,
+                        message.duration,
+                        message.reset,
+                        current,
+                    ));
+            }
+        }
+        let mut completed = Vec::new();
+        for (entity, mut blend, mut draw) in self
+            .world
+            .query::<(
+                bevy_ecs::entity::Entity,
+                &mut MaterialBlend,
+                &mut ModelDrawState,
+            )>()
+            .iter_mut(&mut self.world)
+        {
+            blend.advance(seconds);
+            draw.blend_weight = Some(blend.weight);
+            draw.revision = draw.revision.wrapping_add(1);
+            if blend.elapsed / blend.duration >= 0.98 {
+                completed.push(entity);
+            }
+        }
+        for entity in completed {
+            self.world.entity_mut(entity).remove::<MaterialBlend>();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_default_material_still_restarts_the_city_hall_blend() {
+        let default = 0x2ea8fb98;
+        let mut state = Appearance::from_saved(Some(default), Some((0, u32::MAX)));
+        let change = state.apply(Command::Material {
+            name: default,
+            duration: 0.,
+            transition: true,
+        });
+        assert!(!change.material);
+        assert_eq!(change.blend, Some((1., 0., true)));
+        let mut blend = MaterialBlend::new(1., 0., true, 1.);
+        assert_eq!(blend.weight, 0.);
+        blend.advance(0.005);
+        assert_eq!(blend.weight, 0.5);
+        blend.advance(0.0049);
+        assert_eq!(blend.weight, 1.);
+    }
+
+    #[test]
+    fn geometry_and_opacity_publish_only_changes_to_the_existing_component() {
+        let mut state = Appearance::from_saved(None, Some((0, 0xff123456)));
+        assert!(state.apply(Command::Geometry(77)).geometry);
+        assert!(!state.apply(Command::Geometry(77)).geometry);
+        assert!(!state.apply(Command::Geometry(0)).geometry);
+        assert_eq!(
+            state
+                .apply(Command::Opacity {
+                    target: 0.5,
+                    duration: 2.
+                })
+                .opacity,
+            Some(2.)
+        );
+        assert_eq!(state.visual.unwrap().argb, 0x80123456);
+        assert_eq!(
+            state.apply(Command::Opacity {
+                target: 0.5,
+                duration: 3.
+            }),
+            Changes::default()
+        );
+    }
+}

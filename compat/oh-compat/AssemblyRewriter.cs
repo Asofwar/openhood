@@ -91,11 +91,12 @@ namespace OpenHood.Compat
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool lockKeysRedirected = RouteLockBridge.Redirect(module);
+                bool frameWaitAdapted = ParkHeadlessFrameWait(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !componentsLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !continuationRedirected)
+                    && !objectCreationRedirected && !lockKeysRedirected && !frameWaitAdapted && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -106,6 +107,33 @@ namespace OpenHood.Compat
                     return output.ToArray();
                 }
             }
+        }
+
+        private static bool ParkHeadlessFrameWait(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            var type = module.GetType("ScriptCore.GameUtils");
+            var wrapper = type == null ? null : type.Methods.SingleOrDefault(method =>
+                method.Name == "WaitForFrameEvaluation" && !method.HasParameters && method.HasBody);
+            if (wrapper == null)
+                return false;
+            var body = wrapper.Body.Instructions;
+            if (body.Count != 4 || body[2].OpCode != OpCodes.Call || body[3].OpCode != OpCodes.Ret)
+                return false;
+            var native = body[2].Operand as MethodDefinition;
+            if (native == null || native.DeclaringType != type || !native.IsStatic || !native.IsPInvokeImpl
+                || native.PInvokeInfo.EntryPoint != "GameUtils_WaitForFrameEvaluation"
+                || native.ReturnType.FullName != "System.Void" || native.Parameters.Count != 1
+                || native.Parameters[0].ParameterType.FullName != "System.Delegate")
+                return false;
+
+            var call = body[2];
+            var il = wrapper.Body.GetILProcessor();
+            il.InsertBefore(call, il.Create(OpCodes.Dup));
+            il.InsertAfter(call, il.Create(OpCodes.Call, module.ImportReference(
+                typeof(ManagedTaskBridge).GetMethod("WaitForHeadlessFrame"))));
+            return true;
         }
 
         private static bool RedirectObjectCreation(ModuleDefinition module)

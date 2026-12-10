@@ -1,7 +1,10 @@
 //! Scoped native state for managed save diagnostics.
 
 #[cfg(native_stubs)]
-use crate::saved_world_routing::SavedWorldRouting;
+use crate::{
+    saved_world_objects::resource_substitutions::VisualBinding,
+    saved_world_routing::SavedWorldRouting,
+};
 #[cfg(any(native_stubs, test))]
 use std::collections::BTreeSet;
 use std::{
@@ -13,6 +16,8 @@ use std::{
 use std::{ffi::c_void, sync::OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
+#[cfg(native_stubs)]
+use oh_world::native_objects::NativeTransform;
 use oh_world::native_objects::{
     NativeLocation, NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT,
 };
@@ -112,6 +117,12 @@ struct Reader {
     sound_epoch: std::time::Instant,
     #[cfg(native_stubs)]
     sound_frame: u64,
+    #[cfg(native_stubs)]
+    scene_clock: std::time::Instant,
+    #[cfg(native_stubs)]
+    time_controllers: HashMap<u64, crate::time_controller::TimeController>,
+    #[cfg(native_stubs)]
+    visual_bindings: HashMap<u64, VisualBinding>,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -251,6 +262,12 @@ impl SavedNativeReader {
             sound_epoch: std::time::Instant::now(),
             #[cfg(native_stubs)]
             sound_frame: 0,
+            #[cfg(native_stubs)]
+            scene_clock: std::time::Instant::now(),
+            #[cfg(native_stubs)]
+            time_controllers: HashMap::new(),
+            #[cfg(native_stubs)]
+            visual_bindings: HashMap::new(),
             world,
             #[cfg(native_stubs)]
             routing,
@@ -335,6 +352,20 @@ impl SavedNativeReader {
             .map(|reader| reader.unresolved.clone())
             .context("saved native reader was unmounted")
     }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn set_visual_bindings(&self, bindings: HashMap<u64, VisualBinding>) -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+        let reader = readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == self.handle)
+            .context("saved native reader was unmounted")?;
+        reader.visual_bindings = bindings;
+        Ok(())
+    }
 }
 
 impl Drop for SavedNativeReader {
@@ -372,6 +403,41 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
             let count = reader.unimplemented.entry(entry_point).or_default();
             *count = count.saturating_add(1);
         }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn update_appearance(
+    guid: u64,
+    command: Option<oh_world::native_objects::appearance::Command>,
+    entry: &'static str,
+) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    // Dynamic objects have a different component construction path.
+    let visual_work = if reader.dynamic.contains_key(&guid) {
+        true
+    } else if reader.world.handle_for_guid(guid).is_none() {
+        false
+    } else {
+        command.map_or(true, |c| {
+            let changes = reader.world.update_appearance(guid, c);
+            changes.material
+                || changes.geometry
+                || changes.opacity.is_some()
+                || changes
+                    .blend
+                    .is_some_and(|(_, duration, reset)| !reset || !duration.is_finite())
+        })
+    };
+    // Reset blend messages have an ECS scene receiver. Asset changes and
+    // non-reset blends with unverified prior weight still require scene bindings.
+    if visual_work && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+        *reader.unimplemented.entry(entry).or_default() += 1;
     }
 }
 
@@ -667,6 +733,83 @@ pub(super) fn object_slot_resource(guid: u64) -> Option<Tgi> {
     with_object(guid, |object| object.slot_resource).flatten()
 }
 
+#[cfg(native_stubs)]
+pub(super) fn object_slot_pose(
+    guid: u64,
+) -> Option<(Tgi, Option<oh_world::native_objects::NativeWorldPose>)> {
+    let readers = READERS.lock().ok()?;
+    let world = &readers.active.as_ref()?.world;
+    let object = world.get(world.handle_for_guid(guid)?)?;
+    object.transform?;
+    Some((object.slot_resource?, world.world_pose(guid)))
+}
+
+#[cfg(native_stubs)]
+pub(super) fn object_time_controller_source(
+    guid: u64,
+) -> Option<(u32, Option<Tgi>, Option<Tgi>, VisualBinding)> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let binding = reader
+        .visual_bindings
+        .get(&guid)
+        .copied()
+        .unwrap_or_else(
+            || match (reader.dynamic.contains_key(&guid), object.visual) {
+                (true, Some(_)) => VisualBinding::Stored,
+                (true, None) => VisualBinding::RefreshPrimary,
+                (false, _) => VisualBinding::Unresolved,
+            },
+        );
+    Some((reader.handle, object.visual, object.catalog, binding))
+}
+
+#[cfg(native_stubs)]
+pub(super) fn install_time_controller(
+    handle: u32,
+    guid: u64,
+    controller: crate::time_controller::TimeController,
+) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == handle && reader.world.handle_for_guid(guid).is_some())
+    {
+        reader.time_controllers.insert(guid, controller);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn set_time_controller_period(guid: u64, bone: u32, period: f32) -> Option<Result<()>> {
+    READERS
+        .lock()
+        .ok()?
+        .active
+        .as_mut()?
+        .time_controllers
+        .get_mut(&guid)
+        .map(|controller| controller.set_period(bone, period))
+}
+
+/// Samples a loaded object's registered clock channel at the given world time of day.
+///
+/// The result is a local-space quaternion in XYZW order.
+#[cfg(native_stubs)]
+pub fn saved_time_bone_rotation(guid: u64, bone: u32, world_seconds: f32) -> Option<[f32; 4]> {
+    READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()?
+        .time_controllers
+        .get(&guid)?
+        .rotation_at(bone, world_seconds)
+}
+
 /// Identifies a newly reserved object and the save world that owns it.
 #[cfg(any(native_stubs, test))]
 #[derive(Clone, Copy)]
@@ -681,13 +824,19 @@ pub(super) struct StagedObject {
 struct DynamicObject {
     published: bool,
     #[cfg(native_stubs)]
-    in_global_manager: bool,
+    manager: Option<u64>,
+    #[cfg(native_stubs)]
+    has_transform: bool,
     #[cfg(native_stubs)]
     hidden: u32,
 }
 
 #[cfg(any(native_stubs, test))]
-pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedObject> {
+pub(super) fn stage_object(
+    catalog: Tgi,
+    visual: Option<Tgi>,
+    #[cfg_attr(not(native_stubs), allow(unused_variables))] has_transform: bool,
+) -> Result<StagedObject> {
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -728,7 +877,14 @@ pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedOb
             level: i32::MAX,
         }),
     })?;
-    reader.dynamic.insert(guid, DynamicObject::default());
+    reader.dynamic.insert(
+        guid,
+        DynamicObject {
+            #[cfg(native_stubs)]
+            has_transform,
+            ..Default::default()
+        },
+    );
     Ok(StagedObject {
         reader: reader.handle,
         guid,
@@ -772,6 +928,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 .is_some_and(|dynamic| !dynamic.published)
                 && reader.world.remove_dynamic(object.handle)
             {
+                #[cfg(native_stubs)]
+                reader.time_controllers.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
             }
         }
@@ -797,6 +955,8 @@ pub(super) fn destroy_dynamic(guid: u64) -> bool {
     }
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
+    reader.locations.remove(&guid);
+    reader.time_controllers.remove(&guid);
     reader.dynamic.remove(&guid);
     true
 }
@@ -823,32 +983,51 @@ fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
 const DETACHED_POSITION: [f32; 3] = [-20_000.0; 3];
 
 #[cfg(native_stubs)]
-pub(crate) fn set_detached_position(guid: u64, position: [f32; 3]) {
-    if position != DETACHED_POSITION {
-        if let Ok(mut readers) = READERS.lock() {
-            if let Some(reader) = readers
-                .active
-                .as_mut()
-                .filter(|reader| reader.dynamic.contains_key(&guid))
-            {
-                let count = reader
-                    .unimplemented
-                    .entry("World_ObjectSetPosition")
-                    .or_default();
-                *count = count.saturating_add(1);
-            }
+pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    // The World entry point removes the current manager before the optional lot callback.
+    // With no ordinary lot under X/Z that callback (the sole consumer of level) is skipped.
+    let outside_lots = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        position,
+    ) == Some(reader.global_object_group);
+    if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
+        if outside_lots && dynamic.manager.is_none() {
+            return;
+        }
+        if outside_lots
+            && dynamic.manager == Some(reader.global_object_group)
+            && !reader.locations.contains_key(&guid)
+            && reader.world.place_dynamic(handle, 0, None)
+        {
+            dynamic.manager = None;
+            return;
         }
     }
+    let count = reader
+        .unimplemented
+        .entry("World_ObjectSetPosition")
+        .or_default();
+    *count = count.saturating_add(1);
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn add_detached_object(
+pub(crate) fn add_object_to_managers(
     guid: u64,
     group: u64,
     position: [f32; 3],
-    level: i32,
     facing: [f32; 3],
-    hidden: u32,
 ) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
@@ -856,16 +1035,38 @@ pub(crate) fn add_detached_object(
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(dynamic) = reader.dynamic.get_mut(&guid) else {
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
         return 0;
     };
-    if !dynamic.published
-        || group != reader.global_object_group
-        || position != DETACHED_POSITION
-        || level != -1
-        || facing != [0.0, 0.0, 1.0]
-        || hidden != u32::MAX
-    {
+    let placed = (|| {
+        let dynamic = reader.dynamic.get_mut(&guid)?;
+        let manager = manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            group,
+            position,
+        )?;
+        if dynamic.manager.is_some() {
+            // Moving an object already held by a manager is a separate operation.
+            return None;
+        }
+        let transform = if dynamic.has_transform {
+            Some(NativeTransform {
+                position,
+                rotation: world_facing_rotation(facing)?,
+                parent: None,
+            })
+        } else {
+            None
+        };
+        if !reader.world.place_dynamic(handle, manager, transform) {
+            return None;
+        }
+        dynamic.manager = Some(manager);
+        Some(())
+    })();
+    if placed.is_none() {
         let count = reader
             .unimplemented
             .entry("World_AddObjectToObjectManagersImpl")
@@ -873,8 +1074,62 @@ pub(crate) fn add_detached_object(
         *count = count.saturating_add(1);
         return 0;
     }
-    dynamic.in_global_manager = true;
     1
+}
+
+#[cfg(native_stubs)]
+fn manager_for_position(
+    global: u64,
+    known: &BTreeSet<u64>,
+    routing: Option<&SavedWorldRouting>,
+    requested: u64,
+    position: [f32; 3],
+) -> Option<u64> {
+    if !position.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    if requested != 0 {
+        return (requested == global || known.contains(&requested)).then_some(requested);
+    }
+    if position == DETACHED_POSITION {
+        return (global != 0).then_some(global);
+    }
+    let [x, _, z] = position;
+    let mut selected = None;
+    for lot in &routing?.lots {
+        if !lot.contains_world_xz([x, 0.0, z]) {
+            continue;
+        }
+        let [min_x, min_z, max_x, max_z] = lot.local_bounds();
+        let (width, depth) = (max_x - 0.5, max_z - 0.5);
+        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+            return None;
+        }
+        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
+        if (0.0..=width).contains(&x)
+            && (0.0..=depth).contains(&z)
+            && selected.replace(lot.id()).is_some()
+        {
+            return None;
+        }
+    }
+    selected.or((global != 0).then_some(global))
+}
+
+#[cfg(native_stubs)]
+fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
+    let horizontal = x.hypot(z);
+    if !horizontal.is_finite() || !y.is_finite() || horizontal == 0.0 {
+        return None;
+    }
+    let (s_yaw, c_yaw) = (0.5 * x.atan2(z)).sin_cos();
+    let (s_pitch, c_pitch) = (-0.5 * y.atan2(horizontal)).sin_cos();
+    Some([
+        c_yaw * s_pitch,
+        s_yaw * c_pitch,
+        -s_yaw * s_pitch,
+        c_yaw * c_pitch,
+    ])
 }
 
 #[cfg(native_stubs)]
@@ -884,11 +1139,7 @@ pub(crate) fn dynamic_manager(guid: u64) -> u64 {
         .ok()
         .and_then(|readers| {
             let reader = readers.active.as_ref()?;
-            reader
-                .dynamic
-                .get(&guid)?
-                .in_global_manager
-                .then_some(reader.global_object_group)
+            reader.dynamic.get(&guid)?.manager
         })
         .unwrap_or(0)
 }
@@ -968,6 +1219,11 @@ pub(crate) fn process_sound_completions() {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
+            let now = std::time::Instant::now();
+            reader
+                .world
+                .advance_material_blends((now - reader.scene_clock).as_secs_f32());
+            reader.scene_clock = now;
         }
     }
 }
@@ -1436,7 +1692,7 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
     let location = object.location?;
     #[cfg(any(native_stubs, test))]
-    if reader.dynamic.contains_key(&guid) {
+    if reader.dynamic.contains_key(&guid) && !reader.locations.contains_key(&guid) {
         return Some((0, location.level, -1));
     }
     if unplaced_location(location) {
@@ -1455,14 +1711,82 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
     None
 }
 
+/// Writes the physical world transform and checks the separate Location update.
+#[cfg(native_stubs)]
+pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    let supported = reader.dynamic.get(&guid).is_some_and(|dynamic| {
+        let previous = reader.world.world_pose(guid).map(|pose| pose.position);
+        if !dynamic.has_transform || previous.is_none() {
+            return false;
+        }
+        let Some(manager) = dynamic.manager else {
+            return false;
+        };
+        if manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            0,
+            position,
+        ) != Some(manager)
+        {
+            return false;
+        }
+        if manager == reader.global_object_group {
+            return !reader.locations.contains_key(&guid)
+                && reader.world.set_dynamic_position(handle, position);
+        }
+        // A repeated position does not invalidate the footprint or change manager membership.
+        // Confirm the current Location from the lot's own surface and room sector.
+        if previous != Some(position) {
+            return false;
+        }
+        let Some((local, placed)) = crate::save_handles::dynamic_floor_location(manager, position)
+        else {
+            return false;
+        };
+        if !reader
+            .world
+            .set_dynamic_location(handle, local, placed.level)
+        {
+            return false;
+        }
+        reader.locations.insert(guid, placed);
+        true
+    });
+    if !supported {
+        let count = reader
+            .unimplemented
+            .entry("Objects_SetPosition")
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
 /// Resolves the native position of a saved object.
 #[cfg(native_stubs)]
 pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     let position = (|| {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
-        if reader.dynamic.contains_key(&guid) {
-            return Some(Some(DETACHED_POSITION));
+        if let Some(dynamic) = reader.dynamic.get(&guid) {
+            return Some(Some(if dynamic.has_transform {
+                reader
+                    .world
+                    .world_pose(guid)
+                    .map_or(DETACHED_POSITION, |pose| pose.position)
+            } else {
+                [0.; 3]
+            }));
         }
         let world = &reader.world;
         let object = world.get(world.handle_for_guid(guid)?)?;
@@ -2092,7 +2416,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
-        let first = stage_object(jazz, None)?;
+        let first = stage_object(jazz, None, false)?;
         assert_eq!(parent_id(first.guid), 0);
         assert_eq!(first.guid & 15, 0);
         assert!(can_get_proxy(first.guid, true));
@@ -2102,28 +2426,27 @@ mod tests {
         assert_eq!(object_is_valid(first.guid), 0);
         assert!(!publish_object(first));
 
-        let created = stage_object(jazz, None)?;
+        let created = stage_object(jazz, None, true)?;
         assert_ne!(created.guid, first.guid);
         assert!(publish_object(created));
         assert!(can_get_proxy(created.guid, false));
         #[cfg(native_stubs)]
         {
             assert_eq!(dynamic_manager(created.guid), 0);
+            let position = [33.0, 9.0, 12.0];
             assert_eq!(
-                add_detached_object(
-                    created.guid,
-                    59,
-                    DETACHED_POSITION,
-                    -1,
-                    [0.0, 0.0, 1.0],
-                    u32::MAX
-                ),
+                add_object_to_managers(created.guid, 59, position, [-1.0, 0.0, 0.0],),
                 1
             );
             assert_eq!(dynamic_manager(created.guid), 59);
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
-            assert_eq!(object_position(created.guid), DETACHED_POSITION);
+            assert_eq!(object_position(created.guid), position);
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            let pose = world.world_pose(created.guid).unwrap();
+            assert_eq!(pose.position, position);
+            assert_eq!(pose.transform_point([0.0, 0.0, 1.0]), [32.0, 9.0, 12.0]);
         }
         assert_eq!(
             acquire_driver_with(guid, jazz, -2, |_| Ok(None)),

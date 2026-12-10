@@ -1,6 +1,8 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using OpenHood.Compat;
@@ -8,8 +10,13 @@ using Sims3.Collections;
 
 internal static class Tests
 {
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--native-frame-wait")
+        {
+            FrameWaitNeedsAnEvaluatorEvenAfterWake();
+            return;
+        }
         OrdersValuesAndKeepsEqualPrioritiesStable();
         MovesOnlyTheLegacyTypeReference();
         InvokesRedirectedMemberReferences();
@@ -22,6 +29,7 @@ internal static class Tests
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
+        RetainsFrameCallbackAcrossTheHeadlessWait();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -29,6 +37,76 @@ internal static class Tests
         Check(AssemblyRewriter.ClearDependencies(), "release dependency metadata");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "register dependency again after clearing");
         AssemblyRewriter.ClearDependencies();
+    }
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_cancel", ExactSpelling = true)]
+    private static extern int CancelTask(ulong id);
+
+    private static void FrameWaitNeedsAnEvaluatorEvenAfterWake()
+    {
+        const ulong id = 192;
+        using (var exited = new ManualResetEvent(false))
+        {
+            bool continued = false;
+            bool callbackInvoked = false;
+            ManagedTaskBridge.Start(id, delegate
+            {
+                try
+                {
+                    ManagedTaskBridge.WaitForHeadlessFrame((Action)(() => callbackInvoked = true));
+                    continued = true;
+                }
+                finally { exited.Set(); }
+            });
+            Check(ManagedTaskBridge.AdvanceTo(0) == 1, "frame waiter releases its permit");
+            Check(ManagedTaskBridge.AdvanceTo(50) == 0, "clock advancement does not wake frame waiter");
+            Check(ManagedTaskBridge.Wake(id) && ManagedTaskBridge.AdvanceTo(50) == 1,
+                "an explicit scheduler wake can run the waiter");
+            Check(!exited.WaitOne(0), "scheduler wake alone does not complete frame evaluation");
+            Check(CancelTask(id) == 1 && exited.WaitOne(5000), "cancellation releases blocked worker");
+            Check(!callbackInvoked && !continued, "cancellation does not report scene progress");
+        }
+    }
+
+    private static void RetainsFrameCallbackAcrossTheHeadlessWait()
+    {
+        using (var output = new MemoryStream())
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore", ModuleKind.Dll))
+        {
+            var module = fixture.MainModule;
+            var target = new ModuleReference("Sims3Common");
+            module.ModuleReferences.Add(target);
+            var type = new TypeDefinition("ScriptCore", "GameUtils", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(type);
+            const string entry = "GameUtils_WaitForFrameEvaluation";
+            var import = new MethodDefinition(entry, MethodAttributes.Private | MethodAttributes.Static
+                | MethodAttributes.PInvokeImpl, module.TypeSystem.Void);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, entry, target);
+            import.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Delegate))));
+            type.Methods.Add(import);
+            var field = new FieldDefinition("callback", FieldAttributes.Public, module.ImportReference(typeof(Delegate)));
+            type.Fields.Add(field);
+            var wrapper = new MethodDefinition("WaitForFrameEvaluation", MethodAttributes.Public, module.TypeSystem.Void);
+            type.Methods.Add(wrapper);
+            var il = wrapper.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, field);
+            il.Emit(OpCodes.Call, import);
+            il.Emit(OpCodes.Ret);
+            fixture.Write(output);
+            var patched = AssemblyRewriter.Rewrite(output.ToArray());
+            using (var image = new MemoryStream(patched))
+            using (var rewritten = AssemblyDefinition.ReadAssembly(image))
+            {
+                var body = rewritten.MainModule.GetType("ScriptCore.GameUtils").Methods[1].Body.Instructions;
+                Check(body.Count == 6 && body[2].OpCode == OpCodes.Dup
+                    && ((MethodReference)body[3].Operand).Name == entry
+                    && ((MethodReference)body[4].Operand).Name == "WaitForHeadlessFrame"
+                    && body[5].OpCode == OpCodes.Ret, "retain callback and suspend before returning");
+            }
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(patched), patched), "headless frame wait patched once");
+        }
     }
 
     private static void RedirectsOnlyCountedLockKeyImports()

@@ -1,7 +1,7 @@
 //! Read-only indexing of DBPF containers in one explicitly selected save slot.
 
+#[cfg(any(native_stubs, test))]
 use std::borrow::Cow;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,15 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, save_metadata, save_native, save_objects, types};
+use oh_formats::{lot, save_metadata, types};
+#[cfg(any(native_stubs, test))]
+use oh_formats::{save_native, save_objects};
 
 const WORLD_MARKER: &str = "1a5tf1l3.dat";
 const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
 const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;
+#[cfg(any(native_stubs, test))]
 const SAVE_OBJECTS_KEY: Tgi = Tgi {
     type_id: save_objects::RESOURCE_TYPE,
     group: 0,
@@ -25,14 +28,39 @@ pub(crate) struct IndexedSaveSlot {
     #[cfg(native_stubs)]
     installed_base: std::sync::OnceLock<std::result::Result<Package, String>>,
     worlds: Vec<SaveWorld>,
+    #[cfg(any(native_stubs, test))]
     companions: Vec<Package>,
     active_world: usize,
     metadata: Option<PathBuf>,
 }
 
 struct SaveWorld {
-    stem: OsString,
+    path: PathBuf,
     package: Arc<Package>,
+}
+
+/// The active household's lot and the saved world containing its geometry.
+pub struct SavedLotSelection {
+    /// Path to the `.nhd` in the selected save slot.
+    pub world: PathBuf,
+    /// Exact LDES resource key in the selected world.
+    pub key: Tgi,
+}
+
+impl SavedLotSelection {
+    /// Resolves the lot from the slot's world marker and active household metadata.
+    pub fn open(path: &Path) -> Result<Self> {
+        let slot = IndexedSaveSlot::open(path)?;
+        let household = slot.active_household()?;
+        let key = slot
+            .active_lot_key(household.lot_id)
+            .filter(|_| household.household_id != 0 && household.lot_id != 0)
+            .context("no active household or matching active lot")?;
+        Ok(Self {
+            world: slot.worlds[slot.active_world].path.clone(),
+            key,
+        })
+    }
 }
 
 impl IndexedSaveSlot {
@@ -75,9 +103,8 @@ impl IndexedSaveSlot {
             if extension.eq_ignore_ascii_case("nhd") {
                 let world = Package::open(&file).context("open save world container")?;
                 ensure!(!world.entries().is_empty(), "save world container is empty");
-                let stem = file.file_stem().context("save world has no file stem")?;
                 worlds.push(SaveWorld {
-                    stem: stem.to_os_string(),
+                    path: file,
                     package: Arc::new(world),
                 });
             } else if extension.eq_ignore_ascii_case("package") {
@@ -90,6 +117,7 @@ impl IndexedSaveSlot {
             #[cfg(native_stubs)]
             installed_base: std::sync::OnceLock::new(),
             worlds,
+            #[cfg(any(native_stubs, test))]
             companions,
             active_world,
             metadata,
@@ -112,21 +140,24 @@ impl IndexedSaveSlot {
 
     #[cfg(native_stubs)]
     pub(crate) fn active_world_name(&self) -> Option<&str> {
-        let stem = self.worlds[self.active_world].stem.to_str()?;
+        let stem = self.worlds[self.active_world].path.file_stem()?.to_str()?;
         let (name, token) = stem.rsplit_once("_0x")?;
         (!name.is_empty() && token.len() == 8 && token.bytes().all(|b| b.is_ascii_hexdigit()))
             .then_some(name)
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_package(&self) -> Arc<Package> {
         Arc::clone(&self.worlds[self.active_world].package)
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_objects(&self) -> Result<Cow<'_, [u8]>> {
         self.active_world_resource(SAVE_OBJECTS_KEY, "saved script object graph")?
             .context("missing saved script object graph")
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_native_payloads(&self) -> Result<Option<Cow<'_, [u8]>>> {
         self.active_world_resource(
             save_native::NATIVE_PAYLOAD_KEY,
@@ -134,6 +165,7 @@ impl IndexedSaveSlot {
         )
     }
 
+    #[cfg(any(native_stubs, test))]
     fn active_world_resource(&self, key: Tgi, label: &str) -> Result<Option<Cow<'_, [u8]>>> {
         let world = self.active_world();
         let mut matches = world.entries().iter().filter(|entry| entry.tgi == key);
@@ -208,6 +240,7 @@ impl IndexedSaveSlot {
         .then_some(descriptor.tgi)
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn entry_count(&self) -> usize {
         self.worlds
             .iter()
@@ -217,10 +250,12 @@ impl IndexedSaveSlot {
             .sum()
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn world_count(&self) -> usize {
         self.worlds.len()
     }
 
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn package_count(&self) -> usize {
         self.worlds.len() + self.companions.len()
     }
@@ -264,8 +299,9 @@ fn select_world(worlds: &[SaveWorld], marker: Option<&str>) -> Result<usize> {
     let normalized = marker.to_lowercase();
     let mut matching_worlds = worlds.iter().enumerate().filter(|(_, world)| {
         world
-            .stem
-            .to_str()
+            .path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
             .is_some_and(|stem| stem.to_lowercase() == normalized)
     });
     let (index, _) = matching_worlds
@@ -297,6 +333,62 @@ mod tests {
             )?;
         }
         fs::write(path, writer.finish()?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selects_active_household_lot_from_the_marked_world() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot_path = dir.path().join("Fixture.sims3");
+        fs::create_dir(&slot_path)?;
+        fs::write(slot_path.join(WORLD_MARKER), b"Home_0x00000001\0\n")?;
+
+        let meta = Tgi {
+            type_id: save_metadata::RESOURCE_TYPE,
+            group: 0,
+            instance: 1,
+        };
+        let mut payload = 3_u32.to_le_bytes().to_vec();
+        payload.extend([0; 12]);
+        payload.extend(20_u64.to_le_bytes());
+        payload.extend(40_u64.to_le_bytes());
+        payload.extend([0; 16]);
+        let mut writer = PackageWriter::new();
+        writer.add(meta, &payload, false)?;
+        fs::write(slot_path.join(SAVE_METADATA_FILE), writer.finish()?)?;
+
+        let lot = Tgi {
+            type_id: types::LDES,
+            group: 7,
+            instance: 40,
+        };
+        let home = slot_path.join("Home_0x00000001.NHD");
+        let travel = slot_path.join("Travel_0x00000002.nhd");
+        let mut writer = PackageWriter::new();
+        writer.add(lot, b"lot", false)?;
+        fs::write(&travel, writer.finish()?)?;
+        let mut writer = PackageWriter::new();
+        writer.add(lot, b"lot", false)?;
+        writer.add(
+            lot::companion_key(lot, types::LOT_LOCATION),
+            b"location",
+            false,
+        )?;
+        writer.add(
+            Tgi {
+                instance: 41,
+                ..lot
+            },
+            b"another lot",
+            false,
+        )?;
+        fs::write(&home, writer.finish()?)?;
+
+        let selected = SavedLotSelection::open(&slot_path)?;
+        assert_eq!(selected.world, home);
+        assert_eq!(selected.key, lot);
+        fs::write(slot_path.join(WORLD_MARKER), b"Travel_0x00000002")?;
+        assert!(SavedLotSelection::open(&slot_path).is_err());
         Ok(())
     }
 
@@ -531,7 +623,7 @@ mod tests {
             .into_iter()
             .map(|stem| {
                 Ok(SaveWorld {
-                    stem: stem.into(),
+                    path: dir.path().join(format!("{stem}.nhd")),
                     package: Arc::new(Package::open(&world_path)?),
                 })
             })

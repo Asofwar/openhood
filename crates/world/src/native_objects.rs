@@ -9,6 +9,8 @@ use bevy_ecs::{
 };
 use oh_dbpf::Tgi;
 
+pub mod appearance;
+
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
 
@@ -268,6 +270,19 @@ impl NativeWorldPose {
         }
     }
 
+    /// Maps a local affine frame into world space using this placement's full basis.
+    pub fn transform_affine(&self, local: [[f32; 4]; 3]) -> [[f32; 4]; 3] {
+        let world = std::array::from_fn(|axis| {
+            [
+                self.x_axis[axis],
+                self.up[axis],
+                self.z_axis[axis],
+                self.position[axis],
+            ]
+        });
+        compose(&world, &local)
+    }
+
     /// Maps a point from the object's local coordinates to world coordinates.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|axis| {
@@ -291,6 +306,7 @@ pub struct NativeObjects {
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<NativeWorldPose>>,
     dynamic: BTreeMap<u32, DynamicObject>,
+    material_messages: std::collections::VecDeque<appearance::BlendMessage>,
 }
 
 impl NativeObjects {
@@ -301,7 +317,7 @@ impl NativeObjects {
 
     /// Materializes saved placements and resolves world poses using verified static slot matrices.
     ///
-    /// Slot transforms are row-major 3×4 affine matrices indexed by parent GUID and slot hash.
+    /// Slot transforms are row-major 3Р вЂњРІР‚вЂќ4 affine matrices indexed by parent GUID and slot hash.
     pub fn from_saved_with_slots(
         objects: impl IntoIterator<Item = NativeObjectState>,
         slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
@@ -339,6 +355,7 @@ impl NativeObjects {
             by_handle,
             world_poses,
             dynamic: BTreeMap::new(),
+            material_messages: Default::default(),
         })
     }
 
@@ -369,6 +386,39 @@ impl NativeObjects {
         self.by_guid.insert(guid, handle);
         self.dynamic.insert(handle, DynamicObject { entity, pose });
         Ok(handle)
+    }
+
+    /// Registers a dynamic object in its selected manager and sets its world-space transform.
+    pub fn place_dynamic(
+        &mut self,
+        handle: u32,
+        group: u64,
+        transform: Option<NativeTransform>,
+    ) -> bool {
+        let Some(object) = self.dynamic.get_mut(&handle) else {
+            return false;
+        };
+        let pose = if let Some(transform) = transform {
+            let matrix = affine(transform);
+            if transform.parent.is_some() || !finite_matrix(&matrix) {
+                return false;
+            }
+            Some(NativeWorldPose::from_affine(matrix))
+        } else {
+            object.pose
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        state.group = group;
+        if transform.is_some() {
+            state.group_origin = [0.0; 3];
+            state.group_heading = 0.0;
+            state.destination_frame = Some(NativeGroupFrame::default());
+            state.transform = transform;
+        }
+        object.pose = pose;
+        true
     }
 
     /// Removes an object inserted dynamically. Saved and stale handles are rejected.
@@ -644,6 +694,58 @@ impl NativeObjects {
             .map(|identifier| identifier.0.as_slice())
     }
 
+    /// Records the lot-local coordinates and floor computed for a live, detached object.
+    pub fn set_dynamic_location(&mut self, handle: u32, local: [f32; 2], level: i32) -> bool {
+        let Some(dynamic) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(location) = state.location.as_mut() else {
+            return false;
+        };
+        [location.x, location.z] = local;
+        location.level = level;
+        true
+    }
+
+    /// Moves the detached Transform of an already materialized dynamic object in world space.
+    pub fn set_dynamic_position(&mut self, handle: u32, position: [f32; 3]) -> bool {
+        let Some(dynamic) = self.dynamic.get_mut(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(mut transform) = state.world_transform() else {
+            return false;
+        };
+        if !position.iter().copied().all(f32::is_finite) {
+            return false;
+        }
+        if transform.position != position {
+            if let Some(location) = &mut state.location {
+                location.flags &= !0x80;
+            }
+        }
+        // The native detached Transform suppresses translations within 1/65536 per axis.
+        if transform
+            .position
+            .into_iter()
+            .zip(position)
+            .any(|(old, new)| (new - old).abs() > 1. / 65536.)
+        {
+            transform.position = position;
+            dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+            state.group_origin = [0.; 3];
+            state.group_heading = 0.;
+            state.destination_frame = Some(NativeGroupFrame::default());
+            state.transform = Some(transform);
+        }
+        true
+    }
+
     /// Returns the resolved original world pose, if the placement chain is supported.
     pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
         let handle = self.handle_for_guid(guid)?;
@@ -913,6 +1015,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn scene_pump_delivers_city_hall_blend_and_publishes_dirty_weight() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let guid = 0x2a9e0050b9d0a980;
+        let default = 0x2ea8fb98;
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(
+            guid,
+            Appearance::from_saved(Some(default), Some((0, u32::MAX))),
+        );
+        for duration in [1., 0.] {
+            let change = world.update_appearance(
+                guid,
+                Command::Material {
+                    name: default,
+                    duration,
+                    transition: true,
+                },
+            );
+            assert!(!change.material);
+        }
+        assert_eq!(world.model_draw_state(guid).unwrap().blend_weight, None);
+        world.advance_material_blends(0.005);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().blend_weight,
+            Some(0.5)
+        );
+        world.advance_material_blends(0.005);
+        let draw = world.model_draw_state(guid).unwrap();
+        assert_eq!((draw.blend_weight, draw.revision), (Some(1.), 2));
+        world.advance_material_blends(1.);
+        assert_eq!(world.model_draw_state(guid).unwrap().revision, 2);
+        Ok(())
+    }
+
     fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
         NativeObjectState {
             guid,
@@ -974,6 +1111,46 @@ mod tests {
         assert!(native.remove_dynamic(handle));
         native.insert_dynamic(dynamic)?;
         assert_eq!(native.steering_debug_identifier(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_position_updates_world_pose_and_respects_translation_tolerance() -> Result<()> {
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let mut moved = object(51, None);
+        let start = [0., 3., 4.];
+        let rotation = [0., 1., 0., 0.];
+        moved.transform = Some(NativeTransform {
+            position: start,
+            rotation,
+            parent: None,
+        });
+        moved.location = Some(NativeLocation {
+            x: 0.,
+            z: 0.,
+            level: 0,
+            flags: 0x82,
+        });
+        let handle = scene.insert_dynamic(moved)?;
+        assert!(scene.set_dynamic_position(handle, start));
+        assert_eq!(scene.get(handle).unwrap().location.unwrap().flags, 0x82);
+        assert!(scene.set_dynamic_position(handle, [1. / 65536., 3., 4.]));
+        assert_eq!(scene.world_pose(51).unwrap().position, start);
+        assert_eq!(scene.get(handle).unwrap().location.unwrap().flags, 2);
+        let end = [5., 6., 7.];
+        assert!(scene.set_dynamic_position(handle, end));
+        let pose = scene.world_pose(51).unwrap();
+        assert_eq!(pose.position, end);
+        assert_eq!(pose.transform_point([0., 0., 1.]), [5., 6., 6.]);
+        assert_eq!(
+            scene.get(handle).unwrap().transform.unwrap().rotation,
+            rotation
+        );
+        assert!(!scene.set_dynamic_position(handle, [f32::NAN, 1., 2.]));
+        assert_eq!(scene.world_pose(51).unwrap().position, end);
+        assert!(!scene.set_dynamic_position(scene.handle_for_guid(50).unwrap(), end));
+        assert!(scene.remove_dynamic(handle));
+        assert!(!scene.set_dynamic_position(handle, end));
         Ok(())
     }
 
@@ -1081,6 +1258,39 @@ mod tests {
         assert_eq!(scene.len(), 1);
         assert_eq!(scene.world().entities().len(), 1);
         assert!(scene.iter().eq([&saved]));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_registration_keeps_selected_manager_and_world_pose_together() -> Result<()> {
+        let mut state = object(51, None);
+        state.transform = None;
+        state.destination_frame = None;
+        let guid = state.guid;
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let handle = scene.insert_dynamic(state)?;
+        let transform = NativeTransform {
+            position: [33.0, 12.0, 18.0],
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            parent: None,
+        };
+        assert!(scene.place_dynamic(handle, 5, Some(transform)));
+        assert_eq!(scene.get(handle).unwrap().group, 5);
+        assert_eq!(
+            scene.get(handle).unwrap().world_transform(),
+            Some(transform)
+        );
+        let pose = scene.world_pose(guid).unwrap();
+        assert_eq!(pose.transform_point([0.0, 0.0, 1.0]), [33.0, 12.0, 17.0]);
+
+        let invalid = NativeTransform {
+            position: [0.0, 0.0, f32::NAN],
+            ..transform
+        };
+        assert!(!scene.place_dynamic(handle, 6, Some(invalid)));
+        assert_eq!(scene.get(handle).unwrap().group, 5);
+        assert_eq!(scene.world_pose(guid), Some(pose));
+        assert!(!scene.place_dynamic(scene.handle_for_guid(50).unwrap(), 6, None));
         Ok(())
     }
 

@@ -129,6 +129,18 @@ pub(crate) unsafe fn start_object_sound(
     crate::saved_native_reader::start_object_sound(owner, &name, flags, entry)
 }
 
+/// Hash the supported ASCII subset of the game's lowercased UTF-16 names.
+/// Null has a separate native meaning (clear material or skip geometry).
+pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return Some(0);
+    };
+    units.into_iter().try_fold(0x811c9dc5u32, |h, unit| {
+        let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
+        Some(h.wrapping_mul(0x01000193) ^ u32::from(byte.to_ascii_lowercase()))
+    })
+}
+
 unsafe fn read_string<T: Default + Copy + PartialEq>(
     pointer: *const T,
     limit: usize,

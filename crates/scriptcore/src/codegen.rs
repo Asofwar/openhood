@@ -242,6 +242,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Animation", "Animation_CreateTimeController") => (
+                Void, &[Scalar("u64")], "crate::time_controller::create(_arg0)",
+            ),
+            ("ScriptCore.Animation", "Animation_SetBoneTimeRotation") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("f32")],
+                "crate::time_controller::set_bone_rotation(_arg0, _arg1, _arg2)",
+            ),
             ("ScriptCore.Objects", "Objects_SetVisibleForLOS") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::visible_for_los(_arg0, Some(_arg1 as u8 != 0))",
@@ -319,6 +326,10 @@ fn native_forwarder(
                 &[Scalar("u64")],
                 "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
             ),
+            ("ScriptCore.Objects", "Objects_SetPosition") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
+            ),
             ("ScriptCore.Objects", "Objects_GetLocation") => (
                 Void,
                 &[Scalar("u64"), Pointer, Pointer, Pointer],
@@ -375,6 +386,16 @@ fn native_forwarder(
                 Pointer,
                 &[Scalar("u64")],
                 "crate::slots::slot_names(_arg0, crate::slots::SlotCategory::Containment)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetPositionOfSlotImpl") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u8")],
+                "NativeAggregate12(crate::native::write_vector3(crate::slots::slot_position(_arg0, _arg1, _arg2, _arg3)))",
+            ),
+            ("ScriptCore.Slots", "Slots_GetMatrixOfSlotImpl") => (
+                AbiKind::Aggregate(64),
+                &[Scalar("u64"), Scalar("u32")],
+                "NativeAggregate64(crate::slots::slot_matrix(_arg0, _arg1))",
             ),
             ("ScriptCore.RouteManager", "RouteManager_AddStairPortals") => (
                 Scalar("i8"), &[Scalar("u64")],
@@ -612,7 +633,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
-                "crate::saved_native_reader::add_detached_object(_arg0, _arg1, crate::native::read_vector3(_arg2.0), _arg3, crate::native::read_vector3(_arg4.0), _arg5)",
+                "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
             ),
             ("ScriptCore.World", "World_GetManagerIdForObject") => (
                 Scalar("u64"), &[Scalar("u64")],
@@ -622,13 +643,25 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::set_dynamic_hidden(_arg0, _arg1);",
             ),
+            ("ScriptCore.World", "World_ObjectSetMaterial") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(|name| oh_world::native_objects::appearance::Command::Material{name, duration:_arg2, transition:_arg3!=0}), \"World_ObjectSetMaterial\");",
+            ),
+            ("ScriptCore.World", "World_ObjectSetGeometryVisibilityState") => (
+                Void, &[Scalar("u64"), AbiKind::WideString],
+                "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(oh_world::native_objects::appearance::Command::Geometry), \"World_ObjectSetGeometryVisibilityState\");",
+            ),
+            ("ScriptCore.World", "World_ObjectSetOpacity") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::Opacity{target:_arg1,duration:_arg2}), \"World_ObjectSetOpacity\");",
+            ),
             ("ScriptCore.World", "World_ObjectGetHiddenFlags") => (
                 Scalar("u32"), &[Scalar("u64")],
                 "crate::saved_native_reader::dynamic_hidden(_arg0)",
             ),
             ("ScriptCore.World", "World_ObjectSetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
-                "crate::saved_native_reader::set_detached_position(_arg0, crate::native::read_vector3(_arg1.0));",
+                "crate::saved_native_reader::world_object_set_position(_arg0, crate::native::read_vector3(_arg1.0), _arg2);",
             ),
             ("ScriptCore.World", "World_SetRoomMarkerSeed") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
@@ -892,12 +925,24 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 .zip(&import.row.arguments)
                 .enumerate()
                 .map(|(index, (kind, argument))| {
-                    if import.row.class == "ScriptCore.Queries"
-                        && import.row.entry_point == "Query_GetObjectsInRange"
-                        && index == 1
-                        && *kind == AbiKind::Aggregate(12)
+                    if *kind == AbiKind::Aggregate(12)
+                        && matches!(
+                            (
+                                import.row.class.as_str(),
+                                import.row.entry_point.as_str(),
+                                index
+                            ),
+                            ("ScriptCore.Queries", "Query_GetObjectsInRange", 1)
+                                | ("ScriptCore.Objects", "Objects_SetPosition", 1)
+                                | ("ScriptCore.World", "World_ObjectSetPosition", 1)
+                                | (
+                                    "ScriptCore.World",
+                                    "World_AddObjectToObjectManagersImpl",
+                                    2 | 4
+                                )
+                        )
                     {
-                        return "crate::native::vector3_argument(_arg1.0)".to_owned();
+                        return format!("crate::native::vector3_argument(_arg{index}.0)");
                     }
                     kind.trace_expression(index, &argument.name)
                 })
@@ -1257,6 +1302,44 @@ mod tests {
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn binds_slot_queries_as_native_aggregates() {
+        for (entry_point, size, body, arguments) in [
+            (
+                "Slots_GetPositionOfSlotImpl",
+                12,
+                "crate::slots::slot_position(_arg0, _arg1, _arg2, _arg3)",
+                json!([
+                    { "name": "guid", "kind": "u64" },
+                    { "name": "slot", "kind": "u32" },
+                    { "name": "level_query", "kind": "u32" },
+                    { "name": "adjust", "kind": "u8" }
+                ]),
+            ),
+            (
+                "Slots_GetMatrixOfSlotImpl",
+                64,
+                "crate::slots::slot_matrix(_arg0, _arg1)",
+                json!([{ "name": "guid", "kind": "u64" }, { "name": "slot", "kind": "u32" }]),
+            ),
+        ] {
+            let mut declaration = import(
+                0x0600_07fa,
+                "Sims3Common.dll",
+                entry_point,
+                &format!("aggregate:{size}"),
+            );
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Slots");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(body));
+            assert!(generated
+                .rust_source
+                .contains(&format!("-> NativeAggregate{size}")));
+        }
     }
 
     #[test]

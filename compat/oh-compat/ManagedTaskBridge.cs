@@ -295,6 +295,26 @@ namespace OpenHood.Compat
             RequireSuccess(status, "sleep");
         }
 
+        /// <summary>Retains the script callback and yields while the headless host has no evaluated frame.</summary>
+        public static void WaitForHeadlessFrame(Delegate callback)
+        {
+            if (CurrentTask() == 0)
+                throw new InvalidOperationException("Frame evaluation requires a scheduled task.");
+            try
+            {
+                // The headless child has no frame evaluation service. An unrelated
+                // explicit wake can grant a permit but cannot complete this wait.
+                while (Native.Park() == 1) { }
+                if (CurrentTask() == 0)
+                    throw new TaskCancelled();
+                throw new InvalidOperationException("Unable to suspend the frame evaluation task.");
+            }
+            finally
+            {
+                GC.KeepAlive(callback);
+            }
+        }
+
         /// <summary>Queues a suspended worker at the current tick.</summary>
         public static bool Wake(ulong id)
         {
@@ -539,6 +559,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_sleep", ExactSpelling = true)]
             internal static extern sbyte Sleep(uint ticks);
+
+            [DllImport(Module, EntryPoint = "oh_task_park", ExactSpelling = true)]
+            internal static extern sbyte Park();
 
             [DllImport(Module, EntryPoint = "oh_task_wake", ExactSpelling = true)]
             internal static extern sbyte Wake(ulong id, sbyte assertIfNotSleeping);

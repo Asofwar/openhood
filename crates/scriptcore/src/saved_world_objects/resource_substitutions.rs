@@ -1,0 +1,442 @@
+//! Signature checks for the normal version-20 OBJN catalog refresh path.
+//!
+//! The Steam 1.67 loader compares group signatures with mounted SignatureMap
+//! resources before trying the two catalog keys (RVA 0x539ECC).
+
+use std::collections::HashMap;
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{objd, types};
+use oh_vfs::Vfs;
+
+use super::SavedWorldObject;
+
+const SIGNATURE_MAP: u32 = 0x94c5_d14a;
+
+type Signatures = HashMap<u64, u32>;
+
+#[derive(Debug)]
+pub(super) struct GroupSignatures {
+    object_keys: Signatures,
+    visuals: Signatures,
+}
+
+impl GroupSignatures {
+    pub(super) fn read(mut bytes: &[u8]) -> Result<Self> {
+        let version = take::<4>(&mut bytes)?;
+        ensure!(
+            u32::from_le_bytes(version) == 20,
+            "unsupported OBJN signature header"
+        );
+        let (kind, object_keys) = read_table(&mut bytes)?;
+        ensure!(kind == types::OBJK, "missing OBJN object signature table");
+        let (kind, visuals) = read_table(&mut bytes)?;
+        ensure!(kind == types::VPXY, "missing OBJN visual signature table");
+        Ok(Self {
+            object_keys,
+            visuals,
+        })
+    }
+
+    pub(super) fn signatures(&self, catalog: Option<Tgi>, visual: Option<Tgi>) -> SavedSignatures {
+        let Some((object, visual)) = dependency_instances(catalog, visual) else {
+            return SavedSignatures::default();
+        };
+        SavedSignatures {
+            object: self.object_keys.get(&object).copied(),
+            visual: self.visuals.get(&visual).copied(),
+        }
+    }
+}
+
+/// Authored signature stamps for the dependency lookups used by this OBJN row.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SavedSignatures {
+    object: Option<u32>,
+    visual: Option<u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SubstitutionRequest {
+    guid: u64,
+    catalog: Option<Tgi>,
+    alternate: Tgi,
+    visual: Option<Tgi>,
+    signatures: SavedSignatures,
+}
+
+impl SubstitutionRequest {
+    pub(super) fn from_object(object: &SavedWorldObject) -> Option<Self> {
+        Some(Self {
+            guid: object.guid,
+            catalog: object.catalog,
+            alternate: object.preset?,
+            visual: object.visual,
+            signatures: object.signatures,
+        })
+    }
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
+    let (value, remaining) = bytes
+        .split_first_chunk()
+        .context("truncated object signature map")?;
+    *bytes = remaining;
+    Ok(*value)
+}
+
+fn read_table(bytes: &mut &[u8]) -> Result<(u32, Signatures)> {
+    ensure!(
+        u32::from_le_bytes(take(bytes)?) == 1,
+        "unsupported signature map version"
+    );
+    let kind = u32::from_le_bytes(take(bytes)?);
+    let count = u32::from_le_bytes(take(bytes)?) as usize;
+    ensure!(count <= bytes.len() / 12, "truncated object signature map");
+    let mut signatures = HashMap::new();
+    for _ in 0..count {
+        let key = u64::from_le_bytes(take(bytes)?);
+        let signature = u32::from_le_bytes(take(bytes)?);
+        signatures.entry(key).or_insert(signature);
+    }
+    Ok((kind, signatures))
+}
+
+#[derive(Default)]
+pub(crate) struct InstalledSignatures {
+    object_keys: HashMap<u64, Option<u32>>,
+    visuals: HashMap<u64, Option<u32>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VisualBinding {
+    /// The saved keys passed the required signatures.
+    Stored,
+    /// The native reader enters its refresh path with the primary key.
+    RefreshPrimary,
+    /// Mounted signature copies disagree on a value required by the row.
+    Unresolved,
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn player_signatures() -> Result<&'static InstalledSignatures> {
+    use std::sync::{Mutex, OnceLock};
+
+    static MAPS: OnceLock<InstalledSignatures> = OnceLock::new();
+    static LOAD: Mutex<()> = Mutex::new(());
+    if let Some(signatures) = MAPS.get() {
+        return Ok(signatures);
+    }
+    let _load = LOAD
+        .lock()
+        .map_err(|_| anyhow::anyhow!("signature map load lock was poisoned"))?;
+    if let Some(signatures) = MAPS.get() {
+        return Ok(signatures);
+    }
+    let signatures = InstalledSignatures::read(crate::resources::player_vfs()?)?;
+    Ok(MAPS.get_or_init(|| signatures))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObjnSubstitutions {
+    pub(crate) matching_signatures: usize,
+    pub(crate) refreshed_catalogs: usize,
+    pub(crate) substitutions: Vec<(u64, Tgi)>,
+    pub(crate) unresolved: usize,
+}
+
+pub(crate) fn audit(
+    requests: &[SubstitutionRequest],
+    world: &Package,
+    vfs: &Vfs,
+    signatures: &InstalledSignatures,
+) -> Result<ObjnSubstitutions> {
+    if requests.is_empty() {
+        return Ok(ObjnSubstitutions::default());
+    }
+    let catalogs: HashMap<_, _> = world
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::OBJD)
+        .map(|entry| (entry.tgi, entry))
+        .collect();
+    let mut catalog_status = HashMap::new();
+    let mut catalog_exists = |key: Tgi| match catalog_status.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            // Resource lookup retries a catalog key in the paired group.
+            let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
+                group: key.group ^ 0x0800_0000,
+                ..key
+            });
+            for key in std::iter::once(key).chain(paired) {
+                let data = if let Some(entry) = catalogs.get(&key) {
+                    world.read(entry)?
+                } else if let Some(resource) = vfs.get(&key) {
+                    vfs.read(&resource)?
+                } else {
+                    continue;
+                };
+                objd::model_link(&data).with_context(|| format!("read catalog resource {key}"))?;
+                return Ok(*entry.insert(true));
+            }
+            Ok(*entry.insert(false))
+        }
+    };
+    let mut report = ObjnSubstitutions::default();
+    for request in requests {
+        match signatures.resolve(request, &mut catalog_exists)? {
+            Resolution::Direct => report.matching_signatures += 1,
+            Resolution::PrimaryRefresh => report.refreshed_catalogs += 1,
+            Resolution::Alternate => report.substitutions.push((request.guid, request.alternate)),
+            Resolution::Unresolved => report.unresolved += 1,
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    Direct,
+    PrimaryRefresh,
+    Alternate,
+    Unresolved,
+}
+
+impl InstalledSignatures {
+    /// Reads the catalog and visual signature maps from the mounted packages.
+    pub(crate) fn read(vfs: &Vfs) -> Result<Self> {
+        let mut installed = Self::default();
+        for resource in vfs.iter_type(SIGNATURE_MAP) {
+            let data = vfs.read(&resource)?;
+            let mut bytes = data.as_ref();
+            let (kind, signatures) = read_table(&mut bytes)?;
+            ensure!(bytes.is_empty(), "trailing installed signature data");
+            let target = match kind {
+                types::OBJK => &mut installed.object_keys,
+                types::VPXY => &mut installed.visuals,
+                _ => continue,
+            };
+            for (instance, signature) in signatures {
+                target
+                    .entry(instance)
+                    .and_modify(|prior| {
+                        if *prior != Some(signature) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(Some(signature));
+            }
+        }
+        ensure!(
+            !installed.object_keys.is_empty() && !installed.visuals.is_empty(),
+            "installed object signatures are unavailable"
+        );
+        Ok(installed)
+    }
+
+    fn resolve(
+        &self,
+        request: &SubstitutionRequest,
+        mut catalog_exists: impl FnMut(Tgi) -> Result<bool>,
+    ) -> Result<Resolution> {
+        let Some(catalog) = request.catalog.filter(|key| key.type_id == types::OBJD) else {
+            return Ok(Resolution::Unresolved);
+        };
+        if request.alternate.type_id != types::OBJD
+            || request.visual.is_some_and(|key| key.type_id != types::VPXY)
+        {
+            return Ok(Resolution::Unresolved);
+        }
+        match self.visual_binding(request.catalog, request.visual, request.signatures) {
+            VisualBinding::Stored => return Ok(Resolution::Direct),
+            VisualBinding::Unresolved => return Ok(Resolution::Unresolved),
+            VisualBinding::RefreshPrimary => {}
+        }
+        if catalog_exists(catalog)? {
+            return Ok(Resolution::PrimaryRefresh);
+        }
+        if catalog_exists(request.alternate)? {
+            return Ok(Resolution::Alternate);
+        }
+        Ok(Resolution::Unresolved)
+    }
+
+    /// Determines whether the OBJN reader admits the saved visual or refreshes its primary key.
+    pub(crate) fn visual_binding(
+        &self,
+        catalog: Option<Tgi>,
+        visual: Option<Tgi>,
+        authored: SavedSignatures,
+    ) -> VisualBinding {
+        let Some((object, visual)) = dependency_instances(catalog, visual) else {
+            return VisualBinding::RefreshPrimary;
+        };
+        match (
+            signature_matches(&self.object_keys, object, authored.object),
+            signature_matches(&self.visuals, visual, authored.visual),
+        ) {
+            (Some(true), Some(true)) => VisualBinding::Stored,
+            (Some(false), _) | (_, Some(false)) => VisualBinding::RefreshPrimary,
+            _ => VisualBinding::Unresolved,
+        }
+    }
+}
+
+/// Instances routed to the OBJK and VPXY signature maps by the version-20 reader.
+fn dependency_instances(catalog: Option<Tgi>, visual: Option<Tgi>) -> Option<(u64, u64)> {
+    let key = catalog?;
+    match key.type_id {
+        types::OBJD | types::OBJK => Some((key.instance, visual.map_or(0, |key| key.instance))),
+        types::MODL | 0x03b4_c61d | 0xd304_4521 => Some((0, key.instance)),
+        types::RIG | 0x00b5_52ea | 0x2da1_8f83 => Some((0, 0)),
+        _ => None,
+    }
+}
+
+fn signature_matches(
+    signatures: &HashMap<u64, Option<u32>>,
+    instance: u64,
+    authored: Option<u32>,
+) -> Option<bool> {
+    if instance == 0 {
+        return Some(true);
+    }
+    let Some(authored) = authored else {
+        return Some(false);
+    };
+    match signatures.get(&instance) {
+        None => Some(false),
+        Some(actual) => actual.map(|actual| actual.wrapping_add(1) == authored),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use oh_formats::save_objects;
+
+    use super::*;
+    use crate::{save_slot::IndexedSaveSlot, saved_world_objects};
+
+    #[test]
+    fn alternate_catalog_is_used_only_after_both_native_checks_fail() -> Result<()> {
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 3,
+        };
+        let alternate = Tgi {
+            instance: 4,
+            ..catalog
+        };
+        let visual = Tgi {
+            type_id: types::VPXY,
+            instance: 5,
+            ..catalog
+        };
+        let signs = InstalledSignatures {
+            object_keys: HashMap::from([(3, Some(7))]),
+            visuals: HashMap::from([(5, Some(9))]),
+        };
+        let mut request = SubstitutionRequest {
+            guid: 1,
+            catalog: Some(catalog),
+            alternate,
+            visual: Some(visual),
+            signatures: SavedSignatures {
+                object: Some(8),
+                visual: Some(10),
+            },
+        };
+        assert_eq!(
+            signs.resolve(&request, |_| panic!("direct key resolved"))?,
+            Resolution::Direct
+        );
+        request.signatures.visual = Some(11);
+        assert_eq!(
+            signs.resolve(&request, |key| Ok(key == catalog))?,
+            Resolution::PrimaryRefresh
+        );
+        assert_eq!(
+            signs.resolve(&request, |key| Ok(key == alternate))?,
+            Resolution::Alternate
+        );
+        assert_eq!(
+            signs.resolve(&request, |_| Ok(false))?,
+            Resolution::Unresolved
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_short_signature_rows() {
+        let bytes = [1u32, types::OBJK, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(read_table(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save, installed packages, and user content"]
+    fn installed_objn_substitution_inputs() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let user = std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?;
+        let install = oh_vfs::GameInstall::discover(Path::new(&game))?;
+        assert_eq!((saved.groups.len(), saved.objects.len()), (96, 14_247));
+        assert_eq!(saved.substitution_requests.len(), 606);
+        let city_hall = saved
+            .objects
+            .iter()
+            .find(|object| object.guid == 0x2a9e_0050_b9d0_a980)
+            .context("missing saved city hall")?;
+        assert!(city_hall.preset.is_none());
+        let check = |installation: &oh_vfs::GameInstall| {
+            let vfs = Vfs::new(installation.sources().to_vec())?;
+            let signatures = InstalledSignatures::read(&vfs)?;
+            assert_eq!(
+                signatures.visual_binding(
+                    city_hall.catalog,
+                    city_hall.visual,
+                    city_hall.signatures
+                ),
+                VisualBinding::RefreshPrimary
+            );
+            audit(
+                &saved.substitution_requests,
+                slot.active_world(),
+                &vfs,
+                &signatures,
+            )
+        };
+        let base = check(&install)?;
+        let player = check(&install.with_user_content(Path::new(&user))?)?;
+        assert_eq!(
+            (
+                base.matching_signatures,
+                base.refreshed_catalogs,
+                base.unresolved
+            ),
+            (314, 24, 0)
+        );
+        assert_eq!(base.substitutions.len(), 268);
+        assert_eq!(
+            (
+                player.matching_signatures,
+                player.refreshed_catalogs,
+                player.unresolved
+            ),
+            (314, 292, 0)
+        );
+        assert!(player.substitutions.is_empty());
+        Ok(())
+    }
+}

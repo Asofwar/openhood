@@ -325,6 +325,12 @@ pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
+/// Releases the running permit until explicitly woken or cancelled.
+#[no_mangle]
+pub extern "system" fn oh_task_park() -> i8 {
+    suspend(RunningTask::wait)
+}
+
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;
