@@ -33,7 +33,26 @@ pub struct ParticlePacketV1 {
 
 pub type ParticleVisitorV1 = extern "C" fn(*mut c_void, *const ParticlePacketV1);
 /// Returns the count visited, -1 when unavailable, or -2 after visiting all
-/// resolved instances if another active instance lacks its world transform.
+/// resolved instances if another active effect lacks its runtime or world transform.
 pub type VisitParticleFrameV1 = extern "C" fn(Option<ParticleVisitorV1>, *mut c_void) -> isize;
 
 pub const SYMBOL_V1: &[u8] = b"openhood_visit_particle_frame_v1\0";
+
+/// V1 draw inputs followed by world-space velocity and authored orientation controls.
+#[repr(C)]
+pub struct ParticlePacketV2 {
+    pub base: ParticlePacketV1,
+    pub velocity: [f32; 3],
+    pub velocity_stretch: f32,
+    pub align_mode: u8,
+    pub emitter_axes: [[f32; 3]; 2],
+}
+
+pub type ParticleVisitorV2 = extern "C" fn(*mut c_void, *const ParticlePacketV2);
+pub type VisitParticleFrameV2 = extern "C" fn(Option<ParticleVisitorV2>, *mut c_void) -> isize;
+pub const SYMBOL_V2: &[u8] = b"openhood_visit_particle_frame_v2\0";
+
+/// Publishes world-space eye XYZ and forward XYZ for the next live Swarm step.
+/// Returns one if the active reader accepted a finite, nonzero direction.
+pub type SetParticleViewV1 = extern "C" fn(f32, f32, f32, f32, f32, f32) -> i32;
+pub const SET_VIEW_SYMBOL_V1: &[u8] = b"openhood_set_swarm_view_v1\0";

@@ -1266,7 +1266,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     }
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
-    reader.particle_scene.remove(guid);
+    reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.dynamic.remove(&guid);
@@ -1675,7 +1675,9 @@ pub(crate) fn process_sound_completions() {
             let now = std::time::Instant::now();
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
-            reader.particle_scene.advance(seconds, &reader.world);
+            reader
+                .particle_scene
+                .advance(seconds, &reader.world, &mut reader.sounds);
             reader.scene_clock = now;
         }
     }
