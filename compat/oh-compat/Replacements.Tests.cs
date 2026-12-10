@@ -266,6 +266,17 @@ public static class ReplacementsTests
         MarkedMethods.Set(Encoding.UTF8.GetBytes(line + listed[0]));
         check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
         Check(check.StartsWith("mismatch", StringComparison.Ordinal), "the index is used: " + check);
+
+        // A stale index, as after rewriting renumbers methods, must not change the registry.
+        var shifted = new List<string>();
+        foreach (var token in tokens)
+            shifted.Add((token + 1).ToString("x8", CultureInfo.InvariantCulture));
+        MarkedMethods.Set(Encoding.UTF8.GetBytes(line + string.Join(",", shifted.ToArray())));
+        check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
+        Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "stale index falls back: " + check);
+        MarkedMethods.Set(Encoding.UTF8.GetBytes(line + "06ffffff"));
+        check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
+        Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "unresolvable token falls back: " + check);
         MarkedMethods.Set(new byte[0]);
     }
 

@@ -40,11 +40,9 @@ namespace OpenHood.Compat.Replacements
                 if (!assembly.IsDefined(tunable, true))
                     continue;
                 int[] tokens;
-                if (MarkedMethods.TryGet(MarkerType, assembly.GetName().Name, out tokens))
-                {
-                    AddIndexed(assembly, tokens, marker, signature, registry);
+                if (MarkedMethods.TryGet(MarkerType, assembly.GetName().Name, out tokens)
+                    && AddIndexed(assembly, tokens, marker, signature, registry))
                     continue;
-                }
                 Type[] types;
                 try
                 {
@@ -67,15 +65,32 @@ namespace OpenHood.Compat.Replacements
 
         // Metadata lists methods in TypeDef order with each type's methods contiguous, which is
         // the order of GetTypes followed by GetMethods, so "last name wins" is preserved.
-        private static void AddIndexed(Assembly assembly, int[] tokens, Type marker, Type signature, IDictionary registry)
+        // Every listed token must resolve to a method carrying the marker; otherwise the index
+        // does not describe the loaded image and the caller falls back to enumeration.
+        private static bool AddIndexed(Assembly assembly, int[] tokens, Type marker, Type signature, IDictionary registry)
         {
             var module = assembly.ManifestModule;
-            foreach (int token in tokens)
+            var methods = new MethodBase[tokens.Length];
+            for (int index = 0; index < tokens.Length; index++)
             {
-                var method = module.ResolveMethod(token) as MethodInfo;
-                if (method != null && method.IsStatic && method.IsDefined(marker, true))
-                    Add(registry, signature, method);
+                try
+                {
+                    methods[index] = module.ResolveMethod(tokens[index]);
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+                if (methods[index] == null || !methods[index].IsDefined(marker, true))
+                    return false;
             }
+            foreach (var method in methods)
+            {
+                var candidate = method as MethodInfo;
+                if (candidate != null && candidate.IsStatic)
+                    Add(registry, signature, candidate);
+            }
+            return true;
         }
 
         private static void Add(IDictionary registry, Type signature, MethodInfo method)

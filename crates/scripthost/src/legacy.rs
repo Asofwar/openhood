@@ -43,6 +43,29 @@ pub struct ReplacementStatus {
     pub recorded: u64,
 }
 
+/// Assemblies to rewrite for method replacements and attributes to index.
+#[derive(Default)]
+struct ReplacementPlan {
+    assemblies: BTreeSet<String>,
+    markers: Vec<(String, String)>,
+}
+
+impl ReplacementPlan {
+    /// Appends `attribute, assembly, tokens` lines for the image that will be loaded.
+    fn index_marked_methods(&self, assembly: &str, image: &[u8], index: &mut String) -> Result<()> {
+        for (namespace, name) in &self.markers {
+            let tokens = clr::methods_with_attribute(image, namespace, name)
+                .with_context(|| format!("list marked methods in {assembly}"))?;
+            let tokens: Vec<String> = tokens.iter().map(|token| format!("{token:08x}")).collect();
+            index.push_str(&format!(
+                "{namespace}.{name}\t{assembly}\t{}\n",
+                tokens.join(",")
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Image {
     bytes: Vec<u8>,
     metadata: clr::Assembly,
@@ -209,7 +232,7 @@ impl ScriptHost {
             );
         }
         let plan = match self.method_replacements.clone() {
-            Some(configuration) => Some(self.plan_method_replacements(configuration, &images)?),
+            Some(configuration) => Some(self.plan_method_replacements(configuration)?),
             None => None,
         };
         let replace_methods = plan.is_some();
@@ -260,14 +283,9 @@ impl ScriptHost {
         })
     }
 
-    /// Configures oh-compat and returns the assemblies that declare configured targets.
-    /// Also lists, from each image's metadata, the methods that carry the attributes the
-    /// configured replacements ask for, so they need not enumerate types at run time.
-    fn plan_method_replacements(
-        &mut self,
-        configuration: String,
-        images: &BTreeMap<String, Image>,
-    ) -> Result<BTreeSet<String>> {
+    /// Configures oh-compat and returns the assemblies that declare configured targets and
+    /// the attributes whose marked methods the configured replacements want indexed.
+    fn plan_method_replacements(&mut self, configuration: String) -> Result<ReplacementPlan> {
         ensure!(
             self.invoke_static(
                 REPLACEMENTS,
@@ -277,38 +295,22 @@ impl ScriptHost {
             "oh-compat rejected the method replacement configuration"
         );
         let plan = self.managed_text(REPLACEMENTS, "Plan", &[])?;
-        let mut assemblies = BTreeSet::new();
-        let mut index = String::new();
+        let mut result = ReplacementPlan::default();
         for line in plan.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["assembly", name] => {
-                    assemblies.insert((*name).to_owned());
+                    result.assemblies.insert((*name).to_owned());
                 }
                 ["marker", namespace, name] => {
-                    for (assembly, image) in images {
-                        let tokens = clr::methods_with_attribute(&image.bytes, namespace, name)
-                            .with_context(|| format!("list marked methods in {assembly}"))?;
-                        let tokens: Vec<String> =
-                            tokens.iter().map(|token| format!("{token:08x}")).collect();
-                        index.push_str(&format!(
-                            "{namespace}.{name}\t{assembly}\t{}\n",
-                            tokens.join(",")
-                        ));
-                    }
+                    result
+                        .markers
+                        .push(((*namespace).to_owned(), (*name).to_owned()));
                 }
                 _ => anyhow::bail!("malformed method replacement plan line"),
             }
         }
-        ensure!(
-            self.invoke_static(
-                MARKED_METHODS,
-                "Set",
-                &[ManagedValue::Bytes(index.into_bytes())]
-            )? == ManagedValue::Bool(true),
-            "oh-compat rejected the marked method index"
-        );
-        Ok(assemblies)
+        Ok(result)
     }
 
     fn load_legacy_applications(
@@ -316,7 +318,7 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
-        replacements: Option<&BTreeSet<String>>,
+        replacements: Option<&ReplacementPlan>,
         replacement_rewrite: &mut Duration,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
@@ -342,6 +344,7 @@ impl ScriptHost {
         }
 
         let mut compatibility_count = 0;
+        let mut marked_index = String::new();
         for name in order {
             let image = images
                 .remove(name)
@@ -352,10 +355,15 @@ impl ScriptHost {
             } else {
                 image.bytes
             };
-            if replacements.is_some_and(|assemblies| assemblies.contains(name)) {
+            if replacements.is_some_and(|plan| plan.assemblies.contains(name)) {
                 let started = Instant::now();
                 bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
                 *replacement_rewrite += started.elapsed();
+            }
+            if let Some(plan) = replacements {
+                // Rewriting adds methods and renumbers the MethodDef table, so the index
+                // must come from the bytes that are actually loaded.
+                plan.index_marked_methods(name, &bytes, &mut marked_index)?;
             }
             if rewrite_compatibility {
                 let rewritten = self.rewrite_image(REWRITER, bytes)?;
@@ -366,6 +374,16 @@ impl ScriptHost {
                 self.load_assembly_from_memory(&bytes)
                     .with_context(|| format!("load legacy {name}"))?;
             }
+        }
+        if replacements.is_some_and(|plan| !plan.markers.is_empty()) {
+            ensure!(
+                self.invoke_static(
+                    MARKED_METHODS,
+                    "Set",
+                    &[ManagedValue::Bytes(marked_index.into_bytes())]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected the marked method index"
+            );
         }
         let mut dependency_count = 0;
         for name in order {
