@@ -1,0 +1,367 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace OpenHood.Compat
+{
+    /// <summary>Runs managed actions on threads that cooperate with the native scheduler.</summary>
+    public static class ManagedTaskBridge
+    {
+        private const int DriveTimeoutMillis = 5000;
+        private static readonly object dispatchSync = new object();
+        private static readonly object traceSync = new object();
+        private static readonly StringBuilder trace = new StringBuilder();
+        private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
+        private static long nextManagedId = 1023;
+        private static string firstFailure;
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int LegacyRegistration(IntPtr proxy, ulong id);
+
+        /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
+        public static bool EnableLegacyRegistration()
+        {
+            IntPtr callback = Marshal.GetFunctionPointerForDelegate(legacyRegistration);
+            RequireSuccess(Native.SetLegacyRegistration(callback), "bind legacy registration");
+            return true;
+        }
+
+        /// <summary>Registers an action and starts a worker that waits for its first permit.</summary>
+        public static void Start(ulong id, Action action)
+        {
+            if (id == 0)
+                throw new ArgumentOutOfRangeException("id");
+            StartCore(id, action, null);
+        }
+
+        /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
+        public static ulong StartManaged(Action action)
+        {
+            return StartCore(0, action, null);
+        }
+
+        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId)
+        {
+            if (action == null)
+                throw new ArgumentNullException("action");
+
+            lock (dispatchSync)
+            {
+                int status;
+                if (id == 0)
+                {
+                    do
+                    {
+                        id = checked((ulong)++nextManagedId);
+                        status = Native.Register(id);
+                    } while (status == 0);
+                }
+                else
+                {
+                    status = Native.Register(id);
+                }
+                RequireSuccess(status, "register");
+                try
+                {
+                    if (assignId != null)
+                        assignId(id);
+                    var worker = new Thread(() => Run(id, action)) { IsBackground = true };
+                    worker.Start();
+                    return id;
+                }
+                catch
+                {
+                    Native.Abandon(id);
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
+        public static int AdvanceTo(long through)
+        {
+            if (through < 0)
+                throw new ArgumentOutOfRangeException("through");
+
+            var timer = Stopwatch.StartNew();
+            int count = 0;
+            while (true)
+            {
+                CheckFailures();
+                long remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    throw new TimeoutException("Managed schedule did not reach the requested tick.");
+
+                ulong id;
+                lock (dispatchSync)
+                    id = Native.Dispatch((ulong)through);
+                if (id == 0)
+                    return count;
+                if (id == ulong.MaxValue)
+                    throw new InvalidOperationException("Native scheduler rejected dispatch.");
+
+                remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
+                int idle = Native.WaitUntilIdle((uint)Math.Max(0, remaining));
+                if (idle == 0)
+                    throw new TimeoutException("Managed task did not release its permit.");
+                RequireSuccess(idle, "wait for worker");
+                count = checked(count + 1);
+            }
+        }
+
+        /// <summary>Returns the current scheduler tick.</summary>
+        public static long Now()
+        {
+            return checked((long)Native.Now());
+        }
+
+        /// <summary>Returns the calling worker's task ID, or zero outside a task.</summary>
+        public static ulong CurrentTask()
+        {
+            return Native.Current();
+        }
+
+        /// <summary>Suspends the calling worker until the scheduler reissues its permit.</summary>
+        public static void Sleep(uint ticks)
+        {
+            if (CurrentTask() == 0)
+                throw new InvalidOperationException("Sleep requires a running managed task.");
+            int status = Native.Sleep(ticks);
+            if (status == 0 && CurrentTask() == 0)
+                throw new TaskCancelled();
+            RequireSuccess(status, "sleep");
+        }
+
+        /// <summary>Queues a suspended worker at the current tick.</summary>
+        public static bool Wake(ulong id)
+        {
+            int status = Native.Wake(id, 0);
+            if (status == 0)
+                return false;
+            RequireSuccess(status, "wake");
+            return true;
+        }
+
+        /// <summary>Appends a single probe event with its scheduler tick and task.</summary>
+        public static void Record(string action)
+        {
+            if (action == null || action.Contains("\t") || action.Contains("\r") || action.Contains("\n"))
+                throw new ArgumentException("A probe event must fit in one TSV field.", "action");
+            ulong tick = Native.Now();
+            ulong id = CurrentTask();
+            lock (traceSync)
+                Append(tick.ToString(CultureInfo.InvariantCulture), id, action);
+        }
+
+        /// <summary>Returns the probe log as UTF-8 TSV rows of tick, task ID, and event.</summary>
+        public static byte[] Snapshot()
+        {
+            lock (traceSync)
+                return Encoding.UTF8.GetBytes(trace.ToString());
+        }
+
+        /// <summary>Queues three controlled actions that test ties, explicit wake, and stack retention.</summary>
+        public static bool StartSynthetic()
+        {
+            Start(1024, () =>
+            {
+                ulong identity = CurrentTask();
+                Record("start");
+                Sleep(4);
+                Record("wake");
+                Sleep(0);
+                if (identity != CurrentTask())
+                    throw new InvalidOperationException("Task identity changed during suspension.");
+                Record("finish");
+            });
+            Start(2, () =>
+            {
+                Record("start");
+                Sleep(2);
+                Record("wake");
+                if (!Wake(1024))
+                    throw new InvalidOperationException("Expected an earlier task to be suspended.");
+                Sleep(2);
+                Record("finish");
+            });
+            StartManaged(() =>
+            {
+                Record("start");
+                Sleep(2);
+                Record("finish");
+            });
+            return true;
+        }
+
+        private static int RegisterLegacy(IntPtr proxy, ulong id)
+        {
+            try
+            {
+                if (proxy == IntPtr.Zero)
+                    throw new ArgumentException("Expected an IUnknown task proxy.", "proxy");
+
+                // The caller owns the incoming IUnknown. The action retains its managed target.
+                object task = Marshal.GetObjectForIUnknown(proxy);
+                foreach (Type contract in task.GetType().GetInterfaces())
+                {
+                    if (contract.FullName != "Sims3.SimIFace.ITask")
+                        continue;
+
+                    MethodInfo simulate = contract.GetMethod("Simulate", Type.EmptyTypes);
+                    if (simulate == null || simulate.ReturnType != typeof(void))
+                        break;
+
+                    Action action = () => simulate.Invoke(task, null);
+                    if (id != 0)
+                    {
+                        Start(id, action);
+                        return 1;
+                    }
+
+                    PropertyInfo objectId = contract.GetProperty("ObjectId");
+                    if (objectId == null || !objectId.CanRead || !objectId.CanWrite)
+                        throw new InvalidOperationException("ITask.ObjectId cannot be assigned.");
+                    object previous = objectId.GetValue(task, null);
+                    try
+                    {
+                        StartCore(0, action, assigned =>
+                        {
+                            object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
+                            objectId.SetValue(task, guid, null);
+                        });
+                    }
+                    catch
+                    {
+                        objectId.SetValue(task, previous, null);
+                        throw;
+                    }
+                    return 1;
+                }
+                throw new InvalidOperationException("Task proxy did not expose ITask.Simulate().");
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+                return -1;
+            }
+        }
+
+        private static void Run(ulong id, Action action)
+        {
+            bool entered = false;
+            try
+            {
+                int status = Native.Enter(id);
+                if (status == 0)
+                    return;
+                RequireSuccess(status, "enter");
+                entered = true;
+                action();
+            }
+            catch (TaskCancelled)
+            {
+                // A cancelled waiter has no permit and cannot continue the action.
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+            }
+            finally
+            {
+                if (entered)
+                {
+                    try
+                    {
+                        int status = Native.Finish();
+                        if (status != 0)
+                            RequireSuccess(status, "finish");
+                    }
+                    catch (Exception error)
+                    {
+                        ReportFailure(id, error);
+                    }
+                }
+            }
+        }
+
+        private static void RequireSuccess(int status, string operation)
+        {
+            if (status != 1)
+                throw new InvalidOperationException("Native task operation failed: " + operation);
+        }
+
+        internal static void CheckFailures()
+        {
+            lock (traceSync)
+            {
+                if (firstFailure != null)
+                    throw new InvalidOperationException(firstFailure);
+            }
+        }
+
+        private static void ReportFailure(ulong id, Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            string kind = cause.GetType().FullName;
+            lock (traceSync)
+            {
+                if (firstFailure == null)
+                    firstFailure = "Managed task " + id.ToString(CultureInfo.InvariantCulture) + " failed: "
+                        + kind + ": " + cause.Message;
+                Append("-", id, "error:" + kind);
+            }
+        }
+
+        private static void Append(string tick, ulong id, string action)
+        {
+            trace.Append(tick).Append('\t').Append(id.ToString(CultureInfo.InvariantCulture))
+                .Append('\t').Append(action).Append('\n');
+        }
+
+        private sealed class TaskCancelled : Exception
+        {
+        }
+
+        private static class Native
+        {
+            private const string Module = "OpenHoodTaskBridge";
+
+            [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
+            internal static extern int Register(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_enter", ExactSpelling = true)]
+            internal static extern int Enter(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_dispatch", ExactSpelling = true)]
+            internal static extern ulong Dispatch(ulong through);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_idle", ExactSpelling = true)]
+            internal static extern int WaitUntilIdle(uint timeoutMillis);
+
+            [DllImport(Module, EntryPoint = "oh_task_now", ExactSpelling = true)]
+            internal static extern ulong Now();
+
+            [DllImport(Module, EntryPoint = "oh_task_abandon", ExactSpelling = true)]
+            internal static extern int Abandon(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_legacy_registration", ExactSpelling = true)]
+            internal static extern int SetLegacyRegistration(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_finish", ExactSpelling = true)]
+            internal static extern int Finish();
+
+            [DllImport(Module, EntryPoint = "oh_task_sleep", ExactSpelling = true)]
+            internal static extern sbyte Sleep(uint ticks);
+
+            [DllImport(Module, EntryPoint = "oh_task_wake", ExactSpelling = true)]
+            internal static extern sbyte Wake(ulong id, sbyte assertIfNotSleeping);
+
+            [DllImport(Module, EntryPoint = "oh_task_current", ExactSpelling = true)]
+            internal static extern ulong Current();
+        }
+    }
+}

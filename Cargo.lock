@@ -2525,6 +2525,7 @@ dependencies = [
 name = "oh-scriptcore"
 version = "0.0.1"
 dependencies = [
+ "oh-scripthost",
  "serde",
  "serde_json",
 ]

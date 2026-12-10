@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 
@@ -77,6 +78,13 @@ impl GameClock {
     /// Returns the current absolute game minute.
     pub fn minute(&self) -> u64 {
         self.minute
+    }
+
+    /// Returns game time elapsed since a whole calendar minute, including partial minutes.
+    pub fn elapsed_since_minute(&self, minute: u64) -> Option<Duration> {
+        let seconds = self.minute.checked_sub(minute)?.checked_mul(60)?;
+        let partial = Duration::from_nanos(self.units * 60_000_000_000 / TICKS_PER_SECOND);
+        Duration::from_secs(seconds).checked_add(partial)
     }
 
     /// Returns the current speed or pause state.

@@ -37,6 +37,8 @@ mod objects;
 mod stats;
 #[path = "s3inspect/strings.rs"]
 mod strings;
+#[path = "s3inspect/task_probe.rs"]
+mod task_probe;
 #[path = "s3inspect/trace_stats.rs"]
 mod trace_stats;
 
@@ -104,6 +106,19 @@ enum Command {
         library: PathBuf,
         #[arg(long)]
         aliases: PathBuf,
+    },
+    /// Verify managed task ordering, optionally running a task from the installed assemblies.
+    TaskProbe {
+        #[arg(long, requires_all = ["cecil", "aliases"])]
+        game_dir: Option<PathBuf>,
+        #[arg(long, requires = "game_dir")]
+        cecil: Option<PathBuf>,
+        #[arg(long)]
+        compat: PathBuf,
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(long, requires = "game_dir")]
+        aliases: Option<PathBuf>,
     },
     /// Report native imports and base-library references from managed assemblies.
     NativeApi {
@@ -276,6 +291,24 @@ fn main() -> Result<()> {
             library,
             aliases,
         } => native_stubs::probe(&game_dir, &cecil, &compat, &library, &aliases, &mut output),
+        Command::TaskProbe {
+            game_dir,
+            cecil,
+            compat,
+            library,
+            aliases,
+        } => task_probe::run(
+            &compat,
+            &library,
+            game_dir
+                .as_deref()
+                .map(|game_dir| task_probe::InstalledInputs {
+                    game_dir,
+                    cecil: cecil.as_deref().expect("required with --game-dir"),
+                    aliases: aliases.as_deref().expect("required with --game-dir"),
+                }),
+            &mut output,
+        ),
         Command::NativeApi {
             game_dir,
             format,

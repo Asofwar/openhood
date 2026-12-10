@@ -1,0 +1,341 @@
+//! Hands a single scheduler permit to cooperative worker threads.
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+use std::{error::Error, fmt};
+
+use crate::scheduler::{ScheduleError, Scheduler, TaskId};
+
+/// Failure to transition a scheduled worker.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskRuntimeError {
+    Scheduler(ScheduleError),
+    Poisoned,
+}
+
+impl fmt::Display for TaskRuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scheduler(error) => fmt::Display::fmt(error, formatter),
+            Self::Poisoned => formatter.write_str("task runtime state lock is poisoned"),
+        }
+    }
+}
+
+impl Error for TaskRuntimeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Scheduler(error) => Some(error),
+            Self::Poisoned => None,
+        }
+    }
+}
+
+impl From<ScheduleError> for TaskRuntimeError {
+    fn from(error: ScheduleError) -> Self {
+        Self::Scheduler(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, TaskRuntimeError>;
+
+/// A shared scheduler driven by one engine loop.
+#[derive(Clone)]
+pub struct TaskRuntime {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+struct State {
+    scheduler: Scheduler,
+    registrations: BTreeMap<TaskId, Registration>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Active,
+    Cancelled,
+}
+
+impl Shared {
+    fn lock(&self) -> Result<MutexGuard<'_, State>> {
+        self.state.lock().map_err(|_| TaskRuntimeError::Poisoned)
+    }
+
+    fn wait_for_permit(&self, id: TaskId, state: MutexGuard<'_, State>) -> Result<bool> {
+        let state = self
+            .changed
+            .wait_while(state, |state| {
+                state.registrations.get(&id) == Some(&Registration::Active)
+                    && state.scheduler.running() != Some(id)
+            })
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        Ok(state.scheduler.running() == Some(id))
+    }
+}
+
+impl TaskRuntime {
+    /// Creates the runtime at an absolute simulation tick.
+    pub fn new(now: u64) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    scheduler: Scheduler::new(now),
+                    registrations: BTreeMap::new(),
+                }),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Queues a task and issues its unique worker token.
+    pub fn register(&self, id: TaskId) -> Result<TaskWorker> {
+        let mut state = self.shared.lock()?;
+        if state.registrations.contains_key(&id) {
+            return Err(ScheduleError::DuplicateTask(id).into());
+        }
+        state.scheduler.enqueue(id)?;
+        state.registrations.insert(id, Registration::Active);
+        Ok(TaskWorker {
+            shared: self.shared.clone(),
+            id,
+            retired: false,
+        })
+    }
+
+    /// Returns the simulation tick last reached by dispatch.
+    pub fn now(&self) -> Result<u64> {
+        Ok(self.shared.lock()?.scheduler.now())
+    }
+
+    /// Grants at most one permit through the inclusive simulation horizon.
+    ///
+    /// Returns immediately. If a worker already holds the permit, the scheduler
+    /// rejects the dispatch until that worker reports its next transition.
+    pub fn dispatch(&self, through: u64) -> Result<Option<TaskId>> {
+        let task = self.shared.lock()?.scheduler.dispatch(through)?;
+        if task.is_some() {
+            self.shared.changed.notify_all();
+        }
+        Ok(task)
+    }
+
+    /// Waits until the current permit is released or the wall-clock timeout expires.
+    /// This wait never advances simulation time.
+    pub fn wait_until_idle(&self, timeout: Duration) -> Result<bool> {
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock()?, timeout, |state| {
+                state.scheduler.running().is_some()
+            })
+            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        Ok(state.scheduler.running().is_none())
+    }
+
+    /// Queues a suspended task at the current simulation tick.
+    pub fn wake(&self, id: TaskId) -> Result<bool> {
+        Ok(self.shared.lock()?.scheduler.wake(id)?)
+    }
+
+    /// Cancels a task without an active permit and releases its blocked worker.
+    /// The ID becomes reusable when that worker token is dropped.
+    pub fn cancel(&self, id: TaskId) -> Result<bool> {
+        let mut state = self.shared.lock()?;
+        let cancelled = state.scheduler.cancel(id)?;
+        if cancelled {
+            state.registrations.insert(id, Registration::Cancelled);
+            self.shared.changed.notify_all();
+        }
+        Ok(cancelled)
+    }
+}
+
+/// Unique registration token that can be moved to a worker thread.
+///
+/// Dropping it before startup withdraws the registration.
+pub struct TaskWorker {
+    shared: Arc<Shared>,
+    id: TaskId,
+    retired: bool,
+}
+
+impl TaskWorker {
+    /// Blocks this worker until its first permit, or returns `None` on cancellation.
+    pub fn wait_for_start(self) -> Result<Option<RunningTask>> {
+        let granted = self.shared.wait_for_permit(self.id, self.shared.lock()?)?;
+        Ok(granted.then(|| RunningTask {
+            worker: self,
+            thread: PhantomData,
+        }))
+    }
+}
+
+impl Drop for TaskWorker {
+    fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            if state.scheduler.running() == Some(self.id) {
+                let _ = state.scheduler.finish(self.id);
+            } else {
+                let _ = state.scheduler.cancel(self.id);
+            }
+            state.registrations.remove(&self.id);
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
+/// A cooperative task on the thread that received its permit.
+///
+/// Dropping the task releases any outstanding permit and registration.
+pub struct RunningTask {
+    worker: TaskWorker,
+    thread: PhantomData<Rc<()>>,
+}
+
+impl RunningTask {
+    /// Returns this task's identifier.
+    pub fn id(&self) -> TaskId {
+        self.worker.id
+    }
+
+    /// Suspends the calling worker until its deadline is dispatched.
+    /// Returns false if the task was cancelled while suspended.
+    pub fn sleep(&mut self, delay: u64) -> Result<bool> {
+        self.suspend(|scheduler, id| scheduler.sleep(id, delay))
+    }
+
+    /// Suspends the calling worker until an explicit wake is dispatched.
+    /// Returns false if the task was cancelled while suspended.
+    pub fn wait(&mut self) -> Result<bool> {
+        self.suspend(Scheduler::wait)
+    }
+
+    /// Completes a task that currently holds the permit.
+    pub fn finish(mut self) -> Result<()> {
+        let mut state = self.worker.shared.lock()?;
+        state.scheduler.finish(self.worker.id)?;
+        state.registrations.remove(&self.worker.id);
+        self.worker.retired = true;
+        self.worker.shared.changed.notify_all();
+        Ok(())
+    }
+
+    fn suspend(
+        &mut self,
+        transition: impl FnOnce(&mut Scheduler, TaskId) -> std::result::Result<(), ScheduleError>,
+    ) -> Result<bool> {
+        let shared = &self.worker.shared;
+        let mut state = shared.lock()?;
+        transition(&mut state.scheduler, self.worker.id)?;
+        shared.changed.notify_all();
+        shared.wait_for_permit(self.worker.id, state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn idle(runtime: &TaskRuntime) {
+        assert!(runtime.wait_until_idle(TIMEOUT).unwrap());
+    }
+
+    #[test]
+    fn dispatches_and_resumes_workers_in_deadline_order() {
+        let runtime = TaskRuntime::new(0);
+        let (events, received) = mpsc::channel();
+        let workers: Vec<_> = [9, 2]
+            .into_iter()
+            .map(|id| {
+                let worker = runtime.register(id).unwrap();
+                let events = events.clone();
+                thread::spawn(move || {
+                    let mut task = worker.wait_for_start().unwrap().unwrap();
+                    events.send((id, "start")).unwrap();
+                    sleep_with_local_state(&mut task, 3);
+                    events.send((id, "resume")).unwrap();
+                    task.finish().unwrap();
+                })
+            })
+            .collect();
+
+        for id in [9, 2] {
+            assert_eq!(runtime.dispatch(0).unwrap(), Some(id));
+            assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), (id, "start"));
+            idle(&runtime);
+        }
+        assert_eq!(runtime.now().unwrap(), 0);
+        assert!(received.try_recv().is_err());
+        assert_eq!(runtime.dispatch(2).unwrap(), None);
+        assert!(received.try_recv().is_err());
+        for id in [9, 2] {
+            assert_eq!(runtime.dispatch(20).unwrap(), Some(id));
+            assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), (id, "resume"));
+            idle(&runtime);
+            assert_eq!(runtime.now().unwrap(), 3);
+        }
+        assert_eq!(runtime.dispatch(20).unwrap(), None);
+        assert_eq!(runtime.now().unwrap(), 20);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    fn sleep_with_local_state(task: &mut RunningTask, local: u64) {
+        assert!(task.sleep(local).unwrap());
+        assert_eq!(local, 3);
+    }
+
+    #[test]
+    fn cancellation_releases_the_waiter_before_the_id_can_be_reused() {
+        let runtime = TaskRuntime::new(4);
+        let worker = runtime.register(7).unwrap();
+        let (events, received) = mpsc::channel();
+        let (steps, step) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            events.send("running").unwrap();
+            step.recv_timeout(TIMEOUT).unwrap();
+            assert!(task.wait().unwrap());
+            events.send("woken").unwrap();
+            assert!(!task.wait().unwrap());
+            events.send("cancelled").unwrap();
+            step.recv_timeout(TIMEOUT).unwrap();
+        });
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(7));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "running");
+        assert!(!runtime.wait_until_idle(Duration::ZERO).unwrap());
+        steps.send(()).unwrap();
+        idle(&runtime);
+        assert_eq!(runtime.now().unwrap(), 4);
+        assert!(runtime.wake(7).unwrap());
+        assert!(received.try_recv().is_err());
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(7));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "woken");
+        idle(&runtime);
+        assert!(runtime.cancel(7).unwrap());
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "cancelled");
+        assert!(matches!(
+            runtime.register(7),
+            Err(TaskRuntimeError::Scheduler(ScheduleError::DuplicateTask(7)))
+        ));
+        steps.send(()).unwrap();
+        handle.join().unwrap();
+        drop(runtime.register(7).unwrap());
+        assert_eq!(runtime.dispatch(4).unwrap(), None);
+    }
+}

@@ -6,14 +6,19 @@ use std::sync::{
     mpsc::{self, Sender},
     OnceLock,
 };
+use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 
 #[allow(unsafe_code)]
 mod ffi;
 mod legacy;
+pub mod scheduler;
+mod script_time;
+pub mod task_runtime;
 
 pub use legacy::LegacyLoadReport;
+pub use script_time::legacy_script_ticks;
 
 /// Value in a supported static managed method signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +92,25 @@ impl ScriptHost {
     /// Does not execute imported functions or validate the managed wrapper's marshaling.
     pub fn resolve_mapped_native_imports(&mut self) -> Result<usize> {
         self.request(Request::ResolveNativeMethods)
+    }
+
+    /// Drives the configured managed task bridge through cumulative engine game time.
+    ///
+    /// The engine supplies time after applying speed, and can skip this call
+    /// while paused. Call from the simulation driver: a dispatched worker must
+    /// finish or yield before the bridge accepts another task.
+    pub fn advance_managed_tasks(&mut self, game_elapsed: Duration) -> Result<u32> {
+        let tick = i64::try_from(legacy_script_ticks(game_elapsed))
+            .context("managed task horizon exceeds the supported range")?;
+        let count = self.invoke_static(
+            "OpenHood.Compat.ManagedTaskBridge",
+            "AdvanceTo",
+            &[ManagedValue::I64(tick)],
+        )?;
+        let ManagedValue::I32(count) = count else {
+            anyhow::bail!("managed task bridge returned an unexpected result");
+        };
+        u32::try_from(count).context("managed task bridge returned a negative count")
     }
 
     /// Invokes a supported static managed method.

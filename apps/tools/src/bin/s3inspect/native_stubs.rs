@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const MANIFEST: &str = "OpenHood.Compat.PInvokeManifest";
-const NATIVE_MODULES: [&str; 4] = [
+pub(super) const NATIVE_MODULES: [&str; 4] = [
     "Sims3Common",
     "Sims3Common.dll",
     "UTFConnector",
@@ -264,7 +264,7 @@ fn write_redirects(
     Ok(opaque)
 }
 
-fn read_images(game_dir: &Path) -> Result<Vec<ScriptAssembly>> {
+pub(super) fn read_images(game_dir: &Path) -> Result<Vec<ScriptAssembly>> {
     let mut images = Vec::new();
     super::assemblies::visit(game_dir, |_, _, image| {
         images.push(image);

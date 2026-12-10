@@ -14,6 +14,9 @@ pub mod codegen;
 #[allow(unsafe_code)]
 mod native;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod tasks;
+#[cfg(native_stubs)]
 pub(crate) use native::{ansi_argument, bstr_argument, record_native_call, wide_argument};
 
 static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
