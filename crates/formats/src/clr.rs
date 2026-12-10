@@ -1,8 +1,10 @@
+mod attributes;
 mod definitions;
 mod inventory;
 mod signature;
 mod tables;
 
+pub use attributes::methods_with_attribute;
 pub use definitions::{
     definition_inventory, DefinitionInventory, MemberDefinition, TypeDefinition, TypeForward,
 };
