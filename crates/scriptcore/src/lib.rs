@@ -73,6 +73,9 @@ mod save_resource_scope;
 mod save_slot;
 pub use save_slot::SavedLotSelection;
 #[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_frames;
+#[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

@@ -3,6 +3,8 @@
 mod app;
 mod city;
 mod process_memory;
+#[allow(unsafe_code)]
+mod saved_scene;
 mod script_boot;
 mod script_boot_report;
 
