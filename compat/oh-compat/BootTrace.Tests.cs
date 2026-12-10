@@ -55,6 +55,7 @@ public static class BootTraceTests
         VerifySavedInitializationOrder();
         VerifySavedPendingAdds();
         VerifySavedWorldLifetime();
+        VerifySavedWorldNotifications();
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
@@ -65,6 +66,31 @@ public static class BootTraceTests
         Require(taskFrames.Invoke(null, new[] { new object() }) == null,
             "an unsupported task frame layout is skipped");
         return 0;
+    }
+
+    private static void VerifySavedWorldNotifications()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        var verify = typeof(BootTrace).GetMethod("VerifySavedWorldNotifications", statics);
+        Require(verify != null, "the saved world completion notification contract is available");
+        verify.Invoke(null, new object[] { typeof(World) });
+        Require(World.CompletionNotifications == 0, "checking event handlers does not send either notification");
+        Require(Rejects(verify, new object[] { typeof(InvalidSaveNotification) }),
+            "event 10 requires an unsigned 32-bit payload");
+        Require(Rejects(verify, new object[] { typeof(InvalidWorldNotification) }),
+            "event 7 requires a void handler");
+    }
+
+    private static class InvalidSaveNotification
+    {
+        private static void OnFinishedLoadingSaveGame(int count) { }
+        private static void OnWorldLoadFinished() { }
+    }
+
+    private static class InvalidWorldNotification
+    {
+        private static void OnFinishedLoadingSaveGame(uint count) { }
+        private static bool OnWorldLoadFinished() { return true; }
     }
 
     private static void VerifySavedSimFrames()
@@ -641,10 +667,21 @@ namespace Sims3.SimIFace
     {
         public static ObjectGuid GlobalObjectManagerId { get; set; }
         internal static Action<ulong, bool> LotAdded;
+        internal static int CompletionNotifications;
 
         private static void OnLotAdded(ulong lotId, bool editable)
         {
             LotAdded(lotId, editable);
+        }
+
+        private static void OnFinishedLoadingSaveGame(uint count)
+        {
+            CompletionNotifications++;
+        }
+
+        private static void OnWorldLoadFinished()
+        {
+            CompletionNotifications++;
         }
     }
 

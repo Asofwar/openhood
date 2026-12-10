@@ -23,15 +23,16 @@ $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
-    'SavedTaskResume.cs', 'SavedTaskRewrite.cs',
-    'VideoSettingsMarshaler.cs'
+    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs',
+    'RouteLockBridge.cs',
+    'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

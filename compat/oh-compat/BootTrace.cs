@@ -363,7 +363,11 @@ namespace OpenHood.Compat
                 if (savedObjectReadFailure != null)
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 if (HasPreparedSave())
+                {
+                    VerifySavedWorldNotifications(Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true));
+                    Stage("verified original saved-world notification signatures");
                     return Encoding.UTF8.GetBytes("The saved world is prepared and awaits native save completion and scene readiness.");
+                }
                 return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
             }
             finally
@@ -371,6 +375,18 @@ namespace OpenHood.Compat
                 if (!ReleaseLoadSaveFileInfo(handle))
                     throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
             }
+        }
+
+        private static void VerifySavedWorldNotifications(Type world)
+        {
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic
+                | BindingFlags.DeclaredOnly | BindingFlags.ExactBinding;
+            var saved = world.GetMethod("OnFinishedLoadingSaveGame", flags, null, new[] { typeof(uint) }, null);
+            if (saved == null || !saved.IsPrivate || saved.ContainsGenericParameters || saved.ReturnType != typeof(void))
+                throw new InvalidOperationException("The original save completion handler World.OnFinishedLoadingSaveGame(uint) is unavailable.");
+            var finished = world.GetMethod("OnWorldLoadFinished", flags, null, Type.EmptyTypes, null);
+            if (finished == null || !finished.IsPrivate || finished.ContainsGenericParameters || finished.ReturnType != typeof(void))
+                throw new InvalidOperationException("The original world completion handler World.OnWorldLoadFinished() is unavailable.");
         }
 
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
