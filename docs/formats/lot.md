@@ -312,6 +312,23 @@ cargo run --release -p oh-tools --bin s3inspect -- lot-links 'D:/OpenHood/The Si
 
 ## Просмотр участка
 
+### Растительность сохранённого участка Aurora Skies
+
+На участке `AE66005049690AF0` просмотрщик загружает геометрию для 510 из 535 корневых размещений. Willow Tree, Red Oak Tree, Scotch Pine Tree и Cottonwood Tree требуют ключа SPT из компонента растения в OBJN. У соответствующего SPT2 совпадают группа и экземпляр. На сохранении проверены и кадры вертикального билборда, и декодирование исходной DDS каждого из четырёх деревьев.
+
+Оставшиеся 25 корневых размещений содержат 37 сохранённых матриц растений. Во всех 25 потоках SPT число кадров целого растения в секции `10003` равно нулю. Секции `10002` и `10004` содержат UV отдельных листьев и фронд. Для каждого растения в пакетах установки или пользовательского контента найден и декодирован DDS составного атласа, указанного в секции `60005`. SPT2 каждого из этих ресурсов содержит единственный чанк `TREE` с метаданными.
+
+| UV листьев | UV фронд | Растения |
+| ---: | ---: | --- |
+| 1 | 1 | Cattail, Bulrushes, Daffodil Venue, Hedge, Coleus, Yucca Plant without Blossoms |
+| 1 | 2 | Lavender |
+| 2 | 1 | Buckhorn, Pink Roses, Wild Rosey Roses, Heather, Azaleas, Chinese Lantern Plant, Vivid Roses, Yellow Lilac, Lovely Lupin, Pampas Grass, Boxwood |
+| 3 | 1 | Waterlilies |
+| 4 | 1 | Bird of Paradise |
+| 5 | 1 | Nicotiana Plant, Red Azalea, Hydrangea, White Hydrangea, Pink Hydrangea |
+
+Штатный путь ближней геометрии проходит через генератор SpeedTree. В установленном TS3W.exe по VA `0x718364` подтверждён прямой вызов `0x7BBA50`. Из генератора вызовы по `0x7BBA8D` и `0x7BBA9D` ведут к построению ветвей и листьев (`0x7BEEF0`) и фронд (`0x7AE890`). Для проверки реализации нужны выдаваемые SDK позиции, индексы и текстурные координаты LOD0 после `0x718414`, до применения ветра и сохранённых матриц. Количество UV в таблице описывает варианты участков атласа. Число ветвей, листьев и треугольников определяется при генерации.
+
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
 $world = Join-Path $env:OPENHOOD_GAME_DIR 'GameData/Shared/NonPackaged/Worlds/Sunset Valley.world'
