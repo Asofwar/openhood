@@ -339,6 +339,16 @@ fn native_forwarder(
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPostReachingValidSpatialConfiguration\");",
             ),
+            ("ScriptCore.Objects", "Objects_EnableDropShadow") => (
+                Void,
+                &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::enable_drop_shadow(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetHeightAboveFloor") => (
+                Scalar("f32"),
+                &[Scalar("u64")],
+                "crate::saved_native_reader::object_height_above_floor(_arg0)",
+            ),
             ("ScriptCore.Objects", "Objects_GetForward") => (
                 AbiKind::Aggregate(12),
                 &[Scalar("u64")],
@@ -455,6 +465,26 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_SetRouteSoundSpec") => (
                 Void, &[Scalar("u64"), AbiKind::WideString, AbiKind::WideString],
                 "unsafe { crate::native::set_route_sound_spec(_arg0, _arg1, _arg2) };",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddDiscourageFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Pointer, Scalar("i32"), Scalar("i8"), Scalar("i8"), Scalar("i8")],
+                "i8::from(unsafe { crate::native::contour_vertices(_arg1, _arg2) }.is_some_and(|vertices| crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Discourage { high_impassable: _arg3 != 0, placement: _arg5 != 0 }, Some((vertices, _arg4 != 0)))))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RemoveDiscourageFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Discourage { high_impassable: false, placement: false }, None))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPrivateFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Pointer, Scalar("i32"), Scalar("i8")],
+                "i8::from(unsafe { crate::native::contour_vertices(_arg1, _arg2) }.is_some_and(|vertices| crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Private, Some((vertices, _arg3 != 0)))))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RemovePrivateFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Private, None))",
             ),
             ("ScriptCore.RouteManager", "RouteManager_FootprintAddLockKey") => (
                 Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],

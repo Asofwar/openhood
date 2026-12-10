@@ -494,6 +494,43 @@ fn saved_lot_point(
     Ok(([x, z], [width, depth, levels], lowest, level))
 }
 
+/// Distance below which a height above the floor snaps to zero.
+const FLOOR_SNAP: f32 = 0.075;
+
+/// Height of a world position above the floor of its geometric level on a saved lot.
+pub(super) fn height_above_floor_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<f32> {
+    let (local, _, lowest, level) = saved_lot_point(package, lot_id, position, false)?;
+    let description = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&description)?;
+    let bytes = read_lot_resource(package, lot::floors::height_grid_key(lot_id))?;
+    let heights = lot::floors::HeightGrid::parse(&bytes)?;
+    let layer = u32::try_from(level - lowest)?;
+    let floor = heights
+        .height(local, layer)
+        .context("missing floor height at position")?;
+    Ok(snapped_height(position[1] - desc.origin[1], floor as f32))
+}
+
+fn snapped_height(local_y: f32, floor: f32) -> f32 {
+    let height = local_y - floor;
+    if height.abs() < FLOOR_SNAP {
+        0.0
+    } else {
+        height
+    }
+}
+
 /// Looks up the selected room definition at an ordinary lot's closest level.
 pub(super) fn room_at_lot_position(
     package: &oh_dbpf::Package,
@@ -1283,6 +1320,14 @@ fn stage_native_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_heights_snap_within_the_tolerance() {
+        assert_eq!(snapped_height(10.05, 10.0), 0.0);
+        assert_eq!(snapped_height(9.93, 10.0), 0.0);
+        assert!((snapped_height(10.5, 10.0) - 0.5).abs() < 1e-6);
+        assert!((snapped_height(9.5, 10.0) + 0.5).abs() < 1e-6);
+    }
     use oh_dbpf::{Package, PackageWriter};
     use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 

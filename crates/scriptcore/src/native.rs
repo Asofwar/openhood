@@ -158,6 +158,29 @@ pub(crate) unsafe fn float_array(buffer: *const core::ffi::c_void) -> Option<Opt
     ))
 }
 
+/// Reads `count` XYZ vertices of a routing contour passed as `float[]` by reference.
+///
+/// Mono passes the reference as the address of a pointer to the array data.
+pub(crate) unsafe fn contour_vertices(
+    array: *const core::ffi::c_void,
+    count: i32,
+) -> Option<Vec<[f32; 3]>> {
+    let count = usize::try_from(count).ok()?;
+    let data = if array.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { array.cast::<*const f32>().read_unaligned() }
+    };
+    if data.is_null() {
+        return (count == 0).then(Vec::new);
+    }
+    Some(
+        (0..count)
+            .map(|i| std::array::from_fn(|axis| unsafe { data.add(i * 3 + axis).read_unaligned() }))
+            .collect(),
+    )
+}
+
 pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
     // `0x863F38` copies the name into a 128-byte descriptor.
     let units = unsafe { read_string(name, 127) }.unwrap_or_default();

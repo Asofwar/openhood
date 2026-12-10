@@ -77,6 +77,8 @@ pub struct NativeSpatialComponents {
     pub steering: bool,
     /// The placement contains a native Footprint component.
     pub footprint: bool,
+    /// The placement contains a native Model component.
+    pub model: bool,
 }
 
 /// Key update requested through the native routing API.
@@ -121,6 +123,31 @@ fn lock_key_index(keys: &[u64], key: u64) -> usize {
         }
     }
     first
+}
+
+/// Drop shadow requested through the native Model component.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+struct DropShadow(bool);
+
+/// Which dynamic routing contour of an owner an operation addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFootprintKind {
+    /// Area other agents avoid, as for a parked boat or a Sim on a surface.
+    Private,
+    /// Area routes are discouraged from crossing.
+    Discourage {
+        /// Blocks routing instead of only adding cost.
+        high_impassable: bool,
+        /// Also restricts object placement.
+        placement: bool,
+    },
+}
+
+/// Dynamic routing contours stored in the owner's Transform frame as XZ points.
+#[derive(Component, Default)]
+struct DynamicFootprints {
+    private: Option<Vec<[f32; 2]>>,
+    discourage: Option<(Vec<[f32; 2]>, DynamicFootprintKind)>,
 }
 
 /// Route query context used by the native obstacle-type filter.
@@ -706,6 +733,116 @@ impl NativeObjects {
         self.world.flush();
     }
 
+    /// Records a drop shadow request on an object with a Model component.
+    ///
+    /// Returns whether the request was accepted.
+    pub fn set_drop_shadow(&mut self, guid: u64, enabled: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.model)
+        {
+            return false;
+        }
+        self.world.entity_mut(entity).insert(DropShadow(enabled));
+        true
+    }
+
+    /// The last drop shadow request, or `None` when the object definition's flag stands.
+    pub fn drop_shadow(&self, guid: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get::<DropShadow>(entity).map(|shadow| shadow.0)
+    }
+
+    /// Stores a world-space contour of at least three vertices in the owner's frame.
+    ///
+    /// Discourage contours need the owner's Footprint component. Returns whether
+    /// the contour was stored.
+    pub fn add_dynamic_footprint(
+        &mut self,
+        owner: u64,
+        kind: DynamicFootprintKind,
+        vertices: &[[f32; 3]],
+    ) -> bool {
+        if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
+            return false;
+        }
+        let Some(entity) = self.dynamic_footprint_owner(owner, kind) else {
+            return false;
+        };
+        let Some(pose) = self.world_pose(owner) else {
+            return false;
+        };
+        let local = vertices
+            .iter()
+            .map(|vertex| {
+                let offset: [f32; 3] = std::array::from_fn(|i| vertex[i] - pose.position[i]);
+                let dot = |axis: [f32; 3]| axis.iter().zip(offset).map(|(a, b)| a * b).sum();
+                [dot(pose.x_axis), dot(pose.z_axis)]
+            })
+            .collect();
+        let mut entity = self.world.entity_mut(entity);
+        if entity.get::<DynamicFootprints>().is_none() {
+            entity.insert(DynamicFootprints::default());
+        }
+        let mut footprints = entity
+            .get_mut::<DynamicFootprints>()
+            .expect("inserted dynamic footprints");
+        match kind {
+            DynamicFootprintKind::Private => footprints.private = Some(local),
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage = Some((local, kind)),
+        }
+        true
+    }
+
+    /// Clears a dynamic contour. `None` when the owner could not hold one,
+    /// otherwise whether a contour was stored.
+    pub fn remove_dynamic_footprint(
+        &mut self,
+        owner: u64,
+        kind: DynamicFootprintKind,
+    ) -> Option<bool> {
+        let entity = self.dynamic_footprint_owner(owner, kind)?;
+        let Some(mut footprints) = self.world.get_mut::<DynamicFootprints>(entity) else {
+            return Some(false);
+        };
+        Some(match kind {
+            DynamicFootprintKind::Private => footprints.private.take().is_some(),
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage.take().is_some(),
+        })
+    }
+
+    /// The stored contour in the owner's frame, with its discourage flags.
+    pub fn dynamic_footprint(
+        &self,
+        owner: u64,
+        private: bool,
+    ) -> Option<(&[[f32; 2]], DynamicFootprintKind)> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let footprints = self.world.get::<DynamicFootprints>(entity)?;
+        if private {
+            Some((
+                footprints.private.as_deref()?,
+                DynamicFootprintKind::Private,
+            ))
+        } else {
+            let (points, kind) = footprints.discourage.as_ref()?;
+            Some((points, *kind))
+        }
+    }
+
+    fn dynamic_footprint_owner(&self, owner: u64, kind: DynamicFootprintKind) -> Option<Entity> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let object = self.world.get::<NativeObjectState>(entity)?;
+        (kind == DynamicFootprintKind::Private || object.spatial.footprint).then_some(entity)
+    }
+
     fn footprint_lock(&self, owner: u64) -> Option<&FootprintLock> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         self.world.get::<FootprintLock>(entity)
@@ -1228,6 +1365,71 @@ mod tests {
                 .get(&0x7bfe_f7db),
             Some(&false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_shadow_requests_need_a_model_component() -> Result<()> {
+        let mut modeled = object(1, None);
+        modeled.spatial.model = true;
+        let mut world = NativeObjects::from_saved([modeled, object(2, None)])?;
+        assert_eq!(world.drop_shadow(1), None);
+        assert!(world.set_drop_shadow(1, false));
+        assert_eq!(world.drop_shadow(1), Some(false));
+        assert!(world.set_drop_shadow(1, true));
+        assert_eq!(world.drop_shadow(1), Some(true));
+        assert!(!world.set_drop_shadow(2, false));
+        assert!(!world.set_drop_shadow(9, false));
+        assert_eq!(world.drop_shadow(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_footprints_are_stored_in_the_owner_frame() -> Result<()> {
+        use super::DynamicFootprintKind::{Discourage, Private};
+
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let mut owner = object(1, None);
+        owner.transform.as_mut().unwrap().rotation = [0.0, half, 0.0, half];
+        let mut plain = object(2, None);
+        plain.spatial.footprint = false;
+        owner.spatial.footprint = true;
+        let mut world = NativeObjects::from_saved([owner, plain])?;
+        let discourage = Discourage {
+            high_impassable: true,
+            placement: false,
+        };
+        // Owner at (1, 2, 3) turned a quarter about Y: local +Z points to world +X.
+        let square = [
+            [2.0, 0.0, 3.0],
+            [1.0, 0.0, 4.0],
+            [0.0, 0.0, 3.0],
+            [1.0, 0.0, 2.0],
+        ];
+        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2]));
+        assert!(!world.add_dynamic_footprint(9, discourage, &square));
+        assert!(!world.add_dynamic_footprint(2, discourage, &square));
+        assert!(world.add_dynamic_footprint(2, Private, &square));
+        assert!(world.add_dynamic_footprint(1, discourage, &square));
+        let (points, kind) = world.dynamic_footprint(1, false).context("contour")?;
+        assert_eq!(kind, discourage);
+        let expected = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        for (point, expected) in points.iter().zip(expected) {
+            assert!(
+                point
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+                "{point:?}"
+            );
+        }
+        assert!(world.dynamic_footprint(1, true).is_none());
+        assert_eq!(world.remove_dynamic_footprint(1, discourage), Some(true));
+        assert_eq!(world.remove_dynamic_footprint(1, discourage), Some(false));
+        assert!(world.dynamic_footprint(1, false).is_none());
+        assert_eq!(world.remove_dynamic_footprint(2, discourage), None);
+        assert_eq!(world.remove_dynamic_footprint(2, Private), Some(true));
+        assert_eq!(world.remove_dynamic_footprint(9, Private), None);
         Ok(())
     }
 

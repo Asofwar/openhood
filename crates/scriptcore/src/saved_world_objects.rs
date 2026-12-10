@@ -20,6 +20,7 @@ const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;
 const FOOTPRINT: u32 = 0xc807_312a;
+const MODEL: u32 = 0x2954_e734;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
 const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 
@@ -334,6 +335,7 @@ fn join_placement(
             sim: prefix.components.contains(&SIM),
             steering: prefix.components.contains(&STEERING),
             footprint: prefix.components.contains(&FOOTPRINT),
+            model: prefix.components.contains(&MODEL),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         audio: prefix.components.contains(&0x3fc4_0859),

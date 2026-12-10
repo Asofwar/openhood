@@ -2646,6 +2646,96 @@ fn queried_pose(guid: u64) -> Result<Option<oh_world::native_objects::NativeWorl
     world.world_pose(guid).map(Some).ok_or(())
 }
 
+/// Returns the Location height above the floor, recomputed from the world position.
+///
+/// An attached object off the lot takes its root's height. Without a lot the
+/// height stays zero, as for an object the placement service never updated.
+#[cfg(native_stubs)]
+pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
+    let measure = || -> Option<f32> {
+        let mut current = guid;
+        for _ in 0..64 {
+            let Some(pose) = queried_pose(current).ok()? else {
+                return Some(0.0);
+            };
+            if let Some((package, lot)) = saved_point_lot(pose.position)? {
+                return crate::save_handles::height_above_floor_on_lot(
+                    &package,
+                    lot,
+                    pose.position,
+                )
+                .ok();
+            }
+            let parent = {
+                let readers = READERS.lock().ok()?;
+                let world = &readers.active.as_ref()?.world;
+                let object = world.get(world.handle_for_guid(current)?)?;
+                object.transform.and_then(|transform| transform.parent)
+            };
+            match parent {
+                Some(parent) => current = parent.guid,
+                None => return Some(0.0),
+            }
+        }
+        None
+    };
+    measure().unwrap_or_else(|| {
+        record_unimplemented("Objects_GetHeightAboveFloor");
+        0.0
+    })
+}
+
+/// Records a drop shadow request; objects without a Model component ignore it.
+pub(crate) fn enable_drop_shadow(guid: u64, enabled: bool) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.set_drop_shadow(guid, enabled);
+        }
+    }
+}
+
+/// Adds or removes an owner's dynamic routing contour.
+///
+/// The routing service must be running and the owner valid. Adding needs at
+/// least three vertices and an owner on a lot unless placement in the world is
+/// allowed. Discourage contours also need the owner's Footprint component.
+#[cfg(native_stubs)]
+pub(crate) fn change_dynamic_footprint(
+    owner: u64,
+    kind: oh_world::native_objects::DynamicFootprintKind,
+    add: Option<(Vec<[f32; 3]>, bool)>,
+) -> bool {
+    use oh_world::native_objects::DynamicFootprintKind;
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    if reader.routing.is_none() {
+        return false;
+    }
+    let Some((vertices, allow_world)) = add else {
+        // A private removal reports whether a contour was registered.
+        return reader
+            .world
+            .remove_dynamic_footprint(owner, kind)
+            .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
+    };
+    let on_lot = reader
+        .locations
+        .get(&owner)
+        .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group)
+        || reader
+            .world
+            .handle_for_guid(owner)
+            .and_then(|handle| reader.world.get(handle))
+            .and_then(|object| object.transform?.parent)
+            .and_then(|parent| reader.locations.get(&parent.guid))
+            .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group);
+    (on_lot || allow_world) && reader.world.add_dynamic_footprint(owner, kind, &vertices)
+}
+
 /// Returns the world forward axis; `(0, 0, 1)` without an object or Transform.
 #[cfg(native_stubs)]
 pub(crate) fn object_forward(guid: u64) -> [f32; 3] {
