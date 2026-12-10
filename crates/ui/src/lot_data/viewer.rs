@@ -376,6 +376,7 @@ pub struct OpenLot {
     sea: Option<SeaSurface>,
     clear_noon_lighting: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
+    saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
@@ -405,12 +406,26 @@ pub fn open_lot(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
 ) -> Result<OpenLot> {
+    open_lot_with_install(preset, sources, (None, None), locale, budget, gpu, preview)
+}
+
+/// Opens a lot using explicit game and user-content roots when provided.
+pub fn open_lot_with_install(
+    preset: &str,
+    sources: &[PathBuf],
+    (game_dir, user_dir): (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
     let mut issues = Vec::new();
     let mut mounts = Vec::new();
     let mut installed_parts = None;
     let mut world_source = None;
+    let mut base_world_index = None;
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -421,17 +436,32 @@ pub fn open_lot(
             .context("expected world:<path>#<LDES key>")?;
         let world = Path::new(world);
         world_source = Some(world.to_path_buf());
-        let imported = installed::read_lot(world, key.parse()?)?;
-        scene.replace(imported.spec)?;
-        issues = imported.issues;
-        installed_parts = Some(imported.catalog);
-        if let Some(root) = std::env::var_os("OPENHOOD_GAME_DIR").filter(|root| !root.is_empty()) {
-            match GameInstall::discover_with_user_content(Path::new(&root), None) {
+        let configured_root = std::env::var_os("OPENHOOD_GAME_DIR")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from);
+        if let Some(root) = game_dir.or(configured_root.as_deref()) {
+            match GameInstall::discover_with_user_content(root, user_dir) {
                 Ok(install) => mounts.extend_from_slice(install.sources()),
                 Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
             }
         } else if sources.is_empty() {
             issues.push("Set OPENHOOD_GAME_DIR to load models from the installed catalog".into());
+        }
+        let installed_paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
+        let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
+        base_world_index = explicit_index;
+        let imported = installed::read_lot_with_ground_context(world, key.parse()?, base_world)?;
+        scene.replace(imported.spec)?;
+        issues.extend(imported.issues);
+        installed_parts = Some(imported.catalog);
+        if let Some(base_world) = base_world {
+            let canonical_base = base_world.canonicalize().ok();
+            mounts.retain(|source| {
+                source.path() != base_world && canonical_base.as_deref() != Some(source.path())
+            });
+            if base_world_index.is_none() {
+                mounts.push(Source::new(base_world, -1));
+            }
         }
         mounts.push(Source::new(world, 0));
         format!(
@@ -452,12 +482,14 @@ pub fn open_lot(
             .to_string_lossy()
             .into_owned()
     };
-    mounts.extend(
-        sources
-            .iter()
-            .enumerate()
-            .map(|(index, path)| Source::new(path, index as i32)),
-    );
+    mounts.extend(sources.iter().enumerate().map(|(index, path)| {
+        let priority = if Some(index) == base_world_index {
+            -1
+        } else {
+            index as i32
+        };
+        Source::new(path, priority)
+    }));
     let mut lot = prepare_open_lot(
         scene,
         title,
@@ -469,6 +501,48 @@ pub fn open_lot(
     )?;
     lot.structure_issues.extend(issues);
     Ok(lot)
+}
+
+fn select_base_world<'a>(
+    save: &Path,
+    explicit: &'a [PathBuf],
+    installed: &'a [PathBuf],
+) -> (Option<&'a Path>, Option<usize>) {
+    let Some(world) = saved_world_name(save) else {
+        return (None, None);
+    };
+    for (paths, is_explicit) in [(explicit, true), (installed, false)] {
+        let mut matches = paths.iter().enumerate().filter(|(_, path)| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
+                && path
+                    .file_stem()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(world))
+        });
+        if let Some((index, path)) = matches.next() {
+            return if matches.next().is_some() {
+                (None, None)
+            } else {
+                (Some(path), is_explicit.then_some(index))
+            };
+        }
+    }
+    (None, None)
+}
+
+fn saved_world_name(save: &Path) -> Option<&str> {
+    if !save
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nhd"))
+    {
+        return None;
+    }
+    let stem = save.file_stem()?.to_str()?;
+    let (world, id) = stem.rsplit_once("_0x")?;
+    if world.is_empty() || id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(world)
 }
 
 /// Prepares the current Courtyard lot, including an authored lot restored from a save.
@@ -527,6 +601,7 @@ fn prepare_open_lot(
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
+    let mut wall_elevations = BTreeMap::new();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -548,6 +623,7 @@ fn prepare_open_lot(
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
+        wall_elevations = parts.wall_elevations;
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -908,6 +984,43 @@ fn prepare_open_lot(
         (None, None) => upload_terrain(terrain.paint(device, queue, &compositor, dimensions)?)?,
     };
     terrain.mark_as_terrain();
+    let mut context_budget = budget
+        .saturating_sub(terrain_base_bytes)
+        .saturating_sub(terrain.terrain_paint_bytes());
+    let mut saved_exterior = None;
+    if let Some((path, instance)) = world_source
+        .as_deref()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nhd"))
+        })
+        .zip(installed_lot_instance)
+    {
+        let load = || -> Result<_> {
+            let package = Package::open(path)?;
+            let model = lot_context::selected_model(&package, instance)?;
+            let plan = plan_lot_models(
+                &package,
+                vec![model],
+                textures,
+                context_budget,
+                true,
+                &mut Vec::new(),
+            )?;
+            let remaining = plan.remaining_bytes;
+            let mesh = upload_neighborhood_lods(gpu, preview, plan, true, &mut Vec::new())?
+                .pop()
+                .context("empty saved exterior model")?;
+            Ok((mesh, remaining))
+        };
+        match load() {
+            Ok((mesh, remaining)) => {
+                saved_exterior = Some(mesh);
+                context_budget = remaining;
+            }
+            Err(error) => structure_issues.push(format!("Saved lot exterior: {error:#}")),
+        }
+    }
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
     let mut sea = None;
@@ -925,15 +1038,13 @@ fn prepare_open_lot(
                     .as_ref()
                     .map(|(levels, origins)| (*levels, origins.as_slice()))
             });
-        let mut mesh_budget = budget
-            .saturating_sub(terrain_base_bytes)
-            .saturating_sub(terrain.terrain_paint_bytes());
+        let mut mesh_budget = context_budget;
         let mut overlap = &[][..];
         if let Some((levels, origins)) = source {
             match prepare_exterior_terrain(
                 gpu.0,
                 preview,
-                (world, ground, origin_y),
+                (ground, origin_y),
                 (levels, origins),
                 &terrain,
                 mesh_budget,
@@ -1015,6 +1126,7 @@ fn prepare_open_lot(
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
+        &wall_elevations,
         atlas_gable,
     )?
     .map(|structures| -> Result<_> {
@@ -1117,6 +1229,7 @@ fn prepare_open_lot(
         sea,
         clear_noon_lighting: false,
         neighborhood_lods,
+        saved_exterior,
         world_terrain_selection,
         world_terrain_shadow,
         structures,
@@ -1136,12 +1249,12 @@ fn prepare_open_lot(
 fn prepare_exterior_terrain(
     device: &wgpu::Device,
     preview: &PreviewRenderer,
-    (world, ground, origin_y): (&Path, &WorldGround, f32),
+    (ground, origin_y): (&WorldGround, f32),
     (levels, origins): (WorldMeshLevels, &[[u32; 2]]),
     local: &GpuMesh,
     budget: usize,
 ) -> Result<(Vec<ExteriorTerrainChunk>, usize)> {
-    let chunks = world_mesh::load(world, ground, origin_y, origins, levels)?;
+    let chunks = world_mesh::load(&ground.world, ground, origin_y, origins, levels)?;
     ensure!(
         !chunks.is_empty()
             && chunks
@@ -1216,7 +1329,7 @@ fn prepare_distant_world(
         .copied()
         .filter(|origin| !overlap.contains(origin))
         .collect();
-    let chunks = world_mesh::load_distant(source.world, ground, source.origin[1], &origins)?;
+    let chunks = world_mesh::load_distant(&ground.world, ground, source.origin[1], &origins)?;
     ensure!(
         chunks
             .iter()
@@ -1348,7 +1461,7 @@ fn plan_neighborhood_lods(
     source: NeighborhoodSource<'_>,
     origins: &[[u32; 2]],
     textures: TextureOptions,
-    mut remaining: usize,
+    remaining: usize,
     complete: bool,
     issues: &mut Vec<String>,
 ) -> Result<NeighborhoodPlan> {
@@ -1363,16 +1476,31 @@ fn plan_neighborhood_lods(
         ensure!(context.issues.is_empty(), "{}", context.issues.join("; "));
     }
     issues.extend(context.issues);
+    let package = Package::open(source.world)?;
+    plan_lot_models(
+        &package,
+        context.models,
+        textures,
+        remaining,
+        complete,
+        issues,
+    )
+}
+
+fn plan_lot_models(
+    package: &Package,
+    models: Vec<lot_context::ContextModel>,
+    textures: TextureOptions,
+    mut remaining: usize,
+    complete: bool,
+    issues: &mut Vec<String>,
+) -> Result<NeighborhoodPlan> {
     let mut plan = NeighborhoodPlan {
         remaining_bytes: remaining,
         ..Default::default()
     };
-    if context.models.is_empty() {
-        return Ok(plan);
-    }
-    // A distant lot atlas belongs to this world's baked model, even if the VFS has an override.
-    let package = Package::open(source.world)?;
-    for model in context.models {
+    // The atlas is part of the same saved model, even if the VFS has an override.
+    for model in models {
         let lot_instance = model.instance;
         let result = (|| -> Result<_> {
             let mut prepared = model.mesh;
@@ -1779,6 +1907,11 @@ impl OpenLot {
         self.clear_noon_lighting = true;
         Ok(direction)
     }
+    /// Whether the selected save includes a drawable, textured exterior model.
+    pub fn has_saved_exterior(&self) -> bool {
+        self.saved_exterior.is_some()
+    }
+
     /// Returns the prepared building and its camera-dependent visibility metadata.
     pub fn structures(&self) -> Option<&Structures> {
         self.structures.as_ref().map(|(structures, _)| structures)
@@ -1865,7 +1998,16 @@ impl OpenLot {
                 + self.neighborhood_lods.len(),
         );
         surfaces.push(terrain);
-        if let Some((structures, mesh)) = &self.structures {
+        if options.view == BuildingView::SavedExterior {
+            let shell = self
+                .saved_exterior
+                .as_ref()
+                .context("missing saved exterior model")?;
+            surfaces.push(StaticBatch {
+                mesh: &shell.mesh,
+                parts: None,
+            });
+        } else if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts(
                 camera.eye(),
                 options.view,
@@ -1878,6 +2020,7 @@ impl OpenLot {
             });
         }
         let selected = match options.view {
+            BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
             BuildingView::Cutaway(level) => {
                 let elevation = self
@@ -1897,7 +2040,8 @@ impl OpenLot {
             }
         };
         for (&id, (mesh, visible)) in &self.characters {
-            if *visible
+            if options.view != BuildingView::SavedExterior
+                && *visible
                 && selected
                     .zip(self.scene.character(id))
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
@@ -2009,13 +2153,22 @@ impl OpenLot {
         });
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
-        let (casters, frame) = self.objects.update_with_terrain_shadow(
-            &self.assets,
-            camera,
-            shadow_frustum.as_ref(),
-            selected,
-            Instant::now(),
-        );
+        let (casters, frame) = if options.view == BuildingView::SavedExterior {
+            (
+                shadow_frustum
+                    .as_ref()
+                    .map(|_| objects::ObjectFrame::default()),
+                objects::ObjectFrame::default(),
+            )
+        } else {
+            self.objects.update_with_terrain_shadow(
+                &self.assets,
+                camera,
+                shadow_frustum.as_ref(),
+                selected,
+                Instant::now(),
+            )
+        };
         let shadow_redraw = casters.as_ref().and_then(|casters| {
             let loading = casters
                 .objects
@@ -2187,6 +2340,129 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save and installed world"]
+    fn saved_aurora_ground_uses_the_base_world_mesh() -> Result<()> {
+        let save =
+            PathBuf::from(std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved NHD")?);
+        let base =
+            PathBuf::from(std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?)
+                .join("InstalledWorlds/Aurora Skies.world");
+        let imported = installed::read_lot_with_ground_context(
+            &save,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+            Some(&base),
+        )?;
+        let ground = imported
+            .catalog
+            .world_ground
+            .context("missing saved lot terrain")?;
+        assert_eq!(ground.world, base);
+        let [x, z] = ground.mask_origin;
+        let [w, d] = ground.mask_size;
+        let mut origins = Vec::new();
+        for tz in z / 256..=(z + d - 1) / 256 {
+            for tx in x / 256..=(x + w - 1) / 256 {
+                origins.push([tx * 256, tz * 256]);
+            }
+        }
+        let meshes = world_mesh::load(
+            &ground.world,
+            &ground,
+            imported.catalog.origin[1],
+            &origins,
+            WorldMeshLevels::Both,
+        )?;
+        assert_eq!(meshes.len(), origins.len());
+        assert!(meshes
+            .iter()
+            .all(|chunk| chunk.dense.is_some() && chunk.sparse.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_exterior_uses_its_own_mesh_and_atlas() -> Result<()> {
+        let path =
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let package = Package::open(Path::new(&path))?;
+        let key: Tgi = "00B2D882:00B0C507:AE66005049690AF0".parse()?;
+        let model = lot_context::selected_model(&package, key.instance)?;
+        let mut issues = Vec::new();
+        let plan = plan_lot_models(
+            &package,
+            vec![model],
+            TextureOptions {
+                bc: false,
+                max_dimension: 8192,
+            },
+            16 << 20,
+            true,
+            &mut issues,
+        )?;
+        let model = &plan.models[0];
+        let atlas = &plan.images[&key];
+        assert!(issues.is_empty());
+        assert_eq!(model.mesh.triangles.len(), 3010 * 3);
+        assert_eq!(atlas.size, [1024, 512]);
+        let ao: Tgi = "00B2D882:007E7555:AE66005049690AF0".parse()?;
+        assert!(model.ao.iter().all(|binding| *binding == Some(ao)));
+        assert_eq!(plan.images[&ao].size, [512, 256]);
+        assert!(model.albedo.iter().all(|&albedo| albedo == key));
+        assert_eq!(
+            atlas.data.len(),
+            (atlas.size[0] * atlas.size[1] * 4) as usize
+        );
+        println!(
+            "exterior vertices={} triangles={} parts={} atlas={}x{}",
+            model.mesh.vertices.len(),
+            model.mesh.triangles.len() / 3,
+            model.mesh.parts.len(),
+            atlas.size[0],
+            atlas.size[1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_world_context_matches_a_unique_explicit_package() {
+        let sources = [
+            PathBuf::from("unrelated/Studio.world"),
+            PathBuf::from("InstalledWorlds/Scenic Bay.WORLD"),
+            PathBuf::from("other/Scenic Bay.package"),
+        ];
+        let save = Path::new("Saves/scenic bay_0x1234aBcD.NHD");
+        let matching_base_world =
+            |save: &Path, paths: &[PathBuf]| select_base_world(save, paths, &[]).1;
+        assert_eq!(matching_base_world(save, &sources), Some(1));
+        assert_eq!(
+            select_base_world(save, &[], &sources),
+            (Some(sources[1].as_path()), None)
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x12345678.world"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567.nhd"), &sources),
+            None
+        );
+        assert_eq!(
+            matching_base_world(Path::new("scenic bay_0x1234567z.nhd"), &sources),
+            None
+        );
+        let ambiguous = [
+            sources[1].clone(),
+            PathBuf::from("another/Scenic Bay.world"),
+        ];
+        assert_eq!(matching_base_world(save, &ambiguous), None);
+        assert_eq!(select_base_world(save, &ambiguous, &sources), (None, None));
+        assert_eq!(
+            select_base_world(save, &sources, &ambiguous),
+            (Some(sources[1].as_path()), Some(1))
+        );
+    }
 
     #[test]
     fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {

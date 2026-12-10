@@ -18,7 +18,7 @@ use crate::viewer_data::{decode_image, TextureOptions};
 const CHUNK: u32 = 256;
 const CAMERA_CHUNKS: usize = 4;
 const PACKED_MASK_BYTES: usize = CHUNK as usize * CHUNK as usize * 4;
-const SUNSET_VALLEY_TILE_SCALE: f32 = 8.;
+const DEFAULT_TERRAIN_TILE_SCALE: f32 = 8.;
 const TERRAIN_DETAIL: Tgi = Tgi {
     type_id: types::DDS,
     group: 0,
@@ -27,7 +27,8 @@ const TERRAIN_DETAIL: Tgi = Tgi {
 
 /// World paint and the lot frame needed to place its native masks.
 pub struct WorldGround {
-    world: PathBuf,
+    /// Package supplying the terrain paint and its matching terrain geometry.
+    pub(in crate::lot_data) world: PathBuf,
     /// World X/Z of lot corner (0, 0).
     pub lot_origin: [f32; 2],
     /// World X/Z vectors for one metre along the lot's X and Z axes.
@@ -102,6 +103,30 @@ pub struct GroundLayer {
     pub texture: Tgi,
     /// Coverage with world X varying fastest.
     pub coverage: Vec<u8>,
+}
+
+pub(super) fn read_with_base(
+    package: &Package,
+    lot: &lot::Description<'_>,
+    world: &Path,
+    lot_key: Tgi,
+    base_world: Option<&Path>,
+) -> Result<WorldGround> {
+    let Some(base_world) = base_world else {
+        return read(package, lot, world);
+    };
+    let has_terrain = [world_ground::TEXTURES, types::WORLD_TERRAIN_PAINT]
+        .into_iter()
+        .all(|kind| package.entries().iter().any(|entry| entry.tgi == key(kind)));
+    if has_terrain {
+        return read(package, lot, world);
+    }
+    let base = Package::open(base_world).context("open the base world for saved lot terrain")?;
+    ensure!(
+        base.entries().iter().any(|entry| entry.tgi == lot_key),
+        "the base world does not contain the selected saved lot descriptor"
+    );
+    read(&base, lot, base_world).context("read terrain from the base world")
 }
 
 pub(super) fn read(
@@ -204,7 +229,7 @@ pub fn close_color(
                     textures[usize::from(ordinal)],
                     lot_size,
                     output_size,
-                    SUNSET_VALLEY_TILE_SCALE,
+                    DEFAULT_TERRAIN_TILE_SCALE,
                     ground.lot_axes,
                 )?);
             }
@@ -225,7 +250,7 @@ pub fn close_color(
                 .get(&(tile.x, tile.y))
                 .context("world terrain sample outside supported chunks")?;
             let local = at - (tile * CHUNK).as_vec2();
-            let uv = at / SUNSET_VALLEY_TILE_SCALE;
+            let uv = at / DEFAULT_TERRAIN_TILE_SCALE;
             let mut color = Vec3::ZERO;
             for (index, ordinal) in chunk.layers.iter().enumerate() {
                 let mask = chunk.masks[index / 4].sample(local, index % 4);
@@ -612,13 +637,13 @@ struct CloseChunk {
 
 fn read_close_world(ground: &WorldGround, camera_budget: Option<usize>) -> Result<CloseWorld> {
     let world = &ground.world;
-    ensure_sunset_valley_settings(world)?;
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    ensure_default_tile_scale(world, &package)?;
     let bytes = super::resource(&package, key(world_ground::TEXTURES))?;
     let (table, records) = world_ground::parse_chunk_table(&bytes)?;
     ensure!(
-        table.size == [2048; 2],
-        "unsupported Sunset Valley terrain dimensions"
+        table.size.iter().all(|side| *side <= 256 * CHUNK),
+        "world terrain exceeds the packed blend texture coordinate range"
     );
 
     let start = UVec2::from_array(ground.mask_origin);
@@ -738,21 +763,48 @@ impl PackedMask {
     }
 }
 
-fn ensure_sunset_valley_settings(path: &Path) -> Result<()> {
-    let matches = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("Sunset Valley.world"));
-    ensure!(
-        matches,
-        "default terrain tile scale is only verified for Sunset Valley"
-    );
-    // Native TerrainTileScale comes from the optional per-world INI, with a default of 8.
-    match path.with_extension("ini").try_exists() {
-        Ok(false) => Ok(()),
-        Ok(true) => anyhow::bail!("world INI may set a different terrain tile scale"),
-        Err(error) => Err(error).context("check world terrain INI"),
+fn ensure_default_tile_scale(path: &Path, package: &Package) -> Result<()> {
+    let world_ini = Tgi {
+        type_id: 0x1f88_6ead,
+        group: 0,
+        instance: 0x3ec0_cf0c_c4a6_540f,
+    };
+    if let Some(entry) = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == world_ini)
+    {
+        check_tile_scale(&package.read(entry)?)?;
     }
+    for ini in [path.with_extension("ini"), path.with_file_name("World.ini")] {
+        match std::fs::read(&ini) {
+            Ok(bytes) => check_tile_scale(&bytes)
+                .with_context(|| format!("world terrain settings in {}", ini.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("read world terrain settings"),
+        }
+    }
+    Ok(())
+}
+
+fn check_tile_scale(bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes).context("unsupported World.ini encoding")?;
+    ensure!(!text.contains('\0'), "unsupported World.ini encoding");
+    let mut in_world = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.split(';').next().unwrap_or_default().trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_world = section.trim().eq_ignore_ascii_case("WorldSpecificParams");
+        } else if let Some((key, value)) = line.split_once('=') {
+            if in_world && key.trim().eq_ignore_ascii_case("TerrainTileScale") {
+                ensure!(
+                    value.trim().parse::<f32>()? == DEFAULT_TERRAIN_TILE_SCALE,
+                    "world terrain tile scale {value} is unsupported"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_mask(
@@ -975,6 +1027,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_default_tile_scale_from_world_specific_settings() {
+        assert!(check_tile_scale(b"[WorldSpecificParams]\nGameEntryFlyThrough=1").is_ok());
+        assert!(check_tile_scale(
+            b"[Other]\nTerrainTileScale=5\n[worldspecificparams]\nTerrainTileScale=8.0 ; meters"
+        )
+        .is_ok());
+        assert!(check_tile_scale(b"[WorldSpecificParams]\nTerrainTileScale=5").is_err());
+        assert!(check_tile_scale(b"[WorldSpecificParams]\nTerrainTileScale=bad").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the installed Aurora Skies world in OPENHOOD_USER_DIR"]
+    fn installed_aurora_close_terrain_reads_both_authored_blend_masks() -> Result<()> {
+        let world = PathBuf::from(
+            std::env::var_os("OPENHOOD_USER_DIR").context("missing OPENHOOD_USER_DIR")?,
+        )
+        .join("InstalledWorlds/Aurora Skies.world");
+        let package = Package::open(&world)?;
+        let descriptor =
+            super::super::resource(&package, "D063545B:00000000:AE66005049690AF0".parse()?)?;
+        let ground = read(&package, &lot::parse_description(&descriptor)?, &world)?;
+        let close = read_close_world(&ground, None)?;
+        assert_eq!(close.chunks.len(), 1);
+        let chunk = &close.chunks[&(3, 6)];
+        assert_eq!(chunk.layers.len(), 8);
+        assert_eq!(chunk.masks.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn diffuse_mip_filter_combines_linear_rgb_and_alpha_before_world_blending() {
         let base = PreparedTexture {
             size: [2, 1],
@@ -1012,7 +1094,7 @@ mod tests {
         };
         let linear = std::array::from_fn(|i| srgb_to_linear(i as u8));
         let world_point = Vec2::new(1026., 774.);
-        let uv = world_point / SUNSET_VALLEY_TILE_SCALE;
+        let uv = world_point / DEFAULT_TERRAIN_TILE_SCALE;
         let color = sample_diffuse(&image, uv, &linear);
         assert_eq!(color, Vec4::new(0., 0., 1., 1.));
         assert_eq!(

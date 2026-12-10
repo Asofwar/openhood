@@ -91,7 +91,9 @@ fn read_package(
             if !tiles.iter().any(|&tile| footprint.overlaps(tile)) || !seen.insert(instance) {
                 return Ok(None);
             }
-            read_model(package, instance, &descriptor, selected_origin, to_selected).map(Some)
+            let rotation = to_selected * Quat::from_rotation_y(descriptor.heading);
+            let translation = to_selected * (Vec3::from_array(descriptor.origin) - selected_origin);
+            read_model(package, instance, rotation, translation).map(Some)
         })();
         match model {
             Ok(Some(model)) => context.models.push(model),
@@ -146,12 +148,19 @@ impl Footprint {
     }
 }
 
+/// Reads the selected lot's own opaque shell directly in lot-local coordinates.
+pub(in crate::lot_data) fn selected_model(
+    package: &Package,
+    instance: u64,
+) -> Result<ContextModel> {
+    read_model(package, instance, Quat::IDENTITY, Vec3::ZERO)
+}
+
 fn read_model(
     package: &Package,
     instance: u64,
-    descriptor: &lot::Description<'_>,
-    selected_origin: Vec3,
-    to_selected: Quat,
+    rotation: Quat,
+    translation: Vec3,
 ) -> Result<ContextModel> {
     let key = Tgi {
         type_id: types::MODL,
@@ -199,8 +208,6 @@ fn read_model(
         "no opaque distance draw parts"
     );
 
-    let rotation = to_selected * Quat::from_rotation_y(descriptor.heading);
-    let translation = to_selected * (Vec3::from_array(descriptor.origin) - selected_origin);
     for position in &mut source.positions {
         *position = (translation + rotation * Vec3::from_array(*position)).to_array();
     }

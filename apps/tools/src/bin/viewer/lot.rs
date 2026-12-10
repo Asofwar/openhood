@@ -21,7 +21,7 @@ use oh_tools::lot_data::{
     character_demo::{AudioCounts, CourtyardSession},
     demo,
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
+    viewer::{open_lot_with_install, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot},
 };
 use oh_ui::viewer;
 
@@ -181,7 +181,7 @@ impl LotApp {
     pub(super) fn new(
         cc: &eframe::CreationContext<'_>,
         preset: String,
-        sources: Vec<PathBuf>,
+        (sources, game_dir, user_dir): (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>),
         locale: u8,
         cache_mib: usize,
         start_character: bool,
@@ -206,9 +206,10 @@ impl LotApp {
             .spawn(move || {
                 while let Ok(first) = incoming.recv() {
                     let (id, source) = incoming.try_iter().last().unwrap_or(first);
-                    let result = open_lot(
+                    let result = open_lot_with_install(
                         &source,
                         &sources,
+                        (game_dir.as_deref(), user_dir.as_deref()),
                         locale,
                         budget,
                         (&device, &queue),
@@ -303,9 +304,13 @@ impl LotApp {
                         }
                     }
                     self.camera = Some(lot.start);
+                    self.options.view = if lot.has_saved_exterior() {
+                        BuildingView::SavedExterior
+                    } else {
+                        BuildingView::Exterior
+                    };
                     self.loaded = Some(lot);
                     self.frame_status = LotFrameStatus::default();
-                    self.options.view = BuildingView::Exterior;
                     self.options.light.toward_light =
                         clear_noon_direction.unwrap_or_else(|| SceneLight::default().toward_light);
                     self.render_error = None;
@@ -344,10 +349,18 @@ impl LotApp {
             ui.add_space(12.);
             egui::ComboBox::from_label("View")
                 .selected_text(match self.options.view {
+                    BuildingView::SavedExterior => "Saved exterior".into(),
                     BuildingView::Exterior => "Exterior".into(),
                     BuildingView::Cutaway(id) => format!("Level {id}"),
                 })
                 .show_ui(ui, |ui| {
+                    if lot.has_saved_exterior() {
+                        ui.selectable_value(
+                            &mut self.options.view,
+                            BuildingView::SavedExterior,
+                            "Saved exterior",
+                        );
+                    }
                     ui.selectable_value(&mut self.options.view, BuildingView::Exterior, "Exterior");
                     for level in &lot.levels {
                         ui.selectable_value(
@@ -357,17 +370,19 @@ impl LotApp {
                         );
                     }
                 });
-            egui::ComboBox::from_label("Roof")
-                .selected_text(roof_label(self.options.roofs))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        RoofVisibility::ExteriorOnly,
-                        RoofVisibility::Always,
-                        RoofVisibility::Hidden,
-                    ] {
-                        ui.selectable_value(&mut self.options.roofs, mode, roof_label(mode));
-                    }
-                });
+            if self.options.view != BuildingView::SavedExterior {
+                egui::ComboBox::from_label("Roof")
+                    .selected_text(roof_label(self.options.roofs))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            RoofVisibility::ExteriorOnly,
+                            RoofVisibility::Always,
+                            RoofVisibility::Hidden,
+                        ] {
+                            ui.selectable_value(&mut self.options.roofs, mode, roof_label(mode));
+                        }
+                    });
+            }
             ui.checkbox(&mut self.options.light.shadows, "Shadows");
             if self.clear_noon {
                 ui.label("Clear noon");
@@ -378,19 +393,21 @@ impl LotApp {
             ui.add_space(12.);
             ui.separator();
             ui.add_space(10.);
-            ui.strong("Objects");
-            ui.label(format!(
-                "{} visible of {}",
-                self.frame_status.drawn, self.frame_status.placed
-            ));
-            if self.frame_status.loading != 0 {
-                ui.label(format!("{} loading", self.frame_status.loading));
-            }
-            if self.frame_status.over_budget != 0 {
+            if self.options.view != BuildingView::SavedExterior {
+                ui.strong("Objects");
                 ui.label(format!(
-                    "{} skipped by GPU budget",
-                    self.frame_status.over_budget
+                    "{} visible of {}",
+                    self.frame_status.drawn, self.frame_status.placed
                 ));
+                if self.frame_status.loading != 0 {
+                    ui.label(format!("{} loading", self.frame_status.loading));
+                }
+                if self.frame_status.over_budget != 0 {
+                    ui.label(format!(
+                        "{} skipped by GPU budget",
+                        self.frame_status.over_budget
+                    ));
+                }
             }
             if !self.frame_status.issues.is_empty() {
                 let count = self.frame_status.issues.len();
