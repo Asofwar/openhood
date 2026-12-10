@@ -1599,3 +1599,106 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn baked_near_world_paint_never_samples_finer_than_its_texel() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let base = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+
+    // A 256 texel layer tiles every 8 m, so a 0.5 m baked texel covers 16 texels: mip 4.
+    let near_colors = [(0..=8)
+        .map(|level| {
+            let rgba = match level {
+                0 => [255, 0, 0, 255],
+                1..=3 => [0, 255, 0, 255],
+                _ => [0, 0, 255, 255],
+            };
+            solid_texture(256 >> level, rgba)
+        })
+        .collect()];
+    let far_colors = [vec![solid_texture(2, [255, 255, 0, 255])]];
+    let masks = [[0, 128, 128, 128].repeat(256 * 256)];
+    let origin = [252.0, 16.0];
+    let axes = [[1.0, 0.0], [0.0, 1.0]];
+    let near = WorldTerrainPaint {
+        origin,
+        axes,
+        detail: 1.0,
+        colors: &near_colors,
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &masks,
+        }],
+    };
+    let far = WorldTerrainPaint {
+        origin,
+        axes,
+        detail: 1.0,
+        colors: &far_colors,
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    preview.set_world_terrain_lod_paint(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        (&near, &far),
+        4 * 1024 * 1024,
+    )?;
+
+    let light = SceneLight {
+        toward_light: [0.0, 1.0, 0.0],
+        shadows: false,
+        timestamps: false,
+    };
+    let mut centers = [[0; 4]; 2];
+    for (texel, center) in [0.0, 0.5].into_iter().zip(&mut centers) {
+        mesh.set_world_terrain_near_detail(&queue, 0b1, texel);
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch {
+                mesh: &mesh,
+                parts: None,
+            }],
+            objects: None,
+        };
+        let camera = CameraView::look_at([2.0, 1.0, 4.0], [2.0, 0.0, 4.0], 1.0, [0.1, 100.0])?;
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        *center = pixels[48 * 97 + 48];
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("baked world paint GPU validation: {error}");
+    }
+    let [full, baked] = centers;
+    assert!(
+        full[0] > 192 && full[1] < 64 && full[2] < 64,
+        "full detail should sample the red base mip up close, got {full:?}"
+    );
+    assert!(
+        baked[2] > 160 && baked[0] < 64,
+        "baked detail should sample the 0.5 m footprint mip, got {baked:?}"
+    );
+    Ok(())
+}

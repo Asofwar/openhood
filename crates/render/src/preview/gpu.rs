@@ -223,12 +223,25 @@ impl GpuMesh {
     ///
     /// Bit order is the same as the nearby chunk list supplied to the upload.
     pub fn set_world_terrain_near_chunks(&self, queue: &Queue, near_chunks: u8) {
+        self.set_world_terrain_near_detail(queue, near_chunks, 0.);
+    }
+
+    /// Selects nearby chunks and the texel size of their baked low-detail color.
+    ///
+    /// A positive `baked_texel_metres` blurs nearby color layers to at least that world
+    /// footprint, as the low-detail mode bakes them into one texture per chunk.
+    pub fn set_world_terrain_near_detail(
+        &self,
+        queue: &Queue,
+        near_chunks: u8,
+        baked_texel_metres: f32,
+    ) {
         if let Some(lod) = self
             .terrain_paint
             .as_ref()
             .and_then(|paint| paint.lod.as_ref())
         {
-            lod.set_near_chunks(queue, near_chunks);
+            lod.set_near_chunks(queue, near_chunks, baked_texel_metres);
         }
     }
 

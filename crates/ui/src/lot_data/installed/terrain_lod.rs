@@ -4,6 +4,8 @@ const CHUNK_METRES: f32 = 256.0;
 const NEAR_RADIUS_METRES: f32 = 181.119_34;
 const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
 const MAX_CHUNKS: usize = 4;
+/// The low-detail mode bakes each 256 m chunk into a 512 texel color texture.
+const BAKED_TEXEL_METRES: f32 = CHUNK_METRES / 512.0;
 
 /// The three Draw Distance settings stored in an installed game profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +135,15 @@ impl TerrainLod {
         self.advanced_rendering_off
     }
 
+    /// Returns the world size of a nearby color texel, or zero for the full-detail layers.
+    pub(in crate::lot_data) fn near_baked_texel_metres(self) -> f32 {
+        if self.advanced_rendering_off {
+            BAKED_TEXEL_METRES
+        } else {
+            0.0
+        }
+    }
+
     /// Returns a bit for each source chunk that requests the native close material.
     pub(in crate::lot_data) fn near_chunks(
         self,
@@ -140,15 +151,16 @@ impl TerrainLod {
         eye_y: f32,
         origins: &[[u32; 2]],
     ) -> u8 {
-        if self.advanced_rendering_off
-            || !eye_y.is_finite()
+        if !eye_y.is_finite()
             || eye_y > MAX_NEAR_EYE_HEIGHT
             || !anchor.into_iter().all(f32::is_finite)
         {
             return 0;
         }
         let [x, z] = anchor.map(snap);
-        let radius = if self.boost { 3.0 } else { 1.0 } * NEAR_RADIUS_METRES;
+        // Disabled Advanced Rendering selects the low-detail mode, which ignores the boost.
+        let boost = self.boost && !self.advanced_rendering_off;
+        let radius = if boost { 3.0 } else { 1.0 } * NEAR_RADIUS_METRES;
         let mut near = 0;
         for (ordinal, &[origin_x, origin_z]) in origins.iter().take(MAX_CHUNKS).enumerate() {
             let distance = (x - origin_x as f32).abs().max((z - origin_z as f32).abs());
@@ -178,6 +190,19 @@ mod tests {
         for (quality, expected) in [(1, 0b0010), (2, 0b0111), (3, 0b0111)] {
             let lod = TerrainLod::from_settings(&format!("TerrainQuality={quality}"), "");
             assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), expected);
+            assert_eq!(lod.near_baked_texel_metres(), 0.0);
+        }
+    }
+
+    #[test]
+    fn disabled_advanced_rendering_keeps_baked_near_chunks_without_boost() {
+        for quality in 1..=3 {
+            let lod = TerrainLod::from_settings(
+                &format!("AdvancedRendering=0\nTerrainQuality={quality}"),
+                "",
+            );
+            assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), 0b0010);
+            assert_eq!(lod.near_baked_texel_metres(), 0.5);
         }
     }
 
@@ -294,7 +319,8 @@ mod tests {
         let defaults = TerrainLod::from_settings("", device);
         assert!(defaults.force_minspec_shaders());
         assert!(defaults.boost);
-        assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0);
+        assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0b0010);
+        assert_eq!(defaults.near_baked_texel_metres(), 0.5);
 
         let options = "\u{feff}[OPTIONS]\nadvancedrendering=0\nAdvancedRendering = 1 ; saved\n\
                        TerrainQuality=invalid\n[other]\nTerrainQuality=1";
