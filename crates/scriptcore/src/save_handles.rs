@@ -318,7 +318,8 @@ fn saved_placed_locations(
         .filter(|object| object.group == global_group && object.spatial.sim)
         .filter_map(|object| {
             let location = object.location?;
-            if location.flags != 2 || location.level == i32::MAX {
+            // The original Location loader sets bit 1 after reading the saved flags.
+            if !matches!(location.flags, 0 | 2) || location.level == i32::MAX {
                 return None;
             }
             let local = [location.x, location.z];
@@ -515,6 +516,71 @@ fn stage_native_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_dbpf::{Package, PackageWriter};
+    use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+
+    #[test]
+    fn saved_sim_location_resolves_with_or_without_the_load_flag() -> Result<()> {
+        let lot_id = 42;
+        let group = 90;
+        let frame = NativeGroupFrame::default();
+        let lot = SavedLotFootprint {
+            frame,
+            dimensions: [2, 2],
+            level_range: [-1, 0],
+        };
+        let mut bytes = Vec::new();
+        for field in [1_u32, 2, 2, 2] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for room in 0_i16..32 {
+            bytes.extend(room.to_le_bytes());
+        }
+        let mut writer = PackageWriter::new();
+        writer.add(lot::rooms::resource_key(lot_id), &bytes, false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let states = [(1, 0, 0), (2, 2, 0), (3, 0, i32::MAX)].map(|(guid, flags, level)| {
+            NativeObjectState {
+                guid,
+                group,
+                group_origin: frame.origin,
+                group_heading: frame.heading,
+                destination_frame: Some(frame),
+                spatial: NativeSpatialComponents {
+                    sim: true,
+                    ..NativeSpatialComponents::default()
+                },
+                sacs: false,
+                catalog: None,
+                preset: None,
+                visual: None,
+                managed_record: None,
+                transform: Some(NativeTransform {
+                    position: [1.75, 0.0, 0.25],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    parent: None,
+                }),
+                location: Some(NativeLocation {
+                    flags,
+                    x: 1.75,
+                    z: 0.25,
+                    level,
+                }),
+            }
+        });
+        let world = NativeObjects::from_saved(states)?;
+        let locations =
+            saved_placed_locations(&package, &world, group, &HashMap::from([(lot_id, lot)]));
+        assert_eq!(locations.len(), 2);
+        for guid in [1, 2] {
+            let location = &locations[&guid];
+            assert_eq!(
+                (location.lot, location.level, location.room),
+                (lot_id, 0, Some(25))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn saved_lot_membership_requires_one_matching_rotated_footprint() {
