@@ -35,6 +35,8 @@ pub mod rcol;
 pub mod rig;
 /// Block-encoded managed assemblies and their PE/CLI metadata.
 pub mod s3sa;
+/// Swarm visual effects and particle data.
+pub mod swarm;
 /// Active-household identity metadata from a local save.
 pub mod save_metadata;
 /// Persisted native payload tables in saved worlds.
