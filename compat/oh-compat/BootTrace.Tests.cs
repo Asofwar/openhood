@@ -136,7 +136,7 @@ public static class BootTraceTests
         try
         {
             int status;
-            var result = InvokeQuery(query, typeof(QueryTarget), 7, out status, 2, 90, ulong.MaxValue, 3, 4, 2, 5);
+            var result = InvokeQuery(query, typeof(QueryTarget), 8, out status, 2, 90, ulong.MaxValue, 3, 4, 4, 2, 5);
             Require(status == 1 && result != null && result.GetType() == typeof(QueryTarget[]),
                 "matching staged entries keep a query unresolved without joining its typed result");
             Require(result.Length == 3 && ReferenceEquals(result.GetValue(0), second)
@@ -169,6 +169,13 @@ public static class BootTraceTests
                 "an uncertain typed match without confirmed results returns null with an unresolved status");
             Require(InvokeQuery(query, typeof(QueryTarget), 1, out status, 4) == null && status == 1,
                 "a pending target is distinguishable from a settled empty query");
+            Require((int)scopeType.GetField("QueriesWaitingForSavedPostLoad", instance).GetValue(scope) == 4,
+                "a query counts one saved post-load dependency even with multiple matching staged entries");
+            Require((string)scopeType.GetField("FirstSavedPostLoadQuery", instance).GetValue(scope)
+                == typeof(QueryTarget).FullName + " GUID 0000000000000004",
+                "the diagnostics identify the first requested type and missing initialized proxy");
+            Require((int)scopeType.GetField("QueriesWaitingForPlacement", instance).GetValue(scope) == 3,
+                "unconfirmed placement of a registered target is counted separately");
             Require(InvokeQuery(query, null, 0, out status, 4) == null && status == 0,
                 "a null requested type has no matches");
             Require(InvokeQuery(query, new object(), 1, out status, 4) == null && status == -1,
@@ -384,6 +391,8 @@ public static class BootTraceTests
             int status;
             Require(InvokeQuery(query, typeof(QueryTarget), 1, out status, guid) == null && status == 1,
                 "an initializing target is unresolved in an ordinary query");
+            Require((int)scope.GetType().GetField("QueriesWaitingForCreatedProxy", instance).GetValue(scope) == 1,
+                "diagnostics distinguish an initializing creation from a staged saved proxy");
 
             entryType.GetField("Ready", instance).SetValue(entry, true);
             Require(ReferenceEquals(resolve(0), proxy) && ReferenceEquals(resolve(1), proxy),

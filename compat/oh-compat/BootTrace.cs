@@ -63,6 +63,10 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
+            internal int QueriesWaitingForSavedPostLoad;
+            internal int QueriesWaitingForCreatedProxy;
+            internal int QueriesWaitingForPlacement;
+            internal string FirstSavedPostLoadQuery;
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
             {
@@ -687,6 +691,13 @@ namespace OpenHood.Compat
             finally
             {
                 Volatile.Write(ref postLoadProxyScope, null);
+                int saved = Volatile.Read(ref scope.QueriesWaitingForSavedPostLoad);
+                int created = Volatile.Read(ref scope.QueriesWaitingForCreatedProxy);
+                int placement = Volatile.Read(ref scope.QueriesWaitingForPlacement);
+                if (saved != 0 || created != 0 || placement != 0)
+                    Stage("saved queries awaiting InitObjects (" + saved + "), created proxy publication ("
+                        + created + "), placement (" + placement + "); first awaiting InitObjects: "
+                        + (Volatile.Read(ref scope.FirstSavedPostLoadQuery) ?? "none"));
             }
         }
 
@@ -1099,13 +1110,16 @@ namespace OpenHood.Compat
                 Dictionary<ulong, object> promoted = Volatile.Read(ref scope.Promoted);
                 List<object> matches = null;
                 uint matched = 0;
-                bool unresolved = false;
+                ulong? firstSavedGuid = null;
+                bool awaitingCreatedProxy = false;
+                bool awaitingPlacement = false;
                 for (int index = 0; index < count; ++index)
                 {
                     ulong guid = unchecked((ulong)Marshal.ReadInt64(ids, index * sizeof(ulong)));
                     object proxy = null;
                     bool registered = promoted != null && promoted.TryGetValue(guid, out proxy);
-                    if (!registered && !scope.Proxies.TryGetValue(guid, out proxy))
+                    bool staged = !registered && scope.Proxies.TryGetValue(guid, out proxy);
+                    if (!registered && !staged)
                     {
                         proxy = FindCreatedProxy(scope, guid, out registered);
                         if (proxy == null)
@@ -1114,9 +1128,17 @@ namespace OpenHood.Compat
                     object target = scope.Target.GetValue(proxy, null);
                     if (!requestedType.IsInstanceOfType(target))
                         continue;
-                    if (!registered || index >= confirmedCount)
+                    if (!registered)
                     {
-                        unresolved = true;
+                        if (staged)
+                            firstSavedGuid = firstSavedGuid ?? guid;
+                        else
+                            awaitingCreatedProxy = true;
+                        continue;
+                    }
+                    if (index >= confirmedCount)
+                    {
+                        awaitingPlacement = true;
                         continue;
                     }
                     ++matched;
@@ -1135,7 +1157,19 @@ namespace OpenHood.Compat
                         array.SetValue(matches[index], index);
                     result = OpaqueReferenceMarshaler.TransferResult(array);
                 }
-                status = unresolved ? 1 : 0;
+                if (firstSavedGuid.HasValue)
+                {
+                    if (Volatile.Read(ref scope.FirstSavedPostLoadQuery) == null)
+                        Interlocked.CompareExchange(ref scope.FirstSavedPostLoadQuery,
+                            (requestedType.FullName ?? requestedType.Name) + " GUID "
+                            + firstSavedGuid.Value.ToString("X16"), null);
+                    Interlocked.Increment(ref scope.QueriesWaitingForSavedPostLoad);
+                }
+                if (awaitingCreatedProxy)
+                    Interlocked.Increment(ref scope.QueriesWaitingForCreatedProxy);
+                if (awaitingPlacement)
+                    Interlocked.Increment(ref scope.QueriesWaitingForPlacement);
+                status = firstSavedGuid.HasValue || awaitingCreatedProxy || awaitingPlacement ? 1 : 0;
                 return matched;
             }
             catch (Exception error)
