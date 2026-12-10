@@ -32,8 +32,8 @@ CASP хранит описание LOD и список визуальных сс
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo run --release --locked -p oh-tools --bin s3inspect -- cas-parts
-rtk proxy cargo test --release --locked -p oh-tools --test installed_cas_parts -- --ignored --nocapture
+cargo run --release --locked -p oh-tools --bin s3inspect -- cas-parts
+cargo test --release --locked -p oh-tools --test installed_cas_parts -- --ignored --nocapture
 ```
 
 ## Источники

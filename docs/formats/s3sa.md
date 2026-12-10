@@ -28,8 +28,8 @@
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- assemblies
-rtk proxy cargo test --locked -p oh-tools --test s3sa -- --ignored --nocapture
+cargo run --locked -p oh-tools --bin s3inspect -- assemblies
+cargo test --locked -p oh-tools --test s3sa -- --ignored --nocapture
 ```
 
 По умолчанию команда работает в памяти и печатает строки с TGI, пакетом, именем модуля, версией метаданных и размером. `--extract <dir>` создаёт отдельные DLL с именами по TGI для локальной отладки. Уже существующие файлы сохраняются. Извлечённые сборки нельзя коммитить.

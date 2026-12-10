@@ -15,9 +15,9 @@
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo run --release --locked -p oh-tools --bin s3inspect -- native-api $env:OPENHOOD_GAME_DIR --format json
-rtk proxy cargo run --release --locked -p oh-tools --bin s3inspect -- native-api $env:OPENHOOD_GAME_DIR --format md --templates "$env:TEMP\openhood-scriptcore-specs"
-rtk proxy cargo test --release --locked -p oh-tools --test s3sa -- --ignored --nocapture
+cargo run --release --locked -p oh-tools --bin s3inspect -- native-api $env:OPENHOOD_GAME_DIR --format json
+cargo run --release --locked -p oh-tools --bin s3inspect -- native-api $env:OPENHOOD_GAME_DIR --format md --templates "$env:TEMP\openhood-scriptcore-specs"
+cargo test --release --locked -p oh-tools --test s3sa -- --ignored --nocapture
 ```
 
 Проверено на Steam 1.67.2.024037. Из трёх пакетов `Game/Bin` прочитаны 10 сборок. В `ScriptCore` 1 930 P/Invoke и 2 InternalCall. Из них 148 P/Invoke ссылаются на `Sims3Common`, 1 638 на `Sims3Common.dll`, 144 на `UTFConnector.dll`. Отчёт Markdown на локальной установке сформирован примерно за 0,3 секунды запущенным release-бинарником. Шаблоны охватывают все 139 именованных типов ScriptCore, у 50 из них есть нативные методы. Каталог профиля `C:\Users\Admin\OneDrive\Documents\Electronic Arts\The Sims 3` к проверке метаданных не подключался.
@@ -32,7 +32,7 @@ rtk proxy cargo test --release --locked -p oh-tools --test s3sa -- --ignored --n
 $gameDir = 'D:\OpenHood\The Sims 3'
 $monoRoot = 'C:\Program Files\Mono'
 $monoProfile = Join-Path $monoRoot 'lib\mono\4.5'
-rtk proxy cargo run --release --locked -p oh-tools --bin s3inspect -- bcl-compat $gameDir $monoProfile
+cargo run --release --locked -p oh-tools --bin s3inspect -- bcl-compat $gameDir $monoProfile
 ```
 
 Ключ сопоставления учитывает сборку и тип владельца, вид члена, сигнатуру, соглашение о вызове и число параметров обобщённого метода. Для экземпляра обобщённого типа проверяются арность объявления, вид типа и открытая сигнатура. Перенаправления внутри трёх библиотек учитываются и для ссылок в сигнатурах. Совпадение объявления по метаданным ещё требует проверки разрешения сборок, доступности члена и вызова в среде.
