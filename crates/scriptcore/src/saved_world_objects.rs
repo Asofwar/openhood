@@ -31,6 +31,8 @@ pub(crate) struct SavedWorldObjects {
     pub(crate) groups: Vec<SavedWorldGroup>,
     pub(crate) objects: Vec<SavedWorldObject>,
     pub(crate) substitution_requests: Vec<resource_substitutions::SubstitutionRequest>,
+    /// Dependency signature tables by group ID; a lot's group shares its lot ID.
+    pub(crate) group_signatures: HashMap<u64, resource_substitutions::GroupSignatures>,
 }
 
 #[derive(Debug)]
@@ -128,6 +130,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     let mut group_records = HashMap::new();
     let mut objects = Vec::new();
     let mut substitution_requests = Vec::new();
+    let mut group_signatures = HashMap::new();
     let mut guids = HashSet::new();
     let mut task_stack_slots = HashSet::new();
     let mut managed_records = HashSet::new();
@@ -212,6 +215,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
             })
             .with_context(|| format!("parse placements for saved group {group_id:016X}"))?;
         join?;
+        group_signatures.insert(group_id, signatures);
     }
 
     ensure!(
@@ -242,6 +246,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         groups,
         objects,
         substitution_requests,
+        group_signatures,
         lot_added: manager_order.lot_added,
     })
 }

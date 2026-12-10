@@ -3,7 +3,7 @@
 //! The Steam 1.67 loader compares group signatures with mounted SignatureMap
 //! resources before trying the two catalog keys (RVA 0x539ECC).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -22,9 +22,11 @@ const WORLD_LOAD_HEADER: Tgi = Tgi {
 type Signatures = HashMap<u64, u32>;
 
 #[derive(Debug)]
-pub(super) struct GroupSignatures {
+pub(crate) struct GroupSignatures {
     object_keys: Signatures,
     visuals: Signatures,
+    /// Every OBJK and VPXY row in file order, as the lot loader walks them.
+    rows: Vec<(u32, u64, u32)>,
 }
 
 impl GroupSignatures {
@@ -34,13 +36,23 @@ impl GroupSignatures {
             u32::from_le_bytes(version) == 20,
             "unsupported OBJN signature header"
         );
-        let (kind, object_keys) = read_table(&mut bytes)?;
+        let (kind, object_rows) = read_rows(&mut bytes)?;
         ensure!(kind == types::OBJK, "missing OBJN object signature table");
-        let (kind, visuals) = read_table(&mut bytes)?;
+        let (kind, visual_rows) = read_rows(&mut bytes)?;
         ensure!(kind == types::VPXY, "missing OBJN visual signature table");
+        let rows = object_rows
+            .iter()
+            .map(|&(key, signature)| (types::OBJK, key, signature))
+            .chain(
+                visual_rows
+                    .iter()
+                    .map(|&(key, signature)| (types::VPXY, key, signature)),
+            )
+            .collect();
         Ok(Self {
-            object_keys,
-            visuals,
+            object_keys: first_signatures(object_rows),
+            visuals: first_signatures(visual_rows),
+            rows,
         })
     }
 
@@ -65,6 +77,7 @@ pub(crate) struct SavedSignatures {
 #[derive(Debug)]
 pub(crate) struct SubstitutionRequest {
     guid: u64,
+    group_id: u64,
     catalog: Option<Tgi>,
     alternate: Tgi,
     visual: Option<Tgi>,
@@ -75,6 +88,7 @@ impl SubstitutionRequest {
     pub(super) fn from_object(object: &SavedWorldObject) -> Option<Self> {
         Some(Self {
             guid: object.guid,
+            group_id: object.group_id,
             catalog: object.catalog,
             alternate: object.preset?,
             visual: object.visual,
@@ -91,7 +105,7 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
     Ok(*value)
 }
 
-fn read_table(bytes: &mut &[u8]) -> Result<(u32, Signatures)> {
+fn read_rows(bytes: &mut &[u8]) -> Result<(u32, Vec<(u64, u32)>)> {
     ensure!(
         u32::from_le_bytes(take(bytes)?) == 1,
         "unsupported signature map version"
@@ -99,13 +113,26 @@ fn read_table(bytes: &mut &[u8]) -> Result<(u32, Signatures)> {
     let kind = u32::from_le_bytes(take(bytes)?);
     let count = u32::from_le_bytes(take(bytes)?) as usize;
     ensure!(count <= bytes.len() / 12, "truncated object signature map");
-    let mut signatures = HashMap::new();
+    let mut rows = Vec::with_capacity(count);
     for _ in 0..count {
         let key = u64::from_le_bytes(take(bytes)?);
         let signature = u32::from_le_bytes(take(bytes)?);
+        rows.push((key, signature));
+    }
+    Ok((kind, rows))
+}
+
+fn first_signatures(rows: Vec<(u64, u32)>) -> Signatures {
+    let mut signatures = HashMap::new();
+    for (key, signature) in rows {
         signatures.entry(key).or_insert(signature);
     }
-    Ok((kind, signatures))
+    signatures
+}
+
+fn read_table(bytes: &mut &[u8]) -> Result<(u32, Signatures)> {
+    let (kind, rows) = read_rows(bytes)?;
+    Ok((kind, first_signatures(rows)))
 }
 
 #[derive(Default)]
@@ -149,6 +176,10 @@ pub(crate) struct ObjnSubstitutions {
     pub(crate) refreshed_catalogs: usize,
     pub(crate) substitutions: Vec<(u64, Tgi)>,
     pub(crate) unresolved: usize,
+    /// Groups with a row loaded through its alternate catalog.
+    pub(crate) alternate_groups: HashSet<u64>,
+    /// Groups with a row whose catalog path is unknown.
+    pub(crate) unresolved_groups: HashSet<u64>,
 }
 
 impl ObjnSubstitutions {
@@ -228,8 +259,14 @@ pub(crate) fn audit(
         match signatures.resolve(request, &mut catalog_exists)? {
             Resolution::Direct => report.matching_signatures += 1,
             Resolution::PrimaryRefresh => report.refreshed_catalogs += 1,
-            Resolution::Alternate => report.substitutions.push((request.guid, request.alternate)),
-            Resolution::Unresolved => report.unresolved += 1,
+            Resolution::Alternate => {
+                report.alternate_groups.insert(request.group_id);
+                report.substitutions.push((request.guid, request.alternate));
+            }
+            Resolution::Unresolved => {
+                report.unresolved_groups.insert(request.group_id);
+                report.unresolved += 1;
+            }
         }
     }
     Ok(report)
@@ -323,6 +360,38 @@ impl InstalledSignatures {
     }
 }
 
+/// Whether the lot loader marks a group refreshed (Steam 1.67, RVA 0xC70320).
+///
+/// `None` when a row depends on installed signature copies that disagree or the
+/// catalog path of one of its objects is unknown.
+pub(crate) fn lot_was_refreshed(
+    installed: &InstalledSignatures,
+    group: &GroupSignatures,
+    group_id: u64,
+    objects: &ObjnSubstitutions,
+) -> Option<bool> {
+    let mut unresolved = objects.unresolved_groups.contains(&group_id);
+    for &(kind, instance, authored) in &group.rows {
+        let maps = if kind == types::OBJK {
+            &installed.object_keys
+        } else {
+            &installed.visuals
+        };
+        match maps.get(&instance) {
+            None => return Some(true),
+            Some(Some(actual)) if actual.wrapping_add(1) != authored || *actual == 0 => {
+                return Some(true)
+            }
+            Some(Some(_)) => {}
+            Some(None) => unresolved = true,
+        }
+    }
+    if objects.alternate_groups.contains(&group_id) {
+        return Some(true);
+    }
+    (!unresolved).then_some(false)
+}
+
 /// Instances routed to the OBJK and VPXY signature maps by the version-20 reader.
 fn dependency_instances(catalog: Option<Tgi>, visual: Option<Tgi>) -> Option<(u64, u64)> {
     let key = catalog?;
@@ -382,6 +451,7 @@ mod tests {
         };
         let mut request = SubstitutionRequest {
             guid: 1,
+            group_id: 2,
             catalog: Some(catalog),
             alternate,
             visual: Some(visual),
@@ -417,6 +487,71 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
         assert!(read_table(&mut bytes.as_slice()).is_err());
+    }
+
+    fn group(objects: &[(u64, u32)], visuals: &[(u64, u32)]) -> Result<GroupSignatures> {
+        let mut bytes = 20u32.to_le_bytes().to_vec();
+        for (kind, rows) in [(types::OBJK, objects), (types::VPXY, visuals)] {
+            for word in [1, kind, rows.len() as u32] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for (key, signature) in rows {
+                bytes.extend(key.to_le_bytes());
+                bytes.extend(signature.to_le_bytes());
+            }
+        }
+        GroupSignatures::read(&bytes)
+    }
+
+    #[test]
+    fn a_lot_is_refreshed_by_a_changed_missing_or_alternate_dependency() -> Result<()> {
+        let installed = InstalledSignatures {
+            object_keys: HashMap::from([(3, Some(7)), (4, None), (6, Some(0))]),
+            visuals: HashMap::from([(5, Some(9))]),
+        };
+        let none = ObjnSubstitutions::default();
+        let current = group(&[(3, 8)], &[(5, 10)])?;
+        assert_eq!(
+            lot_was_refreshed(&installed, &current, 1, &none),
+            Some(false)
+        );
+        let changed = group(&[(3, 8)], &[(5, 11)])?;
+        assert_eq!(
+            lot_was_refreshed(&installed, &changed, 1, &none),
+            Some(true)
+        );
+        let missing = group(&[(9, 1)], &[])?;
+        assert_eq!(
+            lot_was_refreshed(&installed, &missing, 1, &none),
+            Some(true)
+        );
+        let zero = group(&[(6, 1)], &[])?;
+        assert_eq!(lot_was_refreshed(&installed, &zero, 1, &none), Some(true));
+        let conflicting = group(&[(4, 1)], &[])?;
+        assert_eq!(lot_was_refreshed(&installed, &conflicting, 1, &none), None);
+        let conflicting_and_changed = group(&[(4, 1)], &[(5, 1)])?;
+        assert_eq!(
+            lot_was_refreshed(&installed, &conflicting_and_changed, 1, &none),
+            Some(true)
+        );
+        let alternate = ObjnSubstitutions {
+            alternate_groups: HashSet::from([1]),
+            ..ObjnSubstitutions::default()
+        };
+        assert_eq!(
+            lot_was_refreshed(&installed, &current, 1, &alternate),
+            Some(true)
+        );
+        assert_eq!(
+            lot_was_refreshed(&installed, &current, 2, &alternate),
+            Some(false)
+        );
+        let unknown = ObjnSubstitutions {
+            unresolved_groups: HashSet::from([1]),
+            ..ObjnSubstitutions::default()
+        };
+        assert_eq!(lot_was_refreshed(&installed, &current, 1, &unknown), None);
+        Ok(())
     }
 
     #[test]

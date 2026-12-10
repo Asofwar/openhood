@@ -284,6 +284,29 @@ pub(crate) fn tomb_room(guid: u64) -> i16 {
     })
 }
 
+/// `World_LotWasRefreshedImpl`: whether loading the lot refreshed its catalog objects.
+pub(crate) fn lot_was_refreshed(lot: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return false;
+    };
+    if !reader.lot_ids.contains(&lot) {
+        return false;
+    }
+    match reader.refreshed_lots.get(&lot) {
+        // A lot without a saved object group is never marked.
+        None => false,
+        Some(Some(refreshed)) => *refreshed,
+        Some(None) => {
+            drop(readers);
+            record_unimplemented("World_LotWasRefreshedImpl");
+            false
+        }
+    }
+}
+
 /// Which text a lot query returns.
 #[derive(Clone, Copy)]
 pub(crate) enum LotText {

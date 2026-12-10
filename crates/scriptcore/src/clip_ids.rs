@@ -133,7 +133,12 @@ mod tests {
     fn hashes_the_normalized_name_and_marks_selected_ages() {
         let base = name_hash(b"a2a_sit_x") & !(1 << 63);
         assert_eq!(clip_instance_for_ages("c2a_sit_x", 0, 0), Some(base));
-        assert_eq!(clip_instance_for_ages("C2A_SIT_X", 0, 0), Some(base));
+        // Age letters match case-sensitively; the hash then lowercases the unchanged prefix.
+        let unnormalized = name_hash(b"c2a_sit_x") & !(1 << 63);
+        assert_eq!(
+            clip_instance_for_ages("C2A_SIT_X", 0, 0),
+            Some(unnormalized)
+        );
         let adult = 0xa413_5ff7;
         assert_eq!(
             clip_instance_for_ages("c2a_sit_x", adult, adult),

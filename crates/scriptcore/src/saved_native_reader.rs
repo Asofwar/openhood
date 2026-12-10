@@ -133,6 +133,9 @@ struct Reader {
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
     components: HashMap<u64, component_queries::SavedComponents>,
+    /// `Some(refreshed)` per saved group; `None` when the result is unknown.
+    #[cfg(native_stubs)]
+    refreshed_lots: HashMap<u64, Option<bool>>,
     #[cfg(native_stubs)]
     footprints: HashMap<u64, footprints::ObjectFootprint>,
     world: NativeObjects,
@@ -307,6 +310,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             components: HashMap::new(),
             #[cfg(native_stubs)]
+            refreshed_lots: HashMap::new(),
+            #[cfg(native_stubs)]
             footprints: HashMap::new(),
             world,
             #[cfg(native_stubs)]
@@ -411,6 +416,21 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        Ok(())
+    }
+
+    /// Installs the lot refresh flags answered by `World_LotWasRefreshedImpl`.
+    #[cfg(native_stubs)]
+    pub(crate) fn set_refreshed_lots(&self, refreshed: HashMap<u64, Option<bool>>) -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+        readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == self.handle)
+            .context("saved native reader was unmounted")?
+            .refreshed_lots = refreshed;
         Ok(())
     }
 

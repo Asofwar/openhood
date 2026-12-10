@@ -1088,6 +1088,27 @@ fn stage_native_world(
             None
         }
     };
+    let refreshed_lots: HashMap<u64, Option<bool>> = saved
+        .group_signatures
+        .iter()
+        .map(|(&group_id, group)| {
+            let refreshed = match (&signatures, &substitutions) {
+                (Ok(installed), Ok(report)) => {
+                    resource_substitutions::lot_was_refreshed(installed, group, group_id, report)
+                }
+                _ => None,
+            };
+            (group_id, refreshed)
+        })
+        .collect();
+    let _ =
+        writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tChecked saved group refresh flags ({} refreshed, {} unchanged, {} unknown)",
+        refreshed_lots.values().filter(|flag| **flag == Some(true)).count(),
+        refreshed_lots.values().filter(|flag| **flag == Some(false)).count(),
+        refreshed_lots.values().filter(|flag| flag.is_none()).count()
+    );
     match substitutions {
         Ok(report) => {
             let _ = writeln!(
@@ -1323,6 +1344,7 @@ fn stage_native_world(
             .collect();
         handles.set_visual_bindings(bindings, animation_rigs)?;
     }
+    handles.set_refreshed_lots(refreshed_lots)?;
     handles.set_components(
         saved
             .objects
