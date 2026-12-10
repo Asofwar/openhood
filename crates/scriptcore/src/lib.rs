@@ -63,7 +63,8 @@ mod name_guid_lookup;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod native;
-#[cfg(native_stubs)]
+#[cfg(any(native_stubs, test))]
+#[cfg_attr(not(native_stubs), allow(dead_code))]
 mod object_audio;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
