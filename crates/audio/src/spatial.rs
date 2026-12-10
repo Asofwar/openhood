@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::SAMPLE_RATE;
+use crate::{PanParams, SAMPLE_RATE};
 
 /// Distance response of a positional voice, from its resolved audio tuning.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,23 +121,37 @@ impl Listener {
         d.iter().map(|x| x * x).sum::<f32>().sqrt()
     }
 
-    /// TS3W 0x8A1F70 feeding the `Pan2D1` mono panner (0xEF1870, 0xEF2480):
-    /// the lateral offset is the right-axis component over the planar
-    /// distance, or over the near limit inside it, so close voices drift to
-    /// the centre. The channels share it linearly and are scaled to unit power.
-    pub(crate) fn channels(&self, spatial: &Spatial, source: [f32; 3]) -> [f32; 2] {
+    /// The panner parameters of a voice at `source`. Only
+    /// the right and forward axes count. The direction is the clockwise
+    /// azimuth from straight ahead; the pan distance is the planar distance
+    /// over the near limit, capped at 1; a multichannel source also gets
+    /// its spread from the planar distance clamped between the limits.
+    pub(crate) fn pan(&self, spatial: &Spatial, source: [f32; 3], channels: usize) -> PanParams {
         let d: [f32; 3] = std::array::from_fn(|i| source[i] - self.position[i]);
         let dot = |axis: [f32; 3]| d.iter().zip(axis).map(|(a, b)| a * b).sum::<f32>();
         let (lateral, ahead) = (dot(self.right), dot(self.forward));
-        let reach = lateral.hypot(ahead).max(spatial.min_distance);
-        let pan = if reach > 0. {
-            (lateral / reach).clamp(-1., 1.)
+        let planar = lateral.hypot(ahead);
+        let mut angle = lateral.atan2(ahead);
+        if angle < 0. {
+            angle += std::f32::consts::TAU;
+        }
+        let distance = if spatial.min_distance > planar {
+            planar / spatial.min_distance
         } else {
-            0.
+            1.
         };
-        let (left, right) = ((1. - pan) * 0.5, (1. + pan) * 0.5);
-        let level = spatial.attenuation(self.distance(source)) / left.hypot(right);
-        [level * left, level * right]
+        let (min, max) = (spatial.min_distance, spatial.max_distance);
+        let size = if channels > 1 && min != max {
+            1. - (planar.max(min).min(max) - min) / (max - min)
+        } else {
+            PanParams::default().size
+        };
+        PanParams {
+            angle: angle.to_degrees(),
+            distance,
+            size,
+            ..PanParams::default()
+        }
     }
 }
 
