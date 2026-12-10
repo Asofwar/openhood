@@ -3,8 +3,9 @@ mod support;
 use anyhow::{Context, Result};
 use oh_render::{
     preview::{
-        prepare_texture, wgpu, CameraView, CascadeSettings, ParticlePass, ParticleSprite,
-        PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch,
+        wgpu, CameraView, CascadeSettings, ParticlePass, ParticleSprite, PixelLayout,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer,
+        StaticBatch,
     },
     terrain::TerrainGrid,
 };
@@ -17,12 +18,29 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?);
     let vfs = Vfs::new(GameInstall::discover(&root)?.sources().to_vec())?;
-    let tgi = "00B2D882:00000000:794456948D5D8EF7".parse()?;
-    let entry = vfs
-        .get(&tgi)
-        .context("missing JunkPileTwinkleSmall image")?;
-    let texture = prepare_texture(&vfs.read(&entry)?, false)?;
-    assert_eq!(texture.size, [64; 2]);
+    let mut source = oh_assets::swarm::load_particle_effect(&vfs, "ep2JunkPileTwinkleSmall")?
+        .context("missing junk pile Swarm effect")?;
+    assert_eq!(source.effect.components.len(), 5);
+    let emitter = &source.effect.emitters[source.effect.components[0].emitter];
+    let original = source
+        .textures
+        .remove(&emitter.draw.primary)
+        .context("missing emitter image")?;
+    let tgi = original.key;
+    assert_eq!(tgi, "00B2D882:00000000:794456948D5D8EF7".parse()?);
+    assert_eq!(original.dimensions, [64; 2]);
+    let texture = PreparedTexture {
+        size: original.dimensions,
+        row_pitch: original.dimensions[0] * 4,
+        layout: PixelLayout::Rgba8,
+        data: original.rgba8,
+    };
+    let [r, g, b] = emitter.color[0];
+    assert_eq!(
+        (emitter.draw.mode_word, emitter.draw.mode_byte),
+        (Some(0), Some(0))
+    );
+    assert_eq!((emitter.draw.sort_offset, emitter.align_mode), (0., 0));
     let key = (tgi.type_id, tgi.group, tgi.instance);
     let images = BTreeMap::from([(key, texture)]);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -60,7 +78,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
                 position: [2., height, 2.],
                 size: [0.5; 2],
                 rotation: 0.,
-                color: [0.3, 0.55, 0.75, 0.5],
+                color: [r, g, b, 0.5],
                 uv: [0., 0., 1., 1.],
             })
             .collect();

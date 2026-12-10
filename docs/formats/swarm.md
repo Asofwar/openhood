@@ -56,5 +56,18 @@ assembled component and emitter offsets before the parent world pose.
 
 The compatibility runtime receives effect time and a seed from the
 caller. Native seed generation and the exact random sequence require
-separate validation. A CPU particle snapshot does not establish GPU
-blend parity or active scene integration.
+separate validation.
+
+The saved-lot renderer reads versioned particle packets from the ScriptCore
+DLL on published frames. The validated junk-pile row uses camera-aligned
+quads with the sampled size as full width and height. Its shader multiplies
+the original DDS RGBA by vertex RGBA. The forward pass uses SRCALPHA + ONE,
+RGBA writes, LESSEQUAL depth testing, no depth writes and no alpha test.
+The particles share the lot depth attachment and run before postprocessing.
+The GPU test samples the installed atlas and checks surface occlusion and
+overlapping particles on a readback target.
+
+The frame trace reports submitted particles, unsupported rows and active
+emitters lacking a resolved parent pose. A standalone scene renderer with
+no mounted managed world reports the native visitor as unavailable. Version
+one supplies the decoded base image level.

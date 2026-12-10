@@ -1,0 +1,267 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    io::{self, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_render::preview::{
+    wgpu, CameraView, ParticlePass, ParticleSprite, PixelLayout, PreparedTexture,
+};
+use oh_scriptcore::particle_frame::{ParticlePacketV1, VisitParticleFrameV1};
+use oh_ui::lot_data::viewer::OpenLot;
+
+#[derive(Default)]
+pub(super) struct SceneParticles {
+    gpu: Option<ParticlePass>,
+    telemetry: FrameTelemetry,
+    reported_states: BTreeSet<(bool, bool, bool, bool)>,
+}
+
+#[derive(Default)]
+struct FrameTelemetry {
+    available: bool,
+    submitted: usize,
+    unsupported: usize,
+    unresolved: bool,
+}
+
+impl SceneParticles {
+    pub(super) fn prepare(
+        &mut self,
+        reader: VisitParticleFrameV1,
+        lot_id: u64,
+        lot: &OpenLot,
+        camera: &CameraView,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+    ) -> Result<Option<&ParticlePass>> {
+        let Some(frame) = Frame::read(reader, lot_id, &|world, require_inside| {
+            lot.particle_position(world, require_inside)
+        })?
+        else {
+            self.telemetry = FrameTelemetry::default();
+            return Ok(None);
+        };
+        self.telemetry = FrameTelemetry {
+            available: true,
+            submitted: frame.sprites.len(),
+            unsupported: frame.unsupported,
+            unresolved: frame.unresolved_emitters,
+        };
+        if frame.sprites.is_empty() {
+            return Ok(None);
+        }
+        let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
+        gpu.prepare(device, queue, camera, &frame.sprites, &frame.images)?;
+        Ok(Some(gpu))
+    }
+
+    pub(super) fn report_completed(&mut self, lot_id: u64) {
+        let FrameTelemetry {
+            available,
+            submitted,
+            unsupported,
+            unresolved,
+        } = self.telemetry;
+        if self
+            .reported_states
+            .insert((available, submitted != 0, unsupported != 0, unresolved))
+        {
+            let _ = writeln!(io::stdout().lock(), "BOOT_STAGE\tSaved particle frame (lot {lot_id:016X}, available {available}, GPU submitted {submitted}, unsupported {unsupported}, unresolved emitters {unresolved})");
+        }
+    }
+}
+
+/// Owned image data and live particles for one published scene frame.
+#[derive(Default)]
+struct Frame {
+    sprites: Vec<ParticleSprite>,
+    images: BTreeMap<(u32, u32, u64), PreparedTexture>,
+    unsupported: usize,
+    unresolved_emitters: bool,
+}
+
+struct Collector<'a> {
+    lot_id: u64,
+    frame: Frame,
+    error: Option<anyhow::Error>,
+    visited: usize,
+    local_position: &'a dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
+}
+
+impl Frame {
+    fn read(
+        reader: VisitParticleFrameV1,
+        lot_id: u64,
+        local_position: &dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
+    ) -> Result<Option<Self>> {
+        let mut collector = Collector {
+            lot_id,
+            frame: Self::default(),
+            error: None,
+            visited: 0,
+            local_position,
+        };
+        let count = reader(Some(visit), (&mut collector as *mut Collector<'_>).cast());
+        if let Some(error) = collector.error {
+            return Err(error);
+        }
+        if count == -1 && collector.visited == 0 {
+            return Ok(None);
+        }
+        if count == -2 {
+            collector.frame.unresolved_emitters = true;
+            return Ok(Some(collector.frame));
+        }
+        ensure!(
+            usize::try_from(count).ok() == Some(collector.visited),
+            "incomplete native particle visit"
+        );
+        Ok(Some(collector.frame))
+    }
+}
+
+extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
+    // SAFETY: our reader makes synchronous calls with the collector supplied by Frame::read.
+    let state = unsafe { &mut *context.cast::<Collector<'_>>() };
+    state.visited += 1;
+    if state.error.is_some() {
+        return;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the versioned DLL owns this immutable packet for the callback.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(packet)
+    }));
+    state.error = match result {
+        Ok(result) => result.err(),
+        Err(_) => Some(anyhow::anyhow!("particle packet visitor panicked")),
+    };
+}
+
+impl Collector<'_> {
+    fn push(&mut self, packet: &ParticlePacketV1) -> Result<()> {
+        if packet.lot_id != 0 && self.lot_id != packet.lot_id {
+            return Ok(());
+        }
+        let Some(position) = (self.local_position)(packet.position, packet.lot_id == 0) else {
+            return Ok(());
+        };
+        // Only the installed JunkPileTwinkleSmall draw row has been validated in this pass.
+        if packet.primary != 0x7944_5694_8d5d_8ef7
+            || packet.texture_type != oh_formats::types::DDS
+            || packet.texture_group != 0
+            || packet.format != 0
+            || packet.mode != 0xc4
+            || packet.flags != 1
+            || packet.layer != 0
+            || packet.buffer != 0
+            || packet.mode_word != 0
+            || packet.mode_byte != 0
+            || packet.sort_offset != 0.
+            || packet.secondary != u64::MAX
+        {
+            self.frame.unsupported += 1;
+            return Ok(());
+        }
+        let key = (packet.texture_type, packet.texture_group, packet.primary);
+        ensure!(
+            packet
+                .color
+                .into_iter()
+                .chain(packet.size)
+                .chain(packet.uv)
+                .chain([packet.rotation])
+                .all(f32::is_finite),
+            "nonfinite native particle appearance"
+        );
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.frame.images.entry(key) {
+            let row_pitch = packet
+                .width
+                .checked_mul(4)
+                .context("particle texture pitch overflow")?;
+            let bytes = usize::try_from(u64::from(row_pitch) * u64::from(packet.height))?;
+            ensure!(
+                bytes > 0
+                    && bytes <= isize::MAX as usize
+                    && bytes == packet.pixel_bytes
+                    && !packet.pixels.is_null(),
+                "invalid native RGBA particle texture"
+            );
+            // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
+            let data = unsafe { std::slice::from_raw_parts(packet.pixels, bytes) }.to_vec();
+            entry.insert(PreparedTexture {
+                data,
+                size: [packet.width, packet.height],
+                row_pitch,
+                layout: PixelLayout::Rgba8,
+            });
+        }
+        self.frame.sprites.push(ParticleSprite {
+            key,
+            position,
+            size: packet.size,
+            rotation: packet.rotation,
+            uv: packet.uv,
+            color: packet.color,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_scriptcore::particle_frame::ParticleVisitorV1;
+
+    extern "C" fn partial_frame(visitor: Option<ParticleVisitorV1>, context: *mut c_void) -> isize {
+        let pixels = [200, 100, 50, 150];
+        let mut packet = ParticlePacketV1 {
+            owner: 9,
+            lot_id: 1,
+            primary: 0x7944_5694_8d5d_8ef7,
+            secondary: u64::MAX,
+            texture_group: 0,
+            texture_type: oh_formats::types::DDS,
+            position: [1., 2., 3.],
+            color: [1., 0.7, 0.4, 0.5],
+            size: [0.1; 2],
+            rotation: 0.,
+            uv: [0., 0., 1., 1.],
+            sort_offset: 0.,
+            mode_word: 0,
+            mode_byte: 0,
+            flags: 1,
+            layer: 0,
+            format: 0,
+            mode: 0xc4,
+            buffer: 0,
+            width: 1,
+            height: 1,
+            pixels: pixels.as_ptr(),
+            pixel_bytes: 4,
+        };
+        let visit = visitor.expect("test visitor");
+        visit(context, &packet);
+        packet.lot_id = 2;
+        visit(context, &packet);
+        packet.lot_id = 0;
+        visit(context, &packet);
+        -2
+    }
+
+    #[test]
+    fn retains_resolved_particles_and_pixels_after_a_partial_visit() -> Result<()> {
+        let frame = Frame::read(partial_frame, 1, &|world, require_inside| {
+            (!require_inside).then_some([world[0] - 1., world[1], world[2]])
+        })?
+        .context("expected a partial frame")?;
+        assert!(frame.unresolved_emitters);
+        assert_eq!(frame.sprites.len(), 1);
+        let sprite = &frame.sprites[0];
+        assert_eq!(sprite.position, [0., 2., 3.]);
+        assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
+        Ok(())
+    }
+}

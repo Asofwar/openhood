@@ -14,7 +14,10 @@ use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
-use oh_scriptcore::SavedLotSelection;
+use oh_scriptcore::{
+    particle_frame::{VisitParticleFrameV1, SYMBOL_V1},
+    SavedLotSelection,
+};
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
@@ -23,6 +26,22 @@ use oh_world::lot_detail::{Registry as LotDetails, Request as DetailRequest, Sta
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
+
+mod particles;
+
+#[derive(Clone, Copy)]
+struct LiveSceneSources {
+    particles: VisitParticleFrameV1,
+}
+
+impl LiveSceneSources {
+    fn load(library: &libloading::Library) -> Result<Self> {
+        // SAFETY: the trusted ScriptCore DLL exports this exact versioned ABI.
+        let particles = *unsafe { library.get::<VisitParticleFrameV1>(SYMBOL_V1) }
+            .context("find the live particle frame visitor")?;
+        Ok(Self { particles })
+    }
+}
 
 type ProduceFrame = extern "system" fn(u64) -> u64;
 type SetFrameProducer = extern "system" fn(Option<ProduceFrame>) -> i32;
@@ -36,8 +55,9 @@ pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
     detail_status_setter: SetLotDetailCallback,
     detail_priority_setter: SetLotDetailCallback,
-    _library: libloading::Library,
     _worker: SavedSceneWorker,
+    // Join the worker before releasing its native function pointers.
+    _library: libloading::Library,
 }
 
 impl SavedSceneBinding {
@@ -56,7 +76,8 @@ impl SavedSceneBinding {
             library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_priority_sink")
         }
         .context("find the saved lot detail priority registration export")?;
-        let worker = SavedSceneWorker::start(game, save)?;
+        let sources = LiveSceneSources::load(&library)?;
+        let worker = SavedSceneWorker::start(game, save, Some(sources))?;
         let mut requests = REQUESTS
             .lock()
             .map_err(|_| anyhow::anyhow!("frame lock poisoned"))?;
@@ -211,7 +232,7 @@ struct SavedSceneWorker {
 }
 
 impl SavedSceneWorker {
-    fn start(game: &Path, save: &Path) -> Result<Self> {
+    fn start(game: &Path, save: &Path, live: Option<LiveSceneSources>) -> Result<Self> {
         let selection = SavedLotSelection::open(save).context("select the saved household lot")?;
         let active_lot = selection.key.instance;
         let selections: BTreeMap<_, _> = selection
@@ -256,7 +277,13 @@ impl SavedSceneWorker {
                                     detail_request = details.next_frame(request.lot_id);
                                     revision
                                 };
-                                draw_lot(&mut renderer, &game, selection, revision, true)
+                                draw_lot(
+                                    &mut renderer,
+                                    &game,
+                                    selection,
+                                    revision,
+                                    live.map(|sources| (sources, None)),
+                                )
                             })();
                             if let Some(detail_request) = detail_request {
                                 complete_detail_frame(&worker_details, detail_request, &result);
@@ -274,7 +301,7 @@ impl SavedSceneWorker {
                                     &game,
                                     &selections[&request.lot],
                                     request.revision,
-                                    false,
+                                    None,
                                 );
                                 complete_detail_frame(&worker_details, request, &result);
                             }
@@ -360,13 +387,13 @@ fn draw_lot(
     game: &Path,
     selection: &SavedLotSelection,
     revision: u64,
-    publish: bool,
+    live: Option<(LiveSceneSources, Option<f32>)>,
 ) -> Result<CompletedSavedFrame> {
     let result = catch_unwind(AssertUnwindSafe(|| {
         match renderer
             .get_or_insert_with(|| SavedSceneRenderer::open().map_err(|error| format!("{error:#}")))
         {
-            Ok(renderer) => renderer.draw(game, selection, revision, publish),
+            Ok(renderer) => renderer.draw(game, selection, revision, live),
             Err(error) => Err(anyhow::anyhow!("{error}")),
         }
     }));
@@ -386,6 +413,7 @@ struct SavedSceneRenderer {
     renderer: SceneRenderer,
     target: RenderTarget,
     lots: BTreeMap<u64, (u64, OpenLot)>,
+    particles: particles::SceneParticles,
     frames: u64,
 }
 
@@ -413,6 +441,7 @@ impl SavedSceneRenderer {
             renderer,
             target,
             lots: BTreeMap::new(),
+            particles: Default::default(),
             frames: 0,
         })
     }
@@ -422,14 +451,10 @@ impl SavedSceneRenderer {
         game: &Path,
         selection: &SavedLotSelection,
         revision: u64,
-        publish: bool,
+        live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
-        if self
-            .lots
-            .get(&lot_id)
-            .is_none_or(|(current, _)| *current != revision)
-        {
+        if !matches!(self.lots.get(&lot_id), Some((current, _)) if *current == revision) {
             let path = selection
                 .world
                 .to_str()
@@ -457,21 +482,35 @@ impl SavedSceneRenderer {
             .context("requested saved lot is unavailable")?;
         let camera = lot.start.view(self.target.size)?;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let frame = lot.draw(
+        let particle_pass = match live {
+            Some((sources, _world_seconds)) => self.particles.prepare(
+                sources.particles,
+                lot_id,
+                lot,
+                &camera,
+                (&self.device, &self.queue),
+            )?,
+            None => None,
+        };
+        let frame = lot.draw_with_particles(
             (&self.device, &self.queue),
             &self.preview,
             &self.renderer,
             &self.target,
             &camera,
-            &LotFrameOptions {
-                view: BuildingView::Exterior,
-                roofs: RoofVisibility::ExteriorOnly,
-                light: SceneLight::default(),
-            },
+            (
+                &LotFrameOptions {
+                    view: BuildingView::Exterior,
+                    roofs: RoofVisibility::ExteriorOnly,
+                    light: SceneLight::default(),
+                },
+                particle_pass,
+            ),
         );
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
-        if publish {
+        if live.is_some() {
+            self.particles.report_completed(lot_id);
             self.frames = self
                 .frames
                 .checked_add(1)
@@ -531,7 +570,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let slot = directory.path().join("Fixture.sims3");
         std::fs::create_dir(&slot)?;
-        let error = SavedSceneWorker::start(directory.path(), &slot)
+        let error = SavedSceneWorker::start(directory.path(), &slot, None)
             .err()
             .expect("empty save must be rejected before creating a GPU device");
         assert!(format!("{error:#}").contains("contains no .nhd worlds"));
