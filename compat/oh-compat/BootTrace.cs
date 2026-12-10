@@ -309,6 +309,9 @@ namespace OpenHood.Compat
             Stage("ScriptCore.StopWatch factory");
             RuntimeHelpers.RunClassConstructor(
                 scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
+            Stage("ScriptCore.Swarm visual effect factory");
+            RuntimeHelpers.RunClassConstructor(
+                scriptCore.GetType("ScriptCore.Swarm", true).TypeHandle);
             Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
             if (SavedTaskResume.Enabled)
             {
