@@ -60,7 +60,12 @@ pub struct NativeSpatialComponents {
     pub physics: bool,
     /// The placement contains a native Sim component.
     pub sim: bool,
+    /// The placement contains a native Steering component.
+    pub steering: bool,
 }
+
+#[derive(Component)]
+struct SteeringDebugIdentifier(Vec<u8>);
 
 /// Placement state retained on a materialized entity.
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -334,13 +339,42 @@ impl NativeObjects {
 
     /// Borrows the state of the entity identified by a native handle.
     pub fn get(&self, handle: u32) -> Option<&NativeObjectState> {
+        self.world.get(self.entity_for_handle(handle)?)
+    }
+
+    fn entity_for_handle(&self, handle: u32) -> Option<Entity> {
         let index = handle.checked_sub(self.first_handle)? as usize;
-        let entity = self
-            .by_handle
+        self.by_handle
             .get(index)
             .copied()
-            .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))?;
-        self.world.get(entity)
+            .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))
+    }
+
+    /// Replaces the diagnostic label of the object's native Steering component.
+    pub fn set_steering_debug_identifier(&mut self, guid: u64, identifier: Vec<u8>) {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return;
+        };
+        if self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.steering)
+        {
+            self.world
+                .entity_mut(entity)
+                .insert(SteeringDebugIdentifier(identifier));
+        }
+    }
+
+    /// Borrows the last assigned diagnostic label of the object's Steering component.
+    pub fn steering_debug_identifier(&self, guid: u64) -> Option<&[u8]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world
+            .get::<SteeringDebugIdentifier>(entity)
+            .map(|identifier| identifier.0.as_slice())
     }
 
     /// Returns the resolved original world pose, if the placement chain is supported.
@@ -516,6 +550,37 @@ mod tests {
                 }),
             }),
         }
+    }
+
+    #[test]
+    fn steering_debug_identifier_follows_the_native_entity() -> Result<()> {
+        let mut saved = object(1, None);
+        saved.spatial.steering = true;
+        let mut native = NativeObjects::from_saved([saved])?;
+        let mut dynamic = object(2, None);
+        dynamic.spatial.steering = true;
+        let handle = native.insert_dynamic(dynamic.clone())?;
+        native.insert_dynamic(object(3, None))?;
+
+        native.set_steering_debug_identifier(1, b"saved".to_vec());
+        native.set_steering_debug_identifier(2, b"first".to_vec());
+        native.set_steering_debug_identifier(2, b"second".to_vec());
+        native.set_steering_debug_identifier(3, b"unavailable".to_vec());
+        native.set_steering_debug_identifier(0, b"invalid".to_vec());
+        assert_eq!(native.steering_debug_identifier(1), Some(b"saved".as_ref()));
+        assert_eq!(
+            native.steering_debug_identifier(2),
+            Some(b"second".as_ref())
+        );
+        assert_eq!(native.steering_debug_identifier(3), None);
+        assert_eq!(native.steering_debug_identifier(0), None);
+
+        native.set_steering_debug_identifier(2, Vec::new());
+        assert_eq!(native.steering_debug_identifier(2), Some([].as_ref()));
+        assert!(native.remove_dynamic(handle));
+        native.insert_dynamic(dynamic)?;
+        assert_eq!(native.steering_debug_identifier(2), None);
+        Ok(())
     }
 
     #[test]

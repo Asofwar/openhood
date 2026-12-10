@@ -149,6 +149,31 @@ pub(super) unsafe fn offline_login(error_message: *mut core::ffi::c_void) -> u32
     5 // ScriptCore.OnlineFeatures.Login sets serversDown for this result.
 }
 
+/// Copies a nullable, NUL-terminated Mono UTF-16 buffer into the steering label.
+///
+/// A non-null pointer must be readable through its terminator.
+pub(super) unsafe fn set_steering_debug_identifier(guid: u64, pointer: *const u16) {
+    let units = unsafe { read_string(pointer, usize::MAX) }.unwrap_or_default();
+    crate::saved_native_reader::set_steering_debug_identifier(guid, steering_label(&units));
+}
+
+fn steering_label(units: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(units.len());
+    for &unit in units {
+        if let Some(character) = char::from_u32(u32::from(unit)) {
+            bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            // The original narrow encoding treats surrogate units independently.
+            bytes.extend([
+                0xe0 | (unit >> 12) as u8,
+                0x80 | ((unit >> 6) & 0x3f) as u8,
+                0x80 | (unit & 0x3f) as u8,
+            ]);
+        }
+    }
+    bytes
+}
+
 /// Writes the first world-space waypoint of the requested native path.
 ///
 /// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
@@ -192,8 +217,17 @@ include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
 
 #[cfg(test)]
 mod tests {
-    use super::{wide_argument, wide_path, MAX_TRACE_STRING};
+    use super::{steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn steering_label_converts_each_utf16_unit() {
+        assert_eq!(steering_label(&[]), b"");
+        assert_eq!(
+            steering_label(&[0x0041, 0x0411, 0xd83d, 0xdc31]),
+            [0x41, 0xd0, 0x91, 0xed, 0xa0, 0xbd, 0xed, 0xb0, 0xb1]
+        );
+    }
 
     #[test]
     fn save_path_preserves_units_beyond_trace_limit() {

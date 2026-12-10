@@ -332,6 +332,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_SetDebugIdentifier") => (
+                Void, &[Scalar("u64"), AbiKind::WideString],
+                "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
+            ),
             ("ScriptCore.SACS", "SACS_StopAllAnimationImpl") => (
                 Scalar("i32"), &[AbiKind::Aggregate(8)],
                 "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
@@ -856,6 +860,27 @@ mod tests {
             ).count(),
             3
         );
+    }
+
+    #[test]
+    fn binds_the_steering_debug_identifier_to_the_wide_string_import() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_SetDebugIdentifier",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "guid", "kind": "u64"},
+            {"name": "identifier", "kind": "wstr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
     }
 
     #[test]

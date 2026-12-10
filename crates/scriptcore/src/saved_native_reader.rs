@@ -378,6 +378,15 @@ pub(super) fn with_route<R>(handle: u32, action: impl FnOnce(&mut SavedRoute) ->
 }
 
 #[cfg(native_stubs)]
+pub(super) fn set_steering_debug_identifier(guid: u64, identifier: Vec<u8>) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.set_steering_debug_identifier(guid, identifier);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
 pub(super) fn replan_route(handle: u32) -> [u8; 72] {
     let Ok(mut readers) = READERS.lock() else {
         return crate::saved_routes::replan_unavailable();

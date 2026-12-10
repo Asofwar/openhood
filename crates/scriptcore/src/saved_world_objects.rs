@@ -15,6 +15,7 @@ const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const PHYSICS: u32 = 0x1a8f_eb14;
+const STEERING: u32 = 0x61bd_317c;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
 const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 
@@ -271,6 +272,7 @@ fn join_placement(
         spatial: NativeSpatialComponents {
             physics: prefix.components.contains(&PHYSICS),
             sim: prefix.components.contains(&SIM),
+            steering: prefix.components.contains(&STEERING),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         script,
@@ -478,18 +480,28 @@ mod tests {
         let sim = (0x2270_6efa, 0, &[0, 0, 1, 0][..]);
         let physics = (0x1a8f_eb14, 1, &[0][..]);
         let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
+        let steering = (0x61bd_317c, 6, &[0; 25][..]);
         for (components, expected) in [
-            (&[][..], (false, false, false)),
-            (&[sim][..], (true, false, false)),
-            (&[physics][..], (false, true, false)),
-            (&[sacs][..], (false, false, true)),
-            (&[sim, physics, sacs][..], (true, true, true)),
+            (&[][..], (false, false, false, false)),
+            (&[sim][..], (true, false, false, false)),
+            (&[physics][..], (false, true, false, false)),
+            (&[sacs][..], (false, false, true, false)),
+            (&[steering][..], (false, false, false, true)),
+            (
+                &[sim, physics, sacs, steering][..],
+                (true, true, true, true),
+            ),
         ] {
             let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
             let objects = parse(&package, &graph)?.objects;
             let object = &objects[0];
             assert_eq!(
-                (object.spatial.sim, object.spatial.physics, object.sacs),
+                (
+                    object.spatial.sim,
+                    object.spatial.physics,
+                    object.sacs,
+                    object.spatial.steering
+                ),
                 expected
             );
         }
