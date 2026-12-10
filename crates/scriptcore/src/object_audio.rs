@@ -1,6 +1,6 @@
 //! Resolution of ordinary looping object samples in the player's mounted packages.
 use anyhow::{Context, Result};
-use oh_audio::ResidentMono;
+use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
 use oh_formats::{audio_tuning, audio_xas, types::AUDIO_SNR};
 use oh_vfs::{ResourceRef, Vfs};
@@ -33,7 +33,7 @@ pub(crate) struct Resident {
 }
 
 struct Samples {
-    clips: Vec<ResidentMono>,
+    clips: Vec<ResidentPcm>,
     deck: Mutex<Deck>,
 }
 
@@ -90,7 +90,7 @@ impl Deck {
 
 impl Resident {
     /// The sample for a new voice of this event.
-    pub(crate) fn next_clip(&self) -> ResidentMono {
+    pub(crate) fn next_clip(&self) -> ResidentPcm {
         let index = match self.samples.deck.lock() {
             Ok(mut deck) => deck.draw(),
             Err(_) => 0,
@@ -308,8 +308,13 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             return Ok(Source::Unsupported);
         }
         clips.push(
-            ResidentMono::new(audio.samples.into(), audio.sample_rate, audio.loop_start)
-                .context("invalid resident PCM")?,
+            ResidentPcm::interleaved(
+                audio.samples.into(),
+                audio.channels,
+                audio.sample_rate,
+                audio.loop_start,
+            )
+            .context("invalid resident PCM")?,
         );
     }
     Ok(Source::Resident(Resident {

@@ -410,8 +410,8 @@ pub const GAIN_RAMP_FRAMES: u32 = 64;
 /// gain moves by a 1/64 of the difference per frame, then holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RampedGains {
-    from: [f32; 6],
-    to: [f32; 6],
+    from: Gains,
+    to: Gains,
     step: u32,
     started: bool,
 }
@@ -419,7 +419,7 @@ pub(crate) struct RampedGains {
 impl RampedGains {
     /// Set the target. The first target applies at once; later changes ramp
     /// from the gains in effect.
-    pub(crate) fn set(&mut self, target: [f32; 6]) {
+    pub(crate) fn set(&mut self, target: Gains) {
         if !self.started {
             *self = Self {
                 from: target,
@@ -437,12 +437,14 @@ impl RampedGains {
         self.step = 0;
     }
 
-    pub(crate) fn current(&self) -> [f32; 6] {
+    pub(crate) fn current(&self) -> Gains {
         if self.step >= GAIN_RAMP_FRAMES {
             return self.to;
         }
         let t = self.step as f32 / GAIN_RAMP_FRAMES as f32;
-        std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * t)
+        std::array::from_fn(|i| {
+            std::array::from_fn(|j| self.from[i][j] + (self.to[i][j] - self.from[i][j]) * t)
+        })
     }
 
     pub(crate) fn advance(&mut self) {
@@ -450,20 +452,64 @@ impl RampedGains {
     }
 }
 
-/// Fold a frame in mixer order down to stereo as the PC output stage
-/// describes it: LFE dropped, surrounds added to their front side and the
-/// centre added to both fronts at equal power (−3 dB).
-pub fn fold_to_stereo(mode: OutputMode, frame: &[f32]) -> [f32; 2] {
-    const EQUAL_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    match (mode, frame) {
-        (OutputMode::Mono, [m, ..]) => [*m, *m],
-        (OutputMode::Stereo, [l, r, ..]) => [*l, *r],
-        (OutputMode::Quad, [l, r, sl, sr, ..]) => [l + sl, r + sr],
-        (OutputMode::Surround, [l, c, r, sl, sr, ..]) => {
-            [l + sl + c * EQUAL_POWER, r + sr + c * EQUAL_POWER]
+/// Share of a channel spread over a speaker pair by the mixer's channel
+/// conversion (a rounded −3 dB).
+const PAIR_SHARE: f32 = 0.707;
+
+/// The mixer's channel conversion (`Rechannel`, and the same table in
+/// `Send`): the gain of each input channel on each output channel, both in
+/// mixer order, for 1, 2, 4 or 6 inputs. Mono goes to the front pair at
+/// −3 dB, or to the centre alone in 5.1; the centre is shared by the front
+/// pair; surrounds fold onto their front side; LFE is dropped unless the
+/// output has one. Unknown counts give silence.
+pub fn rechannel(inputs: usize, mode: OutputMode) -> Gains {
+    let mut m = [[0.; 6]; 6];
+    let outputs = mode.channels();
+    // Input roles by mixer order, as indices into L C R SL SR LFE.
+    let roles: &[usize] = match inputs {
+        1 => &[1],
+        2 => &[0, 2],
+        4 => &[0, 2, 3, 4],
+        6 => &[0, 1, 2, 3, 4, 5],
+        _ => return m,
+    };
+    for (input, &role) in roles.iter().enumerate() {
+        let row = &mut m[input];
+        match (mode, role) {
+            (_, 1) if inputs == 1 => match mode {
+                OutputMode::Mono => row[0] = 1.,
+                OutputMode::Surround => row[1] = 1.,
+                _ => (row[0], row[1]) = (PAIR_SHARE, PAIR_SHARE),
+            },
+            (OutputMode::Mono, 5) => {}
+            (OutputMode::Mono, _) => row[0] = 1.,
+            (OutputMode::Surround, role) => row[role] = 1.,
+            (_, 5) => {}
+            (_, 1) => (row[0], row[1]) = (PAIR_SHARE, PAIR_SHARE),
+            (OutputMode::Stereo, 0 | 3) => row[0] = 1.,
+            (OutputMode::Stereo, _) => row[1] = 1.,
+            // Quad: L R SL SR.
+            (_, 0) => row[0] = 1.,
+            (_, 2) => row[1] = 1.,
+            (_, 3) => row[2] = 1.,
+            (_, _) => row[3] = 1.,
         }
-        _ => [0.; 2],
+        debug_assert!(row[outputs..].iter().all(|g| *g == 0.));
     }
+    m
+}
+
+/// Fold a frame in mixer order down to stereo with the mixer's channel
+/// conversion ([`rechannel`]): LFE dropped, surrounds added to their front
+/// side, the centre shared by both fronts.
+pub fn fold_to_stereo(mode: OutputMode, frame: &[f32]) -> [f32; 2] {
+    let m = rechannel(mode.channels(), OutputMode::Stereo);
+    let mut out = [0.; 2];
+    for (row, sample) in m.iter().zip(frame) {
+        out[0] += row[0] * sample;
+        out[1] += row[1] * sample;
+    }
+    out
 }
 
 /// Reorder a frame in mixer order into the Windows speaker order (front

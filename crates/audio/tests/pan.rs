@@ -5,7 +5,9 @@
 
 #![allow(clippy::approx_constant)] // Recorded values, not constants.
 
-use oh_audio::{fold_to_stereo, to_device_order, OutputMode, Pan2D1, PanParams, Speaker};
+use oh_audio::{
+    fold_to_stereo, rechannel, to_device_order, OutputMode, Pan2D1, PanParams, Speaker,
+};
 
 type Case = (usize, OutputMode, [f32; 6], &'static [&'static [f32]]);
 
@@ -850,6 +852,70 @@ fn layouts_follow_the_profile_option() {
     to_device_order(OutputMode::Surround, &frame, &mut device);
     assert_eq!(device, [1., 3., 2., 6., 4., 5.]);
     let [l, r] = fold_to_stereo(OutputMode::Surround, &frame);
-    let c = 2. * std::f32::consts::FRAC_1_SQRT_2;
+    let c = 2. * 0.707;
     assert!((l - (1. + 4. + c)).abs() < 1e-6 && (r - (3. + 5. + c)).abs() < 1e-6);
+}
+
+#[test]
+fn rechannel_matches_the_original_conversion_table() {
+    // Rows recorded from the original conversion for 1, 2, 4 and 6 inputs
+    // (unit impulses per input channel, mixer order).
+    let h = 0.707;
+    let cases: [(usize, OutputMode, &[&[f32]]); 8] = [
+        (1, OutputMode::Stereo, &[&[h, h]]),
+        (1, OutputMode::Quad, &[&[h, h, 0., 0.]]),
+        (1, OutputMode::Surround, &[&[0., 1., 0., 0., 0., 0.]]),
+        (
+            2,
+            OutputMode::Surround,
+            &[&[1., 0., 0., 0., 0., 0.], &[0., 0., 1., 0., 0., 0.]],
+        ),
+        (
+            4,
+            OutputMode::Stereo,
+            &[&[1., 0.], &[0., 1.], &[1., 0.], &[0., 1.]],
+        ),
+        (
+            4,
+            OutputMode::Surround,
+            &[
+                &[1., 0., 0., 0., 0., 0.],
+                &[0., 0., 1., 0., 0., 0.],
+                &[0., 0., 0., 1., 0., 0.],
+                &[0., 0., 0., 0., 1., 0.],
+            ],
+        ),
+        (
+            6,
+            OutputMode::Stereo,
+            &[
+                &[1., 0.],
+                &[h, h],
+                &[0., 1.],
+                &[1., 0.],
+                &[0., 1.],
+                &[0., 0.],
+            ],
+        ),
+        (
+            6,
+            OutputMode::Quad,
+            &[
+                &[1., 0., 0., 0.],
+                &[h, h, 0., 0.],
+                &[0., 1., 0., 0.],
+                &[0., 0., 1., 0.],
+                &[0., 0., 0., 1.],
+                &[0., 0., 0., 0.],
+            ],
+        ),
+    ];
+    for (inputs, mode, rows) in cases {
+        let m = rechannel(inputs, mode);
+        for (input, row) in rows.iter().enumerate() {
+            assert_eq!(&m[input][..row.len()], *row, "{inputs} -> {mode:?}");
+        }
+    }
+    assert_eq!(rechannel(6, OutputMode::Mono)[5][0], 0.);
+    assert_eq!(rechannel(4, OutputMode::Mono)[3][0], 1.);
 }

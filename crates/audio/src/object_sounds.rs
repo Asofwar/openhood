@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
 use crate::{
-    pan::{fold_to_stereo, RampedGains},
+    pan::{fold_to_stereo, rechannel, RampedGains},
     resident::Voice,
     spatial::{DistanceFilters, Listener},
-    Clip, OutputMode, Pan2D1, ResidentMono, Spatial,
+    Clip, OutputMode, Pan2D1, ResidentPcm, Spatial,
 };
 
 const MIXER_HANDLES: u32 = 1000;
@@ -15,7 +15,8 @@ struct Sound {
     effect_position: Option<[f32; 3]>,
     spatial: Option<Spatial>,
     gains: RampedGains,
-    filters: DistanceFilters,
+    /// One stage per source channel, ahead of the panner.
+    filters: [DistanceFilters; 6],
     handle: u32,
     event: String,
     retain_on_finish: bool,
@@ -50,8 +51,13 @@ pub struct ObjectSounds {
     sounds: Vec<Sound>,
     listener: Option<Listener>,
     mode: OutputMode,
-    panner: Pan2D1,
+    /// Panners by source channel count; three channels have none.
+    panners: [Option<Pan2D1>; 7],
     frame: Vec<f32>,
+}
+
+fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
+    std::array::from_fn(|inputs| Pan2D1::new(inputs, mode))
 }
 
 impl Default for ObjectSounds {
@@ -63,7 +69,7 @@ impl Default for ObjectSounds {
             sounds: Vec::new(),
             listener: None,
             mode: OutputMode::Stereo,
-            panner: Pan2D1::new(1, OutputMode::Stereo).expect("mono panner"),
+            panners: panners(OutputMode::Stereo),
             frame: vec![0.; OutputMode::Stereo.channels()],
         }
     }
@@ -94,7 +100,7 @@ impl ObjectSounds {
             effect_position: None,
             spatial: None,
             gains: RampedGains::default(),
-            filters: DistanceFilters::default(),
+            filters: Default::default(),
             handle,
             event: name.into(),
             retain_on_finish,
@@ -117,7 +123,7 @@ impl ObjectSounds {
             effect_position: Some(position),
             spatial: None,
             gains: RampedGains::default(),
-            filters: DistanceFilters::default(),
+            filters: Default::default(),
             handle,
             event: name.into(),
             retain_on_finish: false,
@@ -129,7 +135,7 @@ impl ObjectSounds {
     /// A visual effect owns its voice directly, outside object audio component limits.
     pub fn play_effect(
         &mut self,
-        clip: ResidentMono,
+        clip: ResidentPcm,
         gain: f32,
         attack_frames: u64,
         position: [f32; 3],
@@ -152,7 +158,7 @@ impl ObjectSounds {
             effect_position: Some(position),
             spatial,
             gains: RampedGains::default(),
-            filters: DistanceFilters::default(),
+            filters: Default::default(),
             handle,
             event: String::new(),
             retain_on_finish: false,
@@ -196,7 +202,7 @@ impl ObjectSounds {
         &mut self,
         owner: Option<u64>,
         handle: u32,
-        clip: ResidentMono,
+        clip: ResidentPcm,
         gain: f32,
         spatial: Spatial,
         position: Option<[f32; 3]>,
@@ -343,13 +349,7 @@ impl ObjectSounds {
     }
 
     /// Start shared native-rate PCM on the object's existing handle.
-    pub fn play_resident(
-        &mut self,
-        owner: u64,
-        handle: u32,
-        clip: ResidentMono,
-        gain: f32,
-    ) -> bool {
+    pub fn play_resident(&mut self, owner: u64, handle: u32, clip: ResidentPcm, gain: f32) -> bool {
         gain.is_finite()
             && self.submit(
                 Some(owner),
@@ -451,7 +451,7 @@ impl ObjectSounds {
             return;
         }
         self.mode = mode;
-        self.panner = Pan2D1::new(1, mode).expect("mono panner");
+        self.panners = panners(mode);
         self.frame = vec![0.; mode.channels()];
         for sound in &mut self.sounds {
             sound.gains = RampedGains::default();
@@ -491,33 +491,39 @@ impl ObjectSounds {
 
     /// Positional voices take their level, pan and filters from the
     /// listener once per call; a changed gain ramps over 64 frames. The
-    /// others mix dry onto the front pair.
+    /// others are converted to the layout as the send does. Each source
+    /// channel is an input of the panner (or of the conversion).
     fn update_gains(&mut self) {
         self.process_completions();
         let listener = self.listener;
-        let (mode, panner) = (self.mode, &self.panner);
-        let channels = mode.channels();
+        let (mode, panners) = (self.mode, &self.panners);
+        let outputs = mode.channels();
         for sound in &mut self.sounds {
-            let target = match (listener, &sound.spatial, sound.effect_position) {
-                (Some(listener), Some(spatial), Some(source)) => {
-                    let distance = listener.distance(source);
-                    sound.filters.update(spatial, distance);
-                    let level = spatial.attenuation(distance);
-                    let row = panner.gains(&listener.pan(spatial, source, 1))[0];
-                    row.map(|g| g * level)
-                }
-                _ => {
-                    let mut dry = [0.; 6];
-                    match mode {
-                        OutputMode::Mono => dry[0] = 1.,
-                        // Front left and right of every layout.
-                        OutputMode::Surround => (dry[0], dry[2]) = (1., 1.),
-                        _ => (dry[0], dry[1]) = (1., 1.),
-                    }
-                    dry
-                }
+            let inputs = match &sound.state {
+                State::Playing(voice) => voice.channels(),
+                _ => 1,
             };
-            debug_assert!(target[channels..].iter().all(|g| *g == 0.));
+            let positional = match (listener, &sound.spatial, sound.effect_position) {
+                (Some(listener), Some(spatial), Some(source)) => Some((listener, spatial, source)),
+                _ => None,
+            };
+            let target = match (positional, &panners[inputs]) {
+                (Some((listener, spatial, source)), Some(panner)) => {
+                    let distance = listener.distance(source);
+                    for filters in &mut sound.filters[..inputs] {
+                        filters.update(spatial, distance);
+                    }
+                    let level = spatial.attenuation(distance);
+                    let gains = panner.gains(&listener.pan(spatial, source, inputs));
+                    gains.map(|row| row.map(|g| g * level))
+                }
+                // A voice without the panner reaches the mixer through the
+                // channel conversion of its send.
+                _ => rechannel(inputs, mode),
+            };
+            debug_assert!(target
+                .iter()
+                .all(|row| row[outputs..].iter().all(|g| *g == 0.)));
             sound.gains.set(target);
         }
     }
@@ -527,9 +533,12 @@ impl ObjectSounds {
             let State::Playing(voice) = &mut s.state else {
                 return true;
             };
-            let sample = s.filters.process(voice.current());
-            for (out, gain) in frame.iter_mut().zip(s.gains.current()) {
-                *out += sample * gain;
+            let gains = s.gains.current();
+            for (channel, row) in gains.iter().enumerate().take(voice.channels()) {
+                let sample = s.filters[channel].process(voice.current(channel));
+                for (out, gain) in frame.iter_mut().zip(row) {
+                    *out += sample * gain;
+                }
             }
             s.gains.advance();
             if voice.advance(1).is_none() {
