@@ -52,6 +52,7 @@ public static class BootTraceTests
             Marshal.FreeHGlobal(rows);
         }
         VerifySavedSelection(fixture);
+        VerifySavedInitializationOrder();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
         VerifySavedSpatialTargets(fixture);
@@ -103,6 +104,25 @@ public static class BootTraceTests
             mIPOffset = offset;
             mThisObj = receiver;
         }
+    }
+
+    private static void VerifySavedInitializationOrder()
+    {
+        var order = typeof(BootTrace).GetMethod("GetSavedInitializationOrder",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Require(order != null, "the diagnostic saved initialization ordering is available");
+        Require(((ulong[])order.Invoke(null, new object[] { new ulong[0] })).Length == 0,
+            "an empty binding stream has no initialization entries");
+
+        const ulong three = 0xfedcba9800000003;
+        const ulong eight = 0x100000008;
+        const ulong otherThree = 0x200000003;
+        const ulong seven = 0x300000007;
+        var bound = new[] { three, eight, otherThree, 2UL, seven };
+        var actual = (ulong[])order.Invoke(null, new object[] { bound });
+        Require(actual.Length == 5 && actual[0] == seven && actual[1] == 2
+            && actual[2] == otherThree && actual[3] == three && actual[4] == eight,
+            "initialization order uses the low GUID word while preserving both colliding GUIDs and rehash order");
     }
 
     private static void VerifySavedQuery()

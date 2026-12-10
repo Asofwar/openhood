@@ -383,9 +383,14 @@ namespace OpenHood.Compat
                 {
                     Stage("bind staged script proxies to the saved managed graph");
                     var taskStacks = new Dictionary<int, object>();
+                    ulong[] boundOrder;
                     Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
-                        bindingCount, taskStacks);
+                        bindingCount, taskStacks, out boundOrder);
                     Stage("bound staged script proxies (" + proxies.Count + ")");
+                    ulong[] initializationOrder = GetSavedInitializationOrder(boundOrder);
+                    if (initializationOrder.Length != 0)
+                        Stage("InitObjects order for host binding sequence (" + initializationOrder.Length
+                            + "), first GUID " + initializationOrder[0].ToString("X16"));
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
                     RunSavedObjectsPostLoad(proxies, taskStacks, taskContexts, invalidContext,
                         nativeReaderHandle, globalAlarm, gameplay, household);
@@ -1320,7 +1325,7 @@ namespace OpenHood.Compat
         }
 
         private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
-            IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks)
+            IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks, out ulong[] boundOrder)
         {
             const int bindingSize = sizeof(ulong) + sizeof(uint) + sizeof(int);
             if (bindingCount < 0 || bindingCount > count || bindingCount > int.MaxValue / bindingSize
@@ -1342,6 +1347,7 @@ namespace OpenHood.Compat
                 throw new MissingMethodException(manager.FullName, "BindLoadedObject(ScriptProxy, uint)");
 
             var proxies = new Dictionary<ulong, object>(bindingCount);
+            boundOrder = new ulong[bindingCount];
             for (int index = 0; index < bindingCount; ++index)
             {
                 int offset = index * bindingSize;
@@ -1362,6 +1368,7 @@ namespace OpenHood.Compat
                         || !Equals(objectId.GetValue(proxy, null), identity))
                         throw new InvalidOperationException("Stock script binding failed after " + index + " bindings.");
                     proxies.Add(guid, proxy);
+                    boundOrder[index] = guid;
                     if (taskStack >= 0)
                         taskStacks.Add(taskStack, proxy);
                 }
@@ -1371,6 +1378,51 @@ namespace OpenHood.Compat
                 }
             }
             return proxies;
+        }
+
+        private static ulong[] GetSavedInitializationOrder(ulong[] boundOrder)
+        {
+            // Growth thresholds observed for the Steam 1.67.2 initialization table.
+            // The final threshold exceeds the maximum number of rows in our binding buffer.
+            int[] capacities = { 1, 2, 5, 11, 23, 47, 97, 199, 409, 823, 1741, 3739, 7517, 15173,
+                30727, 62233, 126271, 256279, 520241, 1056323, 2144977, 4355707, 8844859,
+                17961079, 36473443, 74066549, 150406843 };
+            int capacity = 0;
+            int[] heads = new int[capacities[capacity]];
+            int[] next = new int[boundOrder.Length];
+            for (int index = 0; index < boundOrder.Length; ++index)
+            {
+                if (index == heads.Length)
+                {
+                    var grown = new int[capacities[++capacity]];
+                    foreach (int head in heads)
+                    {
+                        int row = head;
+                        while (row != 0)
+                        {
+                            int following = next[row - 1];
+                            PrependSavedInitializationRow(boundOrder, grown, next, row);
+                            row = following;
+                        }
+                    }
+                    heads = grown;
+                }
+                PrependSavedInitializationRow(boundOrder, heads, next, index + 1);
+            }
+            var result = new ulong[boundOrder.Length];
+            int output = 0;
+            foreach (int head in heads)
+                for (int row = head; row != 0; row = next[row - 1])
+                    result[output++] = boundOrder[row - 1];
+            return result;
+        }
+
+        private static void PrependSavedInitializationRow(ulong[] guids, int[] heads, int[] next, int row)
+        {
+            uint lowGuid = unchecked((uint)guids[row - 1]);
+            int bucket = (int)(lowGuid % (uint)heads.Length);
+            next[row - 1] = heads[bucket];
+            heads[bucket] = row;
         }
 
         internal static object ReadField(object owner, string name)
