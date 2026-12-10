@@ -2029,12 +2029,30 @@ impl OpenLot {
     /// Maps a saved world-space effect into the active lot's rendering coordinates.
     pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
         let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);
-        let local = Quat::from_rotation_y(-self.probe_yaw) * relative;
+        let local = self.world_vector_to_lot(relative);
         let [width, depth] = self.lot_extent;
         (local.is_finite()
             && (!require_inside
                 || ((0. ..=width).contains(&local.x) && (0. ..=depth).contains(&local.z))))
         .then_some(local.to_array())
+    }
+
+    /// Rotates a world-space velocity into lot coordinates without applying translation.
+    pub fn world_vector_to_lot(&self, world: Vec3) -> Vec3 {
+        Quat::from_rotation_y(-self.probe_yaw) * world
+    }
+
+    /// Returns the eye and unit forward direction in the saved world's coordinates.
+    pub fn camera_world_view(&self, camera: &CameraView) -> Option<([f32; 3], [f32; 3])> {
+        let origin = Vec3::from_array(self.world_origin?);
+        let rotation = Quat::from_rotation_y(self.probe_yaw);
+        let eye = Vec3::from_array(camera.eye());
+        let forward = (Vec3::from_array(camera.target()) - eye).try_normalize()?;
+        let world_eye = origin + rotation * eye;
+        let world_forward = rotation * forward;
+        world_eye
+            .is_finite()
+            .then_some((world_eye.to_array(), world_forward.to_array()))
     }
 
     /// Draws published particles with the active lot, ahead of scene postprocessing.

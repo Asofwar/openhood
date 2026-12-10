@@ -291,6 +291,28 @@ mod tests {
             let frame = gpu.draw(&game, &selected, 0, Some((live, None)))?;
             let status = &frame.status;
             if status.drawn > 0 && status.object_draw_calls > 0 {
+                let (_, lot) = &gpu.lots[&selected.key.instance];
+                let camera = lot.start.view(gpu.target.size)?;
+                let (eye, forward) = lot
+                    .camera_world_view(&camera)
+                    .context("missing saved world origin")?;
+                let local = lot
+                    .particle_position(eye, false)
+                    .context("invalid restored camera")?;
+                for (actual, expected) in local.into_iter().zip(camera.eye()) {
+                    ensure!(
+                        (actual - expected).abs() < 0.001,
+                        "world-space camera did not round-trip"
+                    );
+                }
+                let local_forward = lot.world_vector_to_lot(glam::Vec3::from_array(forward));
+                let expected = (glam::Vec3::from_array(camera.target())
+                    - glam::Vec3::from_array(camera.eye()))
+                .normalize();
+                ensure!(
+                    local_forward.abs_diff_eq(expected, 0.0001),
+                    "world-space forward did not round-trip"
+                );
                 eprintln!("Saved lot {:016X}, completed frame {}, {} rendered instances in {} object draws, {} assets pending, particle reader available {}", selected.key.instance, frame.number, status.drawn, status.object_draw_calls, status.pending_resources, gpu.particles.telemetry.available);
                 return Ok(());
             }
