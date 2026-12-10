@@ -51,6 +51,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) spatial: NativeSpatialComponents,
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
+    pub(crate) audio: bool,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -294,6 +295,7 @@ fn join_placement(
             footprint: prefix.components.contains(&FOOTPRINT),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
+        audio: prefix.components.contains(&0x3fc4_0859),
         lighting_dimmer: placement.lighting_dimmer,
         script,
     })
@@ -511,6 +513,7 @@ mod tests {
         let footprint = (0xc807_312a, 3, &[0; 18][..]);
         let mut light_body = [0; 18];
         light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
+        let audio = (0x3fc4_0859, 2, &[][..]);
         let lighting = (0xda6c_50fd, 2, &light_body[..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
@@ -521,7 +524,7 @@ mod tests {
             (&[sacs][..], (false, false, true, false)),
             (&[steering][..], (false, false, false, true)),
             (
-                &[sim, physics, sacs, steering, footprint, lighting][..],
+                &[sim, physics, sacs, steering, footprint, lighting, audio][..],
                 (true, true, true, true),
             ),
         ] {
@@ -535,6 +538,7 @@ mod tests {
                     .find(|part| part.0 == physics.0)
                     .map(|part| part.1 == 0 || part.2[0] != 0)
             );
+            assert_eq!(object.audio, components.contains(&audio));
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 object.lighting_dimmer,

@@ -104,6 +104,8 @@ struct Readers {
 
 struct Reader {
     handle: u32,
+    #[cfg(native_stubs)]
+    sounds: oh_audio::ObjectSounds,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -235,6 +237,8 @@ impl SavedNativeReader {
             .collect();
         readers.active = Some(Reader {
             handle,
+            #[cfg(native_stubs)]
+            sounds: oh_audio::ObjectSounds::default(),
             world,
             #[cfg(native_stubs)]
             routing,
@@ -693,6 +697,7 @@ pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedOb
         spatial: Default::default(),
         lighting_dimmer: None,
         sacs: false,
+        audio: false,
         catalog: Some(catalog),
         preset: None,
         visual,
@@ -772,6 +777,8 @@ pub(super) fn destroy_dynamic(guid: u64) -> bool {
     if !reader.world.remove_dynamic(handle) {
         return false;
     }
+    #[cfg(native_stubs)]
+    reader.sounds.remove_owner(guid);
     reader.dynamic.remove(&guid);
     true
 }
@@ -927,6 +934,83 @@ pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
         }
         None => reader.world.visible_for_los(guid),
     })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn process_sound_completions() {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.sounds.process_completions();
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+fn has_audio(reader: &Reader, owner: u64) -> bool {
+    reader
+        .world
+        .handle_for_guid(owner)
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.audio)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'static str) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let unsupported = |reader: &mut Reader| {
+        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+            *reader.unimplemented.entry(entry).or_default() += 1;
+        }
+    };
+    if !has_audio(reader, owner) {
+        if reader.dynamic.contains_key(&owner) {
+            unsupported(reader);
+        }
+        return 0;
+    }
+    if flags != 1
+        || name.is_empty()
+        || !name.is_ascii()
+        || name.starts_with("vo_")
+        || name == "base_tv"
+    {
+        unsupported(reader);
+        return 0;
+    }
+    let handle = reader.sounds.reserve_event(owner, name, true);
+    if handle != 0 {
+        if crate::resources::object_sound_stream_deleted(name).unwrap_or(false) {
+            reader.sounds.submit_unavailable(owner, handle);
+        } else {
+            // A present event needs tuning, sample selection and a decoded voice.
+            unsupported(reader);
+        }
+    }
+    handle
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if has_audio(reader, owner) {
+        if let Some(handle) = handle {
+            if !reader.sounds.stop(owner, handle) {
+                reader.sounds.stop_handle(handle);
+            }
+        } else {
+            reader.sounds.stop_all(owner);
+        }
+    }
 }
 
 #[cfg(any(native_stubs, test))]
@@ -1203,7 +1287,11 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
 }
 
 fn unplaced_location(location: NativeLocation) -> bool {
-    location.flags == 0 && location.x == 0.0 && location.z == 0.0 && location.level == i32::MAX
+    // The stock Location loader sets bit 1 for both serialized variants.
+    matches!(location.flags, 0 | 2)
+        && location.x == 0.0
+        && location.z == 0.0
+        && location.level == i32::MAX
 }
 
 /// Updates the room-marker seed map using a detached object's resolved Location.
@@ -1687,6 +1775,7 @@ mod tests {
                     ..Default::default()
                 },
                 sacs,
+                audio: false,
                 lighting_dimmer: Some(1.5),
                 catalog: Some(Tgi {
                     type_id: 0x1122_3344,
@@ -1710,6 +1799,10 @@ mod tests {
                         slot_hash: 9,
                         flags: [1, 0],
                     }),
+                }),
+                location: Some(NativeLocation {
+                    flags: location.flags | 2,
+                    ..location
                 }),
                 ..root.clone()
             };
@@ -1773,6 +1866,7 @@ mod tests {
         assert_eq!(idle_at_current_location(guid + 1), 0);
         assert_eq!(idle_at_current_location(guid), 0);
         assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
+        assert_eq!(object_location(guid + 2), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(0), None);
         assert!(can_post_load(handle));
         assert_eq!(

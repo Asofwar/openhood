@@ -236,7 +236,11 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_task_begin_pass");
     native(ERROR, || {
-        status(tasks().runtime.begin_pass().map(|()| true))
+        let pass = tasks().runtime.begin_pass();
+        if pass.is_ok() {
+            crate::saved_native_reader::process_sound_completions();
+        }
+        status(pass.map(|()| true))
     })
 }
 

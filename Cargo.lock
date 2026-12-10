@@ -2557,6 +2557,7 @@ name = "oh-scriptcore"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "oh-audio",
  "oh-dbpf",
  "oh-formats",
  "oh-scripthost",

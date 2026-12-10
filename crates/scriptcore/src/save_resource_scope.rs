@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{anyhow, ensure, Result};
 use oh_dbpf::{Package, Tgi};
 
+use crate::world_name::WorldIdentity;
+
 struct SavedWorld {
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
-    name: Option<i32>,
+    identity: Option<WorldIdentity>,
 }
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
@@ -28,7 +30,7 @@ impl Drop for SavedWorldMount {
 /// Mounts exact world resources until the exclusive owner is dropped.
 pub(crate) fn mount_saved_world(
     package: Arc<Package>,
-    name: Option<i32>,
+    identity: Option<WorldIdentity>,
 ) -> Result<SavedWorldMount> {
     let mut entries = HashMap::with_capacity(package.entries().len());
     for (index, entry) in package.entries().iter().enumerate() {
@@ -45,19 +47,19 @@ pub(crate) fn mount_saved_world(
         *mounted = Some(SavedWorld {
             package,
             entries,
-            name,
+            identity,
         });
     }
     Ok(SavedWorldMount { _guard: () })
 }
 
 /// Returns Undefined before activation or after unmount, or None for an unreadable active world.
-pub(crate) fn world_name() -> Option<i32> {
+pub(crate) fn world_identity() -> Option<WorldIdentity> {
     SAVED_WORLD
         .lock()
         .ok()?
         .as_ref()
-        .map_or(Some(-1), |world| world.name)
+        .map_or(Some(WorldIdentity::UNDEFINED), |world| world.identity)
 }
 
 /// Checks whether a precise key exists in the mounted save world.
@@ -109,10 +111,10 @@ mod tests {
 
     fn with_saved_world<R>(
         package: Arc<Package>,
-        name: Option<i32>,
+        identity: Option<WorldIdentity>,
         load: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        let _ownership = mount_saved_world(package, name)?;
+        let _ownership = mount_saved_world(package, identity)?;
         load()
     }
 
@@ -130,16 +132,23 @@ mod tests {
         assert_eq!(with_resource(&KEY, |_| Ok(()))?, None);
 
         let package = package_with(&[KEY])?;
-        let ownership = mount_saved_world(Arc::clone(&package), Some(42))?;
-        assert_eq!(world_name(), Some(42));
+        let identity = WorldIdentity {
+            name: 42,
+            world_type: 2,
+        };
+        let ownership = mount_saved_world(Arc::clone(&package), Some(identity))?;
+        assert_eq!(world_identity(), Some(identity));
+        #[cfg(native_stubs)]
+        assert_eq!(crate::world_name::current_type(), 2);
         assert!(contains(&KEY));
-        assert!(mount_saved_world(Arc::clone(&package), Some(99)).is_err());
+        assert!(mount_saved_world(Arc::clone(&package), None).is_err());
         drop(ownership);
-        assert_eq!(world_name(), Some(-1));
+        assert_eq!(world_identity(), Some(WorldIdentity::UNDEFINED));
+        #[cfg(native_stubs)]
+        assert_eq!(crate::world_name::current_type(), -1);
         assert!(!contains(&KEY));
-        assert_eq!(world_name(), Some(-1));
-        with_saved_world(Arc::clone(&package), Some(123), || {
-            assert_eq!(world_name(), Some(123));
+        with_saved_world(Arc::clone(&package), Some(identity), || {
+            assert_eq!(world_identity(), Some(identity));
             assert!(contains(&KEY));
             let other_group = Tgi { group: 2, ..KEY };
             assert!(!contains(&other_group));
@@ -154,11 +163,11 @@ mod tests {
             Ok(())
         })?;
         assert!(!contains(&KEY));
-        assert_eq!(world_name(), Some(-1));
+        assert_eq!(world_identity(), Some(WorldIdentity::UNDEFINED));
 
         assert!(
             with_saved_world(Arc::clone(&package), None, || -> Result<()> {
-                assert_eq!(world_name(), None);
+                assert_eq!(world_identity(), None);
                 bail!("test failure");
             })
             .is_err()
@@ -166,12 +175,12 @@ mod tests {
         assert!(!contains(&KEY));
 
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            with_saved_world(package, Some(456), || -> Result<()> {
+            with_saved_world(package, Some(identity), || -> Result<()> {
                 panic!("test unwind")
             })
         }));
         assert!(panic.is_err());
-        assert_eq!(world_name(), Some(-1));
+        assert_eq!(world_identity(), Some(WorldIdentity::UNDEFINED));
         assert!(!contains(&KEY));
 
         let duplicate = package_with(&[KEY, KEY])?;

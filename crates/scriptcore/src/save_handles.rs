@@ -211,8 +211,8 @@ fn read_saved_objects(id: u32) -> Result<()> {
     };
     let stream = SaveStream::open(objects.into_owned())
         .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
-    let world_name = match crate::world_name::for_save(slot) {
-        Ok(name) => Some(name),
+    let world_identity = match crate::world_name::for_save(slot) {
+        Ok(identity) => Some(identity),
         Err(error) => {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -221,7 +221,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             None
         }
     };
-    let mount = save_resource_scope::mount_saved_world(package, world_name)?;
+    let mount = save_resource_scope::mount_saved_world(package, world_identity)?;
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.
@@ -604,6 +604,7 @@ fn stage_native_world(
                 spatial: object.spatial,
                 lighting_dimmer: object.lighting_dimmer,
                 sacs: object.sacs,
+                audio: object.audio,
                 catalog: object.catalog,
                 preset: object.preset,
                 visual: object.visual,
@@ -718,6 +719,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed audio packages"]
+    fn pool_audio_component_and_deleted_event() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let pool = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0x41d2_0050_4eef_7010)
+            .context("missing pool")?;
+        assert_eq!(pool.group_id, 0xae66_0050_4969_0a90);
+        assert!(pool.audio);
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let game =
+            oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = oh_vfs::Vfs::new(game.sources().to_vec())?;
+        assert!(crate::resources::deleted_audio_stream(
+            &vfs,
+            "pool_water_loop"
+        )?);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the P01 Aurora Skies save"]
     fn saved_lot_window_location() -> Result<()> {
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
@@ -816,6 +843,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn saved_insect_spawner_location() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        let spawner = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0xae66_0051_60c5_4680)
+            .context("missing insect spawner")?;
+        let location = spawner.location.context("missing spawner location")?;
+        assert_eq!(location.flags, 2);
+        assert_eq!([location.x, location.z], [0.0, 0.0]);
+        assert_eq!(location.level, i32::MAX);
+        let transform = spawner
+            .transform
+            .as_ref()
+            .context("missing spawner transform")?;
+        assert!(transform.parent.is_none());
+        assert!(slot.active_lot_key(spawner.group_id).is_none());
+        for entry in package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+        {
+            let bytes = package.read(entry)?;
+            let description = lot::parse_description(&bytes)?;
+            let footprint = SavedLotFootprint {
+                frame: NativeGroupFrame {
+                    origin: description.origin,
+                    heading: description.heading,
+                },
+                dimensions: description.dimensions,
+                level_range: description.level_range,
+            };
+            let [x, z] = footprint.local_position(transform.position);
+            let [width, depth] = footprint.dimensions.map(|size| size as f32);
+            assert!(!(0.0..=width).contains(&x) || !(0.0..=depth).contains(&z));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn saved_locations_resolve_loaded_flags_and_inherit_the_root_room() -> Result<()> {
         let lot_id = 42;
         let group = 90;
@@ -847,6 +920,7 @@ mod tests {
                     ..NativeSpatialComponents::default()
                 },
                 sacs: false,
+                audio: false,
                 lighting_dimmer: None,
                 catalog: None,
                 preset: None,

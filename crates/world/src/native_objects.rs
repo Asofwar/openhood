@@ -151,6 +151,8 @@ pub struct NativeObjectState {
     pub lighting_dimmer: Option<f32>,
     /// The saved placement contains the native SACS component.
     pub sacs: bool,
+    /// Presence of a native Audio component in the placement.
+    pub audio: bool,
     /// Exact catalog resource key if the placement stores one.
     pub catalog: Option<Tgi>,
     /// Exact object preset key, when present.
@@ -919,6 +921,7 @@ mod tests {
             spatial: NativeSpatialComponents::default(),
             lighting_dimmer: None,
             sacs: false,
+            audio: false,
             catalog: Some(Tgi {
                 type_id: 1,
                 group: 2,

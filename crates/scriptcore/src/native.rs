@@ -117,6 +117,18 @@ pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
     (units.len() < 32_767).then(|| OsString::from_wide(&units))
 }
 
+pub(crate) unsafe fn start_object_sound(
+    owner: u64,
+    name: *const u16,
+    flags: u32,
+    entry: &'static str,
+) -> u32 {
+    // The native descriptor has 64 bytes including its terminator.
+    let units = unsafe { read_string(name, 63) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_object_sound(owner, &name, flags, entry)
+}
+
 unsafe fn read_string<T: Default + Copy + PartialEq>(
     pointer: *const T,
     limit: usize,

@@ -111,6 +111,78 @@ pub(super) fn read_installed_resource(key: Tgi) -> Result<Cow<'static, [u8]>> {
     find_installed_resource(key)?.with_context(|| format!("missing installed resource {key}"))
 }
 
+/// Catalog and audio resources use the player's mounted packages, including mod overrides.
+pub(super) fn player_vfs() -> Result<&'static Vfs> {
+    static PLAYER: OnceLock<Vfs> = OnceLock::new();
+    static MOUNT: Mutex<()> = Mutex::new(());
+    if let Some(vfs) = PLAYER.get() {
+        return Ok(vfs);
+    }
+    let _guard = MOUNT
+        .lock()
+        .map_err(|_| anyhow!("player resource mount lock was poisoned"))?;
+    if let Some(vfs) = PLAYER.get() {
+        return Ok(vfs);
+    }
+    let game = configured_path("OPENHOOD_GAME_DIR")?;
+    let cache = configured_path("OPENHOOD_BOOT_SCRATCH")?.join("player-index");
+    let vfs = mount_player_vfs(&game, None, &cache)?;
+    Ok(PLAYER.get_or_init(|| vfs))
+}
+
+fn mount_player_vfs(
+    game: &std::path::Path,
+    user: Option<&std::path::Path>,
+    cache: &std::path::Path,
+) -> Result<Vfs> {
+    let install = GameInstall::discover_with_user_content(game, user)?;
+    Vfs::with_cache(install.sources().to_vec(), cache)
+}
+
+/// A failed AUDT stream masks the same full TGI. Other groups may still supply the event.
+pub(super) fn object_sound_stream_deleted(name: &str) -> Result<bool> {
+    deleted_audio_stream(player_vfs()?, name)
+}
+
+pub(super) fn deleted_audio_stream(vfs: &Vfs, name: &str) -> Result<bool> {
+    let event = oh_formats::audio_tuning::event_key(name);
+    let modifiers = oh_formats::audio_tuning::event_key("modifiers");
+    for candidate in vfs
+        .iter_type(modifiers.type_id)
+        .filter(|candidate| candidate.tgi().instance == modifiers.instance)
+    {
+        match vfs.read(&candidate) {
+            Ok(bytes) if oh_formats::audio_tuning::has_modifier(&bytes, name)? => return Ok(false),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<oh_dbpf::DbpfError>(),
+                    Some(oh_dbpf::DbpfError::NoResourceStream(_))
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut masked = false;
+    for resource in vfs
+        .iter_type(event.type_id)
+        .filter(|resource| resource.tgi().instance == event.instance)
+    {
+        match vfs.read(&resource) {
+            Ok(_) => return Ok(false),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<oh_dbpf::DbpfError>(),
+                    Some(oh_dbpf::DbpfError::NoResourceStream(_))
+                ) =>
+            {
+                masked = true
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(masked)
+}
+
 pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let vfs = &XML_RESOURCES
         .get()
@@ -377,6 +449,45 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 #[cfg(test)]
 mod tests {
     use super::{decode_xml_text, product_flags};
+
+    #[test]
+    fn player_mod_can_restore_a_suppressed_audio_event() -> anyhow::Result<()> {
+        use oh_dbpf::PackageWriter;
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        let data = game.join("GameData");
+        let player = temp.path().join("player");
+        let overrides = player.join("Mods/Overrides");
+        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&overrides)?;
+        let cache = temp.path().join("index");
+        let name = "test_water_loop";
+        let event = oh_formats::audio_tuning::event_key(name);
+        let mut writer = PackageWriter::new();
+        writer.add(event, &[0], false)?;
+        let mut masked = writer.finish()?;
+        // One DBPF row ends with the expanded size and compression words.
+        let size = masked.len() - 8;
+        masked[size..size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(data.join("DeltaBuild1.package"), masked)?;
+
+        let base = super::mount_player_vfs(&game, Some(&player), &cache)?;
+        assert!(super::deleted_audio_stream(&base, name)?);
+        drop(base);
+
+        let mut writer = PackageWriter::new();
+        writer.add(event, &0u32.to_be_bytes(), false)?;
+        fs::write(overrides.join("restored.package"), writer.finish()?)?;
+        let mounted = super::mount_player_vfs(&game, Some(&player), &cache)?;
+        assert!(!super::deleted_audio_stream(&mounted, name)?);
+        assert_eq!(
+            mounted.source(&mounted.get(&event).unwrap()).unwrap().1,
+            "Mods"
+        );
+        Ok(())
+    }
 
     #[test]
     fn product_masks_use_product_version_order_on_sparse_installs() {

@@ -246,6 +246,9 @@ fn native_forwarder(
             ("ScriptCore.GameUtils", "GameUtils_GetWorldName") => (
                 Scalar("i32"), &[], "crate::world_name::current()",
             ),
+            ("ScriptCore.GameUtils", "GameUtils_GetWorldType") => (
+                Scalar("i32"), &[], "crate::world_name::current_type()",
+            ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
                 Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
@@ -559,6 +562,20 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ChangeStairStateImpl") => (
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Audio", "Audio_StartObjectSoundImpl") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i32")],
+                "unsafe { crate::native::start_object_sound(_arg0, _arg1, u32::from(_arg2 != 0), \"Audio_StartObjectSoundImpl\") }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartObjectSoundWithFlagsImpl") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
+                "unsafe { crate::native::start_object_sound(_arg0, _arg1, _arg2, \"Audio_StartObjectSoundWithFlagsImpl\") }",
+            ),
+            ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
+                Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
+            ),
+            ("ScriptCore.Audio", "Audio_StopAllObjectSoundImpl") => (
+                Void, &[Scalar("u64")], "crate::saved_native_reader::stop_object_sound(_arg0, None)",
             ),
             ("ScriptCore.World", "World_LightGetDimmerImpl") => (
                 Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::light_dimmer(_arg0)",
@@ -1143,6 +1160,18 @@ mod tests {
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
         assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn game_utils_world_type_uses_the_saved_world_scope() {
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "GameUtils_GetWorldType", "i32");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.GameUtils");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::world_name::current_type()"));
     }
 
     #[test]
