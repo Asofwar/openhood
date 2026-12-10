@@ -17,8 +17,8 @@ mod skinning;
 mod terrain_paint;
 mod world_terrain;
 pub use scene::{
-    ParticlePass, ParticleSprite, PendingSceneTiming, PreparedTerrainShadow, SceneBatches,
-    SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
+    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
+    SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
     TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};

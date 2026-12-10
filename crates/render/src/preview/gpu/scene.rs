@@ -16,7 +16,7 @@ mod bloom;
 mod diffuse_probe;
 mod gamma;
 mod particles;
-pub use particles::{ParticlePass, ParticleSprite};
+pub use particles::{ParticlePass, ParticleSprite, ParticleVelocityBasis};
 mod probe;
 mod probe_mips;
 mod resources;

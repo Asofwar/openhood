@@ -3,9 +3,9 @@ mod support;
 use anyhow::{Context, Result};
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, ParticlePass, ParticleSprite, PixelLayout,
-        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer,
-        StaticBatch,
+        wgpu, CameraView, CascadeSettings, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+        SceneRenderer, StaticBatch,
     },
     terrain::TerrainGrid,
 };
@@ -78,6 +78,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
                 position: [2., height, 2.],
                 size: [0.5; 2],
                 rotation: 0.,
+                velocity_basis: None,
                 color: [r, g, b, 0.5],
                 uv: [0., 0., 1., 1.],
             })
@@ -132,6 +133,88 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         "{}: particle changed {changed} pixels; fully occluded below the lot floor",
         adapter.get_info().name
     );
+    // Exercise row 11773's fixed atlas frame and native velocity geometry using the
+    // original image. This compares GPU silhouettes independently of scene lighting.
+    let mut source = oh_assets::swarm::load_particle_effect(&vfs, "ep10PoolWaterfallModern")?
+        .context("missing pool waterfall")?;
+    let emitter = &source.effect.emitters[0];
+    assert_eq!(
+        (
+            emitter.align_mode,
+            emitter.first_frame,
+            emitter.texture_tiles
+        ),
+        (5, 3, [4, 2])
+    );
+    let original = source
+        .textures
+        .remove(&emitter.draw.primary)
+        .context("missing waterfall atlas")?;
+    assert_eq!(original.key, "00B2D882:00000000:258D44D0573757FF".parse()?);
+    let key = (
+        original.key.type_id,
+        original.key.group,
+        original.key.instance,
+    );
+    let texture = PreparedTexture {
+        data: original.rgba8,
+        size: original.dimensions,
+        row_pitch: original.dimensions[0] * 4,
+        layout: PixelLayout::Rgba8,
+    };
+    let waterfall_images = BTreeMap::from([(key, texture)]);
+    let mut silhouette = |speed| -> Result<(usize, usize)> {
+        let sprite = ParticleSprite {
+            key,
+            position: [2., 0.5, 2.],
+            size: [0.5; 2],
+            rotation: 0.,
+            velocity_basis: Some(ParticleVelocityBasis {
+                axes: [[1., 0., 0.], [0., 0., 1.]],
+                velocity: [speed, 0., 0.],
+                stretch: emitter.velocity_stretch,
+            }),
+            uv: [0.75, 0., 1., 0.5],
+            color: [1.; 4],
+        };
+        particles.prepare(&device, &queue, &camera, &[sprite], &waterfall_images)?;
+        renderer.draw_with_particles(
+            (&device, &queue),
+            &preview,
+            &target,
+            (&camera, 0., None, None),
+            &scene,
+            (
+                SceneLight {
+                    shadows: false,
+                    ..Default::default()
+                },
+                Some(&particles),
+            ),
+        )?;
+        let frame = support::read_texture(&device, &queue, target.color.texture())?;
+        let mut bounds: Option<([usize; 2], [usize; 2])> = None;
+        for (index, (a, b)) in frame.iter().zip(&base).enumerate() {
+            if a[..3] == b[..3] {
+                continue;
+            }
+            let p = [index % 65, index / 65];
+            let (min, max) = bounds.get_or_insert((p, p));
+            for i in 0..2 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        let (min, max) = bounds.context("original waterfall atlas produced no fragments")?;
+        Ok((max[0] - min[0] + 1, max[1] - min[1] + 1))
+    };
+    let rest = silhouette(emitter.velocity_stretch)?;
+    let moving = silhouette(3. * emitter.velocity_stretch)?;
+    assert!(
+        moving.0 >= rest.0 * 2 && rest.1.abs_diff(moving.1) <= 1,
+        "native waterfall atlas projected {rest:?} then {moving:?}"
+    );
+    eprintln!("original waterfall atlas frame 3, GPU bounds {rest:?} then {moving:?}");
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("{error}");
     }

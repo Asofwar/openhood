@@ -203,6 +203,7 @@ impl Collector<'_> {
             position,
             size: packet.size,
             rotation: packet.rotation,
+            velocity_basis: None,
             uv: packet.uv,
             color: packet.color,
         });

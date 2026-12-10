@@ -14,8 +14,35 @@ pub struct ParticleSprite {
     pub position: [f32; 3],
     pub size: [f32; 2],
     pub rotation: f32,
+    /// Original Swarm basis in lot space, world velocity rotated into the same frame, and authored stretch.
+    pub velocity_basis: Option<ParticleVelocityBasis>,
     pub uv: [f32; 4],
     pub color: [f32; 4],
+}
+
+pub struct ParticleVelocityBasis {
+    pub axes: [[f32; 3]; 2],
+    pub velocity: [f32; 3],
+    pub stretch: f32,
+}
+
+impl ParticleVelocityBasis {
+    // Native quad builder 0x8F9C43 and 0x8FA181. U increases opposite Q, V opposite P.
+    fn quad_axes(&self, size: [f32; 2]) -> (Vec3, Vec3) {
+        let [a, b] = self.axes.map(Vec3::from_array);
+        let velocity = Vec3::from_array(self.velocity);
+        let u = velocity.dot(a);
+        let v = velocity.dot(b);
+        let speed = u.hypot(v);
+        let (p, q) = if self.stretch > 0. && speed > 1e-6 {
+            let p = (u * a + v * b) / speed;
+            let q = (v * a - u * b) / speed;
+            (p * (speed / self.stretch).max(1.), q)
+        } else {
+            (b, a)
+        };
+        (-q * (size[1] * 0.5), p * (size[0] * 0.5))
+    }
 }
 
 #[repr(C)]
@@ -159,9 +186,18 @@ impl ParticlePass {
             }
             let first = u32::try_from(vertices.len())?;
             let [u0, v0, u1, v1] = sprite.uv;
-            let (sin, cos) = sprite.rotation.sin_cos();
-            let x = (cos * right + sin * up) * (0.5 * sprite.size[0]);
-            let y = (cos * up - sin * right) * (0.5 * sprite.size[1]);
+            let (x, y) = if let Some(basis) = &sprite.velocity_basis {
+                ensure!(
+                    sprite.rotation == 0.,
+                    "rotated velocity particles are unsupported"
+                );
+                basis.quad_axes(sprite.size)
+            } else {
+                let (sin, cos) = sprite.rotation.sin_cos();
+                let x = (cos * right + sin * up) * (0.5 * sprite.size[0]);
+                let y = (cos * up - sin * right) * (0.5 * sprite.size[1]);
+                (x, y)
+            };
             let center = Vec3::from_array(sprite.position);
             let corners = [
                 (-x + y, [u0, v0]),
@@ -215,5 +251,26 @@ impl ParticlePass {
             pass.draw(range.clone(), 0..1);
         }
         pass.pop_debug_group();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waterfall_velocity_sets_longitudinal_v_and_preserves_atlas_orientation() {
+        let mut basis = ParticleVelocityBasis {
+            axes: [Vec3::X.to_array(), Vec3::Y.to_array()],
+            velocity: [3., 4., 50.],
+            stretch: 2.5,
+        };
+        let (x, y) = basis.quad_axes([2., 1.]);
+        assert!(x.abs_diff_eq(Vec3::new(-0.4, 0.3, 0.), 1e-6));
+        assert!(y.abs_diff_eq(Vec3::new(1.2, 1.6, 0.), 1e-6));
+        basis.velocity = [1., 0., 0.];
+        assert_eq!(basis.quad_axes([2., 1.]), (0.5 * Vec3::Y, Vec3::X));
+        basis.velocity = [0., 0., 100.];
+        assert_eq!(basis.quad_axes([2., 1.]), (-0.5 * Vec3::X, Vec3::Y));
     }
 }
