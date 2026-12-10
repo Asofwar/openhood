@@ -33,8 +33,8 @@ use super::{
         world_mesh::{self, Levels as WorldMeshLevels},
     },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
-    prepare_terrain,
-    structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
+    prepare_terrain_with_holes,
+    structures::{self, prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
 };
 use crate::viewer_data::{
     decode_image, load_default_diffuse_probe, load_default_specular_probe,
@@ -693,7 +693,9 @@ fn prepare_open_lot(
         }
     };
     let mut paint_blends = BTreeMap::new();
-    let terrain = prepare_terrain(&lot, 16, |key| {
+    // Ground under coplanar floors would share their depth; the floors replace it.
+    let floor_holes = structures::floor_covered_terrain_cells(&lot, &finishes.floors);
+    let terrain = prepare_terrain_with_holes(&lot, 16, &floor_holes, |key| {
         if world_color.is_some() {
             let source = installed::paint_mip::read(
                 assets.vfs(),
@@ -2340,6 +2342,42 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed Sunset Valley world"]
+    fn monotone_ground_floors_replace_the_terrain_under_them() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let world =
+            PathBuf::from(root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let mut lot = installed::read_lot(&world, "D063545B:00000000:6C11001BA64BDAF0".parse()?)?;
+        let parts = lot.catalog;
+        let finishes =
+            installed::apply_surface_finishes(&mut lot.spec, parts.finishes, parts.ground_floors);
+        let holes = structures::floor_covered_terrain_cells(&lot.spec, &finishes.floors);
+        let ground_cells = lot
+            .spec
+            .floors
+            .iter()
+            .filter(|floor| floor.level == 0)
+            .count();
+        let mixed = finishes
+            .floors
+            .values()
+            .filter(|detail| {
+                detail
+                    .sectors
+                    .is_some_and(|sectors| sectors.contains(&None))
+            })
+            .count();
+        let hidden = holes.iter().filter(|hole| **hole).count();
+        assert_eq!((ground_cells, mixed, hidden), (177, 16, 161));
+        // Kitchen and porch path cells lose their terrain. The partly paved flower-bed
+        // cells and the yard keep it.
+        assert!(holes[4 * 20 + 10] && holes[20 + 6]);
+        assert!(!holes[20 + 5]);
+        assert!(!holes[25 * 20 + 18]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the Aurora Skies save and installed world"]

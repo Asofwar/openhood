@@ -78,6 +78,14 @@ struct CachePlan<'a> {
     bytes: u64,
 }
 
+/// GPU bytes of object color images, including the mip levels generated on upload.
+fn image_bytes<'a>(images: impl IntoIterator<Item = &'a PreparedTexture>) -> u64 {
+    images
+        .into_iter()
+        .map(PreparedTexture::srgb_upload_bytes)
+        .sum()
+}
+
 fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
     let parts = (0..lod.fullbright_parts.len()).filter_map(|index| key.fullbright_part(lod, index));
     let vertex_bytes = if parts.clone().any(|part| part.tint_scale.is_some()) {
@@ -114,11 +122,12 @@ impl<'a> CachePlan<'a> {
             } else {
                 mesh_bytes(lod, &key)
             };
-            let images_bytes: u64 = image_keys
-                .iter()
-                .filter(|key| !self.images.contains_key(*key))
-                .map(|&key| frame.image(key).data.len() as u64)
-                .sum();
+            let images_bytes = image_bytes(
+                image_keys
+                    .iter()
+                    .filter(|key| !self.images.contains_key(*key))
+                    .map(|&key| frame.image(key)),
+            );
             let bytes = self
                 .bytes
                 .saturating_add(mesh_bytes)
@@ -291,12 +300,13 @@ impl LotObjectGpu {
             .filter(|(key, _)| !self.meshes.contains_key(*key))
             .map(|(key, lod)| mesh_bytes(lod, key))
             .sum();
-        let new_image_bytes: u64 = shared
-            .images
-            .iter()
-            .filter(|(key, _)| !self.images.contains_key(*key))
-            .map(|(_, image)| image.data.len() as u64)
-            .sum();
+        let new_image_bytes = image_bytes(
+            shared
+                .images
+                .iter()
+                .filter(|(key, _)| !self.images.contains_key(*key))
+                .map(|(_, image)| *image),
+        );
         if self
             .resident_bytes()
             .saturating_add(new_mesh_bytes)
@@ -315,7 +325,7 @@ impl LotObjectGpu {
                 main.stats.texture_uploads += 1;
                 (
                     renderer.upload_image(device, queue, data),
-                    data.data.len() as u64,
+                    data.srgb_upload_bytes(),
                 )
             });
         }
@@ -448,6 +458,7 @@ mod tests {
         },
         viewer_data::{PartFullBright, TextureOptions},
     };
+    use oh_render::preview::PixelLayout;
 
     #[test]
     fn fullbright_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
@@ -577,6 +588,24 @@ mod tests {
         assert_eq!(main.stats.omitted_by_budget, 0);
         assert_eq!(cache.meshes.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn rgba_object_textures_count_their_generated_mips() {
+        let rgba = PreparedTexture {
+            size: [8, 4],
+            row_pitch: 32,
+            layout: PixelLayout::Rgba8,
+            data: vec![0; 128],
+        };
+        let bc = PreparedTexture {
+            size: [8, 4],
+            row_pitch: 16,
+            layout: PixelLayout::Bc1,
+            data: vec![0; 16],
+        };
+        // 8x4 base plus 4x2, 2x1 and 1x1 generated levels; BC keeps one level.
+        assert_eq!(image_bytes([&rgba, &bc]), 128 + 32 + 8 + 4 + 16);
     }
 
     fn wait_for_draw(
