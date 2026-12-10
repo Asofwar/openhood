@@ -33,12 +33,28 @@ enum Source {
     Pcm16(Clip),
 }
 
+/// Linear gain change in output frames. Release completes its voice at the endpoint.
+struct Ramp {
+    from: f32,
+    to: f32,
+    frames: u64,
+    elapsed: u64,
+    release: bool,
+}
+
+impl Ramp {
+    fn gain(&self) -> f32 {
+        self.from + (self.to - self.from) * (self.elapsed as f32 / self.frames as f32)
+    }
+}
+
 pub(crate) struct Voice {
     source: Source,
     rate: u32,
     length: usize,
     loop_start: Option<usize>,
     gain: f32,
+    ramp: Option<Ramp>,
     // Numerator of the source position, with the mixer's sample rate as denominator.
     phase: u128,
 }
@@ -50,6 +66,7 @@ impl Voice {
             length: clip.samples.len(),
             loop_start: clip.loop_start,
             gain,
+            ramp: None,
             phase: 0,
             source: Source::Resident(clip),
         }
@@ -61,9 +78,33 @@ impl Voice {
             length: clip.frames(),
             loop_start: looping.then_some(0),
             gain: 1.,
+            ramp: None,
             phase: 0,
             source: Source::Pcm16(clip),
         }
+    }
+
+    pub(crate) fn attack(&mut self, frames: u64) {
+        if frames > 0 {
+            self.ramp = Some(Ramp {
+                from: 0.,
+                to: 1.,
+                frames,
+                elapsed: 0,
+                release: false,
+            });
+        }
+    }
+
+    pub(crate) fn release(&mut self, frames: u64) {
+        let from = self.ramp.as_ref().map_or(1., Ramp::gain);
+        self.ramp = Some(Ramp {
+            from,
+            to: 0.,
+            frames,
+            elapsed: 0,
+            release: true,
+        });
     }
 
     fn sample(&self, index: usize) -> f32 {
@@ -79,15 +120,16 @@ impl Voice {
         let index = (self.phase / denominator) as usize;
         let a = self.sample(index);
         let remainder = self.phase % denominator;
+        let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
         if remainder == 0 {
-            return a * self.gain;
+            return a * gain;
         }
         let next = if index + 1 < self.length {
             index + 1
         } else {
             self.loop_start.unwrap_or(index)
         };
-        (a + (self.sample(next) - a) * (remainder as f32 / SAMPLE_RATE as f32)) * self.gain
+        (a + (self.sample(next) - a) * (remainder as f32 / SAMPLE_RATE as f32)) * gain
     }
 
     /// Move in output-frame units. A one-shot returns its exact completion
@@ -96,6 +138,18 @@ impl Voice {
         let denominator = u128::from(SAMPLE_RATE);
         let end = self.length as u128 * denominator;
         let rate = u128::from(self.rate);
+        let mut release_end = None;
+        if let Some(ramp) = &mut self.ramp {
+            let remaining = ramp.frames - ramp.elapsed;
+            ramp.elapsed += remaining.min(frames);
+            if frames >= remaining {
+                if ramp.release {
+                    release_end = Some(remaining);
+                } else {
+                    self.ramp = None;
+                }
+            }
+        }
         let target = self.phase + u128::from(frames) * rate;
         if target < end {
             self.phase = target;
@@ -103,8 +157,9 @@ impl Voice {
             let begin = start as u128 * denominator;
             self.phase = begin + (target - end) % (end - begin);
         } else {
-            return Some((end - self.phase).div_ceil(rate) as u64);
+            let natural_end = (end - self.phase).div_ceil(rate) as u64;
+            return Some(release_end.map_or(natural_end, |t| t.min(natural_end)));
         }
-        None
+        release_end
     }
 }

@@ -6,7 +6,8 @@ const MIXER_HANDLES: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
 
 struct Sound {
-    owner: u64,
+    owner: Option<u64>,
+    effect_position: Option<[f32; 3]>,
     handle: u32,
     event: String,
     retain_on_finish: bool,
@@ -30,6 +31,7 @@ impl Sound {
 /// Session-wide object sound IDs and the owner records that refer to them.
 pub struct ObjectSounds {
     free: VecDeque<u32>,
+    next_effect: u32,
     completions: VecDeque<u32>,
     sounds: Vec<Sound>,
 }
@@ -38,6 +40,7 @@ impl Default for ObjectSounds {
     fn default() -> Self {
         Self {
             free: (1..=MIXER_HANDLES).collect(),
+            next_effect: MIXER_HANDLES + 1,
             completions: VecDeque::new(),
             sounds: Vec::new(),
         }
@@ -52,14 +55,21 @@ impl ObjectSounds {
 
     /// Record whether the native object will keep its event name on completion.
     pub fn reserve_event(&mut self, owner: u64, name: &str, retain_on_finish: bool) -> u32 {
-        if self.sounds.iter().filter(|s| s.owner == owner).count() >= OWNER_LIMIT {
+        if self
+            .sounds
+            .iter()
+            .filter(|s| s.owner == Some(owner))
+            .count()
+            >= OWNER_LIMIT
+        {
             return 0;
         }
         let Some(handle) = self.free.pop_front() else {
             return 0;
         };
         self.sounds.push(Sound {
-            owner,
+            owner: Some(owner),
+            effect_position: None,
             handle,
             event: name.into(),
             retain_on_finish,
@@ -68,11 +78,75 @@ impl ObjectSounds {
         handle
     }
 
+    /// A visual effect owns its voice directly, outside object audio component limits.
+    pub fn play_effect(
+        &mut self,
+        clip: ResidentMono,
+        gain: f32,
+        attack_frames: u64,
+        position: [f32; 3],
+    ) -> Option<u32> {
+        if !gain.is_finite() || !position.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        // Swarm sends its component identity directly (TS3W 0x912414).
+        // Its instances do not reserve IDs from the object component pool.
+        let handle = self.next_effect;
+        self.next_effect = handle.checked_add(1)?;
+        let mut voice = Voice::resident(clip, gain);
+        voice.attack(attack_frames);
+        self.sounds.push(Sound {
+            owner: None,
+            effect_position: Some(position),
+            handle,
+            event: String::new(),
+            retain_on_finish: false,
+            state: State::Playing(voice),
+        });
+        Some(handle)
+    }
+
+    /// Release a sounding effect for the authored duration, or stop immediately.
+    pub fn stop_effect(&mut self, handle: u32, release_frames: u64) {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.handle == handle && s.owner.is_none())
+        else {
+            return;
+        };
+        if release_frames == 0 {
+            self.stop_handle(handle);
+        } else if let State::Playing(voice) = &mut sound.state {
+            voice.release(release_frames);
+        }
+    }
+
+    /// Move the emitter of one active effect in the native audio coordinate system.
+    pub fn move_effect(&mut self, handle: u32, position: [f32; 3]) {
+        if let Some(source) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.handle == handle && matches!(s.state, State::Playing(_)))
+            .and_then(|s| s.effect_position.as_mut())
+        {
+            *source = position;
+        }
+    }
+
+    /// Current position of a visual effect's voice, available to the scene mixer.
+    pub fn effect_position(&self, handle: u32) -> Option<[f32; 3]> {
+        self.sounds
+            .iter()
+            .find(|s| s.handle == handle)?
+            .effect_position
+    }
+
     /// Events awaiting submission, in insertion order for this object.
     pub fn pending(&self, owner: u64) -> impl Iterator<Item = (u32, &str)> {
         self.sounds
             .iter()
-            .filter(move |s| s.owner == owner && matches!(s.state, State::Reserved))
+            .filter(move |s| s.owner == Some(owner) && matches!(s.state, State::Reserved))
             .map(|s| (s.handle, s.event.as_str()))
     }
 
@@ -85,7 +159,7 @@ impl ObjectSounds {
     /// The caller resolves each pending event again using its original ID.
     pub fn reactivate(&mut self, owner: u64) {
         for sound in &mut self.sounds {
-            if sound.owner == owner
+            if sound.owner == Some(owner)
                 && sound.retain_on_finish
                 && matches!(sound.state, State::Finished)
             {
@@ -95,11 +169,9 @@ impl ObjectSounds {
     }
 
     fn submit(&mut self, owner: u64, handle: u32, state: State) -> bool {
-        let Some(sound) = self
-            .sounds
-            .iter_mut()
-            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
-        else {
+        let Some(sound) = self.sounds.iter_mut().find(|s| {
+            s.owner == Some(owner) && s.handle == handle && matches!(s.state, State::Reserved)
+        }) else {
             return false;
         };
         sound.state = state;
@@ -139,8 +211,9 @@ impl ObjectSounds {
         };
         self.completions.retain(|&pending| pending != handle);
         if !self.sounds[index].finish() {
-            self.sounds.remove(index);
-            self.free.push_back(handle);
+            if self.sounds.remove(index).owner.is_some() {
+                self.free.push_back(handle);
+            }
         }
         true
     }
@@ -162,7 +235,7 @@ impl ObjectSounds {
         let Some(sound) = self
             .sounds
             .iter_mut()
-            .find(|s| s.handle == handle && s.owner == owner)
+            .find(|s| s.handle == handle && s.owner == Some(owner))
         else {
             return false;
         };
@@ -176,7 +249,7 @@ impl ObjectSounds {
     /// Stop an active owner's voices without clearing the saved event names.
     pub fn stop_all(&mut self, owner: u64) {
         for sound in &mut self.sounds {
-            if sound.owner == owner && matches!(sound.state, State::Playing(_)) {
+            if sound.owner == Some(owner) && matches!(sound.state, State::Playing(_)) {
                 sound.state = State::CompletionPending;
                 self.completions.push_back(sound.handle);
             }
@@ -186,7 +259,7 @@ impl ObjectSounds {
     /// Destroy an Audio component and return every ID still owned by it.
     pub fn remove_owner(&mut self, owner: u64) {
         self.sounds.retain(|s| {
-            if s.owner != owner {
+            if s.owner != Some(owner) {
                 return true;
             }
             self.free.push_back(s.handle);
@@ -236,7 +309,9 @@ impl ObjectSounds {
                 if s.finish() {
                     return true;
                 }
-                self.free.push_back(s.handle);
+                if s.owner.is_some() {
+                    self.free.push_back(s.handle);
+                }
                 false
             });
         }

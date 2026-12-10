@@ -10,6 +10,8 @@ const MAX_DISTANCE: u32 = 0x0359_3710;
 const MIN_DISTANCE: u32 = 0x0F61_6B72;
 const GAIN: u32 = 0x25DF_0108;
 const PARENT: u32 = 0x5F63_17D5;
+const ATTACK: u32 = 0x98AC_8996;
+const RELEASE: u32 = 0xE8AB_99B9;
 const MINIMUM_QUALITY: u32 = 0xB255_0953;
 const SAMPLES: u32 = 0x701E_D91E;
 const UNSIGNED: u16 = 0x000A;
@@ -34,6 +36,10 @@ pub fn event_key(name: &str) -> Tgi {
 pub struct Tuning {
     /// Gain multiplier.
     pub gain: Option<f32>,
+    /// Fade-in duration in seconds.
+    pub attack: Option<f32>,
+    /// Soft-stop duration in seconds.
+    pub release: Option<f32>,
     /// Near limit of the sound's distance response.
     pub min_distance: Option<f32>,
     /// Far limit of the sound's distance response.
@@ -74,6 +80,8 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
             let layout = || Error::Layout { key, kind, flags };
             let mut value = Reader(bytes);
             let destination = match key {
+                ATTACK => &mut tuning.attack,
+                RELEASE => &mut tuning.release,
                 GAIN => &mut tuning.gain,
                 MIN_DISTANCE => &mut tuning.min_distance,
                 MAX_DISTANCE => &mut tuning.max_distance,
