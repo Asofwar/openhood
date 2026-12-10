@@ -296,6 +296,7 @@ pub struct ObjectFrame {
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
     models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
     images: BTreeMap<Tgi, SceneImage>,
+    resident_images: BTreeMap<TextureFrame, u64>,
 }
 
 struct SceneImage {
@@ -321,8 +322,13 @@ impl ObjectFrame {
             .flat_map(|group| group.instances.iter().map(|instance| instance.id))
     }
 
-    fn image(&self, frame: TextureFrame) -> &PreparedTexture {
-        self.images[&frame.key].value.frame(frame.index)
+    fn planned_image(&self, frame: TextureFrame) -> (u64, Option<&PreparedTexture>) {
+        if let Some(&bytes) = self.resident_images.get(&frame) {
+            (bytes, None)
+        } else {
+            let image = self.images[&frame.key].value.frame(frame.index);
+            (image.data.len() as u64, Some(image))
+        }
     }
 
     pub(super) fn next_animation_frame(&self) -> Option<Duration> {
@@ -340,6 +346,13 @@ pub struct LotObjects {
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FrameAssets<'a> {
+    server: &'a AssetServer,
+    gpu: Option<&'a LotObjectGpu>,
+    now: Instant,
 }
 
 impl LotObjects {
@@ -446,7 +459,7 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
-        self.update_with_terrain_shadow(server, view, None, levels, now)
+        self.update_with_terrain_shadow(server, view, None, levels, now, None)
             .1
     }
 
@@ -458,28 +471,21 @@ impl LotObjects {
         frustum: Option<&ViewFrustum>,
         levels: Option<&[u32]>,
         now: Instant,
+        gpu: Option<&LotObjectGpu>,
     ) -> (Option<ObjectFrame>, ObjectFrame) {
         let eye = Vec3::from_array(view.eye());
         let direction =
             Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
+        let assets = FrameAssets { server, gpu, now };
         let shadow = frustum.map(|frustum| {
-            self.update_visible(
-                server,
-                eye,
-                Some(direction.to_array()),
-                levels,
-                now,
-                |volume| volume.visible_in(frustum),
-            )
+            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+                volume.visible_in(frustum)
+            })
         });
-        let (frame, main_images) = self.update_visible(
-            server,
-            eye,
-            Some(direction.to_array()),
-            levels,
-            now,
-            |volume| volume.visible(view),
-        );
+        let (frame, main_images) =
+            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+                volume.visible(view)
+            });
         self.images.retain(|key, _| {
             main_images.contains(key)
                 || shadow
@@ -494,13 +500,17 @@ impl LotObjects {
         &mut self,
         server: &AssetServer,
         views: &[CameraView; 6],
+        gpu: &LotObjectGpu,
     ) -> ObjectFrame {
         let (frame, active_images) = self.update_visible(
-            server,
+            FrameAssets {
+                server,
+                gpu: Some(gpu),
+                now: Instant::now(),
+            },
             Vec3::from_array(views[0].eye()),
             None,
             None,
-            Instant::now(),
             |volume| views.iter().any(|view| volume.visible(view)),
         );
         self.images.retain(|key, _| active_images.contains(key));
@@ -509,14 +519,14 @@ impl LotObjects {
 
     fn update_visible(
         &mut self,
-        server: &AssetServer,
+        assets: FrameAssets<'_>,
         eye: Vec3,
         world_direction: Option<[f32; 3]>,
         levels: Option<&[u32]>,
-        now: Instant,
         visible: impl Fn(CullVolume) -> bool,
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
         let mut frame = ObjectFrame::default();
+        let server = assets.server;
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
         for placement in self
             .placements
@@ -628,11 +638,10 @@ impl LotObjects {
         for mut group in groups {
             if resolve_colors(
                 &mut group,
-                server,
+                assets,
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
-                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             } else {
@@ -659,11 +668,10 @@ impl LotObjects {
         for mut group in fallback.into_values() {
             if resolve_colors(
                 &mut group,
-                server,
+                assets,
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
-                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             }
@@ -720,11 +728,10 @@ fn add_to_group(
 
 fn resolve_colors(
     group: &mut ObjectGroup,
-    server: &AssetServer,
+    assets: FrameAssets<'_>,
     frame: &mut ObjectFrame,
     handles: &mut BTreeMap<Tgi, ImageRequest>,
     active: &mut BTreeSet<Tgi>,
-    now: Instant,
 ) -> bool {
     let mut ready = true;
     let lod = &frame.models[&group.key].lods[group.lod_index];
@@ -733,12 +740,24 @@ fn resolve_colors(
         let mut color = None;
         for key in authored.into_iter().chain(candidates.iter().copied()) {
             active.insert(key);
+            let texture = TextureFrame { key, index: 0 };
+            if let Some(bytes) = assets
+                .gpu
+                .and_then(|gpu| gpu.resident_static_image(texture))
+            {
+                if let Some(request) = handles.remove(&key) {
+                    request.handle.discard();
+                }
+                frame.resident_images.insert(texture, bytes);
+                color = Some(texture);
+                break;
+            }
             if frame.missing_textures.contains_key(&key) {
                 continue;
             }
             if let Entry::Vacant(entry) = frame.images.entry(key) {
                 let request = handles.entry(key).or_insert_with(|| ImageRequest {
-                    handle: server.load_at_distance(key, group.distance),
+                    handle: assets.server.load_at_distance(key, group.distance),
                     started: None,
                 });
                 match request.handle.state() {
@@ -754,8 +773,8 @@ fn resolve_colors(
                         let (index, next_frame) = match &*image {
                             ObjectImage::Static(_) => (0, None),
                             ObjectImage::Animated(sequence) => {
-                                let start = *request.started.get_or_insert(now);
-                                let elapsed = now.saturating_duration_since(start);
+                                let start = *request.started.get_or_insert(assets.now);
+                                let elapsed = assets.now.saturating_duration_since(start);
                                 (
                                     sequence.frame_index(elapsed),
                                     sequence.time_until_next_frame(elapsed),
