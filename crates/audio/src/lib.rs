@@ -6,6 +6,7 @@
 mod device;
 mod mixer;
 mod object_sounds;
+mod pan;
 mod pcm;
 mod resident;
 mod spatial;
@@ -15,6 +16,10 @@ mod synth;
 pub use device::{DeviceError, Output};
 pub use mixer::{Bank, Command, Listener, MixError, Mixer, MixerStats, Sound};
 pub use object_sounds::ObjectSounds;
+pub use pan::{
+    fold_to_stereo, to_device_order, Gains, Normalization, OutputMode, Pan2D1, PanParams, Speaker,
+    GAIN_RAMP_FRAMES,
+};
 pub use pcm::{Clip, PcmError};
 pub use resident::ResidentMono;
 pub use spatial::{ResponseCurve, Spatial};

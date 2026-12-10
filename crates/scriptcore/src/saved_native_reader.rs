@@ -277,7 +277,11 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             pending_adds_started: false,
             #[cfg(native_stubs)]
-            sounds: oh_audio::ObjectSounds::default(),
+            sounds: {
+                let mut sounds = oh_audio::ObjectSounds::default();
+                sounds.set_output_mode(crate::object_audio::output_mode());
+                sounds
+            },
             #[cfg(native_stubs)]
             sound_sources: HashMap::new(),
             #[cfg(native_stubs)]

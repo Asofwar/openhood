@@ -160,6 +160,22 @@ pub(super) fn mixer_quality() -> Option<i32> {
 }
 
 pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
+    profile_option(name, 1..=3)
+}
+
+/// The mixer layout from the profile's `AudioOutputMode`, read with default
+/// 1; 0..=3 select mono, stereo, quad and 5.1 and anything else stereo. A missing or ambiguous entry keeps
+/// the default.
+pub(crate) fn output_mode() -> oh_audio::OutputMode {
+    profile_option(b"audiooutputmode", i32::MIN..=i32::MAX).map_or(
+        oh_audio::OutputMode::Stereo,
+        oh_audio::OutputMode::from_option,
+    )
+}
+
+/// A unique integer entry of the `[Options]` section of `Options.ini`
+/// within `valid`.
+fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i32> {
     let profile = std::env::var_os("OPENHOOD_USER_DIR")?;
     let data = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
@@ -181,7 +197,7 @@ pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
             .ok()?
             .parse()
             .ok()?;
-        if !(1..=3).contains(&value) || quality.replace(value).is_some() {
+        if !valid.contains(&value) || quality.replace(value).is_some() {
             return None;
         }
     }
