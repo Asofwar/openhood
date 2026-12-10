@@ -264,4 +264,44 @@ mod tests {
         assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires installed content, the saved Aurora Skies slot, a matching ScriptCore DLL and GPU"]
+    fn publishes_actual_object_draws_in_the_selected_saved_lot() -> Result<()> {
+        use crate::saved_scene::{LiveSceneSources, SavedSceneRenderer};
+        use oh_scriptcore::SavedLotSelection;
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        let game = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?,
+        );
+        let save =
+            PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?);
+        let dll = std::env::var_os("OPENHOOD_NATIVE_LIBRARY").context("missing native DLL")?;
+        // SAFETY: the fixture specifies the locally built ABI-compatible ScriptCore DLL.
+        let library = unsafe { libloading::Library::new(dll) }?;
+        let live = LiveSceneSources::load(&library)?;
+        let selected = SavedLotSelection::open(&save)?;
+        let mut gpu = SavedSceneRenderer::open()?;
+        let started = Instant::now();
+        loop {
+            let frame = gpu.draw(&game, &selected, 0, Some((live, None)))?;
+            let status = &frame.status;
+            if status.drawn > 0 && status.object_draw_calls > 0 {
+                eprintln!("Saved lot {:016X}, completed frame {}, {} rendered instances in {} object draws, {} assets pending, particle reader available {}", selected.key.instance, frame.number, status.drawn, status.object_draw_calls, status.pending_resources, gpu.particles.telemetry.available);
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(180),
+                "saved object draw timeout: {} drawn, {} draw calls, {} loading, {} pending",
+                status.drawn,
+                status.object_draw_calls,
+                status.loading,
+                status.pending_resources
+            );
+        }
+    }
 }
