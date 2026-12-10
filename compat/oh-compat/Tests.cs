@@ -1,8 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using OpenHood.Compat;
@@ -14,7 +13,7 @@ internal static class Tests
     {
         if (args.Length == 1 && args[0] == "--native-frame-wait")
         {
-            FrameWaitNeedsAnEvaluatorEvenAfterWake();
+            FrameWaitReportsMissingProducer();
             return;
         }
         OrdersValuesAndKeepsEqualPrioritiesStable();
@@ -22,14 +21,14 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
-        RestoresInheritedSavedComponentsField();
+        RestoresUnambiguousInheritedSavedFields();
         ChecksumsNormalizedCil();
         FindsUnambiguousSuspendedCalls();
         DeclinesAnchorsWithUnresolvedCallTokens();
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
-        RetainsFrameCallbackAcrossTheHeadlessWait();
+        ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -39,36 +38,24 @@ internal static class Tests
         AssemblyRewriter.ClearDependencies();
     }
 
-    [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_cancel", ExactSpelling = true)]
-    private static extern int CancelTask(ulong id);
-
-    private static void FrameWaitNeedsAnEvaluatorEvenAfterWake()
+    private static void FrameWaitReportsMissingProducer()
     {
         const ulong id = 192;
-        using (var exited = new ManualResetEvent(false))
+        bool called = false;
+        ManagedTaskBridge.Start(id, delegate
         {
-            bool continued = false;
-            bool callbackInvoked = false;
-            ManagedTaskBridge.Start(id, delegate
+            Action<ulong, object, int, bool> callback = (caller, value, type, reset) =>
             {
-                try
-                {
-                    ManagedTaskBridge.WaitForHeadlessFrame((Action)(() => callbackInvoked = true));
-                    continued = true;
-                }
-                finally { exited.Set(); }
-            });
-            Check(ManagedTaskBridge.AdvanceTo(0) == 1, "frame waiter releases its permit");
-            Check(ManagedTaskBridge.AdvanceTo(50) == 0, "clock advancement does not wake frame waiter");
-            Check(ManagedTaskBridge.Wake(id) && ManagedTaskBridge.AdvanceTo(50) == 1,
-                "an explicit scheduler wake can run the waiter");
-            Check(!exited.WaitOne(0), "scheduler wake alone does not complete frame evaluation");
-            Check(CancelTask(id) == 1 && exited.WaitOne(5000), "cancellation releases blocked worker");
-            Check(!callbackInvoked && !continued, "cancellation does not report scene progress");
-        }
+                Check(caller == id && value is bool && !(bool)value && type == 1 && !reset,
+                    "declined frame registration returns boxed false for the running task");
+                called = true;
+            };
+            ManagedTaskBridge.WaitForFrameEvaluation(callback);
+        });
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && called, "declined request completes synchronously");
     }
 
-    private static void RetainsFrameCallbackAcrossTheHeadlessWait()
+    private static void ForwardsOriginalFrameCallback()
     {
         using (var output = new MemoryStream())
         using (var fixture = AssemblyDefinition.CreateAssembly(
@@ -100,10 +87,10 @@ internal static class Tests
             using (var rewritten = AssemblyDefinition.ReadAssembly(image))
             {
                 var body = rewritten.MainModule.GetType("ScriptCore.GameUtils").Methods[1].Body.Instructions;
-                Check(body.Count == 6 && body[2].OpCode == OpCodes.Dup
-                    && ((MethodReference)body[3].Operand).Name == entry
-                    && ((MethodReference)body[4].Operand).Name == "WaitForHeadlessFrame"
-                    && body[5].OpCode == OpCodes.Ret, "retain callback and suspend before returning");
+                Check(body.Count == 4 && body[2].OpCode == OpCodes.Call
+                    && ((MethodReference)body[2].Operand).DeclaringType.FullName == typeof(ManagedTaskBridge).FullName
+                    && ((MethodReference)body[2].Operand).Name == "WaitForFrameEvaluation",
+                    "forward the original callback exactly once");
             }
             Check(ReferenceEquals(AssemblyRewriter.Rewrite(patched), patched), "headless frame wait patched once");
         }
@@ -615,7 +602,7 @@ internal static class Tests
         }
     }
 
-    private static void RestoresInheritedSavedComponentsField()
+    private static void RestoresUnambiguousInheritedSavedFields()
     {
         using (var gameplay = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("Sims3GameplaySystems", new Version(1, 0)),
@@ -631,8 +618,23 @@ internal static class Tests
             gameObject.Fields.Add(new FieldDefinition("mObjComponents", FieldAttributes.Private, systems.TypeSystem.Object));
             systems.Types.Add(gameObject);
             systems.Types.Add(new TypeDefinition("Fixture", "Actor", TypeAttributes.Public, gameObject));
+            var picnicTable = new TypeDefinition("Fixture", "PicnicTable", TypeAttributes.Public, gameObject);
+            picnicTable.Fields.Add(new FieldDefinition("mSeatingGroup", FieldAttributes.Private, systems.TypeSystem.Object));
+            picnicTable.Fields.Add(new FieldDefinition("mInsideSeats", FieldAttributes.Private, systems.TypeSystem.Object));
+            picnicTable.Fields.Add(new FieldDefinition("hidden", FieldAttributes.Private, systems.TypeSystem.Object));
+            systems.Types.Add(picnicTable);
+            var tableBase = new TypeDefinition("Fixture", "PicnicTableBase", TypeAttributes.Public, picnicTable);
+            tableBase.Fields.Add(new FieldDefinition("hidden", FieldAttributes.Private, systems.TypeSystem.Object));
+            systems.Types.Add(tableBase);
+            var table = new TypeDefinition("Fixture", "PicnicTableBasic", TypeAttributes.Public, tableBase);
+            table.Fields.Add(new FieldDefinition("own", FieldAttributes.Public, systems.TypeSystem.Object));
+            systems.Types.Add(table);
+            var seat = new TypeDefinition("Fixture", "Seat", TypeAttributes.Public, systems.TypeSystem.Object);
+            seat.Fields.Add(new FieldDefinition("Container", FieldAttributes.Public, systems.TypeSystem.Object));
+            systems.Types.Add(seat);
             gameplay.Write(gameplayImage);
-            var actor = System.Reflection.Assembly.Load(gameplayImage.ToArray()).GetType("Fixture.Actor");
+            var fixtures = System.Reflection.Assembly.Load(gameplayImage.ToArray());
+            var actor = fixtures.GetType("Fixture.Actor");
 
             var module = scriptCore.MainModule;
             module.Mvid = new Guid("3af857ee-565f-4f38-9ede-12b34a086c39");
@@ -644,21 +646,52 @@ internal static class Tests
             method.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
             persist.Methods.Add(method);
             var il = method.Body.GetILProcessor();
-            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldc_I4, (int)(System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+            il.Emit(OpCodes.Callvirt, module.ImportReference(
+                typeof(Type).GetMethod("GetField", new[] { typeof(string), typeof(System.Reflection.BindingFlags) })));
             var ret = il.Create(OpCodes.Ret);
             il.Emit(OpCodes.Br_S, ret);
             il.Append(ret);
             scriptCore.Write(scriptImage);
 
             var image = AssemblyRewriter.Rewrite(scriptImage.ToArray());
-            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "components lookup redirected only once");
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "inherited field lookup redirected only once");
             var lookup = System.Reflection.Assembly.Load(image).GetType("ScriptCore.Persist").GetMethod("LookupField");
             var field = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { actor, "mObjComponents" });
             Check(field != null && field.IsPrivate && field.DeclaringType == actor.BaseType, "inherited game object components");
             Check(lookup.Invoke(null, new object[] { actor, "otherField" }) == null, "other fields use original lookup");
             Check(lookup.Invoke(null, new object[] { typeof(string), "mObjComponents" }) == null, "unrelated hierarchy unchanged");
-            Check(AssemblyRewriter.CompleteSavedComponentsLookup(field, actor, "mObjComponents") == field,
+            Check(AssemblyRewriter.CompleteInheritedSavedFieldLookup(field, actor, "mObjComponents") == field,
                 "original field takes precedence");
+
+            var tableType = fixtures.GetType("Fixture.PicnicTableBasic");
+            var seatType = fixtures.GetType("Fixture.Seat");
+            var loadedTable = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(tableType);
+            var outside = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(seatType);
+            var inside = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(seatType);
+            var seatingGroup = new List<object> { outside };
+            var insideSeats = new[] { inside };
+            var groupField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { tableType, "mSeatingGroup" });
+            var insideField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { tableType, "mInsideSeats" });
+            var containerField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { seatType, "Container" });
+            Check(groupField != null && groupField.DeclaringType == tableType.BaseType.BaseType,
+                "inherited PicnicTable seating group");
+            Check(insideField != null && insideField.DeclaringType == groupField.DeclaringType,
+                "inherited PicnicTable inside seats");
+            groupField.SetValue(loadedTable, seatingGroup);
+            insideField.SetValue(loadedTable, insideSeats);
+            containerField.SetValue(outside, loadedTable);
+            containerField.SetValue(inside, loadedTable);
+            Check(ReferenceEquals(((List<object>)groupField.GetValue(loadedTable))[0], outside)
+                && ReferenceEquals(containerField.GetValue(outside), loadedTable), "outside seat graph");
+            Check(ReferenceEquals(((object[])insideField.GetValue(loadedTable))[0], inside)
+                && ReferenceEquals(containerField.GetValue(inside), loadedTable), "inside seat graph");
+            Check(lookup.Invoke(null, new object[] { tableType, "hidden" }) == null, "ambiguous base field rejected");
+            Check(ReferenceEquals(lookup.Invoke(null, new object[] { tableType, "own" }), tableType.GetField("own")),
+                "declared field remains available");
         }
     }
 
