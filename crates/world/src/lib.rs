@@ -6,6 +6,8 @@
 pub mod action;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
+/// Detailed lot requests and published frame readiness.
+pub mod lot_detail;
 /// Native entities restored from saved world object groups.
 pub mod native_objects;
 /// Authored neighborhood cells and stable lot placement.

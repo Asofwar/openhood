@@ -337,6 +337,8 @@ pub struct LotFrameStatus {
     pub resource_loads: u64,
     pub over_budget: usize,
     pub pending_resources: usize,
+    /// Failed model or texture loads for detail objects submitted by this lot.
+    pub detail_load_failures: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
@@ -2324,12 +2326,14 @@ impl OpenLot {
                             .issues
                             .push(format!("Object {id} is an expected demo omission. {error}"));
                     } else {
+                        status.detail_load_failures += 1;
                         status.issues.push(format!("Object {id}: {error}"));
                     }
                 }
                 ObjectStatus::Ready => {}
             }
         }
+        status.detail_load_failures += frame.missing_textures.len();
         status.issues.extend(
             frame
                 .missing_textures
