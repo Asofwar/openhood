@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using Mono.Cecil;
+
+namespace OpenHood.Compat
+{
+    /// <summary>Redirects selected native imports and adapts unsupported bare references.</summary>
+    public static class PInvokeRedirect
+    {
+        private static readonly object sync = new object();
+        private static Dictionary<string, Dictionary<int, ImportAdjustment>> pending;
+
+        private sealed class ImportAdjustment
+        {
+            internal readonly string Alias;
+            internal readonly int[] OpaquePositions;
+
+            internal ImportAdjustment(string alias, int[] opaquePositions)
+            {
+                Alias = alias;
+                OpaquePositions = opaquePositions;
+            }
+        }
+
+        /// <summary>
+        /// Accepts UTF-8 lines with assembly name, decimal MethodDef token, alias, and optional
+        /// comma-separated parameter positions. Zero selects the result. An empty alias keeps the entry point.
+        /// </summary>
+        public static bool Configure(byte[] aliases)
+        {
+            var configuration = new Dictionary<string, Dictionary<int, ImportAdjustment>>(StringComparer.Ordinal);
+            var symbols = new HashSet<string>(StringComparer.Ordinal);
+            using (var reader = new StringReader(new UTF8Encoding(false, true).GetString(aliases)))
+            {
+                string line;
+                int row = 0;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    row++;
+                    var fields = line.Split('\t');
+                    int token;
+                    if ((fields.Length != 3 && fields.Length != 4) || string.IsNullOrWhiteSpace(fields[0])
+                        || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out token)
+                        || (token & unchecked((int)0xff000000)) != 0x06000000
+                        || (token & 0x00ffffff) == 0)
+                        throw new FormatException("Invalid P/Invoke adjustment on line " + row + ".");
+
+                    string alias = fields[2];
+                    int[] positions = fields.Length == 4 && fields[3].Length != 0
+                        ? ParseOpaquePositions(fields[3], row) : new int[0];
+                    if (alias.Length == 0 ? positions.Length == 0 : !IsExportName(alias))
+                        throw new FormatException("Invalid P/Invoke alias on line " + row + ".");
+
+                    Dictionary<int, ImportAdjustment> assembly;
+                    if (!configuration.TryGetValue(fields[0], out assembly))
+                    {
+                        assembly = new Dictionary<int, ImportAdjustment>();
+                        configuration.Add(fields[0], assembly);
+                    }
+                    if (assembly.ContainsKey(token) || (alias.Length != 0 && !symbols.Add(alias)))
+                        throw new FormatException("Duplicate P/Invoke adjustment on line " + row + ".");
+                    assembly.Add(token, new ImportAdjustment(alias, positions));
+                }
+            }
+            lock (sync)
+                pending = configuration;
+            return true;
+        }
+
+        /// <summary>Applies the configured entry points and marshaling descriptors in a manifest module.</summary>
+        public static byte[] Rewrite(byte[] image)
+        {
+            if (image == null)
+                throw new ArgumentNullException("image");
+            lock (sync)
+            {
+                if (pending == null)
+                    throw new InvalidOperationException("Configure P/Invoke aliases before rewriting.");
+                if (pending.Count == 0)
+                    return image;
+                return AssemblyRewriter.WithDependencies(resolver => RewriteLocked(image, resolver));
+            }
+        }
+
+        /// <summary>Discards the configuration and reports whether all redirects were applied.</summary>
+        public static bool Clear()
+        {
+            lock (sync)
+            {
+                bool complete = pending == null || pending.Count == 0;
+                pending = null;
+                return complete;
+            }
+        }
+
+        private static byte[] RewriteLocked(byte[] image, MemoryAssemblyResolver resolver)
+        {
+            using (var input = new MemoryStream(image, false))
+            using (var assembly = AssemblyDefinition.ReadAssembly(input, resolver.Reader()))
+            {
+                Dictionary<int, ImportAdjustment> aliases;
+                if (!pending.TryGetValue(assembly.Name.Name, out aliases))
+                    return image;
+
+                var module = assembly.MainModule;
+                if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
+                    throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
+
+                foreach (var entry in aliases)
+                {
+                    var method = module.LookupToken(entry.Key) as MethodDefinition;
+                    var import = method != null && method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                    if (import == null || import.Module == null || !IsRedirectedModule(import.Module.Name))
+                        throw new InvalidOperationException("Invalid P/Invoke alias target in "
+                            + assembly.Name.Name + " at token 0x" + entry.Key.ToString("x8", CultureInfo.InvariantCulture) + ".");
+                    if (entry.Value.Alias.Length != 0)
+                        import.EntryPoint = entry.Value.Alias;
+                    foreach (int position in entry.Value.OpaquePositions)
+                        ApplyOpaqueMarshal(method, position);
+                }
+
+                using (var output = new MemoryStream())
+                {
+                    assembly.Write(output);
+                    byte[] rewritten = output.ToArray();
+                    pending.Remove(assembly.Name.Name);
+                    return rewritten;
+                }
+            }
+        }
+
+        private static int[] ParseOpaquePositions(string field, int row)
+        {
+            string[] values = field.Split(',');
+            var seen = new HashSet<int>();
+            var positions = new int[values.Length];
+            for (int index = 0; index < values.Length; index++)
+            {
+                int position;
+                if (!int.TryParse(values[index], NumberStyles.None, CultureInfo.InvariantCulture, out position)
+                    || !seen.Add(position))
+                    throw new FormatException("Invalid opaque reference position on line " + row + ".");
+                positions[index] = position;
+            }
+            return positions;
+        }
+
+        private static void ApplyOpaqueMarshal(MethodDefinition method, int position)
+        {
+            if (position > method.Parameters.Count)
+                throw new InvalidOperationException("Opaque reference position is out of range for " + method.FullName + ".");
+
+            if (position == 0)
+            {
+                var result = method.MethodReturnType;
+                RequireBareReference(method, position, method.ReturnType, result.HasMarshalInfo || result.HasFieldMarshal);
+                result.MarshalInfo = OpaqueMarshalInfo(method.Module);
+                result.HasFieldMarshal = true;
+            }
+            else
+            {
+                var parameter = method.Parameters[position - 1];
+                RequireBareReference(method, position, parameter.ParameterType, parameter.HasMarshalInfo || parameter.HasFieldMarshal);
+                parameter.MarshalInfo = OpaqueMarshalInfo(method.Module);
+                parameter.HasFieldMarshal = true;
+            }
+        }
+
+        private static void RequireBareReference(MethodDefinition method, int position, TypeReference type, bool alreadyMarshaled)
+        {
+            if (alreadyMarshaled || type.IsValueType || !IsOpaqueReference(type.FullName))
+                throw new InvalidOperationException("Expected a bare opaque reference at position "
+                    + position.ToString(CultureInfo.InvariantCulture) + " of " + method.FullName + ".");
+        }
+
+        private static bool IsOpaqueReference(string type)
+        {
+            switch (type)
+            {
+                case "System.Type":
+                case "System.Array":
+                case "System.Object":
+                case "System.Xml.XmlDocument":
+                case "Sims3.SimIFace.ITask":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static MarshalInfo OpaqueMarshalInfo(ModuleDefinition module)
+        {
+            return new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(OpaqueReferenceMarshaler)),
+                Cookie = string.Empty
+            };
+        }
+
+        private static bool IsRedirectedModule(string name)
+        {
+            return string.Equals(name, "Sims3Common", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Sims3Common.dll", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "UTFConnector", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "UTFConnector.dll", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsExportName(string name)
+        {
+            if (name.Length == 0 || !IsIdentifierStart(name[0]))
+                return false;
+            for (int i = 1; i < name.Length; i++)
+            {
+                char value = name[i];
+                if (!IsIdentifierStart(value) && (value < '0' || value > '9'))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsIdentifierStart(char value)
+        {
+            return value == '_' || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
+        }
+    }
+}

@@ -7,6 +7,7 @@ use crate::{ManagedValue, ScriptHost};
 
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
+const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
 
 /// In-memory bootstrap and resolution counts for a group of legacy CLI images.
 #[derive(Debug)]
@@ -35,6 +36,28 @@ impl ScriptHost {
         source: Vec<ScriptAssembly>,
         cecil: &[u8],
         compatibility: &[u8],
+    ) -> Result<LegacyLoadReport> {
+        self.load_legacy(source, cecil, compatibility, None)
+    }
+
+    /// Registers legacy images with a generated manifest of per-method native export aliases.
+    /// Configure the corresponding native library mappings before calling this method.
+    pub fn load_legacy_assemblies_with_native_aliases(
+        &mut self,
+        source: Vec<ScriptAssembly>,
+        cecil: &[u8],
+        compatibility: &[u8],
+        aliases: Vec<u8>,
+    ) -> Result<LegacyLoadReport> {
+        self.load_legacy(source, cecil, compatibility, Some(aliases))
+    }
+
+    fn load_legacy(
+        &mut self,
+        source: Vec<ScriptAssembly>,
+        cecil: &[u8],
+        compatibility: &[u8],
+        aliases: Option<Vec<u8>>,
     ) -> Result<LegacyLoadReport> {
         let source_images = source.len();
         let mut images = BTreeMap::new();
@@ -73,13 +96,32 @@ impl ScriptHost {
         self.load_assembly_from_memory(compatibility)
             .context("load oh-compat")?;
 
-        let report = self.load_legacy_applications(images, &order);
+        let redirect_imports = aliases.is_some();
+        if let Some(aliases) = aliases {
+            ensure!(
+                self.invoke_static(
+                    PINVOKE_REDIRECT,
+                    "Configure",
+                    &[ManagedValue::Bytes(aliases)]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected the native alias manifest"
+            );
+        }
+        let report = self.load_legacy_applications(images, &order, redirect_imports);
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
+        let aliases_cleared =
+            redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
         let (resolved_assembly_references, resolved_compatibility_references) = report?;
         ensure!(
             cleared? == ManagedValue::Bool(true),
             "oh-compat did not release metadata"
         );
+        if let Some(cleared) = aliases_cleared {
+            ensure!(
+                cleared? == ManagedValue::Bool(true),
+                "oh-compat did not release native aliases"
+            );
+        }
         Ok(LegacyLoadReport {
             source_images,
             framework_replacements: FRAMEWORK.len(),
@@ -93,6 +135,7 @@ impl ScriptHost {
         &mut self,
         mut images: BTreeMap<String, Image>,
         order: &[String],
+        redirect_imports: bool,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -102,7 +145,7 @@ impl ScriptHost {
                     && reference.class == "Sims3.Collections.PriorityQueue"
             })
         };
-        if images.values().any(needs_rewrite) {
+        if redirect_imports || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
                     REWRITER,
@@ -121,17 +164,19 @@ impl ScriptHost {
             let image = images
                 .remove(name)
                 .context("legacy load plan lost an image")?;
-            if needs_rewrite(&image) {
-                let result =
-                    self.invoke_static(REWRITER, "Rewrite", &[ManagedValue::Bytes(image.bytes)])?;
-                let ManagedValue::Bytes(rewritten) = result else {
-                    anyhow::bail!("oh-compat must return a managed image");
-                };
+            let rewrite_compatibility = needs_rewrite(&image);
+            let bytes = if redirect_imports {
+                self.rewrite_image(PINVOKE_REDIRECT, image.bytes)?
+            } else {
+                image.bytes
+            };
+            if rewrite_compatibility {
+                let rewritten = self.rewrite_image(REWRITER, bytes)?;
                 self.load_assembly_from_memory(&rewritten)
                     .with_context(|| format!("load rewritten {name}"))?;
                 compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
             } else {
-                self.load_assembly_from_memory(&image.bytes)
+                self.load_assembly_from_memory(&bytes)
                     .with_context(|| format!("load legacy {name}"))?;
             }
         }
@@ -141,6 +186,14 @@ impl ScriptHost {
                 self.compatibility_count("VerifyDependencies", name.as_bytes().to_vec())?;
         }
         Ok((dependency_count, compatibility_count))
+    }
+
+    fn rewrite_image(&mut self, rewriter: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let result = self.invoke_static(rewriter, "Rewrite", &[ManagedValue::Bytes(bytes)])?;
+        let ManagedValue::Bytes(rewritten) = result else {
+            anyhow::bail!("{rewriter} must return a managed image");
+        };
+        Ok(rewritten)
     }
 
     fn compatibility_count(&mut self, method: &str, argument: Vec<u8>) -> Result<usize> {

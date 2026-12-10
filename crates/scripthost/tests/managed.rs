@@ -25,6 +25,9 @@ namespace OpenHoodFixture {
         public static int Add(int left, int right) { return Support.Add(left, right); }
         public static long Widen(long input) { return input + 1L; }
         public static bool Negate(bool input) { return !input; }
+        [System.Runtime.InteropServices.DllImport("OpenHoodFixtureNative", ExactSpelling = true)]
+        private static extern int GetCurrentProcessId();
+        public static int NativeProcessId() { return GetCurrentProcessId(); }
         public static byte[] Reverse(byte[] input) {
             var output = (byte[])input.Clone();
             System.Array.Reverse(output);
@@ -82,12 +85,23 @@ fn compiles_loads_and_invokes_managed_assemblies_in_memory() -> Result<()> {
     temp.close()?;
 
     let mut host = ScriptHost::new()?;
+    let windows = std::env::var_os("WINDIR").context("locate the Windows system DLL")?;
+    let kernel = PathBuf::from(windows).join("System32/kernel32.dll");
+    host.map_native_library("OpenHoodFixtureNative", &kernel)?;
+    assert!(host
+        .map_native_library("OpenHoodFixtureNative", &kernel)
+        .is_err());
     assert!(host
         .load_assembly_from_memory(b"not a managed image")
         .is_err());
     host.load_assembly_from_memory(&support_image)?;
     host.load_assembly_from_memory(&entry_image)?;
     let entry = "OpenHoodFixture.Entry";
+    assert_eq!(
+        host.invoke_static(entry, "NativeProcessId", &[])?,
+        ManagedValue::I32(i32::try_from(std::process::id())?)
+    );
+    assert!(host.map_native_library("TooLate", &kernel).is_err());
     assert_eq!(
         host.invoke_static("OpenHoodFixture.Entry+Nested", "Status", &[])?,
         ManagedValue::I32(17)

@@ -42,3 +42,32 @@ rtk proxy cargo test --locked -p oh-scripthost --test installed -- --ignored --n
 ```
 
 На Steam 1.67.2.024037 тест прочитал 10 S3SA из трёх пакетов `Game/Bin`. Mono разрешила 35 ссылок на сборки в семи прикладных образах и семь перенаправленных ссылок на тип очереди и его члены. Статический запрос из `Sims3Metadata` вернул значение типа `bool`. Пакеты из каталога профиля не сканировались. Сборки игры не записывались на диск.
+
+## Нативные импорты и проверка S04
+
+`s3inspect native-stubs` сверяет объявления, прочитанные парсером CLI и Mono, затем генерирует исходник Rust и таблицу перенаправлений. DLL собирается локально под Windows x64. У заглушек типы аргументов и результата соответствуют маршалингу Mono. Для одинаковых исходных имён перенаправление по токену MethodDef сохраняет класс и сигнатуру каждого объявления.
+
+Для 25 объявлений штатные метаданные не задают маршалер для управляемых ссылок, которые выбранная Mono сама не передаёт в P/Invoke. Прослойка передаёт их в виде непрозрачных дескрипторов GCHandle. Заглушки возвращают нулевой указатель, который превращается в управляемый `null`. Явно заданные маршалеры сохраняются. [Правила маршалинга Mono 6.12](https://github.com/mono/mono/blob/mono-6.12.0.206/mono/metadata/marshal-ilgen.c) · [Соглашение Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+
+После сборки [oh-compat](../compat/oh-compat/README.md) выполни в том же окне PowerShell:
+
+```powershell
+$env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
+$env:OPENHOOD_MONO_COMPAT = Join-Path $shimOut 'oh-compat.dll'
+$env:OPENHOOD_MONO_CECIL = Join-Path $shimOut 'Mono.Cecil.dll'
+$nativeOut = Join-Path $shimOut 'native'
+$stubTarget = Join-Path $shimOut 'stub-target'
+rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- native-stubs $env:OPENHOOD_GAME_DIR --cecil $env:OPENHOOD_MONO_CECIL --compat $env:OPENHOOD_MONO_COMPAT --output-dir $nativeOut
+if ($LASTEXITCODE -ne 0) { throw 'native stub generation failed' }
+$env:OPENHOOD_NATIVE_STUBS = Join-Path $nativeOut 'native_stubs.rs'
+$env:OPENHOOD_NATIVE_ALIASES = Join-Path $nativeOut 'native_aliases.tsv'
+rtk proxy cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --lib --crate-type cdylib -- -A linker_messages
+if ($LASTEXITCODE -ne 0) { throw 'native stub build failed' }
+$env:OPENHOOD_NATIVE_LIBRARY = (Resolve-Path -LiteralPath (Join-Path $stubTarget 'debug/oh_scriptcore.dll')).Path
+Remove-Item Env:OPENHOOD_NATIVE_STUBS
+rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
+```
+
+Для записи трассы задай `OPENHOOD_NATIVE_TRACE` со своим путём к JSONL. Точные фильтры задаются через `OPENHOOD_NATIVE_TRACE_CLASS` и `OPENHOOD_NATIVE_TRACE_FUNCTION`. Команда `s3inspect trace-stats <file>` показывает частоты и первые события. Строки ограничены по длине. Указатели записываются в hex, значения параметров `password`, `token` и `credentials` скрываются. `UTFConnector` возвращает значения по умолчанию без записи.
+
+На той же Steam-установке Mono разрешила 1 934 объявления в DLL-заглушку. Из них 1 786 объявлений покрывают 1 783 точки входа `Sims3Common`, ещё 148 относятся к `UTFConnector`. Четыре контрольных вызова из `ScriptCore` вернули значения по умолчанию и появились в журнале, включая `StreamHost_WriteStringUTF8` со встроенным нулём в BSTR. Контрольный вызов `UTFConnector` в журнал не попал. Разрешение импорта подтверждает адрес функции. Поведение всех маршалеров при вызове и игровые операции проверяются отдельно. [Длина BSTR](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-sysstringlen)

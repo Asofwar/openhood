@@ -72,6 +72,7 @@ mono_api! {
     mono_set_dirs(*const c_char, *const c_char);
     mono_config_parse(*const c_char);
     mono_jit_init_version(*const c_char, *const c_char) -> *mut MonoDomain;
+    mono_dllmap_insert(*mut MonoImage, *const c_char, *const c_char, *const c_char, *const c_char);
     mono_image_open_from_data_full(*mut c_char, u32, c_int, *mut c_int, c_int) -> *mut MonoImage;
     mono_image_close(*mut MonoImage);
     mono_image_strerror(c_int) -> *const c_char;
@@ -80,6 +81,9 @@ mono_api! {
     mono_metadata_decode_row_col(*const MonoTableInfo, c_int, u32) -> u32;
     mono_assembly_load_from_full(*mut MonoImage, *const c_char, *mut c_int, c_int) -> *mut MonoAssembly;
     mono_assembly_get_image(*mut MonoAssembly) -> *mut MonoImage;
+    mono_get_method(*mut MonoImage, u32, *mut MonoClass) -> *mut MonoMethod;
+    mono_lookup_pinvoke_call(*mut MonoMethod, *mut *const c_char, *mut *const c_char) -> *mut c_void;
+    mono_free(*mut c_void);
     mono_assembly_name_new(*const c_char) -> *mut MonoAssemblyName;
     mono_assembly_name_free(*mut MonoAssemblyName);
     mono_assembly_load(*mut MonoAssemblyName, *const c_char, *mut c_int) -> *mut MonoAssembly;
@@ -160,6 +164,29 @@ impl Runtime {
         })
     }
 
+    pub(crate) fn map_native_library(&self, module: &str, library: &Path) -> Result<()> {
+        let module = CString::new(module)?;
+        let path = library
+            .to_str()
+            .context("Mono library path must be UTF-8")?;
+        // Classic Mono's Windows P/Invoke search rejects verbatim Win32 paths,
+        // which std::fs::canonicalize returns even for ordinary drive paths.
+        let path = normalize_loader_path(path);
+        let library = CString::new(path.as_ref())?;
+        // Mono copies the names. Null image and function names select a
+        // process-wide library mapping, leaving export names unmodified.
+        unsafe {
+            (self.api.mono_dllmap_insert)(
+                null_mut(),
+                module.as_ptr(),
+                null(),
+                library.as_ptr(),
+                null(),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn load_assembly(&self, bytes: &[u8], name: &str) -> Result<Assembly> {
         ensure!(!bytes.is_empty(), "assembly {name} was empty");
         let length = u32::try_from(bytes.len()).context("assembly exceeds the Mono image limit")?;
@@ -219,6 +246,49 @@ impl Runtime {
             "could not resolve {display_name}: {}",
             self.image_error(status)
         );
+        Ok(())
+    }
+
+    pub(crate) fn resolve_native_method(&self, assembly: Assembly, token: u32) -> Result<()> {
+        const PINVOKE: u32 = 0x2000;
+        // The token comes from the exact loaded image's MethodDef table.
+        let image = unsafe { (self.api.mono_assembly_get_image)(assembly.0.as_ptr()) };
+        ensure!(!image.is_null(), "loaded assembly has no image");
+        let method = unsafe { (self.api.mono_get_method)(image, token, null_mut()) };
+        ensure!(
+            !method.is_null(),
+            "Mono did not find MethodDef {token:#010x}"
+        );
+        let flags = unsafe { (self.api.mono_method_get_flags)(method, null_mut()) };
+        ensure!(
+            flags & PINVOKE != 0,
+            "MethodDef {token:#010x} is not a native import"
+        );
+        let mut error_class = null();
+        let mut error_argument = null();
+        let resolved = unsafe {
+            (self.api.mono_lookup_pinvoke_call)(method, &mut error_class, &mut error_argument)
+        };
+        if resolved.is_null() {
+            let detail = unsafe {
+                let class = (!error_class.is_null())
+                    .then(|| CStr::from_ptr(error_class).to_string_lossy().into_owned());
+                let argument = (!error_argument.is_null()).then(|| {
+                    let text = CStr::from_ptr(error_argument)
+                        .to_string_lossy()
+                        .into_owned();
+                    // Mono transfers ownership of the error argument to the caller.
+                    (self.api.mono_free)(error_argument.cast_mut().cast());
+                    text
+                });
+                format!(
+                    "{} {}",
+                    class.as_deref().unwrap_or("unresolved"),
+                    argument.as_deref().unwrap_or("")
+                )
+            };
+            bail!("native import {token:#010x} failed: {detail}");
+        }
         Ok(())
     }
 
@@ -419,6 +489,16 @@ impl Runtime {
                 .into_owned()
         }
     }
+}
+
+fn normalize_loader_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}").into();
+    }
+    path.strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
+        .into()
 }
 
 fn c_path(path: &Path) -> Result<CString> {

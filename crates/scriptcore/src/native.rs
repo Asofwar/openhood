@@ -1,0 +1,98 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::sync::OnceLock;
+
+use serde_json::Value;
+
+use crate::{TraceFilter, TraceWriter};
+
+static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
+static TRACE_ERROR: OnceLock<()> = OnceLock::new();
+const MAX_TRACE_STRING: usize = 4096;
+
+pub(super) fn record_native_call(class: &str, function: &str, arguments: Vec<Value>) {
+    let output = TRACE.get_or_init(|| {
+        let path = std::env::var_os("OPENHOOD_NATIVE_TRACE")?;
+        match OpenOptions::new().append(true).create(true).open(path) {
+            Ok(file) => Some(TraceWriter::new(
+                file,
+                TraceFilter {
+                    class: std::env::var("OPENHOOD_NATIVE_TRACE_CLASS").ok(),
+                    function: std::env::var("OPENHOOD_NATIVE_TRACE_FUNCTION").ok(),
+                },
+            )),
+            Err(error) => {
+                report_error(error);
+                None
+            }
+        }
+    });
+    if let Some(writer) = output {
+        if let Err(error) = writer.append(class, function, arguments) {
+            report_error(error);
+        }
+    }
+}
+
+fn report_error(error: io::Error) {
+    TRACE_ERROR.get_or_init(|| {
+        let _ = writeln!(
+            io::stderr(),
+            "native trace could not write an event: {error}"
+        );
+    });
+}
+
+/// Captures a NUL-terminated narrow string supplied by Mono's marshaler.
+///
+/// The pointer must remain valid through the terminator or the capture limit.
+pub(super) unsafe fn ansi_argument(pointer: *const u8) -> Value {
+    let Some(data) = (unsafe { read_string(pointer) }) else {
+        return Value::Null;
+    };
+    Value::String(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// Captures a NUL-terminated UTF-16 string supplied by Mono's marshaler.
+///
+/// The pointer must remain valid through the terminator or the capture limit.
+pub(super) unsafe fn wide_argument(pointer: *const u16) -> Value {
+    let Some(data) = (unsafe { read_string(pointer) }) else {
+        return Value::Null;
+    };
+    Value::String(String::from_utf16_lossy(&data))
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysStringLen(value: *const u16) -> u32;
+}
+
+/// Captures a length-prefixed UTF-16 BSTR, including embedded NULs.
+///
+/// A nonnull pointer must be a live BSTR supplied by Mono's marshaler.
+pub(super) unsafe fn bstr_argument(pointer: *const u16) -> Value {
+    if pointer.is_null() {
+        return Value::Null;
+    }
+    let length = (unsafe { SysStringLen(pointer) } as usize).min(MAX_TRACE_STRING);
+    let units = unsafe { std::slice::from_raw_parts(pointer, length) };
+    Value::String(String::from_utf16_lossy(units))
+}
+
+unsafe fn read_string<T: Default + Copy + PartialEq>(pointer: *const T) -> Option<Vec<T>> {
+    if pointer.is_null() {
+        return None;
+    }
+    let mut data = Vec::new();
+    for offset in 0..MAX_TRACE_STRING {
+        let value = unsafe { pointer.add(offset).read() };
+        if value == T::default() {
+            break;
+        }
+        data.push(value);
+    }
+    Some(data)
+}
+
+include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));

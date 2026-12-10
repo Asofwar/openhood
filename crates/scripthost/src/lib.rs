@@ -1,7 +1,7 @@
 //! In-process host for managed CLI assemblies.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
     mpsc::{self, Sender},
     OnceLock,
@@ -38,6 +38,8 @@ type Reply<T> = Sender<Result<T>>;
 enum Request {
     Load(Vec<u8>, Reply<()>),
     Resolve(String, Reply<()>),
+    MapNativeLibrary(String, PathBuf, Reply<()>),
+    ResolveNativeMethods(Reply<usize>),
     Invoke(String, String, Vec<ManagedValue>, Reply<ManagedValue>),
 }
 
@@ -72,6 +74,19 @@ impl ScriptHost {
     /// Resolves an assembly by simple name or by full CLR display name.
     pub fn resolve_reference(&mut self, display_name: &str) -> Result<()> {
         self.request(|reply| Request::Resolve(display_name.to_owned(), reply))
+    }
+
+    /// Maps a managed native import to an explicit local DLL before managed invocation.
+    pub fn map_native_library(&mut self, module: &str, library: &Path) -> Result<()> {
+        let library = std::fs::canonicalize(library).context("locate native import library")?;
+        ensure!(library.is_file(), "native import library must be a file");
+        self.request(|reply| Request::MapNativeLibrary(module.to_owned(), library, reply))
+    }
+
+    /// Resolves every import in registered images whose module was explicitly mapped.
+    /// Does not execute imported functions or validate the managed wrapper's marshaling.
+    pub fn resolve_mapped_native_imports(&mut self) -> Result<usize> {
+        self.request(Request::ResolveNativeMethods)
     }
 
     /// Invokes a supported static managed method.
@@ -117,6 +132,8 @@ fn start(root: PathBuf) -> Result<Sender<Request>> {
             let engine = runtime.map(|runtime| Engine {
                 runtime,
                 assemblies: BTreeMap::new(),
+                native_libraries: BTreeSet::new(),
+                invoked: false,
             });
             let mut engine = match engine {
                 Ok(engine) => engine,
@@ -141,11 +158,14 @@ fn start(root: PathBuf) -> Result<Sender<Request>> {
 struct LoadedAssembly {
     handle: ffi::Assembly,
     declared_types: Vec<String>,
+    imports: Vec<oh_formats::clr::NativeMethod>,
 }
 
 struct Engine {
     runtime: ffi::Runtime,
     assemblies: BTreeMap<String, LoadedAssembly>,
+    native_libraries: BTreeSet<String>,
+    invoked: bool,
 }
 
 impl Engine {
@@ -157,10 +177,36 @@ impl Engine {
             Request::Resolve(name, reply) => {
                 let _ = reply.send(self.runtime.resolve_reference(&name));
             }
+            Request::MapNativeLibrary(module, library, reply) => {
+                let _ = reply.send(self.map_native_library(module, library));
+            }
+            Request::ResolveNativeMethods(reply) => {
+                self.invoked = true;
+                let _ = reply.send(self.resolve_mapped_native_imports());
+            }
             Request::Invoke(type_name, method, args, reply) => {
+                self.invoked = true;
                 let _ = reply.send(self.invoke(&type_name, &method, &args));
             }
         }
+    }
+
+    fn map_native_library(&mut self, module: String, library: PathBuf) -> Result<()> {
+        ensure!(
+            !self.invoked,
+            "configure native imports before invoking managed code"
+        );
+        ensure!(
+            !module.is_empty(),
+            "native import module name must not be empty"
+        );
+        ensure!(
+            !self.native_libraries.contains(&module),
+            "native import module {module} is already mapped"
+        );
+        self.runtime.map_native_library(&module, &library)?;
+        self.native_libraries.insert(module);
+        Ok(())
     }
 
     fn load(&mut self, bytes: &[u8]) -> Result<()> {
@@ -182,9 +228,31 @@ impl Engine {
             LoadedAssembly {
                 handle,
                 declared_types: metadata.declared_types,
+                imports: metadata.native_methods,
             },
         );
         Ok(())
+    }
+
+    fn resolve_mapped_native_imports(&self) -> Result<usize> {
+        let mut resolved = 0;
+        for assembly in self.assemblies.values() {
+            for import in &assembly.imports {
+                let Some(module) = &import.module else {
+                    continue;
+                };
+                if !self.native_libraries.contains(module) {
+                    continue;
+                }
+                self.runtime
+                    .resolve_native_method(assembly.handle, import.metadata_token)
+                    .with_context(|| {
+                        format!("resolve {}.{} in {module}", import.class, import.name)
+                    })?;
+                resolved += 1;
+            }
+        }
+        Ok(resolved)
     }
 
     fn invoke(&self, type_name: &str, method: &str, args: &[ManagedValue]) -> Result<ManagedValue> {
