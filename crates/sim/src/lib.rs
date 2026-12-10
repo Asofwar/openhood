@@ -20,3 +20,5 @@ pub mod navigation;
 pub mod needs;
 /// Social actions and symmetric relationship results.
 pub mod social;
+/// Fixed-step pedestrian and vehicle movement on the city street graph.
+pub mod traffic;

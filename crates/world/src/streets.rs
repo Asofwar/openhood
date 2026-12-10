@@ -27,7 +27,8 @@ pub enum StreetKind {
 }
 
 impl StreetKind {
-    fn mode(self) -> TravelMode {
+    /// Returns the traversal mode allowed to use this physical link.
+    pub fn mode(self) -> TravelMode {
         match self {
             Self::Road => TravelMode::Vehicle,
             Self::Sidewalk | Self::Crossing => TravelMode::Foot,
@@ -88,6 +89,14 @@ pub struct StreetRoute {
     pub nodes: Vec<u32>,
     pub edges: Vec<u32>,
     pub distance_cm: u64,
+}
+
+/// Runtime link availability stored alongside a session's active trips.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreetClosures {
+    revision: u64,
+    closed: Vec<u32>,
 }
 
 /// Distinguishes unknown lots, blocked access, and directed connectivity failures.
@@ -162,6 +171,7 @@ pub struct StreetNetwork {
     outgoing: BTreeMap<u32, Vec<u32>>,
     incoming: BTreeMap<u32, Vec<u32>>,
     routes: BTreeMap<StreetRouteRequest, StreetRoute>,
+    revision: u64,
 }
 
 impl StreetNetwork {
@@ -262,6 +272,7 @@ impl StreetNetwork {
             outgoing,
             incoming,
             routes: BTreeMap::new(),
+            revision: 0,
         })
     }
 
@@ -289,6 +300,44 @@ impl StreetNetwork {
         self.edges.values().map(|link| (&link.spec, link.open))
     }
 
+    /// Looks up one directed physical link, its length in centimeters, and its availability.
+    pub fn link(&self, id: u32) -> Option<(&StreetEdge, u64, bool)> {
+        self.edges
+            .get(&id)
+            .map(|link| (&link.spec, link.distance_cm, link.open))
+    }
+
+    /// Makes accepted closure and reopening changes observable to trips already on the street.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Captures the accepted closure state and matching graph revision.
+    pub fn closures(&self) -> StreetClosures {
+        StreetClosures { revision: self.revision, closed: self.edges.iter().filter_map(|(&id, link)| (!link.open).then_some(id)).collect() }
+    }
+
+    /// Applies a saved closure state before restoring vehicles on the graph.
+    pub fn restore_closures(&mut self, snapshot: StreetClosures) -> Result<()> {
+        ensure!(snapshot.closed.windows(2).all(|pair| pair[0] < pair[1])
+            && snapshot.closed.iter().all(|id| self.edges.contains_key(id)), "invalid saved street closures");
+        for (&id, link) in &mut self.edges {
+            link.open = snapshot.closed.binary_search(&id).is_err();
+        }
+        self.routes.clear();
+        self.revision = snapshot.revision;
+        Ok(())
+    }
+
+    /// Finds a fresh path between outdoor nodes, using only open links of the selected travel mode.
+    pub fn route_nodes(&self, start: u32, end: u32, mode: TravelMode) -> Option<StreetRoute> {
+        if !self.nodes.contains_key(&start) || !self.nodes.contains_key(&end) {
+            return None;
+        }
+        let search = self.search(start, Some(end), mode, false, false);
+        self.route_from_search(start, end, &search)
+    }
+
     /// Finds the shortest legal route between lot entrances and retains successful routes.
     pub fn route(
         &mut self,
@@ -306,8 +355,7 @@ impl StreetNetwork {
         }
         let start = self.access_node(origin, mode)?;
         let end = self.access_node(destination, mode)?;
-        let search = self.search(start, Some(end), mode, false, false);
-        let Some(&distance_cm) = search.distances.get(&end) else {
+        let Some(route) = self.route_nodes(start, end, mode) else {
             let with_closed = self.search(start, Some(end), mode, false, true);
             return Err(if with_closed.distances.contains_key(&end) {
                 StreetRouteError::ClosedConnection {
@@ -323,6 +371,12 @@ impl StreetNetwork {
                 }
             });
         };
+        self.routes.insert(request, route.clone());
+        Ok(route)
+    }
+
+    fn route_from_search(&self, start: u32, end: u32, search: &Search) -> Option<StreetRoute> {
+        let distance_cm = *search.distances.get(&end)?;
         let mut route = StreetRoute {
             distance_cm,
             nodes: vec![end],
@@ -337,8 +391,7 @@ impl StreetNetwork {
         }
         route.nodes.reverse();
         route.edges.reverse();
-        self.routes.insert(request, route.clone());
-        Ok(route)
+        Some(route)
     }
 
     /// Changes one directed edge and returns the route keys that now require a new path.
@@ -359,6 +412,7 @@ impl StreetNetwork {
                 .collect()
         };
         self.edges.get_mut(&id).unwrap().open = open;
+        self.revision = self.revision.wrapping_add(1);
         for key in &affected {
             self.routes.remove(key);
         }
@@ -391,7 +445,8 @@ impl StreetNetwork {
             .collect()
     }
 
-    fn access_node(&self, lot: u32, mode: TravelMode) -> Result<u32, StreetRouteError> {
+    /// Resolves the outdoor node used to enter or leave a lot in the requested mode.
+    pub fn access_node(&self, lot: u32, mode: TravelMode) -> Result<u32, StreetRouteError> {
         if !self.lots.contains_key(&lot) {
             return Err(StreetRouteError::UnknownLot(lot));
         }
