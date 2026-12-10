@@ -36,9 +36,11 @@ jobs:
           # Only main writes the cache. PR caches are scoped to their own
           # branch, and eight of them at once pushed main's cache out of
           # the 10 GB repository limit.
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'claude/project-thread-rfuu7m' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install ALSA development headers
-        run: ./.github/scripts/install-alsa.sh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -50,12 +52,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'claude/project-thread-rfuu7m' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - name: Install ALSA development headers
-        run: ./.github/scripts/install-alsa.sh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev
       - name: Build tests
         run: cargo nextest run --workspace --no-run
       # nextest runs test binaries in parallel; `cargo test` ran them one
