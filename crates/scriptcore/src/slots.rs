@@ -61,7 +61,7 @@ pub(super) fn slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
         return ptr::null_mut();
     };
     let result = read_slot_resource(key, |bytes| category.parse_names(bytes))
-        .and_then(|names| allocate_names(&names));
+        .and_then(|names| allocate_words(&names));
     match result {
         Ok(buffer) => buffer,
         Err(_) => {
@@ -225,7 +225,7 @@ fn attachment_rotation(axis: [f32; 3], radians: f32) -> Result<[f32; 4]> {
     Ok([axis[0] * sin, axis[1] * sin, axis[2] * sin, cos])
 }
 
-fn allocate_names(names: &[u32]) -> Result<*mut c_void> {
+pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
     if names.is_empty() {
         return Ok(ptr::null_mut());
     }

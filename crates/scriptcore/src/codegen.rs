@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetDoorRoomsImpl")
                     | (
                         "ScriptCore.Slots",
                         "Slots_GetRoutingSlotNamesImpl" | "Slots_GetContainmentSlotNamesImpl"
@@ -702,6 +703,14 @@ fn native_forwarder(
                 Scalar("i8"), &[AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::is_position_outside(crate::native::read_vector3(_arg0.0))",
             ),
+            ("ScriptCore.World", "World_GetRoomIdAtPosImpl") => (
+                Scalar("i16"), &[AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::room_at_position(crate::native::read_vector3(_arg0.0), _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetDoorRoomsImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::door_rooms(_arg0, _arg1)",
+            ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
@@ -1016,6 +1025,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     2 | 4
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
+                                | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");

@@ -6,19 +6,28 @@ use super::{Error, Reader};
 
 /// Identifies the standard room grid of an ordinary lot.
 pub fn resource_key(lot_id: u64) -> Tgi {
+    definition_key(lot_id, 0)
+}
+
+/// Identifies the grid for one of the four original eRoomDefinition values.
+/// The native room-at-position query selects definition 2 for invalid values.
+pub fn definition_key(lot_id: u64, definition: i32) -> Tgi {
+    let group = match definition {
+        0 => 0x002E_7B0E,
+        1 => 0x002E_7CF1,
+        3 => 0x002E_7CF3,
+        _ => 0x002E_7CF0,
+    };
     Tgi {
         type_id: 0xB125_533A,
-        group: 0x002E_7B0E,
+        group,
         instance: lot_id,
     }
 }
 
 /// Identifies the companion room grid used to decide whether to scan higher levels.
 pub fn upper_scan_key(lot_id: u64) -> Tgi {
-    Tgi {
-        group: 0x002E_7CF1,
-        ..resource_key(lot_id)
-    }
+    definition_key(lot_id, 1)
 }
 
 /// Identifies the two room classification lists serialized by the lot room manager.
@@ -98,8 +107,17 @@ impl RoomGrid<'_> {
             (false, false) => 2,
             (false, true) => 3,
         };
-        let index = ((layer as usize * width as usize + cell_x as usize) * depth as usize
-            + cell_z as usize)
+        self.room_in_sector([cell_x as i32, cell_z as i32], layer, sector)
+    }
+
+    /// Reads one directed sector of an integer tile on a zero-based layer.
+    pub fn room_in_sector(&self, [x, z]: [i32; 2], layer: u32, sector: usize) -> Option<i16> {
+        let [width, depth, layers] = self.dimensions;
+        let [x, z] = [u32::try_from(x).ok()?, u32::try_from(z).ok()?];
+        if x >= width || z >= depth || layer >= layers || sector >= 4 {
+            return None;
+        }
+        let index = ((layer as usize * width as usize + x as usize) * depth as usize + z as usize)
             * 8
             + sector * 2;
         let value = self.cells.get(index..)?.first_chunk()?;

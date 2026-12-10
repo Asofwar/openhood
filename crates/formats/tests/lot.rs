@@ -189,6 +189,12 @@ fn samples_lot_floor_triangles_and_selects_a_level() {
     assert_eq!(grid.level_at([0.75, 4.45, 0.75], -1, Some(4.5)), Some(0));
     assert_eq!(grid.level_at([0.25, -4.0, 0.25], -1, None), Some(-1));
     assert_eq!(grid.level_at([0.0, f32::NAN, 0.0], -1, None), None);
+    assert_eq!(grid.nearest_level([0.0, 1.5, 0.0], -1, Some(-1.0)), Some(0));
+    assert_eq!(
+        grid.nearest_level([0.0, 1.51, 0.0], -1, Some(-1.0)),
+        Some(1)
+    );
+    assert_eq!(grid.nearest_level([0.0, 1.51, 0.0], -1, Some(0.5)), Some(0));
     assert!(HeightGrid::parse(&data[..data.len() - 1]).is_err());
 }
 

@@ -1443,25 +1443,10 @@ fn manager_for_position(
 #[cfg(native_stubs)]
 pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
-        let Some(package) = crate::save_resource_scope::active_package().ok()? else {
+        let Some((package, lot)) = saved_point_lot(position)? else {
             return Some(true);
         };
-        let selection = {
-            let readers = READERS.lock().ok()?;
-            let reader = readers.active.as_ref()?;
-            let id = manager_for_position(
-                reader.global_object_group,
-                &reader.lot_ids,
-                reader.routing.as_ref(),
-                0,
-                position,
-            )?;
-            (id, reader.global_object_group)
-        };
-        if selection.0 == selection.1 {
-            return Some(true);
-        }
-        crate::save_handles::position_is_outside_on_lot(&package, selection.0, position).ok()
+        crate::save_handles::position_is_outside_on_lot(&package, lot, position).ok()
     };
     match classify() {
         Some(outside) => i8::from(outside),
@@ -1507,6 +1492,103 @@ fn manager_of_object(reader: &Reader, guid: u64) -> Option<u64> {
     }
     let group = reader.world.get(reader.world.handle_for_guid(guid)?)?.group;
     (group == reader.global_object_group || reader.lot_ids.contains(&group)).then_some(group)
+}
+
+#[cfg(native_stubs)]
+type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
+
+#[cfg(native_stubs)]
+fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
+    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
+        return Some(None);
+    };
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let lot = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        position,
+    )?;
+    Some((lot != reader.global_object_group).then_some((package, lot)))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn room_at_position(position: [f32; 3], definition: i32) -> i16 {
+    let room = || -> Option<i16> {
+        let Some((package, lot)) = saved_point_lot(position)? else {
+            return Some(-1);
+        };
+        crate::save_handles::room_at_lot_position(&package, lot, position, definition).ok()
+    };
+    room().unwrap_or_else(|| {
+        record_unimplemented("World_GetRoomIdAtPosImpl");
+        -1
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn door_rooms(guid: u64, definition: i32) -> *mut c_void {
+    let lookup = || -> Result<*mut c_void> {
+        let Some(package) = crate::save_resource_scope::active_package()? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let (catalog, lot, pose) = {
+            let readers = READERS
+                .lock()
+                .map_err(|_| anyhow!("saved reader lock is poisoned"))?;
+            let reader = readers.active.as_ref().context("missing saved reader")?;
+            let Some(handle) = reader.world.handle_for_guid(guid) else {
+                return Ok(std::ptr::null_mut());
+            };
+            let object = reader.world.get(handle).context("missing door object")?;
+            let catalog = object.catalog.context("missing door catalog key")?;
+            let transform = object
+                .world_transform()
+                .context("missing root door transform")?;
+            let location = object.location.context("missing door Location")?;
+            let placed = reader
+                .locations
+                .get(&guid)
+                .context("missing saved door room location")?;
+            ensure!(
+                object.group == placed.lot
+                    && location.level == placed.level
+                    && matches!(location.flags, 0x80 | 0x82),
+                "unsupported non-wall door placement"
+            );
+            let [qx, qy, qz, qw] = transform.rotation;
+            ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+            let heading = object
+                .destination_frame
+                .context("missing door lot frame")?
+                .heading;
+            let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
+            ensure!(yaw.is_finite(), "invalid door yaw");
+            let octant =
+                ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
+            (
+                catalog,
+                placed.lot,
+                crate::save_handles::DoorRoomPose {
+                    xz: [location.x, location.z],
+                    level: location.level,
+                    octant,
+                },
+            )
+        };
+        let data = crate::object_factory::saved_or_catalog(catalog)?
+            .context("missing door catalog resource")?;
+        let cutouts = oh_formats::objd::wall_cutouts(&data)?;
+        let rows =
+            crate::save_handles::door_rooms_on_lot(&package, lot, pose, definition, &cutouts)?;
+        crate::slots::allocate_words(&rows)
+    };
+    lookup().unwrap_or_else(|_| {
+        record_unimplemented("World_GetDoorRoomsImpl");
+        std::ptr::null_mut()
+    })
 }
 
 #[cfg(native_stubs)]
