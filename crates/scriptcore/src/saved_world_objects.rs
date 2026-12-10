@@ -10,6 +10,7 @@ use oh_formats::save_objects::{SavedClass, SavedObjects};
 use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
 mod manager_order;
+pub(crate) mod resource_substitutions;
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
@@ -27,6 +28,7 @@ pub(crate) struct SavedWorldObjects {
     pub(crate) lot_added: Vec<u64>,
     pub(crate) groups: Vec<SavedWorldGroup>,
     pub(crate) objects: Vec<SavedWorldObject>,
+    pub(crate) substitution_requests: Vec<resource_substitutions::SubstitutionRequest>,
 }
 
 #[derive(Debug)]
@@ -44,6 +46,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) catalog: Option<Tgi>,
     pub(crate) preset: Option<Tgi>,
     pub(crate) visual: Option<Tgi>,
+    pub(crate) signatures: resource_substitutions::SavedSignatures,
     #[cfg(native_stubs)]
     pub(crate) slots: Option<Tgi>,
     pub(crate) transform: Option<PlacementTransform>,
@@ -52,6 +55,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
     pub(crate) audio: bool,
+    pub(crate) model_material: Option<u32>,
+    pub(crate) visual_state: Option<(u32, u32)>,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -101,6 +106,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     let mut groups = Vec::new();
     let mut group_records = HashMap::new();
     let mut objects = Vec::new();
+    let mut substitution_requests = Vec::new();
     let mut guids = HashSet::new();
     let mut task_stack_slots = HashSet::new();
     let mut managed_records = HashSet::new();
@@ -130,6 +136,8 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         };
         let objn = read_resource(package, &resources, key).context("read saved placements")?;
         let placements = lot::parse_placements(&objn).context("parse saved placement header")?;
+        let signatures = resource_substitutions::GroupSignatures::read(&objn)
+            .context("read saved placement dependency signatures")?;
         let keys_key = Tgi {
             type_id: LOT_KEYS,
             group: LOT_KEYS_GROUP,
@@ -151,7 +159,14 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
             .read_records(&keys, |placement| {
                 if join.is_ok() {
                     join = (|| {
-                        let object = join_placement(graph, &classes, &keys, group_id, placement)?;
+                        let object = join_placement(
+                            graph,
+                            &classes,
+                            &keys,
+                            &signatures,
+                            group_id,
+                            placement,
+                        )?;
                         ensure!(guids.insert(object.guid), "duplicate saved object GUID");
                         if let Some(script) = object.script {
                             ensure!(
@@ -164,6 +179,9 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
                                 "multiple native placements reference the same managed record"
                             );
                         }
+                        substitution_requests.extend(
+                            resource_substitutions::SubstitutionRequest::from_object(&object),
+                        );
                         objects.push(object);
                         Ok(())
                     })()
@@ -202,6 +220,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     Ok(SavedWorldObjects {
         groups,
         objects,
+        substitution_requests,
         lot_added: manager_order.lot_added,
     })
 }
@@ -243,6 +262,7 @@ fn join_placement(
     graph: &SavedObjects<'_>,
     classes: &[SavedClass<'_>],
     keys: &KeyTable<'_>,
+    signatures: &resource_substitutions::GroupSignatures,
     group_id: u64,
     placement: Placement<'_>,
 ) -> Result<SavedWorldObject> {
@@ -271,16 +291,22 @@ fn join_placement(
     } else {
         None
     };
+    let catalog = resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?;
+    let visual = resolve_key(keys, prefix.visual_ref).context("saved visual reference")?;
     Ok(SavedWorldObject {
         guid: prefix.id,
         group_id,
-        catalog: resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?,
+        catalog,
         preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
-        visual: resolve_key(keys, prefix.visual_ref).context("saved visual reference")?,
+        visual,
+        signatures: signatures.signatures(catalog, visual),
         #[cfg(native_stubs)]
         slots: placement
             .slots_ref
-            .and_then(|ordinal| keys.keys.get(&ordinal).copied()),
+            .map(|ordinal| resolve_key(keys, ordinal))
+            .transpose()
+            .context("saved slot table reference")?
+            .flatten(),
         transform: placement.transform,
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,
@@ -297,6 +323,8 @@ fn join_placement(
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         audio: prefix.components.contains(&0x3fc4_0859),
         lighting_dimmer: placement.lighting_dimmer,
+        model_material: placement.model_material,
+        visual_state: placement.visual_state,
         script,
     })
 }
@@ -515,8 +543,14 @@ mod tests {
         light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
         let audio = (0x3fc4_0859, 2, &[][..]);
         let lighting = (0xda6c_50fd, 2, &light_body[..]);
+        let mut model_body = [0; 48];
+        model_body[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        model_body[16..20].copy_from_slice(&123u32.to_le_bytes());
+        let model = (0x2954_e734, 14, &model_body[..]);
+        let visual = (0x50b3_d17c, 8, &[0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
+            (&[model, visual][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
             (&[physics][..], (false, true, false, false)),
             (&[physics_true][..], (false, true, false, false)),
@@ -539,6 +573,14 @@ mod tests {
                     .map(|part| part.1 == 0 || part.2[0] != 0)
             );
             assert_eq!(object.audio, components.contains(&audio));
+            assert_eq!(
+                object.model_material,
+                components.contains(&model).then_some(123)
+            );
+            assert_eq!(
+                object.visual_state,
+                components.contains(&visual).then_some((3, 4))
+            );
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 object.lighting_dimmer,

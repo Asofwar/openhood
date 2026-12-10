@@ -1,0 +1,250 @@
+use std::borrow::Cow;
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{objd, rig, types};
+
+use crate::{
+    resources, save_resource_scope, saved_native_reader,
+    saved_world_objects::resource_substitutions::VisualBinding,
+};
+
+pub(super) struct TimeController {
+    bones: Vec<u32>,
+    periods: BTreeMap<usize, f32>,
+}
+
+impl TimeController {
+    fn from_rig(bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            bones: rig::parse(bytes)?
+                .bones
+                .iter()
+                .map(|bone| bone.hash)
+                .collect(),
+            periods: BTreeMap::new(),
+        })
+    }
+
+    pub(super) fn set_period(&mut self, bone: u32, period: f32) -> Result<()> {
+        let Some(index) = self.bones.iter().position(|&hash| hash == bone) else {
+            return Ok(());
+        };
+        ensure!(
+            period.is_finite() && period != 0.0,
+            "invalid rotation period"
+        );
+        self.periods.insert(index, period);
+        Ok(())
+    }
+
+    pub(super) fn rotation_at(&self, bone: u32, world_seconds: f32) -> Option<[f32; 4]> {
+        let index = self.bones.iter().position(|&hash| hash == bone)?;
+        let period = self.periods.get(&index)?;
+        let half_angle =
+            (1.0 / period) * (world_seconds * (1.0 / 60.0)) * -std::f32::consts::TAU / 2.0;
+        if !half_angle.is_finite() {
+            return None;
+        }
+        let (z, w) = half_angle.sin_cos();
+        Some([0.0, 0.0, z, w])
+    }
+}
+
+fn catalog_proxy<'a>(
+    catalog: Tgi,
+    read: &mut impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+) -> Result<Tgi> {
+    let bytes = read(catalog)?.with_context(|| format!("missing catalog resource {catalog}"))?;
+    let key = objd::parse(&bytes)?
+        .model_link
+        .context("catalog has no model reference")?;
+    if key.type_id == types::OBJK {
+        let bytes = read(key)?.with_context(|| format!("missing object key {key}"))?;
+        return objd::parse_objk(&bytes)?.context("object key has no visual proxy");
+    }
+    Ok(key)
+}
+
+fn load_rig<'a>(
+    visual: Option<Tgi>,
+    catalog: Option<Tgi>,
+    binding: VisualBinding,
+    mut read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+) -> Result<TimeController> {
+    let proxy = match binding {
+        VisualBinding::Stored => visual.context("object has no stored visual resource")?,
+        VisualBinding::RefreshPrimary => {
+            catalog_proxy(catalog.context("object has no primary catalog")?, &mut read)?
+        }
+        VisualBinding::Unresolved => bail!("could not resolve saved visual dependencies"),
+    };
+    let bytes = read(proxy)?.with_context(|| format!("missing visual resource {proxy}"))?;
+    let (key, bytes) = if proxy.type_id == types::VPXY {
+        let references = objd::parse_vpxy_references(&bytes)?;
+        let mut rigs = references
+            .iter()
+            .filter(|reference| reference.key.type_id == types::RIG)
+            .map(|reference| reference.key);
+        let rig = rigs.next().context("visual proxy has no rig")?;
+        ensure!(
+            rigs.all(|other| other == rig),
+            "visual proxy has multiple rigs"
+        );
+        let bytes = read(rig)?.with_context(|| format!("missing rig {rig}"))?;
+        (rig, bytes)
+    } else {
+        (proxy, bytes)
+    };
+    ensure!(key.type_id == types::RIG, "unsupported clock visual {key}");
+    TimeController::from_rig(&bytes).with_context(|| format!("read clock rig {key}"))
+}
+
+pub(crate) fn create(guid: u64) {
+    let Some((reader, visual, catalog, binding)) =
+        saved_native_reader::object_time_controller_source(guid)
+    else {
+        return;
+    };
+    let result = load_rig(visual, catalog, binding, |key| {
+        if let Some(bytes) =
+            save_resource_scope::with_resource(&key, |bytes| Ok(Cow::Owned(bytes.to_vec())))?
+        {
+            return Ok(Some(bytes));
+        }
+        let vfs = resources::player_vfs()?;
+        vfs.get(&key).map(|entry| vfs.read(&entry)).transpose()
+    });
+    match result {
+        Ok(controller) => {
+            saved_native_reader::install_time_controller(reader, guid, controller);
+        }
+        Err(error) => {
+            saved_native_reader::record_unimplemented("Animation_CreateTimeController");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot initialize clock on object {guid:016X}: {error:#}"
+            );
+        }
+    }
+}
+
+pub(crate) fn set_bone_rotation(guid: u64, bone: u32, period: f32) {
+    if let Some(Err(error)) = saved_native_reader::set_time_controller_period(guid, bone, period) {
+        saved_native_reader::record_unimplemented("Animation_SetBoneTimeRotation");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot register clock bone {bone:08X} on object {guid:016X}: {error:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_controller_replaces_the_track_for_a_known_bone() -> Result<()> {
+        let mut controller = TimeController {
+            bones: vec![3, 7],
+            periods: BTreeMap::new(),
+        };
+        controller.set_period(11, 60.0)?;
+        assert!(controller.periods.is_empty());
+        controller.set_period(7, 60.0)?;
+        let quarter_turn = controller.rotation_at(7, 900.0).unwrap();
+        let quarter = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((quarter_turn[2] + quarter).abs() < 0.000001);
+        assert!((quarter_turn[3] - quarter).abs() < 0.000001);
+        assert_eq!(controller.rotation_at(3, 900.0), None);
+        assert!(controller.set_period(7, 0.0).is_err());
+        controller.set_period(7, 720.0)?;
+        assert_eq!(controller.periods, [(1, 720.0)].into());
+        assert_eq!(controller.rotation_at(7, 10800.0), Some(quarter_turn));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed game and P01 Aurora Skies save"]
+    fn time_controller_resolves_city_hall_and_wall_clock_rigs() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = oh_formats::save_objects::parse(&bytes)?;
+        let saved = crate::saved_world_objects::parse(slot.active_world(), &graph)?;
+        let city_hall = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0x2a9e_0050_b9d0_a980)
+            .context("P01 City Hall is missing")?;
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game root")?;
+        let install =
+            oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = oh_vfs::Vfs::new(install.sources().to_vec())?;
+        let mut read = |key| {
+            if let Some(entry) = slot
+                .active_world()
+                .entries()
+                .iter()
+                .find(|entry| entry.tgi == key)
+            {
+                return slot
+                    .active_world()
+                    .read(entry)
+                    .map(Some)
+                    .map_err(Into::into);
+            }
+            vfs.get(&key)
+                .map(|entry| vfs.read(&entry))
+                .transpose()
+                .map_err(Into::into)
+        };
+        let authored = city_hall.visual.context("City Hall has no saved visual")?;
+        assert!(read(authored)?.is_none());
+        assert_eq!(city_hall.preset, None);
+        let primary = city_hall
+            .catalog
+            .context("City Hall has no saved catalog")?;
+        let from_catalog = catalog_proxy(primary, &mut read)?;
+        assert_eq!(
+            from_catalog,
+            Tgi {
+                group: 1,
+                ..authored
+            }
+        );
+        let signatures =
+            crate::saved_world_objects::resource_substitutions::InstalledSignatures::read(&vfs)?;
+        let binding =
+            signatures.visual_binding(city_hall.catalog, city_hall.visual, city_hall.signatures);
+        assert_eq!(binding, VisualBinding::RefreshPrimary);
+        let mut controller = load_rig(city_hall.visual, city_hall.catalog, binding, read)?;
+        assert_eq!(controller.bones.len(), 13);
+        let hands = [(629045472, 60.0), (1323598970, 720.0)];
+        for (hash, period) in hands {
+            controller.set_period(hash, period)?;
+            assert!(controller.rotation_at(hash, 900.0).is_none());
+        }
+        assert!(controller.periods.is_empty());
+        for instance in [0x379, 0x57a] {
+            let catalog = Tgi {
+                type_id: types::OBJD,
+                group: 0,
+                instance,
+            };
+            let mut controller =
+                load_rig(None, Some(catalog), VisualBinding::RefreshPrimary, read)?;
+            for (hash, period) in hands {
+                controller.set_period(hash, period)?;
+                assert!(controller.rotation_at(hash, 900.0).is_some());
+            }
+            assert_eq!(controller.periods.len(), 2);
+            assert!(load_rig(Some(authored), Some(catalog), VisualBinding::Stored, read).is_err());
+        }
+        Ok(())
+    }
+}

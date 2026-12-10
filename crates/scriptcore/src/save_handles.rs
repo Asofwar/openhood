@@ -22,7 +22,7 @@ use crate::{
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
     saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
-    saved_world_objects::{self, SavedWorldObjects},
+    saved_world_objects::{self, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     world_load::index_lots,
 };
@@ -381,6 +381,121 @@ impl SavedLotFootprint {
     }
 }
 
+/// Confirms a world-space position on the only matching flat layer of a saved lot.
+pub(super) fn dynamic_floor_location(
+    id: u64,
+    position: [f32; 3],
+) -> Option<([f32; 2], SavedPlacedLocation)> {
+    let key = Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: id,
+    };
+    let lot = save_resource_scope::with_resource(&key, |data| {
+        let desc = lot::parse_description(data)?;
+        Ok(SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        })
+    })
+    .ok()??;
+    let local = lot.local_position(position);
+    let height_key = Tgi {
+        type_id: 0xb125_533a,
+        group: 0x0093_d6d4,
+        instance: id,
+    };
+    let level = save_resource_scope::with_resource(&height_key, |bytes| {
+        flat_floor_at(lot, bytes, local, position[1]).context("no unique matching flat floor")
+    })
+    .ok()??;
+    let room = save_resource_scope::with_resource(&lot::rooms::resource_key(id), |bytes| {
+        lot.room(bytes, local, level)
+            .context("no room at the selected floor")
+    })
+    .ok()??;
+    Some((
+        local,
+        SavedPlacedLocation {
+            lot: id,
+            level,
+            room: Some(room),
+        },
+    ))
+}
+
+fn flat_floor_at(
+    lot: SavedLotFootprint,
+    bytes: &[u8],
+    local: [f32; 2],
+    world_y: f32,
+) -> Option<i32> {
+    let word = |index: usize| {
+        Some(u32::from_le_bytes(
+            bytes.get(index.checked_mul(4)?..)?.first_chunk().copied()?,
+        ))
+    };
+    let [width, depth] = lot.dimensions;
+    let [low, high] = lot.level_range;
+    let layers = u32::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
+    let nx = width.checked_add(1)?;
+    let nz = depth.checked_add(1)?;
+    if !world_y.is_finite()
+        || word(0)? != 1
+        || [word(1)?, word(2)?, word(3)?] != [nx, nz, layers]
+        || !(0.0..width as f32).contains(&local[0])
+        || !(0.0..depth as f32).contains(&local[1])
+    {
+        return None;
+    }
+    let size = (nx as usize)
+        .checked_mul(nz as usize)?
+        .checked_mul(layers as usize)?
+        .checked_add(4)?
+        .checked_mul(4)?;
+    if bytes.len() != size {
+        return None;
+    }
+    let [x, z] = local.map(|coord| coord as usize);
+    let mut found = None;
+    for layer in 0..layers {
+        let start = 4 + (layer as usize * nx as usize + x) * nz as usize + z;
+        let corners = [
+            start,
+            start + 1,
+            start + nz as usize,
+            start + nz as usize + 1,
+        ];
+        let floor = f32::from_bits(word(start)?);
+        // A slope that brackets the requested elevation could also be a supporting surface.
+        let mut below = true;
+        let mut above = true;
+        let mut flat = true;
+        for corner in corners {
+            let sample = f32::from_bits(word(corner)?);
+            if !sample.is_finite() {
+                return None;
+            }
+            let y = lot.frame.origin[1] + sample;
+            below &= y < world_y;
+            above &= y > world_y;
+            flat &= sample == floor;
+        }
+        if below || above {
+            continue;
+        }
+        if !flat || found.is_some() {
+            return None;
+        }
+        found = Some(low.checked_add(i32::try_from(layer).ok()?)?);
+    }
+    found
+}
+
 fn saved_room_bytes(world: &oh_dbpf::Package, id: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
     let key = lot::rooms::resource_key(id);
     let mut entries = world.entries().iter().filter(|entry| entry.tgi == key);
@@ -518,6 +633,36 @@ fn stage_native_world(
     slot: &IndexedSaveSlot,
     graph: &save_objects::SavedObjects<'_>,
 ) -> Result<SavedNativeReader> {
+    let signatures = resource_substitutions::player_signatures();
+    let substitutions = signatures
+        .as_ref()
+        .map_err(|error| anyhow!("{error:#}"))
+        .and_then(|signatures| {
+            resource_substitutions::audit(
+                &saved.substitution_requests,
+                slot.active_world(),
+                resources::player_vfs()?,
+                signatures,
+            )
+        });
+    match substitutions {
+        Ok(report) => {
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\tChecked saved OBJN catalog refresh ({} direct, {} refreshed, {} substitutions, {} unresolved)",
+                report.matching_signatures,
+                report.refreshed_catalogs,
+                report.substitutions.len(),
+                report.unresolved
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Saved OBJN catalog refresh was not verified: {error:#}"
+            );
+        }
+    }
     let mut lot_ids = std::collections::BTreeSet::new();
     let mut lot_frames = HashMap::new();
     let mut lot_footprints = HashMap::new();
@@ -623,7 +768,18 @@ fn stage_native_world(
     let slots = saved_static_slots(&saved, |key| {
         crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
     });
-    let world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    for object in &saved.objects {
+        if object.model_material.is_some() || object.visual_state.is_some() {
+            world.restore_appearance(
+                object.guid,
+                oh_world::native_objects::appearance::Appearance::from_saved(
+                    object.model_material,
+                    object.visual_state,
+                ),
+            );
+        }
+    }
     let restored_attachments = world
         .iter()
         .filter(|object| {
@@ -692,6 +848,19 @@ fn stage_native_world(
         locations,
         routing,
     )?;
+    if let Ok(signatures) = signatures {
+        let bindings = saved
+            .objects
+            .iter()
+            .map(|object| {
+                (
+                    object.guid,
+                    signatures.visual_binding(object.catalog, object.visual, object.signatures),
+                )
+            })
+            .collect();
+        handles.set_visual_bindings(bindings)?;
+    }
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",
@@ -838,6 +1007,76 @@ mod tests {
             }
         );
         assert_eq!(slots.len(), 5);
+        let group = saved
+            .groups
+            .iter()
+            .find(|group| group.key.instance == city_hall.group_id)
+            .context("missing City Hall group")?;
+        let lot_key = slot
+            .active_lot_key(city_hall.group_id)
+            .context("missing City Hall lot key")?;
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == lot_key)
+            .context("missing City Hall lot description")?;
+        let description = package.read(entry)?;
+        let lot = lot::parse_description(&description)?;
+        let transform = city_hall
+            .transform
+            .as_ref()
+            .context("missing City Hall transform")?;
+        assert!(transform.parent.is_none());
+        let owner = NativeObjectState {
+            guid: city_hall.guid,
+            group: city_hall.group_id,
+            group_origin: group.origin,
+            group_heading: group.heading,
+            destination_frame: Some(NativeGroupFrame {
+                origin: lot.origin,
+                heading: lot.heading,
+            }),
+            spatial: city_hall.spatial,
+            lighting_dimmer: city_hall.lighting_dimmer,
+            sacs: city_hall.sacs,
+            audio: city_hall.audio,
+            catalog: city_hall.catalog,
+            preset: city_hall.preset,
+            visual: city_hall.visual,
+            slot_resource: Some(key),
+            managed_record: None,
+            transform: Some(NativeTransform {
+                position: transform.position,
+                rotation: transform.rotation,
+                parent: None,
+            }),
+            location: city_hall.location,
+        };
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([owner])?,
+            [],
+            Vec::new(),
+            0,
+            Vec::new(),
+            HashMap::new(),
+            None,
+        )?;
+        let name = 0x484b_cc3d;
+        assert_eq!(slots[0].name_hash, name);
+        let position = crate::slots::slot_position(city_hall.guid, name, 0, 0);
+        for (actual, expected) in position.into_iter().zip([1300.4619, 13.284992, 1565.9326]) {
+            assert!((actual - expected).abs() < 0.001, "position {position:?}");
+        }
+        let buffer = crate::slots::slot_matrix(city_hall.guid, name);
+        let values: [f32; 16] = std::array::from_fn(|index| {
+            f32::from_le_bytes(buffer[index * 4..][..4].try_into().unwrap())
+        });
+        assert_eq!(values[12..15], position);
+        assert!((values[8] + 0.9134873).abs() < 0.0001);
+        assert_eq!(values[9], 0.0);
+        assert!((values[10] - 0.4068672).abs() < 0.0001);
+        assert_eq!(values[15], 1.0);
+        assert!(reader.unsupported_calls()?.is_empty());
         Ok(())
     }
 
@@ -910,6 +1149,84 @@ mod tests {
         assert_eq!(local.map(f32::floor), [14., 29.]);
         let rooms = saved_room_bytes(package, window.group_id).context("missing room grid")?;
         assert_eq!(footprint.room(&rooms, local, location.level), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn flat_floor_requires_one_matching_surface_and_complete_grid() {
+        let lot = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: [0., 10., 0.],
+                heading: 0.,
+            },
+            dimensions: [1, 1],
+            level_range: [-1, 0],
+        };
+        let grid = |upper: [f32; 4]| {
+            [1_u32, 2, 2, 2]
+                .into_iter()
+                .chain([1_f32; 4].into_iter().chain(upper).map(f32::to_bits))
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let flat = grid([4.; 4]);
+        assert_eq!(flat_floor_at(lot, &flat, [0.2, 0.4], 11.), Some(-1));
+        assert_eq!(flat_floor_at(lot, &flat, [0.2, 0.4], 14.), Some(0));
+        assert_eq!(flat_floor_at(lot, &flat, [0.2, 0.4], 12.), None);
+        assert_eq!(flat_floor_at(lot, &flat, [1.0, 0.4], 14.), None);
+        assert_eq!(
+            flat_floor_at(lot, &flat[..flat.len() - 1], [0.2, 0.4], 11.),
+            None
+        );
+        assert_eq!(flat_floor_at(lot, &grid([1.; 4]), [0.2, 0.4], 11.), None);
+        assert_eq!(
+            flat_floor_at(lot, &grid([0., 1., 2., 3.]), [0.2, 0.4], 11.),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn city_hall_door_jig_positions_match_the_saved_floor_and_room() -> Result<()> {
+        let slot = IndexedSaveSlot::open(Path::new(
+            &std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save")?,
+        ))?;
+        let package = slot.active_world();
+        let id = 0xae66_0050_4969_08d0;
+        let read = |type_id, group| {
+            let key = Tgi {
+                type_id,
+                group,
+                instance: id,
+            };
+            let entry = package
+                .entries()
+                .iter()
+                .find(|entry| entry.tgi == key)
+                .context("missing lot resource")?;
+            anyhow::Ok(package.read(entry)?)
+        };
+        let desc = read(types::LDES, 0)?;
+        let desc = lot::parse_description(&desc)?;
+        let lot = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        };
+        let heights = read(0xb125_533a, 0x0093_d6d4)?;
+        let rooms = saved_room_bytes(package, id).context("missing room grid")?;
+        for (position, cell) in [
+            ([1300.4619, 13.284992, 1565.9326], [31., 22.]),
+            ([1299.3237, 13.284992, 1567.534], [32., 24.]),
+        ] {
+            let local = lot.local_position(position);
+            assert_eq!(local.map(f32::floor), cell);
+            assert_eq!(flat_floor_at(lot, &heights, local, position[1]), Some(0));
+            assert_eq!(lot.room(&rooms, local, 0), Some(0));
+        }
         Ok(())
     }
 

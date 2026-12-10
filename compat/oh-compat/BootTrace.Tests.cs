@@ -55,6 +55,7 @@ public static class BootTraceTests
         VerifySavedInitializationOrder();
         VerifySavedPendingAdds();
         VerifySavedWorldLifetime();
+        VerifyWorldReadyBarrier();
         VerifySavedWorldNotifications();
         VerifySavedStackAttachment();
         VerifySavedQuery();
@@ -574,6 +575,55 @@ public static class BootTraceTests
         {
             field.SetValue(null, null);
         }
+    }
+
+    private static void VerifyWorldReadyBarrier()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        Type barrierType = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.WorldReadyBarrier");
+        Require(barrierType != null, "world-ready barrier exists");
+        object barrier = Activator.CreateInstance(barrierType, true);
+        Func<string, object[], object> call = (name, args) => barrierType.GetMethod(name, instance)
+            .Invoke(barrier, args);
+        Func<int> pending = () => (int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null);
+        call("Block", new object[0]);
+        call("AddSaved", new object[] { 11UL });
+        call("AddCreated", new object[] { 12UL, true });
+        call("AddCreated", new object[] { 13UL, false });
+        call("AddSaved", new object[] { 11UL });
+        Require(pending() == 2, "only distinct saved or blocked deferred objects count");
+        call("CompletePublished", new object[] { new ulong[] { 11, 11, 13 } });
+        Require(pending() == 1, "publication consumes each counted object once");
+        call("Remove", new object[] { 12UL });
+        Require(pending() == 0, "removing a pending creation does not leave readiness blocked");
+        call("Unblock", new object[0]);
+        Require(pending() == -1, "clearing the last barrier claims the signed native sentinel");
+        Require(!(bool)call("TryTakeSignal", new object[] { false, true })
+            && !(bool)call("TryTakeSignal", new object[] { true, false }),
+            "an unconfirmed event 10 or incomplete source coverage cannot dispatch event 7");
+        call("AddSaved", new object[] { 15UL });
+        Require(pending() == -1 && (bool)call("TryTakeSignal", new object[] { true, true })
+            && !(bool)call("TryTakeSignal", new object[] { true, true }),
+            "negative readiness ignores adds and queues event 7 only once");
+
+        call("Block", new object[0]);
+        call("AddSaved", new object[] { 1UL });
+        call("Unblock", new object[0]);
+        call("AddCreated", new object[] { 2UL, true });
+        Require(pending() == 1, "deferred creations after unblock do not add to the startup barrier");
+        call("Remove", new object[] { 1UL });
+        Require(pending() == -1, "cancelling the last counted object after unblock can make the barrier ready");
+        call("Rollback", new object[0]);
+        Require(!(bool)call("TryTakeSignal", new object[] { true, true }),
+            "rollback discards a queued signal");
+
+        barrier = Activator.CreateInstance(barrierType, true);
+        call("Block", new object[0]);
+        barrierType.GetField("pending", instance).SetValue(barrier, int.MaxValue);
+        call("AddSaved", new object[] { 1UL });
+        call("Unblock", new object[0]);
+        Require(pending() == int.MinValue && !(bool)call("TryTakeSignal", new object[] { true, true }),
+            "signed overflow does not look like a completed native barrier");
     }
 
     private static void VerifyCreatedProxyRegistration()

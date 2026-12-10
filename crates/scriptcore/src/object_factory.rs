@@ -29,6 +29,7 @@ struct Callbacks {
 
 static CALLBACKS: OnceLock<Callbacks> = OnceLock::new();
 const ENTRY_POINT: &str = "Simulator_CreateObjectImpl";
+const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 
 /// Roots the caller's synchronous proxy-construction and rollback callbacks.
 #[no_mangle]
@@ -142,7 +143,8 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         .filter(|class| !class.is_empty())
         .context("catalog object has no script class")?;
     let visual = objd::parse_objk(&object_key)?;
-    let object = reader::stage_object(key, visual)?;
+    let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
+    let object = reader::stage_object(key, visual, has_transform)?;
     if (callbacks.create)(object.guid, script_class.as_ptr(), script_class.len()) != 1 {
         reader::rollback_object(object);
         return Ok(None);

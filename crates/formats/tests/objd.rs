@@ -165,6 +165,8 @@ fn reads_the_objk_script_class_independently_of_its_model() {
     body.extend(0u32.to_le_bytes());
     body.push(0); // Visibility.
     let bytes = keyed_resource(7, body, &[OBJK]);
+    assert!(objd::objk_has_component(&bytes, 0x1234_5678).unwrap());
+    assert!(!objd::objk_has_component(&bytes, 0).unwrap());
     assert_eq!(
         objd::parse_objk_script_class(&bytes).unwrap(),
         Some("Fixture.Phone")

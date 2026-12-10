@@ -1,0 +1,126 @@
+using System.Collections.Generic;
+
+namespace OpenHood.Compat
+{
+    // Tracks the startup-object latch of the native script host. Reading its
+    // signed state alone does not establish that every native input was observed.
+    internal sealed class WorldReadyBarrier
+    {
+        private readonly HashSet<ulong> counted = new HashSet<ulong>();
+        private int pending;
+        private bool blocked;
+        private bool signalQueued;
+        private bool retired;
+
+        internal int Pending
+        {
+            get { lock (counted) return pending; }
+        }
+
+        internal void Block()
+        {
+            lock (counted)
+            {
+                if (retired)
+                    return;
+                counted.Clear();
+                blocked = true;
+                pending = 0;
+                signalQueued = false;
+            }
+        }
+
+        internal void Unblock()
+        {
+            lock (counted)
+            {
+                if (retired)
+                    return;
+                blocked = false;
+                QueueSignalIfReady();
+            }
+        }
+
+        internal void AddSaved(ulong guid)
+        {
+            lock (counted)
+                Add(guid);
+        }
+
+        internal void AddCreated(ulong guid, bool deferred)
+        {
+            lock (counted)
+            {
+                if (deferred && blocked)
+                    Add(guid);
+            }
+        }
+
+        private void Add(ulong guid)
+        {
+            if (!retired && pending >= 0 && counted.Add(guid))
+                pending = unchecked(pending + 1);
+        }
+
+        internal void CompletePublished(IEnumerable<ulong> ids)
+        {
+            lock (counted)
+            {
+                int completed = 0;
+                foreach (ulong id in ids)
+                    if (counted.Remove(id))
+                        ++completed;
+                Complete(completed);
+            }
+        }
+
+        internal void Remove(ulong guid)
+        {
+            lock (counted)
+            {
+                if (counted.Remove(guid))
+                    Complete(1);
+            }
+        }
+
+        private void Complete(int count)
+        {
+            if (retired || count == 0)
+                return;
+            if (pending > 0)
+                pending = unchecked(pending - count);
+            QueueSignalIfReady();
+        }
+
+        private void QueueSignalIfReady()
+        {
+            if (!blocked && pending == 0)
+            {
+                pending = -1;
+                signalQueued = true;
+            }
+        }
+
+        internal bool TryTakeSignal(bool finishedSaveEventDelivered, bool allNativeSourcesObserved)
+        {
+            lock (counted)
+            {
+                if (retired || !finishedSaveEventDelivered || !allNativeSourcesObserved || !signalQueued)
+                    return false;
+                signalQueued = false;
+                return true;
+            }
+        }
+
+        internal void Rollback()
+        {
+            lock (counted)
+            {
+                counted.Clear();
+                signalQueued = false;
+                retired = true;
+                pending = 0;
+            }
+        }
+    }
+}

@@ -120,6 +120,10 @@ pub struct Placement<'a> {
     pub texture_recipes: Vec<(Tgi, &'a [u8])>,
     /// Inline design preset from the model component, with references into the object key table.
     pub model_preset: Option<CompositorPreset<'a>>,
+    /// Selected Model material-state hash, including zero when explicitly stored.
+    pub model_material: Option<u32>,
+    /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
+    pub visual_state: Option<(u32, u32)>,
     /// Version-six script metadata if this placement has a verified managed link.
     pub script: Option<PlacementScript<'a>>,
     /// Original record bytes, including its common prefix and all components.
@@ -287,6 +291,8 @@ impl<'a> Placements<'a> {
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
+            let mut model_material = None;
+            let mut visual_state = None;
             let mut script = None;
             for hash in &prefix.components {
                 let version = self
@@ -305,9 +311,22 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (0x2954_e734, 14 | 16) => {
-                        read_model(&mut reader, version, keys, &mut texture_recipes)
-                            .map(|preset| model_preset = preset)
+                        read_model(&mut reader, version, keys, &mut texture_recipes).map(
+                            |(preset, material)| {
+                                model_preset = preset;
+                                model_material = Some(material);
+                            },
+                        )
                     }
+                    (0x50b3_d17c, 8) => reader
+                        .array::<10>()
+                        .map(|body| {
+                            visual_state = Some((
+                                u32::from_le_bytes(body[2..6].try_into().unwrap()),
+                                u32::from_le_bytes(body[6..10].try_into().unwrap()),
+                            ));
+                        })
+                        .map_err(Error::from),
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
                     (PHYSICS_COMPONENT, 0) => {
                         physics_visible_for_los = Some(true);
@@ -354,6 +373,8 @@ impl<'a> Placements<'a> {
                 slots_ref,
                 texture_recipes,
                 model_preset,
+                model_material,
+                visual_state,
                 script,
                 record_bytes: &records[..records.len() - reader.remaining().len()],
             });
@@ -582,7 +603,6 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             rows.checked_mul((usize::from(columns) + 1) * 4)
                 .ok_or(Error::Invalid("lot object SACS array size"))?
         }
-        (0x50b3_d17c, 8) => 10,
         (0xc807_312a, 3) => {
             reader.skip(3)?;
             table(reader, 4, "lot object footprint list")?;
@@ -620,7 +640,7 @@ fn read_model<'a>(
     version: u16,
     keys: &KeyTable<'_>,
     texture_recipes: &mut Vec<(Tgi, &'a [u8])>,
-) -> Result<Option<CompositorPreset<'a>>, Error> {
+) -> Result<(Option<CompositorPreset<'a>>, u32), Error> {
     let key_type = |index| keys.keys.get(&index).map_or(0, |key| key.type_id);
     reader.skip(6)?;
     let count = reader.count()?;
@@ -650,8 +670,10 @@ fn read_model<'a>(
     let model_preset = (key_type(preset) != 0)
         .then(|| read_inline_preset(reader, preset, None))
         .transpose()?;
-    reader.skip(if version == 14 { 36 } else { 37 })?;
-    Ok(model_preset)
+    reader.skip(4)?;
+    let material = reader.word()?;
+    reader.skip(if version == 14 { 28 } else { 29 })?;
+    Ok((model_preset, material))
 }
 
 #[cfg(test)]
@@ -778,6 +800,8 @@ mod tests {
             slots_ref: None,
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
             model_preset: None,
+            model_material: None,
+            visual_state: None,
         };
         let (key, recipe) = placement.diffuse_recipe(&rules).unwrap().unwrap();
         assert_eq!(key, diffuse);
@@ -1014,6 +1038,7 @@ mod tests {
         let mut found = Vec::new();
         assert!(read_model(&mut reader, 16, &keys, &mut found)
             .unwrap()
+            .0
             .is_none());
         assert_eq!(found, [(recipe, &data[start..end])]);
         assert_eq!(reader.remaining(), [0xff]);
@@ -1094,6 +1119,7 @@ mod tests {
         let mut reader = Reader::new(&data, "test empty model design envelope");
         let preset = read_model(&mut reader, 16, &keys, &mut Vec::new())
             .unwrap()
+            .0
             .unwrap();
         assert!(preset.material.is_empty());
         assert!(preset.references.is_empty());

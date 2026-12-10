@@ -66,6 +66,7 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal readonly List<ulong> CreatedOrder = new List<ulong>();
             internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
+            internal WorldReadyBarrier Readiness;
             internal uint Reader;
             internal bool Prepared;
             internal Dictionary<ulong, object> Promoted;
@@ -201,7 +202,8 @@ namespace OpenHood.Compat
         {
             try
             {
-                bool profile = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
+                bool profile = UsesTracy() && string.IsNullOrEmpty(
+                    Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE"));
                 if (!profile)
                     return RunStartup();
 
@@ -230,6 +232,44 @@ namespace OpenHood.Compat
                     report += "\n" + stack;
                 return Encoding.UTF8.GetBytes(report);
             }
+        }
+
+        /// <summary>Verifies the live save and returns the profiling target in game ticks.</summary>
+        public static long PrepareSavedProfile()
+        {
+            var target = SavedProfileWorkload.Prepare();
+            if (UsesTracy())
+                WaitForProfile();
+            return target;
+        }
+
+        /// <summary>Measures ordinary live frames and returns the observed game tick delta.</summary>
+        public static long RunSavedProfile()
+        {
+            bool tracy = UsesTracy();
+            if (tracy)
+                ProfileWorkload(1);
+            try
+            {
+                return SavedProfileWorkload.Run();
+            }
+            finally
+            {
+                if (tracy)
+                    ProfileWorkload(0);
+            }
+        }
+
+        /// <summary>Allows the optional Tracy collector to finish its capture.</summary>
+        public static void FinishSavedProfile()
+        {
+            if (UsesTracy())
+                FinishProfile();
+        }
+
+        private static bool UsesTracy()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
         }
 
         private static byte[] RunStartup()
@@ -400,12 +440,14 @@ namespace OpenHood.Compat
                 if (Volatile.Read(ref postLoadProxyScope) != null)
                     return 0;
                 savedObjectReadFailure = null;
+                var readiness = new WorldReadyBarrier();
                 Assembly simInterface = Assembly.Load("SimIFace");
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
                     Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted");
                     PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
+                    readiness.Block();
                     Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
                 }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
@@ -423,7 +465,7 @@ namespace OpenHood.Compat
                     var taskStacks = new Dictionary<int, object>();
                     ulong[] boundOrder;
                     Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
-                        bindingCount, taskStacks, taskContexts, invalidContext, out boundOrder);
+                        bindingCount, taskStacks, taskContexts, invalidContext, readiness, out boundOrder);
                     Stage("bound staged script proxies (" + proxies.Count + ")");
                     ulong[] initializationOrder = GetSavedInitializationOrder(boundOrder);
                     if (initializationOrder.Length != 0)
@@ -431,7 +473,7 @@ namespace OpenHood.Compat
                             + "), first GUID " + initializationOrder[0].ToString("X16"));
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
                     bool prepared = RunSavedObjectsPostLoad(proxies, taskStacks, boundOrder, initializationOrder,
-                        nativeReaderHandle, globalAlarm, gameplay, household);
+                        nativeReaderHandle, globalAlarm, gameplay, household, readiness);
                     return prepared ? SavedWorldPrepared : 2;
                 }
                 return 1;
@@ -694,13 +736,14 @@ namespace OpenHood.Compat
 
         private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
             Dictionary<int, object> taskStacks, ulong[] boundOrder, ulong[] initializationOrder,
-            uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household)
+            uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household,
+            WorldReadyBarrier readiness)
         {
             var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
-            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle };
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -716,6 +759,7 @@ namespace OpenHood.Compat
                 if (CanPostLoad(nativeReaderHandle) != 1)
                     throw new InvalidOperationException("EndLoadObjects requires unsupported native services.");
                 Stage("completed original EndLoadObjects");
+                readiness.Unblock();
                 Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
                 var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
                 if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
@@ -782,7 +826,11 @@ namespace OpenHood.Compat
                 {
                     foreach (var worker in scope.Workers)
                         retire(worker.Key, worker.Value);
-                    return Interlocked.CompareExchange(ref postLoadProxyScope, null, scope) == scope ? 1 : 0;
+                    if (Interlocked.CompareExchange(ref postLoadProxyScope, null, scope) != scope)
+                        return 0;
+                    if (scope.Readiness != null)
+                        scope.Readiness.Rollback();
+                    return 1;
                 }
                 catch (Exception error)
                 {
@@ -996,8 +1044,10 @@ namespace OpenHood.Compat
             ResourceBridge.CheckFailures();
             if (CanPostLoad(nativeReaderHandle) != 1)
                 throw new InvalidOperationException("PendingAdds requested an unsupported native operation.");
+            scope.Readiness.CompletePublished(boundOrder);
             Stage("completed saved PendingAdds (" + boundOrder.Length + " saved proxies, "
                 + created + " existing created proxies, " + parked + " new parked workers)");
+            Stage("tracked saved startup barrier counter " + scope.Readiness.Pending);
         }
 
         private static int PublishSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
@@ -1272,6 +1322,10 @@ namespace OpenHood.Compat
                         || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
                         return 0;
                     entry.Ready = true;
+                    // This factory executes CreateLogic synchronously. The deferred native
+                    // creation path is a separate source of startup work.
+                    if (scope.Readiness != null)
+                        scope.Readiness.AddCreated(guid, false);
                     if (Volatile.Read(ref scope.InitializingSavedObjects))
                         scope.CreatedOrder.Add(guid);
                     published = true;
@@ -1307,6 +1361,8 @@ namespace OpenHood.Compat
                 if (!scope.Created.Remove(guid))
                     return 0;
                 scope.CreatedOrder.Remove(guid);
+                if (scope.Readiness != null)
+                    scope.Readiness.Remove(guid);
                 return 1;
             }
         }
@@ -1577,7 +1633,7 @@ namespace OpenHood.Compat
 
         private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
             IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks,
-            Array contexts, object invalidContext, out ulong[] boundOrder)
+            Array contexts, object invalidContext, WorldReadyBarrier readiness, out ulong[] boundOrder)
         {
             const int bindingSize = sizeof(ulong) + sizeof(uint) + sizeof(int);
             if (bindingCount < 0 || bindingCount > count || bindingCount > int.MaxValue / bindingSize
@@ -1621,6 +1677,7 @@ namespace OpenHood.Compat
                         || !Equals(objectId.GetValue(proxy, null), identity))
                         throw new InvalidOperationException("Stock script binding failed after " + index + " bindings.");
                     proxies.Add(guid, proxy);
+                    readiness.AddSaved(guid);
                     boundOrder[index] = guid;
                     if (taskStack >= 0)
                     {

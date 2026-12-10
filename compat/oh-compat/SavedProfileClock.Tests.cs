@@ -58,7 +58,43 @@ public static class SavedProfileClockTests
         window = begin.Invoke(null, args);
         ready = false;
         Rejects(() => observe.Invoke(window, null));
+        VerifyWorkload(saved);
         return 0;
+    }
+
+    private static void VerifyWorkload(Household saved)
+    {
+        const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
+        var workloadType = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true);
+        var register = workloadType.GetMethod("Register", PrivateStatic);
+        var prepare = workloadType.GetMethod("Prepare", PrivateStatic);
+        var run = workloadType.GetMethod("Run", PrivateStatic);
+        Rejects(() => prepare.Invoke(null, null));
+
+        bool ready = false;
+        bool accelerated = false;
+        int frames = 0;
+        register.Invoke(null, new object[]
+        {
+            typeof(SavedProfileClockTests).Assembly,
+            saved,
+            new Func<bool>(() => ready),
+            new Action(() => accelerated = true),
+            new Action(() =>
+            {
+                Require(accelerated, "set the simulation driver's speed before its first frame");
+                ++frames;
+                SimClock.Counter += 28126;
+            })
+        });
+        Rejects(() => prepare.Invoke(null, null));
+        Rejects(() => run.Invoke(null, null));
+        Require(!accelerated && frames == 0, "do not start the workload before scene readiness");
+        ready = true;
+        Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
+        Require((long)run.Invoke(null, null) == 112504 && frames == 4,
+            "finish only after completed frames reach the clock target");
+        Rejects(() => run.Invoke(null, null));
     }
 
     private static long Read(MethodInfo observe, object window)

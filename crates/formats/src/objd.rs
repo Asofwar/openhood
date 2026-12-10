@@ -226,16 +226,28 @@ enum ObjkProperty<'a> {
     Number,
 }
 
-fn read_objk<'a>(
-    data: &'a [u8],
-    mut visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
-) -> Result<(), Error> {
+/// Tests whether the catalog object declares the component with this name hash.
+pub fn objk_has_component(data: &[u8], component: u32) -> Result<bool, Error> {
+    let (components, _, _) = objk_sections(data)?;
+    Ok(components
+        .chunks_exact(4)
+        .any(|id| id == component.to_le_bytes()))
+}
+
+fn objk_sections(data: &[u8]) -> Result<(&[u8], Reader<'_>, Vec<Tgi>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     if version != 7 {
         return Err(Error::Invalid("OBJK version"));
     }
-    let components = usize::from(body.byte()?);
-    body.skip(components * 4)?;
+    let count = usize::from(body.byte()?);
+    Ok((body.take(count * 4)?, body, keys))
+}
+
+fn read_objk<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (_, mut body, keys) = objk_sections(data)?;
     for _ in 0..body.byte()? {
         let name = body.objk_string()?;
         let property = match body.byte()? {

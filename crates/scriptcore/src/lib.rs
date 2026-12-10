@@ -70,8 +70,8 @@ mod route_lock_bridge;
 mod save_handles;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;
-#[cfg(any(native_stubs, test))]
 mod save_slot;
+pub use save_slot::SavedLotSelection;
 #[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]
@@ -108,6 +108,8 @@ mod stopwatch;
 #[allow(unsafe_code)]
 mod tasks;
 #[cfg(native_stubs)]
+mod time_controller;
+#[cfg(native_stubs)]
 mod windows;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -118,6 +120,8 @@ mod world_name;
 pub(crate) use native::{
     ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,
 };
+#[cfg(native_stubs)]
+pub use saved_native_reader::saved_time_bone_rotation;
 
 static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 

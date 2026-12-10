@@ -162,6 +162,31 @@ fn script_boot_save_returns_child_failure_and_keeps_the_report() -> anyhow::Resu
 }
 
 #[test]
+fn saved_profile_keeps_the_load_error_and_writes_no_capture() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("profile");
+    let slot = temp.path().join("Family.sims3");
+    fs::create_dir(&slot)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .args(["--script-boot-trace", "--script-boot-save"])
+        .arg(slot)
+        .arg("--script-boot-saved-profile")
+        .arg("--script-boot-output")
+        .arg(&directory)
+        .env_remove("OPENHOOD_GAME_DIR")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("set OPENHOOD_GAME_DIR"));
+    let report = fs::read_to_string(directory.join("report.md"))?;
+    assert!(report.contains("No completed 50-hour profiling window."));
+    assert!(report.contains("SimulatorRandomSeed: 1"));
+    assert!(!directory.join("saved-profile.json").exists());
+    assert!(!directory.join("mono-profile.json").exists());
+    assert!(!directory.join("native.jsonl").exists());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an installed game, Mono, oh-compat and generated Rust stubs"]
 fn installed_boot_reaches_original_gameflow_and_post_init() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
