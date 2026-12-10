@@ -265,10 +265,11 @@ namespace OpenHood.Compat
             Stage("bind the managed simulation clock to scheduler ticks");
             ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
             bool startupSent = false;
+            int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
             for (long tick = 0; tick < StartupTicks; ++tick)
             {
                 Stage("dispatch startup tasks at game tick " + tick);
-                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, startupTimeout);
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
                 int worldStatus = WorldLoadStatus();

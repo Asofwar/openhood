@@ -49,6 +49,10 @@ pub(crate) fn run(
     command
         .arg("--script-boot-child")
         .env("OPENHOOD_BOOT_SCRATCH", scratch.path())
+        .env(
+            "OPENHOOD_BOOT_TIMEOUT_MS",
+            timeout.as_millis().clamp(1, i32::MAX as u128).to_string(),
+        )
         .env_remove("OPENHOOD_NATIVE_TRACE_CLASS")
         .env_remove("OPENHOOD_NATIVE_TRACE_FUNCTION")
         .stdin(Stdio::null())

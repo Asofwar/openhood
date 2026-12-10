@@ -142,7 +142,14 @@ namespace OpenHood.Compat
             return AdvanceAtMost(through, int.MaxValue);
         }
 
-        internal static int AdvanceAtMost(long through, int dispatchLimit)
+        internal static int StartupTimeoutMillis()
+        {
+            int timeout;
+            return int.TryParse(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_TIMEOUT_MS"), out timeout)
+                && timeout > 0 ? timeout : DriveTimeoutMillis;
+        }
+
+        internal static int AdvanceAtMost(long through, int dispatchLimit, int timeoutMillis = DriveTimeoutMillis)
         {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
@@ -153,7 +160,7 @@ namespace OpenHood.Compat
             while (count < dispatchLimit)
             {
                 CheckFailures();
-                long remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
+                long remaining = timeoutMillis - timer.ElapsedMilliseconds;
                 if (remaining <= 0)
                     throw new TimeoutException("Managed schedule did not reach the requested tick.");
 
@@ -168,7 +175,7 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Native scheduler rejected dispatch.");
                 }
 
-                remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
+                remaining = timeoutMillis - timer.ElapsedMilliseconds;
                 int idle = Native.WaitUntilIdle((uint)Math.Max(0, remaining));
                 if (idle == 0)
                     throw new TimeoutException("Managed task did not release its permit.");
