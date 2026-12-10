@@ -164,6 +164,12 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
         private static extern int CanPostLoad(uint nativeReaderHandle);
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
+        private static extern ulong UpdateSavedSacs();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_has_pending_sacs", ExactSpelling = true)]
+        private static extern int HasPendingSavedSacs();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
         private static extern int StartProfile();
 
@@ -850,11 +856,17 @@ namespace OpenHood.Compat
             long first = ManagedTaskBridge.Now();
             for (long elapsed = 0; elapsed <= maxProbeTicks && remainingPermits > 0; ++elapsed)
             {
+                // Original initialization can queue PostLoad work without an
+                // animation phase. Its requests reach SACS on a later advancing
+                // step. This probe drives only the saved continuation dispatcher.
+                if (elapsed > 0 && SavedTaskResume.SimEnabled)
+                    AdvanceSavedSacsFrame();
                 int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits);
                 remainingPermits -= dispatched;
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
-                if (SavedTaskResume.Continued == pets && SavedTaskResume.SimContinued == sims)
+                if (SavedTaskResume.Continued == pets && SavedTaskResume.SimContinued == sims
+                    && (!SavedTaskResume.SimEnabled || HasPendingSavedSacs() == 0))
                 {
                     Stage("entered original saved MinorPet continuations (" + pets + ")");
                     if (sims > 0)
@@ -863,7 +875,15 @@ namespace OpenHood.Compat
                 }
             }
             throw new InvalidOperationException("Saved continuations reached their deadlines: MinorPet "
-                + SavedTaskResume.Continued + "/" + pets + ", Sim " + SavedTaskResume.SimContinued + "/" + sims + ".");
+                + SavedTaskResume.Continued + "/" + pets + ", Sim " + SavedTaskResume.SimContinued + "/" + sims + "."
+                + (SavedTaskResume.SimEnabled && HasPendingSavedSacs() != 0 ? " SACS transitions remain queued." : ""));
+        }
+
+        private static void AdvanceSavedSacsFrame()
+        {
+            ulong transitions = UpdateSavedSacs();
+            if (transitions != 0)
+                Stage("applied scoped SACS frame transitions (" + transitions + ")");
         }
 
         private sealed class ScriptErrorObserver

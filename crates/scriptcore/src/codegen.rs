@@ -371,6 +371,10 @@ fn native_forwarder(
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.num_params()).unwrap_or_default()",
             ),
+            ("ScriptCore.SACS", "SACS_EnterStateImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::enter_sacs_state(_arg0, _arg1, _arg2);",
+            ),
             ("ScriptCore.SACS", "SACS_UpdateEventFilterImpl") => (
                 Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.update_event_filter(_arg1, _arg2, _arg3, _arg4));",
@@ -896,6 +900,30 @@ mod tests {
             .contains("crate::saved_native_reader::count_on_lot(_arg0, _arg1, _arg2)"));
 
         declaration["result"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn binds_the_verified_sacs_enter_state_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "SACS_EnterStateImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.SACS");
+        declaration["arguments"] = json!([
+            {"name": "driver", "kind": "u32"},
+            {"name": "actor", "kind": "u32"},
+            {"name": "state", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::enter_sacs_state(_arg0, _arg1, _arg2);"));
+
+        declaration["arguments"][1]["kind"] = json!("u64");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 

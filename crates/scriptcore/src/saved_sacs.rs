@@ -13,6 +13,14 @@ pub(crate) const DRIVER_TAG: u8 = 0x20;
 
 const DEFAULT_PRIORITY: i32 = -2;
 
+const FACIAL_IDLE: Tgi = Tgi {
+    type_id: oh_formats::save_native::sacs::GRAPH_TYPE,
+    group: 0,
+    instance: 0xf145_7201_34d0_738e,
+};
+const FACIAL_IDLE_ACTOR: u32 = 0x050c_5d67;
+const ENTER_STATE: u32 = 0x8d31_b469;
+
 #[derive(Debug, Eq, PartialEq)]
 struct EventFilter {
     key: [u32; 3],
@@ -21,8 +29,12 @@ struct EventFilter {
 
 enum DriverSource {
     Saved(Driver),
-    // Retained for execution of runtime graph transitions.
-    Runtime { _key: Tgi, _priority: i32 },
+    Runtime {
+        key: Tgi,
+        _priority: i32,
+        pending: Option<u64>,
+        active: Option<u32>,
+    },
 }
 
 /// Owned driver with independent live bindings and shared graph declarations.
@@ -74,12 +86,14 @@ impl SavedDriver {
     pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
         Self {
             source: DriverSource::Runtime {
-                _key: key,
+                key,
                 _priority: if priority < 0 {
                     DEFAULT_PRIORITY
                 } else {
                     priority
                 },
+                pending: None,
+                active: None,
             },
             graph,
             bindings: BTreeMap::new(),
@@ -97,6 +111,59 @@ impl SavedDriver {
     /// Reports whether the driver itself still retains an event queue.
     pub(crate) fn queue_valid(&self) -> bool {
         self.event_queue.is_some()
+    }
+
+    /// Queues the verified initial facial idle transition.
+    ///
+    /// Returns whether the driver was newly added to the update list. This phase
+    /// is limited to a fresh driver without an event sink.
+    pub(super) fn queue_initial_enter(
+        &mut self,
+        actor: u32,
+        state: u32,
+        is_live: impl FnOnce(u64) -> bool,
+    ) -> Option<bool> {
+        let DriverSource::Runtime {
+            key,
+            pending,
+            active,
+            ..
+        } = &mut self.source
+        else {
+            return None;
+        };
+        if *key != FACIAL_IDLE
+            || actor != FACIAL_IDLE_ACTOR
+            || state != ENTER_STATE
+            || !self.graph.empty_states.contains(&state)
+            || active.is_some()
+            || self.event_queue.is_some()
+        {
+            return None;
+        }
+        let bound = *self.bindings.get(&actor)?;
+        (bound != 0 && is_live(bound)).then(|| pending.replace(bound).is_none())
+    }
+
+    /// Commits one queued entry during the separate animation update pass.
+    pub(super) fn apply_initial_enter(&mut self, is_live: impl FnOnce(u64) -> bool) -> bool {
+        let DriverSource::Runtime {
+            pending, active, ..
+        } = &mut self.source
+        else {
+            return false;
+        };
+        let Some(bound) = pending.take() else {
+            return false;
+        };
+        if self.event_queue.is_some()
+            || self.bindings.get(&FACIAL_IDLE_ACTOR) != Some(&bound)
+            || !is_live(bound)
+        {
+            return false;
+        }
+        *active = Some(ENTER_STATE);
+        true
     }
 
     /// Checks the declaration, including an actor that has no object.
@@ -292,8 +359,8 @@ mod tests {
             assert!(Arc::ptr_eq(&saved.graph, &driver.graph));
             assert!(matches!(
                 driver.source,
-                DriverSource::Runtime { _key, _priority }
-                    if _key == key && _priority == priority
+                DriverSource::Runtime { key: graph_key, _priority, .. }
+                    if graph_key == key && _priority == priority
             ));
             assert!(driver.has_actor(22));
             assert!(driver.bindings.is_empty());
@@ -311,6 +378,132 @@ mod tests {
         assert!(second.bindings.is_empty());
         assert_eq!(second.param(10), 17);
         assert!(second.filters.is_empty());
+        Ok(())
+    }
+
+    fn facial_idle_graph(empty: bool) -> Arc<GraphDefinitions> {
+        Arc::new(GraphDefinitions {
+            name: 0,
+            actors: [FACIAL_IDLE_ACTOR].into(),
+            parameters: BTreeMap::new(),
+            states: [ENTER_STATE].into(),
+            empty_states: empty.then_some(ENTER_STATE).into_iter().collect(),
+        })
+    }
+
+    #[test]
+    fn empty_initial_enter_becomes_active_only_during_update() {
+        let mut driver = SavedDriver::new_runtime(FACIAL_IDLE, facial_idle_graph(true), -2);
+        driver.set_actor(FACIAL_IDLE_ACTOR, 123);
+        let is_live = |guid| guid == 123;
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            Some(true),
+        );
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            Some(false),
+        );
+        assert!(matches!(
+            driver.source,
+            DriverSource::Runtime {
+                active: None,
+                pending: Some(_),
+                ..
+            }
+        ));
+        assert!(driver.apply_initial_enter(is_live));
+        assert!(matches!(
+            driver.source,
+            DriverSource::Runtime {
+                active: Some(ENTER_STATE),
+                pending: None,
+                ..
+            }
+        ));
+        assert!(!driver.apply_initial_enter(is_live));
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            None,
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn initial_enter_rejects_unproved_graphs_and_rechecks_side_effects() -> Result<()> {
+        use crate::saved_event_queues::{create, release, retain};
+
+        let is_live = |guid| guid == 123 || guid == 124;
+        let mut saved = fixture()?;
+        assert_eq!(saved.queue_initial_enter(22, 1, is_live), None);
+        let graph = facial_idle_graph(true);
+        let mut wrong_key = SavedDriver::new_runtime(
+            Tgi {
+                instance: FACIAL_IDLE.instance + 1,
+                ..FACIAL_IDLE
+            },
+            Arc::clone(&graph),
+            -2,
+        );
+        wrong_key.set_actor(FACIAL_IDLE_ACTOR, 123);
+        assert_eq!(
+            wrong_key.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            None
+        );
+
+        let mut nonempty = SavedDriver::new_runtime(FACIAL_IDLE, facial_idle_graph(false), -2);
+        nonempty.set_actor(FACIAL_IDLE_ACTOR, 123);
+        assert_eq!(
+            nonempty.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            None
+        );
+
+        let mut driver = SavedDriver::new_runtime(FACIAL_IDLE, graph, -2);
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            None
+        );
+        driver.set_actor(FACIAL_IDLE_ACTOR, 123);
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, 0, is_live),
+            None
+        );
+        assert_eq!(driver.queue_initial_enter(0, ENTER_STATE, is_live), None);
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, |_| false),
+            None
+        );
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            Some(true)
+        );
+        driver.set_actor(FACIAL_IDLE_ACTOR, 124);
+        assert!(!driver.apply_initial_enter(is_live));
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            Some(true)
+        );
+        assert!(!driver.apply_initial_enter(|guid| guid == 123));
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            Some(true)
+        );
+        let queue = unsafe { create(std::ptr::null_mut()) };
+        driver.attach_queue(retain(queue));
+        release(queue);
+        assert!(!driver.apply_initial_enter(is_live));
+        assert_eq!(
+            driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
+            None
+        );
+        assert!(matches!(
+            driver.source,
+            DriverSource::Runtime {
+                active: None,
+                pending: None,
+                ..
+            }
+        ));
         Ok(())
     }
 
