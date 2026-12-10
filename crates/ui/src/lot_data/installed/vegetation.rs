@@ -124,6 +124,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         ..Mesh::default()
     })?;
     Ok(ColorLod {
+        source: model,
         id: 0,
         key: model,
         mesh,

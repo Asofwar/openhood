@@ -19,6 +19,7 @@ namespace OpenHood.Compat
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
         private static FieldInfo simClockTick;
+        private static Func<float?> sampleCalendar;
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
@@ -50,6 +51,8 @@ namespace OpenHood.Compat
             if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
                 throw new MissingFieldException(simClockType.FullName, "sSimTickCnt");
 
+            var sample = BindCalendar(simClockType);
+
             // Finish initialization before reflection can run under the native scheduler lock.
             RuntimeHelpers.RunClassConstructor(simClockType.TypeHandle);
             IntPtr callback = Marshal.GetFunctionPointerForDelegate(tickPublisher);
@@ -61,6 +64,7 @@ namespace OpenHood.Compat
                 try
                 {
                     RequireSuccess(Native.SetTickPublisher(callback), "bind managed simulation clock");
+                    Volatile.Write(ref sampleCalendar, sample);
                 }
                 catch
                 {
@@ -82,6 +86,41 @@ namespace OpenHood.Compat
                 Interlocked.CompareExchange(ref firstClockFailure, error, null);
                 return -1;
             }
+        }
+
+        private static Func<float?> BindCalendar(Type clock)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static;
+            var property = clock.GetProperty("CurrentTicks", flags | BindingFlags.Public,
+                null, typeof(long), Type.EmptyTypes, null);
+            if (property == null || property.GetGetMethod(true) == null)
+                throw new MissingMemberException(clock.FullName, "CurrentTicks");
+            var ticks = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), property.GetGetMethod(true));
+            var owner = clock.Assembly.GetType("Sims3.Gameplay.Utilities.SimClockUtils", true);
+            var singleton = owner.GetField("sSingleton", flags | BindingFlags.NonPublic);
+            if (singleton == null || singleton.FieldType != owner)
+                throw new MissingFieldException(owner.FullName, "sSingleton");
+            return () => singleton.GetValue(null) == null ? (float?)null : SecondsOfDay(ticks());
+        }
+
+        // The original world clock takes the signed day remainder before rounding to float.
+        internal static float SecondsOfDay(long currentTicks)
+        {
+            return (currentTicks % 54000L) * 1.6f;
+        }
+
+        private static float? SampleWorldSeconds()
+        {
+            var sample = Volatile.Read(ref sampleCalendar);
+            return sample == null ? null : sample();
+        }
+
+        internal static float WorldSecondsOfDay()
+        {
+            var seconds = SampleWorldSeconds();
+            if (!seconds.HasValue)
+                throw new InvalidOperationException("The managed calendar clock is unavailable.");
+            return seconds.Value;
         }
 
         internal static void VerifySimClock()
@@ -304,7 +343,9 @@ namespace OpenHood.Compat
         private static void WaitForSelectedFrame(Delegate callback, ulong lotId)
         {
             ulong id = CurrentTask();
-            int result = Native.WaitSavedFrame(lotId);
+            var seconds = SampleWorldSeconds();
+            int result = seconds.HasValue ? Native.WaitTimedSavedFrame(lotId, seconds.Value)
+                : Native.WaitSavedFrame(lotId);
             if (result == -1)
                 throw new TaskCancelled();
             if (result < 0)
@@ -574,6 +615,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_wait_saved_frame", ExactSpelling = true)]
             internal static extern sbyte WaitSavedFrame(ulong lotId);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_timed_saved_frame", ExactSpelling = true)]
+            internal static extern sbyte WaitTimedSavedFrame(ulong lotId, float worldSeconds);
 
             [DllImport(Module, EntryPoint = "oh_task_wait_detailed_lots", ExactSpelling = true)]
             internal static extern sbyte WaitDetailedLots(ulong lotId, uint flags);

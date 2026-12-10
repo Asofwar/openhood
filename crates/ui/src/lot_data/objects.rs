@@ -21,6 +21,9 @@ use crate::viewer_data::{
 };
 
 mod animation;
+mod clocks;
+pub use clocks::ClockPose;
+use clocks::{ClockBindings, PosedClock};
 mod gpu;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
@@ -170,6 +173,7 @@ pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<Prepa
 }
 
 struct Placement {
+    native_id: Option<u64>,
     id: u32,
     level: u32,
     key: Tgi,
@@ -221,6 +225,7 @@ pub struct ObjectInstance {
 
 /// Objects with identical geometry detail and material bindings.
 pub struct ObjectGroup {
+    clock: Option<PosedClock>,
     pub key: Tgi,
     pub lod: u32,
     pub instances: Vec<ObjectInstance>,
@@ -238,6 +243,7 @@ struct TextureFrame {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
+    clock: Option<(u64, Tgi, usize)>,
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
@@ -280,6 +286,10 @@ impl ObjectGroup {
                 })
         });
         BatchKey {
+            clock: self
+                .clock
+                .as_ref()
+                .map(|clock| (clock.guid, clock.rig, clock.palette.len())),
             mesh: lod.key,
             lod: self.lod,
             colors: self.colors.clone(),
@@ -335,6 +345,7 @@ impl ObjectFrame {
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
 pub struct LotObjects {
+    clock_bindings: ClockBindings,
     placements: Vec<Placement>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     images: BTreeMap<Tgi, ImageRequest>,
@@ -352,6 +363,7 @@ impl LotObjects {
         );
         let mut result = Self {
             placements: Vec::new(),
+            clock_bindings: ClockBindings::default(),
             models: BTreeMap::new(),
             images: BTreeMap::new(),
             lod_distance,
@@ -372,6 +384,16 @@ impl LotObjects {
                 placement.key = *model;
             }
         }
+    }
+
+    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>) {
+        for placement in &mut self.placements {
+            placement.native_id = ids.get(&placement.id).copied();
+        }
+    }
+
+    pub(super) fn set_clock_poses(&mut self, poses: &[ClockPose]) {
+        self.clock_bindings.set(poses);
     }
 
     pub(super) fn set_world_heading(&mut self, heading: f32) {
@@ -411,6 +433,7 @@ impl LotObjects {
             let mut position = origin + Vec3::from_array(object.position);
             position.y += elevations[&object.level];
             Placement {
+                native_id: None,
                 id: placement_id(object.id),
                 level: object.level,
                 key: object.model.0,
@@ -596,8 +619,22 @@ impl LotObjects {
                     } else {
                         placement.transform
                     };
+                    let clock = match self.clock_bindings.pose(
+                        server.vfs(),
+                        &model.lods[lod],
+                        placement.native_id,
+                    ) {
+                        Ok(pose) => pose,
+                        Err(error) => {
+                            frame
+                                .objects
+                                .insert(placement.id, ObjectStatus::Missing(error));
+                            continue;
+                        }
+                    };
                     add_to_group(
                         &mut grouped,
+                        clock,
                         model,
                         lod,
                         distance,
@@ -644,8 +681,22 @@ impl LotObjects {
                         .lod
                         .filter(|&previous| previous != group.lod_index)
                     {
+                        let clock = match self.clock_bindings.pose(
+                            server.vfs(),
+                            &model.lods[previous],
+                            placement.native_id,
+                        ) {
+                            Ok(pose) => pose,
+                            Err(error) => {
+                                frame
+                                    .objects
+                                    .insert(placement.id, ObjectStatus::Missing(error));
+                                continue;
+                            }
+                        };
                         add_to_group(
                             &mut fallback,
+                            clock,
                             model,
                             previous,
                             eye.distance(placement.position),
@@ -695,8 +746,11 @@ impl LotObjects {
     }
 }
 
+type GroupKey = (Tgi, usize, Option<Tgi>, Option<u64>);
+
 fn add_to_group(
-    groups: &mut BTreeMap<(Tgi, usize, Option<Tgi>), ObjectGroup>,
+    groups: &mut BTreeMap<GroupKey, ObjectGroup>,
+    clock: Option<PosedClock>,
     model: &ObjectModel,
     lod: usize,
     distance: f32,
@@ -704,8 +758,14 @@ fn add_to_group(
     instance: ObjectInstance,
 ) {
     let group = groups
-        .entry((instance.model, lod, diffuse))
+        .entry((
+            instance.model,
+            lod,
+            diffuse,
+            clock.as_ref().map(|pose| pose.guid),
+        ))
         .or_insert_with(|| ObjectGroup {
+            clock,
             key: instance.model,
             lod: model.lods[lod].id,
             lod_index: lod,

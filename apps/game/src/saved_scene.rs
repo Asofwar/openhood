@@ -27,11 +27,13 @@ use oh_world::lot_detail::{Registry as LotDetails, Request as DetailRequest, Sta
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
+mod clocks;
 mod particles;
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
     particles: VisitParticleFrameV1,
+    clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
 }
 
 impl LiveSceneSources {
@@ -39,12 +41,20 @@ impl LiveSceneSources {
         // SAFETY: the trusted ScriptCore DLL exports this exact versioned ABI.
         let particles = *unsafe { library.get::<VisitParticleFrameV1>(SYMBOL_V1) }
             .context("find the live particle frame visitor")?;
-        Ok(Self { particles })
+        // SAFETY: ScriptCore exports the versioned clock visitor with this ABI.
+        let clocks = *unsafe {
+            library.get::<oh_scriptcore::clock_frame::VisitClockFrameV1>(
+                b"oh_saved_visit_clock_frame_v1",
+            )
+        }
+        .context("find the live clock frame visitor")?;
+        Ok(Self { particles, clocks })
     }
 }
 
+#[cfg(test)]
 type ProduceFrame = extern "system" fn(u64) -> u64;
-type SetFrameProducer = extern "system" fn(Option<ProduceFrame>) -> i32;
+type SetFrameProducer = extern "system" fn(Option<extern "system" fn(u64, f32) -> u64>) -> i32;
 type LotDetailCallback = extern "system" fn(u64, u32) -> i32;
 type SetLotDetailCallback = extern "system" fn(Option<LotDetailCallback>) -> i32;
 
@@ -66,8 +76,9 @@ impl SavedSceneBinding {
         let library = unsafe { libloading::Library::new(library) }
             .context("open the frame producer library mapped into Mono")?;
         // SAFETY: this export is defined as SetFrameProducer by oh-scriptcore.
-        let setter = *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_frame_producer") }
-            .context("find the saved frame registration export")?;
+        let setter =
+            *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_timed_frame_producer") }
+                .context("find the saved frame registration export")?;
         // SAFETY: both exports carry the LotDetailCallback ABI defined by oh-scriptcore.
         let detail_status_setter =
             *unsafe { library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_status") }
@@ -124,7 +135,7 @@ impl Drop for SavedSceneBinding {
     }
 }
 
-extern "system" fn produce_frame(lot_id: u64) -> u64 {
+extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
     catch_unwind(AssertUnwindSafe(|| {
         let result = REQUESTS
             .lock()
@@ -133,7 +144,7 @@ extern "system" fn produce_frame(lot_id: u64) -> u64 {
                 requests
                     .as_ref()
                     .context("saved scene producer is unavailable")
-                    .and_then(|requests| request_frame(requests, lot_id))
+                    .and_then(|requests| request_frame(requests, lot_id, world_seconds.is_finite().then_some(world_seconds)))
             });
         match result {
             Ok(frame) => {
@@ -199,6 +210,7 @@ struct CompletedSavedFrame {
 
 struct FrameRequest {
     lot_id: u64,
+    world_seconds: Option<f32>,
     reply: Sender<Result<CompletedSavedFrame>>,
 }
 
@@ -282,7 +294,7 @@ impl SavedSceneWorker {
                                     &game,
                                     selection,
                                     revision,
-                                    live.map(|sources| (sources, None)),
+                                    live.map(|sources| (sources, request.world_seconds)),
                                 )
                             })();
                             if let Some(detail_request) = detail_request {
@@ -331,11 +343,19 @@ impl Drop for SavedSceneWorker {
     }
 }
 
-fn request_frame(requests: &SceneRequests, lot_id: u64) -> Result<CompletedSavedFrame> {
+fn request_frame(
+    requests: &SceneRequests,
+    lot_id: u64,
+    world_seconds: Option<f32>,
+) -> Result<CompletedSavedFrame> {
     let (reply, frame) = mpsc::channel();
     requests
         .sender
-        .send(SceneRequest::Frame(FrameRequest { lot_id, reply }))
+        .send(SceneRequest::Frame(FrameRequest {
+            lot_id,
+            world_seconds,
+            reply,
+        }))
         .context("submit a saved-lot render request")?;
     frame
         .recv()
@@ -480,6 +500,11 @@ impl SavedSceneRenderer {
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
+        let poses = match live {
+            Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
+            _ => Vec::new(),
+        };
+        lot.set_clock_poses(&poses);
         let camera = lot.start.view(self.target.size)?;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let particle_pass = match live {
@@ -608,7 +633,7 @@ mod tests {
 
             let started = std::time::Instant::now();
             loop {
-                let frame = request_frame(requests, lot_id)?;
+                let frame = request_frame(requests, lot_id, None)?;
                 let detail = requests.details.lock().unwrap().status(0, 0);
                 ensure!(
                     detail != Status::Failed,

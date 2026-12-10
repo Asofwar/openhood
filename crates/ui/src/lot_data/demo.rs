@@ -372,6 +372,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             });
         }
         lods.push(ColorLod {
+            source: resource,
             id,
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),
             mesh: prepare_mesh(&mesh)?,

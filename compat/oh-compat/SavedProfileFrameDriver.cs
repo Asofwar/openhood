@@ -45,7 +45,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to advance the saved-world game clock.");
             ManagedTaskBridge.AdvanceAtMost((long)horizon, int.MaxValue);
             ManagedTaskBridge.VerifySimClock();
-            if (!sceneReady() || Render(lotId) == 0)
+            if (!sceneReady() || Render(lotId, ManagedTaskBridge.WorldSecondsOfDay()) == 0)
                 throw new InvalidOperationException("No completed rendered frame for the active saved lot.");
         }
 
@@ -67,7 +67,7 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_clock_stop", ExactSpelling = true)]
         private static extern void StopClock();
 
-        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_produce_frame", ExactSpelling = true)]
-        private static extern ulong Render(ulong lot);
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_produce_timed_frame", ExactSpelling = true)]
+        private static extern ulong Render(ulong lot, float worldSeconds);
     }
 }

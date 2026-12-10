@@ -456,6 +456,25 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The original world completion handler World.OnWorldLoadFinished() is unavailable.");
         }
 
+        private static void TraceRestoredCalendar(Assembly gameplay)
+        {
+            try
+            {
+                var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                var current = (long)clock.GetProperty("CurrentTicks", flags).GetValue(null, null);
+                var start = (long)clock.GetProperty("StartTicks", flags).GetValue(null, null);
+                var advanced = (long)clock.GetProperty("TicksAdvanced", flags).GetValue(null, null);
+                Stage(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "saved calendar current={0} start={1} advanced={2} scheduler={3}",
+                    current, start, advanced, ManagedTaskBridge.Now()));
+            }
+            catch (Exception error)
+            {
+                Stage("saved calendar snapshot unavailable (" + error.GetType().Name + ")");
+            }
+        }
+
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
             ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
             ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges)
@@ -480,6 +499,8 @@ namespace OpenHood.Compat
                 }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
                 beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
+                if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") == "1")
+                    TraceRestoredCalendar(gameplay);
                 MethodInfo item;
                 int count;
                 object reader = GetSavedObjectReader(out item, out count);

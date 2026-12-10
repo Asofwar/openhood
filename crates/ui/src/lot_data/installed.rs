@@ -617,6 +617,7 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
+    pub native_ids: BTreeMap<u32, u64>,
     placements: usize,
     textures: BTreeSet<Tgi>,
     fabrics: BTreeSet<Tgi>,
@@ -721,6 +722,7 @@ fn read_objects(
             .and_then(|ordinal| keys.keys.get(&ordinal))
             .copied()
             .filter(|key| key.type_id == types::RSLT);
+        recipes.native_ids.insert(index, placement.prefix.id);
         let owner = attachments::Owner {
             native_id: placement.prefix.id,
             id: index,

@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod clock_frame;
 pub mod codegen;
 pub mod particle_frame;
 

@@ -8,6 +8,22 @@ public static class SavedProfileClockTests
 {
     public static int Main()
     {
+        var sample = typeof(ManagedTaskBridge).GetMethod("SecondsOfDay",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        var at = (Func<long, float>)Delegate.CreateDelegate(typeof(Func<long, float>), sample);
+        Require(at(54000L * 1000000 + 1) == 1.6f, "old calendar retains single-tick precision");
+        Require(at(54000) == 0 && at(2250) == 3600, "midnight and one hour");
+        Require(at(-1) == -1.6f, "signed native remainder");
+
+        var bind = typeof(ManagedTaskBridge).GetMethod("BindCalendar", BindingFlags.NonPublic | BindingFlags.Static);
+        var sampleCalendar = (Func<float?>)bind.Invoke(null, new object[] { typeof(SimClock) });
+        Require(sampleCalendar() == null, "early frames have no calendar singleton");
+        SimClockUtils.Activate();
+        SimClock.StartTicks = 53900;
+        SimClock.Counter = 25;
+        SimClock.TicksAdvanced = 76;
+        Require(sampleCalendar() == 1.6f, "frame samples all three managed clock components");
+
         var type = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileClock", true);
         var begin = type.GetMethod("Begin", BindingFlags.Static | BindingFlags.NonPublic);
         var observe = type.GetMethod("ObserveElapsedTicks", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -196,6 +212,12 @@ namespace Sims3.Gameplay.Utilities
     public enum TimeUnit
     {
         Hours = 2
+    }
+
+    public sealed class SimClockUtils
+    {
+        private static SimClockUtils sSingleton;
+        public static void Activate() { if (sSingleton == null) sSingleton = new SimClockUtils(); }
     }
 
     public static class SimClock

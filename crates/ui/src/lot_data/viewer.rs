@@ -1145,6 +1145,7 @@ fn prepare_open_lot(
     .transpose()?;
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
+    objects.bind_native_ids(&object_appearance.native_ids);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
@@ -1166,6 +1167,7 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let mut objects = LotObjects::new(&lot, 32.)?;
+            objects.bind_native_ids(&object_appearance.native_ids);
             objects.apply_placement_appearance(
                 &object_appearance.diffuse,
                 &object_appearance.plant_models,
@@ -1709,7 +1711,17 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+pub use super::objects::ClockPose;
+
 impl OpenLot {
+    /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
+    pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
+        self.objects.set_clock_poses(poses);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_clock_poses(poses);
+        }
+    }
+
     /// Submits instances separately for comparison with the viewer's batched draws.
     pub fn set_individual_object_draws(&mut self, enabled: bool) {
         self.individual_object_draws = enabled;
