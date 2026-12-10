@@ -67,6 +67,31 @@ fn transforms_with_saved_row_vector_affines_and_reads_boundary_portal_pair() {
 }
 
 #[test]
+fn reads_costs_across_variable_length_records() {
+    let mut bytes = fixture();
+    let first = 16 + 223 + 8;
+    let second = bytes[first..first + 102].to_vec();
+    bytes[first + 98..first + 102].copy_from_slice(&2u32.to_le_bytes());
+    bytes.splice(
+        first + 102..first + 102,
+        [0x55; 112].into_iter().chain(second),
+    );
+    bytes[16..20].copy_from_slice(&324u32.to_le_bytes());
+    bytes[first - 4..first].copy_from_slice(&2u32.to_le_bytes());
+    let next = first + 102 + 112;
+    bytes[next + 4..next + 12].copy_from_slice(&901u64.to_le_bytes());
+    put_floats(&mut bytes, next + 40, [3.5]);
+    let costs = lot_routing::parse(&bytes).unwrap().portal_costs().unwrap();
+    assert_eq!(costs.len(), 2);
+    assert_eq!((costs[1].owner, costs[1].cost), (901, 3.5));
+    bytes[next + 98..next + 102].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        lot_routing::parse(&bytes).unwrap().portal_costs(),
+        Err(lot_routing::Error::PortalSection)
+    );
+}
+
+#[test]
 fn rejects_short_sections_and_does_not_read_unverified_portal_layouts() {
     let mut bytes = fixture();
     for length in 0..bytes.len() {
@@ -93,9 +118,32 @@ proptest! {
         for input in [&raw, &sample] {
             if let Ok(lot) = lot_routing::parse(input) {
                 let _ = lot.boundary_portals();
+                let _ = lot.portal_costs();
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn restores_the_saved_door_portal_cost() {
+    let file = env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("set OPENHOOD_TEST_SAVE_WORLD");
+    let package = Package::open(PathBuf::from(file)).unwrap();
+    let mut matching = Vec::new();
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+    {
+        let bytes = package.read(entry).unwrap();
+        let lot = lot_routing::parse(&bytes).unwrap();
+        for portal in lot.portal_costs().unwrap() {
+            if portal.owner == 0x880f_00e0_9464_10b0 {
+                matching.push((lot.placement().id(), portal.cost));
+            }
+        }
+    }
+    assert_eq!(matching, [(0xae66_0050_4969_0af0, 1.0)]);
 }
 
 #[test]

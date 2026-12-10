@@ -53,6 +53,7 @@ public static class BootTraceTests
         }
         VerifySavedSelection(fixture);
         VerifySavedInitializationOrder();
+        VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
         VerifySavedSpatialTargets(fixture);
@@ -104,6 +105,52 @@ public static class BootTraceTests
             mIPOffset = offset;
             mThisObj = receiver;
         }
+    }
+
+    private sealed class StackProxy
+    {
+        internal object mSavedTaskContext;
+        internal bool mResetSavedObject;
+    }
+
+    private static class StackManager
+    {
+        internal static object[] Slots;
+        internal static readonly object Invalid = new object();
+        internal static int Calls;
+
+        private static bool LoadObjectStack(StackProxy proxy, int slot)
+        {
+            ++Calls;
+            object context = Slots[slot];
+            Slots[slot] = null;
+            if (ReferenceEquals(context, Invalid))
+            {
+                proxy.mResetSavedObject = true;
+                return false;
+            }
+            proxy.mSavedTaskContext = context;
+            return true;
+        }
+    }
+
+    private static void VerifySavedStackAttachment()
+    {
+        object context = new object();
+        StackManager.Slots = new[] { null, StackManager.Invalid, context };
+        var loader = typeof(BootTrace).GetNestedType("SavedStackLoader", BindingFlags.NonPublic);
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var instance = Activator.CreateInstance(loader, flags, null,
+            new object[] { typeof(StackManager), typeof(StackProxy), StackManager.Slots, StackManager.Invalid }, null);
+        var attach = loader.GetMethod("Attach", flags);
+        var rejected = new StackProxy();
+        var accepted = new StackProxy();
+        attach.Invoke(instance, new object[] { 0, new StackProxy() });
+        attach.Invoke(instance, new object[] { 1, rejected });
+        attach.Invoke(instance, new object[] { 2, accepted });
+        Require(StackManager.Calls == 3 && rejected.mResetSavedObject
+            && ReferenceEquals(accepted.mSavedTaskContext, context) && StackManager.Slots[2] == null,
+            "every indexed binding calls the stock stack loader, including empty slots");
     }
 
     private static void VerifySavedInitializationOrder()
@@ -202,6 +249,10 @@ public static class BootTraceTests
                 "an opaque token for an object other than System.Type is rejected");
             Require(scopeType.GetField("LookupFailure", instance).GetValue(scope) is InvalidOperationException,
                 "callback failure is retained by the saved scope");
+            scopeType.GetField("InitializingSavedObjects", instance).SetValue(scope, true);
+            result = InvokeQuery(query, typeof(QueryTarget), 2, out status, 4, 2);
+            Require(status == 0 && result.Length == 1 && ReferenceEquals(result.GetValue(0), second),
+                "staged saved objects are outside the active registry during the original initialization pass");
             Require(InvokeQuery(query, typeof(QueryTarget), -1, out status, 4) == null && status == -1,
                 "a negative confirmed count is rejected");
             Require(InvokeQuery(query, typeof(QueryTarget), 2, out status, 4) == null && status == -1,

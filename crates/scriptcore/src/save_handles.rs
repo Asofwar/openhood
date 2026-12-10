@@ -268,24 +268,27 @@ impl SavedLotFootprint {
         [cos * x - sin * z, sin * x + cos * z]
     }
 
-    fn room(self, world: &oh_dbpf::Package, id: u64, local: [f32; 2], level: i32) -> Option<i16> {
+    fn room(self, bytes: &[u8], local: [f32; 2], level: i32) -> Option<i16> {
         let [low, high] = self.level_range;
         let levels = u32::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
         let layer = u32::try_from(level.checked_sub(low)?).ok()?;
-        let key = lot::rooms::resource_key(id);
-        let mut entries = world.entries().iter().filter(|entry| entry.tgi == key);
-        let entry = entries.next()?;
-        if entries.next().is_some() {
-            return None;
-        }
-        let bytes = world.read(entry).ok()?;
-        let grid = lot::rooms::parse(&bytes).ok()?;
+        let grid = lot::rooms::parse(bytes).ok()?;
         let [width, depth] = self.dimensions;
         if grid.dimensions() != [width, depth, levels] {
             return None;
         }
         grid.room(local, layer)
     }
+}
+
+fn saved_room_bytes(world: &oh_dbpf::Package, id: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let key = lot::rooms::resource_key(id);
+    let mut entries = world.entries().iter().filter(|entry| entry.tgi == key);
+    let entry = entries.next()?;
+    if entries.next().is_some() {
+        return None;
+    }
+    world.read(entry).ok()
 }
 
 fn saved_lot_at_position(
@@ -313,9 +316,9 @@ fn saved_placed_locations(
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
 ) -> HashMap<u64, SavedPlacedLocation> {
+    let mut room_grids = HashMap::new();
     world
         .iter()
-        .filter(|object| object.group == global_group && object.spatial.sim)
         .filter_map(|object| {
             object.location?;
             // Attached objects take the lot, level, and room from the root Location.
@@ -326,19 +329,34 @@ fn saved_placed_locations(
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;
             }
-            if root.group != global_group || !root.spatial.sim {
-                return None;
-            }
             let location = root.location?;
-            // The original Location loader sets bit 1 after reading the saved flags.
-            if !matches!(location.flags, 0 | 2) || location.level == i32::MAX {
+            if location.level == i32::MAX {
                 return None;
             }
-            let local = [location.x, location.z];
             let position = root
                 .world_position()
                 .filter(|position| position[1].is_finite())?;
+            let saved_local = [location.x, location.z];
+            let ordinary = root.group != global_group;
+            let local = if ordinary {
+                if object.group != root.group || !matches!(location.flags, 0x80 | 0x82) {
+                    return None;
+                }
+                footprints.get(&root.group)?.local_position(position)
+            } else {
+                if object.group != global_group
+                    || !object.spatial.sim
+                    || !root.spatial.sim
+                    || !matches!(location.flags, 0 | 2)
+                {
+                    return None;
+                }
+                saved_local
+            };
             let (lot_id, lot) = saved_lot_at_position(footprints, position, local)?;
+            if ordinary && lot_id != root.group {
+                return None;
+            }
             let [min_level, max_level] = lot.level_range;
             if !(min_level..=max_level).contains(&location.level) {
                 return None;
@@ -348,7 +366,11 @@ fn saved_placed_locations(
                 SavedPlacedLocation {
                     lot: lot_id,
                     level: location.level,
-                    room: lot.room(package, lot_id, local, location.level),
+                    room: room_grids
+                        .entry(lot_id)
+                        .or_insert_with(|| saved_room_bytes(package, lot_id))
+                        .as_deref()
+                        .and_then(|bytes| lot.room(bytes, local, location.level)),
                 },
             ))
         })
@@ -361,7 +383,6 @@ fn stage_native_world(
     graph: &save_objects::SavedObjects<'_>,
 ) -> Result<SavedNativeReader> {
     let mut lot_ids = std::collections::BTreeSet::new();
-    let mut saved_lots = Vec::new();
     let mut lot_frames = HashMap::new();
     let mut lot_footprints = HashMap::new();
     for entry in slot
@@ -392,13 +413,22 @@ fn stage_native_world(
             Some(frame)
         });
         lot_frames.insert(id, frame);
-        // The explicit save path uses the stock normal startup mode, in which lots are editable.
-        saved_lots.push(SavedLotBinding {
+    }
+    ensure!(
+        saved.lot_added.len() == lot_ids.len()
+            && saved.lot_added.iter().all(|id| lot_ids.contains(id)),
+        "saved lot manager list and lot descriptors disagree"
+    );
+    // The explicit save path uses the stock normal startup mode, in which lots are editable.
+    let saved_lots = saved
+        .lot_added
+        .iter()
+        .map(|&id| SavedLotBinding {
             id,
             editable: 1,
             reserved: 0,
-        });
-    }
+        })
+        .collect::<Vec<_>>();
     let global_object_group = saved_lot_groups::global_group(
         graph,
         saved
@@ -530,6 +560,52 @@ mod tests {
     use super::*;
     use oh_dbpf::{Package, PackageWriter};
     use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn saved_lot_window_location() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let window = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0x3bcf_0050_4b67_5870)
+            .context("missing window")?;
+        let location = window.location.context("missing window location")?;
+        let transform = window
+            .transform
+            .as_ref()
+            .context("missing window transform")?;
+        let key = slot
+            .active_lot_key(window.group_id)
+            .context("missing window lot")?;
+        let package = slot.active_world();
+        let entry = package
+            .entries()
+            .iter()
+            .find(|e| e.tgi == key)
+            .context("missing window LDES")?;
+        let bytes = package.read(entry)?;
+        let desc = lot::parse_description(&bytes)?;
+        let footprint = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        };
+        let local = footprint.local_position(transform.position);
+        assert_eq!(window.group_id, 0xae66_0050_4969_05e0);
+        assert_eq!((location.flags, location.level), (0x82, 3));
+        assert_eq!(local.map(f32::floor), [14., 29.]);
+        let rooms = saved_room_bytes(package, window.group_id).context("missing room grid")?;
+        assert_eq!(footprint.room(&rooms, local, location.level), Some(0));
+        Ok(())
+    }
 
     #[test]
     fn saved_sim_location_resolves_loaded_flags_and_inherits_the_root_room() -> Result<()> {

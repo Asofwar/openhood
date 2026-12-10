@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Mutex,
 };
 
@@ -62,7 +62,24 @@ pub struct NativeSpatialComponents {
     pub sim: bool,
     /// The placement contains a native Steering component.
     pub steering: bool,
+    /// The placement contains a native Footprint component.
+    pub footprint: bool,
 }
+
+/// Key update requested through the native routing API.
+#[derive(Clone, Copy)]
+pub enum FootprintLockChange {
+    /// Insert a key in the specified set.
+    Add(u32, u64),
+    /// Erase a key from the specified set.
+    Remove(u32, u64),
+    /// Empty both sets while preserving the lock.
+    Clear,
+}
+
+// Native LockType indexes must-have (0) and must-not-have (1).
+#[derive(Component, Default)]
+struct FootprintLock([BTreeSet<u64>; 2]);
 
 #[derive(Component)]
 struct SteeringDebugIdentifier(Vec<u8>);
@@ -348,6 +365,63 @@ impl NativeObjects {
             .get(index)
             .copied()
             .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))
+    }
+
+    /// Returns whether a routing geometry update may be observable, including first allocation.
+    pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.footprint)
+        {
+            return false;
+        }
+        let created = self.world.get::<FootprintLock>(entity).is_none();
+        if created {
+            if !matches!(change, FootprintLockChange::Add(..)) {
+                return false;
+            }
+            self.world
+                .entity_mut(entity)
+                .insert(FootprintLock::default());
+        }
+        let mut lock = self
+            .world
+            .get_mut::<FootprintLock>(entity)
+            .expect("existing footprint lock");
+        let changed = match change {
+            FootprintLockChange::Add(kind, key) => lock
+                .0
+                .get_mut(kind as usize)
+                .is_some_and(|keys| keys.insert(key)),
+            FootprintLockChange::Remove(kind, key) => lock
+                .0
+                .get_mut(kind as usize)
+                .is_some_and(|keys| keys.remove(&key)),
+            FootprintLockChange::Clear => {
+                let changed = lock.0.iter().any(|keys| !keys.is_empty());
+                lock.0.iter_mut().for_each(BTreeSet::clear);
+                changed
+            }
+        };
+        created || changed
+    }
+
+    /// Tests membership in the same owner and lock set updated by routing mutations.
+    pub fn footprint_has_lock_key(&self, guid: u64, kind: u32, key: u64) -> bool {
+        let entity = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle));
+        entity
+            .and_then(|entity| self.world.get::<FootprintLock>(entity))
+            .and_then(|lock| lock.0.get(kind as usize))
+            .is_some_and(|keys| keys.contains(&key))
     }
 
     /// Replaces the diagnostic label of the object's native Steering component.

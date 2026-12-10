@@ -56,7 +56,7 @@ namespace OpenHood.Compat
             if (!Enabled || savedContext == null || id == 0)
                 return false;
             ulong loader = ManagedTaskBridge.CurrentTask();
-            if (loader == 0 || loader == id)
+            if ((loader == 0 && !ManagedTaskBridge.IsInitialRestore(id)) || loader == id)
                 return false;
 
             object task = BootTrace.ReadField(savedContext, "mTaskContext");
@@ -193,6 +193,12 @@ namespace OpenHood.Compat
                     Interlocked.Increment(ref simContinued);
                 return resume.SimReturn;
             }
+        }
+
+        internal static bool IsScheduled(ulong id)
+        {
+            lock (pending)
+                return pending.ContainsKey(id);
         }
 
         internal static void Discard(ulong id)

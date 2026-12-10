@@ -336,7 +336,42 @@ mod tests {
             bounds: world_bounds::parse(&mask).unwrap(),
             heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
             lots: Vec::new(),
+            portals: Default::default(),
         }
+    }
+
+    #[test]
+    fn updates_every_matching_portal_in_the_owners_lot() {
+        use oh_formats::lot_routing::PortalCost;
+        let mut world = fixture(0, false);
+        let portals = vec![
+            PortalCost {
+                owner: 7,
+                cost: 1.0,
+            },
+            PortalCost {
+                owner: 8,
+                cost: 2.0,
+            },
+            PortalCost {
+                owner: 7,
+                cost: 3.0,
+            },
+        ];
+        world.portals.insert(10, portals.clone());
+        world.portals.insert(11, portals.clone());
+        assert!(world.set_portal_cost(10, 7, 5.0));
+        assert!(world.set_portal_cost(10, 7, 5.0));
+        assert!(!world.set_portal_cost(10, 9, 5.0));
+        assert!(!world.set_portal_cost(12, 7, 5.0));
+        assert_eq!(
+            world.portals[&10]
+                .iter()
+                .map(|p| p.cost)
+                .collect::<Vec<_>>(),
+            [5.0, 2.0, 5.0]
+        );
+        assert_eq!(world.portals[&11], portals);
     }
 
     fn radial_goal() -> RouteGoal {

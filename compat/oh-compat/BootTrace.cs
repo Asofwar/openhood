@@ -63,6 +63,7 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
+            internal bool InitializingSavedObjects;
             internal int QueriesWaitingForSavedPostLoad;
             internal int QueriesWaitingForCreatedProxy;
             internal int QueriesWaitingForPlacement;
@@ -167,6 +168,9 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
         private static extern int CanPostLoad(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_begin_initialization", ExactSpelling = true)]
+        private static extern int BeginSavedInitialization(uint nativeReaderHandle);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
         private static extern ulong UpdateSavedSacs();
@@ -385,14 +389,14 @@ namespace OpenHood.Compat
                     var taskStacks = new Dictionary<int, object>();
                     ulong[] boundOrder;
                     Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
-                        bindingCount, taskStacks, out boundOrder);
+                        bindingCount, taskStacks, taskContexts, invalidContext, out boundOrder);
                     Stage("bound staged script proxies (" + proxies.Count + ")");
                     ulong[] initializationOrder = GetSavedInitializationOrder(boundOrder);
                     if (initializationOrder.Length != 0)
                         Stage("InitObjects order for host binding sequence (" + initializationOrder.Length
                             + "), first GUID " + initializationOrder[0].ToString("X16"));
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
-                    RunSavedObjectsPostLoad(proxies, taskStacks, taskContexts, invalidContext,
+                    RunSavedObjectsPostLoad(proxies, taskStacks, initializationOrder,
                         nativeReaderHandle, globalAlarm, gameplay, household);
                     return 2;
                 }
@@ -651,7 +655,7 @@ namespace OpenHood.Compat
         }
 
         private static void RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
-            Dictionary<int, object> taskStacks, Array taskContexts, object invalidContext,
+            Dictionary<int, object> taskStacks, ulong[] initializationOrder,
             uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household)
         {
             var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
@@ -666,7 +670,6 @@ namespace OpenHood.Compat
                 RegisterSavedSpatialTargets(gameplay, scope, SetSavedHumanSpatial, SetSavedLittleDogSpatial);
                 VerifySavedProxyLookup(proxies);
                 Stage("verified original pre-initialization proxy lookup");
-                AttachSavedTaskContexts(taskStacks, taskContexts, invalidContext);
                 if (CanPostLoad(nativeReaderHandle) != 1)
                     throw new InvalidOperationException("The staged native world is incomplete for post-load.");
                 Stage("finish saved script objects through LoadSaveManager.EndLoadObjects");
@@ -685,6 +688,11 @@ namespace OpenHood.Compat
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
                 Stage("completed managed post-load callbacks");
+                if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") != "1")
+                {
+                    InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle);
+                    throw new InvalidOperationException("InitObjects completed; the following PendingAdds phase is unavailable.");
+                }
                 var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
                 PublishSavedProxies(scope, new[] { marker });
                 if (SavedTaskResume.Enabled)
@@ -755,59 +763,130 @@ namespace OpenHood.Compat
             Stage("registered saved little dog spatial shapes (" + markedLittleDogs + ")");
         }
 
-        private static void AttachSavedTaskContexts(Dictionary<int, object> taskStacks, Array contexts,
-            object invalidContext)
+        private sealed class SavedStackLoader
         {
-            if (taskStacks.Count == 0)
-                return;
-            if (contexts == null)
-                throw new InvalidOperationException("Saved script bindings reference a missing task-state table.");
+            private readonly Array contexts;
+            private readonly object invalidContext;
+            private readonly MethodInfo loadStack;
+            private readonly FieldInfo savedContext, resetSavedObject;
+            private int attached, rejected, empty;
 
-            Type manager = beginLoadObjects.DeclaringType;
-            Type proxyType = manager.Assembly.GetType("ScriptCore.ScriptProxy", true);
-            const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            const BindingFlags statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-            var loadStack = manager.GetMethod("LoadObjectStack", statics, null,
-                new[] { proxyType, typeof(int) }, null);
-            var savedContext = proxyType.GetField("mSavedTaskContext", instance);
-            var resetSavedObject = proxyType.GetField("mResetSavedObject", instance);
-            if (loadStack == null || loadStack.ReturnType != typeof(bool) || savedContext == null
-                || savedContext.FieldType != contexts.GetType().GetElementType()
-                || resetSavedObject == null || resetSavedObject.FieldType != typeof(bool))
-                throw new InvalidOperationException("The original ScriptProxy task-stack attachment is unavailable.");
-
-            int attached = 0;
-            int rejected = 0;
-            int empty = 0;
-            foreach (var stack in taskStacks)
+            internal SavedStackLoader(Type manager, Type proxyType, Array contexts, object invalidContext)
             {
-                if (stack.Key >= contexts.Length)
+                if (contexts == null)
+                    throw new InvalidOperationException("Saved script bindings reference a missing task-state table.");
+                this.contexts = contexts;
+                this.invalidContext = invalidContext;
+                const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                const BindingFlags statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                loadStack = manager.GetMethod("LoadObjectStack", statics, null, new[] { proxyType, typeof(int) }, null);
+                savedContext = proxyType.GetField("mSavedTaskContext", instance);
+                resetSavedObject = proxyType.GetField("mResetSavedObject", instance);
+                if (loadStack == null || loadStack.ReturnType != typeof(bool) || savedContext == null
+                    || savedContext.FieldType != contexts.GetType().GetElementType()
+                    || resetSavedObject == null || resetSavedObject.FieldType != typeof(bool))
+                    throw new InvalidOperationException("The original ScriptProxy task-stack attachment is unavailable.");
+            }
+
+            internal void Attach(int slot, object proxy)
+            {
+                if (slot >= contexts.Length)
                     throw new InvalidOperationException("A saved script binding references an invalid task-stack slot.");
-                object expected = contexts.GetValue(stack.Key);
+                object expected = contexts.GetValue(slot);
+                if (savedContext.GetValue(proxy) != null)
+                    throw new InvalidOperationException("The proxy already owns a saved task context.");
+                bool loaded = (bool)loadStack.Invoke(null, new[] { proxy, (object)slot });
+                object actual = savedContext.GetValue(proxy);
+                if (contexts.GetValue(slot) != null)
+                    throw new InvalidOperationException("The original loader left the saved context in its slot.");
                 if (expected == null)
                 {
+                    if (actual != null || (!loaded && !(bool)resetSavedObject.GetValue(proxy)))
+                        throw new InvalidOperationException("Unexpected attachment for an empty saved task slot.");
                     ++empty;
-                    continue;
+                    return;
                 }
-                if (savedContext.GetValue(stack.Value) != null)
-                    throw new InvalidOperationException("The proxy already owns a saved task context.");
-                bool loaded = (bool)loadStack.Invoke(null, new[] { stack.Value, (object)stack.Key });
-                object actual = savedContext.GetValue(stack.Value);
-                if (contexts.GetValue(stack.Key) != null)
-                    throw new InvalidOperationException("The original loader left the saved context in its slot.");
                 if (ReferenceEquals(expected, invalidContext))
                 {
-                    if (loaded || actual != null || !(bool)resetSavedObject.GetValue(stack.Value))
+                    if (loaded || actual != null || !(bool)resetSavedObject.GetValue(proxy))
                         throw new InvalidOperationException("The original loader did not mark the rejected context for reset.");
                     ++rejected;
-                    continue;
+                    return;
                 }
                 if (!loaded || !ReferenceEquals(actual, expected))
                     throw new InvalidOperationException("The saved context did not transfer to its original proxy.");
                 ++attached;
             }
-            Stage("attached saved task contexts to staged proxies (" + attached + " attached, "
-                + rejected + " rejected and marked for reset, " + empty + " empty slots)");
+            internal void Report()
+            {
+                Stage("attached saved task contexts during binding (" + attached + " attached, "
+                    + rejected + " rejected and marked for reset, " + empty + " empty slots)");
+            }
+        }
+
+        private static MethodInfo GetObjectStackRestore()
+        {
+            var manager = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.LoadSaveManager", true);
+            var restore = manager.GetMethod("RestoreObjectStack", BindingFlags.NonPublic | BindingFlags.Static,
+                null, new Type[] { typeof(ulong) }, null);
+            if (restore == null || restore.ReturnType != typeof(bool))
+                throw new MissingMethodException(manager.FullName, "RestoreObjectStack");
+            return restore;
+        }
+
+        private static void RestoreInitialStack(MethodInfo restore, ulong id, object proxy)
+        {
+            if (ReadField(proxy, "mSavedTaskContext") == null)
+            {
+                if ((bool)restore.Invoke(null, new object[] { id }))
+                    throw new InvalidOperationException("An empty saved stack unexpectedly restored.");
+                return;
+            }
+            var type = proxy.GetType();
+            var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
+            ManagedTaskBridge.RestoreBeforeFirstPermit(id,
+                (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate),
+                () => (bool)restore.Invoke(null, new object[] { id })
+                    && ReadField(proxy, "mSavedTaskContext") == null);
+        }
+
+        private static void InitializeSavedObjects(SavedProxyScope scope, ulong[] order, uint nativeReaderHandle)
+        {
+            if (BeginSavedInitialization(nativeReaderHandle) != 1)
+                throw new InvalidOperationException("The saved native reader cannot enter initialization.");
+            Volatile.Write(ref scope.InitializingSavedObjects, true);
+            var restore = GetObjectStackRestore();
+            for (int index = 0; index < order.Length; ++index)
+            {
+                ulong id = order[index];
+                object proxy = scope.Proxies[id];
+                object target = scope.Target.GetValue(proxy, null);
+                string context = "InitObjects " + (index + 1) + "/" + order.Length + " GUID "
+                    + id.ToString("X16") + " " + (target == null ? "<null>" : target.GetType().FullName);
+                try
+                {
+                    ManagedTaskBridge.RunInitialization(id, () =>
+                    {
+                        if (ManagedTaskBridge.CurrentTask() != id)
+                            throw new InvalidOperationException("The PostLoad task identity differs from its object.");
+                        new ScriptErrorObserver(proxy).PostLoad();
+                    });
+                    CheckSavedLookupFailure(scope);
+                    ResourceBridge.CheckFailures();
+                    if (CanPostLoad(nativeReaderHandle) != 1)
+                        throw new InvalidOperationException("PostLoad requested an unsupported native operation.");
+                    RestoreInitialStack(restore, id, proxy);
+                    if (CanPostLoad(nativeReaderHandle) != 1)
+                        throw new InvalidOperationException("RestoreObjectStack requested an unsupported native operation.");
+                }
+                catch (Exception error)
+                {
+                    Stage(context + " stopped: " + error.GetBaseException().Message);
+                    throw new InvalidOperationException(context, error);
+                }
+            }
+            Volatile.Write(ref scope.InitializingSavedObjects, false);
+            Stage("completed original InitObjects callbacks (" + order.Length + ")");
         }
 
         private static void ProbeSavedTaskContinuations(SavedProxyScope scope,
@@ -817,7 +896,6 @@ namespace OpenHood.Compat
             int pets = 0;
             int sims = 0;
             var promoted = new Dictionary<ulong, object>();
-            var actions = new Dictionary<ulong, Action>();
             foreach (object proxy in taskStacks.Values)
             {
                 object saved = ReadField(proxy, "mSavedTaskContext");
@@ -848,6 +926,7 @@ namespace OpenHood.Compat
             if (pets == 0 || (SavedTaskResume.SimEnabled && sims == 0))
                 throw new InvalidOperationException("No verified saved "
                     + (pets == 0 ? "MinorPet" : "Sim") + " stacks were available.");
+            var restore = GetObjectStackRestore();
             foreach (var entry in promoted)
             {
                 object proxy = entry.Value;
@@ -858,12 +937,10 @@ namespace OpenHood.Compat
                 if (kind < 2 || kind > 4)
                     throw new InvalidOperationException("The saved proxy is not a runnable task: " + execution + ".");
 
-                var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
-                actions.Add(entry.Key, (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
+                RestoreInitialStack(restore, entry.Key, proxy);
             }
+            Stage("restored scoped object stacks before first dispatch (" + promoted.Count + ")");
             PublishSavedProxies(scope, promoted);
-            foreach (var action in actions)
-                ManagedTaskBridge.Start(action.Key, action.Value);
             Stage("queued verified saved MinorPet proxies (" + pets + ")");
             if (sims > 0)
                 Stage("queued verified saved Sim proxies (" + sims + ")");
@@ -1135,6 +1212,8 @@ namespace OpenHood.Compat
                         continue;
                     if (!registered)
                     {
+                        if (staged && Volatile.Read(ref scope.InitializingSavedObjects))
+                            continue;
                         if (staged)
                             firstSavedGuid = firstSavedGuid ?? guid;
                         else
@@ -1325,7 +1404,8 @@ namespace OpenHood.Compat
         }
 
         private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
-            IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks, out ulong[] boundOrder)
+            IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks,
+            Array contexts, object invalidContext, out ulong[] boundOrder)
         {
             const int bindingSize = sizeof(ulong) + sizeof(uint) + sizeof(int);
             if (bindingCount < 0 || bindingCount > count || bindingCount > int.MaxValue / bindingSize
@@ -1347,6 +1427,7 @@ namespace OpenHood.Compat
                 throw new MissingMethodException(manager.FullName, "BindLoadedObject(ScriptProxy, uint)");
 
             var proxies = new Dictionary<ulong, object>(bindingCount);
+            SavedStackLoader stacks = null;
             boundOrder = new ulong[bindingCount];
             for (int index = 0; index < bindingCount; ++index)
             {
@@ -1370,13 +1451,21 @@ namespace OpenHood.Compat
                     proxies.Add(guid, proxy);
                     boundOrder[index] = guid;
                     if (taskStack >= 0)
+                    {
+                        if (stacks == null)
+                            stacks = new SavedStackLoader(manager, proxyType, contexts, invalidContext);
+                        stacks.Attach(taskStack, proxy);
                         taskStacks.Add(taskStack, proxy);
+                    }
                 }
-                catch (TargetInvocationException)
+                catch (TargetInvocationException error)
                 {
-                    throw new InvalidOperationException("Stock script binding threw after " + index + " bindings.");
+                    throw new InvalidOperationException("Stock script binding threw for " + guid.ToString("X16")
+                        + " after " + index + " bindings.", error.InnerException ?? error);
                 }
             }
+            if (stacks != null)
+                stacks.Report();
             return proxies;
         }
 

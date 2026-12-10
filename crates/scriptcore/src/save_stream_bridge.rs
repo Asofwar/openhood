@@ -81,6 +81,12 @@ pub extern "system" fn oh_save_can_post_load(handle: u32) -> i32 {
     i32::from(saved_native_reader::can_post_load(handle))
 }
 
+/// Starts checking every unimplemented import during the original InitObjects pass.
+#[no_mangle]
+pub extern "system" fn oh_save_begin_initialization(handle: u32) -> i32 {
+    i32::from(saved_native_reader::begin_initialization(handle))
+}
+
 /// Advances the SACS phase of the next simulated step in the scoped save probe.
 #[no_mangle]
 pub extern "system" fn oh_save_update_sacs() -> u64 {

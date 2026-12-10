@@ -1,6 +1,9 @@
 //! Routing resources inherited by an active saved world from its installed world.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -15,9 +18,22 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) bounds: world_bounds::WorldBounds,
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
+    portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
 }
 
 impl SavedWorldRouting {
+    pub(super) fn set_portal_cost(&mut self, lot: u64, owner: u64, cost: f32) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let mut changed = false;
+        for portal in portals.iter_mut().filter(|portal| portal.owner == owner) {
+            portal.cost = cost;
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn plan_walk(
         &self,
         start: [f32; 3],
@@ -46,21 +62,28 @@ impl SavedWorldRouting {
             .map(|entry| entry.tgi.instance)
             .collect();
         let mut lots = Vec::with_capacity(lot_ids.len());
+        let mut portals = HashMap::with_capacity(lot_ids.len());
         for entry in saved
             .entries()
             .iter()
             .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
         {
             let bytes = saved.read(entry)?;
-            let lot = lot_routing::parse(&bytes)
-                .with_context(|| format!("read saved lot routing {}", entry.tgi))?
-                .placement();
+            let routing = lot_routing::parse(&bytes)
+                .with_context(|| format!("read saved lot routing {}", entry.tgi))?;
+            let lot = routing.placement();
             ensure!(
                 lot.id() == entry.tgi.instance && lot_ids.remove(&lot.id()),
                 "unexpected or duplicate routing lot {}",
                 entry.tgi
             );
             lots.push(lot);
+            portals.insert(
+                lot.id(),
+                routing
+                    .portal_costs()
+                    .with_context(|| format!("read saved portals {}", entry.tgi))?,
+            );
         }
         ensure!(
             lot_ids.is_empty(),
@@ -71,6 +94,7 @@ impl SavedWorldRouting {
             bounds,
             heightmap,
             lots,
+            portals,
         })
     }
 }

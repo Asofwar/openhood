@@ -6,6 +6,7 @@ use crate::saved_world_routing::SavedWorldRouting;
 use std::{collections::BTreeSet, ffi::c_void, sync::OnceLock};
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicU32, Ordering},
     sync::{Mutex, PoisonError},
 };
 
@@ -64,6 +65,21 @@ pub(super) fn register_query_count_lookup(callback: Option<QueryCountLookup>) ->
 #[cfg(native_stubs)]
 pub(super) fn register_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {
     i32::from(callback.is_some_and(|callback| PROXY_LOOKUP.set(callback).is_ok()))
+}
+
+static INITIALIZING_READER: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn begin_initialization(handle: u32) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    let ready = readers.active.as_ref().is_some_and(|reader| {
+        reader.handle == handle && reader.unresolved.is_empty() && reader.unimplemented.is_empty()
+    });
+    if ready {
+        INITIALIZING_READER.store(handle, Ordering::Release);
+    }
+    ready
 }
 
 pub(super) fn can_post_load(handle: u32) -> bool {
@@ -273,7 +289,7 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")
     }
 
-    #[cfg(native_stubs)]
+    #[cfg(any(native_stubs, test))]
     pub(super) fn unsupported_calls(&self) -> Result<BTreeMap<&'static str, usize>> {
         READERS
             .lock()
@@ -305,6 +321,7 @@ impl Drop for SavedNativeReader {
             .as_ref()
             .is_some_and(|reader| reader.handle == self.handle)
         {
+            INITIALIZING_READER.store(0, Ordering::Release);
             let removed = readers.active.take();
             drop(readers);
             drop(removed);
@@ -330,6 +347,23 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
         if let Some(reader) = readers.active.as_mut() {
             let count = reader.unimplemented.entry(entry_point).or_default();
             *count = count.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(any(native_stubs, test))]
+pub(crate) fn record_initialization_stub(entry_point: &'static str) {
+    let handle = INITIALIZING_READER.load(Ordering::Acquire);
+    if handle != 0 {
+        if let Ok(mut readers) = READERS.lock() {
+            if let Some(reader) = readers
+                .active
+                .as_mut()
+                .filter(|reader| reader.handle == handle)
+            {
+                let count = reader.unimplemented.entry(entry_point).or_default();
+                *count = count.saturating_add(1);
+            }
         }
     }
 }
@@ -846,6 +880,109 @@ pub(crate) fn object_is_valid(guid: u64) -> i8 {
     i8::from(with_object(guid, |_| ()).is_some())
 }
 
+/// Returns the immediate Transform parent's GUID, including before a script proxy is published.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn parent_id(guid: u64) -> u64 {
+    with_object(guid, |object| {
+        object.transform?.parent.map(|parent| parent.guid)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return 0;
+    };
+    let lot = object.group;
+    if let Some(routing) = reader.routing.as_mut() {
+        return i8::from(routing.set_portal_cost(lot, guid, cost));
+    }
+    *reader
+        .unimplemented
+        .entry("RouteManager_SetPortalCost")
+        .or_default() += 1;
+    0
+}
+
+#[cfg(any(native_stubs, test))]
+pub(crate) fn change_footprint_lock(
+    guid: u64,
+    change: oh_world::native_objects::FootprintLockChange,
+) {
+    use oh_world::native_objects::FootprintLockChange::*;
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.world.change_footprint_lock(guid, change) || reader.dynamic.contains_key(&guid) {
+        // Route geometry registration and its consumers still need this mutation.
+        let entry = match change {
+            Add(..) => "RouteManager_FootprintAddLockKey",
+            Remove(..) => "RouteManager_FootprintRemoveLockKey",
+            Clear => "RouteManager_FootprintClearLockKeys",
+        };
+        let count = reader.unimplemented.entry(entry).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
+#[cfg(any(native_stubs, test))]
+pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if kind < 2 && reader.dynamic.contains_key(&guid) {
+        let count = reader
+            .unimplemented
+            .entry("RouteManager_FootprintHasLockKey")
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+    i8::from(reader.world.footprint_has_lock_key(guid, kind, key))
+}
+
+/// The original idle query returns zero before reading its ignore list when
+/// the owner or its Steering component is absent.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn idle_at_current_location(guid: u64) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.steering)
+    {
+        let count = reader
+            .unimplemented
+            .entry("RouteManager_IsOkToIdleAtCurrentLocation")
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+    0
+}
+
 /// Reports a missing native object before looking for its animation controller.
 pub(crate) fn stop_all_animation(guid: u64) -> i32 {
     if object_is_valid(guid) == 0 {
@@ -1240,14 +1377,18 @@ mod tests {
             z: 1.5,
             level: -2,
         };
-        let fixture = |sacs, location| {
-            NativeObjects::from_saved([NativeObjectState {
+        let fixture = |sacs, steering, location| {
+            let root = NativeObjectState {
                 guid,
                 group: 99,
                 group_origin: [0.; 3],
                 group_heading: 0.,
                 destination_frame: None,
-                spatial: NativeSpatialComponents::default(),
+                spatial: NativeSpatialComponents {
+                    steering,
+                    footprint: true,
+                    ..Default::default()
+                },
                 sacs,
                 catalog: Some(Tgi {
                     type_id: 0x1122_3344,
@@ -1259,14 +1400,29 @@ mod tests {
                 managed_record: Some(11),
                 location: Some(location),
                 transform: None,
-            }])
+            };
+            let child = NativeObjectState {
+                guid: guid + 2,
+                managed_record: None,
+                transform: Some(oh_world::native_objects::NativeTransform {
+                    position: [0.; 3],
+                    rotation: [0., 0., 0., 1.],
+                    parent: Some(oh_world::native_objects::NativeParent {
+                        guid,
+                        slot_hash: 9,
+                        flags: [1, 0],
+                    }),
+                }),
+                ..root.clone()
+            };
+            NativeObjects::from_saved([root, child])
         };
         let binding = SavedScriptBinding {
             guid,
             managed_record: 11,
             task_stack_index: 12,
         };
-        let world = fixture(false, unplaced)?;
+        let world = fixture(false, false, unplaced)?;
         let reader = SavedNativeReader::mount(
             world,
             [binding],
@@ -1298,7 +1454,13 @@ mod tests {
             (-8_i32) as u32
         );
         assert_eq!(object_is_valid(guid), 1);
+        assert_eq!(parent_id(guid), 0);
+        assert_eq!(parent_id(guid + 1), 0);
+        assert_eq!(parent_id(guid + 2), guid);
         assert_eq!(stop_all_animation(0), -9);
+        assert_eq!(idle_at_current_location(0), 0);
+        assert_eq!(idle_at_current_location(guid + 1), 0);
+        assert_eq!(idle_at_current_location(guid), 0);
         assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(0), None);
         assert!(can_post_load(handle));
@@ -1308,7 +1470,7 @@ mod tests {
         );
         assert_eq!(reader.bindings(), [binding]);
         assert!(reader.lots().is_empty());
-        assert_eq!(reader.object_count(), 1);
+        assert_eq!(reader.object_count(), 2);
         assert_eq!(handle >> 24, 0x41);
         assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
         assert_eq!(load_object(handle, 0), INVALID_NATIVE_OBJECT);
@@ -1321,6 +1483,43 @@ mod tests {
         assert_eq!(unresolved.missing, 2);
         assert_eq!(unresolved.unrestored, [(0x1122, 2), (0x3344, 1)].into());
         assert!(!can_post_load(handle));
+        use oh_world::native_objects::FootprintLockChange::{Add, Clear, Remove};
+        let high_key = 0x880f_00e0_9464_10b0;
+        change_footprint_lock(guid + 1, Add(0, high_key));
+        change_footprint_lock(guid, Remove(0, high_key));
+        change_footprint_lock(guid, Clear);
+        assert!(!reader
+            .unsupported_calls()?
+            .contains_key("RouteManager_FootprintAddLockKey"));
+        change_footprint_lock(guid, Add(7, high_key)); // allocates the lock
+        assert_eq!(footprint_has_lock_key(guid, 7, high_key), 0);
+        change_footprint_lock(guid, Add(0, high_key));
+        change_footprint_lock(guid, Add(0, high_key)); // duplicate
+        change_footprint_lock(guid, Add(1, 0));
+        assert_eq!(footprint_has_lock_key(guid, 0, high_key), 1);
+        assert_eq!(footprint_has_lock_key(guid + 2, 0, high_key), 0);
+        assert_eq!(footprint_has_lock_key(guid, 1, high_key), 0);
+        assert_eq!(
+            reader
+                .unsupported_calls()?
+                .get("RouteManager_FootprintAddLockKey"),
+            Some(&3)
+        );
+        change_footprint_lock(guid, Remove(1, high_key));
+        change_footprint_lock(guid, Remove(0, high_key));
+        assert_eq!(footprint_has_lock_key(guid, 0, high_key), 0);
+        assert_eq!(footprint_has_lock_key(guid, 1, 0), 1);
+        change_footprint_lock(guid, Add(0, high_key));
+        change_footprint_lock(guid, Clear);
+        assert_eq!(footprint_has_lock_key(guid, 1, 0), 0);
+        assert_eq!(footprint_has_lock_key(guid, 0, high_key), 0);
+        change_footprint_lock(guid, Clear);
+        assert_eq!(
+            reader
+                .unsupported_calls()?
+                .get("RouteManager_FootprintClearLockKeys"),
+            Some(&1)
+        );
         drop(reader);
         assert_eq!(global_object_manager_id(), 0);
         assert_eq!(object_is_valid(guid), 0);
@@ -1380,7 +1579,7 @@ mod tests {
             Arc::clone(&graph),
         )?;
         let replacement = SavedNativeReader::mount(
-            fixture(true, placed)?,
+            fixture(true, false, placed)?,
             [binding],
             vec![
                 Some(SavedPayload::Route(route)),
@@ -1425,6 +1624,7 @@ mod tests {
         );
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
         let first = stage_object(jazz, None)?;
+        assert_eq!(parent_id(first.guid), 0);
         assert_eq!(first.guid & 15, 0);
         assert!(can_get_proxy(first.guid, true));
         assert!(!can_get_proxy(first.guid, false));
@@ -1523,7 +1723,7 @@ mod tests {
             acquire_driver_with(guid, uncached, -2, |_| {
                 drop(replacement);
                 next = Some(SavedNativeReader::mount(
-                    fixture(true, placed)?,
+                    fixture(true, true, placed)?,
                     [binding],
                     vec![],
                     60,
@@ -1536,9 +1736,19 @@ mod tests {
             }),
             (-9_i32) as u32
         );
-        assert!(can_post_load(
-            next.context("replacement world was not mounted")?.handle()
-        ));
+        let next = next.context("replacement world was not mounted")?;
+        record_initialization_stub("unimplemented test import");
+        assert!(can_post_load(next.handle()));
+        assert!(!begin_initialization(replacement_handle));
+        assert!(begin_initialization(next.handle()));
+        record_initialization_stub("unimplemented test import");
+        assert_eq!(
+            next.unsupported_calls()?.get("unimplemented test import"),
+            Some(&1)
+        );
+        assert_eq!(idle_at_current_location(guid), 0);
+        assert!(!can_post_load(next.handle()));
+        drop(next);
         assert!(with_route(other_route, |_| ()).is_none());
         assert!(with_driver(driver, |_| ()).is_none());
         assert!(with_driver(other, |_| ()).is_none());

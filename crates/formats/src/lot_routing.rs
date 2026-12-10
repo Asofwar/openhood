@@ -19,6 +19,15 @@ pub struct BoundaryPortal {
     pub world_xz: [f32; 2],
 }
 
+/// A routing portal and its traversal cost in a saved lot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortalCost {
+    /// GUID matched by RouteManager when updating an object's portals.
+    pub owner: u64,
+    /// Traversal cost restored from the portal record.
+    pub cost: f32,
+}
+
 /// Placement of a lot in the world and its padded horizontal bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct LotPlacement {
@@ -65,6 +74,36 @@ pub struct LotRouting<'a> {
 }
 
 impl LotRouting<'_> {
+    /// Reads portal owners and costs, skipping each record's location variations.
+    pub fn portal_costs(&self) -> Result<Vec<PortalCost>, Error> {
+        let (header, mut remaining) = self
+            .portal_section
+            .split_at_checked(PORTAL_HEADER_SIZE)
+            .ok_or(Error::PortalSection)?;
+        let count = word(header, 4).ok_or(Error::PortalSection)?;
+        if word(header, 0) != Some(10) || count > remaining.len() / BOUNDARY_PORTAL_SIZE {
+            return Err(Error::PortalSection);
+        }
+        let mut portals = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (record, tail) = remaining
+                .split_at_checked(BOUNDARY_PORTAL_SIZE)
+                .ok_or(Error::PortalSection)?;
+            let variants_size = word(record, 98)
+                .and_then(|count| count.checked_mul(56))
+                .ok_or(Error::PortalSection)?;
+            remaining = tail.get(variants_size..).ok_or(Error::PortalSection)?;
+            portals.push(PortalCost {
+                owner: u64::from_le_bytes(field(record, 4).ok_or(Error::PortalSection)?),
+                cost: f32::from_le_bytes(field(record, 40).ok_or(Error::PortalSection)?),
+            });
+        }
+        if !remaining.is_empty() {
+            return Err(Error::PortalSection);
+        }
+        Ok(portals)
+    }
+
     /// Returns the lot's placement independently of the resource bytes.
     pub fn placement(&self) -> LotPlacement {
         self.placement

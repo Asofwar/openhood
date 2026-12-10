@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{error::Error, fmt};
 
-use crate::scheduler::{ScheduleError, Scheduler, TaskId};
+use crate::scheduler::{FirstPermit, ScheduleError, Scheduler, TaskId};
 
 /// Failure to transition a scheduled worker.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,11 +108,16 @@ impl TaskRuntime {
 
     /// Queues a task and issues its unique worker token.
     pub fn register(&self, id: TaskId) -> Result<TaskWorker> {
+        self.register_worker(id, FirstPermit::Queued)
+    }
+
+    /// Reserves a worker for the specified phase without dispatching another task.
+    pub fn register_worker(&self, id: TaskId, permit: FirstPermit) -> Result<TaskWorker> {
         let mut state = self.shared.lock()?;
         if state.registrations.contains_key(&id) {
             return Err(ScheduleError::DuplicateTask(id).into());
         }
-        state.scheduler.enqueue(id)?;
+        state.scheduler.register(id, permit)?;
         state.registrations.insert(id, Registration::Active);
         Ok(TaskWorker {
             shared: self.shared.clone(),

@@ -22,6 +22,12 @@ namespace OpenHood.Compat
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
+        [ThreadStatic] private static ulong restoringBeforeFirstPermit;
+
+        internal static bool IsInitialRestore(ulong id)
+        {
+            return id != 0 && restoringBeforeFirstPermit == id;
+        }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int LegacyRegistration(IntPtr proxy, ulong id);
@@ -124,14 +130,73 @@ namespace OpenHood.Compat
                 {
                     if (assignId != null)
                         assignId(id);
-                    var worker = new Thread(() => Run(id, action)) { IsBackground = true };
-                    worker.Start();
+                    StartWorker(id, action);
                     return id;
                 }
                 catch
                 {
                     Native.Abandon(id);
                     throw;
+                }
+            }
+        }
+
+        private static void StartWorker(ulong id, Action action)
+        {
+            var worker = new Thread(() => Run(id, action)) { IsBackground = true };
+            worker.Start();
+        }
+
+        internal static void RunInitialization(ulong id, Action callback)
+        {
+            var worker = new System.Threading.Tasks.Task(() => Run(id, callback));
+            lock (dispatchSync)
+            {
+                RequireSuccess(Native.RegisterInitialization(id), "grant initialization permit");
+                try
+                {
+                    worker.Start(System.Threading.Tasks.TaskScheduler.Default);
+                }
+                catch
+                {
+                    Native.Abandon(id);
+                    throw;
+                }
+            }
+            int timeout = StartupTimeoutMillis();
+            if (Native.WaitUntilIdle((uint)timeout) != 1)
+                throw new TimeoutException("The PostLoad worker did not release its permit.");
+            int suspended = Native.Cancel(id);
+            if (!worker.Wait(timeout))
+                throw new TimeoutException("The PostLoad worker did not finish after its permit ended.");
+            CheckFailures();
+            if (suspended != 0)
+                throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
+        }
+
+        internal static void RestoreBeforeFirstPermit(ulong id, Action action, Func<bool> restore)
+        {
+            lock (dispatchSync)
+            {
+                if (id == 0 || restoringBeforeFirstPermit != 0)
+                    throw new InvalidOperationException("Invalid initial task restore.");
+                RequireSuccess(Native.RegisterWaiting(id), "reserve saved worker");
+                restoringBeforeFirstPermit = id;
+                try
+                {
+                    if (!restore() || !SavedTaskResume.IsScheduled(id))
+                        throw new InvalidOperationException("The initial saved task restore was rejected: " + id + ".");
+                    StartWorker(id, action);
+                }
+                catch
+                {
+                    SavedTaskResume.Discard(id);
+                    Native.Abandon(id);
+                    throw;
+                }
+                finally
+                {
+                    restoringBeforeFirstPermit = 0;
                 }
             }
         }
@@ -413,6 +478,15 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_register_waiting", ExactSpelling = true)]
+            internal static extern int RegisterWaiting(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_register_initialization", ExactSpelling = true)]
+            internal static extern int RegisterInitialization(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_cancel", ExactSpelling = true)]
+            internal static extern int Cancel(ulong id);
 
             [DllImport(Module, EntryPoint = "oh_task_enter", ExactSpelling = true)]
             internal static extern int Enter(ulong id);

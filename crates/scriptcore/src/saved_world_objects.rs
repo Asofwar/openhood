@@ -9,6 +9,8 @@ use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
 use oh_formats::save_objects::{SavedClass, SavedObjects};
 use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
+mod manager_order;
+
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
 const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
@@ -16,12 +18,14 @@ const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const PHYSICS: u32 = 0x1a8f_eb14;
 const STEERING: u32 = 0x61bd_317c;
+const FOOTPRINT: u32 = 0xc807_312a;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
 const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 
 /// Saved data from which the host can construct its runtime object registry.
 #[derive(Debug)]
 pub(crate) struct SavedWorldObjects {
+    pub(crate) lot_added: Vec<u64>,
     pub(crate) groups: Vec<SavedWorldGroup>,
     pub(crate) objects: Vec<SavedWorldObject>,
 }
@@ -94,7 +98,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
 
     let classes: Vec<_> = graph.classes().collect();
     let mut groups = Vec::new();
-    let mut group_ids = HashSet::new();
+    let mut group_records = HashMap::new();
     let mut objects = Vec::new();
     let mut guids = HashSet::new();
     let mut task_stack_slots = HashSet::new();
@@ -108,7 +112,16 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         }
         let (group_id, data_record) = group_identity(graph, &classes, body)
             .with_context(|| format!("invalid saved group record {index}"))?;
-        ensure!(group_ids.insert(group_id), "duplicate saved object group");
+        ensure!(
+            group_records.insert(group_id, data_record).is_none(),
+            "duplicate saved object group"
+        );
+    }
+    let manager_order = manager_order::read(package)?;
+    for group_id in manager_order.placements {
+        let data_record = group_records
+            .remove(&group_id)
+            .context("native manager has no saved object group")?;
         let key = Tgi {
             type_id: OBJN,
             group: 0,
@@ -153,11 +166,11 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
                         objects.push(object);
                         Ok(())
                     })()
-                    .with_context(|| format!("join saved group record {index}, placement {row}"));
+                    .with_context(|| format!("join saved group {group_id:016X}, placement {row}"));
                 }
                 row += 1;
             })
-            .with_context(|| format!("parse placements for saved group record {index}"))?;
+            .with_context(|| format!("parse placements for saved group {group_id:016X}"))?;
         join?;
     }
 
@@ -166,10 +179,11 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         "save has no supported native object groups"
     );
     ensure!(
-        resources
-            .keys()
-            .filter(|key| key.type_id == OBJN)
-            .all(|key| group_ids.contains(&key.instance)),
+        group_records.is_empty(),
+        "saved object group is absent from native manager lists"
+    );
+    ensure!(
+        resources.keys().filter(|key| key.type_id == OBJN).count() == groups.len(),
         "saved placements have no managed group"
     );
     ensure!(
@@ -184,7 +198,11 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         }),
         "saved placements have a dangling parent object"
     );
-    Ok(SavedWorldObjects { groups, objects })
+    Ok(SavedWorldObjects {
+        groups,
+        objects,
+        lot_added: manager_order.lot_added,
+    })
 }
 
 fn group_identity(
@@ -273,6 +291,7 @@ fn join_placement(
             physics: prefix.components.contains(&PHYSICS),
             sim: prefix.components.contains(&SIM),
             steering: prefix.components.contains(&STEERING),
+            footprint: prefix.components.contains(&FOOTPRINT),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         script,
@@ -399,6 +418,10 @@ mod tests {
         components: &[(u32, u16, &[u8])],
     ) -> Result<Package> {
         let mut writer = PackageWriter::new();
+        let mut list = [2u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        list.extend(GROUP.to_le_bytes());
+        list.extend(1u32.to_le_bytes());
+        writer.add(manager_order::ROOT_LIST, &list, false)?;
         writer.add(
             Tgi {
                 type_id: OBJN,
@@ -434,6 +457,7 @@ mod tests {
         let graph = save_objects::parse(&graph_bytes)?;
         let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[])?, &graph)?;
         assert_eq!(result.groups.len(), 1);
+        assert_eq!(result.lot_added, [GROUP]);
         assert_eq!(result.groups[0].key.instance, GROUP);
         assert_eq!(result.groups[0].data_record, 1);
         assert_eq!(result.groups[0].origin, ORIGIN);
@@ -481,6 +505,7 @@ mod tests {
         let physics = (0x1a8f_eb14, 1, &[0][..]);
         let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
         let steering = (0x61bd_317c, 6, &[0; 25][..]);
+        let footprint = (0xc807_312a, 3, &[0; 18][..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
@@ -488,13 +513,14 @@ mod tests {
             (&[sacs][..], (false, false, true, false)),
             (&[steering][..], (false, false, false, true)),
             (
-                &[sim, physics, sacs, steering][..],
+                &[sim, physics, sacs, steering, footprint][..],
                 (true, true, true, true),
             ),
         ] {
             let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
             let objects = parse(&package, &graph)?.objects;
             let object = &objects[0];
+            assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 (
                     object.spatial.sim,

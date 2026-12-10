@@ -7,6 +7,7 @@ use crate::{
     types,
 };
 
+pub mod managers;
 mod placements;
 pub mod rooms;
 mod slots;

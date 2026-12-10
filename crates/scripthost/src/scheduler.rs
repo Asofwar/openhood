@@ -54,6 +54,17 @@ enum Pending {
     Deferred(u64),
 }
 
+/// How a task enters the native simulation phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FirstPermit {
+    /// Ordinary simulation work waits in the ready queue.
+    Queued,
+    /// A saved worker waits for its restored deadline.
+    Waiting,
+    /// The loader grants one PostLoad call at the current tick.
+    Initialization,
+}
+
 /// Orders tasks by their simulation deadline and then by enqueue order.
 ///
 /// The caller dispatches one task at a time and reports its next transition.
@@ -93,14 +104,33 @@ impl Scheduler {
 
     /// Queues a new task at the current tick.
     pub fn enqueue(&mut self, id: TaskId) -> Result<(), ScheduleError> {
+        self.register(id, FirstPermit::Queued)
+    }
+
+    /// Registers the first permit in its designated execution phase.
+    pub(crate) fn register(
+        &mut self,
+        id: TaskId,
+        permit: FirstPermit,
+    ) -> Result<(), ScheduleError> {
         if id == 0 {
             return Err(ScheduleError::ZeroId);
         }
         if self.running == Some(id) || self.pending.contains_key(&id) {
             return Err(ScheduleError::DuplicateTask(id));
         }
-        let key = self.next_key(self.now, id)?;
-        self.insert_pending(id, Pending::Ready(key));
+        let initial = match permit {
+            FirstPermit::Initialization => {
+                if let Some(running) = self.running {
+                    return Err(ScheduleError::TaskRunning(running));
+                }
+                self.running = Some(id);
+                return Ok(());
+            }
+            FirstPermit::Waiting => Pending::Waiting,
+            FirstPermit::Queued => Pending::Ready(self.next_key(self.now, id)?),
+        };
+        self.insert_pending(id, initial);
         Ok(())
     }
 
@@ -297,6 +327,26 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::{ScheduleError, Scheduler, TaskId};
+
+    #[test]
+    fn initialization_grants_only_its_own_task_without_advancing_time() {
+        use super::FirstPermit;
+        let mut scheduler = Scheduler::new(31);
+        scheduler.enqueue(4).unwrap();
+        scheduler.register(7, FirstPermit::Initialization).unwrap();
+        assert_eq!(scheduler.running(), Some(7));
+        assert_eq!(scheduler.now(), 31);
+        assert_eq!(
+            scheduler.register(8, FirstPermit::Initialization),
+            Err(ScheduleError::TaskRunning(7))
+        );
+        scheduler.sleep(7, 0).unwrap();
+        assert_eq!(scheduler.cancel(7), Ok(true));
+        scheduler.register(7, FirstPermit::Initialization).unwrap();
+        scheduler.finish(7).unwrap();
+        assert_eq!(scheduler.cancel(7), Ok(false));
+        assert_eq!(scheduler.dispatch(31), Ok(Some(4)));
+    }
 
     #[test]
     fn processes_deadlines_in_order_and_yields_zero_delay_at_the_tail() {

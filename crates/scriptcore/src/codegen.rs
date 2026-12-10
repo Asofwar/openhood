@@ -236,6 +236,14 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ProductGenericImpl") => (
+                Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer],
+                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg3, _arg4, _arg5) }",
+            ),
             ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::resources::guid_by_name_hash(_arg0)",
@@ -332,9 +340,37 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
             ),
+            ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetDebugIdentifier") => (
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintAddLockKey") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Add(_arg1, _arg2))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintRemoveLockKey") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Remove(_arg1, _arg2))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintClearLockKeys") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Clear)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintHasLockKey") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::footprint_has_lock_key(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation") => (
+                Scalar("u32"), &[Scalar("u64"), Pointer, Scalar("f32"), Scalar("u32")],
+                "crate::saved_native_reader::idle_at_current_location(_arg0)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies") => (
                 AbiKind::Aggregate(16), &[Scalar("u32")],
@@ -821,6 +857,13 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 import.row.entry_point
             )
             .unwrap();
+        } else {
+            writeln!(
+                output,
+                "    crate::saved_native_reader::record_initialization_stub({:?});",
+                import.row.entry_point
+            )
+            .unwrap();
         }
         let default = import.result.default_result();
         if !default.is_empty() {
@@ -885,6 +928,45 @@ mod tests {
             .rust_source
             .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn binds_the_parent_slot_lookup_as_a_guid_return() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Slots_GetParentIdImpl",
+            "u64",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([{"name": "child", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::parent_id(_arg0)"));
+    }
+
+    #[test]
+    fn binds_idle_location_query_to_its_unsigned_result_and_guid_array() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_IsOkToIdleAtCurrentLocation",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "guid", "kind": "u64"},
+            {"name": "ignore", "kind": "ptr"},
+            {"name": "radius", "kind": "f32"},
+            {"name": "flags", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::idle_at_current_location(_arg0)"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Process-local native entry points for the managed worker bridge.
 
-use oh_scripthost::scheduler::ScheduleError;
+use oh_scripthost::scheduler::{FirstPermit, ScheduleError};
 use oh_scripthost::task_runtime::{RunningTask, TaskRuntime, TaskRuntimeError, TaskWorker};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ impl NativeTasks {
         }
     }
 
-    fn register(&self, id: u64) -> Result<(), TaskRuntimeError> {
+    fn register(&self, id: u64, permit: FirstPermit) -> Result<(), TaskRuntimeError> {
         let mut pending = self
             .pending
             .lock()
@@ -53,7 +53,7 @@ impl NativeTasks {
         if pending.contains_key(&id) {
             return Err(ScheduleError::DuplicateTask(id).into());
         }
-        let task = self.runtime.register(id)?;
+        let task = self.runtime.register_worker(id, permit)?;
         pending.insert(id, Pending::Queued(task));
         Ok(())
     }
@@ -145,11 +145,29 @@ pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
 pub extern "system" fn oh_task_register(id: u64) -> i32 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_task_register");
+    register_worker(id, FirstPermit::Queued)
+}
+
+/// Reserves a new worker before the original pre-initialization restore callback.
+#[no_mangle]
+pub extern "system" fn oh_task_register_waiting(id: u64) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_task_register_waiting");
+    register_worker(id, FirstPermit::Waiting)
+}
+
+/// Grants the loaded object's PostLoad permit without dispatching any simulation worker.
+#[no_mangle]
+pub extern "system" fn oh_task_register_initialization(id: u64) -> i32 {
+    register_worker(id, FirstPermit::Initialization)
+}
+
+fn register_worker(id: u64, permit: FirstPermit) -> i32 {
     native(ERROR, || {
         if !valid_id(id) {
             return ERROR;
         }
-        match tasks().register(id) {
+        match tasks().register(id, permit) {
             Ok(()) => 1,
             Err(TaskRuntimeError::Scheduler(ScheduleError::DuplicateTask(_))) => 0,
             Err(_) => ERROR,
@@ -392,6 +410,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restored_worker_first_runs_at_its_saved_deadline() {
+        let native = NativeTasks::new();
+        native.register(9, FirstPermit::Waiting).unwrap();
+        assert_eq!(native.runtime.dispatch(21).unwrap(), None);
+        assert!(native.runtime.resume_after(9, 3).unwrap());
+        assert!(!native.runtime.resume_after(9, 0).unwrap());
+        assert_eq!(native.runtime.dispatch(23).unwrap(), None);
+        assert_eq!(native.runtime.dispatch(24).unwrap(), Some(9));
+        let Some(Pending::Queued(token)) = native.take_worker(9).unwrap() else {
+            panic!("expected restored worker");
+        };
+        token.wait_for_start().unwrap().unwrap().finish().unwrap();
+        native.register(9, FirstPermit::Waiting).unwrap();
+        assert!(native.abandon(9).unwrap());
+        native.register(9, FirstPermit::Queued).unwrap();
+    }
+
+    #[test]
     fn restores_a_parked_worker_through_the_native_bridge() {
         const ID: u64 = 41;
         const RESTORE_AT: u64 = u32::MAX as u64 + 1;
@@ -420,12 +456,12 @@ mod tests {
     #[test]
     fn withdraws_a_granted_worker_that_has_not_entered() {
         let native = NativeTasks::new();
-        native.register(12).unwrap();
+        native.register(12, FirstPermit::Queued).unwrap();
         assert_eq!(native.runtime.dispatch(0).unwrap(), Some(12));
         assert!(native.cancel(12).unwrap());
         assert!(!native.cancel(12).unwrap());
         assert!(matches!(
-            native.register(12),
+            native.register(12, FirstPermit::Queued),
             Err(TaskRuntimeError::Scheduler(ScheduleError::DuplicateTask(
                 12
             )))
@@ -435,7 +471,7 @@ mod tests {
             native.take_worker(12).unwrap(),
             Some(Pending::Cancelled)
         ));
-        native.register(12).unwrap();
+        native.register(12, FirstPermit::Queued).unwrap();
         assert_eq!(native.runtime.dispatch(0).unwrap(), Some(12));
         let Some(Pending::Queued(task)) = native.take_worker(12).unwrap() else {
             panic!("expected the new worker token");
@@ -448,10 +484,10 @@ mod tests {
     #[test]
     fn failed_thread_start_releases_cancelled_registration() {
         let native = NativeTasks::new();
-        native.register(12).unwrap();
+        native.register(12, FirstPermit::Queued).unwrap();
         assert!(native.cancel(12).unwrap());
         assert!(native.abandon(12).unwrap());
         assert!(!native.abandon(12).unwrap());
-        native.register(12).unwrap();
+        native.register(12, FirstPermit::Queued).unwrap();
     }
 }
