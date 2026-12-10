@@ -46,7 +46,7 @@ internal static class Tests
         {
             Action<ulong, object, int, bool> callback = (caller, value, type, reset) =>
             {
-                Check(caller == id && value is bool && !(bool)value && type == 1 && !reset,
+                Check(caller == id && value is bool && !(bool)value && type == 4 && !reset,
                     "declined frame registration returns boxed false for the running task");
                 called = true;
             };

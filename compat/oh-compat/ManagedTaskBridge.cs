@@ -298,7 +298,7 @@ namespace OpenHood.Compat
         /// <summary>Reports the declined frame registration to the task in a host without a renderer.</summary>
         public static void WaitForFrameEvaluation(Delegate callback)
         {
-            callback.DynamicInvoke(CurrentTask(), false, 1, false);
+            callback.DynamicInvoke(CurrentTask(), false, 4, false);
         }
 
         /// <summary>Queues a suspended worker at the current tick.</summary>
