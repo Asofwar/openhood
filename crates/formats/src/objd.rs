@@ -358,6 +358,44 @@ fn is_diffuse_input(name: ComplateString<'_>) -> bool {
     }
 }
 
+/// Shape and fallback materials from a version-two Catalog Roof Style resource.
+#[derive(Debug, Clone, Copy)]
+pub struct RoofStyle {
+    pub kind: u32,
+    pub default_pattern: Option<Tgi>,
+    pub default_floor: Option<Tgi>,
+    pub default_slope: f32,
+    pub flags: u32,
+}
+
+/// Reads the roof-specific fields following the common catalog block.
+pub fn parse_roof_style(data: &[u8]) -> Result<RoofStyle, Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    if version != 2 {
+        return Err(Error::Invalid("roof style version"));
+    }
+    let mut fields = catalog_tail(body, 20)?;
+    let kind = fields.word()?;
+    let default_pattern = lookup(&keys, fields.count()?)?;
+    let default_floor = lookup(&keys, fields.count()?)?;
+    let default_slope = f32::from_bits(fields.word()?);
+    if !default_slope.is_finite() || default_slope < 0. {
+        return Err(Error::Invalid("roof style slope"));
+    }
+    Ok(RoofStyle {
+        kind,
+        default_pattern,
+        default_floor,
+        default_slope,
+        flags: fields.word()?,
+    })
+}
+
+fn catalog_tail(body: Reader<'_>, length: usize) -> Result<Reader<'_>, Error> {
+    let start = body.0.len().checked_sub(length).ok_or(Error::Truncated)?;
+    Ok(Reader(&body.0[start..]))
+}
+
 fn lookup(keys: &[Tgi], index: usize) -> Result<Option<Tgi>, Error> {
     if index == u32::MAX as usize || (index == 0 && keys.is_empty()) {
         return Ok(None);

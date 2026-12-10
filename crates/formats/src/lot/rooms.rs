@@ -13,6 +13,63 @@ pub fn resource_key(lot_id: u64) -> Tgi {
     }
 }
 
+/// Identifies the companion room grid used to decide whether to scan higher levels.
+pub fn upper_scan_key(lot_id: u64) -> Tgi {
+    Tgi {
+        group: 0x002E_7CF1,
+        ..resource_key(lot_id)
+    }
+}
+
+/// Identifies the two room classification lists serialized by the lot room manager.
+pub fn classification_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0x0551_2255,
+        group: 0x0051_22C9,
+        instance: lot_id,
+    }
+}
+
+/// Serialized room IDs the fast outside check treats as exterior.
+#[derive(Debug)]
+pub struct ExteriorRooms {
+    rooms: Vec<i16>,
+}
+
+impl ExteriorRooms {
+    /// Reads both version-13 classification lists and retains the first list.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes, "room classification");
+        let version = u16::from_le_bytes(reader.array()?);
+        if version != 13 {
+            return Err(Error::Version {
+                kind: "room classification",
+                version: u32::from(version),
+            });
+        }
+        let count = reader.count()?;
+        if count > reader.remaining().len() / 2 {
+            return Err(Error::Invalid("exterior room count"));
+        }
+        let rooms = (0..count)
+            .map(|_| reader.array().map(i16::from_le_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        if rooms.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::Invalid("exterior room order"));
+        }
+        let second_count = reader.count()?;
+        if second_count.checked_mul(2) != Some(reader.remaining().len()) {
+            return Err(Error::Invalid("second room classification count"));
+        }
+        Ok(Self { rooms })
+    }
+
+    /// Returns the original fast outside classification for this room ID.
+    pub fn contains(&self, room: i16) -> bool {
+        room == 0 || self.rooms.binary_search(&room).is_ok()
+    }
+}
+
 /// Version-one room grid with four signed IDs per cell.
 #[derive(Debug)]
 pub struct RoomGrid<'a> {
@@ -116,10 +173,26 @@ mod tests {
         assert!(parse(&bytes[..16]).is_err());
     }
 
+    #[test]
+    fn uses_the_first_sorted_classification_list() {
+        let mut bytes = 13_u16.to_le_bytes().to_vec();
+        bytes.extend(2_u32.to_le_bytes());
+        bytes.extend(1_i16.to_le_bytes());
+        bytes.extend(17_i16.to_le_bytes());
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(20_i16.to_le_bytes());
+        let outside = ExteriorRooms::parse(&bytes).unwrap();
+        assert!(outside.contains(0));
+        assert!(outside.contains(17));
+        assert!(!outside.contains(20));
+        assert!(ExteriorRooms::parse(&bytes[..bytes.len() - 1]).is_err());
+    }
+
     proptest! {
         #[test]
         fn arbitrary_room_data_does_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
             let _ = parse(&bytes);
+            let _ = ExteriorRooms::parse(&bytes);
         }
     }
 }

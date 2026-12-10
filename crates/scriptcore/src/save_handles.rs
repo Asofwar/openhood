@@ -410,6 +410,124 @@ impl SavedLotFootprint {
     }
 }
 
+/// Classifies a point inside an ordinary saved lot using its terrain, roof and room resources.
+pub(super) fn position_is_outside_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<bool> {
+    use lot::{floors, rooms};
+
+    let read = |key| {
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .with_context(|| format!("missing saved lot resource {key}"))?;
+        Ok::<_, anyhow::Error>(package.read(entry)?)
+    };
+    let bytes = read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?;
+    let desc = lot::parse_description(&bytes)?;
+    let lot = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let [x, z] = lot.local_position(position);
+    let y = position[1] - desc.origin[1];
+    let [width, depth] = desc.dimensions;
+    let [lowest, highest] = desc.level_range;
+    let levels = u32::try_from(i64::from(highest) - i64::from(lowest) + 1)?;
+    let bytes = read(floors::height_grid_key(lot_id))?;
+    let heights = floors::HeightGrid::parse(&bytes)?;
+    let terrain_bytes = read(floors::terrain_grid_key(lot_id))?;
+    let terrain = floors::TerrainGrid::parse(&terrain_bytes)?;
+    let vertices = [
+        width.checked_add(1).context("lot width")?,
+        depth.checked_add(1).context("lot depth")?,
+    ];
+    ensure!(
+        heights.dimensions() == [vertices[0], vertices[1], levels]
+            && terrain.dimensions() == vertices,
+        "lot elevation grids do not match LDES"
+    );
+    let ground = if (desc.class, desc.subtype) == (1, Some(0x50)) {
+        None
+    } else {
+        Some(
+            terrain
+                .height([x, z])
+                .context("missing terrain height at position")?,
+        )
+    };
+    let level = heights
+        .level_at([x, y, z], lowest, ground)
+        .context("no geometric level at position")?;
+    let roof = crate::roof_volumes::covers(package, lot_id, desc.dimensions, [x, z], level)?;
+    if roof == Some(true) {
+        return Ok(false);
+    }
+
+    let primary_bytes = read(rooms::resource_key(lot_id))?;
+    let secondary_bytes = read(rooms::upper_scan_key(lot_id))?;
+    let primary = rooms::parse(&primary_bytes)?;
+    let secondary = rooms::parse(&secondary_bytes)?;
+    ensure!(
+        primary.dimensions() == [width, depth, levels]
+            && secondary.dimensions() == primary.dimensions(),
+        "room grids do not match LDES"
+    );
+    for layer in u32::try_from(level - lowest)?..levels {
+        let room = primary.room([x, z], layer).unwrap_or(0);
+        if room != 0 {
+            let classification = read(rooms::classification_key(lot_id))?;
+            let exterior = rooms::ExteriorRooms::parse(&classification)?.contains(room);
+            ensure!(
+                !exterior || roof.is_some(),
+                "unknown roof coverage at exterior room"
+            );
+            return Ok(exterior);
+        }
+        if secondary.room([x, z], layer).unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    ensure!(roof.is_some(), "unknown roof coverage at exterior position");
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn junkyard_room_and_roof_query_resolves_saved_levels() -> Result<()> {
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let lot = 0xae66_0050_4969_0af0;
+    assert!(position_is_outside_on_lot(
+        &package,
+        lot,
+        [1002.16925, 10.972595, 1691.2676]
+    )?);
+    assert!(!position_is_outside_on_lot(
+        &package,
+        lot,
+        [983.652, 11.722595, 1719.0948]
+    )?);
+    assert!(!position_is_outside_on_lot(
+        &package,
+        lot,
+        [986.6253, 14.722595, 1717.5427]
+    )?);
+    Ok(())
+}
+
 /// Confirms a world-space position on the only matching flat layer of a saved lot.
 pub(super) fn dynamic_floor_location(
     id: u64,
@@ -433,11 +551,7 @@ pub(super) fn dynamic_floor_location(
     })
     .ok()??;
     let local = lot.local_position(position);
-    let height_key = Tgi {
-        type_id: 0xb125_533a,
-        group: 0x0093_d6d4,
-        instance: id,
-    };
+    let height_key = lot::floors::height_grid_key(id);
     let level = save_resource_scope::with_resource(&height_key, |bytes| {
         flat_floor_at(lot, bytes, local, position[1]).context("no unique matching flat floor")
     })
@@ -1339,6 +1453,38 @@ mod tests {
             assert_eq!(flat_floor_at(lot, &heights, local, position[1]), Some(0));
             assert_eq!(lot.room(&rooms, local, 0), Some(0));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn saved_pickup_visual_state() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let guid = 0x880f_00e0_8440_5650;
+        let pickup = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == guid)
+            .context("missing pickup")?;
+        let children = saved
+            .objects
+            .iter()
+            .filter(|obj| {
+                obj.transform
+                    .as_ref()
+                    .and_then(|t| t.parent.as_ref())
+                    .is_some_and(|p| p.object_id == guid)
+            })
+            .count();
+        eprintln!(
+            "pickup catalog={:?} visual={:?} states={:?} children={children}",
+            pickup.catalog, pickup.visual, pickup.visual_state
+        );
+        assert!(pickup.visual_state.is_some());
         Ok(())
     }
 

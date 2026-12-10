@@ -94,7 +94,7 @@ pub(crate) fn inspect(
         let installed = match installed_classes.entry((primary, object.preset)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(
-                refreshed_class(primary, object.preset, &read).unwrap_or(InstalledScript::Unknown),
+                refreshed_class(primary, object.preset, read).unwrap_or(InstalledScript::Unknown),
             ),
         };
         match installed {

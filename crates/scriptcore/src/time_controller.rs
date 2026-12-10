@@ -197,6 +197,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_saved_rig_clears_tracks_without_loading_the_header_proxy() -> Result<()> {
+        let rig = Tgi {
+            type_id: types::RIG,
+            group: 1,
+            instance: 9,
+        };
+        let proxy = Tgi {
+            type_id: types::VPXY,
+            ..rig
+        };
+        let source = ClockSource::new(Some(rig), Some(proxy), None, VisualBinding::Stored);
+        let mut requests = Vec::new();
+        let mut controller = source.load(|key| {
+            requests.push(key);
+            Ok(None)
+        })?;
+        assert_eq!(requests, [rig]);
+        controller.set_period(0x257e_78e0, 60.)?;
+        assert_eq!(controller.rotation_at(0x257e_78e0, 900.), None);
+        Ok(())
+    }
+
+    #[test]
     fn time_controller_replaces_the_track_for_a_known_bone() -> Result<()> {
         let mut controller = TimeController {
             bones: vec![3, 7],

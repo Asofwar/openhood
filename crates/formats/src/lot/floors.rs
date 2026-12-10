@@ -1,0 +1,187 @@
+//! Floor elevations stored at the lattice vertices of an ordinary lot.
+
+use oh_dbpf::Tgi;
+
+use super::{Error, Reader};
+
+const HEIGHT_TOLERANCE: f32 = 0.075;
+
+/// Identifies the floor elevation grid of an ordinary lot.
+pub fn height_grid_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x0093_D6D4,
+        instance: lot_id,
+    }
+}
+
+/// Identifies the terrain vertices used in the lot's level search.
+pub fn terrain_grid_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0x05FF_6BA4,
+        group: 0x00FF_2067,
+        instance: lot_id,
+    }
+}
+
+/// Version-one lattice of floor elevation samples.
+#[derive(Debug)]
+pub struct HeightGrid<'a> {
+    dimensions: [u32; 3],
+    samples: &'a [u8],
+}
+
+impl<'a> HeightGrid<'a> {
+    /// Reads the three dimensions and borrows the complete array of elevations.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut header = Reader::new(bytes, "lot floor elevations");
+        let version = header.word()?;
+        if version != 1 {
+            return Err(Error::Version {
+                kind: "lot floor elevations",
+                version,
+            });
+        }
+        let dimensions = [header.word()?, header.word()?, header.word()?];
+        Self::from_samples(dimensions, header.remaining())
+    }
+
+    fn from_samples(dimensions: [u32; 3], samples: &'a [u8]) -> Result<Self, Error> {
+        let [width, depth, layers] = dimensions;
+        if width < 2 || depth < 2 || layers == 0 {
+            return Err(Error::Invalid("lot floor elevation dimensions"));
+        }
+        let bytes = dimensions
+            .into_iter()
+            .try_fold(4_usize, |len, dim| len.checked_mul(dim as usize));
+        if bytes != Some(samples.len()) {
+            return Err(Error::Invalid("lot floor elevation size"));
+        }
+        Ok(Self {
+            dimensions,
+            samples,
+        })
+    }
+
+    /// Vertex counts in X and Z followed by the layer count.
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.dimensions
+    }
+
+    fn tile(&self, [x, z]: [f32; 2], layer: u32) -> Option<(usize, [f32; 2])> {
+        let [width, depth, layers] = self.dimensions;
+        if !(0.0..=(width - 1) as f32).contains(&x)
+            || !(0.0..=(depth - 1) as f32).contains(&z)
+            || layer >= layers
+        {
+            return None;
+        }
+
+        let x0 = (x as usize).min(width as usize - 2);
+        let z0 = (z as usize).min(depth as usize - 2);
+        let stride = depth as usize;
+        let start = (layer as usize * width as usize + x0) * stride + z0;
+        Some((start, [x - x0 as f32, z - z0 as f32]))
+    }
+
+    fn sample(&self, index: usize) -> Option<f32> {
+        let bytes = self.samples.get(index * 4..)?.first_chunk::<4>()?;
+        let height = f32::from_le_bytes(*bytes);
+        height.is_finite().then_some(height)
+    }
+
+    fn corners(&self, start: usize) -> Option<[f32; 4]> {
+        let stride = self.dimensions[1] as usize;
+        Some([
+            self.sample(start)?,
+            self.sample(start + 1)?,
+            self.sample(start + stride)?,
+            self.sample(start + stride + 1)?,
+        ])
+    }
+
+    /// Samples one of the two triangles of a tile at the given local X/Z.
+    pub fn height(&self, position: [f32; 2], layer: u32) -> Option<f64> {
+        let (start, [dx, dz]) = self.tile(position, layer)?;
+        if dx < 0.001 && dz < 0.001 {
+            return self.sample(start).map(f64::from);
+        }
+        let values = self.corners(start)?;
+        let [a, b, c, d] = values.map(f64::from);
+        let (u, v) = (f64::from(dx), f64::from(dz));
+
+        // Floor vertex interpolation uses the higher-sum diagonal of each tile.
+        let height = if values[0] + values[3] > values[1] + values[2] {
+            if dx > dz {
+                a + (c - a) * u + (d - c) * v
+            } else {
+                a + (b - a) * v + (d - b) * u
+            }
+        } else if dx + dz < 1.0 {
+            a + (c - a) * u + (b - a) * v
+        } else {
+            d + (b - d) * (1.0 - u) + (c - d) * (1.0 - v)
+        };
+        Some(height)
+    }
+
+    /// Selects a geometric level, descending from the highest floor.
+    /// The optional terrain height comes from the lot's separate terrain grid.
+    pub fn level_at(&self, [x, y, z]: [f32; 3], lowest: i32, terrain: Option<f64>) -> Option<i32> {
+        if !y.is_finite() || terrain.is_some_and(|height| !height.is_finite()) {
+            return None;
+        }
+        let limit = f64::from(y) + f64::from(HEIGHT_TOLERANCE);
+        let terrain_limit = terrain.map(|height| (height + f64::from(HEIGHT_TOLERANCE)) as f32);
+        for layer in (0..self.dimensions[2]).rev() {
+            let level = lowest.checked_add(i32::try_from(layer).ok()?)?;
+            let floor = self.height([x, z], layer)?;
+            if limit > floor && (level <= 0 || terrain_limit.map_or(true, |height| y > height)) {
+                return Some(level);
+            }
+        }
+        Some(lowest)
+    }
+}
+
+/// Version-one terrain vertices of the lot, distinct from its floor elevations.
+#[derive(Debug)]
+pub struct TerrainGrid<'a>(HeightGrid<'a>);
+
+impl<'a> TerrainGrid<'a> {
+    /// Reads the two dimensions and borrows the complete array of heights.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut header = Reader::new(bytes, "lot terrain elevations");
+        let version = header.word()?;
+        if version != 1 {
+            return Err(Error::Version {
+                kind: "lot terrain elevations",
+                version,
+            });
+        }
+        let dimensions = [header.word()?, header.word()?, 1];
+        Ok(Self(HeightGrid::from_samples(
+            dimensions,
+            header.remaining(),
+        )?))
+    }
+
+    /// Vertex counts in X and Z.
+    pub fn dimensions(&self) -> [u32; 2] {
+        let [width, depth, _] = self.0.dimensions();
+        [width, depth]
+    }
+
+    /// Samples the terrain using the fixed diagonal from the tile origin.
+    pub fn height(&self, position: [f32; 2]) -> Option<f64> {
+        let (start, [dx, dz]) = self.0.tile(position, 0)?;
+        let [a, b, c, d] = self.0.corners(start)?.map(f64::from);
+        let (u, v) = (f64::from(dx), f64::from(dz));
+        let height = if dz >= dx {
+            a + (b - a) * v + (d - b) * u
+        } else {
+            a + (c - a) * u + (d - c) * v
+        };
+        Some(height)
+    }
+}

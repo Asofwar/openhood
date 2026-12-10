@@ -7,6 +7,8 @@ use crate::{
     types,
 };
 
+/// Elevation samples and level selection for ordinary lots.
+pub mod floors;
 pub mod managers;
 mod placements;
 pub mod rooms;
@@ -140,6 +142,81 @@ fn finite_float(reader: &mut Reader<'_>, field: &'static str) -> Result<f32, Err
         return Err(Error::Invalid(field));
     }
     Ok(value)
+}
+
+/// A roof definition and its unresolved material ordinals.
+#[derive(Debug)]
+pub struct Roof {
+    pub material_refs: [u16; 2],
+    /// Default roof height parameter, as stored.
+    pub default_height: f32,
+    pub pieces: Vec<RoofPiece>,
+}
+
+/// One directed roof footprint in lot coordinates, with floors as stored.
+#[derive(Debug)]
+pub struct RoofPiece {
+    pub id: u32,
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub floors: [i32; 2],
+    pub shape_ref: u16,
+    /// Per-piece roof height parameter, as stored.
+    pub height: f32,
+}
+
+/// Reads version-four and version-six roof definitions with 34-byte pieces.
+pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
+    const PIECE_SIZE: usize = 34;
+    let mut reader = Reader::new(bytes, "roof definition");
+    let version = reader.word()?;
+    let header_tail = match version {
+        4 => 5,
+        6 => 10,
+        _ => {
+            return Err(Error::Version {
+                kind: "roof",
+                version,
+            });
+        }
+    };
+    let material_refs = [
+        u16::from_le_bytes(reader.array()?),
+        u16::from_le_bytes(reader.array()?),
+    ];
+    let default_height = roof_float(&mut reader)?;
+    reader.skip(header_tail)?;
+    let count = reader.count()?;
+    if count.checked_mul(PIECE_SIZE) != Some(reader.remaining().len()) {
+        return Err(Error::Invalid("roof piece table length"));
+    }
+    let mut pieces = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = reader.word()?;
+        let start = [roof_float(&mut reader)?, roof_float(&mut reader)?];
+        let start_floor = i32::from_le_bytes(reader.array()?);
+        let end = [roof_float(&mut reader)?, roof_float(&mut reader)?];
+        let end_floor = i32::from_le_bytes(reader.array()?);
+        let shape_ref = u16::from_le_bytes(reader.array()?);
+        let height = roof_float(&mut reader)?;
+        pieces.push(RoofPiece {
+            id,
+            start,
+            end,
+            floors: [start_floor, end_floor],
+            shape_ref,
+            height,
+        });
+    }
+    Ok(Roof {
+        material_refs,
+        default_height,
+        pieces,
+    })
+}
+
+fn roof_float(reader: &mut Reader<'_>) -> Result<f32, Error> {
+    finite_float(reader, "roof coordinate or height")
 }
 
 fn table<'a>(

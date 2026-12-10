@@ -83,6 +83,15 @@ pub(crate) fn contains(key: &Tgi) -> bool {
     })
 }
 
+/// Clones the active package for a query that reads several related resources.
+#[cfg(native_stubs)]
+pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
+    let mounted = SAVED_WORLD
+        .lock()
+        .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+    Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
+}
+
 /// Reads an exact saved resource without holding the mount lock during decoding or inspection.
 pub(crate) fn with_resource<R>(
     key: &Tgi,
