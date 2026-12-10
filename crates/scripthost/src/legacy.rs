@@ -137,6 +137,12 @@ impl ScriptHost {
             .collect()
     }
 
+    /// Returns diagnostic lines: rewrite cache hits and how the last scoring function
+    /// search found its methods (`indexed` and `enumerated` assembly counts).
+    pub fn method_replacement_diagnostics(&mut self) -> Result<String> {
+        self.managed_text(REPLACEMENT_GATE, "Diagnostics", &[])
+    }
+
     /// Replays a record-mode log through the original bodies and the replacements.
     /// Returns tab-separated lines `id, replayed, mismatches, skipped`.
     pub fn replay_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
@@ -360,19 +366,20 @@ impl ScriptHost {
                 bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
                 *replacement_rewrite += started.elapsed();
             }
+            let bytes = if rewrite_compatibility {
+                self.rewrite_image(REWRITER, bytes)?
+            } else {
+                bytes
+            };
             if let Some(plan) = replacements {
                 // Rewriting adds methods and renumbers the MethodDef table, so the index
                 // must come from the bytes that are actually loaded.
                 plan.index_marked_methods(name, &bytes, &mut marked_index)?;
             }
+            self.load_assembly_from_memory(&bytes)
+                .with_context(|| format!("load legacy {name}"))?;
             if rewrite_compatibility {
-                let rewritten = self.rewrite_image(REWRITER, bytes)?;
-                self.load_assembly_from_memory(&rewritten)
-                    .with_context(|| format!("load rewritten {name}"))?;
-                compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
-            } else {
-                self.load_assembly_from_memory(&bytes)
-                    .with_context(|| format!("load legacy {name}"))?;
+                compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
             }
         }
         if replacements.is_some_and(|plan| !plan.markers.is_empty()) {

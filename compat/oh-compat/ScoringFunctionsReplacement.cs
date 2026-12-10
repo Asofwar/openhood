@@ -29,6 +29,30 @@ namespace OpenHood.Compat.Replacements
         /// </summary>
         public static void FindAllScoringFunctions()
         {
+            int indexed = 0, enumerated = 0;
+            try
+            {
+                Search(ref indexed, ref enumerated);
+            }
+            finally
+            {
+                lastRun = "indexed=" + indexed + "\tenumerated=" + enumerated;
+            }
+        }
+
+        private static string lastRun = "not run";
+
+        /// <summary>
+        /// How the last call found its methods: assemblies resolved from the metadata index and
+        /// assemblies enumerated through reflection (no index, or an index that did not match).
+        /// </summary>
+        public static string LastRun
+        {
+            get { return lastRun; }
+        }
+
+        private static void Search(ref int indexed, ref int enumerated)
+        {
             var assemblies = AppDomain.CurrentDomain.GetAssemblies();
             var tunable = FindType(assemblies, TunableType);
             var marker = FindType(assemblies, MarkerType);
@@ -42,7 +66,11 @@ namespace OpenHood.Compat.Replacements
                 int[] tokens;
                 if (MarkedMethods.TryGet(MarkerType, assembly.GetName().Name, out tokens)
                     && AddIndexed(assembly, tokens, marker, signature, registry))
+                {
+                    indexed++;
                     continue;
+                }
+                enumerated++;
                 Type[] types;
                 try
                 {

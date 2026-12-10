@@ -98,6 +98,16 @@ namespace OpenHood.Compat
             }
         }
 
+        /// <summary>
+        /// Returns UTF-8 diagnostic lines: images served from the rewrite cache in this process
+        /// and how the scoring function replacement last found its methods.
+        /// </summary>
+        public static byte[] Diagnostics()
+        {
+            return Encoding.UTF8.GetBytes("cache-hits\t" + MethodReplacement.CacheHits + "\n"
+                + "scoring-functions\t" + Replacements.ScoringFunctionsReplacement.LastRun + "\n");
+        }
+
         /// <summary>Sends shadow mismatches and recorded calls to this writer instead of the configured file.</summary>
         public static void SetLog(TextWriter writer, long limitPerReplacement)
         {

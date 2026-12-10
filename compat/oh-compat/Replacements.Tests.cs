@@ -112,7 +112,6 @@ public static class ReplacementsTests
         ParsesIntegersLikeTheGameRuntime();
         ParsesBooleansLikeTheGameRuntime();
         ParsesFloatsLikeTheGameRuntime();
-        HashesWithFnv1AndTheLowerCaseTable();
         FindsScoringFunctionsLikeTheReference();
         CatalogMatchesGameSignatures();
         Console.WriteLine("Replacement tests passed.");
@@ -212,27 +211,6 @@ public static class ReplacementsTests
             "ParseFloat " + Show(text) + " gave " + actual.ToString("R", CultureInfo.InvariantCulture));
     }
 
-    private static void HashesWithFnv1AndTheLowerCaseTable()
-    {
-        Check(ResourceHashReplacement.HashString64("") == 14695981039346656037UL, "64-bit offset basis");
-        Check(ResourceHashReplacement.HashString32("") == 2166136261U, "32-bit offset basis");
-        // Published FNV-1 test vectors.
-        Check(ResourceHashReplacement.HashString64("a") == 0xaf63bd4c8601b7beUL, "FNV-1 64 of a");
-        Check(ResourceHashReplacement.HashString32("a") == 0x050c5d7eU, "FNV-1 32 of a");
-        Check(ResourceHashReplacement.HashString64("foobar") == 0x340d8765a4dda9c2UL, "FNV-1 64 of foobar");
-        Check(ResourceHashReplacement.HashString32("foobar") == 0x31f0b262U, "FNV-1 32 of foobar");
-        Check(ResourceHashReplacement.HashString64("Sunset Valley.world") == ResourceHashReplacement.HashString64("SUNSET VALLEY.WORLD"),
-            "case folding");
-        Check(ResourceHashReplacement.HashString32("\u00c0\u00de") == ResourceHashReplacement.HashString32("\u00e0\u00fe"), "Latin-1 folding");
-        Check(ResourceHashReplacement.HashString32("\u00d7") != ResourceHashReplacement.HashString32("\u00f7"), "multiplication sign kept");
-        var table = ResourceHashReplacement.Latin1Lower();
-        Check(table['A'] == 'a' && table['Z'] == 'z' && table['@'] == '@' && table[0xD7] == 0xD7 && table[0xDE] == 0xFE
-            && table[0xDF] == 0xDF && table[0xC0] == 0xE0, "table contents");
-        Throws<NullReferenceException>(() => ResourceHashReplacement.HashString64(null), "null");
-        Throws<IndexOutOfRangeException>(() => ResourceHashReplacement.HashString64("ab\u0100"), "code unit above 255");
-        Throws<IndexOutOfRangeException>(() => ResourceHashReplacement.HashString32("\u0430"), "Cyrillic");
-    }
-
     private static void FindsScoringFunctionsLikeTheReference()
     {
         Autonomy.FindAllScoringFunctions();
@@ -263,6 +241,7 @@ public static class ReplacementsTests
         MarkedMethods.Set(Encoding.UTF8.GetBytes(line + string.Join(",", listed.ToArray())));
         check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
         Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "indexed differential check: " + check);
+        Check(ScoringFunctionsReplacement.LastRun == "indexed=1\tenumerated=0", "indexed path: " + ScoringFunctionsReplacement.LastRun);
         MarkedMethods.Set(Encoding.UTF8.GetBytes(line + listed[0]));
         check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
         Check(check.StartsWith("mismatch", StringComparison.Ordinal), "the index is used: " + check);
@@ -274,6 +253,7 @@ public static class ReplacementsTests
         MarkedMethods.Set(Encoding.UTF8.GetBytes(line + string.Join(",", shifted.ToArray())));
         check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
         Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "stale index falls back: " + check);
+        Check(ScoringFunctionsReplacement.LastRun == "indexed=0\tenumerated=1", "fallback path: " + ScoringFunctionsReplacement.LastRun);
         MarkedMethods.Set(Encoding.UTF8.GetBytes(line + "06ffffff"));
         check = Encoding.UTF8.GetString(ScoringFunctionsCheck.Run());
         Check(check.StartsWith("match\nentries\t4\n", StringComparison.Ordinal), "unresolvable token falls back: " + check);
@@ -284,11 +264,6 @@ public static class ReplacementsTests
     // string that does not match the game's metadata form fails here.
     private static void CatalogMatchesGameSignatures()
     {
-        var simIFace = Fixture("SimIFace", "Sims3.SimIFace", "ResourceUtils", new[]
-        {
-            Method("HashString64", MetadataType.UInt64, MetadataType.String),
-            Method("HashString32", MetadataType.UInt32, MetadataType.String),
-        });
         var gameplay = Fixture("Sims3GameplaySystems", "Sims3.Gameplay.Utilities", "ParserFunctions", new[]
         {
             Method("ParseFloat", MetadataType.Single, MetadataType.String, MetadataType.Single),
@@ -297,15 +272,14 @@ public static class ReplacementsTests
             Method("Sims3.Gameplay.Autonomy.Autonomy:FindAllScoringFunctions", MetadataType.Void),
         });
         MethodReplacement.Configure(Encoding.UTF8.GetBytes("all=off"));
-        var rewritten = new[] { MethodReplacement.Rewrite(simIFace), MethodReplacement.Rewrite(gameplay) };
+        var rewritten = MethodReplacement.Rewrite(gameplay);
         var missing = Encoding.UTF8.GetString(MethodReplacement.Clear());
         Check(missing.Length == 0, "catalog targets not matched: " + missing);
-        Check(!ReferenceEquals(rewritten[0], simIFace) && !ReferenceEquals(rewritten[1], gameplay), "both images rewritten");
-        var hashes = System.Reflection.Assembly.Load(rewritten[0]).GetType("Sims3.SimIFace.ResourceUtils");
-        var parsers = System.Reflection.Assembly.Load(rewritten[1]).GetType("Sims3.Gameplay.Utilities.ParserFunctions");
-        Check((ulong)hashes.GetMethod("HashString64").Invoke(null, new object[] { "a" }) == 0, "stub original");
-        ReplacementGate.SetModes(Encoding.UTF8.GetBytes("hash64,parse-int=shadow"));
-        Check((ulong)hashes.GetMethod("HashString64").Invoke(null, new object[] { "a" }) == 0xaf63bd4c8601b7beUL, "replacement on");
+        Check(!ReferenceEquals(rewritten, gameplay), "image rewritten");
+        var parsers = System.Reflection.Assembly.Load(rewritten).GetType("Sims3.Gameplay.Utilities.ParserFunctions");
+        Check((bool)parsers.GetMethod("ParseBool").Invoke(null, new object[] { "true" }) == false, "stub original");
+        ReplacementGate.SetModes(Encoding.UTF8.GetBytes("parse-bool,parse-int=shadow"));
+        Check((bool)parsers.GetMethod("ParseBool").Invoke(null, new object[] { "true" }), "replacement on");
         Check((int)parsers.GetMethod("ParseInt").Invoke(null, new object[] { "5", 0 }) == 0, "shadow returns the stub result");
         var report = Encoding.UTF8.GetString(ReplacementGate.Report());
         Check(report.Contains("parse-int\tshadow\t1\t1\t0\n"), "shadow mismatch counted: " + report);

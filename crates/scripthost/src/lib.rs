@@ -22,7 +22,7 @@ pub use legacy::{LegacyLoadReport, ReplacementStatus};
 /// Environment variable with the default method replacement configuration.
 ///
 /// The syntax is described in `docs/perf/replacements/README.md`, for example
-/// `all`, `all=shadow` or `hash64,-hash32`. Unset or empty leaves every image unchanged.
+/// `all`, `all=shadow` or `parse-float,-parse-int`. Unset or empty leaves every image unchanged.
 pub const METHOD_REPLACEMENTS_ENV: &str = "OPENHOOD_REPLACEMENTS";
 pub use script_time::legacy_script_ticks;
 

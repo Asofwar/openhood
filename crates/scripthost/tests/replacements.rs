@@ -36,6 +36,7 @@ fn replacements_match_original_methods() -> Result<()> {
     };
     let scoring = String::from_utf8(result)?;
     println!("scoring-functions\n{scoring}");
+    println!("{}", host.method_replacement_diagnostics()?);
     ensure!(
         scoring.starts_with("match\n"),
         "scoring function registries differ"

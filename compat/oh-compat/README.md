@@ -26,7 +26,7 @@ $sources = @(
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
     'VideoSettingsMarshaler.cs', 'MethodReplacement.cs', 'ReplacementGate.cs', 'ReplacementValues.cs',
-    'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs', 'ResourceHashReplacement.cs',
+    'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs',
     'ScoringFunctionsReplacement.cs', 'ReplacementCache.cs', 'MarkedMethods.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 

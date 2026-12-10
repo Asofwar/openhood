@@ -25,10 +25,6 @@ namespace OpenHood.Compat
                 "System.Int32(System.String,System.Int32)", typeof(ParserReplacements), true);
             yield return Entry("parse-bool", Gameplay, Parsers, "ParseBool",
                 "System.Boolean(System.String)", typeof(ParserReplacements), true);
-            yield return Entry("hash64", "SimIFace", "Sims3.SimIFace.ResourceUtils", "HashString64",
-                "System.UInt64(System.String)", typeof(ResourceHashReplacement), true);
-            yield return Entry("hash32", "SimIFace", "Sims3.SimIFace.ResourceUtils", "HashString32",
-                "System.UInt32(System.String)", typeof(ResourceHashReplacement), true);
         }
 
         private static ReplacementTarget Entry(string id, string assembly, string type, string method, string signature,
