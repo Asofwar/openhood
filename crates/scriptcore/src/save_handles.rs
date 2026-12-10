@@ -317,13 +317,25 @@ fn saved_placed_locations(
         .iter()
         .filter(|object| object.group == global_group && object.spatial.sim)
         .filter_map(|object| {
-            let location = object.location?;
+            object.location?;
+            // Attached objects take the lot, level, and room from the root Location.
+            let mut root = object;
+            while let Some(parent) = root.transform?.parent {
+                if parent.flags != [1, 0] {
+                    return None;
+                }
+                root = world.get(world.handle_for_guid(parent.guid)?)?;
+            }
+            if root.group != global_group || !root.spatial.sim {
+                return None;
+            }
+            let location = root.location?;
             // The original Location loader sets bit 1 after reading the saved flags.
             if !matches!(location.flags, 0 | 2) || location.level == i32::MAX {
                 return None;
             }
             let local = [location.x, location.z];
-            let position = object
+            let position = root
                 .world_position()
                 .filter(|position| position[1].is_finite())?;
             let (lot_id, lot) = saved_lot_at_position(footprints, position, local)?;
@@ -520,7 +532,7 @@ mod tests {
     use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
     #[test]
-    fn saved_sim_location_resolves_with_or_without_the_load_flag() -> Result<()> {
+    fn saved_sim_location_resolves_loaded_flags_and_inherits_the_root_room() -> Result<()> {
         let lot_id = 42;
         let group = 90;
         let frame = NativeGroupFrame::default();
@@ -568,11 +580,24 @@ mod tests {
                 }),
             }
         });
-        let world = NativeObjects::from_saved(states)?;
+        let mut attached = states[0].clone();
+        attached.guid = 4;
+        attached.transform.as_mut().unwrap().parent = Some(NativeParent {
+            guid: 1,
+            slot_hash: 7,
+            flags: [1, 0],
+        });
+        attached.location = Some(NativeLocation {
+            flags: 0,
+            x: 0.25,
+            z: 0.75,
+            level: -1,
+        });
+        let world = NativeObjects::from_saved(states.into_iter().chain([attached]))?;
         let locations =
             saved_placed_locations(&package, &world, group, &HashMap::from([(lot_id, lot)]));
-        assert_eq!(locations.len(), 2);
-        for guid in [1, 2] {
+        assert_eq!(locations.len(), 3);
+        for guid in [1, 2, 4] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
