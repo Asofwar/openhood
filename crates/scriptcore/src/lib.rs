@@ -54,6 +54,8 @@ mod name_guid_lookup;
 #[allow(unsafe_code)]
 mod native;
 #[cfg(native_stubs)]
+mod object_audio;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod object_factory;
 #[cfg(native_stubs)]
@@ -95,6 +97,11 @@ mod saved_sacs;
 mod saved_world_objects;
 #[cfg(native_stubs)]
 mod saved_world_routing;
+#[cfg(any(native_stubs, test))]
+mod sky_time;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod slots;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]

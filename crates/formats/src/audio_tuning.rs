@@ -10,6 +10,7 @@ const MAX_DISTANCE: u32 = 0x0359_3710;
 const MIN_DISTANCE: u32 = 0x0F61_6B72;
 const GAIN: u32 = 0x25DF_0108;
 const PARENT: u32 = 0x5F63_17D5;
+const MINIMUM_QUALITY: u32 = 0xB255_0953;
 const SAMPLES: u32 = 0x701E_D91E;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
@@ -39,6 +40,8 @@ pub struct Tuning {
     pub max_distance: Option<f32>,
     /// The property resource used as a parent by the native resolver.
     pub parent: Option<Tgi>,
+    /// Required mixer quality; native voice creation rejects a lower level.
+    pub minimum_quality: Option<i32>,
     /// Sample references as authored, including default type and group sentinels.
     pub samples: Option<Vec<Tgi>>,
 }
@@ -74,6 +77,19 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 GAIN => &mut tuning.gain,
                 MIN_DISTANCE => &mut tuning.min_distance,
                 MAX_DISTANCE => &mut tuning.max_distance,
+                MINIMUM_QUALITY => {
+                    if (kind, flags) != (0x0009, 0) {
+                        return Err(layout());
+                    }
+                    if tuning
+                        .minimum_quality
+                        .replace(i32::from_be_bytes(value.array()?))
+                        .is_some()
+                    {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
                 SAMPLES => {
                     if (kind, flags) != (REFERENCE, 0x009C) {
                         return Err(layout());

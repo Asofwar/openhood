@@ -221,7 +221,17 @@ fn read_saved_objects(id: u32) -> Result<()> {
             None
         }
     };
-    let mount = save_resource_scope::mount_saved_world(package, world_identity)?;
+    let sky_times = match crate::sky_time::for_save(slot) {
+        Ok(times) => Some(times),
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot read the active world's daylight times: {error:#}"
+            );
+            None
+        }
+    };
+    let mount = save_resource_scope::mount_saved_world(package, world_identity, sky_times)?;
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.
@@ -311,7 +321,10 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
 
 type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
 
-fn saved_static_slots(saved: &SavedWorldObjects) -> Vec<StaticSlotMatrix> {
+fn saved_static_slots(
+    saved: &SavedWorldObjects,
+    mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+) -> Vec<StaticSlotMatrix> {
     let slot_resources: HashMap<u64, Tgi> = saved
         .objects
         .iter()
@@ -327,29 +340,15 @@ fn saved_static_slots(saved: &SavedWorldObjects) -> Vec<StaticSlotMatrix> {
         .filter(|parent| parent.flags == [1, 0])
         .map(|parent| (parent.object_id, parent.slot_hash))
         .collect();
-    let mut by_resource = HashMap::<Tgi, Option<Vec<lot::RoutingSlot>>>::new();
+    let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
     attached
         .into_iter()
         .filter_map(|pair @ (parent, name)| {
             let key = *slot_resources.get(&parent)?;
-            let rows =
-                by_resource
-                    .entry(key)
-                    .or_insert_with(|| {
-                        match save_resource_scope::with_resource(&key, |bytes| {
-                            Ok(lot::parse_routing_slots(bytes)?)
-                        }) {
-                            Ok(Some(rows)) => Some(rows),
-                            Ok(None) => resources::read_installed_resource(key)
-                                .ok()
-                                .and_then(|bytes| lot::parse_routing_slots(&bytes).ok()),
-                            Err(_) => None,
-                        }
-                    });
-            let mut matches = rows.as_ref()?.iter().filter(|row| row.name_hash == name);
-            let row = matches.next()?;
-            // Floor-adjusted routing slots require the live level geometry.
-            (matches.next().is_none() && row.flags & 0x0080_0000 == 0).then_some((pair, row.matrix))
+            let rows = by_resource.entry(key).or_insert_with(|| load(key));
+            rows.as_ref()?
+                .static_placement_matrix(name)
+                .map(|matrix| (pair, matrix))
         })
         .collect()
 }
@@ -606,6 +605,7 @@ fn stage_native_world(
                 catalog: object.catalog,
                 preset: object.preset,
                 visual: object.visual,
+                slot_resource: object.slots,
                 managed_record: object.script.map(|script| script.managed_record),
                 location: object.location,
                 transform: object.transform.as_ref().map(|transform| NativeTransform {
@@ -620,7 +620,9 @@ fn stage_native_world(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let slots = saved_static_slots(&saved);
+    let slots = saved_static_slots(&saved, |key| {
+        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
+    });
     let world = NativeObjects::from_saved_with_slots(objects, slots)?;
     let restored_attachments = world
         .iter()
@@ -715,6 +717,128 @@ mod tests {
         }));
         assert!(lease.release(|handle| handle == 42));
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed slot resources"]
+    fn restores_bookshelf_containment_and_saved_slot_matrices() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let classes: Vec<_> = graph.classes().collect();
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let game =
+            oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = oh_vfs::Vfs::new(game.sources().to_vec())?;
+        let load = |key: Tgi| -> Result<_> {
+            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
+                return Ok(package.read(entry)?);
+            }
+            vfs.read(&vfs.get(&key).context("missing slot resource")?)
+        };
+        let shelves = saved.objects.iter().filter_map(|object| {
+            let (class, _) = graph.typed_record(object.script?.managed_record as usize)?;
+            classes[class]
+                .plain_name()?
+                .ends_with(".BookshelfTallLibrary")
+                .then_some(object)
+        });
+        let mut shelf_guids = std::collections::HashSet::new();
+        for shelf in shelves {
+            let key = shelf.slots.context("missing bookshelf slot resource key")?;
+            let names = lot::parse_containment_slot_names(&load(key)?)?;
+            assert!(
+                names.is_empty(),
+                "unexpected BookshelfTallLibrary containment"
+            );
+            shelf_guids.insert(shelf.guid);
+        }
+        assert!(
+            !shelf_guids.is_empty(),
+            "missing BookshelfTallLibrary placements"
+        );
+        assert!(!saved
+            .objects
+            .iter()
+            .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
+            .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
+        let matrices = saved_static_slots(&saved, |key| {
+            load(key)
+                .ok()
+                .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+        });
+        let objects: HashMap<_, _> = saved
+            .objects
+            .iter()
+            .map(|object| (object.guid, object))
+            .collect();
+        let mut by_resource = HashMap::new();
+        let mut containment_matrices = 0;
+        for &((parent, name), matrix) in &matrices {
+            let key = objects[&parent].slots.context("missing parent slot key")?;
+            let table = by_resource
+                .entry(key)
+                .or_insert_with(|| {
+                    load(key)
+                        .ok()
+                        .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+                })
+                .as_ref()
+                .context("missing parent slot table")?;
+            if table.routing.iter().any(|row| row.name_hash == name) {
+                continue;
+            }
+            let row = table
+                .containment
+                .iter()
+                .find(|row| row.name_hash == name)
+                .context("missing containment placement slot")?;
+            assert_eq!(row.matrix, matrix);
+            containment_matrices += 1;
+        }
+        assert!(
+            containment_matrices > 0,
+            "missing saved containment placements"
+        );
+        eprintln!(
+            "Bookshelf placements: {}, total static matrices: {}, containment matrices: {containment_matrices}",
+            shelf_guids.len(), matrices.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save, installed slot resources, and boot scratch"]
+    fn city_hall_routing_slots_are_available() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        let city_hall = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0x2a9e_0050_b9d0_a980)
+            .context("missing City Hall object")?;
+        let key = city_hall.slots.context("missing City Hall slot key")?;
+        let _scope =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), None, None)?;
+        let slots =
+            crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_routing_slots(bytes)?))?;
+        assert_eq!(
+            key,
+            Tgi {
+                type_id: lot::RSLT_TYPE,
+                group: 0,
+                instance: 0xfb8c_35d4_1305_6e11
+            }
+        );
+        assert_eq!(slots.len(), 5);
+        Ok(())
     }
 
     #[test]
@@ -1008,6 +1132,7 @@ mod tests {
                 catalog: None,
                 preset: None,
                 visual: None,
+                slot_resource: None,
                 managed_record: None,
                 transform: Some(NativeTransform {
                     position: [1.75, 0.0, 0.25],

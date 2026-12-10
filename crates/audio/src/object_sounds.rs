@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::Clip;
+use crate::{resident::Voice, Clip, ResidentMono};
 
 const MIXER_HANDLES: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
@@ -17,11 +17,7 @@ enum State {
     Reserved,
     CompletionPending,
     Finished,
-    Playing {
-        clip: Clip,
-        cursor: usize,
-        looping: bool,
-    },
+    Playing(Voice),
 }
 
 impl Sound {
@@ -122,15 +118,18 @@ impl ObjectSounds {
 
     /// Start a decoded 48 kHz mono clip using its resolved repeat mode.
     pub fn play_reserved(&mut self, owner: u64, handle: u32, clip: Clip, looping: bool) -> bool {
-        self.submit(
-            owner,
-            handle,
-            State::Playing {
-                clip,
-                cursor: 0,
-                looping,
-            },
-        )
+        self.submit(owner, handle, State::Playing(Voice::pcm16(clip, looping)))
+    }
+
+    /// Start shared native-rate PCM on the object's existing handle.
+    pub fn play_resident(
+        &mut self,
+        owner: u64,
+        handle: u32,
+        clip: ResidentMono,
+        gain: f32,
+    ) -> bool {
+        gain.is_finite() && self.submit(owner, handle, State::Playing(Voice::resident(clip, gain)))
     }
 
     /// Handle object notification 0x03A129EE. An ordinary retained event keeps its ID.
@@ -151,7 +150,7 @@ impl ObjectSounds {
         let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) else {
             return false;
         };
-        if matches!(sound.state, State::Playing { .. }) {
+        if matches!(sound.state, State::Playing(_)) {
             sound.state = State::CompletionPending;
             self.completions.push_back(handle);
         }
@@ -177,7 +176,7 @@ impl ObjectSounds {
     /// Stop an active owner's voices without clearing the saved event names.
     pub fn stop_all(&mut self, owner: u64) {
         for sound in &mut self.sounds {
-            if sound.owner == owner && matches!(sound.state, State::Playing { .. }) {
+            if sound.owner == owner && matches!(sound.state, State::Playing(_)) {
                 sound.state = State::CompletionPending;
                 self.completions.push_back(sound.handle);
             }
@@ -203,28 +202,35 @@ impl ObjectSounds {
         }
     }
 
+    /// Advance the same 48 kHz clock as render without opening an audio device.
+    pub fn advance_frames(&mut self, frames: u64) {
+        self.process_completions();
+        let mut complete = Vec::new();
+        for sound in &mut self.sounds {
+            if let State::Playing(voice) = &mut sound.state {
+                if let Some(offset) = voice.advance(frames) {
+                    complete.push((offset, sound.handle));
+                }
+            }
+        }
+        complete.sort_by_key(|&(offset, _)| offset);
+        for (_, handle) in complete {
+            self.complete(handle);
+        }
+    }
+
     /// Mix equal-channel dry output into a 48 kHz stereo buffer.
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
         self.process_completions();
         for frame in output {
             self.sounds.retain_mut(|s| {
-                let State::Playing {
-                    clip,
-                    cursor,
-                    looping,
-                } = &mut s.state
-                else {
+                let State::Playing(voice) = &mut s.state else {
                     return true;
                 };
-                let sample = clip.sample(*cursor).expect("valid playback cursor");
+                let sample = voice.current();
                 frame[0] += sample;
                 frame[1] += sample;
-                *cursor += 1;
-                if *cursor < clip.frames() {
-                    return true;
-                }
-                if *looping {
-                    *cursor = 0;
+                if voice.advance(1).is_none() {
                     return true;
                 }
                 if s.finish() {

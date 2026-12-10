@@ -1,4 +1,67 @@
-use oh_audio::{Clip, ObjectSounds};
+use oh_audio::{Clip, ObjectSounds, ResidentMono};
+use std::sync::Arc;
+
+#[test]
+fn native_clock_preserves_subframe_phase_at_loops_and_after_headless_skips() {
+    let source = ResidentMono::new(Arc::from([0., 0.75, 0.]), 32_000, Some(1)).unwrap();
+    let make = || {
+        let mut sounds = ObjectSounds::default();
+        let id = sounds.reserve(1, "motor");
+        assert!(sounds.play_resident(1, id, source.clone(), 0.5));
+        sounds
+    };
+    let mut rendered = make();
+    let mut frames = [[0.; 2]; 7];
+    rendered.render(&mut frames);
+    assert_eq!(
+        frames,
+        [[0.; 2], [0.25; 2], [0.25; 2], [0.; 2], [0.25; 2], [0.25; 2], [0.; 2]]
+    );
+    let mut skipped = make();
+    skipped.advance_frames(7);
+    // Above the initial intro, each three output frames span one two-frame loop.
+    skipped.advance_frames(3_000_000_000);
+    let mut a = [[0.; 2]; 8];
+    let mut b = a;
+    rendered.render(&mut a);
+    skipped.render(&mut b);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn native_one_shot_completes_after_all_fractional_frames() {
+    assert!(ResidentMono::new(Arc::from([1.]), 0, None).is_none());
+    assert!(ResidentMono::new(Arc::from([1.]), 32000, Some(1)).is_none());
+    let source = ResidentMono::new(Arc::from([0.25; 3]), 32_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "shot");
+    assert!(sounds.play_resident(1, id, source, 1.));
+    sounds.advance_frames(4);
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_eq!(frames, [[0.25; 2], [0.; 2]]);
+    assert!(!sounds.complete(id));
+}
+
+#[test]
+fn motor_length_alternates_fractional_wrap_positions_without_drift() {
+    let mut data = vec![0.; 57_567];
+    data[0] = 0.75;
+    let source = ResidentMono::new(data.into(), 32_000, Some(0)).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "motor");
+    assert!(sounds.play_resident(1, id, source, 1.));
+    // One authored cycle occupies 86350.5 output frames. Both adjacent
+    // output frames straddle the first sample across the wrap.
+    sounds.advance_frames(86_350);
+    let mut near_wrap = [[0.; 2]; 2];
+    sounds.render(&mut near_wrap);
+    assert_eq!(near_wrap, [[0.5; 2]; 2]);
+    sounds.advance_frames(86_349);
+    let mut after_two_cycles = [[0.; 2]; 1];
+    sounds.render(&mut after_two_cycles);
+    assert_eq!(after_two_cycles, [[0.75; 2]]);
+}
 
 #[test]
 fn missing_retained_event_occupies_owner_slot_until_explicit_owner_stop() {

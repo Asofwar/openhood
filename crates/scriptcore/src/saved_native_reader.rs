@@ -106,6 +106,12 @@ struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
+    #[cfg(native_stubs)]
+    sound_sources: HashMap<String, crate::object_audio::Source>,
+    #[cfg(native_stubs)]
+    sound_epoch: std::time::Instant,
+    #[cfg(native_stubs)]
+    sound_frame: u64,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -239,6 +245,12 @@ impl SavedNativeReader {
             handle,
             #[cfg(native_stubs)]
             sounds: oh_audio::ObjectSounds::default(),
+            #[cfg(native_stubs)]
+            sound_sources: HashMap::new(),
+            #[cfg(native_stubs)]
+            sound_epoch: std::time::Instant::now(),
+            #[cfg(native_stubs)]
+            sound_frame: 0,
             world,
             #[cfg(native_stubs)]
             routing,
@@ -650,6 +662,11 @@ fn with_object<R>(guid: u64, read: impl FnOnce(&NativeObjectState) -> R) -> Opti
     world.get(world.handle_for_guid(guid)?).map(read)
 }
 
+#[cfg(native_stubs)]
+pub(super) fn object_slot_resource(guid: u64) -> Option<Tgi> {
+    with_object(guid, |object| object.slot_resource).flatten()
+}
+
 /// Identifies a newly reserved object and the save world that owns it.
 #[cfg(any(native_stubs, test))]
 #[derive(Clone, Copy)]
@@ -701,6 +718,7 @@ pub(super) fn stage_object(catalog: Tgi, visual: Option<Tgi>) -> Result<StagedOb
         catalog: Some(catalog),
         preset: None,
         visual,
+        slot_resource: None,
         managed_record: None,
         transform: None,
         location: Some(NativeLocation {
@@ -937,10 +955,19 @@ pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
 }
 
 #[cfg(native_stubs)]
+fn advance_sound_clock(reader: &mut Reader) {
+    let nanos = reader.sound_epoch.elapsed().as_nanos();
+    let frame = u64::try_from(nanos * u128::from(oh_audio::SAMPLE_RATE) / 1_000_000_000)
+        .unwrap_or(u64::MAX);
+    reader.sounds.advance_frames(frame - reader.sound_frame);
+    reader.sound_frame = frame;
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            reader.sounds.process_completions();
+            advance_sound_clock(reader);
         }
     }
 }
@@ -982,14 +1009,38 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         unsupported(reader);
         return 0;
     }
+    advance_sound_clock(reader);
     let handle = reader.sounds.reserve_event(owner, name, true);
-    if handle != 0 {
-        if crate::resources::object_sound_stream_deleted(name).unwrap_or(false) {
-            reader.sounds.submit_unavailable(owner, handle);
-        } else {
-            // A present event needs tuning, sample selection and a decoded voice.
+    if handle == 0 {
+        return 0;
+    }
+    let source = if let Some(source) = reader.sound_sources.get(name) {
+        source.clone()
+    } else {
+        let resolved = crate::resources::player_vfs().and_then(|vfs| {
+            crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
+        });
+        match resolved {
+            Ok(source) => {
+                reader.sound_sources.insert(name.to_owned(), source.clone());
+                source
+            }
+            Err(_) => crate::object_audio::Source::Unsupported,
+        }
+    };
+    advance_sound_clock(reader);
+    match source {
+        crate::object_audio::Source::Deleted | crate::object_audio::Source::QualityRejected => {
+            if !reader.sounds.submit_unavailable(owner, handle) {
+                unsupported(reader);
+            }
+        }
+        crate::object_audio::Source::Resident { clip, gain } => {
+            reader.sounds.play_resident(owner, handle, clip, gain);
+            // The dry source advances, but the original spatial bus is not restored yet.
             unsupported(reader);
         }
+        crate::object_audio::Source::Unsupported => unsupported(reader),
     }
     handle
 }
@@ -1003,6 +1054,7 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
         return;
     };
     if has_audio(reader, owner) {
+        advance_sound_clock(reader);
         if let Some(handle) = handle {
             if !reader.sounds.stop(owner, handle) {
                 reader.sounds.stop_handle(handle);
@@ -1784,6 +1836,7 @@ mod tests {
                 }),
                 preset: None,
                 visual: None,
+                slot_resource: None,
                 managed_record: Some(11),
                 location: Some(location),
                 transform: None,

@@ -131,6 +131,7 @@ namespace OpenHood.Compat
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
+                        AdjustSlotNamesReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -165,6 +166,31 @@ namespace OpenHood.Compat
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(VideoSettingsMarshaler)),
+                Cookie = string.Empty
+            };
+            result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustSlotNamesReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.Slots"
+                || (import.EntryPoint != "Slots_GetRoutingSlotNamesImpl"
+                    && import.EntryPoint != "Slots_GetContainmentSlotNamesImpl")
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.UInt32[]" || method.Parameters.Count != 1
+                || method.Parameters[0].ParameterType.FullName != "System.UInt64"
+                || array == null || array.ElementType != VariantType.UI4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
                 Cookie = string.Empty
             };
             result.HasFieldMarshal = true;

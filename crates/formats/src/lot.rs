@@ -20,7 +20,10 @@ pub use stairs::{
     parse_modular_stairs, ModularStairPlacement, ModularStairPoint, MODULAR_STAIRS_TYPE,
 };
 
-pub use slots::{parse_routing_slots, RoutingSlot, RSLT_TYPE};
+pub use slots::{
+    parse_containment_slot_names, parse_routing_slots, parse_slot_table, SlotTable, StaticSlot,
+    RSLT_TYPE,
+};
 
 /// A malformed or unconfirmed lot payload.
 #[derive(Debug, thiserror::Error)]

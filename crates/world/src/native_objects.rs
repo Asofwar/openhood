@@ -159,6 +159,8 @@ pub struct NativeObjectState {
     pub preset: Option<Tgi>,
     /// Exact visual proxy key, when present.
     pub visual: Option<Tgi>,
+    /// The slot table referenced by the object's native Slots component.
+    pub slot_resource: Option<Tgi>,
     /// Zero-based link into the original managed object graph.
     pub managed_record: Option<u32>,
     /// Saved transform if the placement contains a transform component.
@@ -929,6 +931,7 @@ mod tests {
             }),
             preset: None,
             visual: None,
+            slot_resource: None,
             managed_record: None,
             location: None,
             transform: Some(NativeTransform {

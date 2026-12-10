@@ -7,6 +7,7 @@ mod device;
 mod mixer;
 mod object_sounds;
 mod pcm;
+mod resident;
 mod synth;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -14,6 +15,7 @@ pub use device::{DeviceError, Output};
 pub use mixer::{Bank, Command, Listener, MixError, Mixer, MixerStats, Sound};
 pub use object_sounds::ObjectSounds;
 pub use pcm::{Clip, PcmError};
+pub use resident::ResidentMono;
 pub use synth::demo_bank;
 
 /// Native rate of the authored audio bank and internal stereo mixer.

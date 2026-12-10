@@ -170,8 +170,14 @@ impl ValidatedImport {
     fn requires_abi_alias(&self) -> bool {
         self.trace
             && self.row.assembly == "ScriptCore"
-            && self.row.class == "ScriptCore.VideoRecorder"
-            && self.row.entry_point == "VideoRecorder_GetSettings"
+            && matches!(
+                (self.row.class.as_str(), self.row.entry_point.as_str()),
+                ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.Slots",
+                        "Slots_GetRoutingSlotNamesImpl" | "Slots_GetContainmentSlotNamesImpl"
+                    )
+            )
     }
 
     fn new(row: Import, trace: bool) -> Result<Self, String> {
@@ -359,6 +365,16 @@ fn native_forwarder(
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetRoutingSlotNamesImpl") => (
+                Pointer,
+                &[Scalar("u64")],
+                "crate::slots::slot_names(_arg0, crate::slots::SlotCategory::Routing)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetContainmentSlotNamesImpl") => (
+                Pointer,
+                &[Scalar("u64")],
+                "crate::slots::slot_names(_arg0, crate::slots::SlotCategory::Containment)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_AddStairPortals") => (
                 Scalar("i8"), &[Scalar("u64")],
@@ -587,6 +603,12 @@ fn native_forwarder(
                 Scalar("u64"),
                 &[],
                 "crate::saved_native_reader::global_object_manager_id()",
+            ),
+            ("ScriptCore.World", "World_GetSunriseTime") => (
+                Scalar("f32"), &[], "crate::sky_time::sunrise()",
+            ),
+            ("ScriptCore.World", "World_GetSunsetTime") => (
+                Scalar("f32"), &[], "crate::sky_time::sunset()",
             ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
@@ -1235,6 +1257,31 @@ mod tests {
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn slot_names_use_a_managed_array_alias() {
+        for entry_point in [
+            "Slots_GetRoutingSlotNamesImpl",
+            "Slots_GetContainmentSlotNamesImpl",
+        ] {
+            let mut declaration = import(0x0600_07fa, "Sims3Common.dll", entry_point, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Slots");
+            declaration["arguments"] = json!([{ "name": "guid", "kind": "u64" }]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (original, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(original.contains("core::ptr::null_mut()"));
+            assert!(!original.contains("crate::slots::slot_names("));
+            assert!(alias.contains("crate::slots::slot_names("));
+        }
     }
 
     #[test]

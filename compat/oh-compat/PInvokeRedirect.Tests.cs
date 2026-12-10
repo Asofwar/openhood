@@ -78,6 +78,7 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckSlotNamesResult();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -103,6 +104,20 @@ internal static class PInvokeRedirectTests
             "late cleanup cannot release a later result");
         IntPtr rejected = ParseXml(parse, Encoding.UTF8.GetBytes("<!DOCTYPE root [<!ENTITY x 'value'>]><root>&x;</root>"));
         Require(rejected == IntPtr.Zero, "DTD resource is rejected");
+    }
+
+    private static void CheckSlotNamesResult()
+    {
+        var marshaler = SlotNamesMarshaler.GetInstance(string.Empty);
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "empty slot result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(uint) * 4);
+        Marshal.WriteInt32(buffer, 3);
+        Marshal.WriteInt32(buffer, sizeof(uint), -1);
+        Marshal.WriteInt32(buffer, sizeof(uint) * 2, 0);
+        Marshal.WriteInt32(buffer, sizeof(uint) * 3, 14);
+        var names = (uint[])marshaler.MarshalNativeToManaged(buffer);
+        Require(names.Length == 3 && names[0] == uint.MaxValue && names[1] == 0 && names[2] == 14,
+            "slot result preserves order and unsigned values");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)

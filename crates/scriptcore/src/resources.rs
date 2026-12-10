@@ -139,48 +139,12 @@ fn mount_player_vfs(
     Vfs::with_cache(install.sources().to_vec(), cache)
 }
 
-/// A failed AUDT stream masks the same full TGI. Other groups may still supply the event.
-pub(super) fn object_sound_stream_deleted(name: &str) -> Result<bool> {
-    deleted_audio_stream(player_vfs()?, name)
-}
-
+#[cfg(test)]
 pub(super) fn deleted_audio_stream(vfs: &Vfs, name: &str) -> Result<bool> {
-    let event = oh_formats::audio_tuning::event_key(name);
-    let modifiers = oh_formats::audio_tuning::event_key("modifiers");
-    for candidate in vfs
-        .iter_type(modifiers.type_id)
-        .filter(|candidate| candidate.tgi().instance == modifiers.instance)
-    {
-        match vfs.read(&candidate) {
-            Ok(bytes) if oh_formats::audio_tuning::has_modifier(&bytes, name)? => return Ok(false),
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<oh_dbpf::DbpfError>(),
-                    Some(oh_dbpf::DbpfError::NoResourceStream(_))
-                ) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let mut masked = false;
-    for resource in vfs
-        .iter_type(event.type_id)
-        .filter(|resource| resource.tgi().instance == event.instance)
-    {
-        match vfs.read(&resource) {
-            Ok(_) => return Ok(false),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<oh_dbpf::DbpfError>(),
-                    Some(oh_dbpf::DbpfError::NoResourceStream(_))
-                ) =>
-            {
-                masked = true
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(masked)
+    Ok(matches!(
+        crate::object_audio::event_stream(vfs, name)?,
+        crate::object_audio::EventStream::Deleted
+    ))
 }
 
 pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {

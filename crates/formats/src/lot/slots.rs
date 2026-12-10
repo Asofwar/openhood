@@ -5,27 +5,68 @@ use super::{finite_float, Error};
 /// DBPF resource type of an RSLT slot table.
 pub const RSLT_TYPE: u32 = 0xd304_4521;
 
-const CONTAINER_SLOT_SIZE: usize = 58;
-const ROUTING_MATRIX_SIZE: usize = 48;
-const ROUTING_TABLE: &str = "RSLT routing table";
-const ROUTING_MATRIX: &str = "RSLT routing slot matrix";
+const SLOT_MATRIX_SIZE: usize = 48;
+const SLOT_OFFSET_SIZE: usize = 28;
+const SLOT_TABLE: &str = "RSLT slot table";
+const SLOT_MATRIX: &str = "RSLT slot matrix";
 
-/// One routing slot from an RSLT v4 block, in serialized order.
+/// A static slot from the routing or containment block of an RSLT v4 resource.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RoutingSlot {
+pub struct StaticSlot {
     /// The slot name hash.
     pub name_hash: u32,
     /// The recorded bone name hash.
     pub bone_hash: u32,
-    /// The routing slot flags.
-    pub flags: u32,
+    /// Containment slot flags. Routing slots have no flags in the resource.
+    pub flags: Option<u32>,
     /// The three rows of the local affine matrix. The last column is translation.
     pub matrix: [[f32; 4]; 3],
+    position_offset: bool,
 }
 
-/// Reads the routing slots from the sole RSLT v4 block of an RCOL resource.
-/// Slot categories following the routing table remain opaque.
-pub fn parse_routing_slots(input: &[u8]) -> Result<Vec<RoutingSlot>, Error> {
+/// The routing and containment rows of an RSLT v4 resource.
+#[derive(Debug)]
+pub struct SlotTable {
+    /// The routing slots in serialized order.
+    pub routing: Vec<StaticSlot>,
+    /// The containment slots in serialized order.
+    pub containment: Vec<StaticSlot>,
+}
+
+impl SlotTable {
+    /// Resolves a static attachment using the runtime's routing-before-containment lookup.
+    ///
+    /// Rows requiring slot offsets or live floor geometry remain unsupported.
+    pub fn static_placement_matrix(&self, name: u32) -> Option<[[f32; 4]; 3]> {
+        if name == 0 {
+            return None;
+        }
+        let slot = self
+            .routing
+            .iter()
+            .chain(&self.containment)
+            .find(|slot| slot.name_hash == name)?;
+        (!slot.position_offset && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
+    }
+}
+
+/// Reads the static routing slots in serialized order.
+pub fn parse_routing_slots(input: &[u8]) -> Result<Vec<StaticSlot>, Error> {
+    Ok(parse_slot_table(input)?.routing)
+}
+
+/// Reads the static containment slot names in serialized order.
+pub fn parse_containment_slot_names(input: &[u8]) -> Result<Vec<u32>, Error> {
+    Ok(parse_slot_table(input)?
+        .containment
+        .into_iter()
+        .map(|slot| slot.name_hash)
+        .collect())
+}
+
+/// Reads the routing and containment rows from the sole RSLT v4 block.
+/// Slot categories following the containment table remain opaque.
+pub fn parse_slot_table(input: &[u8]) -> Result<SlotTable, Error> {
     let resource = rcol::parse(input)?;
     let mut blocks = resource
         .chunks
@@ -44,22 +85,38 @@ pub fn parse_routing_slots(input: &[u8]) -> Result<Vec<RoutingSlot>, Error> {
             version,
         });
     }
-    let containers = reader.count()?;
-    let count = reader.count()?;
+    let routing_count = reader.count()?;
+    let containment_count = reader.count()?;
     reader.skip_items(3, 4)?;
-    reader.skip_items(containers, CONTAINER_SLOT_SIZE)?;
+    let routing = read_rows(&mut reader, routing_count, false)?;
+    let containment = read_rows(&mut reader, containment_count, true)?;
+    Ok(SlotTable {
+        routing,
+        containment,
+    })
+}
 
-    let words_size = count
-        .checked_mul(4)
-        .ok_or(Error::Truncated(ROUTING_TABLE))?;
+fn read_rows(
+    reader: &mut Reader<'_>,
+    count: usize,
+    is_containment: bool,
+) -> Result<Vec<StaticSlot>, Error> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let words_size = count.checked_mul(4).ok_or(Error::Truncated(SLOT_TABLE))?;
     let matrices_size = count
-        .checked_mul(ROUTING_MATRIX_SIZE)
-        .ok_or(Error::Truncated(ROUTING_TABLE))?;
-    let mut names = Reader::new(reader.take(words_size)?, ROUTING_TABLE);
-    let mut bones = Reader::new(reader.take(words_size)?, ROUTING_TABLE);
-    let mut flags = Reader::new(reader.take(words_size)?, ROUTING_TABLE);
-    let mut matrices = Reader::new(reader.take(matrices_size)?, ROUTING_MATRIX);
-
+        .checked_mul(SLOT_MATRIX_SIZE)
+        .ok_or(Error::Truncated(SLOT_TABLE))?;
+    let mut names = Reader::new(reader.take(words_size)?, SLOT_TABLE);
+    let mut bones = Reader::new(reader.take(words_size)?, SLOT_TABLE);
+    let mut flags = if is_containment {
+        Some(Reader::new(reader.take(words_size)?, SLOT_TABLE))
+    } else {
+        None
+    };
+    let mut matrices = Reader::new(reader.take(matrices_size)?, SLOT_MATRIX);
+    let offsets = reader.count()?;
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(count)
@@ -67,16 +124,24 @@ pub fn parse_routing_slots(input: &[u8]) -> Result<Vec<RoutingSlot>, Error> {
     for _ in 0..count {
         let mut matrix = [[0.0; 4]; 3];
         for value in matrix.iter_mut().flatten() {
-            *value = finite_float(&mut matrices, ROUTING_MATRIX)?;
+            *value = finite_float(&mut matrices, SLOT_MATRIX)?;
         }
-        slots.push(RoutingSlot {
+        slots.push(StaticSlot {
             name_hash: names.word()?,
             bone_hash: bones.word()?,
-            flags: flags.word()?,
+            flags: flags.as_mut().map(Reader::word).transpose()?,
             matrix,
+            position_offset: false,
         });
     }
-
+    for _ in 0..offsets {
+        let index = reader.count()?;
+        let slot = slots
+            .get_mut(index)
+            .ok_or(Error::Invalid("RSLT slot offset index"))?;
+        reader.skip(SLOT_OFFSET_SIZE - 4)?;
+        slot.position_offset = true;
+    }
     Ok(slots)
 }
 
@@ -105,42 +170,62 @@ mod tests {
         bytes
     }
 
-    fn routing_block() -> Vec<u8> {
+    fn mixed_block() -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
-        for word in [4u32, 1, 2, 0, 0, 0] {
+        for word in [4u32, 2, 2, 0, 0, 0, 14, 5, 21, 0] {
             chunk.extend_from_slice(&word.to_le_bytes());
         }
-        chunk.extend_from_slice(&[0xa5; 58]);
-        for word in [14u32, 5, 21, 0, 0x4000_0001, 0x100] {
+        for value in [FIRST_MATRIX, SECOND_MATRIX]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        for word in [1u32, 1, 0, 0, 0, 0, 0, 0, 5, 9, 23, 0, 0x100, 0x0080_0000] {
             chunk.extend_from_slice(&word.to_le_bytes());
         }
-        for row in [FIRST_MATRIX, SECOND_MATRIX].into_iter().flatten() {
-            for value in row {
-                chunk.extend_from_slice(&value.to_le_bytes());
-            }
+        for value in [SECOND_MATRIX, FIRST_MATRIX]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            chunk.extend_from_slice(&value.to_le_bytes());
         }
+        chunk.extend_from_slice(&0u32.to_le_bytes());
         chunk
     }
 
     #[test]
-    fn reads_routing_slots_in_serialized_order() {
+    fn reads_distinct_routing_and_containment_slots_in_serialized_order() {
+        let bytes = rcol(&mixed_block());
         assert_eq!(
-            parse_routing_slots(&rcol(&routing_block())).unwrap(),
+            parse_routing_slots(&bytes).unwrap(),
             [
-                RoutingSlot {
+                StaticSlot {
                     name_hash: 14,
                     bone_hash: 21,
-                    flags: 0x4000_0001,
+                    flags: None,
                     matrix: FIRST_MATRIX,
+                    position_offset: false,
                 },
-                RoutingSlot {
+                StaticSlot {
                     name_hash: 5,
                     bone_hash: 0,
-                    flags: 0x100,
+                    flags: None,
                     matrix: SECOND_MATRIX,
+                    position_offset: true,
                 },
             ],
         );
+        assert_eq!(parse_containment_slot_names(&bytes).unwrap(), [5, 9]);
+        let slots = parse_slot_table(&bytes).unwrap();
+        assert_eq!(slots.containment[0].flags, Some(0x100));
+        assert_eq!(slots.containment[0].matrix, SECOND_MATRIX);
+        assert_eq!(slots.static_placement_matrix(14), Some(FIRST_MATRIX));
+        // A same-name route with an offset still precedes the containment row.
+        assert_eq!(slots.static_placement_matrix(5), None);
+        assert_eq!(slots.static_placement_matrix(9), None);
     }
 
     #[test]
@@ -149,21 +234,50 @@ mod tests {
         chunk.extend_from_slice(&4u32.to_le_bytes());
         chunk.extend_from_slice(&[0; 20]);
         assert!(parse_routing_slots(&rcol(&chunk)).unwrap().is_empty());
+        assert!(parse_containment_slot_names(&rcol(&chunk))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn reads_containment_when_routing_has_no_rows() {
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 1, 0, 0, 0, 33, 0, 4] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        for value in FIRST_MATRIX.into_iter().flatten() {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        let bytes = rcol(&chunk);
+        assert_eq!(parse_containment_slot_names(&bytes).unwrap(), [33]);
+        assert_eq!(
+            parse_slot_table(&bytes)
+                .unwrap()
+                .static_placement_matrix(33),
+            Some(FIRST_MATRIX)
+        );
     }
 
     #[test]
     fn rejects_a_truncated_routing_table_or_inconsistent_count() {
-        let mut chunk = routing_block();
+        let mut chunk = mixed_block();
         for end in 0..chunk.len() {
             assert!(parse_routing_slots(&rcol(&chunk[..end])).is_err());
         }
         chunk[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_routing_slots(&rcol(&chunk)).is_err());
+        let mut chunk = mixed_block();
+        chunk[144..148].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            parse_slot_table(&rcol(&chunk)),
+            Err(Error::Invalid("RSLT slot offset index"))
+        ));
     }
 
     #[test]
     fn rejects_unsupported_versions_and_nonfinite_matrices() {
-        let mut chunk = routing_block();
+        let mut chunk = mixed_block();
         chunk[4..8].copy_from_slice(&3u32.to_le_bytes());
         assert!(matches!(
             parse_routing_slots(&rcol(&chunk)),
@@ -174,10 +288,10 @@ mod tests {
         ));
         chunk[4..8].copy_from_slice(&4u32.to_le_bytes());
         let end = chunk.len();
-        chunk[end - 4..].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        chunk[end - 8..end - 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(matches!(
             parse_routing_slots(&rcol(&chunk)),
-            Err(Error::Invalid("RSLT routing slot matrix"))
+            Err(Error::Invalid("RSLT slot matrix"))
         ));
     }
 
@@ -189,11 +303,11 @@ mod tests {
             payload in proptest::collection::vec(any::<u8>(), 0..2048),
         ) {
             let mut chunk = b"RSLT".to_vec();
-            for word in [4u32, containers, routing_slots, 0, 0, 0] {
+            for word in [4u32, routing_slots, containers, 0, 0, 0] {
                 chunk.extend_from_slice(&word.to_le_bytes());
             }
             chunk.extend_from_slice(&payload);
-            let _ = parse_routing_slots(&rcol(&chunk));
+            let _ = parse_slot_table(&rcol(&chunk));
         }
     }
 }

@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{anyhow, ensure, Result};
 use oh_dbpf::{Package, Tgi};
 
-use crate::world_name::WorldIdentity;
+use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
 struct SavedWorld {
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
     identity: Option<WorldIdentity>,
+    sky_times: Option<SkyTimes>,
 }
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
@@ -31,6 +32,7 @@ impl Drop for SavedWorldMount {
 pub(crate) fn mount_saved_world(
     package: Arc<Package>,
     identity: Option<WorldIdentity>,
+    sky_times: Option<SkyTimes>,
 ) -> Result<SavedWorldMount> {
     let mut entries = HashMap::with_capacity(package.entries().len());
     for (index, entry) in package.entries().iter().enumerate() {
@@ -48,6 +50,7 @@ pub(crate) fn mount_saved_world(
             package,
             entries,
             identity,
+            sky_times,
         });
     }
     Ok(SavedWorldMount { _guard: () })
@@ -60,6 +63,15 @@ pub(crate) fn world_identity() -> Option<WorldIdentity> {
         .ok()?
         .as_ref()
         .map_or(Some(WorldIdentity::UNDEFINED), |world| world.identity)
+}
+
+/// Returns the active world's sky snapshot or the original no-world value.
+pub(crate) fn sky_times() -> Option<SkyTimes> {
+    SAVED_WORLD
+        .lock()
+        .ok()?
+        .as_ref()
+        .map_or(Some(SkyTimes::UNLOADED), |world| world.sky_times)
 }
 
 /// Checks whether a precise key exists in the mounted save world.
@@ -114,7 +126,7 @@ mod tests {
         identity: Option<WorldIdentity>,
         load: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        let _ownership = mount_saved_world(package, identity)?;
+        let _ownership = mount_saved_world(package, identity, None)?;
         load()
     }
 
@@ -136,14 +148,20 @@ mod tests {
             name: 42,
             world_type: 2,
         };
-        let ownership = mount_saved_world(Arc::clone(&package), Some(identity))?;
+        let times = SkyTimes {
+            sunrise: 5.0,
+            sunset: 19.0,
+        };
+        let ownership = mount_saved_world(Arc::clone(&package), Some(identity), Some(times))?;
         assert_eq!(world_identity(), Some(identity));
+        assert_eq!(sky_times(), Some(times));
         #[cfg(native_stubs)]
         assert_eq!(crate::world_name::current_type(), 2);
         assert!(contains(&KEY));
-        assert!(mount_saved_world(Arc::clone(&package), None).is_err());
+        assert!(mount_saved_world(Arc::clone(&package), None, None).is_err());
         drop(ownership);
         assert_eq!(world_identity(), Some(WorldIdentity::UNDEFINED));
+        assert_eq!(sky_times(), Some(SkyTimes::UNLOADED));
         #[cfg(native_stubs)]
         assert_eq!(crate::world_name::current_type(), -1);
         assert!(!contains(&KEY));
