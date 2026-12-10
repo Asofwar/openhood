@@ -43,9 +43,11 @@ $memory = Get-Content -Raw -LiteralPath (Join-Path $out 'process-memory.json') |
 ```powershell
 $slot = 'D:\OpenHood\P01-Saves\Family.sims3' # Абсолютный путь к эталонному слоту
 $out = Join-Path $PWD ('p01-profile-' + [guid]::NewGuid().ToString('N'))
-rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace --script-boot-save $slot --script-boot-saved-profile --script-boot-seed 1 --script-boot-seconds 300 --script-boot-output $out
+rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace --script-boot-save $slot --script-boot-saved-profile --script-boot-seed 1 --script-boot-output $out
 ```
 
+По умолчанию на загрузку и замер вместе отводится час реального времени.
+Лимит можно изменить через `--script-boot-seconds`.
 Для захвата Tracy в том же окне добавь `--script-boot-profile` и подключи
 локальный сборщик. Замер начинается после успешной загрузки и регистрации
 цикла живой сцены. До регистрации движок должен дождаться завершения

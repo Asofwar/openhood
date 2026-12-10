@@ -41,8 +41,8 @@ struct Args {
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
-    /// Maximum duration of the managed boot process, in seconds.
-    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=300))]
+    /// Maximum run time in seconds (default: 30 for startup, 3600 for a saved profile).
+    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
     #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
@@ -71,6 +71,17 @@ struct Args {
     script_boot_child: bool,
 }
 
+impl Args {
+    fn boot_timeout(&self) -> Duration {
+        let default = if self.script_boot_saved_profile {
+            3600
+        } else {
+            30
+        };
+        Duration::from_secs(self.script_boot_seconds.unwrap_or(default))
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.script_boot_trace {
@@ -83,7 +94,7 @@ fn main() -> Result<()> {
         }
         return script_boot_report::run(
             args.script_boot_output.as_deref(),
-            Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
+            args.boot_timeout(),
             args.script_boot_world.as_deref(),
             args.script_boot_save.as_deref(),
             script_boot_report::Capture {
@@ -148,4 +159,24 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|error| anyhow!("cannot open the game window: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_profile_allows_time_for_fifty_game_hours() {
+        let mut args = vec!["openhood", "--script-boot-trace"];
+        let parse = |args: &[&str]| Args::try_parse_from(args).unwrap().boot_timeout().as_secs();
+        assert_eq!(parse(&args), 30);
+        args.extend([
+            "--script-boot-save",
+            "Aurora.sims3",
+            "--script-boot-saved-profile",
+        ]);
+        assert_eq!(parse(&args), 3600);
+        args.extend(["--script-boot-seconds", "7200"]);
+        assert_eq!(parse(&args), 7200);
+    }
 }
