@@ -58,9 +58,9 @@
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
 $env:OPENHOOD_USER_DIR = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Electronic Arts\The Sims 3'
-rtk proxy cargo run --release --locked -p oh-tools --bin s3inspect -- cas-presets
-rtk proxy cargo test --release --locked -p oh-tools --test installed_cas_presets -- --ignored --nocapture
-rtk proxy cargo test --release --locked -p oh-tools --test installed_dependency_sources -- --ignored --nocapture
+cargo run --release --locked -p oh-tools --bin s3inspect -- cas-presets
+cargo test --release --locked -p oh-tools --test installed_cas_presets -- --ignored --nocapture
+cargo test --release --locked -p oh-tools --test installed_dependency_sources -- --ignored --nocapture
 ```
 
 Флаг `--issues` добавляет в stderr отдельные строки с корневым TGI, ключом проблемной зависимости и причиной.

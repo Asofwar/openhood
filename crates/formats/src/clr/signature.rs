@@ -378,6 +378,25 @@ fn signed(data: &mut &[u8]) -> Result<i32, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_signature_blobs_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            // A resolver that accepts every token keeps the parser on its own
+            // nesting and length checks.
+            let resolve = |_token: u32, depth: usize| {
+                if depth >= MAX_NESTING {
+                    Err(Error::Invalid("fixture nesting"))
+                } else {
+                    Ok(TypeShape::Primitive(PrimitiveType::Object))
+                }
+            };
+            let _ = method(&bytes, &resolve);
+            let _ = field(&bytes, &resolve);
+            let _ = type_spec(&bytes, &resolve, 0);
+        }
+    }
 
     #[test]
     fn reads_generic_byref_and_multidimensional_array_shapes() {

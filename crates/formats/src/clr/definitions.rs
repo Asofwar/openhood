@@ -180,9 +180,11 @@ impl Model<'_> {
 mod tests {
     use super::*;
     use crate::clr::{PrimitiveType, Streams};
+    use proptest::prelude::*;
 
-    #[test]
-    fn definitions_and_imports_share_shapes_and_keep_owners() -> Result<(), Error> {
+    /// Synthetic `#~`, `#Strings` and `#Blob` streams covering every table
+    /// that definitions and canonical references read.
+    fn fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let mut strings = vec![0];
         let mut string = |value: &str| {
             let index = strings.len() as u16;
@@ -303,6 +305,22 @@ mod tests {
         for (_, rows) in rows {
             tables.extend(rows.into_iter().flatten());
         }
+        (tables, strings, blobs)
+    }
+
+    fn model<'a>(tables: &'a [u8], strings: &'a [u8], blobs: &'a [u8]) -> Result<Model<'a>, Error> {
+        Model::new(Tables::new(Streams {
+            tables,
+            strings,
+            blobs: Some(blobs),
+            version: "fixture",
+            delta: false,
+        })?)
+    }
+
+    #[test]
+    fn definitions_and_imports_share_shapes_and_keep_owners() -> Result<(), Error> {
+        let (tables, strings, blobs) = fixture();
         let model = Model::new(Tables::new(Streams {
             tables: &tables,
             strings: &strings,
@@ -365,6 +383,41 @@ mod tests {
         assert_eq!(result.forwards[2].name, "Fixture.External");
         assert_eq!(result.forwards[2].target_assembly, None);
         Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn corrupted_streams_never_panic(
+            edits in prop::collection::vec((0usize..3, any::<prop::sample::Index>(), any::<u8>()), 1..16),
+            truncate in prop::option::of((0usize..3, any::<prop::sample::Index>())),
+        ) {
+            let mut streams = {
+                let (tables, strings, blobs) = fixture();
+                [tables, strings, blobs]
+            };
+            for (stream, index, value) in edits {
+                let stream = &mut streams[stream];
+                let position = index.index(stream.len());
+                stream[position] = value;
+            }
+            if let Some((stream, index)) = truncate {
+                let stream = &mut streams[stream];
+                let length = index.index(stream.len() + 1);
+                stream.truncate(length);
+            }
+            let [tables, strings, blobs] = &streams;
+            if let Ok(model) = model(tables, strings, blobs) {
+                let _ = model.definitions();
+                let _ = model.canonical_library_references();
+            }
+        }
+
+        #[test]
+        fn arbitrary_images_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = definition_inventory(&bytes);
+            let _ = crate::clr::inventory(&bytes);
+            let _ = crate::clr::canonical_library_references(&bytes);
+        }
     }
 
     fn shorts(values: &[u16]) -> Vec<u8> {
