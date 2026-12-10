@@ -72,7 +72,6 @@ namespace OpenHood.Compat
             internal object Household;
             internal uint Reader;
             internal bool Prepared;
-            internal object Household;
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
             internal bool InitializingSavedObjects;
