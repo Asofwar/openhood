@@ -495,6 +495,9 @@ fn finish_gpu_work(device: &wgpu::Device, validation: wgpu::ErrorScopeGuard) -> 
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+mod stock_callback;
+
 #[cfg(test)]
 static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 

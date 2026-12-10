@@ -692,6 +692,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::clear_room_marker_seed(_arg0, _arg1);",
             ),
+            ("ScriptCore.World", "World_LotSetDetailPriority") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_lot_detail::set_priority(_arg0, _arg1);",
+            ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
                 &[AbiKind::Aggregate(16)],
@@ -1039,6 +1043,27 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn forwards_the_installed_lot_detail_priority_signature() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common",
+            "World_LotSetDetailPriority",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"lot", "kind":"u64"}, {"name":"priority", "kind":"i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_lot_detail::set_priority(_arg0, _arg1);"));
+        declaration["arguments"][1]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

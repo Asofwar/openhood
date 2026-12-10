@@ -14,7 +14,9 @@ internal static class Tests
     {
         if (args.Length == 1 && args[0] == "--native-frame-wait")
         {
-            FrameWaitNeedsAnEvaluatorEvenAfterWake();
+            FrameWaitReportsMissingProducer();
+            RegisteredFrameDeliversItsTaskResult();
+            DetailedLotWaitRunsOnWorldPasses();
             return;
         }
         OrdersValuesAndKeepsEqualPrioritiesStable();
@@ -29,7 +31,7 @@ internal static class Tests
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
-        RetainsFrameCallbackAcrossTheHeadlessWait();
+        ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
         Check(AssemblyRewriter.RegisterDependency(unrelated), "first registered dependency");
@@ -39,36 +41,24 @@ internal static class Tests
         AssemblyRewriter.ClearDependencies();
     }
 
-    [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_cancel", ExactSpelling = true)]
-    private static extern int CancelTask(ulong id);
-
-    private static void FrameWaitNeedsAnEvaluatorEvenAfterWake()
+    private static void FrameWaitReportsMissingProducer()
     {
         const ulong id = 192;
-        using (var exited = new ManualResetEvent(false))
+        bool called = false;
+        ManagedTaskBridge.Start(id, delegate
         {
-            bool continued = false;
-            bool callbackInvoked = false;
-            ManagedTaskBridge.Start(id, delegate
+            Action<ulong, object, int, bool> callback = (caller, value, type, reset) =>
             {
-                try
-                {
-                    ManagedTaskBridge.WaitForHeadlessFrame((Action)(() => callbackInvoked = true));
-                    continued = true;
-                }
-                finally { exited.Set(); }
-            });
-            Check(ManagedTaskBridge.AdvanceTo(0) == 1, "frame waiter releases its permit");
-            Check(ManagedTaskBridge.AdvanceTo(50) == 0, "clock advancement does not wake frame waiter");
-            Check(ManagedTaskBridge.Wake(id) && ManagedTaskBridge.AdvanceTo(50) == 1,
-                "an explicit scheduler wake can run the waiter");
-            Check(!exited.WaitOne(0), "scheduler wake alone does not complete frame evaluation");
-            Check(CancelTask(id) == 1 && exited.WaitOne(5000), "cancellation releases blocked worker");
-            Check(!callbackInvoked && !continued, "cancellation does not report scene progress");
-        }
+                Check(caller == id && value is bool && !(bool)value && type == 4 && !reset,
+                    "declined frame registration returns boxed false for the running task");
+                called = true;
+            };
+            ManagedTaskBridge.WaitForFrameEvaluation(callback);
+        });
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && called, "declined request completes synchronously");
     }
 
-    private static void RetainsFrameCallbackAcrossTheHeadlessWait()
+    private static void ForwardsOriginalFrameCallback()
     {
         using (var output = new MemoryStream())
         using (var fixture = AssemblyDefinition.CreateAssembly(
@@ -100,12 +90,119 @@ internal static class Tests
             using (var rewritten = AssemblyDefinition.ReadAssembly(image))
             {
                 var body = rewritten.MainModule.GetType("ScriptCore.GameUtils").Methods[1].Body.Instructions;
-                Check(body.Count == 6 && body[2].OpCode == OpCodes.Dup
-                    && ((MethodReference)body[3].Operand).Name == entry
-                    && ((MethodReference)body[4].Operand).Name == "WaitForHeadlessFrame"
-                    && body[5].OpCode == OpCodes.Ret, "retain callback and suspend before returning");
+                Check(body.Count == 4 && body[2].OpCode == OpCodes.Call
+                    && ((MethodReference)body[2].Operand).DeclaringType.FullName == typeof(ManagedTaskBridge).FullName
+                    && ((MethodReference)body[2].Operand).Name == "WaitForFrameEvaluation",
+                    "forward the original callback exactly once");
             }
             Check(ReferenceEquals(AssemblyRewriter.Rewrite(patched), patched), "headless frame wait patched once");
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate ulong ProduceFrame(ulong lot);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int DetailStatus(ulong lot, uint flags);
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_set_lot_detail_status", ExactSpelling = true)]
+    private static extern int SetDetailMonitor(DetailStatus monitor);
+
+    private static void DetailedLotWaitRunsOnWorldPasses()
+    {
+        const ulong lotId = 73;
+        const uint flags = 0x1000000;
+        int query = 0;
+        int callbacks = 0;
+        DetailStatus monitor = (lot, selectors) =>
+        {
+            if (lot != lotId || selectors != flags)
+                return 4;
+            return ++query == 1 ? 2 : 3;
+        };
+        Check(SetDetailMonitor(monitor) == 1, "attach world lot monitor");
+        try
+        {
+            ManagedTaskBridge.Start(194, delegate
+            {
+                Action<ulong, object, int, bool> complete = (id, value, type, reset) =>
+                {
+                    Check(id == 194 && value is bool && (bool)value && type == 4 && !reset,
+                        "detailed-lot result for its original task");
+                    callbacks++;
+                };
+                ManagedTaskBridge.WaitForDetailedLots(complete, lotId, flags);
+            });
+            Check(ManagedTaskBridge.AdvanceTo(0) == 1 && query == 0, "registration suspends before first world pass");
+            Check(ManagedTaskBridge.AdvanceTo(0) == 1 && query == 1 && callbacks == 0,
+                "pending detail leaves the callback untouched");
+            Check(ManagedTaskBridge.AdvanceTo(0) == 1 && query == 2 && callbacks == 1,
+                "completed detail resumes without advancing the clock");
+        }
+        finally
+        {
+            Check(SetDetailMonitor(null) == 1, "release world lot monitor");
+            GC.KeepAlive(monitor);
+        }
+        ManagedTaskBridge.Start(195, delegate
+        {
+            Action<ulong, object, int, bool> absent = (id, value, type, reset) =>
+            {
+                Check(id == 195 && value is bool && !(bool)value && type == 4 && !reset,
+                    "missing world manager delivers boxed false");
+                callbacks++;
+            };
+            ManagedTaskBridge.WaitForDetailedLots(absent, 0, 0);
+        });
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 1, "world query starts in a new pass");
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 2, "world manager absence reported");
+    }
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_set_frame_producer", ExactSpelling = true)]
+    private static extern int SetFrameProducer(ProduceFrame producer);
+
+    private static void RegisteredFrameDeliversItsTaskResult()
+    {
+        const ulong lotId = 73;
+        const ulong task = 193;
+        var method = typeof(ManagedTaskBridge).GetMethod("WaitForSelectedFrame",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        var wait = (Action<Delegate, ulong>)Delegate.CreateDelegate(typeof(Action<Delegate, ulong>), method);
+        using (var release = new ManualResetEvent(false))
+        using (var returned = new ManualResetEvent(false))
+        {
+            ProduceFrame producer = lot => lot == lotId && release.WaitOne(5000) ? 7UL : 0UL;
+            Check(SetFrameProducer(producer) == 1, "register frame producer");
+            try
+            {
+                ManagedTaskBridge.Start(task, delegate
+                {
+                    Action<ulong, object, int, bool> callback = (id, value, type, reset) =>
+                    {
+                        Check(id == task && value is bool && (bool)value && type == 4 && !reset,
+                            "completed GPU request delivers true for the original task");
+                        returned.Set();
+                    };
+                    wait(callback, lotId);
+                });
+                Check(ManagedTaskBridge.AdvanceTo(0) == 1 && !ManagedTaskBridge.Wake(task),
+                    "renderer releases its permit and owns completion");
+                Check(!returned.WaitOne(0), "no result before producer completion");
+                release.Set();
+                var timeout = System.Diagnostics.Stopwatch.StartNew();
+                while (!returned.WaitOne(0) && timeout.ElapsedMilliseconds < 5000)
+                {
+                    ManagedTaskBridge.AdvanceTo(0);
+                    Thread.Yield();
+                }
+                Check(returned.WaitOne(0), "completed renderer request resumes at the same tick");
+            }
+            finally
+            {
+                release.Set();
+                Check(SetFrameProducer(null) == 1, "release frame producer");
+                GC.KeepAlive(producer);
+            }
         }
     }
 

@@ -826,6 +826,12 @@ namespace OpenHood.Compat
             return TryReleaseSavedObjects(nativeReaderHandle, ManagedTaskBridge.RetireParked);
         }
 
+        internal static ulong SavedHouseholdLot()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            return scope == null || scope.Household == null ? 0 : (ulong)ReadField(scope.Household, "mLotId");
+        }
+
         internal static bool HasPreparedSave()
         {
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);

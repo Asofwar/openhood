@@ -331,6 +331,57 @@ pub extern "system" fn oh_task_park() -> i8 {
     suspend(RunningTask::wait)
 }
 
+/// Requests evaluation of the selected lot and preserves the script's permit protocol.
+/// Zero is a rejected registration, one a completed frame, -1 a lost permit, and -2 a render failure.
+#[no_mangle]
+pub extern "system" fn oh_task_wait_saved_frame(lot_id: u64) -> i8 {
+    crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_saved_frame", || {
+        vec![lot_id.into()]
+    });
+    if lot_id == 0 || !crate::saved_frames::has_frame_producer() {
+        return 0;
+    }
+    let mut completed = false;
+    let resumed = suspend(|task| {
+        let frame = task.external(|| crate::saved_frames::oh_saved_produce_frame(lot_id))?;
+        completed = frame.is_some_and(|number| number != 0);
+        Ok(frame.is_some())
+    });
+    match (resumed, completed) {
+        (1, true) => 1,
+        (1, false) => -2,
+        _ => -1,
+    }
+}
+
+/// Polls the world monitor on successive simulation passes, preserving the waiting task.
+#[no_mangle]
+pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8 {
+    use oh_world::lot_detail::Status;
+    crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_detailed_lots", || {
+        vec![lot_id.into(), flags.into()]
+    });
+    loop {
+        // TS3W registers a monitor and suspends before the manager is queried.
+        if suspend(RunningTask::yield_until_next_pass) != 1 {
+            return -1;
+        }
+        let result = crate::saved_lot_detail::status(lot_id, flags);
+        if result == Status::Absent as i32 {
+            return 0;
+        }
+        if result == Status::Complete as i32 {
+            return 1;
+        }
+        if result == Status::Failed as i32 {
+            return -2;
+        }
+        if result != Status::Pending as i32 {
+            return -3;
+        }
+    }
+}
+
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;

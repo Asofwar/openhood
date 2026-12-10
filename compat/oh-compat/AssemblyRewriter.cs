@@ -91,12 +91,16 @@ namespace OpenHood.Compat
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool lockKeysRedirected = RouteLockBridge.Redirect(module);
-                bool frameWaitAdapted = ParkHeadlessFrameWait(module);
+                bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
+                    "WaitForFrameEvaluation");
+                bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
+                    "WaitForDetailedLots");
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !componentsLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !frameWaitAdapted && !continuationRedirected)
+                    && !objectCreationRedirected && !lockKeysRedirected && !frameWaitAdapted
+                    && !detailWaitAdapted && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -109,31 +113,27 @@ namespace OpenHood.Compat
             }
         }
 
-        private static bool ParkHeadlessFrameWait(ModuleDefinition module)
+        private static bool RedirectSceneWait(ModuleDefinition module, string typeName, string entry, string bridgeName)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return false;
-            var type = module.GetType("ScriptCore.GameUtils");
-            var wrapper = type == null ? null : type.Methods.SingleOrDefault(method =>
-                method.Name == "WaitForFrameEvaluation" && !method.HasParameters && method.HasBody);
-            if (wrapper == null)
+            var type = module.GetType("ScriptCore." + typeName);
+            if (type == null)
                 return false;
-            var body = wrapper.Body.Instructions;
-            if (body.Count != 4 || body[2].OpCode != OpCodes.Call || body[3].OpCode != OpCodes.Ret)
+            var bridge = typeof(ManagedTaskBridge).GetMethod(bridgeName);
+            var signature = bridge.GetParameters().Select(parameter => parameter.ParameterType.FullName);
+            var import = type.Methods.SingleOrDefault(method => method.Name == entry
+                && method.IsStatic && method.IsPInvokeImpl && method.ReturnType.FullName == "System.Void"
+                && method.PInvokeInfo.EntryPoint == entry
+                && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(signature));
+            if (import == null)
                 return false;
-            var native = body[2].Operand as MethodDefinition;
-            if (native == null || native.DeclaringType != type || !native.IsStatic || !native.IsPInvokeImpl
-                || native.PInvokeInfo.EntryPoint != "GameUtils_WaitForFrameEvaluation"
-                || native.ReturnType.FullName != "System.Void" || native.Parameters.Count != 1
-                || native.Parameters[0].ParameterType.FullName != "System.Delegate")
-                return false;
-
-            var call = body[2];
-            var il = wrapper.Body.GetILProcessor();
-            il.InsertBefore(call, il.Create(OpCodes.Dup));
-            il.InsertAfter(call, il.Create(OpCodes.Call, module.ImportReference(
-                typeof(ManagedTaskBridge).GetMethod("WaitForHeadlessFrame"))));
-            return true;
+            var calls = type.Methods.Where(method => method.HasBody).SelectMany(method => method.Body.Instructions)
+                .Where(instruction => instruction.OpCode == OpCodes.Call && ReferenceEquals(instruction.Operand, import))
+                .ToArray();
+            foreach (var call in calls)
+                call.Operand = module.ImportReference(bridge);
+            return calls.Length != 0;
         }
 
         private static bool RedirectObjectCreation(ModuleDefinition module)

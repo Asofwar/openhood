@@ -295,24 +295,36 @@ namespace OpenHood.Compat
             RequireSuccess(status, "sleep");
         }
 
-        /// <summary>Retains the script callback and yields while the headless host has no evaluated frame.</summary>
-        public static void WaitForHeadlessFrame(Delegate callback)
+        /// <summary>Reports the original task's frame result after its selected lot has rendered.</summary>
+        public static void WaitForFrameEvaluation(Delegate callback)
         {
-            if (CurrentTask() == 0)
-                throw new InvalidOperationException("Frame evaluation requires a scheduled task.");
-            try
-            {
-                // The headless child has no frame evaluation service. An unrelated
-                // explicit wake can grant a permit but cannot complete this wait.
-                while (Native.Park() == 1) { }
-                if (CurrentTask() == 0)
-                    throw new TaskCancelled();
-                throw new InvalidOperationException("Unable to suspend the frame evaluation task.");
-            }
-            finally
-            {
-                GC.KeepAlive(callback);
-            }
+            WaitForSelectedFrame(callback, BootTrace.SavedHouseholdLot());
+        }
+
+        private static void WaitForSelectedFrame(Delegate callback, ulong lotId)
+        {
+            ulong id = CurrentTask();
+            int result = Native.WaitSavedFrame(lotId);
+            if (result == -1)
+                throw new TaskCancelled();
+            if (result < 0)
+                throw new InvalidOperationException("The registered renderer did not complete the saved-lot frame.");
+            callback.DynamicInvoke(id, result == 1, 4, false);
+        }
+
+        /// <summary>Delivers the lot monitor's Boolean to the original waiting task.</summary>
+        public static void WaitForDetailedLots(Delegate callback, ulong lotId, uint flags)
+        {
+            ulong id = CurrentTask();
+            int result = Native.WaitDetailedLots(lotId, flags);
+            if (result == -1)
+                throw new TaskCancelled();
+            if (result == -3)
+                throw new NotSupportedException("Unverified detailed-lot state for lot "
+                    + lotId.ToString("X16") + ", flags " + flags.ToString("X8") + ".");
+            if (result < 0)
+                throw new InvalidOperationException("The world cannot evaluate the requested detailed lots.");
+            callback.DynamicInvoke(id, result == 1, 4, false);
         }
 
         /// <summary>Queues a suspended worker at the current tick.</summary>
@@ -560,8 +572,11 @@ namespace OpenHood.Compat
             [DllImport(Module, EntryPoint = "oh_task_sleep", ExactSpelling = true)]
             internal static extern sbyte Sleep(uint ticks);
 
-            [DllImport(Module, EntryPoint = "oh_task_park", ExactSpelling = true)]
-            internal static extern sbyte Park();
+            [DllImport(Module, EntryPoint = "oh_task_wait_saved_frame", ExactSpelling = true)]
+            internal static extern sbyte WaitSavedFrame(ulong lotId);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_detailed_lots", ExactSpelling = true)]
+            internal static extern sbyte WaitDetailedLots(ulong lotId, uint flags);
 
             [DllImport(Module, EntryPoint = "oh_task_wake", ExactSpelling = true)]
             internal static extern sbyte Wake(ulong id, sbyte assertIfNotSleeping);

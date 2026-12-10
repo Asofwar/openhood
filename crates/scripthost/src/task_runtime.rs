@@ -284,6 +284,25 @@ impl RunningTask {
         self.suspend(Scheduler::wait)
     }
 
+    /// Releases the permit during an external operation and reacquires it on dispatch.
+    /// Ordinary wakes cannot substitute for the operation. Cancellation discards its result.
+    pub fn external<T>(&mut self, operation: impl FnOnce() -> T) -> Result<Option<T>> {
+        let shared = &self.worker.shared;
+        let id = self.id();
+        {
+            let mut state = shared.lock()?;
+            state.scheduler.wait_for_external(id)?;
+            shared.changed.notify_all();
+        }
+        let result = operation();
+        let mut state = shared.lock()?;
+        if !state.scheduler.complete_external(id)? {
+            return Ok(None);
+        }
+        shared.changed.notify_all();
+        Ok(shared.wait_for_permit(id, state)?.then_some(result))
+    }
+
     /// Completes a task that currently holds the permit.
     pub fn finish(mut self) -> Result<()> {
         let mut state = self.worker.shared.lock()?;
@@ -316,6 +335,42 @@ mod tests {
 
     fn idle(runtime: &TaskRuntime) {
         assert!(runtime.wait_until_idle(TIMEOUT).unwrap());
+    }
+
+    #[test]
+    fn external_work_controls_its_own_wake_and_respects_cancellation() {
+        for cancel in [false, true] {
+            let runtime = TaskRuntime::new(0);
+            let worker = runtime.register(9).unwrap();
+            let (release, rendering) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                let mut task = worker.wait_for_start().unwrap().unwrap();
+                let frame = task
+                    .external(|| rendering.recv_timeout(TIMEOUT).unwrap())
+                    .unwrap();
+                if frame.is_some() {
+                    task.finish().unwrap();
+                }
+                frame
+            });
+            assert_eq!(runtime.dispatch(0).unwrap(), Some(9));
+            idle(&runtime);
+            assert!(!runtime.wake(9).unwrap());
+            assert!(!runtime.resume_after(9, 0).unwrap());
+            assert_eq!(runtime.dispatch(50).unwrap(), None);
+            if cancel {
+                assert!(runtime.cancel(9).unwrap());
+            }
+            release.send(7).unwrap();
+            if !cancel {
+                let start = std::time::Instant::now();
+                while runtime.dispatch(50).unwrap().is_none() {
+                    assert!(start.elapsed() < TIMEOUT);
+                    thread::yield_now();
+                }
+            }
+            assert_eq!(thread.join().unwrap(), (!cancel).then_some(7));
+        }
     }
 
     #[test]
