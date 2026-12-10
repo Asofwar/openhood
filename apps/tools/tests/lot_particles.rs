@@ -85,6 +85,8 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     assert_eq!(render(&[-0.5])?, base);
     let once = render(&[0.5])?;
     let twice = render(&[0.5, 0.5])?;
+    let near = render(&[1.])?;
+    let near_then_far = render(&[1., 0.5])?;
     let changed = once
         .iter()
         .zip(&base)
@@ -98,6 +100,16 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         .iter()
         .zip(&once)
         .any(|(a, b)| a[0] > b[0] || a[1] > b[1] || a[2] > b[2]));
+    assert!(
+        near_then_far
+            .iter()
+            .zip(&near)
+            .zip(&base)
+            .any(|((both, front), floor)| {
+                (0..3).any(|i| both[i] > front[i] && front[i] > floor[i])
+            }),
+        "near particles must not write depth over later particles"
+    );
     eprintln!(
         "{}: particle changed {changed} pixels; fully occluded below the lot floor",
         adapter.get_info().name

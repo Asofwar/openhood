@@ -36,6 +36,7 @@ pub struct ParticlePass {
 }
 
 impl ParticlePass {
+    /// Builds the non-depth-writing, straight-alpha additive Swarm pipeline.
     pub fn new(device: &Device) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Swarm particle sprite"),
@@ -159,8 +160,8 @@ impl ParticlePass {
             let first = u32::try_from(vertices.len())?;
             let [u0, v0, u1, v1] = sprite.uv;
             let (sin, cos) = sprite.rotation.sin_cos();
-            let x = (cos * right + sin * up) * sprite.size[0];
-            let y = (cos * up - sin * right) * sprite.size[1];
+            let x = (cos * right + sin * up) * (0.5 * sprite.size[0]);
+            let y = (cos * up - sin * right) * (0.5 * sprite.size[1]);
             let center = Vec3::from_array(sprite.position);
             let corners = [
                 (-x + y, [u0, v0]),

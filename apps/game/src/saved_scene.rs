@@ -541,7 +541,9 @@ mod tests {
     #[test]
     #[ignore = "requires installed game resources, the P01 save and its native bridge DLL"]
     fn renders_repeated_completed_frames_of_the_saved_lot() -> Result<()> {
-        let _test = INSTALLED_SCENE_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _test = INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let dll =
@@ -557,7 +559,10 @@ mod tests {
             let binding =
                 SavedSceneBinding::attach(Path::new(&dll), Path::new(&game), Path::new(&save))?;
             let requests = binding._worker.requests.as_ref().unwrap();
-            assert_eq!(requests.details.lock().unwrap().status(0, 0), Status::Pending);
+            assert_eq!(
+                requests.details.lock().unwrap().status(0, 0),
+                Status::Pending
+            );
             assert_eq!(produce(lot_id.wrapping_add(1)), 0);
             assert_eq!(produce(lot_id), 1);
             assert_eq!(produce(lot_id), 2);
@@ -566,9 +571,16 @@ mod tests {
             loop {
                 let frame = request_frame(requests, lot_id)?;
                 let detail = requests.details.lock().unwrap().status(0, 0);
-                ensure!(detail != Status::Failed, "saved lot detail failed: {}", frame.status.issues.join("; "));
+                ensure!(
+                    detail != Status::Failed,
+                    "saved lot detail failed: {}",
+                    frame.status.issues.join("; ")
+                );
                 if detail == Status::Complete {
-                    ensure!(frame.status.drawn > 0, "no placements reached the selected lot frame");
+                    ensure!(
+                        frame.status.drawn > 0,
+                        "no placements reached the selected lot frame"
+                    );
                     eprintln!(
                         "Saved lot {:016X}, frame {}, {} placements, {} drawn, {} loading, {} pending",
                         frame.lot_id, frame.number, frame.status.placed, frame.status.drawn,
