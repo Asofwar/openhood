@@ -232,6 +232,18 @@ impl Vfs {
             .take_while(move |row| row.tgi.type_id == type_id)
     }
 
+    /// Winning resources of a type and instance in any group, ordered as a
+    /// search through the mounted packages would meet them: from the
+    /// highest-priority package down, and in index order within a package.
+    pub fn instance_matches(&self, type_id: u32, instance: u64) -> Vec<ResourceRef> {
+        let mut matches: Vec<_> = self
+            .iter_type(type_id)
+            .filter(|row| row.tgi.instance == instance)
+            .collect();
+        matches.sort_unstable_by_key(|row| (Reverse(row.package), row.entry));
+        matches
+    }
+
     /// Visits every mounted copy of a resource type, including shadowed keys.
     ///
     /// The visitor receives the source priority, the exact key and bytes or a

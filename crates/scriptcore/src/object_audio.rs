@@ -111,12 +111,9 @@ fn suppressed(error: &anyhow::Error) -> bool {
 pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
     let event = audio_tuning::event_key(name);
     // A separately supplied property set or a name modifier can replace the event.
-    if vfs
-        .get(&Tgi {
-            type_id: 0x02B9_F662,
-            ..event
-        })
-        .is_some()
+    if !vfs
+        .instance_matches(PROPERTY_SET, event.instance)
+        .is_empty()
     {
         return Ok(EventStream::Unsupported);
     }
@@ -134,25 +131,53 @@ pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
             Err(error) => return Err(error),
         }
     }
-    let mut stream = EventStream::Unsupported;
-    for resource in vfs
-        .iter_type(event.type_id)
-        .filter(|r| r.tgi().instance == event.instance)
-    {
+    Ok(match catalog_record(vfs, event)? {
+        CatalogRecord::Present(resource, _) => EventStream::Present(resource),
+        CatalogRecord::Deleted => EventStream::Deleted,
+        CatalogRecord::Missing => EventStream::Unsupported,
+    })
+}
+
+/// An audio record found by the catalog search.
+pub(super) enum CatalogRecord<T = audio_tuning::Tuning> {
+    Present(ResourceRef, T),
+    /// Every copy of the record was removed by a suppression marker.
+    Deleted,
+    Missing,
+}
+
+/// The tuning record of an event or parent; see [`catalog_search`].
+pub(super) fn catalog_record(vfs: &Vfs, key: Tgi) -> Result<CatalogRecord> {
+    catalog_search(vfs, key, |bytes| audio_tuning::parse(bytes).ok())
+}
+
+/// The audio catalog finds a record by type and instance in any group, so
+/// an expansion's copy (the audio group with the pack's own high byte) is
+/// found as well as the base one. Packages are searched from the highest
+/// priority down and the first record that loads wins; a removed copy or
+/// one that `load` rejects hands the search to the next package.
+fn catalog_search<T>(
+    vfs: &Vfs,
+    key: Tgi,
+    load: impl Fn(&[u8]) -> Option<T>,
+) -> Result<CatalogRecord<T>> {
+    let (mut deleted, mut unreadable) = (false, false);
+    for resource in vfs.instance_matches(key.type_id, key.instance) {
         match vfs.read(&resource) {
-            Ok(_) if resource.tgi() == event && !matches!(stream, EventStream::Present(_)) => {
-                stream = EventStream::Present(resource)
-            }
-            Ok(_) => return Ok(EventStream::Unsupported),
-            Err(error) if suppressed(&error) => {
-                if !matches!(stream, EventStream::Present(_)) {
-                    stream = EventStream::Deleted;
-                }
-            }
+            Ok(bytes) => match load(&bytes) {
+                Some(record) => return Ok(CatalogRecord::Present(resource, record)),
+                None => unreadable = true,
+            },
+            Err(error) if suppressed(&error) => deleted = true,
             Err(error) => return Err(error),
         }
     }
-    Ok(stream)
+    // A record that no copy could load is not modelled as a silent event.
+    Ok(if deleted && !unreadable {
+        CatalogRecord::Deleted
+    } else {
+        CatalogRecord::Missing
+    })
 }
 
 /// The original profile option is the numeric GraphicsRules setting (1-3).
@@ -230,18 +255,27 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
 /// native lookup (0x8A8160) falls back to the parent record. `None` when a
 /// parent is a separately supplied property set.
 pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
-    let resource = vfs.get(&key).context("missing audio tuning")?;
-    let mut tuning = audio_tuning::parse(&vfs.read(&resource)?)?;
-    let mut visited = std::collections::HashSet::from([key]);
-    while let Some(mut next) = tuning.parent {
-        // In the audio catalog the default parent key refers to another AUDT.
-        if next.type_id != PROPERTY_SET || vfs.get(&next).is_some() {
+    let CatalogRecord::Present(_, mut tuning) = catalog_record(vfs, key)? else {
+        anyhow::bail!("missing audio tuning");
+    };
+    let mut visited = std::collections::HashSet::from([key.instance]);
+    while let Some(next) = tuning.parent {
+        // In the audio catalog the default parent key refers to another AUDT,
+        // found by instance like the event itself.
+        if next.type_id != PROPERTY_SET
+            || !vfs.instance_matches(PROPERTY_SET, next.instance).is_empty()
+        {
             return Ok(None);
         }
-        next.type_id = key.type_id;
-        anyhow::ensure!(visited.insert(next), "cyclic audio tuning");
-        let resource = vfs.get(&next).context("missing parent audio tuning")?;
-        tuning.inherit(audio_tuning::parse(&vfs.read(&resource)?)?);
+        anyhow::ensure!(visited.insert(next.instance), "cyclic audio tuning");
+        let parent = Tgi {
+            type_id: key.type_id,
+            ..next
+        };
+        let CatalogRecord::Present(_, parent) = catalog_record(vfs, parent)? else {
+            anyhow::bail!("missing parent audio tuning");
+        };
+        tuning.inherit(parent);
     }
     Ok(Some(tuning))
 }
@@ -336,10 +370,12 @@ fn type_limit(vfs: &Vfs, tuning: &audio_tuning::Tuning, quality: Option<i32>) ->
     let Some(column) = quality.and_then(|q| usize::try_from(q - 1).ok()) else {
         return Ok(u32::MAX);
     };
-    let Some(table) = vfs.get(&audio_tuning::event_key("polyphony")) else {
+    let table = catalog_search(vfs, audio_tuning::event_key("polyphony"), |bytes| {
+        audio_tuning::sound_type_limits(bytes).ok()
+    })?;
+    let CatalogRecord::Present(_, limits) = table else {
         return Ok(u32::MAX);
     };
-    let limits = audio_tuning::sound_type_limits(&vfs.read(&table)?)?;
     Ok(limits[audio_tuning::sound_type_index(tuning.sound_type)]
         .and_then(|row| row.get(column).copied())
         .unwrap_or(u32::MAX))
@@ -373,31 +409,18 @@ pub(crate) fn ambient_layers(
 ) -> Result<Vec<oh_audio::ambience::Layer>> {
     use oh_audio::ambience::{Layer, Placement, Switch, Target};
     use oh_formats::audio_layers;
-    let Some(manager) = vfs.get(&audio_tuning::event_key("ambiencemanager")) else {
-        return Ok(Vec::new());
-    };
     let names = audio_layers::layer_list_names(world, suffixes);
-    let Some(list) = audio_layers::layer_list(&vfs.read(&manager)?, &names)? else {
+    let manager = catalog_search(vfs, audio_tuning::event_key("ambiencemanager"), |bytes| {
+        audio_layers::layer_list(bytes, &names).ok()
+    })?;
+    let CatalogRecord::Present(_, Some(list)) = manager else {
         return Ok(Vec::new());
     };
     let mut layers = Vec::new();
     for name in list {
         let key = audio_tuning::event_key(&name);
-        // Expansion content keeps the audio group in the low 24 bits and
-        // adds its own high byte; the base record wins when both exist.
-        let Some(resource) = vfs.get(&key).or_else(|| {
-            vfs.iter_type(key.type_id).find(|r| {
-                r.tgi().instance == key.instance && r.tgi().group & 0x00FF_FFFF == key.group
-            })
-        }) else {
-            continue;
-        };
-        let bytes = match vfs.read(&resource) {
-            Ok(bytes) => bytes,
-            Err(error) if suppressed(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let Some(layer) = audio_layers::parse_layer(&bytes)? else {
+        let found = catalog_search(vfs, key, |bytes| audio_layers::parse_layer(bytes).ok())?;
+        let CatalogRecord::Present(_, Some(layer)) = found else {
             continue;
         };
         let switches = layer
@@ -884,6 +907,145 @@ mod tests {
         );
         // Another world falls back to the plain list.
         assert!(ambient_layers(&vfs, Some("Riverview"), &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_copies_are_found_by_instance_in_package_priority() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("stove_test");
+        let pack = Tgi {
+            group: 0x7800_0000 | event.group,
+            ..event
+        };
+        let parent = Tgi {
+            instance: 0x91,
+            ..pack
+        };
+        let gain = |value: f32| (0x25DF_0108u32, 0x0Du16, 0u16, value.to_be_bytes().to_vec());
+        let encode = |r: &[(u32, u16, u16, Vec<u8>)]| {
+            tuning_record(
+                &r.iter()
+                    .map(|(k, t, f, v)| (*k, *t, *f, v.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let parent_ref = (0x5F63_17D5u32, 0x03E8u16, 0x001Cu16, {
+            let mut v = 1u32.to_be_bytes().to_vec();
+            v.extend(16u32.to_be_bytes());
+            v.extend(parent_value(parent.instance));
+            v
+        });
+        let write = |name: &str, entries: &[(Tgi, Vec<u8>)]| -> Result<std::path::PathBuf> {
+            let mut package = PackageWriter::new();
+            for (key, bytes) in entries {
+                package.add(*key, bytes, false)?;
+            }
+            let file = scratch.path().join(name);
+            std::fs::write(&file, package.finish()?)?;
+            Ok(file)
+        };
+        let base = write("base.package", &[(event, encode(&[gain(0.5)]))])?;
+        // The pack's copy lives in its own group and inherits its gain from
+        // a parent that only the pack carries; an unreadable copy in an
+        // even higher package is passed over.
+        let addon = write(
+            "addon.package",
+            &[
+                (pack, encode(std::slice::from_ref(&parent_ref))),
+                (parent, encode(&[gain(0.25)])),
+            ],
+        )?;
+        let broken = write(
+            "broken.package",
+            &[(
+                Tgi {
+                    group: 0x0800_0000 | event.group,
+                    ..event
+                },
+                vec![0, 0, 0, 9],
+            )],
+        )?;
+        let vfs = Vfs::new(vec![
+            PackageSource::new(&base, 0),
+            PackageSource::new(&addon, 10),
+            PackageSource::new(&broken, 20),
+        ])?;
+        let EventStream::Present(found) = event_stream(&vfs, "stove_test")? else {
+            panic!("the pack's copy is found");
+        };
+        assert_eq!(found.tgi(), pack);
+        let tuning = inherited(&vfs, event)?.context("parent in the pack's group")?;
+        assert_eq!(tuning.gain, Some(0.25));
+        // Without the pack the base copy is the event again.
+        let vfs = Vfs::new(vec![PackageSource::new(&base, 0)])?;
+        let tuning = inherited(&vfs, pack)?.context("base copy by instance")?;
+        assert_eq!(tuning.gain, Some(0.5));
+        Ok(())
+    }
+
+    /// Every installed audio record in the audio group of any pack is
+    /// looked up by instance; prints only counts.
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_events_resolve_across_expansion_groups() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        let base = audio_tuning::event_key("");
+        let instances: std::collections::BTreeSet<u64> = vfs
+            .iter_type(base.type_id)
+            .filter(|r| r.tgi().group & 0x00FF_FFFF == base.group)
+            .map(|r| r.tgi().instance)
+            .collect();
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for &instance in &instances {
+            let key = Tgi { instance, ..base };
+            let exact_only = vfs.instance_matches(base.type_id, instance).len() == 1
+                && vfs.get(&key).is_some_and(|r| vfs.read(&r).is_ok());
+            *counts.entry("exact key only").or_default() += usize::from(exact_only);
+            let found = match catalog_record(&vfs, key)? {
+                CatalogRecord::Deleted => "deleted",
+                CatalogRecord::Missing => "missing",
+                CatalogRecord::Present(resource, _) => {
+                    if resource.tgi().group != base.group {
+                        *counts.entry("pack copy wins").or_default() += 1;
+                    }
+                    match inherited(&vfs, resource.tgi()) {
+                        Ok(Some(tuning)) => match tuning.samples.as_deref() {
+                            Some(samples) if !samples.is_empty() => {
+                                let at = |group| {
+                                    samples.iter().all(|sample| {
+                                        vfs.get(&Tgi {
+                                            type_id: AUDIO_SNR,
+                                            group,
+                                            instance: sample.instance,
+                                        })
+                                        .is_some()
+                                    })
+                                };
+                                if at(resource.tgi().group) {
+                                    "samples in record group"
+                                } else if at(base.group) {
+                                    "samples only in base group"
+                                } else {
+                                    "samples missing"
+                                }
+                            }
+                            _ => "no samples",
+                        },
+                        Ok(None) => "property set parent",
+                        Err(_) => "broken parent chain",
+                    }
+                }
+            };
+            *counts.entry(found).or_default() += 1;
+        }
+        println!("{} instances: {counts:?}", instances.len());
+        assert_eq!(counts.get("broken parent chain"), None);
         Ok(())
     }
 
