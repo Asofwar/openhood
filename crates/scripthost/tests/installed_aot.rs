@@ -16,7 +16,9 @@ const PHASE: &str = "OPENHOOD_AOT_TEST_PHASE";
 #[test]
 #[ignore = "requires the installed game, Mono with clang.exe and link.exe, and the locally built oh-compat"]
 fn installed_assemblies_load_precompiled_modules() -> Result<()> {
-    let cache_root = match std::env::var_os("OPENHOOD_AOT_DIR") {
+    // A separate root: this test loads without native aliases, so its keys differ
+    // from the game's and compiling them would replace the game's entries.
+    let cache_root = match std::env::var_os("OPENHOOD_AOT_TEST_DIR") {
         Some(root) => PathBuf::from(root),
         None => std::env::temp_dir().join("openhood-aot-test"),
     };
@@ -58,7 +60,7 @@ fn installed_assemblies_load_precompiled_modules() -> Result<()> {
             "--nocapture",
         ])
         .env(PHASE, "verify")
-        .env("OPENHOOD_AOT_DIR", &cache_root)
+        .env("OPENHOOD_AOT_TEST_DIR", &cache_root)
         .status()?;
     ensure!(
         status.success(),

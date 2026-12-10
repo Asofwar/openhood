@@ -56,6 +56,7 @@ pub(crate) fn precompile() -> Result<()> {
         return Ok(());
     };
     println!("AOT cache: {}", cache.root().display());
+    let fingerprint = input_fingerprint(&cache)?;
     println!(
         "Loaded {} images in {:.1} s",
         load.aot.images.len(),
@@ -64,6 +65,7 @@ pub(crate) fn precompile() -> Result<()> {
     report_load(&mut host, &cache, &load.aot)?;
     let pending = load.aot.pending().count();
     if pending == 0 {
+        cache.mark_complete(&fingerprint, &load.aot)?;
         println!("AOT cache is complete");
         return Ok(());
     }
@@ -89,6 +91,10 @@ pub(crate) fn precompile() -> Result<()> {
         "AOT failed for {}; they run on the JIT",
         summary.failed.join(", ")
     );
+    for image in &mut load.aot.images {
+        image.cached = cache.lookup(&image.key, &image.assembly);
+    }
+    cache.mark_complete(&fingerprint, &load.aot)?;
     Ok(())
 }
 
@@ -103,6 +109,13 @@ pub(crate) fn precompile_in_child() {
         || !configured("OPENHOOD_GAME_DIR")
     {
         return;
+    }
+    // A complete cache for unchanged inputs needs no Mono start.
+    if let Ok(Some(cache)) = cache() {
+        if input_fingerprint(&cache).is_ok_and(|fingerprint| cache.is_marked_complete(&fingerprint))
+        {
+            return;
+        }
     }
     let status = env::current_exe()
         .context("locate OpenHood executable")
@@ -182,6 +195,50 @@ fn print_progress(event: Progress) {
         ),
     };
     let _ = output.flush();
+}
+
+/// Fingerprint of everything that determines the loaded images: the packages in
+/// `Game/Bin` (name, size, modification time) and the compatibility, Cecil and
+/// native alias files (contents).
+fn input_fingerprint(cache: &AotCache) -> Result<String> {
+    let game = crate::script_boot::configured_path("OPENHOOD_GAME_DIR")?;
+    let bin = game.join("Game").join("Bin");
+    let mut packages = std::fs::read_dir(&bin)
+        .with_context(|| format!("list {}", bin.display()))?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("package"))
+        })
+        .map(|entry| {
+            let metadata = entry.metadata()?;
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let mut part = entry
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes();
+            part.extend_from_slice(&metadata.len().to_le_bytes());
+            part.extend_from_slice(&modified.as_nanos().to_le_bytes());
+            Ok(part)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    packages.sort();
+    let mut parts = packages;
+    for name in [
+        "OPENHOOD_MONO_CECIL",
+        "OPENHOOD_MONO_COMPAT",
+        "OPENHOOD_NATIVE_ALIASES",
+    ] {
+        let path = crate::script_boot::configured_path(name)?;
+        parts.push(std::fs::read(&path).with_context(|| format!("read {}", path.display()))?);
+    }
+    Ok(cache.input_fingerprint(parts.iter().map(Vec::as_slice)))
 }
 
 fn mono_root() -> Result<PathBuf> {

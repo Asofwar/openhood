@@ -39,6 +39,7 @@ const MANIFEST: &str = "manifest.json";
 const COMPILE_LOG: &str = "compile.log";
 const JIT_METHODS: &str = "jit-methods.txt";
 const STAGING_PREFIX: &str = ".staging-";
+const COMPLETE_PREFIX: &str = "complete-";
 
 /// Directories to prepend to `PATH` and extra variables for the compiler process.
 type NativeTools = (Vec<PathBuf>, Vec<(OsString, OsString)>);
@@ -194,6 +195,62 @@ impl AotCache {
             && manifest.assembly == assembly
             && self.module_path(key, assembly).is_file())
         .then_some(manifest)
+    }
+
+    /// Hashes caller-defined inputs, such as package file sizes and times and the
+    /// compatibility files, together with the runtime identity. Used with
+    /// [`Self::mark_complete`] to skip loading Mono when nothing changed.
+    pub fn input_fingerprint<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"openhood-aot-inputs\0");
+        hasher.update(self.runtime.digest.as_bytes());
+        for part in parts {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        hex(&hasher.finalize()[..16])
+    }
+
+    /// Records that every image of `plan` has an entry for the inputs identified by
+    /// `fingerprint`. Replaces markers of other inputs.
+    pub fn mark_complete(&self, fingerprint: &str, plan: &AotPlan) -> Result<()> {
+        ensure!(
+            plan.is_complete(),
+            "the AOT plan has images without entries"
+        );
+        let mut text = String::new();
+        for image in &plan.images {
+            text.push_str(&format!("{}\t{}\n", image.key, image.assembly));
+        }
+        let name = format!("{COMPLETE_PREFIX}{fingerprint}.txt");
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                if file.starts_with(COMPLETE_PREFIX) && file != name {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        fs::write(self.root.join(name), text).context("write AOT completion marker")
+    }
+
+    /// Returns true when a marker for `fingerprint` exists and all of its entries
+    /// are still complete.
+    pub fn is_marked_complete(&self, fingerprint: &str) -> bool {
+        let marker = self
+            .root
+            .join(format!("{COMPLETE_PREFIX}{fingerprint}.txt"));
+        let Ok(text) = fs::read_to_string(marker) else {
+            return false;
+        };
+        let mut lines = text.lines().peekable();
+        lines.peek().is_some()
+            && lines.all(|line| {
+                line.split_once('\t').is_some_and(|(key, assembly)| {
+                    self.lookup(&AotKey(key.to_owned()), assembly).is_some()
+                })
+            })
     }
 
     /// Removes other entries of the same assembly after a new one was written.
@@ -878,6 +935,51 @@ mod tests {
         };
         fs::write(entry.join(MANIFEST), serde_json::to_vec(&stale).unwrap()).unwrap();
         assert!(cache.lookup(&key, "A").is_none(), "other format");
+    }
+
+    #[test]
+    fn completion_marker_needs_every_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache(directory.path());
+        let fingerprint = cache.input_fingerprint([&b"package 1"[..], b"compat"]);
+        assert_ne!(
+            fingerprint,
+            cache.input_fingerprint([&b"package 2"[..], b"compat"])
+        );
+        assert!(!cache.is_marked_complete(&fingerprint));
+
+        let key = cache.key(b"x", &[]);
+        let manifest = Manifest {
+            format: CACHE_FORMAT,
+            assembly: "A".to_owned(),
+            backend: Backend::Mono,
+            stats: CompileStats::default(),
+            compile_ms: 0,
+        };
+        let pending = AotPlan {
+            images: vec![AotImage::new("A".to_owned(), key.clone(), None, Vec::new())],
+        };
+        assert!(cache.mark_complete(&fingerprint, &pending).is_err());
+
+        let entry = cache.root().join(key.as_str());
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(cache.module_path(&key, "A"), b"module").unwrap();
+        let complete = AotPlan {
+            images: vec![AotImage::new(
+                "A".to_owned(),
+                key.clone(),
+                Some(manifest),
+                Vec::new(),
+            )],
+        };
+        cache.mark_complete("old", &complete).unwrap();
+        cache.mark_complete(&fingerprint, &complete).unwrap();
+        assert!(cache.is_marked_complete(&fingerprint));
+        assert!(!cache.is_marked_complete("old"), "replaced marker");
+
+        fs::remove_file(cache.module_path(&key, "A")).unwrap();
+        assert!(!cache.is_marked_complete(&fingerprint), "entry removed");
     }
 
     #[test]
