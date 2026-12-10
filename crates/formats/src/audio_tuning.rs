@@ -14,6 +14,10 @@ const ATTACK: u32 = 0x98AC_8996;
 const RELEASE: u32 = 0xE8AB_99B9;
 const MINIMUM_QUALITY: u32 = 0xB255_0953;
 const SAMPLES: u32 = 0x701E_D91E;
+const ROLLOFF: u32 = 0x2406_A047;
+const OUT_OF_RANGE: u32 = 0x6DD0_8218;
+const POSITIONAL: u32 = 0x12D2_A4D4;
+const OUT_OF_RANGE_FALLBACK: u32 = 0x3C10_C7B9;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
 const UTF16: u16 = 0x0013;
@@ -50,6 +54,32 @@ pub struct Tuning {
     pub minimum_quality: Option<i32>,
     /// Sample references as authored, including default type and group sentinels.
     pub samples: Option<Vec<Tgi>>,
+    /// Strength of the inverse-distance response; zero keeps the level constant.
+    pub rolloff: Option<f32>,
+    /// Starts the voice even when the listener is beyond the far limit.
+    pub out_of_range: Option<bool>,
+    /// Read for `out_of_range` when that property is absent or false.
+    pub out_of_range_fallback: Option<bool>,
+    /// The voice is placed in the world and heard relative to the listener.
+    pub positional: Option<bool>,
+}
+
+impl Tuning {
+    /// Fill each property this record does not define from a parent record.
+    pub fn inherit(&mut self, parent: Tuning) {
+        self.gain = self.gain.or(parent.gain);
+        self.attack = self.attack.or(parent.attack);
+        self.release = self.release.or(parent.release);
+        self.min_distance = self.min_distance.or(parent.min_distance);
+        self.max_distance = self.max_distance.or(parent.max_distance);
+        self.parent = parent.parent;
+        self.minimum_quality = self.minimum_quality.or(parent.minimum_quality);
+        self.samples = self.samples.take().or(parent.samples);
+        self.rolloff = self.rolloff.or(parent.rolloff);
+        self.out_of_range = self.out_of_range.or(parent.out_of_range);
+        self.out_of_range_fallback = self.out_of_range_fallback.or(parent.out_of_range_fallback);
+        self.positional = self.positional.or(parent.positional);
+    }
 }
 
 /// A tuning layout outside the validated subset or an invalid value.
@@ -85,6 +115,21 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 GAIN => &mut tuning.gain,
                 MIN_DISTANCE => &mut tuning.min_distance,
                 MAX_DISTANCE => &mut tuning.max_distance,
+                ROLLOFF => &mut tuning.rolloff,
+                OUT_OF_RANGE | OUT_OF_RANGE_FALLBACK | POSITIONAL => {
+                    if (kind, flags) != (1, 0) {
+                        return Err(layout());
+                    }
+                    let flag = match key {
+                        OUT_OF_RANGE => &mut tuning.out_of_range,
+                        OUT_OF_RANGE_FALLBACK => &mut tuning.out_of_range_fallback,
+                        _ => &mut tuning.positional,
+                    };
+                    if flag.replace(value.array::<1>()?[0] != 0).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
                 MINIMUM_QUALITY => {
                     if (kind, flags) != (0x0009, 0) {
                         return Err(layout());

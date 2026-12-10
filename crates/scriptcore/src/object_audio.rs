@@ -4,6 +4,9 @@ use oh_audio::ResidentMono;
 use oh_dbpf::{DbpfError, Tgi};
 use oh_formats::{audio_tuning, audio_xas, types::AUDIO_SNR};
 use oh_vfs::{ResourceRef, Vfs};
+use std::sync::{Arc, Mutex};
+
+const PROPERTY_SET: u32 = 0x02B9_F662;
 
 pub(super) enum EventStream {
     Deleted,
@@ -15,8 +18,85 @@ pub(super) enum EventStream {
 pub(super) enum Source {
     Deleted,
     QualityRejected,
-    Resident { clip: ResidentMono, gain: f32 },
+    Resident(Resident),
     Unsupported,
+}
+
+/// A playable event: its decoded samples, level and distance response.
+/// Clones share one sample deck, as the event's voices do in TS3W.
+#[derive(Clone)]
+pub(crate) struct Resident {
+    samples: Arc<Samples>,
+    pub(crate) gain: f32,
+    /// `None` for a voice that is not placed in the world.
+    pub(crate) spatial: Option<oh_audio::Spatial>,
+}
+
+struct Samples {
+    clips: Vec<ResidentMono>,
+    deck: Mutex<Deck>,
+}
+
+/// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
+/// a new order never starts with the sample played last.
+struct Deck {
+    order: Vec<usize>,
+    cursor: usize,
+    remaining: usize,
+    last: Option<usize>,
+    random: u32,
+}
+
+impl Deck {
+    fn new(count: usize, seed: u64) -> Self {
+        Self {
+            order: (0..count).collect(),
+            cursor: 0,
+            remaining: 0,
+            last: None,
+            random: (seed as u32 ^ (seed >> 32) as u32) | 1,
+        }
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        // xorshift32 in place of the game's global generator.
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        self.random as usize % bound
+    }
+
+    fn draw(&mut self) -> usize {
+        let count = self.order.len();
+        if self.remaining == 0 {
+            for i in 1..count {
+                let j = self.below(i + 1);
+                self.order.swap(i, j);
+            }
+            self.cursor = 0;
+            self.remaining = if count == 1 { usize::MAX } else { count - 1 };
+            if count > 1 && self.last == Some(self.order[0]) {
+                self.cursor = 1;
+            }
+        } else {
+            self.remaining -= 1;
+            self.cursor = (self.cursor + 1) % count;
+        }
+        let index = self.order[self.cursor];
+        self.last = Some(index);
+        index
+    }
+}
+
+impl Resident {
+    /// The sample for a new voice of this event.
+    pub(crate) fn next_clip(&self) -> ResidentMono {
+        let index = match self.samples.deck.lock() {
+            Ok(mut deck) => deck.draw(),
+            Err(_) => 0,
+        };
+        self.samples.clips[index].clone()
+    }
 }
 
 fn suppressed(error: &anyhow::Error) -> bool {
@@ -114,56 +194,109 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
         EventStream::Unsupported => return Ok(Source::Unsupported),
         EventStream::Present(resource) => resource,
     };
-    let tuning = audio_tuning::parse(&vfs.read(&descriptor)?)?;
-    let Some((required, current)) = tuning.minimum_quality.zip(quality) else {
-        // Inherited thresholds require the original resolved property set.
+    let Some(tuning) = inherited(vfs, descriptor.tgi())? else {
         return Ok(Source::Unsupported);
     };
-    if current < required {
-        return Ok(Source::QualityRejected);
+    if let Some(required) = tuning.minimum_quality {
+        let Some(current) = quality else {
+            return Ok(Source::Unsupported);
+        };
+        if current < required {
+            return Ok(Source::QualityRejected);
+        }
     }
     resident_source(vfs, descriptor.tgi(), &tuning)
 }
 
+/// An event's properties with absent ones taken from its parents, as the
+/// native lookup (0x8A8160) falls back to the parent record. `None` when a
+/// parent is a separately supplied property set.
+pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
+    let resource = vfs.get(&key).context("missing audio tuning")?;
+    let mut tuning = audio_tuning::parse(&vfs.read(&resource)?)?;
+    let mut visited = std::collections::HashSet::from([key]);
+    while let Some(mut next) = tuning.parent {
+        // In the audio catalog the default parent key refers to another AUDT.
+        if next.type_id != PROPERTY_SET || vfs.get(&next).is_some() {
+            return Ok(None);
+        }
+        next.type_id = key.type_id;
+        anyhow::ensure!(visited.insert(next), "cyclic audio tuning");
+        let resource = vfs.get(&next).context("missing parent audio tuning")?;
+        tuning.inherit(audio_tuning::parse(&vfs.read(&resource)?)?);
+    }
+    Ok(Some(tuning))
+}
+
+/// 0x8B7BBA..0x8B7C9C: a positional voice needs both distance limits.
+fn spatial(tuning: &audio_tuning::Tuning) -> Option<Option<oh_audio::Spatial>> {
+    if !tuning.positional.unwrap_or(false) {
+        return Some(None);
+    }
+    let (min_distance, max_distance) = tuning.min_distance.zip(tuning.max_distance)?;
+    Some(Some(oh_audio::Spatial {
+        min_distance,
+        max_distance,
+        rolloff: tuning.rolloff.unwrap_or(1.),
+        out_of_range: tuning.out_of_range.unwrap_or(false)
+            || tuning.out_of_range_fallback.unwrap_or(false),
+    }))
+}
+
 fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
-    let Some([sample]) = tuning.samples.as_deref() else {
+    let Some(samples) = tuning.samples.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(Source::Unsupported);
     };
     let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
         return Ok(Source::Unsupported);
     };
-    if sample.instance == 0 || sample.type_id != u32::MAX || sample.group != 0 {
+    let Some(spatial) = spatial(tuning) else {
         return Ok(Source::Unsupported);
-    }
-    // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
-    let key = Tgi {
-        type_id: AUDIO_SNR,
-        group: descriptor.group,
-        instance: sample.instance,
     };
-    if vfs
-        .get(&Tgi {
-            type_id: 0x0305_5F61,
-            ..key
-        })
-        .is_some()
-    {
-        return Ok(Source::Unsupported);
+    let mut clips = Vec::with_capacity(samples.len());
+    for sample in samples {
+        if sample.instance == 0 || sample.type_id != u32::MAX || sample.group != 0 {
+            return Ok(Source::Unsupported);
+        }
+        // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
+        let key = Tgi {
+            type_id: AUDIO_SNR,
+            group: descriptor.group,
+            instance: sample.instance,
+        };
+        if vfs
+            .get(&Tgi {
+                type_id: 0x0305_5F61,
+                ..key
+            })
+            .is_some()
+        {
+            return Ok(Source::Unsupported);
+        }
+        let resource = vfs.get(&key).context("missing resident object sound")?;
+        let audio = audio_xas::decode(&vfs.read(&resource)?)?;
+        if audio.loop_start.is_none() {
+            return Ok(Source::Unsupported);
+        }
+        clips.push(
+            ResidentMono::new(audio.samples.into(), audio.sample_rate, audio.loop_start)
+                .context("invalid resident PCM")?,
+        );
     }
-    let resource = vfs.get(&key).context("missing resident object sound")?;
-    let audio = audio_xas::decode(&vfs.read(&resource)?)?;
-    if audio.loop_start.is_none() {
-        return Ok(Source::Unsupported);
-    }
-    let clip = ResidentMono::new(audio.samples.into(), audio.sample_rate, audio.loop_start)
-        .context("invalid resident PCM")?;
-    Ok(Source::Resident { clip, gain })
+    Ok(Source::Resident(Resident {
+        samples: Arc::new(Samples {
+            deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
+            clips,
+        }),
+        gain,
+        spatial,
+    }))
 }
 
 /// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
 #[derive(Clone)]
 pub(crate) struct PreparedSwarmSound {
-    voice: Option<(ResidentMono, f32)>,
+    voice: Option<Resident>,
     interval: f32,
     attack_frames: u64,
     release_frames: u64,
@@ -172,7 +305,7 @@ pub(crate) struct PreparedSwarmSound {
 impl std::fmt::Debug for PreparedSwarmSound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedSwarmSound")
-            .field("gain", &self.voice.as_ref().map(|(_, gain)| gain))
+            .field("gain", &self.voice.as_ref().map(|v| v.gain))
             .finish()
     }
 }
@@ -186,14 +319,22 @@ impl PreparedSwarmSound {
         if !position.iter().all(|x| x.is_finite()) {
             return None;
         }
+        let source = audio_position(position);
         let handle = match &self.voice {
-            Some((clip, gain)) => Some(mixer.play_effect(
-                clip.clone(),
-                *gain,
-                self.attack_frames,
-                audio_position(position),
-            )?),
-            None => None,
+            Some(voice)
+                if !voice
+                    .spatial
+                    .is_some_and(|spatial| mixer.culls(spatial, source)) =>
+            {
+                Some(mixer.play_effect(
+                    voice.next_clip(),
+                    voice.gain,
+                    self.attack_frames,
+                    source,
+                    voice.spatial,
+                )?)
+            }
+            _ => None,
         };
         Some(SwarmSoundInstance {
             handle,
@@ -206,7 +347,8 @@ impl PreparedSwarmSound {
     }
 }
 
-fn audio_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+/// World space (Y up) to the native audio coordinate system.
+pub(crate) fn audio_position([x, y, z]: [f32; 3]) -> [f32; 3] {
     [-x, z, y]
 }
 
@@ -268,25 +410,8 @@ pub(crate) fn prepare_swarm_sound(
         instance: event,
         ..audio_tuning::event_key("")
     };
-    let resource = vfs.get(&key).context("missing Swarm sound AUDT")?;
-    let tuning = audio_tuning::parse(&vfs.read(&resource)?)?;
-    let mut parent = tuning.parent;
-    let mut required = tuning.minimum_quality;
-    let mut visited = std::collections::HashSet::from([key]);
-    while required.is_none() {
-        let Some(mut next) = parent else { break };
-        // In the audio catalog the default parent key refers to another AUDT.
-        anyhow::ensure!(
-            next.type_id == 0x02B9_F662 && vfs.get(&next).is_none(),
-            "unsupported Swarm property set {next:?}"
-        );
-        next.type_id = key.type_id;
-        anyhow::ensure!(visited.insert(next), "cyclic Swarm sound tuning");
-        let resource = vfs.get(&next).context("missing parent audio tuning")?;
-        let inherited = audio_tuning::parse(&vfs.read(&resource)?)?;
-        required = inherited.minimum_quality;
-        parent = inherited.parent;
-    }
+    let tuning = inherited(vfs, key)?.context("unsupported Swarm property set")?;
+    let required = tuning.minimum_quality;
     // The native comparison (0x8B9EA5) only runs after a successful lookup.
     if let Some(required) = required {
         if mixer_quality().context("unknown profile audio quality")? < required {
@@ -304,11 +429,11 @@ pub(crate) fn prepare_swarm_sound(
             .context("unsupported Swarm sound envelope")?;
         Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
     };
-    let Source::Resident { clip, gain } = resident_source(vfs, key, &tuning)? else {
+    let Source::Resident(voice) = resident_source(vfs, key, &tuning)? else {
         anyhow::bail!("unsupported Swarm resident sound {event:016X}");
     };
     Ok(PreparedSwarmSound {
-        voice: Some((clip, gain)),
+        voice: Some(voice),
         interval: location_update_delta,
         attack_frames: frames(tuning.attack)?,
         release_frames: frames(tuning.release)?,
@@ -323,7 +448,7 @@ mod tests {
     use oh_vfs::{GameInstall, Source as PackageSource};
 
     #[test]
-    fn ambiguous_or_undecodable_samples_never_start_a_voice() -> Result<()> {
+    fn undecodable_samples_never_start_a_voice() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let event = audio_tuning::event_key("motor_test_lp");
         let sample = Tgi {
@@ -354,12 +479,7 @@ mod tests {
                 resolve(&vfs, "motor_test_lp", Some(1))?,
                 Source::QualityRejected
             ));
-            let high = resolve(&vfs, "motor_test_lp", Some(3));
-            if count == 1 {
-                assert!(high.is_err());
-            } else {
-                assert!(matches!(high?, Source::Unsupported));
-            }
+            assert!(resolve(&vfs, "motor_test_lp", Some(3)).is_err());
         }
         Ok(())
     }
@@ -371,7 +491,7 @@ mod tests {
         let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
         let vfs = Vfs::new(game.sources().to_vec())?;
         let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 2, 0.25)?;
-        assert_eq!(sound.voice.as_ref().unwrap().1, 0.3);
+        assert_eq!(sound.voice.as_ref().unwrap().gain, 0.3);
         let mut mixer = ObjectSounds::default();
         let mut reference = ObjectSounds::default();
         let mut first = sound.start(&mut mixer, [0.; 3]).unwrap();
@@ -445,13 +565,13 @@ mod tests {
             resolve(&vfs, name, mixer_quality())?,
             Source::QualityRejected
         ));
-        let Source::Resident { clip, gain } = resolve(&vfs, name, Some(3))? else {
+        let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
             anyhow::bail!("expected the installed resident voice at high quality")
         };
-        assert_eq!(gain, 0.15);
+        assert_eq!(voice.gain, 0.15);
         let mut mixer = ObjectSounds::default();
         let handle = mixer.reserve_event(7, name, true);
-        assert!(mixer.play_resident(7, handle, clip, gain));
+        assert!(mixer.play_resident(7, handle, voice.next_clip(), voice.gain));
         let mut start = [[0.; 2]; 1024];
         mixer.render(&mut start);
         assert!(start.iter().any(|frame| frame[0] != 0.));
@@ -461,5 +581,112 @@ mod tests {
         mixer.render(&mut repeated);
         assert_eq!(repeated, start);
         Ok(())
+    }
+
+    fn tuning_record(properties: &[(u32, u16, u16, &[u8])]) -> Vec<u8> {
+        let mut bytes = (properties.len() as u32).to_be_bytes().to_vec();
+        for (key, kind, flags, value) in properties {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(kind.to_be_bytes());
+            bytes.extend(flags.to_be_bytes());
+            bytes.extend(*value);
+        }
+        bytes
+    }
+
+    fn parent_value(instance: u64) -> Vec<u8> {
+        let mut value = instance.to_le_bytes().to_vec();
+        value.extend(u32::MAX.to_le_bytes());
+        value.extend(0u32.to_le_bytes());
+        value
+    }
+
+    #[test]
+    fn child_properties_override_inherited_ones_through_the_parent_chain() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("fountain_test");
+        let middle = Tgi {
+            instance: 0x35,
+            ..event
+        };
+        let root = Tgi {
+            instance: 0x83,
+            ..event
+        };
+        let float = |key: u32, value: f32| (key, 0x0D, 0, value.to_be_bytes().to_vec());
+        let child = [
+            float(0x0359_3710, 40.),
+            (0x5F63_17D5, 0x03E8, 0x001C, {
+                let mut v = 1u32.to_be_bytes().to_vec();
+                v.extend(16u32.to_be_bytes());
+                v.extend(parent_value(middle.instance));
+                v
+            }),
+            (0x6DD0_8218, 1, 0, vec![1]),
+        ];
+        let middle_record = [
+            float(0x25DF_0108, 0.065),
+            float(0x0359_3710, 30.),
+            (0x5F63_17D5, 0x03E8, 0x001C, {
+                let mut v = 1u32.to_be_bytes().to_vec();
+                v.extend(16u32.to_be_bytes());
+                v.extend(parent_value(root.instance));
+                v
+            }),
+        ];
+        let root_record = [
+            float(0x25DF_0108, 1.),
+            float(0x0F61_6B72, 2.),
+            float(0x2406_A047, 1.),
+            (0x12D2_A4D4, 1, 0, vec![1]),
+        ];
+        let encode = |r: &[(u32, u16, u16, Vec<u8>)]| {
+            tuning_record(
+                &r.iter()
+                    .map(|(k, t, f, v)| (*k, *t, *f, v.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut package = PackageWriter::new();
+        package.add(event, &encode(&child), false)?;
+        package.add(middle, &encode(&middle_record), false)?;
+        package.add(root, &encode(&root_record), false)?;
+        let file = scratch.path().join("chain.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let tuning = inherited(&vfs, event)?.context("chain resolves")?;
+        assert_eq!(tuning.gain, Some(0.065));
+        assert_eq!(tuning.max_distance, Some(40.));
+        assert_eq!(tuning.min_distance, Some(2.));
+        assert_eq!(
+            spatial(&tuning),
+            Some(Some(oh_audio::Spatial {
+                min_distance: 2.,
+                max_distance: 40.,
+                rolloff: 1.,
+                out_of_range: true,
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deck_plays_every_sample_once_per_order_without_an_immediate_repeat() {
+        let mut deck = Deck::new(3, 0x7275_DE18_2177_B72A);
+        let mut previous = None;
+        for _ in 0..40 {
+            let mut round = Vec::new();
+            for _ in 0..3 {
+                let index = deck.draw();
+                assert_ne!(Some(index), previous);
+                previous = Some(index);
+                round.push(index);
+            }
+            // Each order wraps from its starting entry, so it plays all three.
+            round.sort_unstable();
+            assert_eq!(round, [0, 1, 2]);
+        }
+        let mut single = Deck::new(1, 5);
+        assert!((0..5).all(|_| single.draw() == 0));
     }
 }

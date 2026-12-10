@@ -1844,10 +1844,90 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
                 unsupported(reader);
             }
         }
-        crate::object_audio::Source::Resident { clip, gain } => {
-            reader.sounds.play_resident(owner, handle, clip, gain);
-            // The dry source advances, but the original spatial bus is not restored yet.
-            unsupported(reader);
+        crate::object_audio::Source::Resident(voice) => {
+            let clip = voice.next_clip();
+            let started = match voice.spatial {
+                Some(spatial) => {
+                    let position = reader
+                        .world
+                        .world_pose(owner)
+                        .map(|pose| crate::object_audio::audio_position(pose.position));
+                    position.is_some()
+                        && reader.sounds.play_spatial(
+                            Some(owner),
+                            handle,
+                            clip,
+                            voice.gain,
+                            spatial,
+                            position,
+                        )
+                }
+                None => reader.sounds.play_resident(owner, handle, clip, voice.gain),
+            };
+            if !started {
+                unsupported(reader);
+            }
+        }
+        crate::object_audio::Source::Unsupported => unsupported(reader),
+    }
+    handle
+}
+
+/// `Audio_StartSoundAtPositionImpl` (`0x863EF0`): a script sound at a world
+/// point, numbered from the same global pool as object sounds. An event the
+/// installation closes or rejects completes at once, as for object sounds.
+#[cfg(native_stubs)]
+pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
+    const ENTRY: &str = "Audio_StartSoundAtPositionImpl";
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let unsupported = |reader: &mut Reader| {
+        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+            *reader.unimplemented.entry(ENTRY).or_default() += 1;
+        }
+    };
+    if name.is_empty() || !name.is_ascii() || name.starts_with("vo_") {
+        unsupported(reader);
+        return 0;
+    }
+    advance_sound_clock(reader);
+    let handle = reader
+        .sounds
+        .reserve_positioned(name, crate::object_audio::audio_position(position));
+    if handle == 0 {
+        return 0;
+    }
+    let source = if let Some(source) = reader.sound_sources.get(name) {
+        source.clone()
+    } else {
+        let resolved = crate::resources::player_vfs().and_then(|vfs| {
+            crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
+        });
+        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported);
+        reader.sound_sources.insert(name.to_owned(), source.clone());
+        source
+    };
+    match source {
+        crate::object_audio::Source::Deleted | crate::object_audio::Source::QualityRejected => {
+            reader.sounds.submit_positioned_unavailable(handle);
+        }
+        crate::object_audio::Source::Resident(voice) => {
+            let clip = voice.next_clip();
+            let started = match voice.spatial {
+                Some(spatial) => reader
+                    .sounds
+                    .play_spatial(None, handle, clip, voice.gain, spatial, None),
+                // TS3W posts a world point for any event; a voice without
+                // a distance response is not a validated case.
+                None => false,
+            };
+            if !started {
+                unsupported(reader);
+            }
         }
         crate::object_audio::Source::Unsupported => unsupported(reader),
     }
@@ -1872,6 +1952,40 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
             reader.sounds.stop_all(owner);
         }
     }
+}
+
+/// `World_ObjectSetVisualOverride` (`0x78D180`): TS3W refuses more than nine
+/// values or an unknown object, and otherwise posts the values to the
+/// object's render instance. Only the fountain jet rate at its authored
+/// value (`ParticleJetRate`, `[1, 1]`) leaves the frame unchanged here; any
+/// other override needs render work OpenHood does not do yet.
+#[cfg(native_stubs)]
+pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<Vec<f32>>>) -> i8 {
+    const PARTICLE_JET_RATE: u32 = 9;
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(values) = values else {
+        *reader
+            .unimplemented
+            .entry("World_ObjectSetVisualOverride")
+            .or_default() += 1;
+        return 0;
+    };
+    if values.as_ref().is_some_and(|v| v.len() > 9) || reader.world.handle_for_guid(owner).is_none()
+    {
+        return 0;
+    }
+    if kind != PARTICLE_JET_RATE || values.as_deref() != Some(&[1., 1.]) {
+        *reader
+            .unimplemented
+            .entry("World_ObjectSetVisualOverride")
+            .or_default() += 1;
+    }
+    1
 }
 
 #[cfg(any(native_stubs, test))]
@@ -2428,7 +2542,13 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
         reader.locations.insert(guid, placed);
         true
     });
-    if !supported {
+    if supported {
+        if let Some(pose) = reader.world.world_pose(guid) {
+            reader
+                .sounds
+                .place_owner(guid, crate::object_audio::audio_position(pose.position));
+        }
+    } else {
         let count = reader
             .unimplemented
             .entry("Objects_SetPosition")

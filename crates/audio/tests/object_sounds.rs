@@ -1,4 +1,4 @@
-use oh_audio::{Clip, ObjectSounds, ResidentMono};
+use oh_audio::{Clip, ObjectSounds, ResidentMono, Spatial};
 use std::sync::Arc;
 
 #[test]
@@ -133,4 +133,97 @@ fn submission_consumes_reservation_once_and_loop_survives_until_stop() {
     let mut frames = [[0.; 2]; 3];
     mixer.render(&mut frames);
     assert_eq!(frames, [[0.; 2]; 3]);
+}
+
+#[test]
+fn positional_voice_follows_the_inverse_distance_response_and_pans_by_the_right_axis() {
+    let spatial = Spatial {
+        min_distance: 2.,
+        max_distance: 40.,
+        rolloff: 1.,
+        out_of_range: false,
+    };
+    assert_eq!(spatial.attenuation(1.), 1.);
+    assert_eq!(spatial.attenuation(2.), 1.);
+    assert_eq!(spatial.attenuation(8.), 0.25);
+    assert_eq!(
+        Spatial {
+            rolloff: 0.,
+            ..spatial
+        }
+        .attenuation(100.),
+        1.
+    );
+    assert_eq!(
+        Spatial {
+            rolloff: 2.,
+            ..spatial
+        }
+        .attenuation(4.),
+        1. / 3.
+    );
+
+    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let mut sounds = ObjectSounds::default();
+    assert!(!sounds.set_listener([0.; 3], [0.; 3]));
+    assert!(sounds.set_listener([0.; 3], [2., 0., 0.]));
+    // Straight to the right at four metres: half level, all in the right channel.
+    let right = sounds.reserve_positioned("right", [4., 0., 0.]);
+    assert!(sounds.play_spatial(None, right, constant.clone(), 1., spatial, None));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert!(frames[0][0].abs() < 1e-6 && (frames[0][1] - 0.5).abs() < 1e-6);
+    sounds.stop_handle(right);
+
+    // Ahead, inside the near limit: full level split by equal power.
+    let ahead = sounds.reserve(9, "object");
+    assert!(sounds.play_spatial(
+        Some(9),
+        ahead,
+        constant.clone(),
+        1.,
+        spatial,
+        Some([0., 0., 1.])
+    ));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    let half = 0.5f32.sqrt();
+    assert!(frames[0].iter().all(|x| (x - half).abs() < 1e-6));
+    // Moving the object moves its voice.
+    sounds.place_owner(9, [-8., 0., 0.]);
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert!((frames[0][0] - 0.25).abs() < 1e-6 && frames[0][1].abs() < 1e-6);
+}
+
+#[test]
+fn a_voice_beyond_its_far_limit_completes_unless_it_may_start_out_of_range() {
+    let spatial = Spatial {
+        min_distance: 2.,
+        max_distance: 40.,
+        rolloff: 1.,
+        out_of_range: false,
+    };
+    let clip = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let mut sounds = ObjectSounds::default();
+    // Without a listener nothing is culled.
+    assert!(!sounds.culls(spatial, [100., 0., 0.]));
+    sounds.set_listener([0.; 3], [1., 0., 0.]);
+    assert!(sounds.culls(spatial, [41., 0., 0.]));
+    assert!(!sounds.culls(spatial, [40., 0., 0.]));
+    let far = sounds.reserve_positioned("far", [41., 0., 0.]);
+    assert!(sounds.play_spatial(None, far, clip.clone(), 1., spatial, None));
+    let mut frames = [[0.; 2]; 4];
+    sounds.render(&mut frames);
+    assert_eq!(frames, [[0.; 2]; 4]);
+    let kept = Spatial {
+        out_of_range: true,
+        ..spatial
+    };
+    assert!(!sounds.culls(kept, [41., 0., 0.]));
+    let audible = sounds.reserve_positioned("kept", [41., 0., 0.]);
+    assert!(sounds.play_spatial(None, audible, clip, 1., kept, None));
+    let mut frames = [[0.; 2]; 4];
+    sounds.render(&mut frames);
+    assert!(frames.iter().all(|f| f[1] > 0.));
 }

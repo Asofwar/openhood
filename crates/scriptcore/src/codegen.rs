@@ -686,6 +686,10 @@ fn native_forwarder(
                 Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
                 "unsafe { crate::native::start_object_sound(_arg0, _arg1, _arg2, \"Audio_StartObjectSoundWithFlagsImpl\") }",
             ),
+            ("ScriptCore.Audio", "Audio_StartSoundAtPositionImpl") => (
+                Scalar("u32"), &[AbiKind::WideString, AbiKind::Aggregate(12)],
+                "unsafe { crate::native::start_sound_at_position(_arg0, crate::native::read_vector3(_arg1.0)) }",
+            ),
             ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
                 Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
             ),
@@ -744,6 +748,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ObjectSetGeometryVisibilityState") => (
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(oh_world::native_objects::appearance::Command::Geometry), \"World_ObjectSetGeometryVisibilityState\");",
+            ),
+            ("ScriptCore.World", "World_ObjectSetVisualOverride") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer],
+                "crate::saved_native_reader::set_visual_override(_arg0, _arg1, unsafe { crate::native::float_array(_arg2) })",
             ),
             ("ScriptCore.World", "World_ObjectSetOpacity") => (
                 Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32")],

@@ -11,6 +11,13 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         if !reader.particle_scene.set_view(eye, forward) {
             return false;
         }
+        // The script camera is the audio listener; its right axis is
+        // forward x up in the Y-up world.
+        let right = [-forward[2], 0., forward[0]];
+        reader.sounds.set_listener(
+            crate::object_audio::audio_position(eye),
+            crate::object_audio::audio_position(right),
+        );
         reader.applied_camera = Some(SavedCameraView { eye, target });
         true
     });

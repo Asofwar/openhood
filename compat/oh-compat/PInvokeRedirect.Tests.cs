@@ -80,6 +80,7 @@ internal static class PInvokeRedirectTests
         CheckXmlResult(marshaler);
         CheckSlotNamesResult();
         CheckRoomIdsResult();
+        CheckFloatArrayArgument();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -130,6 +131,18 @@ internal static class PInvokeRedirectTests
         var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
         Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
             "door results preserve direction and signed IDs");
+    }
+
+    private static void CheckFloatArrayArgument()
+    {
+        var marshaler = FloatArrayMarshaler.GetInstance(string.Empty);
+        Require(marshaler.MarshalManagedToNative(null) == IntPtr.Zero, "null float array");
+        IntPtr buffer = marshaler.MarshalManagedToNative(new[] { 0f, 1f });
+        var values = new float[2];
+        Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), values, 0, 2);
+        Require(Marshal.ReadInt32(buffer) == 2 && values[0] == 0f && values[1] == 1f,
+            "float array argument carries its count and values");
+        marshaler.CleanUpNativeData(buffer);
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)

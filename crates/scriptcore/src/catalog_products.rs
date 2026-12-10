@@ -17,6 +17,8 @@ use crate::{resources, saved_native_reader::record_unimplemented};
 const GET: &str = "UserToolUtils_GetProductImpl";
 const GENERIC: &str = "UserToolUtils_ProductGenericImpl";
 const OBJECT_PRODUCT: u32 = 4;
+/// Returns the catalog instance name (`0xCEA2DE`).
+const INSTANCE_NAME: u32 = 24;
 const PRODUCT_TAG: u32 = 0x4500_0000;
 
 #[derive(Default)]
@@ -163,9 +165,28 @@ pub(crate) unsafe fn generic(
         4 => {
             products.live.remove(&handle);
         }
+        INSTANCE_NAME => {
+            drop(products);
+            return instance_name(key).unwrap_or_else(|| {
+                record_unimplemented(GENERIC);
+                ptr::null_mut()
+            });
+        }
         _ => record_unimplemented(GENERIC),
     }
     ptr::null_mut()
+}
+
+/// The OBJD instance name of a product as a Mono-owned wide string. TS3W
+/// copies an empty name for records older than version 0x16 (`0xC989D5`).
+fn instance_name(key: Tgi) -> Option<*mut c_void> {
+    if key.type_id != types::OBJD {
+        return None;
+    }
+    let data = resources::find_installed_resource(key).ok()??;
+    let object = objd::parse(&data).ok()?;
+    let units: Vec<u16> = object.instance_name.encode_utf16().collect();
+    resources::task_string(&units, 0u16).ok().map(|p| p.cast())
 }
 
 #[cfg(test)]

@@ -24,6 +24,9 @@ pub struct Material {
 pub struct Object {
     pub name_key: u64,
     pub internal_name: String,
+    /// The version 0x16 instance name, read before the common block; empty
+    /// in older records. TS3W keeps it apart from the internal name.
+    pub instance_name: String,
     pub price: f32,
     pub show_in_catalog: bool,
     /// Secondary OBJD flags introduced in version 0x1A, including snow exclusion.
@@ -123,7 +126,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
     body.skip(8)?; // Description key.
     let mut internal_name = body.catalog_string()?;
     if internal_name.is_empty() {
-        internal_name = instance_name;
+        internal_name = instance_name.clone();
     }
     body.catalog_bytes()?; // Description.
     let price = f32::from_bits(body.word()?);
@@ -153,6 +156,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
         Object {
             name_key,
             internal_name,
+            instance_name,
             price,
             show_in_catalog,
             secondary_flags,

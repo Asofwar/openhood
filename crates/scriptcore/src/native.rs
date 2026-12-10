@@ -143,6 +143,28 @@ pub(crate) unsafe fn start_object_sound(
     crate::saved_native_reader::start_object_sound(owner, &name, flags, entry)
 }
 
+/// Reads the count-prefixed buffer OpenHood's compat layer builds from a
+/// managed `float[]`. Null stays `Some(None)`; a negative count is `None`.
+pub(crate) unsafe fn float_array(buffer: *const core::ffi::c_void) -> Option<Option<Vec<f32>>> {
+    if buffer.is_null() {
+        return Some(None);
+    }
+    let count = usize::try_from(unsafe { buffer.cast::<i32>().read_unaligned() }).ok()?;
+    let data = unsafe { buffer.cast::<u8>().add(4).cast::<f32>() };
+    Some(Some(
+        (0..count)
+            .map(|i| unsafe { data.add(i).read_unaligned() })
+            .collect(),
+    ))
+}
+
+pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
+    // `0x863F38` copies the name into a 128-byte descriptor.
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_sound_at_position(&name, position)
+}
+
 /// Hash the supported ASCII subset of the game's lowercased UTF-16 names.
 /// Null has a separate native meaning (clear material or skip geometry).
 pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {

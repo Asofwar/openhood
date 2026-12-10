@@ -118,6 +118,8 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
                 AdjustCommandLineReturn(module);
+                AdjustProductGenericReturn(module);
+                AdjustVisualOverrideParameters(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
@@ -247,6 +249,66 @@ namespace OpenHood.Compat
 
                 result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
                 result.HasFieldMarshal = true;
+            }
+        }
+
+        // The engine fills ProductGeneric's string result through its variant
+        // marshaler. OpenHood returns a Mono-owned wide string instead.
+        private static void AdjustProductGenericReturn(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var tools = module.GetType("ScriptCore.UserToolUtils");
+            if (tools == null)
+                return;
+
+            foreach (var method in tools.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "UserToolUtils_ProductGenericImpl"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var result = method.MethodReturnType;
+                var variant = result.MarshalInfo as CustomMarshalInfo;
+                if (method.ReturnType.MetadataType != MetadataType.String
+                    || variant == null || variant.ManagedType == null
+                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                result.HasFieldMarshal = true;
+            }
+        }
+
+        // Mono passes a SafeArray float[] argument as a bare data pointer, so
+        // the native side would not know how many values the script sent.
+        private static void AdjustVisualOverrideParameters(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var world = module.GetType("ScriptCore.World");
+            if (world == null)
+                return;
+
+            foreach (var method in world.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "World_ObjectSetVisualOverride"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var values = method.Parameters.Count == 3 ? method.Parameters[2] : null;
+                var array = values == null ? null : values.MarshalInfo as SafeArrayMarshalInfo;
+                if (values == null || values.ParameterType.FullName != "System.Single[]"
+                    || array == null || array.ElementType != VariantType.R4)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                values.MarshalInfo = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
+                    Cookie = string.Empty
+                };
+                values.HasFieldMarshal = true;
             }
         }
 
