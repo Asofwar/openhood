@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod codegen;
+pub mod parallel;
 
 /// Checks the syntax of a world selection before passing it to a resource resolver.
 pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
