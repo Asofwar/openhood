@@ -341,8 +341,9 @@ fn native_forwarder(
             ),
             ("ScriptCore.Objects", "Objects_EnableDropShadow") => (
                 Void,
-                &[Scalar("u64"), Scalar("i8")],
-                "crate::saved_native_reader::enable_drop_shadow(_arg0, _arg1 != 0)",
+                &[Scalar("u64"), Scalar("i32")],
+                // The managed bool is marshaled as a 32-bit BOOL; the native reads its low byte.
+                "crate::saved_native_reader::enable_drop_shadow(_arg0, _arg1 as u8 != 0)",
             ),
             ("ScriptCore.Objects", "Objects_GetHeightAboveFloor") => (
                 Scalar("f32"),
