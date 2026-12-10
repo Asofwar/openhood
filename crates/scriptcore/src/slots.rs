@@ -1,10 +1,16 @@
 //! Slot-table lookups backed by exact saved or installed resources.
 
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{
+    ffi::c_void,
+    io::{self, Write},
+    mem::size_of,
+    ptr,
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::lot;
+use oh_world::native_objects::{attachment::NativeSlotFrame, NativeParent, NativeTransform};
 
 use crate::{resources, save_resource_scope, saved_native_reader};
 
@@ -126,6 +132,97 @@ pub(super) fn slot_matrix(guid: u64, name: u32) -> [u8; 64] {
         bytes.copy_from_slice(&value.to_le_bytes());
     }
     bytes
+}
+
+/// Attaches a standalone effect by its verified RSLT slot.
+///
+/// The two references must point to readable by-reference Mono Vector3 values.
+pub(super) unsafe fn attach_to_slot_with_offset(
+    child: u64,
+    parent: u64,
+    name: u32,
+    [occupy_slot, force_bind_pose]: [u8; 2],
+    [translation, axis]: [*const c_void; 2],
+    radians: f32,
+) -> i32 {
+    const ENTRY: &str = "Slots_AttachToSlotWithOffsetImpl";
+    if child == 0 || parent == 0 || name == 0 || saved_native_reader::object_is_valid(child) == 0 {
+        return 0;
+    }
+    let Some(key) = saved_native_reader::object_slot_resource(parent) else {
+        return 0;
+    };
+    let attach = || -> Result<bool> {
+        // Standalone effects have no Animation component for forceBindPose to act on.
+        ensure!(
+            occupy_slot == 0 && force_bind_pose <= 1,
+            "unsupported attachment flags"
+        );
+        let translation = unsafe { translation.cast::<[u8; 12]>().as_ref() }
+            .context("missing attachment translation")?;
+        let axis =
+            unsafe { axis.cast::<[u8; 12]>().as_ref() }.context("missing attachment axis")?;
+        let position = crate::native::read_vector3(*translation);
+        let axis = crate::native::read_vector3(*axis);
+        ensure!(
+            position.iter().all(|v| v.is_finite()),
+            "invalid attachment translation"
+        );
+        let rotation = attachment_rotation(axis, radians)?;
+        let Some(slot) = read_slot_resource(key, |bytes| {
+            Ok(lot::parse_slot_table(bytes)?
+                .attachment_slot(name)?
+                .copied())
+        })?
+        else {
+            return Ok(false);
+        };
+        saved_native_reader::attach_effect_to_slot(
+            child,
+            key,
+            NativeTransform {
+                position,
+                rotation,
+                parent: Some(NativeParent {
+                    guid: parent,
+                    slot_hash: name,
+                    flags: [1, 0],
+                }),
+            },
+            NativeSlotFrame {
+                matrix: slot.matrix,
+                bone_hash: slot.bone_hash,
+            },
+        )
+    };
+    match attach() {
+        Ok(attached) => i32::from(attached),
+        Err(error) => {
+            saved_native_reader::record_unimplemented(ENTRY);
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot attach effect {child:016X} to slot {name:08X} on {parent:016X}: {error:#}"
+            );
+            0
+        }
+    }
+}
+
+fn attachment_rotation(axis: [f32; 3], radians: f32) -> Result<[f32; 4]> {
+    ensure!(
+        axis.iter().all(|v| v.is_finite()) && radians.is_finite(),
+        "invalid attachment rotation"
+    );
+    if radians == 0.0 {
+        return Ok([0.0, 0.0, 0.0, 1.0]);
+    }
+    let norm = axis.iter().map(|v| v * v).sum::<f32>();
+    ensure!(
+        (norm - 1.0).abs() < 1.0e-4,
+        "attachment axis is not a unit vector"
+    );
+    let (sin, cos) = (radians * 0.5).sin_cos();
+    Ok([axis[0] * sin, axis[1] * sin, axis[2] * sin, cos])
 }
 
 fn allocate_names(names: &[u32]) -> Result<*mut c_void> {

@@ -10,5 +10,7 @@ pub mod lot;
 pub mod native_objects;
 /// Authored neighborhood cells and stable lot placement.
 pub mod neighborhood;
+/// Runtime for particle effects loaded from installed game resources.
+pub mod particles;
 /// Stable city streets, lot entrances, and deterministic directed routes.
 pub mod streets;

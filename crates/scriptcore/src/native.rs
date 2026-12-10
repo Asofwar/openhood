@@ -141,6 +141,18 @@ pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {
     })
 }
 
+pub(crate) unsafe fn effect_name(pointer: *const u16) -> Option<String> {
+    let units = unsafe { read_string(pointer, 255) }?;
+    // Native 0x4FDDD0 writes a UTF-8 C string into the 256-byte descriptor.
+    let mut value = String::from_utf16_lossy(&units);
+    let mut end = value.len().min(255);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    Some(value)
+}
+
 unsafe fn read_string<T: Default + Copy + PartialEq>(
     pointer: *const T,
     limit: usize,

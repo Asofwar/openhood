@@ -22,7 +22,7 @@ use crate::{
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
     saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
-    saved_world_objects::{self, resource_substitutions, SavedWorldObjects},
+    saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     world_load::index_lots,
 };
@@ -51,6 +51,7 @@ struct PreparedSave {
 struct StagedNativeWorld {
     reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
+    deferred_catalog_changes: Option<i32>,
 }
 
 struct ManagedSaveLease(u32);
@@ -255,10 +256,14 @@ fn read_saved_objects(id: u32) -> Result<()> {
             native_reader.as_ref().map(|world| &world.reader),
             household,
             &saved_household,
+            native_reader
+                .as_ref()
+                .and_then(|world| world.deferred_catalog_changes),
         )?;
         let StagedNativeWorld {
             reader,
             objn_substitutions,
+            ..
         } = native_reader.context("selected save has no staged native reader")?;
         let managed = (status == save_stream_bridge::WORLD_PREPARED)
             .then(|| ManagedSaveLease(reader.handle()));
@@ -672,6 +677,29 @@ fn stage_native_world(
     let world_load_version = slot
         .installed_base()
         .and_then(resource_substitutions::world_load_version);
+    let deferred_catalog_changes = match (&world_load_version, &signatures) {
+        (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
+            resources::player_vfs().ok().and_then(|vfs| {
+                let report = deferred_scripts::inspect(
+                    &saved.objects,
+                    graph,
+                    slot.active_world(),
+                    vfs,
+                    signatures,
+                );
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    report.unchanged,
+                    report.without_script,
+                    report.deferred.len(),
+                    report.unresolved
+                );
+                report.confirmed_deferred()
+            })
+        }
+        _ => None,
+    };
     let objn_substitutions = match world_load_version {
         Ok(version) if resource_substitutions::uses_modern_group_reader(version) => substitutions
             .as_ref()
@@ -811,6 +839,9 @@ fn stage_native_world(
     });
     let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
     for object in &saved.objects {
+        if object.effect {
+            world.mark_saved_effect(object.guid);
+        }
         if object.model_material.is_some() || object.visual_state.is_some() {
             world.restore_appearance(
                 object.guid,
@@ -915,6 +946,7 @@ fn stage_native_world(
     Ok(StagedNativeWorld {
         reader: handles,
         objn_substitutions,
+        deferred_catalog_changes,
     })
 }
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod codegen;
+pub mod particle_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;

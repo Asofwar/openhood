@@ -181,6 +181,14 @@ pub(crate) fn uses_modern_group_reader(world_load_version: u16) -> bool {
     world_load_version >= 7
 }
 
+pub(super) fn installed_catalog_key(key: Tgi) -> impl Iterator<Item = Tgi> {
+    let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
+        group: key.group ^ 0x0800_0000,
+        ..key
+    });
+    std::iter::once(key).chain(paired)
+}
+
 pub(crate) fn audit(
     requests: &[SubstitutionRequest],
     world: &Package,
@@ -201,11 +209,7 @@ pub(crate) fn audit(
         std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
         std::collections::hash_map::Entry::Vacant(entry) => {
             // Resource lookup retries a catalog key in the paired group.
-            let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
-                group: key.group ^ 0x0800_0000,
-                ..key
-            });
-            for key in std::iter::once(key).chain(paired) {
+            for key in installed_catalog_key(key) {
                 let data = if let Some(entry) = catalogs.get(&key) {
                     world.read(entry)?
                 } else if let Some(resource) = vfs.get(&key) {
@@ -466,6 +470,13 @@ mod tests {
         let check = |installation: &oh_vfs::GameInstall| {
             let vfs = Vfs::new(installation.sources().to_vec())?;
             let signatures = InstalledSignatures::read(&vfs)?;
+            let deferred = super::super::deferred_scripts::inspect(
+                &saved.objects,
+                &graph,
+                slot.active_world(),
+                &vfs,
+                &signatures,
+            );
             assert_eq!(
                 signatures.visual_binding(
                     city_hall.catalog,
@@ -474,15 +485,31 @@ mod tests {
                 ),
                 VisualBinding::RefreshPrimary
             );
-            audit(
+            let substitutions = audit(
                 &saved.substitution_requests,
                 slot.active_world(),
                 &vfs,
                 &signatures,
-            )
+            )?;
+            Ok::<_, anyhow::Error>((substitutions, deferred))
         };
-        let base = check(&install)?;
-        let player = check(&install.with_user_content(Path::new(&user))?)?;
+        let (base, base_deferred) = check(&install)?;
+        let (player, player_deferred) = check(&install.with_user_content(Path::new(&user))?)?;
+        assert_eq!(
+            (
+                base_deferred.unchanged,
+                base_deferred.deferred.len(),
+                base_deferred.unresolved
+            ),
+            (314, 32, 630)
+        );
+        assert_eq!(base_deferred.confirmed_deferred(), None);
+        assert_eq!(
+            (player_deferred.unchanged, player_deferred.unresolved),
+            (765, 0)
+        );
+        assert_eq!(player_deferred.confirmed_deferred(), Some(0));
+        assert_eq!(player_deferred.without_script, 211);
         assert_eq!(
             (
                 base.matching_signatures,

@@ -9,6 +9,7 @@ use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
 use oh_formats::save_objects::{SavedClass, SavedObjects};
 use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
+pub(crate) mod deferred_scripts;
 mod manager_order;
 pub(crate) mod resource_substitutions;
 
@@ -55,8 +56,11 @@ pub(crate) struct SavedWorldObject {
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
     pub(crate) audio: bool,
+    #[cfg(native_stubs)]
+    pub(crate) effect: bool,
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
+    pub(crate) animation_rig: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
     pub(crate) script: Option<SavedScriptLink>,
 }
@@ -65,6 +69,7 @@ pub(crate) struct SavedWorldObject {
 pub(crate) struct SavedScriptLink {
     pub(crate) task_stack_index: i32,
     pub(crate) managed_record: u32,
+    pub(crate) allow_catalog_class_update: bool,
 }
 
 /// Native object GUID and both indices passed to the managed save probe.
@@ -288,6 +293,7 @@ fn join_placement(
         Some(SavedScriptLink {
             task_stack_index: script.task_stack_index,
             managed_record: script.managed_record,
+            allow_catalog_class_update: script.flag != 0,
         })
     } else {
         None
@@ -323,8 +329,11 @@ fn join_placement(
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         audio: prefix.components.contains(&0x3fc4_0859),
+        #[cfg(native_stubs)]
+        effect: prefix.components.contains(&0x80d9_1e9e),
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
+        animation_rig: placement.animation_ref.map(|ordinal| resolve_key(keys, ordinal)).transpose().context("saved animation resource reference")?.flatten(),
         model_source: placement
             .model_keys
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())
@@ -528,6 +537,7 @@ mod tests {
             Some(SavedScriptLink {
                 task_stack_index: 0,
                 managed_record: 2,
+                allow_catalog_class_update: true,
             })
         );
         Ok(())

@@ -97,7 +97,20 @@ pub unsafe extern "system" fn oh_object_create(
 }
 
 pub(crate) fn destroy(guid: u64) {
-    if reader::destroy_dynamic(guid)
+    // Standalone Swarm objects have native Effect and Transform but no ScriptProxy.
+    let removed = match reader::destroy_dynamic(guid) {
+        Some(remove_proxy) => Ok(Some(remove_proxy)),
+        None => reader::destroy_saved(guid),
+    };
+    let remove_proxy = match removed {
+        Ok(Some(removed)) => removed,
+        Ok(None) => return,
+        Err(_) => {
+            reader::record_unimplemented("Simulator_DestroyObjectImpl");
+            return;
+        }
+    };
+    if remove_proxy
         && !CALLBACKS
             .get()
             .is_some_and(|callbacks| (callbacks.remove)(guid) == 1)

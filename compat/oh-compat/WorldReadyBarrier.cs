@@ -11,6 +11,7 @@ namespace OpenHood.Compat
         private bool blocked;
         private bool signalQueued;
         private bool retired;
+        private bool deferredCatalogCovered;
 
         internal int Pending
         {
@@ -27,6 +28,7 @@ namespace OpenHood.Compat
                 blocked = true;
                 pending = 0;
                 signalQueued = false;
+                deferredCatalogCovered = false;
             }
         }
 
@@ -45,6 +47,15 @@ namespace OpenHood.Compat
         {
             lock (counted)
                 Add(guid);
+        }
+
+        internal void ObserveDeferredCatalogChanges(int outstanding)
+        {
+            lock (counted)
+            {
+                if (blocked && !retired)
+                    deferredCatalogCovered = outstanding == 0;
+            }
         }
 
         internal void AddCreated(ulong guid, bool deferred)
@@ -105,7 +116,8 @@ namespace OpenHood.Compat
         {
             lock (counted)
             {
-                if (retired || !finishedSaveEventDelivered || !allNativeSourcesObserved || !signalQueued)
+                if (retired || !finishedSaveEventDelivered || !allNativeSourcesObserved
+                    || !deferredCatalogCovered || !signalQueued)
                     return false;
                 signalQueued = false;
                 return true;

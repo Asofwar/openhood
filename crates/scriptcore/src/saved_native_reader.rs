@@ -110,6 +110,8 @@ struct Readers {
 struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
+    pending_adds_started: bool,
+    #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
@@ -119,6 +121,8 @@ struct Reader {
     sound_frame: u64,
     #[cfg(native_stubs)]
     scene_clock: std::time::Instant,
+    #[cfg(native_stubs)]
+    particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
     time_controllers: HashMap<u64, crate::time_controller::TimeController>,
     #[cfg(native_stubs)]
@@ -151,6 +155,9 @@ struct Reader {
     unimplemented: BTreeMap<&'static str, usize>,
     unresolved: UnresolvedPayloads,
 }
+
+#[cfg(native_stubs)]
+pub(crate) mod swarm;
 
 /// Resolved position on an ordinary lot, with its room when the grid is available.
 pub(super) struct SavedPlacedLocation {
@@ -257,6 +264,8 @@ impl SavedNativeReader {
         readers.active = Some(Reader {
             handle,
             #[cfg(native_stubs)]
+            pending_adds_started: false,
+            #[cfg(native_stubs)]
             sounds: oh_audio::ObjectSounds::default(),
             #[cfg(native_stubs)]
             sound_sources: HashMap::new(),
@@ -266,6 +275,8 @@ impl SavedNativeReader {
             sound_frame: 0,
             #[cfg(native_stubs)]
             scene_clock: std::time::Instant::now(),
+            #[cfg(native_stubs)]
+            particle_scene: swarm::Scene::default(),
             #[cfg(native_stubs)]
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
@@ -792,6 +803,51 @@ pub(super) fn object_slot_resource(guid: u64) -> Option<Tgi> {
 }
 
 #[cfg(native_stubs)]
+pub(super) fn attach_effect_to_slot(
+    child: u64,
+    key: Tgi,
+    offset: NativeTransform,
+    slot: oh_world::native_objects::attachment::NativeSlotFrame,
+) -> Result<bool> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let Some(reader) = readers.active.as_mut() else {
+        return Ok(false);
+    };
+    let world = &mut reader.world;
+    let Some(child_handle) = world.handle_for_guid(child) else {
+        return Ok(false);
+    };
+    let Some(child_state) = world.get(child_handle) else {
+        return Ok(false);
+    };
+    if child_state.transform.is_none() {
+        return Ok(false);
+    }
+    ensure!(
+        world.effect(child).is_some(),
+        "attachment child is not a standalone effect"
+    );
+    let parent = offset.parent.context("attachment has no parent")?.guid;
+    let Some(parent_handle) = world.handle_for_guid(parent) else {
+        return Ok(false);
+    };
+    ensure!(
+        !reader.dynamic.contains_key(&parent),
+        "dynamic parent attachment is unsupported"
+    );
+    let parent_key = world
+        .get(parent_handle)
+        .and_then(|state| state.slot_resource);
+    ensure!(
+        parent_key == Some(key),
+        "attachment parent slot resource changed"
+    );
+    Ok(world.attach_effect_to_saved_slot(child, offset, slot))
+}
+
+#[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
 ) -> Option<(Tgi, Option<oh_world::native_objects::NativeWorldPose>)> {
@@ -930,12 +986,13 @@ pub(super) fn stage_object(
             break *last_dynamic_guid;
         }
     };
+    let standalone_effect = catalog.type_id == oh_world::native_objects::effect::EFFECT_OBJECT;
     let handle = reader.world.insert_dynamic(NativeObjectState {
         guid,
         group: reader.global_object_group,
         group_origin: [0.0; 3],
         group_heading: 0.0,
-        destination_frame: None,
+        destination_frame: standalone_effect.then_some(Default::default()),
         spatial: Default::default(),
         lighting_dimmer: None,
         sacs: false,
@@ -945,7 +1002,11 @@ pub(super) fn stage_object(
         visual,
         slot_resource,
         managed_record: None,
-        transform: None,
+        transform: standalone_effect.then_some(oh_world::native_objects::NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        }),
         location: Some(NativeLocation {
             flags: 0x10,
             x: 0.0,
@@ -1015,28 +1076,85 @@ pub(super) fn rollback_object(object: StagedObject) {
 }
 
 #[cfg(native_stubs)]
-pub(super) fn destroy_dynamic(guid: u64) -> bool {
-    let Ok(mut readers) = READERS.lock() else {
-        return false;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return false;
-    };
+pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
     if !reader.dynamic.contains_key(&guid) {
-        return false;
+        return None;
     }
-    let Some(handle) = reader.world.handle_for_guid(guid) else {
-        return false;
-    };
+    let handle = reader.world.handle_for_guid(guid)?;
+    let remove_proxy = reader.world.effect(guid).is_none();
     if !reader.world.remove_dynamic(handle) {
-        return false;
+        return None;
     }
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
+    reader.particle_scene.remove(guid);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.dynamic.remove(&guid);
+    Some(remove_proxy)
+}
+
+#[cfg(native_stubs)]
+pub(super) fn begin_pending_adds(handle: u32) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == handle)
+    else {
+        return false;
+    };
+    if reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) != handle {
+        return false;
+    }
+    reader.pending_adds_started = true;
     true
+}
+
+#[cfg(native_stubs)]
+pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let Some(reader) = readers.active.as_mut() else {
+        return Ok(None);
+    };
+    if reader.dynamic.contains_key(&guid) {
+        return Ok(None);
+    }
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return Ok(None);
+    };
+    let Some(object) = reader.world.get(handle) else {
+        return Ok(None);
+    };
+    ensure!(
+        !reader.pending_adds_started
+            && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
+        "saved object destruction requires an initializing world before PendingAdds"
+    );
+    ensure!(!object.sacs, "saved SACS owner needs its native teardown");
+    ensure!(
+        !reader.room_markers.clear_needs_location(guid, false),
+        "saved room marker needs its native teardown"
+    );
+    let remove_proxy = object.managed_record.is_some();
+    ensure!(
+        reader.world.remove_saved_leaf(handle),
+        "saved object has attached children"
+    );
+    reader.sounds.remove_owner(guid);
+    reader.locations.remove(&guid);
+    reader.inventory_managers.remove(&guid);
+    reader.time_controllers.remove(&guid);
+    reader.visual_bindings.remove(&guid);
+    reader.spatial_shapes.remove(&guid);
+    reader.spatial_guids.retain(|candidate| *candidate != guid);
+    Ok(Some(remove_proxy))
 }
 
 #[cfg(any(native_stubs, test))]
@@ -1048,7 +1166,7 @@ fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
         return false;
     };
     if let Some(dynamic) = reader.dynamic.get(&guid) {
-        return pre_init || dynamic.published;
+        return reader.world.effect(guid).is_none() && (pre_init || dynamic.published);
     }
     reader
         .world
@@ -1346,9 +1464,9 @@ pub(crate) fn process_sound_completions() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
             let now = std::time::Instant::now();
-            reader
-                .world
-                .advance_material_blends((now - reader.scene_clock).as_secs_f32());
+            let seconds = (now - reader.scene_clock).as_secs_f32();
+            reader.world.advance_material_blends(seconds);
+            reader.particle_scene.advance(seconds, &reader.world);
             reader.scene_clock = now;
         }
     }

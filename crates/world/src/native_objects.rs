@@ -10,6 +10,8 @@ use bevy_ecs::{
 use oh_dbpf::Tgi;
 
 pub mod appearance;
+pub mod attachment;
+pub mod effect;
 
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
@@ -438,6 +440,37 @@ impl NativeObjects {
         true
     }
 
+    /// Removes one saved placement without changing any other saved handles.
+    ///
+    /// A parent with attached children requires the caller's detach path.
+    pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
+        let Some(index) = handle
+            .checked_sub(self.first_handle)
+            .map(|index| index as usize)
+        else {
+            return false;
+        };
+        let Some(&entity) = self.by_handle.get(index) else {
+            return false;
+        };
+        let Some(state) = self.world.get::<NativeObjectState>(entity) else {
+            return false;
+        };
+        let guid = state.guid;
+        if self.iter().any(|object| {
+            object
+                .transform
+                .and_then(|transform| transform.parent)
+                .is_some_and(|parent| parent.guid == guid)
+        }) || !self.world.despawn(entity)
+        {
+            return false;
+        }
+        self.by_guid.remove(&guid);
+        self.world_poses[index] = None;
+        true
+    }
+
     /// Borrows the world instance that owns the native entities.
     pub fn world(&self) -> &World {
         &self.world
@@ -752,7 +785,13 @@ impl NativeObjects {
         let index = (handle - self.first_handle) as usize;
         match self.world_poses.get(index) {
             Some(pose) => *pose,
-            None => self.dynamic.get(&handle)?.pose,
+            None => {
+                let object = self.dynamic.get(&handle)?;
+                if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
+                    return self.attached_effect_pose(self.get(handle)?.transform?, slot);
+                }
+                object.pose
+            }
         }
     }
 
@@ -1162,6 +1201,49 @@ mod tests {
     }
 
     #[test]
+    fn effect_slot_attachment_preserves_offsets_and_bone_following() -> Result<()> {
+        use super::{attachment::NativeSlotFrame, effect::Effect};
+
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        let effect = world.insert_dynamic(object(2, None))?;
+        assert!(world.insert_effect(2, Effect::new("fixture".into())));
+        let mut child = NativeTransform {
+            position: [1., 2., 3.],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 1,
+                slot_hash: 7,
+                flags: [1, 0],
+            }),
+        };
+        let frame = NativeSlotFrame {
+            matrix: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
+            bone_hash: 0,
+        };
+        assert!(world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert_eq!(world.world_pose(2).unwrap().position, [4., 7., 10.]);
+
+        child.position = [0.; 3];
+        assert!(!world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.world_pose(2).unwrap().position, [3., 5., 7.]);
+        child.parent.as_mut().unwrap().slot_hash = 8;
+        assert!(world.attach_effect_to_saved_slot(
+            2,
+            child,
+            NativeSlotFrame {
+                bone_hash: 8,
+                ..frame
+            }
+        ));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert!(world.world_pose(2).is_none());
+        assert!(world.remove_dynamic(effect));
+        assert!(world.handle_for_guid(2).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn steering_debug_identifier_follows_the_native_entity() -> Result<()> {
         let mut saved = object(1, None);
         saved.spatial.steering = true;
@@ -1313,6 +1395,24 @@ mod tests {
         assert!(!empty.is_empty());
         assert!(empty.remove_dynamic(unique));
         assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_leaf_removal_is_idempotent_and_preserves_other_handles() -> Result<()> {
+        let parent = object(71, None);
+        let child = object(72, Some(parent.guid));
+        let sibling = object(73, None);
+        let mut scene = NativeObjects::from_saved([parent, child, sibling])?;
+        let parent = scene.handle_for_guid(71).context("parent handle")?;
+        let child = scene.handle_for_guid(72).context("child handle")?;
+        let sibling = scene.handle_for_guid(73).context("sibling handle")?;
+        assert!(!scene.remove_saved_leaf(parent));
+        assert!(scene.remove_saved_leaf(child));
+        assert!(!scene.remove_saved_leaf(child));
+        assert!(scene.get(child).is_none() && scene.world_pose(72).is_none());
+        assert_eq!(scene.handle_for_guid(73), Some(sibling));
+        assert!(scene.iter().map(|object| object.guid).eq([71, 73]));
         Ok(())
     }
 

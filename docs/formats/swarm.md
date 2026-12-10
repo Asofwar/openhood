@@ -38,3 +38,23 @@ The structure was checked against the installed resource and an
 independent parser.
 [Swarm binary format](https://modthesims.info/wiki.php?title=Sims_3%3A0xEA5118B0) ·
 [S3PI effect reader](https://github.com/ChaosMageX/s3pi-wrappers/tree/master/s3piwrappers.EffectResource)
+
+## Runtime input and output
+
+The installed sparkle uses stationary particles from a bounded source
+volume. The effect has no authored seed, no forces, and no animated
+texture tiles. Both delay fields carry negative sentinels. Its flat
+emission curve repeats, while the size and opacity curves describe the
+appearance over each particle's lifetime. Runtime instances retain the
+five component transforms independently and sample the original DDS
+with the authored draw settings. A render snapshot carries the source
+key and draw mode verbatim.
+
+Steam 1.67.2 uses `(-x, z, y)` when moving between the world and Swarm
+coordinate bases. The runtime applies this change of basis to the
+assembled component and emitter offsets before the parent world pose.
+
+The compatibility runtime receives effect time and a seed from the
+caller. Native seed generation and the exact random sequence require
+separate validation. A CPU particle snapshot does not establish GPU
+blend parity or active scene integration.

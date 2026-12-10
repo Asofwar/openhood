@@ -262,6 +262,11 @@ MINT и CIL. [Координаты сохранённых кадров](../scrip
   объект № 165 (`JunkPileSmall`, GUID `880F00E084405590`) остановился в
   `JunkPile.UpdateVisualState` при создании эффекта. В том же запуске
   зарегистрированы два неподдержанных вызова `Swarm_StopVisualEffect`.
+  В прогоне `junkpile-effect-lifecycle` обе кучи (#165 и #224)
+  прошли штатный `PostLoad` после загрузки исходных эффектов и
+  привязки к именованным слотам. Следующая остановка — объект № 226
+  (`AlarmClockCheap`, GUID `AE6600504BBB9FE0`), при создании
+  `Animation_CreateTimeController`. Активная семья ещё не вошла в симуляцию.
   [Порядок загрузки и публикации](../scriptcore/LoadSaveManager.md)
 - При запуске с `--script-boot-world` хост доходит до индексации
   установленного мира. При запуске с `--script-boot-save` граница
