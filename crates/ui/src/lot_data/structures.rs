@@ -163,12 +163,11 @@ impl Structures {
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     prepare_structures_with_details(
         lot,
-        &[],
+        &RoofDetails::default(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
-        None,
     )
 }
 
@@ -201,6 +200,21 @@ pub(super) struct RoofWalls {
     pub faces: Vec<RoofWallFace>,
 }
 
+pub(super) struct RoofSurface {
+    pub id: u32,
+    pub level: u32,
+    pub material: u32,
+    pub faces: Vec<RoofWallFace>,
+}
+
+#[derive(Default)]
+pub(super) struct RoofDetails {
+    pub surfaces: Vec<RoofSurface>,
+    pub walls: Vec<RoofWalls>,
+    pub atlas_gable: Option<u32>,
+    pub atlas: Option<(Tgi, Vec<u8>)>,
+}
+
 #[derive(Default)]
 pub(super) struct FloorDetail {
     /// Absolute elevations at NW, SW, SE and NE.
@@ -213,12 +227,11 @@ pub(super) struct FloorDetail {
 
 pub(super) fn prepare_structures_with_details(
     lot: &LotSpec,
-    roof_walls: &[RoofWalls],
+    roofs: &RoofDetails,
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
     wall_heights: &BTreeMap<u32, WallHeights>,
-    atlas_gable: Option<u32>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -354,7 +367,7 @@ pub(super) fn prepare_structures_with_details(
     for roof in &lot.roofs {
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        if atlas_gable == Some(roof.id) {
+        if roofs.atlas_gable == Some(roof.id) {
             atlas_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         } else {
             horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
@@ -372,7 +385,7 @@ pub(super) fn prepare_structures_with_details(
                 facing: None,
             },
         );
-        for walls in roof_walls.iter().filter(|walls| walls.roof_id == roof.id) {
+        for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
             let first = mesh.indices.len();
             for (positions, uv) in &walls.faces {
                 push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
@@ -391,6 +404,25 @@ pub(super) fn prepare_structures_with_details(
                 },
             );
         }
+    }
+    for roof in &roofs.surfaces {
+        let first = mesh.indices.len();
+        for (positions, uv) in &roof.faces {
+            push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
+        }
+        push_part(
+            &mut mesh,
+            &mut parts,
+            first,
+            StructurePart {
+                kind: StructureKind::Roof,
+                id: roof.id,
+                level: roof.level,
+                material: roof.material,
+                cut_plane: None,
+                facing: None,
+            },
+        );
     }
     if parts.is_empty() {
         return Ok(None);
@@ -756,12 +788,11 @@ mod tests {
         let materials = [lot.materials[0].id, lot.materials[1].id];
         let structures = prepare_structures_with_details(
             &lot,
-            &[],
+            &RoofDetails::default(),
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
@@ -797,7 +828,7 @@ mod tests {
         let (id, level) = (wall.id, wall.level);
         let structures = prepare_structures_with_details(
             &lot,
-            &[],
+            &RoofDetails::default(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -808,7 +839,6 @@ mod tests {
                     top: [0.75 + lot.walls[0].height; 2],
                 },
             )]),
-            None,
         )?
         .unwrap();
         let (ordinal, part) = structures
@@ -840,7 +870,7 @@ mod tests {
         ] {
             let structures = prepare_structures_with_details(
                 &lot,
-                &[],
+                &RoofDetails::default(),
                 &BTreeMap::new(),
                 &BTreeMap::from([(
                     floor.id,
@@ -852,7 +882,6 @@ mod tests {
                 )]),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                None,
             )?
             .unwrap();
             let floor_parts: Vec<_> = structures

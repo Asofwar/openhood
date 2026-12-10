@@ -24,6 +24,7 @@ pub(super) mod lot_context;
 pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod paint_mip;
+mod roof_grid;
 pub(super) mod roofs;
 mod rooms;
 pub(super) mod sea_material;
@@ -290,7 +291,7 @@ pub(super) fn read_lot_with_ground_context(
             None
         }
     };
-    let roof = match roofs::read(&package, world, key) {
+    let roof = match roofs::read(&package, world, key, &heights, descriptor.level_range[0]) {
         Ok(roof) => Some(roof),
         Err(error) => {
             issues.push(format!("World lot roof: {error:#}"));

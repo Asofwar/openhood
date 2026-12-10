@@ -36,7 +36,8 @@ use super::{
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
     structures::{
-        prepare_structures_with_details, BuildingView, RoofVisibility, StructureKind, Structures,
+        prepare_structures_with_details, BuildingView, RoofDetails, RoofVisibility, StructureKind,
+        Structures,
     },
 };
 use crate::viewer_data::{
@@ -597,9 +598,7 @@ fn prepare_open_lot(
     let vfs = Vfs::new(sources)?;
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
-    let mut roof_walls = Vec::new();
-    let mut atlas_gable = None;
-    let mut roof_atlas = None;
+    let mut roof_details = RoofDetails::default();
     let mut world_heading = None;
     let mut world_origin = None;
     let mut world_color = None;
@@ -660,13 +659,15 @@ fn prepare_open_lot(
         }
         structure_issues.extend(opening_issues);
         if let Some(roof) = parts.roof {
-            let (issues, gable) = roof.apply(&mut lot, &vfs);
+            let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
-            atlas_gable = gable;
+            roof_details = details;
             match roof.gable_walls(&mut lot, &parts.upper_edges) {
                 Ok(gables) => {
-                    roof_walls = gables.walls;
-                    roof_atlas = gables.atlas;
+                    roof_details.walls = gables.walls;
+                    if gables.atlas.is_some() {
+                        roof_details.atlas = gables.atlas;
+                    }
                     if gables.skipped > 0 {
                         if wall_geometry == LotDetailStatus::Complete {
                             wall_geometry = LotDetailStatus::Unknown;
@@ -704,7 +705,7 @@ fn prepare_open_lot(
         )?
     };
     let load_texture = |key, options| {
-        if let Some((atlas, bytes)) = &roof_atlas {
+        if let Some((atlas, bytes)) = &roof_details.atlas {
             if key == *atlas {
                 return decode_image(bytes, options);
             }
@@ -1146,12 +1147,11 @@ fn prepare_open_lot(
     }
     let structures = prepare_structures_with_details(
         &lot,
-        &roof_walls,
+        &roof_details,
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
         &wall_heights,
-        atlas_gable,
     )?
     .map(|structures| -> Result<_> {
         let (mesh, issues) =
