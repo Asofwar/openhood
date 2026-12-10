@@ -58,12 +58,15 @@ struct Args {
     /// Fix the original script host's SimulatorRandomSeed for repeatable runs.
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u32).range(1..=4_294_967_294))]
     script_boot_seed: Option<u32>,
-    /// Wait up to 10 seconds for a Tracy capture before managed startup.
+    /// Wait up to 10 seconds for Tracy before the selected profiling window.
     #[arg(long, requires = "script_boot_trace")]
     script_boot_profile: bool,
-    /// Write managed method, allocation and garbage collection statistics for startup.
+    /// Write managed method, allocation and garbage collection statistics.
     #[arg(long, requires = "script_boot_trace")]
     script_boot_mono_profile: bool,
+    /// Profile 50 game hours after the selected save reaches live simulation.
+    #[arg(long, requires = "script_boot_save")]
+    script_boot_saved_profile: bool,
     #[arg(long, hide = true)]
     script_boot_child: bool,
 }
@@ -83,9 +86,12 @@ fn main() -> Result<()> {
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
             args.script_boot_world.as_deref(),
             args.script_boot_save.as_deref(),
-            args.script_boot_profile,
-            args.script_boot_mono_profile,
-            args.script_boot_seed,
+            script_boot_report::Capture {
+                tracy: args.script_boot_profile,
+                mono: args.script_boot_mono_profile,
+                saved: args.script_boot_saved_profile,
+                seed: args.script_boot_seed,
+            },
         );
     }
     if args.script_boot_child {

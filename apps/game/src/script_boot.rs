@@ -2,18 +2,30 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 
+const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
+
 #[derive(Serialize)]
 struct StartupMemory {
     before_managed_entry: ProcessMemory,
     after_managed_return: ProcessMemory,
+}
+
+#[derive(Serialize)]
+struct SavedProfileWindow {
+    target_ticks: i64,
+    elapsed_ticks: i64,
+    elapsed_wall_ns: u128,
+    before_workload: Option<ProcessMemory>,
+    after_workload: Option<ProcessMemory>,
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -57,6 +69,14 @@ pub(crate) fn run() -> Result<()> {
     );
 
     stage("enter managed boot")?;
+    if let Some(path) =
+        std::env::var_os("OPENHOOD_BOOT_SAVED_PROFILE").filter(|value| !value.is_empty())
+    {
+        let mono_path =
+            profile_path.context("saved profiling requires a Mono profile destination")?;
+        let _save = configured_path("OPENHOOD_BOOT_SAVE")?;
+        return run_saved_profile(&mut host, &library, &PathBuf::from(path), &mono_path);
+    }
     if profile_path.is_some() {
         if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
             host.attach_managed_profile_bridge(&library)?;
@@ -71,7 +91,7 @@ pub(crate) fn run() -> Result<()> {
                 .map(|before| (path, before))
         })
         .transpose()?;
-    let result = host.invoke_static("OpenHood.Compat.BootTrace", "Run", &[]);
+    let result = host.invoke_static(BOOT_TRACE, "Run", &[]);
     let memory = memory
         .map(|(path, before_managed_entry)| -> Result<_> {
             let after_managed_return =
@@ -91,7 +111,61 @@ pub(crate) fn run() -> Result<()> {
     if let Some((path, memory)) = memory? {
         write_profile(&path, &memory)?;
     }
-    let ManagedValue::Bytes(result) = result? else {
+    boot_result(result?)
+}
+
+fn run_saved_profile(
+    host: &mut ScriptHost,
+    library: &Path,
+    output: &Path,
+    mono: &Path,
+) -> Result<()> {
+    boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
+    stage("verify the selected save is active and ready for live simulation")?;
+    let ManagedValue::I64(target_ticks) = host
+        .invoke_static(BOOT_TRACE, "PrepareSavedProfile", &[])
+        .context("prepare the live saved-world profiling window")?
+    else {
+        anyhow::bail!("expected the 50-hour target as signed simulation ticks");
+    };
+    ensure!(
+        target_ticks > 0,
+        "saved world returned an invalid profiling target"
+    );
+    if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
+        host.attach_managed_profile_bridge(library)?;
+    }
+    let before_workload = cfg!(windows).then(ProcessMemory::sample).transpose()?;
+    stage("measure 50 game hours after save activation")?;
+    host.start_profile()?;
+    let started = Instant::now();
+    let workload = host.invoke_static(BOOT_TRACE, "RunSavedProfile", &[]);
+    let elapsed_wall_ns = started.elapsed().as_nanos();
+    let after_workload = cfg!(windows).then(ProcessMemory::sample).transpose();
+    let profile = host.finish_profile();
+    let finish = host.invoke_static(BOOT_TRACE, "FinishSavedProfile", &[]);
+    let ManagedValue::I64(elapsed_ticks) = workload? else {
+        anyhow::bail!("expected elapsed simulation ticks from the active save");
+    };
+    finish?;
+    ensure!(
+        elapsed_ticks >= target_ticks,
+        "saved simulation ended before 50 game hours"
+    );
+    let window = SavedProfileWindow {
+        target_ticks,
+        elapsed_ticks,
+        elapsed_wall_ns,
+        before_workload,
+        after_workload: after_workload?,
+    };
+    write_profile(mono, &profile?)?;
+    write_profile(output, &window)?;
+    Ok(())
+}
+
+fn boot_result(result: ManagedValue) -> Result<()> {
+    let ManagedValue::Bytes(result) = result else {
         anyhow::bail!("expected the managed boot result as UTF-8 bytes");
     };
     if !result.is_empty() {

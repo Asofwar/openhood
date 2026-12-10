@@ -18,14 +18,19 @@ const FIRST_CALLS: usize = 200;
 const TOP_FUNCTIONS: usize = 50;
 const DIAGNOSTIC_BYTES: u64 = 8192;
 
+pub(crate) struct Capture {
+    pub(crate) tracy: bool,
+    pub(crate) mono: bool,
+    pub(crate) saved: bool,
+    pub(crate) seed: Option<u32>,
+}
+
 pub(crate) fn run(
     output: Option<&Path>,
     timeout: Duration,
     world: Option<&Path>,
     save: Option<&Path>,
-    profile: bool,
-    mono_profile: bool,
-    seed: Option<u32>,
+    capture: Capture,
 ) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
     let save = save.map(resolve_save_directory).transpose()?;
@@ -39,7 +44,9 @@ pub(crate) fn run(
             .keep()
     };
     let trace_path = directory.join("native.jsonl");
-    let trace_enabled = !profile && !mono_profile;
+    let mono_profile = capture.mono || capture.saved;
+    let seed = capture.seed.or(capture.saved.then_some(1));
+    let trace_enabled = !capture.tracy && !mono_profile;
 
     let scratch = tempfile::Builder::new()
         .prefix("openhood-script-boot-scratch-")
@@ -81,10 +88,16 @@ pub(crate) fn run(
     } else {
         command.env_remove("OPENHOOD_BOOT_SAVE");
     }
-    if profile {
+    if capture.tracy {
         command.env("OPENHOOD_BOOT_PROFILE", "1");
     } else {
         command.env_remove("OPENHOOD_BOOT_PROFILE");
+    }
+    let saved_profile_path = directory.join("saved-profile.json");
+    if capture.saved {
+        command.env("OPENHOOD_BOOT_SAVED_PROFILE", &saved_profile_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_SAVED_PROFILE");
     }
     let mono_profile_path = directory.join("mono-profile.json");
     if mono_profile {
@@ -121,7 +134,15 @@ pub(crate) fn run(
         Stop::Exited(status) => format!("Child failed with {status}"),
         Stop::TimedOut => format!("Child timed out after {:.3} seconds", timeout.as_secs_f64()),
     };
-    writeln!(report, "# Script boot trace\n\n{outcome}.")?;
+    let title = if capture.saved {
+        "Saved game profile"
+    } else {
+        "Script boot trace"
+    };
+    writeln!(report, "# {title}\n\n{outcome}.")?;
+    if capture.saved && !saved_profile_path.is_file() {
+        writeln!(report, "\nNo completed 50-hour profiling window.")?;
+    }
     if let Some(seed) = seed {
         writeln!(report, "\nSimulatorRandomSeed: {seed}")?;
     }
@@ -157,6 +178,22 @@ pub(crate) fn run(
         println!("Native trace: {}", trace_path.display());
     }
     summary?;
+    if capture.saved {
+        if !matches!(stop, Stop::Exited(status) if status.success()) {
+            let detail = diagnostic
+                .lines()
+                .find(|line| line.starts_with("Could not restore the selected save: "))
+                .or_else(|| diagnostic.lines().find(|line| line.starts_with("Error: ")))
+                .unwrap_or(&outcome);
+            anyhow::bail!("{detail}\nReport: {}", report_path.display());
+        }
+        ensure!(
+            saved_profile_path.is_file(),
+            "50-hour saved profile was not written. See {}",
+            report_path.display()
+        );
+        println!("Saved profile: {}", saved_profile_path.display());
+    }
     if mono_profile {
         ensure!(
             mono_profile_path.is_file(),

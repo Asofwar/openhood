@@ -105,4 +105,75 @@ namespace OpenHood.Compat
             return (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), property.GetGetMethod(true));
         }
     }
+
+    internal sealed class SavedProfileWorkload
+    {
+        private static SavedProfileWorkload installed;
+        private readonly Assembly gameplay;
+        private readonly object savedHousehold;
+        private readonly Func<bool> sceneReady;
+        private readonly Action useFastSpeed;
+        private readonly Action advanceFrame;
+        private SavedProfileClock window;
+
+        private SavedProfileWorkload(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
+            Action useFastSpeed, Action advanceFrame)
+        {
+            this.gameplay = gameplay;
+            this.savedHousehold = savedHousehold;
+            this.sceneReady = sceneReady;
+            this.useFastSpeed = useFastSpeed;
+            this.advanceFrame = advanceFrame;
+        }
+
+        // Called on the Mono host thread by the normal saved-world lifecycle.
+        // The advance callback must drive a complete frame using the active game's clock.
+        internal static void Register(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
+            Action useFastSpeed, Action advanceFrame)
+        {
+            if (installed != null)
+                throw new InvalidOperationException("A saved simulation driver is already registered.");
+            if (sceneReady == null || useFastSpeed == null || advanceFrame == null)
+                throw new ArgumentException("A saved simulation driver requires readiness, speed and frame callbacks.");
+            installed = new SavedProfileWorkload(gameplay, savedHousehold, sceneReady, useFastSpeed, advanceFrame);
+        }
+
+        internal static long Prepare()
+        {
+            var workload = installed;
+            if (workload == null || BootTrace.HasPreparedSave())
+                throw new InvalidOperationException("No active saved-world simulation driver is ready to profile.");
+            if (workload.window != null)
+                throw new InvalidOperationException("The saved profiling window is already prepared.");
+            var window = SavedProfileClock.Begin(workload.gameplay, workload.savedHousehold,
+                workload.sceneReady);
+            workload.useFastSpeed();
+            workload.window = window;
+            return window.TargetTicks;
+        }
+
+        internal static long Run()
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null)
+                throw new InvalidOperationException("The saved profiling window has not been prepared.");
+
+            try
+            {
+                long elapsed = workload.window.ObserveElapsedTicks();
+                while (elapsed < workload.window.TargetTicks)
+                {
+                    workload.advanceFrame();
+                    ManagedTaskBridge.CheckFailures();
+                    ResourceBridge.CheckFailures();
+                    elapsed = workload.window.ObserveElapsedTicks();
+                }
+                return elapsed;
+            }
+            finally
+            {
+                installed = null;
+            }
+        }
+    }
 }
