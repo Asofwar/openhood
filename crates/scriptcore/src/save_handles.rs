@@ -500,20 +500,18 @@ fn saved_stair_level(
     let Some(stair) = routing.modular_stair(lot, object) else {
         return false;
     };
-    if stair.from.level != level || stair.to.level != level {
+    if (stair.from.level != level && stair.to.level != level)
+        || !routing.stair_portals_unchanged(lot, object)
+    {
         return false;
     }
-    let mut position_matches = false;
-    for portal in routing.portals_for_owner(lot, object) {
-        for endpoint in [&portal.start, &portal.end] {
-            if endpoint.level != level {
-                return false;
-            }
-            position_matches |=
-                (endpoint.x - local[0]).abs() <= 0.005 && (endpoint.z - local[1]).abs() <= 0.005;
-        }
-    }
-    position_matches
+    routing.portals_for_owner(lot, object).any(|portal| {
+        [portal.start, portal.end].iter().any(|endpoint| {
+            endpoint.level == level
+                && (endpoint.x - local[0]).abs() < 0.005
+                && (endpoint.z - local[1]).abs() < 0.005
+        })
+    })
 }
 
 fn stage_native_world(
@@ -799,46 +797,76 @@ mod tests {
         let graph = save_objects::parse(&bytes)?;
         let package = slot.active_world();
         let saved = saved_world_objects::parse(package, &graph)?;
-        let guid = 0x59e7_0050_90af_c0c0;
-        let stair = saved
-            .objects
-            .iter()
-            .find(|obj| obj.guid == guid)
-            .context("missing stairs")?;
-        let location = stair.location.context("missing stair location")?;
-        let transform = stair
-            .transform
-            .as_ref()
-            .context("missing stair transform")?;
-        assert_eq!(stair.group_id, 0xae66_0050_4969_0a80);
-        assert_eq!((location.flags, location.level), (2, 0));
-
-        let key = slot
-            .active_lot_key(stair.group_id)
-            .context("missing stair lot")?;
-        let entry = package
-            .entries()
-            .iter()
-            .find(|entry| entry.tgi == key)
-            .context("missing stair LDES")?;
-        let description = package.read(entry)?;
-        let desc = lot::parse_description(&description)?;
-        let footprint = SavedLotFootprint {
-            frame: NativeGroupFrame {
-                origin: desc.origin,
-                heading: desc.heading,
-            },
-            dimensions: desc.dimensions,
-            level_range: desc.level_range,
-        };
-        let local = footprint.local_position(transform.position);
-        assert_eq!(local, [location.x, location.z]);
-        let grid = saved_room_bytes(package, stair.group_id).context("missing room grid")?;
-        assert_eq!(footprint.room(&grid, local, location.level), Some(0));
-
         let routing = SavedWorldRouting::open(&slot)?;
-        assert!(saved_stair_level(&routing, guid, stair.group_id, local, 0));
-        assert!(!saved_stair_level(&routing, guid, stair.group_id, local, 1));
+        for (guid, group, level, levels, lanes) in [
+            (
+                0x59e7_0050_90af_c0c0,
+                0xae66_0050_4969_0a80,
+                0,
+                [0, 0],
+                None,
+            ),
+            (
+                0x3bcf_0050_d25f_dcb0,
+                0xae66_0050_9944_4870,
+                0,
+                [1, 0],
+                Some(5),
+            ),
+        ] {
+            let stair = saved
+                .objects
+                .iter()
+                .find(|obj| obj.guid == guid)
+                .context("missing stairs")?;
+            let location = stair.location.context("missing stair location")?;
+            let transform = stair
+                .transform
+                .as_ref()
+                .context("missing stair transform")?;
+            assert_eq!(stair.group_id, group);
+            assert_eq!((location.flags, location.level), (2, level));
+
+            let key = slot
+                .active_lot_key(stair.group_id)
+                .context("missing stair lot")?;
+            let entry = package
+                .entries()
+                .iter()
+                .find(|entry| entry.tgi == key)
+                .context("missing stair LDES")?;
+            let description = package.read(entry)?;
+            let desc = lot::parse_description(&description)?;
+            let footprint = SavedLotFootprint {
+                frame: NativeGroupFrame {
+                    origin: desc.origin,
+                    heading: desc.heading,
+                },
+                dimensions: desc.dimensions,
+                level_range: desc.level_range,
+            };
+            let local = footprint.local_position(transform.position);
+            assert_eq!(local, [location.x, location.z]);
+            let grid = saved_room_bytes(package, stair.group_id).context("missing room grid")?;
+            assert_eq!(footprint.room(&grid, local, location.level), Some(0));
+
+            let placement = routing
+                .modular_stair(group, guid)
+                .context("missing modular stair")?;
+            assert_eq!([placement.from.level, placement.to.level], levels);
+            if let Some(n) = lanes {
+                assert_eq!(routing.portals_for_owner(group, guid).count(), n);
+            }
+            assert!(saved_stair_level(&routing, guid, group, local, level));
+            assert!(!saved_stair_level(&routing, guid, group, local, level + 1));
+            assert!(!saved_stair_level(
+                &routing,
+                guid,
+                group,
+                [local[0] + 0.25, local[1]],
+                level
+            ));
+        }
         Ok(())
     }
 
