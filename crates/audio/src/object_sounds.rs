@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 
 use crate::{
+    pan::{fold_to_stereo, RampedGains},
     resident::Voice,
     spatial::{DistanceFilters, Listener},
-    Clip, ResidentMono, Spatial,
+    Clip, OutputMode, Pan2D1, ResidentMono, Spatial,
 };
 
 const MIXER_HANDLES: u32 = 1000;
@@ -13,7 +14,7 @@ struct Sound {
     owner: Option<u64>,
     effect_position: Option<[f32; 3]>,
     spatial: Option<Spatial>,
-    channels: [f32; 2],
+    gains: RampedGains,
     filters: DistanceFilters,
     handle: u32,
     event: String,
@@ -48,6 +49,9 @@ pub struct ObjectSounds {
     completions: VecDeque<u32>,
     sounds: Vec<Sound>,
     listener: Option<Listener>,
+    mode: OutputMode,
+    panner: Pan2D1,
+    frame: Vec<f32>,
 }
 
 impl Default for ObjectSounds {
@@ -58,6 +62,9 @@ impl Default for ObjectSounds {
             completions: VecDeque::new(),
             sounds: Vec::new(),
             listener: None,
+            mode: OutputMode::Stereo,
+            panner: Pan2D1::new(1, OutputMode::Stereo).expect("mono panner"),
+            frame: vec![0.; OutputMode::Stereo.channels()],
         }
     }
 }
@@ -86,7 +93,7 @@ impl ObjectSounds {
             owner: Some(owner),
             effect_position: None,
             spatial: None,
-            channels: [1.; 2],
+            gains: RampedGains::default(),
             filters: DistanceFilters::default(),
             handle,
             event: name.into(),
@@ -109,7 +116,7 @@ impl ObjectSounds {
             owner: None,
             effect_position: Some(position),
             spatial: None,
-            channels: [1.; 2],
+            gains: RampedGains::default(),
             filters: DistanceFilters::default(),
             handle,
             event: name.into(),
@@ -144,7 +151,7 @@ impl ObjectSounds {
             owner: None,
             effect_position: Some(position),
             spatial,
-            channels: [1.; 2],
+            gains: RampedGains::default(),
             filters: DistanceFilters::default(),
             handle,
             event: String::new(),
@@ -437,39 +444,104 @@ impl ObjectSounds {
         }
     }
 
-    /// Mix into a 48 kHz stereo buffer. Positional voices take their level
-    /// and pan from the listener once per call; the others mix dry.
+    /// Select the mixer layout (`Config.AudioOutputMode`). Voices keep
+    /// their state; their gains move to the new layout on the next mix.
+    pub fn set_output_mode(&mut self, mode: OutputMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        self.panner = Pan2D1::new(1, mode).expect("mono panner");
+        self.frame = vec![0.; mode.channels()];
+        for sound in &mut self.sounds {
+            sound.gains = RampedGains::default();
+        }
+    }
+
+    /// The mixer layout.
+    pub fn output_mode(&self) -> OutputMode {
+        self.mode
+    }
+
+    /// Mix into a 48 kHz stereo buffer. In a multichannel layout the mix is
+    /// folded down as the PC output stage does (see [`fold_to_stereo`]).
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
+        let mode = self.mode;
+        let mut frame = std::mem::take(&mut self.frame);
+        self.update_gains();
+        for out in output {
+            frame.fill(0.);
+            self.mix_frame(&mut frame);
+            let [l, r] = fold_to_stereo(mode, &frame);
+            out[0] += l;
+            out[1] += r;
+        }
+        self.frame = frame;
+    }
+
+    /// Mix into an interleaved 48 kHz buffer in the layout's channel order
+    /// ([`OutputMode::labels`]). A trailing partial frame is left untouched.
+    pub fn render_interleaved(&mut self, output: &mut [f32]) {
+        let channels = self.mode.channels();
+        self.update_gains();
+        for frame in output.chunks_exact_mut(channels) {
+            self.mix_frame(frame);
+        }
+    }
+
+    /// Positional voices take their level, pan and filters from the
+    /// listener once per call; a changed gain ramps over 64 frames. The
+    /// others mix dry onto the front pair.
+    fn update_gains(&mut self) {
         self.process_completions();
         let listener = self.listener;
+        let (mode, panner) = (self.mode, &self.panner);
+        let channels = mode.channels();
         for sound in &mut self.sounds {
-            sound.channels = match (listener, &sound.spatial, sound.effect_position) {
+            let target = match (listener, &sound.spatial, sound.effect_position) {
                 (Some(listener), Some(spatial), Some(source)) => {
-                    sound.filters.update(spatial, listener.distance(source));
-                    listener.channels(spatial, source)
+                    let distance = listener.distance(source);
+                    sound.filters.update(spatial, distance);
+                    let level = spatial.attenuation(distance);
+                    let row = panner.gains(&listener.pan(spatial, source, 1))[0];
+                    row.map(|g| g * level)
                 }
-                _ => [1.; 2],
+                _ => {
+                    let mut dry = [0.; 6];
+                    match mode {
+                        OutputMode::Mono => dry[0] = 1.,
+                        // Front left and right of every layout.
+                        OutputMode::Surround => (dry[0], dry[2]) = (1., 1.),
+                        _ => (dry[0], dry[1]) = (1., 1.),
+                    }
+                    dry
+                }
             };
+            debug_assert!(target[channels..].iter().all(|g| *g == 0.));
+            sound.gains.set(target);
         }
-        for frame in output {
-            self.sounds.retain_mut(|s| {
-                let State::Playing(voice) = &mut s.state else {
-                    return true;
-                };
-                let sample = s.filters.process(voice.current());
-                frame[0] += sample * s.channels[0];
-                frame[1] += sample * s.channels[1];
-                if voice.advance(1).is_none() {
-                    return true;
-                }
-                if s.finish() {
-                    return true;
-                }
-                if s.pooled() {
-                    self.free.push_back(s.handle);
-                }
-                false
-            });
-        }
+    }
+
+    fn mix_frame(&mut self, frame: &mut [f32]) {
+        self.sounds.retain_mut(|s| {
+            let State::Playing(voice) = &mut s.state else {
+                return true;
+            };
+            let sample = s.filters.process(voice.current());
+            for (out, gain) in frame.iter_mut().zip(s.gains.current()) {
+                *out += sample * gain;
+            }
+            s.gains.advance();
+            if voice.advance(1).is_none() {
+                return true;
+            }
+            if s.finish() {
+                return true;
+            }
+            if s.pooled() {
+                self.free.push_back(s.handle);
+            }
+            false
+        });
     }
 }
