@@ -12,6 +12,8 @@ pub(super) struct ShapeSpace {
 pub(super) struct LotShapeSpaces {
     pub(super) geometry: Geometry,
     pub(super) levels: Vec<ShapeSpace>,
+    // A conflicting floor across the owner's registered shapes has no usable answer.
+    placement_levels: HashMap<u64, Option<i32>>,
     // Each registered shape refers to the live lock on its owning ECS entity.
     pub(super) locks: HashMap<u32, u64>,
 }
@@ -45,11 +47,22 @@ impl LotShapeSpaces {
             levels.iter().all(|space| floors.insert(space.floor)),
             "multiple level records for the same routing space"
         );
+        let shapes: HashMap<_, _> = geometry
+            .object_shapes()
+            .filter(|shape| shape.lot == lot.placement().id() && shape.owner != 0)
+            .map(|shape| (shape.index, (shape.owner, shape.level_offset)))
+            .collect();
+        let placement_levels = registered_placement_levels(&levels, &shapes);
         Ok(Self {
+            placement_levels,
             geometry,
             levels,
             locks: HashMap::new(),
         })
+    }
+
+    pub(super) fn confirms_placement_level(&self, owner: u64, level: i32) -> bool {
+        self.placement_levels.get(&owner) == Some(&Some(level))
     }
 
     fn first_owner_shape(&self, owner: u64) -> Option<u32> {
@@ -90,11 +103,60 @@ impl LotShapeSpaces {
     }
 }
 
+fn registered_placement_levels(
+    spaces: &[ShapeSpace],
+    shapes: &HashMap<u32, (u64, i8)>,
+) -> HashMap<u64, Option<i32>> {
+    let mut levels = HashMap::new();
+    for space in spaces {
+        for entry in &space.entries {
+            let Some(&(owner, offset)) = shapes.get(&entry.geometry_id) else {
+                continue;
+            };
+            let level = space.floor.checked_sub(i32::from(offset));
+            levels
+                .entry(owner)
+                .and_modify(|previous| {
+                    if *previous != level {
+                        *previous = None;
+                    }
+                })
+                .or_insert(level);
+        }
+    }
+    levels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::Context;
     use oh_dbpf::Package;
+
+    #[test]
+    fn registered_shapes_agree_on_the_owner_level_after_offsets() {
+        let space = |floor, ids: &[u32]| ShapeSpace {
+            floor,
+            entries: ids
+                .iter()
+                .map(|&geometry_id| LevelGeometryRef {
+                    geometry_id,
+                    metadata: 0,
+                })
+                .collect(),
+            candidates: Vec::new(),
+        };
+        let shapes = HashMap::from([(1, (7, 0)), (2, (7, 1)), (3, (8, 0)), (4, (9, 1))]);
+        let spaces = [
+            space(-1, &[1, 1, 3, 42]),
+            space(0, &[2, 3]),
+            space(i32::MIN, &[4]),
+        ];
+        assert_eq!(
+            registered_placement_levels(&spaces, &shapes),
+            HashMap::from([(7, Some(-1)), (8, None), (9, None)])
+        );
+    }
 
     #[test]
     #[ignore = "requires OPENHOOD_SAVED_LOT_NHD pointing to the Aurora Skies P01 save"]

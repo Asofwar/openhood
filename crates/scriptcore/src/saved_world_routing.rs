@@ -28,6 +28,12 @@ pub(crate) struct SavedWorldRouting {
 }
 
 impl SavedWorldRouting {
+    pub(super) fn confirms_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
+        self.shape_spaces
+            .get(&lot)
+            .is_some_and(|space| space.confirms_placement_level(owner, level))
+    }
+
     pub(super) fn modular_stair(
         &self,
         lot: u64,

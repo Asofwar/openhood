@@ -416,7 +416,7 @@ fn saved_placed_locations(
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
-    confirms_stair_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
+    confirms_placement_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
 ) -> HashMap<u64, SavedPlacedLocation> {
     let mut room_grids = HashMap::new();
     world
@@ -465,7 +465,7 @@ fn saved_placed_locations(
                     return None;
                 }
                 if matches!(location.flags, 0 | 2)
-                    && !confirms_stair_level(root.guid, lot_id, local, location.level)
+                    && !confirms_placement_level(root.guid, lot_id, local, location.level)
                 {
                     return None;
                 }
@@ -667,9 +667,10 @@ fn stage_native_world(
             global_object_group,
             &lot_footprints,
             |object, lot, local, level| {
-                routing
-                    .as_ref()
-                    .is_some_and(|routing| saved_stair_level(routing, object, lot, local, level))
+                routing.as_ref().is_some_and(|routing| {
+                    routing.confirms_placement_level(lot, object, level)
+                        || saved_stair_level(routing, object, lot, local, level)
+                })
             },
         )
     } else {
@@ -785,6 +786,60 @@ mod tests {
         assert_eq!(local.map(f32::floor), [14., 29.]);
         let rooms = saved_room_bytes(package, window.group_id).context("missing room grid")?;
         assert_eq!(footprint.room(&rooms, local, location.level), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save"]
+    fn saved_platform_location() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let package = slot.active_world();
+        let saved = saved_world_objects::parse(package, &graph)?;
+        let guid = 0x41d2_0050_4eef_7030;
+        let platform = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == guid)
+            .context("missing platform")?;
+        let lot_id = platform.group_id;
+        assert_eq!(lot_id, 0xae66_0050_4969_0a90);
+        let key = slot
+            .active_lot_key(lot_id)
+            .context("missing platform lot")?;
+        let desc = package.read(
+            package
+                .entries()
+                .iter()
+                .find(|entry| entry.tgi == key)
+                .context("missing lot descriptor")?,
+        )?;
+        let desc = lot::parse_description(&desc)?;
+        let foot = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        };
+        let location = platform.location.context("missing platform Location")?;
+        let transform = platform
+            .transform
+            .as_ref()
+            .context("missing platform Transform")?;
+        let local = foot.local_position(transform.position);
+        assert_eq!((location.flags, location.level), (0, 0));
+        assert_eq!(local, [location.x, location.z]);
+        assert_eq!(local.map(f32::floor), [30., 19.]);
+        let rooms = saved_room_bytes(package, lot_id).context("missing room grid")?;
+        assert_eq!(foot.room(&rooms, local, location.level), Some(0));
+        let routing = SavedWorldRouting::open(&slot)?;
+        assert!(routing.confirms_placement_level(lot_id, guid, 0));
+        assert!(!routing.confirms_placement_level(lot_id, guid, 1));
+        assert!(!routing.confirms_placement_level(lot_id + 1, guid, 0));
         Ok(())
     }
 
