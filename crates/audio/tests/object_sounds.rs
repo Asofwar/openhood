@@ -15,10 +15,7 @@ fn native_clock_preserves_subframe_phase_at_loops_and_after_headless_skips() {
     let mut rendered = make();
     let mut frames = [[0.; 2]; 7];
     rendered.render(&mut frames);
-    assert_eq!(
-        frames,
-        [[0.; 2], [0.25; 2], [0.25; 2], [0.; 2], [0.25; 2], [0.25; 2], [0.; 2]]
-    );
+    assert_dry(&frames, &[0., 0.25, 0.25, 0., 0.25, 0.25, 0.]);
     let mut skipped = make();
     skipped.advance_frames(7);
     // Above the initial intro, each three output frames span one two-frame loop.
@@ -41,7 +38,7 @@ fn native_one_shot_completes_after_all_fractional_frames() {
     sounds.advance_frames(4);
     let mut frames = [[0.; 2]; 2];
     sounds.render(&mut frames);
-    assert_eq!(frames, [[0.25; 2], [0.; 2]]);
+    assert_dry(&frames, &[0.25, 0.]);
     assert!(!sounds.complete(id));
 }
 
@@ -58,11 +55,11 @@ fn motor_length_alternates_fractional_wrap_positions_without_drift() {
     sounds.advance_frames(86_350);
     let mut near_wrap = [[0.; 2]; 2];
     sounds.render(&mut near_wrap);
-    assert_eq!(near_wrap, [[0.5; 2]; 2]);
+    assert_dry(&near_wrap, &[0.5, 0.5]);
     sounds.advance_frames(86_349);
     let mut after_two_cycles = [[0.; 2]; 1];
     sounds.render(&mut after_two_cycles);
-    assert_eq!(after_two_cycles, [[0.75; 2]]);
+    assert_dry(&after_two_cycles, &[0.75]);
 }
 
 #[test]
@@ -123,12 +120,9 @@ fn submission_consumes_reservation_once_and_loop_survives_until_stop() {
     assert!(mixer.submit_unavailable(80, unavailable));
     assert!(!mixer.submit_unavailable(80, unavailable));
     assert_eq!(mixer.pending(80).count(), 0);
-    let mut frames = [[0.125; 2]; 5];
+    let mut frames = [[0.; 2]; 5];
     mixer.render(&mut frames);
-    assert_eq!(
-        frames,
-        [[1.125; 2], [-0.375; 2], [0.625; 2], [-0.125; 2], [0.625; 2]]
-    );
+    assert_dry(&frames, &[1., -0.5, 0.5, -0.25, 0.5]);
     assert!(!mixer.complete(second));
     assert!(!mixer.complete(unavailable));
     assert!(mixer.stop_handle(first));
@@ -332,14 +326,11 @@ fn surround_layout_centres_a_voice_ahead_and_folds_down_for_stereo() {
     for (got, want) in frame.iter().zip(expected) {
         assert!((got - want).abs() < 1e-6, "{frame:?}");
     }
-    // Folded to stereo the centre is shared at equal power.
+    // Folded to stereo the centre is shared at −3 dB.
     let mut stereo = [[0.; 2]; 1];
     sounds.render(&mut stereo);
+    assert_dry(&stereo, &[1.]);
     let half = 0.5f32.sqrt();
-    assert!(
-        stereo[0].iter().all(|x| (x - half).abs() < 1e-6),
-        "{stereo:?}"
-    );
     // Straight behind lands between the rear pair; quad drops the centre.
     sounds.place_owner(1, [0., 0., -4.]);
     sounds.set_output_mode(OutputMode::Quad);
@@ -349,5 +340,35 @@ fn surround_layout_centres_a_voice_ahead_and_folds_down_for_stereo() {
     let expected = [0., 0., rear, rear];
     for (got, want) in frame.iter().zip(expected) {
         assert!((got - want).abs() < 1e-6, "{frame:?}");
+    }
+}
+
+/// Voices without the panner reach a stereo mix at the mixer's −3 dB
+/// mono share on both channels.
+fn assert_dry(frames: &[[f32; 2]], mono: &[f32]) {
+    assert_eq!(frames.len(), mono.len());
+    for (frame, m) in frames.iter().zip(mono) {
+        for channel in frame {
+            assert!((channel - m * 0.707).abs() < 1e-6, "{frames:?} vs {mono:?}");
+        }
+    }
+}
+
+#[test]
+fn dry_voices_follow_the_mixer_channel_conversion() {
+    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    for (mode, expected) in [
+        (OutputMode::Mono, &[1.][..]),
+        (OutputMode::Stereo, &[0.707, 0.707]),
+        (OutputMode::Quad, &[0.707, 0.707, 0., 0.]),
+        (OutputMode::Surround, &[0., 1., 0., 0., 0., 0.]),
+    ] {
+        let mut sounds = ObjectSounds::default();
+        sounds.set_output_mode(mode);
+        let id = sounds.reserve(1, "dry");
+        assert!(sounds.play_resident(1, id, constant.clone(), 1.));
+        let mut frame = vec![0.; mode.channels()];
+        sounds.render_interleaved(&mut frame);
+        assert_eq!(frame, expected, "{mode:?}");
     }
 }
