@@ -972,10 +972,25 @@ fn renders_the_same_demo_through_the_combined_lot_viewer_path() -> anyhow::Resul
     assert!(
         exterior
             .iter()
-            .zip(cutaway)
-            .filter(|(a, b)| **a != *b)
+            .zip(&cutaway)
+            .filter(|(a, b)| a != b)
             .count()
             > 500
+    );
+    lot.set_individual_object_draws(true);
+    let (individual, _) = lot.draw(
+        (&device, &queue),
+        &preview,
+        &renderer,
+        &target,
+        &camera,
+        &options,
+    )?;
+    assert_eq!(individual.drawn, status.drawn);
+    assert!(individual.object_draw_calls > status.object_draw_calls);
+    assert_eq!(
+        cutaway,
+        support::read_texture(&device, &queue, target.color.texture())?
     );
     assert!(pollster::block_on(check.pop()).is_none());
     Ok(())

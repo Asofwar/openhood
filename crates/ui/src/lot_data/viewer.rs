@@ -229,6 +229,15 @@ impl LotCamera {
         }
     }
 
+    /// Sets the eye and focus point while preserving the projection and lighting.
+    pub fn aim_at(&mut self, eye: Vec3, target: Vec3) {
+        let facing = Self::facing(eye, target);
+        self.eye = facing.eye;
+        self.yaw = facing.yaw;
+        self.pitch = facing.pitch;
+        self.focus_distance = facing.focus_distance;
+    }
+
     /// Applies relative pointer motion.
     pub fn look(&mut self, dx: f32, dy: f32) {
         self.yaw = (self.yaw - dx * 0.008).rem_euclid(std::f32::consts::TAU);
@@ -322,6 +331,10 @@ pub struct LotFrameStatus {
     pub drawn: usize,
     pub authored_diffuse: usize,
     pub batches: usize,
+    pub object_draw_calls: usize,
+    pub object_gpu_bytes: u64,
+    pub cpu_cache_bytes: usize,
+    pub resource_loads: u64,
     pub over_budget: usize,
     pub pending_resources: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
@@ -369,6 +382,7 @@ pub struct OpenLot {
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
+    individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
     structure_issues: Vec<String>,
@@ -1109,6 +1123,7 @@ fn prepare_open_lot(
         objects,
         assets,
         object_gpu,
+        individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         exterior_probe,
         structure_issues,
@@ -1560,6 +1575,11 @@ fn read_live_paint(
 }
 
 impl OpenLot {
+    /// Submits instances separately for comparison with the viewer's batched draws.
+    pub fn set_individual_object_draws(&mut self, enabled: bool) {
+        self.individual_object_draws = enabled;
+    }
+
     /// Whether the installed sea geometry and its authored material are resident.
     pub fn has_sea_surface(&self) -> bool {
         self.sea.is_some()
@@ -1949,17 +1969,20 @@ impl OpenLot {
                     visible.then_some(StaticBatch { mesh, parts: None })
                 }));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-                let submitted = renderer.capture_probe(
-                    gpu,
-                    preview,
-                    &mut probe.target,
-                    (camera, self.probe_yaw),
-                    &SceneBatches {
-                        surfaces: &capture_surfaces,
-                        objects: Some(prepared.scene_instances()),
-                    },
-                    options.light,
-                )?;
+                let submitted =
+                    renderer.capture_probe(
+                        gpu,
+                        preview,
+                        &mut probe.target,
+                        (camera, self.probe_yaw),
+                        &SceneBatches {
+                            surfaces: &capture_surfaces,
+                            objects: Some(prepared.scene_instances_with_individual_draws(
+                                self.individual_object_draws,
+                            )),
+                        },
+                        options.light,
+                    )?;
                 if submitted {
                     probe.requested_at = Some(Instant::now());
                     probe.objects.release_probe_resources();
@@ -2025,16 +2048,19 @@ impl OpenLot {
                 }));
                 world_terrain_shadow_casters = surfaces.len() - local_count;
                 // Submit before uploading the main camera's instances into the shared buffers.
-                let shadow = renderer.prepare_terrain_shadow(
-                    gpu,
-                    preview,
-                    shadow,
-                    &SceneBatches {
-                        surfaces: &surfaces,
-                        objects: Some(casters.scene_instances()),
-                    },
-                    options.light.timestamps,
-                );
+                let shadow =
+                    renderer.prepare_terrain_shadow(
+                        gpu,
+                        preview,
+                        shadow,
+                        &SceneBatches {
+                            surfaces: &surfaces,
+                            objects: Some(casters.scene_instances_with_individual_draws(
+                                self.individual_object_draws,
+                            )),
+                        },
+                        options.light.timestamps,
+                    );
                 surfaces.truncate(local_count);
                 shadow
             })
@@ -2071,6 +2097,9 @@ impl OpenLot {
             });
         let sea_surface_drawn = sea.is_some();
         surfaces.extend(sea);
+        let instances =
+            prepared.scene_instances_with_individual_draws(self.individual_object_draws);
+        let object_draw_calls = instances.draw_calls();
         let timing = renderer.draw_with_prepared_terrain_shadow(
             gpu,
             preview,
@@ -2083,10 +2112,11 @@ impl OpenLot {
             ),
             &SceneBatches {
                 surfaces: &surfaces,
-                objects: Some(prepared.scene_instances()),
+                objects: Some(instances),
             },
             options.light,
         )?;
+        let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             world_terrain_near_chunks,
             world_terrain_mesh_draws,
@@ -2104,8 +2134,12 @@ impl OpenLot {
                 .map(|group| group.instances.len())
                 .sum(),
             batches: prepared.stats.batches,
+            object_draw_calls,
+            object_gpu_bytes: prepared.stats.resident_bytes,
+            cpu_cache_bytes: metrics.resident_bytes,
+            resource_loads: metrics.loads,
             over_budget: prepared.stats.omitted_by_budget,
-            pending_resources: self.assets.metrics().pending,
+            pending_resources: metrics.pending,
             next_animation_frame: frame
                 .next_animation_frame()
                 .into_iter()
@@ -2156,7 +2190,7 @@ mod camera_tests {
 
     #[test]
     fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {
-        let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z * 150.);
+        let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z);
         camera.projection = LotProjection::Installed(Some(InstalledCameraProfile {
             distances: [0.25, 0.75, 200., 3_000.],
             exponent: 2.0,
@@ -2164,6 +2198,7 @@ mod camera_tests {
             zoom_distant: 200.,
             fog: None,
         }));
+        camera.aim_at(Vec3::ZERO, Vec3::Z * 150.);
         let view = camera.view([120, 80])?;
         assert!(!view.sphere_visible([0., 0., 0.2], 0.));
         assert!(view.sphere_visible([0., 0., 0.4], 0.));

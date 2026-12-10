@@ -6,7 +6,8 @@ use wgpu::*;
 
 use super::{
     fullbright_vertex_layouts, vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh,
-    Instance, InstanceBatch, InstanceBuffer, PreviewRenderer, RenderTarget, COLOR, DEPTH,
+    Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer, RenderTarget, COLOR,
+    DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
@@ -39,6 +40,29 @@ pub struct SceneInstances<'a> {
     pub buffer: &'a InstanceBuffer,
     pub transforms: &'a [Instance],
     pub batches: &'a [InstanceBatch<'a>],
+    /// Submit one indexed draw per instance for profiling.
+    pub individual_draws: bool,
+}
+
+impl SceneInstances<'_> {
+    /// Counts regular indexed object draws in the main color pass.
+    pub fn draw_calls(&self) -> usize {
+        self.batches
+            .iter()
+            .filter(|batch| batch.mesh.sea_surface.is_none())
+            .map(|batch| {
+                let parts = (0..batch.mesh.draws.len())
+                    .filter(|&part| batch.mesh.has_solid_part(part))
+                    .count();
+                let submissions = if self.individual_draws {
+                    batch.instances.len()
+                } else {
+                    1
+                };
+                parts * submissions
+            })
+            .sum()
+    }
 }
 
 /// Static and instanced geometry used in both color and depth passes.
@@ -716,7 +740,7 @@ fn draw_batches_with_casters(
                 pass,
                 batch.mesh,
                 batch.parts,
-                0..1,
+                InstanceDraw::Batched(0..1),
                 regular.filter(|_| restore.is_none()),
             );
             if let Some(regular) = restore {
@@ -737,7 +761,12 @@ fn draw_batches_with_casters(
             None
         };
         for batch in objects.batches {
-            draw(pass, batch.mesh, None, batch.instances.clone(), regular);
+            let instances = if objects.individual_draws {
+                InstanceDraw::Individual(batch.instances.clone())
+            } else {
+                InstanceDraw::Batched(batch.instances.clone())
+            };
+            draw(pass, batch.mesh, None, instances, regular);
         }
     }
 }
