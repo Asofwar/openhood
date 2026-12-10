@@ -303,7 +303,10 @@ fn join_placement(
         #[cfg(native_stubs)]
         slots: placement
             .slots_ref
-            .and_then(|ordinal| keys.keys.get(&ordinal).copied()),
+            .map(|ordinal| resolve_key(keys, ordinal))
+            .transpose()
+            .context("saved slot table reference")?
+            .flatten(),
         transform: placement.transform,
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,
@@ -540,8 +543,14 @@ mod tests {
         light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
         let audio = (0x3fc4_0859, 2, &[][..]);
         let lighting = (0xda6c_50fd, 2, &light_body[..]);
+        let mut model_body = [0; 48];
+        model_body[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        model_body[16..20].copy_from_slice(&123u32.to_le_bytes());
+        let model = (0x2954_e734, 14, &model_body[..]);
+        let visual = (0x50b3_d17c, 8, &[0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
+            (&[model, visual][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
             (&[physics][..], (false, true, false, false)),
             (&[physics_true][..], (false, true, false, false)),
@@ -564,6 +573,14 @@ mod tests {
                     .map(|part| part.1 == 0 || part.2[0] != 0)
             );
             assert_eq!(object.audio, components.contains(&audio));
+            assert_eq!(
+                object.model_material,
+                components.contains(&model).then_some(123)
+            );
+            assert_eq!(
+                object.visual_state,
+                components.contains(&visual).then_some((3, 4))
+            );
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 object.lighting_dimmer,
