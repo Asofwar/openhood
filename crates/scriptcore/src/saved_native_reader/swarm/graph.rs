@@ -73,6 +73,21 @@ struct Occurrence {
     child: Child,
 }
 
+/// LOD bounds that the effect manager supplies to a visual whose own list is
+/// empty. TS3W Steam 1.67.2 fills this list once when it builds the manager
+/// and no later write to it is known: level 1 below 100, level 2 from 100 on.
+const MANAGER_LOD_DISTANCES: [f32; 3] = [0., 100., 200.];
+
+/// The LOD bounds a visual uses: its own list, or the effect manager's table
+/// when the list is empty (the butterflies).
+fn lod_distances(own: &[f32]) -> &[f32] {
+    if own.is_empty() {
+        &MANAGER_LOD_DISTANCES
+    } else {
+        own
+    }
+}
+
 #[derive(Clone)]
 struct Gate {
     parent: ParticlePose,
@@ -99,12 +114,9 @@ impl Gate {
         if !(lo..hi).contains(&lod) {
             return None;
         }
-        let weight = if self.distances.is_empty() {
-            0.
-        } else {
-            ((distance - self.distances[lod - 1]) / (self.distances[lod] - self.distances[lod - 1]))
-                .clamp(0., 1.)
-        };
+        let weight = ((distance - self.distances[lod - 1])
+            / (self.distances[lod] - self.distances[lod - 1]))
+            .clamp(0., 1.);
         match self.scales.as_slice() {
             [] => Some([1.; 3]),
             [one] => Some(*one),
@@ -166,9 +178,7 @@ impl Graph {
         parents: &[Gate],
         distances: &[f32],
     ) -> Result<()> {
-        // A visual without its own bounds (the butterflies) stays at the
-        // first level: TS3W then reads a table owned by the effect manager,
-        // whose contents are not reproduced (`0x91BDDD`).
+        let distances = lod_distances(distances);
         ensure!(
             distances.len() != 1
                 && distances.iter().all(|v| v.is_finite())
@@ -612,6 +622,29 @@ pub(super) mod tests {
         assert_eq!(gate.sample(IDENTITY, [25., 0., 0.]), Some([0.75, 1., 1.25]));
         assert_eq!(gate.sample(IDENTITY, [40., 0., 0.]), Some([0.5, 1., 1.5]));
         assert_eq!(gate.sample(IDENTITY, [120., 0., 0.]), None);
+    }
+
+    #[test]
+    fn a_visual_without_own_bounds_uses_the_manager_table() {
+        assert_eq!(lod_distances(&[]), [0., 100., 200.]);
+        assert_eq!(lod_distances(&[10., 40.]), [10., 40.]);
+        let gate = Gate {
+            parent: IDENTITY,
+            distances: Arc::from(MANAGER_LOD_DISTANCES),
+            range: [1, 2],
+            scales: vec![[1.; 3], [0.; 3]],
+        };
+        assert_eq!(gate.sample(IDENTITY, [50., 0., 0.]), Some([0.5; 3]));
+        assert!(gate.sample(IDENTITY, [99.9, 0., 0.]).is_some());
+        assert_eq!(gate.sample(IDENTITY, [100., 0., 0.]), None);
+        let far = Gate {
+            range: [2, 3],
+            scales: vec![[2.; 3]],
+            ..gate
+        };
+        assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
     }
 
     #[test]

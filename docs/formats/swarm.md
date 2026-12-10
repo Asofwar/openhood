@@ -78,6 +78,19 @@ interpolation factor. A component with multiple scale triples selects
 the entries at `ordinal - start` and the following index (VA
 `0x919AD0`).
 
+A visual whose own LOD bound list is empty uses a list owned by the
+effect manager instead. When TS3W attaches a visual descriptor to an
+instance it records whether the descriptor's bound count is non-zero
+(VA `0x92D030`); the world update reads the descriptor's list when that
+mark is set and the manager's list otherwise (VA `0x91BDCD`). The manager
+constructor fills its list with three bounds `[0, 100, 200]` (VA
+`0x91A265`). No other write to that list was found in the Swarm code
+(VA range `0x900000`–`0x960000`), so the list is treated as fixed. With
+these bounds a visual stays at ordinal 1 below 100 and uses ordinal 2 from
+100 onwards; the interpolation factor runs from 0 to 1 over `[0, 100)`
+and over `[100, 200]`, and stays at 1 beyond 200. The installed
+butterflies (`butterflyMonarchFree` and its child visuals) take this path.
+
 ## Runtime input and output
 
 The installed sparkle uses stationary particles from a toroidal source
@@ -239,9 +252,7 @@ placement, and the owner's pose maps them to the world when they are drawn.
 - **Not reproduced.** OpenHood rejects rows with world gravity or wind,
   surfaces other than the building floor collider, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
-  no known effect on the emitter and is accepted. A visual without its own
-  LOD bounds keeps its components at the first level; TS3W then uses a table
-  of the effect manager, which OpenHood does not reproduce.
+  no known effect on the emitter and is accepted.
 
 ## Component records
 
