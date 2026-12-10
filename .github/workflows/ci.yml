@@ -69,3 +69,42 @@ jobs:
       # nextest does not run doctests.
       - name: Run doctests
         run: cargo test --workspace --doc
+
+  # The owner runs on Windows, and scriptcore's native exports only compile
+  # for Windows x64 with generated stubs. Without this job none of that code
+  # was ever built in CI.
+  windows:
+    name: windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo nextest run --workspace --no-fail-fast
+      # Stubs come from a synthetic manifest that reaches every hand-written
+      # binding; the real one is generated from the user's game install.
+      - name: Generate native stubs from the CI manifest
+        run: |
+          cargo run -p oh-scriptcore --example generate_native_stubs -- \
+            crates/scriptcore/tests/fixtures/ci_native_manifest.json \
+            "$RUNNER_TEMP/native_stubs.rs"
+          echo "OPENHOOD_NATIVE_STUBS=$RUNNER_TEMP/native_stubs.rs" >> "$GITHUB_ENV"
+      - name: Clippy with native stubs
+        run: cargo clippy -p oh-scriptcore --all-targets -- -D warnings
+      - name: Test with native stubs
+        run: cargo nextest run -p oh-scriptcore --no-fail-fast
+      - name: Link the stub DLL
+        run: cargo rustc -p oh-scriptcore --lib --crate-type cdylib
