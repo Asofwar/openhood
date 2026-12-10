@@ -2,6 +2,56 @@ use oh_formats::lot;
 use proptest::prelude::*;
 
 #[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
+    use oh_dbpf::{Package, Tgi};
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("set OPENHOOD_TEST_SAVE_WORLD");
+    let package = Package::open(std::path::PathBuf::from(path)).unwrap();
+    let read = |type_id, group| {
+        let key = Tgi {
+            type_id,
+            group,
+            instance: 0xae66_0050_4969_08f0,
+        };
+        package
+            .read(
+                package
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.tgi == key)
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    let keys = read(0x05ed_1226, 0x00f0_b54d);
+    let keys = lot::parse_key_table(&keys).unwrap();
+    let placements = read(0x4d1a_5589, 0);
+    let mut found = Vec::new();
+    lot::parse_placements(&placements)
+        .unwrap()
+        .read_records(&keys, |object| {
+            if object.prefix.id == 0xae66_0050_4b91_4040 {
+                found.push((
+                    object.lighting_dimmer,
+                    keys.keys[&object.lighting_ref.unwrap()],
+                ));
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        found,
+        [(
+            Some(1.5),
+            Tgi {
+                type_id: 0x03b4_c61d,
+                group: 0,
+                instance: 0xc858_85c7_9605_0a0a
+            }
+        )]
+    );
+}
+
+#[test]
 fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
     for version in [31u16, 32, 35, 39, 43, 45, 69] {
         let bytes = descriptor(version);

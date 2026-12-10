@@ -11,9 +11,13 @@ pub mod managers;
 mod placements;
 pub mod rooms;
 mod slots;
+mod stairs;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
     PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
+};
+pub use stairs::{
+    parse_modular_stairs, ModularStairPlacement, ModularStairPoint, MODULAR_STAIRS_TYPE,
 };
 
 pub use slots::{parse_routing_slots, RoutingSlot, RSLT_TYPE};

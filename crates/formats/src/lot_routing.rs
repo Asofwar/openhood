@@ -2,6 +2,11 @@
 
 use thiserror::Error;
 
+mod geometry;
+mod levels;
+pub use geometry::{Geometry, GeometryRecord, ObjectShape, ShapeGroup};
+pub use levels::{LevelGeometryRef, LevelMaskLeaf, LevelMaskNode, LevelMaskRef, RoutingLevel};
+
 const HEADER_SIZE: usize = 16;
 const PLACEMENT_SIZE: usize = 223;
 const PORTAL_HEADER_SIZE: usize = 8;
@@ -20,12 +25,32 @@ pub struct BoundaryPortal {
 }
 
 /// A routing portal and its traversal cost in a saved lot.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PortalCost {
     /// GUID matched by RouteManager when updating an object's portals.
     pub owner: u64,
     /// Traversal cost restored from the portal record.
     pub cost: f32,
+    /// First saved endpoint in the portal's routing space.
+    pub start: PortalEndpoint,
+    /// Second saved endpoint in the portal's routing space.
+    pub end: PortalEndpoint,
+}
+
+/// Lot-local horizontal coordinates and signed routing level.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PortalEndpoint {
+    pub x: f32,
+    pub z: f32,
+    pub level: i32,
+}
+
+fn portal_endpoint(record: &[u8], offset: usize) -> Result<PortalEndpoint, Error> {
+    Ok(PortalEndpoint {
+        x: f32::from_le_bytes(field(record, offset).ok_or(Error::PortalSection)?),
+        z: f32::from_le_bytes(field(record, offset + 4).ok_or(Error::PortalSection)?),
+        level: i32::from_le_bytes(field(record, offset + 8).ok_or(Error::PortalSection)?),
+    })
 }
 
 /// Placement of a lot in the world and its padded horizontal bounds.
@@ -71,9 +96,21 @@ impl LotPlacement {
 pub struct LotRouting<'a> {
     placement: LotPlacement,
     portal_section: &'a [u8],
+    level_section: &'a [u8],
+    geometry_section: &'a [u8],
 }
 
 impl LotRouting<'_> {
+    /// Decodes the saved spatial geometry register.
+    pub fn geometry(&self) -> Result<Geometry, Error> {
+        geometry::parse(self.geometry_section)
+    }
+
+    /// Decodes routing spaces using the geometry register decoded from this lot.
+    pub fn levels(&self, geometry: &Geometry) -> Result<Vec<RoutingLevel<'_>>, Error> {
+        levels::parse(self.level_section, |id| geometry.record(id).is_some())
+    }
+
     /// Reads portal owners and costs, skipping each record's location variations.
     pub fn portal_costs(&self) -> Result<Vec<PortalCost>, Error> {
         let (header, mut remaining) = self
@@ -96,6 +133,8 @@ impl LotRouting<'_> {
             portals.push(PortalCost {
                 owner: u64::from_le_bytes(field(record, 4).ok_or(Error::PortalSection)?),
                 cost: f32::from_le_bytes(field(record, 40).ok_or(Error::PortalSection)?),
+                start: portal_endpoint(record, 16)?,
+                end: portal_endpoint(record, 28)?,
             });
         }
         if !remaining.is_empty() {
@@ -159,6 +198,10 @@ pub enum Error {
     Placement,
     #[error("unsupported or invalid lot boundary portal section")]
     PortalSection,
+    #[error("invalid or unsupported spatial geometry register")]
+    Geometry,
+    #[error("invalid or unsupported routing level section")]
+    LevelSection,
 }
 
 /// Reads lot placement and locates the navigation sections.
@@ -202,6 +245,12 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
         return Err(Error::Placement);
     }
 
+    // The geometry length includes its own version. The following trailer
+    // starts with its version before the count validated above.
+    let geometry_start = 4usize.checked_add(level_size).ok_or(Error::SectionSizes)?;
+    let geometry_end = geometry_start
+        .checked_add(geometry_size)
+        .ok_or(Error::SectionSizes)?;
     Ok(LotRouting {
         placement: LotPlacement {
             id,
@@ -210,6 +259,10 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
             local_bounds,
         },
         portal_section,
+        level_section: rest.get(8..geometry_start).unwrap_or_default(),
+        geometry_section: rest
+            .get(geometry_start..geometry_end)
+            .ok_or(Error::SectionSizes)?,
     })
 }
 

@@ -119,9 +119,58 @@ proptest! {
             if let Ok(lot) = lot_routing::parse(input) {
                 let _ = lot.boundary_portals();
                 let _ = lot.portal_costs();
+                if let Ok(geometry) = lot.geometry() {
+                    let _ = lot.levels(&geometry);
+                }
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn restores_geometry_indices_and_the_saved_door_shape() {
+    let file = env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("set OPENHOOD_TEST_SAVE_WORLD");
+    let package = Package::open(PathBuf::from(file)).unwrap();
+    let mut lots = 0;
+    let mut tested = 0;
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+    {
+        let bytes = package.read(entry).unwrap();
+        let geometry = lot_routing::parse(&bytes).unwrap().geometry().unwrap();
+        lots += 1;
+        for shape in geometry
+            .object_shapes()
+            .filter(|s| s.owner == 0x880f_00e0_9464_10b0)
+        {
+            assert_eq!(shape.lot, entry.tgi.instance);
+            assert_eq!(shape.index, 955);
+            assert_eq!(geometry.record(shape.index).unwrap().kind, 4);
+            assert_eq!(geometry.owner(shape.index), Some(shape.owner));
+            assert_eq!((shape.flags, shape.selector()), (0x0e01_0900, 9));
+            assert_eq!(shape.groups.len(), 3);
+            assert_eq!(shape.groups[0].contours.len(), 1);
+            assert_eq!(shape.groups[0].contours[0].len(), 4);
+            assert!(
+                shape.groups[0].cached,
+                "door contour cache is not initialized"
+            );
+            assert!(shape.clearance.is_finite());
+            for [x, z] in &shape.groups[0].contours[0] {
+                let [min_x, min_z, max_x, max_z] = shape.groups[0].bounds;
+                assert!((min_x..=max_x).contains(x));
+                assert!((min_z..=max_z).contains(z));
+            }
+            assert!(shape.groups[1..]
+                .iter()
+                .all(|group| group.contours.is_empty()));
+            tested += 1;
+        }
+    }
+    assert_eq!((lots, tested), (84, 1));
 }
 
 #[test]

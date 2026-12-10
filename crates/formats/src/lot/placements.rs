@@ -13,6 +13,7 @@ const SPEEDTREE_DEFINITION: u32 = 0x00b5_52ea;
 const COMPOSITOR_FABRIC: u32 = 0x0341_acc9;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
+const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
 /// Component tag for an object's native SACS animation owner.
 pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
 
@@ -105,6 +106,10 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
+    /// Saved dimmer from the version 2 Lighting component.
+    pub lighting_dimmer: Option<f32>,
+    /// Lot key ordinal of the Lighting component's resource.
+    pub lighting_ref: Option<u16>,
     /// Whole-plant transforms from the legacy SpeedTree component, when available.
     pub plants: Option<PlantGroup>,
     /// Key ordinal of the attachment-slot resource referenced by this object.
@@ -133,6 +138,8 @@ impl<'a> Placements<'a> {
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
             let mut location = None;
+            let mut lighting_dimmer = None;
+            let mut lighting_ref = None;
             let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
@@ -159,6 +166,15 @@ impl<'a> Placements<'a> {
                             .map(|preset| model_preset = preset)
                     }
                     (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
+                    (LIGHTING_COMPONENT, 2) => reader
+                        .array::<18>()
+                        .map(|body| {
+                            // The key ordinal occupies two bytes, followed by dimmer and RGB.
+                            lighting_ref = Some(u16::from_le_bytes([body[0], body[1]]));
+                            lighting_dimmer =
+                                Some(f32::from_le_bytes([body[2], body[3], body[4], body[5]]));
+                        })
+                        .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
                         read_location(&mut reader, version).map(|value| location = Some(value))
                     }
@@ -178,6 +194,8 @@ impl<'a> Placements<'a> {
                 prefix,
                 transform,
                 location,
+                lighting_dimmer,
+                lighting_ref,
                 plants,
                 slots_ref,
                 texture_recipes,
@@ -411,7 +429,6 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             rows.checked_mul((usize::from(columns) + 1) * 4)
                 .ok_or(Error::Invalid("lot object SACS array size"))?
         }
-        (0xda6c_50fd, 2) => 18,
         (0x50b3_d17c, 8) => 10,
         (0xc807_312a, 3) => {
             reader.skip(3)?;
@@ -519,6 +536,30 @@ mod tests {
             bytes.extend(version.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn reads_the_saved_lighting_dimmer_only_for_objects_with_lighting() {
+        let mut first = record(42, &[LIGHTING_COMPONENT]);
+        first.extend(21u16.to_le_bytes());
+        for v in [1.5_f32, 1.0, 0.812, 0.565] {
+            first.extend(v.to_le_bytes());
+        }
+        let second = record(43, &[]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(&records, 2, &[(LIGHTING_COMPONENT, 2)]);
+        let placements = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut dimmers = Vec::new();
+        placements
+            .read_records(&keys, |p| {
+                dimmers.push((p.prefix.id, p.lighting_ref, p.lighting_dimmer))
+            })
+            .unwrap();
+        assert_eq!(dimmers, [(42, Some(21), Some(1.5)), (43, None, None)]);
     }
 
     #[test]
