@@ -597,12 +597,12 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
 
+    extern "system" fn spatial_ready(_: u64) -> i32 {
+        Status::Complete as i32
+    }
+
     #[test]
     fn detail_completion_uses_the_stock_components() {
-        extern "system" fn spatial_ready(_: u64) -> i32 {
-            Status::Complete as i32
-        }
-
         for (walls, lighting, expected) in [
             (Status::Complete, Status::Complete, Status::Complete),
             (Status::Complete, Status::Pending, Status::Pending),
@@ -634,7 +634,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let slot = directory.path().join("Fixture.sims3");
         std::fs::create_dir(&slot)?;
-        let error = SavedSceneWorker::start(directory.path(), &slot, None)
+        let error = SavedSceneWorker::start(directory.path(), &slot, None, spatial_ready)
             .err()
             .expect("empty save must be rejected before creating a GPU device");
         assert!(format!("{error:#}").contains("contains no .nhd worlds"));
