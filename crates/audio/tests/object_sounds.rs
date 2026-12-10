@@ -1,11 +1,12 @@
 use oh_audio::{
-    Clip, ObjectSounds, OutputMode, ResidentMono, ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
+    Clip, ObjectSounds, OutputMode, Pan2D1, PanParams, ResidentPcm, ResponseCurve, Spatial,
+    GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
 #[test]
 fn native_clock_preserves_subframe_phase_at_loops_and_after_headless_skips() {
-    let source = ResidentMono::new(Arc::from([0., 0.75, 0.]), 32_000, Some(1)).unwrap();
+    let source = ResidentPcm::new(Arc::from([0., 0.75, 0.]), 32_000, Some(1)).unwrap();
     let make = || {
         let mut sounds = ObjectSounds::default();
         let id = sounds.reserve(1, "motor");
@@ -29,9 +30,9 @@ fn native_clock_preserves_subframe_phase_at_loops_and_after_headless_skips() {
 
 #[test]
 fn native_one_shot_completes_after_all_fractional_frames() {
-    assert!(ResidentMono::new(Arc::from([1.]), 0, None).is_none());
-    assert!(ResidentMono::new(Arc::from([1.]), 32000, Some(1)).is_none());
-    let source = ResidentMono::new(Arc::from([0.25; 3]), 32_000, None).unwrap();
+    assert!(ResidentPcm::new(Arc::from([1.]), 0, None).is_none());
+    assert!(ResidentPcm::new(Arc::from([1.]), 32000, Some(1)).is_none());
+    let source = ResidentPcm::new(Arc::from([0.25; 3]), 32_000, None).unwrap();
     let mut sounds = ObjectSounds::default();
     let id = sounds.reserve(1, "shot");
     assert!(sounds.play_resident(1, id, source, 1.));
@@ -46,7 +47,7 @@ fn native_one_shot_completes_after_all_fractional_frames() {
 fn motor_length_alternates_fractional_wrap_positions_without_drift() {
     let mut data = vec![0.; 57_567];
     data[0] = 0.75;
-    let source = ResidentMono::new(data.into(), 32_000, Some(0)).unwrap();
+    let source = ResidentPcm::new(data.into(), 32_000, Some(0)).unwrap();
     let mut sounds = ObjectSounds::default();
     let id = sounds.reserve(1, "motor");
     assert!(sounds.play_resident(1, id, source, 1.));
@@ -140,7 +141,7 @@ fn positional_voice_follows_the_inverse_distance_response_and_pans_by_the_right_
     assert_eq!(Spatial::new(2., 40., 0., false).attenuation(100.), 1.);
     assert_eq!(Spatial::new(2., 40., 2., false).attenuation(4.), 1. / 3.);
 
-    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let constant = ResidentPcm::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let mut sounds = ObjectSounds::default();
     assert!(!sounds.set_listener([0.; 3], [0.; 3], [0., 0., 1.]));
     assert!(!sounds.set_listener([0.; 3], [1., 0., 0.], [0.; 3]));
@@ -228,7 +229,7 @@ fn distance_filters_follow_their_curves_and_bypass_outside_the_band() {
     let tone: Arc<[f32]> = (0..4800)
         .map(|i| (i as f32 * std::f32::consts::TAU * 1000. / 48_000.).sin())
         .collect();
-    let clip = ResidentMono::new(tone, 48_000, Some(0)).unwrap();
+    let clip = ResidentPcm::new(tone, 48_000, Some(0)).unwrap();
     let level = |spatial: Spatial, position: [f32; 3]| {
         let mut sounds = ObjectSounds::default();
         sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
@@ -257,7 +258,7 @@ fn distance_filters_follow_their_curves_and_bypass_outside_the_band() {
 #[test]
 fn a_voice_beyond_its_far_limit_completes_unless_it_may_start_out_of_range() {
     let spatial = Spatial::new(2., 40., 1., false);
-    let clip = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let clip = ResidentPcm::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let mut sounds = ObjectSounds::default();
     // Without a listener nothing is culled.
     assert!(!sounds.culls(&spatial, [100., 0., 0.]));
@@ -290,7 +291,7 @@ fn settled(sounds: &mut ObjectSounds) -> [f32; 2] {
 
 #[test]
 fn moved_voice_ramps_its_gains_over_64_frames() {
-    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let constant = ResidentPcm::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let spatial = Spatial::new(2., 40., 1., false);
     let mut sounds = ObjectSounds::default();
     assert!(sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]));
@@ -312,7 +313,7 @@ fn moved_voice_ramps_its_gains_over_64_frames() {
 
 #[test]
 fn surround_layout_centres_a_voice_ahead_and_folds_down_for_stereo() {
-    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let constant = ResidentPcm::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     let spatial = Spatial::new(2., 40., 1., false);
     let mut sounds = ObjectSounds::default();
     sounds.set_output_mode(OutputMode::Surround);
@@ -356,7 +357,7 @@ fn assert_dry(frames: &[[f32; 2]], mono: &[f32]) {
 
 #[test]
 fn dry_voices_follow_the_mixer_channel_conversion() {
-    let constant = ResidentMono::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
+    let constant = ResidentPcm::new(Arc::from([1., 1.]), 48_000, Some(0)).unwrap();
     for (mode, expected) in [
         (OutputMode::Mono, &[1.][..]),
         (OutputMode::Stereo, &[0.707, 0.707]),
@@ -371,4 +372,55 @@ fn dry_voices_follow_the_mixer_channel_conversion() {
         sounds.render_interleaved(&mut frame);
         assert_eq!(frame, expected, "{mode:?}");
     }
+}
+
+#[test]
+fn stereo_voices_feed_both_channels_to_the_panner_or_the_conversion() {
+    // Left channel 1, right channel 0.5, constant.
+    let stereo =
+        ResidentPcm::interleaved(Arc::from([1., 0.5, 1., 0.5]), 2, 48_000, Some(0)).unwrap();
+    assert_eq!(stereo.channels(), 2);
+    let spatial = Spatial::new(2., 40., 1., false);
+    for mode in [OutputMode::Stereo, OutputMode::Quad, OutputMode::Surround] {
+        let mut sounds = ObjectSounds::default();
+        sounds.set_output_mode(mode);
+        assert!(sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]));
+        let id = sounds.reserve(1, "object");
+        // Ahead on the near limit: angle 0, full distance and size, level 1.
+        assert!(sounds.play_spatial(
+            Some(1),
+            id,
+            stereo.clone(),
+            1.,
+            spatial.clone(),
+            Some([0., 0., 2.])
+        ));
+        let mut frame = vec![0.; mode.channels()];
+        sounds.render_interleaved(&mut frame);
+        let gains = Pan2D1::new(2, mode).unwrap().gains(&PanParams::default());
+        for (j, got) in frame.iter().enumerate() {
+            let want = gains[0][j] + 0.5 * gains[1][j];
+            assert!((got - want).abs() < 1e-6, "{mode:?} {frame:?}");
+        }
+        assert!(
+            frame[0] > frame[1] || mode == OutputMode::Surround,
+            "{mode:?} {frame:?}"
+        );
+
+        // Without a position each channel keeps its side.
+        let dry = sounds.reserve(2, "dry");
+        sounds.stop_all(1);
+        assert!(sounds.play_resident(2, dry, stereo.clone(), 1.));
+        let mut frame = vec![0.; mode.channels()];
+        sounds.render_interleaved(&mut frame);
+        let expected: &[f32] = match mode {
+            OutputMode::Surround => &[1., 0., 0.5, 0., 0., 0.],
+            OutputMode::Quad => &[1., 0.5, 0., 0.],
+            _ => &[1., 0.5],
+        };
+        assert_eq!(frame, expected, "{mode:?}");
+    }
+    // Interleaved data must hold whole frames.
+    assert!(ResidentPcm::interleaved(Arc::from([1., 0.5, 1.]), 2, 48_000, None).is_none());
+    assert!(ResidentPcm::interleaved(Arc::from([0.; 7]), 7, 48_000, None).is_none());
 }

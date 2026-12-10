@@ -54,3 +54,56 @@ fn refuses_truncation_extra_data_external_streams_and_invalid_predictors() {
     assert_eq!(decode(&broken).unwrap_err(), Error::Predictor(4));
     assert_eq!(decode(&one_packet(129)).unwrap_err(), Error::Layout);
 }
+
+/// A packet whose first frame is `seed / 128` and whose other frames are
+/// silent (predictor 0, zero nibbles).
+fn seeded_packet(seed: u8) -> [u8; 76] {
+    let mut packet = [0; 76];
+    packet[1] = seed;
+    packet
+}
+
+#[test]
+fn stereo_packets_alternate_per_128_frames_and_blocks_chain() {
+    // Two channels, 32 kHz, 200 frames: two packet pairs in one block.
+    let mut bytes = Vec::new();
+    for word in [0x0404_7d00u32, 200, 8 + 4 * 76, 200] {
+        bytes.extend(word.to_be_bytes());
+    }
+    for seed in [0x10, 0x20, 0x30, 0x40] {
+        bytes.extend(seeded_packet(seed));
+    }
+    let audio = decode(&bytes).unwrap();
+    assert_eq!((audio.channels, audio.samples.len()), (2, 400));
+    let at = |frame: usize, channel: usize| audio.samples[2 * frame + channel];
+    assert_eq!((at(0, 0), at(0, 1)), (0.125, 0.25));
+    assert_eq!((at(128, 0), at(128, 1)), (0.375, 0.5));
+    assert_eq!(at(1, 0), 0.);
+
+    // The same frames split over two blocks, the last flagged as the end.
+    let mut chained = Vec::new();
+    for word in [0x0404_7d00u32, 200, 8 + 2 * 76, 128] {
+        chained.extend(word.to_be_bytes());
+    }
+    chained.extend(seeded_packet(0x10));
+    chained.extend(seeded_packet(0x20));
+    for word in [0x8000_0000u32 | (8 + 2 * 76), 72] {
+        chained.extend(word.to_be_bytes());
+    }
+    chained.extend(seeded_packet(0x30));
+    chained.extend(seeded_packet(0x40));
+    let split = decode(&chained).unwrap();
+    assert_eq!(split.samples, audio.samples[..400]);
+
+    // An end block before the frame count is reached is refused.
+    let mut early = chained.clone();
+    early[8] = 0x80;
+    assert_eq!(decode(&early).unwrap_err(), Error::Layout);
+    // So are a seventh channel and a stray block flag.
+    let mut seven = bytes.clone();
+    seven[1] = 0x18;
+    assert_eq!(decode(&seven).unwrap_err(), Error::Unsupported);
+    let mut flagged = bytes;
+    flagged[8] = 0x48;
+    assert_eq!(decode(&flagged).unwrap_err(), Error::Unsupported);
+}

@@ -410,8 +410,8 @@ pub const GAIN_RAMP_FRAMES: u32 = 64;
 /// gain moves by a 1/64 of the difference per frame, then holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RampedGains {
-    from: [f32; 6],
-    to: [f32; 6],
+    from: Gains,
+    to: Gains,
     step: u32,
     started: bool,
 }
@@ -419,7 +419,7 @@ pub(crate) struct RampedGains {
 impl RampedGains {
     /// Set the target. The first target applies at once; later changes ramp
     /// from the gains in effect.
-    pub(crate) fn set(&mut self, target: [f32; 6]) {
+    pub(crate) fn set(&mut self, target: Gains) {
         if !self.started {
             *self = Self {
                 from: target,
@@ -437,12 +437,14 @@ impl RampedGains {
         self.step = 0;
     }
 
-    pub(crate) fn current(&self) -> [f32; 6] {
+    pub(crate) fn current(&self) -> Gains {
         if self.step >= GAIN_RAMP_FRAMES {
             return self.to;
         }
         let t = self.step as f32 / GAIN_RAMP_FRAMES as f32;
-        std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * t)
+        std::array::from_fn(|i| {
+            std::array::from_fn(|j| self.from[i][j] + (self.to[i][j] - self.from[i][j]) * t)
+        })
     }
 
     pub(crate) fn advance(&mut self) {
