@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{ensure, Context, Result};
 use oh_formats::{clr, s3sa::ScriptAssembly};
 
+use crate::aot::{AotCache, AotImage, AotKey, AotPlan};
 use crate::{ManagedValue, ScriptHost};
 
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
@@ -17,6 +18,8 @@ pub struct LegacyLoadReport {
     pub application_images: usize,
     pub resolved_assembly_references: usize,
     pub resolved_compatibility_references: usize,
+    /// Cache keys and states of the images loaded with an AOT cache. Empty without one.
+    pub aot: AotPlan,
 }
 
 struct Image {
@@ -37,7 +40,7 @@ impl ScriptHost {
         cecil: &[u8],
         compatibility: &[u8],
     ) -> Result<LegacyLoadReport> {
-        self.load_legacy(source, cecil, compatibility, None)
+        self.load_legacy(source, cecil, compatibility, None, None)
     }
 
     /// Registers legacy images with a generated manifest of per-method native export aliases.
@@ -49,7 +52,23 @@ impl ScriptHost {
         compatibility: &[u8],
         aliases: Vec<u8>,
     ) -> Result<LegacyLoadReport> {
-        self.load_legacy(source, cecil, compatibility, Some(aliases))
+        self.load_legacy(source, cecil, compatibility, Some(aliases), None)
+    }
+
+    /// Registers legacy images like [`Self::load_legacy_assemblies_with_native_aliases`]
+    /// and names `oh-compat` and every application image after its entry in `cache`.
+    /// Mono then uses a precompiled module where the entry has one and the JIT
+    /// elsewhere. The report's `aot` plan lists images without an entry; pass it to
+    /// [`crate::aot::AotCompiler::compile`] to fill the cache for later runs.
+    pub fn load_legacy_assemblies_cached(
+        &mut self,
+        source: Vec<ScriptAssembly>,
+        cecil: &[u8],
+        compatibility: &[u8],
+        aliases: Option<Vec<u8>>,
+        cache: &AotCache,
+    ) -> Result<LegacyLoadReport> {
+        self.load_legacy(source, cecil, compatibility, aliases, Some(cache))
     }
 
     fn load_legacy(
@@ -58,6 +77,7 @@ impl ScriptHost {
         cecil: &[u8],
         compatibility: &[u8],
         aliases: Option<Vec<u8>>,
+        cache: Option<&AotCache>,
     ) -> Result<LegacyLoadReport> {
         let source_images = source.len();
         let mut images = BTreeMap::new();
@@ -93,8 +113,15 @@ impl ScriptHost {
         }
         self.load_assembly_from_memory(cecil)
             .context("load Mono.Cecil")?;
-        self.load_assembly_from_memory(compatibility)
-            .context("load oh-compat")?;
+        let mut plan = AotPlan::default();
+        let compatibility_key = match cache {
+            Some(cache) => Some(self.load_cached(cache, &mut plan, compatibility.to_vec(), &[])?),
+            None => {
+                self.load_assembly_from_memory(compatibility)
+                    .context("load oh-compat")?;
+                None
+            }
+        };
 
         let redirect_imports = aliases.is_some();
         if let Some(aliases) = aliases {
@@ -107,7 +134,8 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
-        let report = self.load_legacy_applications(images, &order, redirect_imports);
+        let aot = cache.map(|cache| (cache, &mut plan, compatibility_key));
+        let report = self.load_legacy_applications(images, &order, redirect_imports, aot);
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
@@ -128,6 +156,7 @@ impl ScriptHost {
             application_images: order.len(),
             resolved_assembly_references,
             resolved_compatibility_references,
+            aot: plan,
         })
     }
 
@@ -136,6 +165,7 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
+        mut aot: Option<(&AotCache, &mut AotPlan, Option<AotKey>)>,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -160,24 +190,43 @@ impl ScriptHost {
         }
 
         let mut compatibility_count = 0;
+        let mut keys: BTreeMap<String, AotKey> = BTreeMap::new();
         for name in order {
             let image = images
                 .remove(name)
                 .context("legacy load plan lost an image")?;
             let rewrite_compatibility = needs_rewrite(&image);
+            let references = image.metadata.references.clone();
             let bytes = if redirect_imports {
                 self.rewrite_image(PINVOKE_REDIRECT, image.bytes)?
             } else {
                 image.bytes
             };
-            if rewrite_compatibility {
-                let rewritten = self.rewrite_image(REWRITER, bytes)?;
-                self.load_assembly_from_memory(&rewritten)
-                    .with_context(|| format!("load rewritten {name}"))?;
-                compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
+            let bytes = if rewrite_compatibility {
+                self.rewrite_image(REWRITER, bytes)?
             } else {
-                self.load_assembly_from_memory(&bytes)
-                    .with_context(|| format!("load legacy {name}"))?;
+                bytes
+            };
+            match aot.as_mut() {
+                Some((cache, plan, compatibility)) => {
+                    // Every rewritten image may reference oh-compat, so its key is
+                    // part of every application key.
+                    let dependencies = references
+                        .iter()
+                        .filter_map(|reference| keys.get(reference))
+                        .chain(compatibility.as_ref())
+                        .collect::<Vec<_>>();
+                    let key = self
+                        .load_cached(cache, plan, bytes.clone(), &dependencies)
+                        .with_context(|| format!("load legacy {name}"))?;
+                    keys.insert(name.clone(), key);
+                }
+                None => self
+                    .load_assembly_from_memory(&bytes)
+                    .with_context(|| format!("load legacy {name}"))?,
+            }
+            if rewrite_compatibility {
+                compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
             }
         }
         let mut dependency_count = 0;
@@ -186,6 +235,24 @@ impl ScriptHost {
                 self.compatibility_count("VerifyDependencies", name.as_bytes().to_vec())?;
         }
         Ok((dependency_count, compatibility_count))
+    }
+
+    fn load_cached(
+        &mut self,
+        cache: &AotCache,
+        plan: &mut AotPlan,
+        bytes: Vec<u8>,
+        dependencies: &[&AotKey],
+    ) -> Result<AotKey> {
+        let assembly = clr::inventory(&bytes)
+            .context("read CLI assembly metadata")?
+            .name;
+        let key = cache.key(&bytes, dependencies);
+        self.load_assembly_from_memory_named(&bytes, &cache.image_name(&key, &assembly))?;
+        let cached = cache.lookup(&key, &assembly);
+        plan.images
+            .push(AotImage::new(assembly, key.clone(), cached, bytes));
+        Ok(key)
     }
 
     fn rewrite_image(&mut self, rewriter: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {

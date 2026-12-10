@@ -9,8 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1"
+dirs = "6"
 libloading = "0.8"
 oh-formats = { path = "../formats" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 oh-dbpf = { path = "../dbpf" }
@@ -18,3 +22,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[target."cfg(windows)".dependencies]
+cc = "1"

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+pub mod aot;
 #[allow(unsafe_code)]
 mod ffi;
 mod legacy;
@@ -41,7 +42,8 @@ pub struct ScriptHost {
 type Reply<T> = Sender<Result<T>>;
 
 enum Request {
-    Load(Vec<u8>, Reply<()>),
+    Load(Vec<u8>, Option<PathBuf>, Reply<()>),
+    TakeAotMessages(Reply<Vec<String>>),
     Resolve(String, Reply<()>),
     MapNativeLibrary(String, PathBuf, Reply<()>),
     ResolveNativeMethods(Reply<usize>),
@@ -73,7 +75,24 @@ impl ScriptHost {
     /// Registers an application image from memory. Framework libraries come from
     /// the configured Mono installation.
     pub fn load_assembly_from_memory(&mut self, bytes: &[u8]) -> Result<()> {
-        self.request(|reply| Request::Load(bytes.to_vec(), reply))
+        self.request(|reply| Request::Load(bytes.to_vec(), None, reply))
+    }
+
+    /// Registers an application image from memory under a file name. Mono uses a
+    /// precompiled module at `<image_name>` plus [`aot::MODULE_SUFFIX`] when one
+    /// exists. The file named by `image_name` itself is never read.
+    pub fn load_assembly_from_memory_named(
+        &mut self,
+        bytes: &[u8],
+        image_name: &Path,
+    ) -> Result<()> {
+        self.request(|reply| Request::Load(bytes.to_vec(), Some(image_name.to_owned()), reply))
+    }
+
+    /// Returns and clears Mono's AOT loader messages, such as accepted and rejected
+    /// precompiled modules. See [`aot::AotLoadLog`].
+    pub fn take_aot_messages(&mut self) -> Result<Vec<String>> {
+        self.request(Request::TakeAotMessages)
     }
 
     /// Resolves an assembly by simple name or by full CLR display name.
@@ -195,8 +214,11 @@ struct Engine {
 impl Engine {
     fn handle(&mut self, request: Request) {
         match request {
-            Request::Load(bytes, reply) => {
-                let _ = reply.send(self.load(&bytes));
+            Request::Load(bytes, image_name, reply) => {
+                let _ = reply.send(self.load(&bytes, image_name.as_deref()));
+            }
+            Request::TakeAotMessages(reply) => {
+                let _ = reply.send(Ok(self.runtime.take_aot_messages()));
             }
             Request::Resolve(name, reply) => {
                 let _ = reply.send(self.runtime.resolve_reference(&name));
@@ -233,7 +255,7 @@ impl Engine {
         Ok(())
     }
 
-    fn load(&mut self, bytes: &[u8]) -> Result<()> {
+    fn load(&mut self, bytes: &[u8], image_name: Option<&Path>) -> Result<()> {
         let metadata = oh_formats::clr::inventory(bytes).context("read CLI assembly metadata")?;
         let identity = metadata.name.to_ascii_lowercase();
         ensure!(
@@ -246,7 +268,9 @@ impl Engine {
             "assembly {} is already registered",
             metadata.name
         );
-        let handle = self.runtime.load_assembly(bytes, &metadata.module)?;
+        let handle = self
+            .runtime
+            .load_assembly(bytes, &metadata.module, image_name)?;
         self.assemblies.insert(
             identity,
             LoadedAssembly {

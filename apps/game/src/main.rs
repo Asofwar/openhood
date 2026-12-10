@@ -1,5 +1,6 @@
 //! Native game executable for the authored Courtyard household.
 
+mod aot;
 mod app;
 mod city;
 mod script_boot;
@@ -45,6 +46,10 @@ struct Args {
     script_boot_world: Option<PathBuf>,
     #[arg(long, hide = true)]
     script_boot_child: bool,
+    /// Compile the installed managed assemblies into the local AOT cache and exit.
+    /// Uses the same environment as the script boot trace.
+    #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_trace", "script_boot_child"])]
+    precompile: bool,
 }
 
 fn main() -> Result<()> {
@@ -62,6 +67,9 @@ fn main() -> Result<()> {
             Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
             args.script_boot_world.as_deref(),
         );
+    }
+    if args.precompile {
+        return aot::precompile();
     }
     if args.script_boot_child {
         return script_boot::run();
