@@ -9,8 +9,38 @@ use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
     wgpu, CameraView, ParticlePass, ParticleSprite, PixelLayout, PreparedTexture,
 };
-use oh_scriptcore::particle_frame::{ParticlePacketV1, VisitParticleFrameV1};
+use oh_scriptcore::particle_frame::{
+    ParticlePacketV1, ParticlePacketV2, SetParticleViewV1, VisitParticleFrameV1, VisitParticleFrameV2,
+    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
+};
 use oh_ui::lot_data::viewer::OpenLot;
+
+#[derive(Clone, Copy)]
+pub(super) struct Source {
+    reader: Reader,
+    set_view: Option<SetParticleViewV1>,
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    V1(VisitParticleFrameV1),
+    V2(VisitParticleFrameV2),
+}
+
+impl Source {
+    pub(super) fn load(library: &libloading::Library) -> Result<Self> {
+        // SAFETY: the ScriptCore DLL defines these versioned function signatures.
+        unsafe {
+            let reader = match library.get::<VisitParticleFrameV2>(SYMBOL_V2) {
+                Ok(visitor) => Reader::V2(*visitor),
+                Err(_) => Reader::V1(*library.get::<VisitParticleFrameV1>(SYMBOL_V1)
+                    .context("find the live particle frame visitor")?),
+            };
+            let set_view = library.get::<SetParticleViewV1>(SET_VIEW_SYMBOL_V1).ok().map(|f| *f);
+            Ok(Self { reader, set_view })
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SceneParticles {
@@ -30,13 +60,17 @@ struct FrameTelemetry {
 impl SceneParticles {
     pub(super) fn prepare(
         &mut self,
-        reader: VisitParticleFrameV1,
+        source: Source,
         lot_id: u64,
         lot: &OpenLot,
         camera: &CameraView,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
     ) -> Result<Option<&ParticlePass>> {
-        let Some(frame) = Frame::read(reader, lot_id, &|world, require_inside| {
+        if let (Some(set_view), Some(([x, y, z], [dx, dy, dz]))) = (source.set_view, lot.camera_world_view(camera)) {
+            // The next simulation update selects its LOD using this world-space eye.
+            set_view(x, y, z, dx, dy, dz);
+        }
+        let Some(frame) = Frame::read(source.reader, lot_id, &|world, require_inside| {
             lot.particle_position(world, require_inside)
         })?
         else {
@@ -92,7 +126,7 @@ struct Collector<'a> {
 
 impl Frame {
     fn read(
-        reader: VisitParticleFrameV1,
+        reader: Reader,
         lot_id: u64,
         local_position: &dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
     ) -> Result<Option<Self>> {
@@ -103,7 +137,11 @@ impl Frame {
             visited: 0,
             local_position,
         };
-        let count = reader(Some(visit), (&mut collector as *mut Collector<'_>).cast());
+        let context = (&mut collector as *mut Collector<'_>).cast();
+        let count = match reader {
+            Reader::V1(read) => read(Some(visit), context),
+            Reader::V2(read) => read(Some(visit_v2), context),
+        };
         if let Some(error) = collector.error {
             return Err(error);
         }
@@ -123,17 +161,29 @@ impl Frame {
 }
 
 extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V1 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(packet)
+    });
+}
+
+extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V2 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(&packet.base)
+    });
+}
+
+fn receive(context: *mut c_void, push: impl FnOnce(&mut Collector<'_>) -> Result<()>) {
     // SAFETY: our reader makes synchronous calls with the collector supplied by Frame::read.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
     state.visited += 1;
     if state.error.is_some() {
         return;
     }
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: the versioned DLL owns this immutable packet for the callback.
-        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet)
-    }));
+    let result = catch_unwind(AssertUnwindSafe(|| push(state)));
     state.error = match result {
         Ok(result) => result.err(),
         Err(_) => Some(anyhow::anyhow!("particle packet visitor panicked")),
@@ -254,7 +304,7 @@ mod tests {
 
     #[test]
     fn retains_resolved_particles_and_pixels_after_a_partial_visit() -> Result<()> {
-        let frame = Frame::read(partial_frame, 1, &|world, require_inside| {
+        let frame = Frame::read(Reader::V1(partial_frame), 1, &|world, require_inside| {
             (!require_inside).then_some([world[0] - 1., world[1], world[2]])
         })?
         .context("expected a partial frame")?;
@@ -293,10 +343,19 @@ mod tests {
             let status = &frame.status;
             if status.drawn > 0 && status.object_draw_calls > 0 {
                 let (_, lot) = &gpu.lots[&selected.key.instance];
-                let camera = lot.start.view(gpu.target.size)?;
+                // Original Camera.PersistedData in this Aurora slot.
+                let saved_eye = [965.0207, 25.39973, 1720.4142];
+                let saved_target = [971.1907, 12.642595, 1720.2191];
+                let camera = lot.view_from_world_pose(saved_eye, saved_target, gpu.target.size)?;
                 let (eye, forward) = lot
                     .camera_world_view(&camera)
                     .context("missing saved world origin")?;
+                ensure!(glam::Vec3::from_array(eye)
+                    .abs_diff_eq(glam::Vec3::from_array(saved_eye), 0.001));
+                let expected_forward = (glam::Vec3::from_array(saved_target)
+                    - glam::Vec3::from_array(saved_eye))
+                .normalize();
+                ensure!(glam::Vec3::from_array(forward).abs_diff_eq(expected_forward, 0.0001));
                 let local = lot
                     .particle_position(eye, false)
                     .context("invalid restored camera")?;

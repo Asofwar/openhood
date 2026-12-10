@@ -14,10 +14,7 @@ use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
-use oh_scriptcore::{
-    particle_frame::{VisitParticleFrameV1, SYMBOL_V1},
-    SavedLotSelection,
-};
+use oh_scriptcore::SavedLotSelection;
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
@@ -32,15 +29,13 @@ mod particles;
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
-    particles: VisitParticleFrameV1,
+    particles: particles::Source,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
 }
 
 impl LiveSceneSources {
     fn load(library: &libloading::Library) -> Result<Self> {
-        // SAFETY: the trusted ScriptCore DLL exports this exact versioned ABI.
-        let particles = *unsafe { library.get::<VisitParticleFrameV1>(SYMBOL_V1) }
-            .context("find the live particle frame visitor")?;
+        let particles = particles::Source::load(library)?;
         // SAFETY: ScriptCore exports the versioned clock visitor with this ABI.
         let clocks = *unsafe {
             library.get::<oh_scriptcore::clock_frame::VisitClockFrameV1>(

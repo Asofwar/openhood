@@ -270,7 +270,17 @@ impl LotCamera {
         } else {
             target
         };
-        let eye = self.eye.to_array();
+        self.view_at(self.eye, target, self.focus_distance, size)
+    }
+
+    fn view_at(
+        self,
+        eye: Vec3,
+        target: Vec3,
+        focus_distance: f32,
+        size: [u32; 2],
+    ) -> Result<CameraView> {
+        let eye = eye.to_array();
         let target = target.to_array();
         let aspect = size[0] as f32 / size[1] as f32;
         let preview_depths = [0.08, 2_000.];
@@ -282,7 +292,7 @@ impl LotCamera {
                     target,
                     aspect,
                     profile.map_or(preview_depths, |profile| {
-                        profile.clipping_planes(self.focus_distance)
+                        profile.clipping_planes(focus_distance)
                     }),
                     45_f32.to_radians(),
                 )?;
@@ -292,13 +302,13 @@ impl LotCamera {
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
                     if let Some((high_resolution, sea_surface_y)) = self.clear_noon_bloom {
-                        if self.eye.y >= sea_surface_y {
+                        if eye[1] >= sea_surface_y {
                             view = view.with_bloom(high_resolution);
                         }
                     }
                 }
                 if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
-                    view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
+                    view = view.with_terrain_fog(fog.at_focus(profile, focus_distance)?);
                 }
                 Ok(view)
             }
@@ -2045,6 +2055,23 @@ impl OpenLot {
     /// Rotates a world-space velocity into lot coordinates without applying translation.
     pub fn world_vector_to_lot(&self, world: Vec3) -> Vec3 {
         Quat::from_rotation_y(-self.probe_yaw) * world
+    }
+
+    /// Uses the live game's eye and target, retaining this lot's projection and weather.
+    pub fn view_from_world_pose(
+        &self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        size: [u32; 2],
+    ) -> Result<CameraView> {
+        let local = |world| {
+            self.particle_position(world, false)
+                .map(Vec3::from_array)
+                .context("saved camera requires a finite world pose and a lot origin")
+        };
+        let eye = local(eye)?;
+        let target = local(target)?;
+        self.start.view_at(eye, target, eye.distance(target), size)
     }
 
     /// Returns the eye and unit forward direction in the saved world's coordinates.

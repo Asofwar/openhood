@@ -247,6 +247,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_model_takes_priority_over_the_matching_base_package() -> Result<()> {
+        let texture = Tgi {
+            type_id: types::DDS,
+            group: OPAQUE_DISTANCE_GROUP,
+            instance: 7,
+        };
+        let mut saved = oh_dbpf::PackageWriter::new();
+        saved.add(opaque_distance_key(1), b"saved", false)?;
+        saved.add(texture, b"saved texture", false)?;
+        let saved = Package::from_bytes(saved.finish()?)?;
+        let mut base = oh_dbpf::PackageWriter::new();
+        base.add(opaque_distance_key(1), b"base", false)?;
+        base.add(opaque_distance_key(2), b"base only", false)?;
+        base.add(texture, b"base texture", false)?;
+        let base = Package::from_bytes(base.finish()?)?;
+
+        let (layer, package) = opaque_distance_source(&saved, Some(&base), 1)?;
+        assert_eq!(layer, WorldLayer::Active);
+        assert_eq!(resource(package, opaque_distance_key(1))?.as_ref(), b"saved");
+        assert_eq!(resource(package, texture)?.as_ref(), b"saved texture");
+
+        let (layer, package) = opaque_distance_source(&saved, Some(&base), 2)?;
+        assert_eq!(layer, WorldLayer::Base);
+        assert_eq!(resource(package, opaque_distance_key(2))?.as_ref(), b"base only");
+        assert_eq!(resource(package, texture)?.as_ref(), b"base texture");
+        assert!(opaque_distance_source(&saved, Some(&base), 3).is_err());
+        assert!(opaque_distance_source(&saved, None, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save and installed matching world"]
+    fn saved_aurora_neighbors_resolve_from_their_own_world_packages() -> Result<()> {
+        let save = std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved NHD")?;
+        let profile = std::env::var_os("OPENHOOD_USER_DIR").context("missing user content")?;
+        let base_path = std::path::PathBuf::from(profile).join("InstalledWorlds/Aurora Skies.world");
+        let saved = Package::open(&save)?;
+        let base = Package::open(&base_path)?;
+        let center = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 0xae66_0050_4969_0af0,
+        };
+        let descriptor = resource(&saved, center)?;
+        let descriptor = lot::parse_description(&descriptor)?;
+        let tiles: Vec<_> = (0..2048u32)
+            .step_by(TILE_SIZE as usize)
+            .flat_map(|x| (0..2048u32).step_by(TILE_SIZE as usize).map(move |z| [x, z]))
+            .collect();
+        let context = read(
+            &saved,
+            Some(&base),
+            center.instance,
+            descriptor.origin,
+            descriptor.heading,
+            &tiles,
+        )?;
+        assert!(context.issues.is_empty(), "{:?}", context.issues);
+        assert_eq!(context.models.len(), 83);
+        let active = context
+            .models
+            .iter()
+            .filter(|model| model.layer == WorldLayer::Active)
+            .count();
+        assert_eq!(active, 7);
+        assert_eq!(context.models.len() - active, 76);
+        for model in context.models {
+            assert!(saved.entries().iter().any(|entry| {
+                entry.tgi.type_id == types::LDES && entry.tgi.instance == model.instance
+            }));
+            assert!(model
+                .textures
+                .iter()
+                .chain(&model.ao_textures)
+                .flatten()
+                .all(|key| model.package.entries().iter().any(|entry| entry.tgi == *key)));
+        }
+        assert_eq!(
+            opaque_distance_source(&saved, Some(&base), center.instance)?.0,
+            WorldLayer::Active
+        );
+        println!("83 neighbors: {active} saved overrides, 76 installed models");
+        Ok(())
+    }
+
+    #[test]
     fn clips_the_rotated_footprint_against_the_tile_corners() {
         let cos = std::f64::consts::FRAC_1_SQRT_2;
         let footprint = Footprint {
