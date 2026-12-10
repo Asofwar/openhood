@@ -138,11 +138,12 @@ impl ScriptHost {
                 "duplicate legacy assembly {key}"
             );
         }
+        let mut framework_images = Vec::with_capacity(FRAMEWORK.len());
         for framework in FRAMEWORK {
-            ensure!(
-                images.remove(framework).is_some(),
-                "missing source framework assembly {framework}"
-            );
+            let image = images
+                .remove(framework)
+                .with_context(|| format!("missing source framework assembly {framework}"))?;
+            framework_images.push(image.bytes);
         }
         let order = dependency_order(&images)?;
         for name in FRAMEWORK {
@@ -173,18 +174,29 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
+        // Saved task stacks continue unless OPENHOOD_RESTORE_SAVED_TASKS=0 turns them off.
         let restore_saved_tasks = redirect_imports
             && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
-            && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").is_ok_and(|value| value == "1");
+            && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").map_or(true, |value| value != "0");
         if restore_saved_tasks {
             ensure!(
                 self.invoke_static(REWRITER, "EnableSavedTaskContinuations", &[])?
                     == ManagedValue::Bool(true),
                 "oh-compat rejected saved task continuations"
             );
+            // The original translator laid out saved frames against the legacy framework bodies.
+            for image in framework_images {
+                ensure!(
+                    self.invoke_static(
+                        REWRITER,
+                        "RegisterLayoutImage",
+                        &[ManagedValue::Bytes(image)]
+                    )? == ManagedValue::Bool(true),
+                    "oh-compat rejected a legacy framework layout image"
+                );
+            }
         }
-        let report =
-            self.load_legacy_applications(images, &order, redirect_imports, restore_saved_tasks);
+        let report = self.load_legacy_applications(images, &order, redirect_imports);
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
@@ -213,13 +225,11 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
-        restore_saved_tasks: bool,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
             (redirect_imports && image.metadata.name == "ScriptCore")
-                || (restore_saved_tasks && image.metadata.name == "Sims3GameplaySystems")
                 || image.metadata.library_references.iter().any(|reference| {
                     reference.assembly == "System"
                         && reference.class == "Sims3.Collections.PriorityQueue"

@@ -45,6 +45,21 @@ namespace OpenHood.Compat
                 return SavedTaskRewrite.Enable();
         }
 
+        /// <summary>
+        /// Keeps a legacy framework image that is not loaded, so that saved task words can be
+        /// located against the framework bodies the original translator saw.
+        /// </summary>
+        public static bool RegisterLayoutImage(byte[] image)
+        {
+            lock (sync)
+            {
+                if (!SavedTaskRewrite.IsEnabled)
+                    return false;
+                SavedTaskLayout.Register(image);
+                return true;
+            }
+        }
+
         /// <summary>Releases the metadata retained for rewriting images.</summary>
         public static bool ClearDependencies()
         {
@@ -503,8 +518,6 @@ namespace OpenHood.Compat
             {
                 if (method == null)
                     return false;
-                if (SavedTaskRewrite.TryGetOriginalChecksum(method, out checksum))
-                    return true;
                 var body = method.GetMethodBody();
                 return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
             }
@@ -557,7 +570,7 @@ namespace OpenHood.Compat
             return true;
         }
 
-        private static bool TryReadCilInstruction(byte[] il, ref int offset,
+        internal static bool TryReadCilInstruction(byte[] il, ref int offset,
             out RuntimeOpCode opcode, out int operand, out bool metadataToken)
         {
             opcode = default(RuntimeOpCode);
@@ -583,87 +596,7 @@ namespace OpenHood.Compat
             return true;
         }
 
-        internal static bool TryFindSuspendedCall(System.Reflection.MethodBase caller,
-            System.Reflection.MethodBase child, Type receiver, out int call, out int continuation)
-        {
-            call = continuation = 0;
-            if (caller == null || child == null || (!child.IsStatic
-                && (receiver == null || child.DeclaringType == null || !child.DeclaringType.IsAssignableFrom(receiver))))
-                return false;
-
-            if (SavedTaskRewrite.IsPatchedPet(caller))
-            {
-                if (!SavedTaskRewrite.IsOriginalPetSleep(caller, child))
-                    return false;
-                call = 0x58;
-                continuation = 0x5d;
-                return true;
-            }
-            if (SavedTaskRewrite.IsPatchedSim(caller))
-            {
-                if (!SavedTaskRewrite.IsPatchedInteraction(child) || !caller.Module.Equals(child.Module))
-                    return false;
-                call = 0x1c;
-                continuation = 0x21;
-                return true;
-            }
-
-            var body = caller.GetMethodBody();
-            if (body == null)
-                return false;
-            byte[] il = body.GetILAsByteArray();
-            Type[] genericType = caller.DeclaringType == null ? null : caller.DeclaringType.GetGenericArguments();
-            Type[] genericMethod = caller.IsGenericMethod ? caller.GetGenericArguments() : null;
-            int startMatch = -1;
-            int nextMatch = -1;
-            bool prefix = false;
-            for (int offset = 0; offset < il.Length;)
-            {
-                int start = offset;
-                RuntimeOpCode opcode;
-                int operand;
-                bool metadataToken;
-                if (!TryReadCilInstruction(il, ref offset, out opcode, out operand, out metadataToken))
-                    return false;
-                if (opcode == RuntimeOpCodes.Call || opcode == RuntimeOpCodes.Callvirt)
-                {
-                    int token = il[operand] | il[operand + 1] << 8 | il[operand + 2] << 16 | il[operand + 3] << 24;
-                    System.Reflection.MethodBase target;
-                    try
-                    {
-                        target = ResolveCilDispatch(caller.Module.ResolveMethod(token, genericType, genericMethod),
-                            receiver, opcode == RuntimeOpCodes.Callvirt);
-                    }
-                    catch (ArgumentException) { return false; }
-                    catch (MissingMemberException) { return false; }
-                    catch (TypeLoadException) { return false; }
-                    catch (FileNotFoundException) { return false; }
-                    catch (FileLoadException) { return false; }
-                    catch (BadImageFormatException) { return false; }
-                    if (target != null && child.MethodHandle.Equals(target.MethodHandle))
-                    {
-                        if (prefix || startMatch >= 0 || offset == il.Length)
-                            return false;
-                        startMatch = start;
-                        nextMatch = offset;
-                    }
-                }
-                prefix = opcode.OpCodeType == RuntimeOpCodeType.Prefix;
-            }
-            if (startMatch < 0)
-                return false;
-            call = startMatch;
-            continuation = nextMatch;
-            return true;
-        }
-
-        internal static bool HasOriginalSimSleepAnchor(System.Reflection.MethodBase caller,
-            System.Reflection.MethodBase sleep, uint legacyWord)
-        {
-            return SavedTaskRewrite.HasOriginalSimSleepAnchor(caller, sleep, legacyWord);
-        }
-
-        private static System.Reflection.MethodBase ResolveCilDispatch(System.Reflection.MethodBase target,
+        public static System.Reflection.MethodBase ResolveCilDispatch(System.Reflection.MethodBase target,
             Type receiver, bool virtualCall)
         {
             var method = target as System.Reflection.MethodInfo;

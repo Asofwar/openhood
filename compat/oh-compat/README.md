@@ -8,6 +8,8 @@
 
 `MintLayout` по телу CIL вычисляет позиции слов, которые транслятор Steam 1.67.2 присваивает инструкциям, и позицию возврата из каждого вызова. По ним сохранённый `mIPOffset` сопоставляется с вызовом CIL. [Правила](../../docs/scriptcore/TaskFrame.md#модель-позиций-слов-mint)
 
+`SavedTaskStack` продолжает сохранённый стек задачи в копиях методов кадров, собранных при загрузке через `DynamicMethod`. `SavedTaskLayout` хранит исходные образы, включая фреймворк оригинала, для поиска позиций. `SavedTaskResume` переводит контекст ScriptCore в такой стек и передаёт воркер планировщику. [Правила](../../docs/scriptcore/TaskFrame.md#продолжение-сохранённого-стека)
+
 Для S04 `PInvokeManifest` читает объявления импортов из загруженных сборок. `PInvokeRedirect` разводит конфликты имён по токенам MethodDef и подключает явный маршалер для ссылок, которые Mono без него не передаёт в нативную функцию. [Генерация и проверка](../../docs/script-host.md#нативные-импорты-и-проверка-s04)
 
 ## Сборка и синтетическая проверка в Windows
@@ -30,14 +32,15 @@ $sources = @(
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'WorldReadyBarrier.cs',
-    'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs'
+    'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
+    'SavedTaskStack.cs', 'SavedTaskLayout.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
 
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

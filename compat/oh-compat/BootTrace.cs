@@ -32,32 +32,6 @@ namespace OpenHood.Compat
         private static SavedProxyScope postLoadProxyScope;
         private static int readingSavedWorld;
         private const int SavedWorldPrepared = 3;
-        private static readonly SavedCallAnchor proxyCall = new SavedCallAnchor(
-            "ScriptCore.ScriptProxy.Simulate", 0xcf53c950u, 39u, 0x34, 0x39);
-        private static readonly SavedCallAnchor simCall = new SavedCallAnchor(
-            "Sims3.Gameplay.Actors.Sim.Simulate", 0x9903a1f5u, 21u, 0x1c, 0x21);
-        private static readonly SavedCallAnchor petCall = new SavedCallAnchor(
-            "Sims3.Gameplay.Abstracts.MinorPet.Simulate", 0x034b5ca9u, 77u, 0x58, 0x5d);
-        private static readonly SavedCallAnchor petSleep = new SavedCallAnchor(
-            "Sims3.Gameplay.Utilities.SimClockUtils.SleepForNSimMinutes", 0x147f135eu, 11u, 0x0a, 0x0f);
-
-        private struct SavedCallAnchor
-        {
-            internal readonly string Method;
-            internal readonly uint Checksum;
-            internal readonly uint LegacyWord;
-            internal readonly int Call;
-            internal readonly int Continuation;
-
-            internal SavedCallAnchor(string method, uint checksum, uint legacyWord, int call, int continuation)
-            {
-                Method = method;
-                Checksum = checksum;
-                LegacyWord = legacyWord;
-                Call = call;
-                Continuation = continuation;
-            }
-        }
 
         private sealed class SavedProxyScope
         {
@@ -298,7 +272,7 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
-            if (SavedTaskResume.SimEnabled)
+            if (SavedTaskResume.Enabled)
                 Construct(scriptCore, "ScriptCore.CacheManager");
             if (SavedTaskResume.Enabled)
                 Construct(scriptCore, "ScriptCore.SACS");
@@ -313,7 +287,7 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");
-            if (SavedTaskResume.SimEnabled)
+            if (SavedTaskResume.Enabled)
             {
                 Stage("ScriptCore.RouteManager providers");
                 RuntimeHelpers.RunClassConstructor(
@@ -689,13 +663,6 @@ namespace OpenHood.Compat
             }
             int retained = 0;
             int rejected = 0;
-            int rootAnchors = 0;
-            int simAnchors = 0;
-            int petAnchors = 0;
-            int petSleepAnchors = 0;
-            var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator");
-            var sleep = simulator == null ? null : simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
-                null, new[] { typeof(uint) }, null);
             foreach (object context in contexts)
             {
                 if (context == null)
@@ -703,131 +670,11 @@ namespace OpenHood.Compat
                 if (ReferenceEquals(context, invalidContext))
                     ++rejected;
                 else
-                {
                     ++retained;
-                    Array frames = GetDiagnosticTaskFrames(context);
-                    if (!VerifySavedCallAnchor(frames, 0, proxyCall))
-                        continue;
-                    ++rootAnchors;
-                    if (VerifySavedCallAnchor(frames, 1, simCall))
-                        ++simAnchors;
-                    else if (VerifySavedCallAnchor(frames, 1, petCall))
-                    {
-                        ++petAnchors;
-                        if (sleep != null && frames.Length == 3 && VerifySavedCallAnchor(frames, 2, petSleep, sleep))
-                            ++petSleepAnchors;
-                    }
-                }
             }
             Stage("read saved task contexts (" + validMethods + " validated methods, "
                 + retained + " retained contexts, " + rejected + " rejected contexts)");
-            if (rootAnchors != 0)
-                Stage("resolved saved ScriptProxy call anchors (" + rootAnchors + " of " + retained
-                    + " contexts, legacy word 39, CIL call 0x34, continuation 0x39)");
-            if (simAnchors + petAnchors != 0)
-                Stage("resolved saved actor call anchors (" + simAnchors + " Sim, " + petAnchors + " MinorPet)");
-            if (petSleepAnchors != 0)
-                Stage("resolved saved sleep continuations (" + petSleepAnchors + " MinorPet stacks, CIL 0x0F)");
             return contexts;
-        }
-
-        internal static bool IsMinorPetStack(Array frames)
-        {
-            if (frames == null || frames.Length != 3
-                || !VerifySavedCallAnchor(frames, 0, proxyCall)
-                || !VerifySavedCallAnchor(frames, 1, petCall))
-                return false;
-            var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator", true);
-            var sleep = simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
-                null, new[] { typeof(uint) }, null);
-            return sleep != null && VerifySavedCallAnchor(frames, 2, petSleep, sleep);
-        }
-
-        internal static int FindSimpleSimReturn(Array frames)
-        {
-            if (frames == null || frames.Length != 3
-                || !VerifySavedCallAnchor(frames, 0, proxyCall)
-                || !VerifySavedCallAnchor(frames, 1, simCall))
-                return 0;
-
-            try
-            {
-                object leaf = frames.GetValue(2);
-                object offset = ReadField(leaf, "mIPOffset");
-                object handle = ReadField(leaf, "mMethodHandle");
-                if (!(offset is uint) || !(handle is RuntimeMethodHandle)
-                    || ((RuntimeMethodHandle)handle).Value == IntPtr.Zero)
-                    return 0;
-
-                uint word = (uint)offset;
-                if (word != 493 && word != 498)
-                    return 0;
-
-                var caller = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)handle);
-                uint checksum;
-                if (!AssemblyRewriter.TryGetSavedMethodChecksum(caller, out checksum) || checksum != 0xacc272a8u)
-                    return 0;
-
-                var simulator = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.Simulator", true);
-                var sleep = simulator.GetMethod("Sleep", BindingFlags.Public | BindingFlags.Static,
-                    null, new[] { typeof(uint) }, null);
-                if (!AssemblyRewriter.HasOriginalSimSleepAnchor(caller, sleep, word))
-                    return 0;
-                return word == 493 ? 1 : 2;
-            }
-            catch (ArgumentException) { return 0; }
-            catch (InvalidOperationException) { return 0; }
-            catch (TypeLoadException) { return 0; }
-            catch (NotSupportedException) { return 0; }
-        }
-
-        private static Array GetDiagnosticTaskFrames(object saved)
-        {
-            try { return ReadField(ReadField(saved, "mTaskContext"), "mFrames") as Array; }
-            catch (InvalidOperationException) { return null; }
-        }
-
-        private static bool VerifySavedCallAnchor(Array frames, int index, SavedCallAnchor anchor,
-            MethodBase yieldedMethod = null)
-        {
-            if (frames == null || frames.Length <= index || (yieldedMethod == null && frames.Length <= index + 1))
-                return false;
-
-            try
-            {
-                object root = frames.GetValue(index);
-                if (!Equals(ReadField(root, "mIPOffset"), anchor.LegacyWord))
-                    return false;
-                var rootHandle = ReadField(root, "mMethodHandle");
-                if (!(rootHandle is RuntimeMethodHandle) || ((RuntimeMethodHandle)rootHandle).Value == IntPtr.Zero)
-                    return false;
-                MethodBase caller = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)rootHandle);
-                uint checksum;
-                // The verified legacy word and CIL edge are tied to this caller body.
-                if (caller.DeclaringType == null || caller.DeclaringType.FullName + "." + caller.Name != anchor.Method
-                    || !AssemblyRewriter.TryGetSavedMethodChecksum(caller, out checksum) || checksum != anchor.Checksum)
-                    return false;
-                Type receiver = null;
-                MethodBase next = yieldedMethod;
-                if (next == null)
-                {
-                    object child = frames.GetValue(index + 1);
-                    object handle = ReadField(child, "mMethodHandle");
-                    if (!(handle is RuntimeMethodHandle) || ((RuntimeMethodHandle)handle).Value == IntPtr.Zero)
-                        return false;
-                    next = MethodBase.GetMethodFromHandle((RuntimeMethodHandle)handle);
-                    object instance = ReadField(child, "mThisObj");
-                    receiver = instance == null ? null : instance.GetType();
-                }
-                int call;
-                int continuation;
-                return AssemblyRewriter.TryFindSuspendedCall(caller, next, receiver, out call, out continuation)
-                    && call == anchor.Call && continuation == anchor.Continuation;
-            }
-            catch (ArgumentException) { return false; }
-            catch (InvalidOperationException) { return false; }
-            catch (TypeLoadException) { return false; }
-            catch (NotSupportedException) { return false; }
         }
 
         private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
@@ -1071,9 +918,10 @@ namespace OpenHood.Compat
                 return;
             }
             var type = proxy.GetType();
-            var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
+            var simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy,
+                type.GetMethod("Simulate", Type.EmptyTypes));
             Thread worker = ManagedTaskBridge.RestoreBeforeFirstPermit(id,
-                (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate),
+                () => SavedTaskResume.RunInitial(id, simulate),
                 () => (bool)restore.Invoke(null, new object[] { id })
                     && ReadField(proxy, "mSavedTaskContext") == null);
             lock (scope.Workers)
@@ -1121,11 +969,23 @@ namespace OpenHood.Compat
                 catch (Exception error)
                 {
                     Stage(context + " stopped: " + error.GetBaseException().Message);
+                    StageSavedStacks();
                     throw new InvalidOperationException(context, error);
                 }
             }
             Volatile.Write(ref scope.InitializingSavedObjects, false);
             Stage("completed original InitObjects callbacks (" + completed + ")");
+            StageSavedStacks();
+        }
+
+        private static void StageSavedStacks()
+        {
+            if (!SavedTaskResume.Enabled)
+                return;
+            Stage("restored saved task stacks (" + SavedTaskResume.Accepted + " accepted, "
+                + SavedTaskResume.Rejected + " started from their entry)");
+            foreach (string reason in SavedTaskResume.Rejections())
+                Stage("saved task stack rejected: " + reason);
         }
 
         private static void CompleteSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
@@ -1212,23 +1072,16 @@ namespace OpenHood.Compat
             Dictionary<int, object> taskStacks)
         {
             const int maxProbeTicks = 256;
-            int pets = 0;
-            int sims = 0;
             var promoted = new Dictionary<ulong, object>();
             foreach (object proxy in taskStacks.Values)
             {
                 object saved = ReadField(proxy, "mSavedTaskContext");
                 if (saved == null)
                     continue;
-                Array frames = GetDiagnosticTaskFrames(saved);
-                bool pet = IsMinorPetStack(frames);
-                if (!pet && (!SavedTaskResume.SimEnabled || FindSimpleSimReturn(frames) == 0))
-                    continue;
+                // The probe waits only for stacks that resume on their own within its window.
                 object ticks = ReadField(ReadField(saved, "mTaskContext"), "mSleepTicks");
-                if (!pet && Equals(ticks, -1))
+                if (!(ticks is int) || (int)ticks < -1 || (int)ticks >= maxProbeTicks)
                     continue;
-                if (!(ticks is int) || (int)ticks < 0 || (int)ticks >= maxProbeTicks)
-                    throw new InvalidOperationException("The saved sleep exceeds this diagnostic window.");
 
                 Type type = proxy.GetType();
                 var id = (ulong)ReadField(type.GetProperty("ObjectId").GetValue(proxy, null), "mValue");
@@ -1236,15 +1089,10 @@ namespace OpenHood.Compat
                 if (!scope.Proxies.TryGetValue(id, out bound) || !ReferenceEquals(bound, proxy))
                     throw new InvalidOperationException("The saved task is not a bound proxy.");
                 promoted.Add(id, proxy);
-                if (pet)
-                    ++pets;
-                else
-                    ++sims;
             }
 
-            if (pets == 0 || (SavedTaskResume.SimEnabled && sims == 0))
-                throw new InvalidOperationException("No verified saved "
-                    + (pets == 0 ? "MinorPet" : "Sim") + " stacks were available.");
+            if (promoted.Count == 0)
+                throw new InvalidOperationException("No saved stacks resume within the diagnostic window.");
             var restore = GetObjectStackRestore();
             foreach (var entry in promoted)
             {
@@ -1260,9 +1108,8 @@ namespace OpenHood.Compat
             }
             Stage("restored scoped object stacks before first dispatch (" + promoted.Count + ")");
             PublishSavedProxies(scope, promoted);
-            Stage("queued verified saved MinorPet proxies (" + pets + ")");
-            if (sims > 0)
-                Stage("queued verified saved Sim proxies (" + sims + ")");
+            int expected = SavedTaskResume.Accepted;
+            StageSavedStacks();
 
             const int maxProbePermits = 8192;
             int remainingPermits = maxProbePermits;
@@ -1273,25 +1120,22 @@ namespace OpenHood.Compat
                 // Original initialization can queue PostLoad work without an
                 // animation phase. Its requests reach SACS on a later advancing
                 // step. This probe drives only the saved continuation dispatcher.
-                if (elapsed > 0 && SavedTaskResume.SimEnabled)
+                if (elapsed > 0)
                     AdvanceSavedSacsFrame();
                 int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits, probeTimeout);
                 remainingPermits -= dispatched;
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
-                if (SavedTaskResume.Continued == pets && SavedTaskResume.SimContinued == sims
-                    && (!SavedTaskResume.SimEnabled || HasPendingSavedSacs() == 0))
+                if (SavedTaskResume.Continued == expected && HasPendingSavedSacs() == 0)
                 {
                     Stage(ManagedTaskBridge.PassProfile());
-                    Stage("entered original saved MinorPet continuations (" + pets + ")");
-                    if (sims > 0)
-                        Stage("entered original saved Sim continuations (" + sims + ")");
+                    Stage("entered saved stack continuations on their deadlines (" + expected + ")");
                     return;
                 }
             }
-            throw new InvalidOperationException("Saved continuations reached their deadlines: MinorPet "
-                + SavedTaskResume.Continued + "/" + pets + ", Sim " + SavedTaskResume.SimContinued + "/" + sims + "."
-                + (SavedTaskResume.SimEnabled && HasPendingSavedSacs() != 0 ? " SACS transitions remain queued." : ""));
+            throw new InvalidOperationException("Saved continuations reached their deadlines: "
+                + SavedTaskResume.Continued + "/" + expected + "."
+                + (HasPendingSavedSacs() != 0 ? " SACS transitions remain queued." : ""));
         }
 
         private static void AdvanceSavedSacsFrame()

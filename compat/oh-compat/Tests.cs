@@ -23,8 +23,7 @@ internal static class Tests
         UsesScalarFieldLookupOnlyInReader();
         RestoresUnambiguousInheritedSavedFields();
         ChecksumsNormalizedCil();
-        FindsUnambiguousSuspendedCalls();
-        DeclinesAnchorsWithUnresolvedCallTokens();
+        ResolvesCapturedDispatch();
         UsesChecksumOnlyInSavedTaskReader();
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
@@ -321,17 +320,6 @@ internal static class Tests
 
     private sealed class InheritedContinuationStep : ContinuationStep { }
 
-    private static int DispatchOnce(IContinuationStep step, int ticks)
-    {
-        try { return step.Advance(ticks) + 2; }
-        finally { GC.KeepAlive(step); }
-    }
-
-    private static int DispatchTwice(IContinuationStep step, int ticks)
-    {
-        return step.Advance(step.Advance(ticks));
-    }
-
     private interface IVirtualStep
     {
         int Advance();
@@ -347,79 +335,25 @@ internal static class Tests
         public override int Advance() { return 2; }
     }
 
-    private static int DispatchVirtual(VirtualStep step)
+    private static void ResolvesCapturedDispatch()
     {
-        return step.Advance();
-    }
-
-    private static int DispatchVirtualAndInterface(VirtualStep step)
-    {
-        return step.Advance() + ((IVirtualStep)step).Advance();
-    }
-
-    private static void FindsUnambiguousSuspendedCalls()
-    {
-        const System.Reflection.BindingFlags access =
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
-        var find = typeof(AssemblyRewriter).GetMethod("TryFindSuspendedCall", access);
-        Check(find != null, "suspended CIL call can be located");
-        var once = typeof(Tests).GetMethod("DispatchOnce", access);
-        var twice = typeof(Tests).GetMethod("DispatchTwice", access);
-        var target = typeof(ContinuationStep).GetMethod("Advance");
-        var args = new object[] { once, target, typeof(ContinuationStep), 0, 0 };
-        Check((bool)find.Invoke(null, args), "unique interface dispatch resolves to the captured implementation");
-        int call = (int)args[3];
-        int next = (int)args[4];
-        var body = once.GetMethodBody();
-        var region = body.ExceptionHandlingClauses[0];
-        Check(body.GetILAsByteArray()[call] == 0x6f && next == call + 5,
-            "resume point follows the complete callvirt operand");
-        Check(region.TryOffset <= call && next < region.TryOffset + region.TryLength,
-            "resume point is still inside the original finally protection");
-        args[2] = typeof(InheritedContinuationStep);
-        Check((bool)find.Invoke(null, args), "inherited interface implementation keeps the same runtime method");
-        args[0] = twice;
-        Check(!(bool)find.Invoke(null, args), "repeated matching calls are ambiguous");
-        args[0] = once;
-        args[2] = typeof(object);
-        Check(!(bool)find.Invoke(null, args), "unrelated captured receiver is rejected");
-        args[0] = typeof(Tests).GetMethod("DispatchVirtual", access);
-        args[1] = typeof(VirtualStep).GetMethod("Advance");
-        args[2] = typeof(DerivedStep);
-        Check(!(bool)find.Invoke(null, args), "an overridden base method is not the suspended callee");
-        args[0] = typeof(Tests).GetMethod("DispatchVirtualAndInterface", access);
-        args[1] = typeof(DerivedStep).GetMethod("Advance");
-        Check(!(bool)find.Invoke(null, args), "matching class and interface dispatches are ambiguous");
-        args[0] = typeof(Tests).GetMethod("DispatchVirtual", access);
-        Check((bool)find.Invoke(null, args), "nearest overriding method matches unique virtual dispatch");
-    }
-
-    private static void DeclinesAnchorsWithUnresolvedCallTokens()
-    {
-        const System.Reflection.BindingFlags access =
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
-        var target = typeof(Tests).GetMethod("OrdersValuesAndKeepsEqualPrioritiesStable", access);
-        var find = typeof(AssemblyRewriter).GetMethod("TryFindSuspendedCall", access);
-        using (var fixture = AssemblyDefinition.CreateAssembly(
-            new AssemblyNameDefinition("UnresolvedCallFixture", new Version(1, 0)), "fixture", ModuleKind.Dll))
-        using (var output = new MemoryStream())
-        {
-            var module = fixture.MainModule;
-            var type = new TypeDefinition("", "Caller", TypeAttributes.Public, module.TypeSystem.Object);
-            module.Types.Add(type);
-            var caller = new MethodDefinition("Invoke", MethodAttributes.Public | MethodAttributes.Static,
-                module.TypeSystem.Void);
-            type.Methods.Add(caller);
-            var il = caller.Body.GetILProcessor();
-            il.Emit(OpCodes.Call, module.ImportReference(target));
-            il.Emit(OpCodes.Call, new MethodReference("MissingContinuationCall", module.TypeSystem.Void,
-                module.TypeSystem.Object));
-            il.Emit(OpCodes.Ret);
-            fixture.Write(output);
-            var loaded = System.Reflection.Assembly.Load(output.ToArray()).GetType("Caller").GetMethod("Invoke");
-            Check(!(bool)find.Invoke(null, new object[] { loaded, target, null, 0, 0 }),
-                "unresolved call targets decline the diagnosis without interrupting the reader");
-        }
+        var contract = typeof(IContinuationStep).GetMethod("Advance");
+        var implementation = typeof(ContinuationStep).GetMethod("Advance");
+        Check(AssemblyRewriter.ResolveCilDispatch(contract, typeof(ContinuationStep), true) == implementation,
+            "an interface call reaches the receiver implementation");
+        Check(AssemblyRewriter.ResolveCilDispatch(contract, typeof(InheritedContinuationStep), true)
+            .MethodHandle.Equals(implementation.MethodHandle),
+            "an inherited implementation keeps the same runtime method");
+        Check(AssemblyRewriter.ResolveCilDispatch(contract, typeof(object), true) == null,
+            "an unrelated receiver is rejected");
+        var slot = typeof(VirtualStep).GetMethod("Advance");
+        var derived = typeof(DerivedStep).GetMethod("Advance");
+        Check(AssemblyRewriter.ResolveCilDispatch(slot, typeof(DerivedStep), true) == derived,
+            "a virtual call reaches the nearest override");
+        Check(AssemblyRewriter.ResolveCilDispatch(slot, typeof(DerivedStep), false) == slot,
+            "a direct call keeps its target");
+        Check(AssemblyRewriter.ResolveCilDispatch(typeof(IVirtualStep).GetMethod("Advance"), typeof(DerivedStep), true)
+            == derived, "an interface call reaches an overriding class method");
     }
 
     private static void UsesChecksumOnlyInSavedTaskReader()

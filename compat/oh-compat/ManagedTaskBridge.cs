@@ -192,8 +192,9 @@ namespace OpenHood.Compat
                 restoringBeforeFirstPermit = id;
                 try
                 {
-                    if (!restore() || !SavedTaskResume.IsScheduled(id))
-                        throw new InvalidOperationException("The initial saved task restore was rejected: " + id + ".");
+                    // A rejected stack starts its worker from the entry, as an object without a saved stack.
+                    if ((!restore() || !SavedTaskResume.IsScheduled(id)) && !SavedTaskResume.StartFresh(id))
+                        throw new InvalidOperationException("The rejected saved task cannot start: " + id + ".");
                     return StartWorker(id, action);
                 }
                 catch
@@ -481,8 +482,7 @@ namespace OpenHood.Compat
                 {
                     try
                     {
-                        if (SavedTaskResume.Enabled)
-                            SavedTaskResume.Discard(id);
+                        SavedTaskResume.Discard(id);
                         int status = Native.Finish();
                         if (status != 0)
                             RequireSuccess(status, "finish");

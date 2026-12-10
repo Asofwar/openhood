@@ -24,6 +24,7 @@ namespace OpenHood.Compat
         private readonly Dictionary<int, int> starts = new Dictionary<int, int>();
         private readonly Dictionary<int, int> operations = new Dictionary<int, int>();
         private readonly Dictionary<int, int> returns = new Dictionary<int, int>();
+        private readonly Dictionary<int, int> depths = new Dictionary<int, int>();
         private readonly HashSet<int> blockStarts = new HashSet<int>();
         private readonly Dictionary<int, Slot[]> entryStacks = new Dictionary<int, Slot[]>();
         private readonly List<Slot> stack = new List<Slot>();
@@ -76,6 +77,12 @@ namespace OpenHood.Compat
             return returns.TryGetValue(instruction.Offset, out word);
         }
 
+        /// <summary>Gets the number of evaluation stack items before a translated instruction.</summary>
+        public bool TryGetDepth(Instruction instruction, out int depth)
+        {
+            return depths.TryGetValue(instruction.Offset, out depth);
+        }
+
         /// <summary>Gets the first word after an instruction.</summary>
         public int EndOf(Instruction instruction)
         {
@@ -125,6 +132,7 @@ namespace OpenHood.Compat
                 if (!generating)
                     continue;
 
+                depths[offset] = stack.Count;
                 int before = words;
                 int consumed = Emit(instructions, index, ref generating);
                 for (int skipped = 1; skipped <= consumed; ++skipped)
