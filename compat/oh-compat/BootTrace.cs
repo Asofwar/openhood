@@ -504,6 +504,7 @@ namespace OpenHood.Compat
                 {
                     Volatile.Write(ref scope.Prepared, false);
                     Stage("entered original InWorld live state with the restored active household");
+                    Stage(ManagedTaskBridge.PassProfile());
                     return true;
                 }
                 // Loading waits on frame and scene events. Future simulation ticks
@@ -1266,6 +1267,7 @@ namespace OpenHood.Compat
             const int maxProbePermits = 8192;
             int remainingPermits = maxProbePermits;
             long first = ManagedTaskBridge.Now();
+            int probeTimeout = ManagedTaskBridge.StartupTimeoutMillis();
             for (long elapsed = 0; elapsed <= maxProbeTicks && remainingPermits > 0; ++elapsed)
             {
                 // Original initialization can queue PostLoad work without an
@@ -1273,13 +1275,14 @@ namespace OpenHood.Compat
                 // step. This probe drives only the saved continuation dispatcher.
                 if (elapsed > 0 && SavedTaskResume.SimEnabled)
                     AdvanceSavedSacsFrame();
-                int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits, probeTimeout);
                 remainingPermits -= dispatched;
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
                 if (SavedTaskResume.Continued == pets && SavedTaskResume.SimContinued == sims
                     && (!SavedTaskResume.SimEnabled || HasPendingSavedSacs() == 0))
                 {
+                    Stage(ManagedTaskBridge.PassProfile());
                     Stage("entered original saved MinorPet continuations (" + pets + ")");
                     if (sims > 0)
                         Stage("entered original saved Sim continuations (" + sims + ")");

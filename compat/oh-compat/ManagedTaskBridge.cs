@@ -12,7 +12,6 @@ namespace OpenHood.Compat
     /// <summary>Runs managed actions on threads that cooperate with the native scheduler.</summary>
     public static class ManagedTaskBridge
     {
-        private const int DriveTimeoutMillis = 5000;
         private static readonly object dispatchSync = new object();
         private static readonly object traceSync = new object();
         private static readonly StringBuilder trace = new StringBuilder();
@@ -223,19 +222,25 @@ namespace OpenHood.Compat
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
         public static int AdvanceTo(long through)
         {
-            return AdvanceAtMost(through, int.MaxValue);
+            return Advance("live", through, int.MaxValue, TaskPassBudget.LivePassMillis(), TaskPassBudget.HangMillis(), null);
         }
 
+        /// <summary>Summarizes the durations of the dispatch passes so far.</summary>
+        public static string PassProfile()
+        {
+            return TaskPassProfile.Shared.Summary();
+        }
+
+        /// <summary>Budget for world load, initialization and activation passes.</summary>
         internal static int StartupTimeoutMillis()
         {
-            int timeout;
-            return int.TryParse(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_TIMEOUT_MS"), out timeout)
-                && timeout > 0 ? timeout : DriveTimeoutMillis;
+            return TaskPassBudget.LoadPassMillis();
         }
 
-        internal static int AdvanceAtMost(long through, int dispatchLimit, int timeoutMillis = DriveTimeoutMillis)
+        /// <summary>Runs a load pass with at most <paramref name="dispatchLimit"/> permits.</summary>
+        internal static int AdvanceAtMost(long through, int dispatchLimit, int timeoutMillis)
         {
-            return Advance(through, dispatchLimit, timeoutMillis, null);
+            return Advance("load", through, dispatchLimit, timeoutMillis, timeoutMillis, null);
         }
 
         internal static int AdvanceSavedActivation(long through, int dispatchLimit, int timeoutMillis, Func<bool> enteredLiveState)
@@ -244,10 +249,11 @@ namespace OpenHood.Compat
                 throw new ArgumentNullException("enteredLiveState");
             if (!BootTrace.HasPendingSavedActivation())
                 throw new InvalidOperationException("The saved scene is not awaiting activation.");
-            return Advance(through, dispatchLimit, timeoutMillis, enteredLiveState);
+            return Advance("activation", through, dispatchLimit, timeoutMillis, timeoutMillis, enteredLiveState);
         }
 
-        private static int Advance(long through, int dispatchLimit, int timeoutMillis, Func<bool> enteredLiveState)
+        private static int Advance(string kind, long through, int dispatchLimit, int timeoutMillis, int hangMillis,
+            Func<bool> enteredLiveState)
         {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
@@ -257,12 +263,29 @@ namespace OpenHood.Compat
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
+            try
+            {
+                return DispatchPass(through, dispatchLimit, timeoutMillis, hangMillis, enteredLiveState, timer, ref count);
+            }
+            finally
+            {
+                TaskPassProfile.Shared.Record(kind, through, count, timer.ElapsedMilliseconds);
+            }
+        }
+
+        // Load and activation passes may run one long world-loading task, so
+        // their worker wait is the pass budget. Live passes cap each worker by
+        // the hang limit to report a deadlock without waiting for the budget.
+        private static int DispatchPass(long through, int dispatchLimit, int timeoutMillis, int hang,
+            Func<bool> enteredLiveState, Stopwatch timer, ref int count)
+        {
             while (count < dispatchLimit && (enteredLiveState == null || !enteredLiveState()))
             {
                 CheckFailures();
                 long remaining = timeoutMillis - timer.ElapsedMilliseconds;
                 if (remaining <= 0)
-                    throw new TimeoutException("Managed schedule did not reach the requested tick.");
+                    throw new TimeoutException("Managed schedule did not reach tick " + through
+                        + " within its " + timeoutMillis + " ms pass budget.");
 
                 ulong id;
                 lock (dispatchSync)
@@ -276,9 +299,11 @@ namespace OpenHood.Compat
                 }
 
                 remaining = timeoutMillis - timer.ElapsedMilliseconds;
-                int idle = Native.WaitUntilIdle((uint)Math.Max(0, remaining));
+                uint wait = TaskPassBudget.WorkerWait(remaining, hang);
+                int idle = Native.WaitUntilIdle(wait);
                 if (idle == 0)
-                    throw new TimeoutException("Managed task did not release its permit.");
+                    throw new TimeoutException("Managed task " + id + " did not release its permit within "
+                        + wait + " ms" + (hang < timeoutMillis && wait >= hang ? " (hang limit)." : " (pass budget)."));
                 RequireSuccess(idle, "wait for worker");
                 count = checked(count + 1);
             }
