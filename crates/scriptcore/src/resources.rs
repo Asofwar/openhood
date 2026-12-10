@@ -353,6 +353,46 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
     Ok(task_string(text.as_bytes(), 0)?)
 }
 
+/// Largest resource the native text conversion behind `Simulator_CountResources` accepts.
+const MAX_COUNTED_RESOURCE_BYTES: usize = 0x1F_4000;
+
+/// Answers `Simulator_CountResources` for an installed key.
+///
+/// The stock function converts a present, non-empty resource of at most
+/// `MAX_COUNTED_RESOURCE_BYTES` into script text and returns an opaque
+/// non-zero value; otherwise it returns zero. Its only caller discards the
+/// result, so OpenHood reports presence as `1`.
+pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
+    let Some(resources) = XML_RESOURCES.get() else {
+        return 0;
+    };
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    catch_unwind(|| {
+        let Some(entry) = resources.vfs.get(&key) else {
+            return 0;
+        };
+        match resources.vfs.read(&entry) {
+            Ok(bytes) => counted_resource(bytes.len()),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Cannot count resource {key}: {error:#}"
+                );
+                0
+            }
+        }
+    })
+    .unwrap_or(0)
+}
+
+fn counted_resource(len: usize) -> u32 {
+    u32::from((1..=MAX_COUNTED_RESOURCE_BYTES).contains(&len))
+}
+
 pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
     let bytes = (units.len() + 1) * std::mem::size_of::<T>();
     // Mono owns each marshaled native string and releases it with CoTaskMemFree.
@@ -412,7 +452,7 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_xml_text, product_flags};
+    use super::{counted_resource, decode_xml_text, product_flags};
 
     #[test]
     fn player_mod_can_restore_a_suppressed_audio_event() -> anyhow::Result<()> {
@@ -451,6 +491,14 @@ mod tests {
             "Mods"
         );
         Ok(())
+    }
+
+    #[test]
+    fn counted_resources_follow_the_native_text_size_bounds() {
+        assert_eq!(counted_resource(0), 0);
+        assert_eq!(counted_resource(1), 1);
+        assert_eq!(counted_resource(0x1F_4000), 1);
+        assert_eq!(counted_resource(0x1F_4001), 0);
     }
 
     #[test]

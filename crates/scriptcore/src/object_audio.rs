@@ -94,11 +94,7 @@ pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
         let Some(split) = line.iter().position(|b| *b == b'=') else {
             continue;
         };
-        if !in_options
-            || !line[..split]
-                .trim_ascii()
-                .eq_ignore_ascii_case(name)
-        {
+        if !in_options || !line[..split].trim_ascii().eq_ignore_ascii_case(name) {
             continue;
         }
         let value = std::str::from_utf8(line[split + 1..].trim_ascii())

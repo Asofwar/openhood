@@ -600,6 +600,11 @@ fn native_forwarder(
                 &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::resources::load_xml(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.Simulator", "Simulator_CountResources") => (
+                Scalar("u32"),
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::count_resources(_arg0, _arg1, _arg2)",
+            ),
             ("ScriptCore.Simulator", "Simulator_LoadXmlAsString") => (
                 AbiKind::AnsiString,
                 &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
@@ -1022,7 +1027,11 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 index
                             ),
                             ("ScriptCore.Queries", "Query_GetObjectsInRange", 1)
-                                | ("ScriptCore.CameraController", "Camera_SetPositionAndTarget", 0 | 1)
+                                | (
+                                    "ScriptCore.CameraController",
+                                    "Camera_SetPositionAndTarget",
+                                    0 | 1
+                                )
                                 | ("ScriptCore.Objects", "Objects_SetPosition", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
