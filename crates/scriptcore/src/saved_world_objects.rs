@@ -60,6 +60,7 @@ pub(crate) struct SavedWorldObject {
     pub(crate) effect: bool,
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
+    #[cfg(native_stubs)]
     pub(crate) animation_rig: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
     pub(crate) script: Option<SavedScriptLink>,
@@ -333,7 +334,13 @@ fn join_placement(
         effect: prefix.components.contains(&0x80d9_1e9e),
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
-        animation_rig: placement.animation_ref.map(|ordinal| resolve_key(keys, ordinal)).transpose().context("saved animation resource reference")?.flatten(),
+        #[cfg(native_stubs)]
+        animation_rig: placement
+            .animation_ref
+            .map(|ordinal| resolve_key(keys, ordinal))
+            .transpose()
+            .context("saved animation resource reference")?
+            .flatten(),
         model_source: placement
             .model_keys
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())

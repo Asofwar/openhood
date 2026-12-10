@@ -13,6 +13,57 @@ use crate::{
     saved_world_objects::resource_substitutions::VisualBinding,
 };
 
+pub(super) enum ClockSource {
+    SavedRig(Tgi),
+    Visual {
+        visual: Option<Tgi>,
+        catalog: Option<Tgi>,
+        binding: VisualBinding,
+    },
+}
+
+impl ClockSource {
+    pub(super) fn new(
+        rig: Option<Tgi>,
+        visual: Option<Tgi>,
+        catalog: Option<Tgi>,
+        binding: VisualBinding,
+    ) -> Self {
+        match (binding, rig) {
+            (VisualBinding::Stored, Some(key)) => Self::SavedRig(key),
+            _ => Self::Visual {
+                visual,
+                catalog,
+                binding,
+            },
+        }
+    }
+
+    fn load<'a>(
+        self,
+        mut read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+    ) -> Result<TimeController> {
+        match self {
+            Self::SavedRig(key) => {
+                // Animation v7 clears the prior rig, then queries the RIG interface.
+                if key.type_id == types::RIG {
+                    if let Some(bytes) = read(key)? {
+                        return TimeController::from_rig(&bytes)
+                            .with_context(|| format!("read saved animation rig {key}"));
+                    }
+                }
+                Ok(TimeController::default())
+            }
+            Self::Visual {
+                visual,
+                catalog,
+                binding,
+            } => load_rig(visual, catalog, binding, read),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct TimeController {
     bones: Vec<u32>,
     periods: BTreeMap<usize, f32>,
@@ -105,12 +156,10 @@ fn load_rig<'a>(
 }
 
 pub(crate) fn create(guid: u64) {
-    let Some((reader, visual, catalog, binding)) =
-        saved_native_reader::object_time_controller_source(guid)
-    else {
+    let Some((reader, source)) = saved_native_reader::object_time_controller_source(guid) else {
         return;
     };
-    let result = load_rig(visual, catalog, binding, |key| {
+    let result = source.load(|key| {
         if let Some(bytes) =
             save_resource_scope::with_resource(&key, |bytes| Ok(Cow::Owned(bytes.to_vec())))?
         {
@@ -219,6 +268,48 @@ mod tests {
         let binding =
             signatures.visual_binding(city_hall.catalog, city_hall.visual, city_hall.signatures);
         assert_eq!(binding, VisualBinding::RefreshPrimary);
+        let alarm = saved
+            .objects
+            .iter()
+            .find(|obj| obj.guid == 0xae66_0050_4bbb_9fe0)
+            .context("missing P01 alarm clock")?;
+        assert_eq!(
+            signatures.visual_binding(alarm.catalog, alarm.visual, alarm.signatures),
+            VisualBinding::Stored
+        );
+        assert!(read(alarm.visual.context("missing OBJN header key")?)?.is_none());
+        let key = alarm
+            .animation_rig
+            .context("missing saved Animation RigKey")?;
+        assert_eq!(
+            key,
+            Tgi {
+                type_id: types::RIG,
+                group: 0,
+                instance: 0x47fe_78d4_10d2_4705
+            }
+        );
+        let mut alarm_clock = ClockSource::new(
+            alarm.animation_rig,
+            alarm.visual,
+            alarm.catalog,
+            VisualBinding::Stored,
+        )
+        .load(&mut read)?;
+        assert_eq!(alarm_clock.bones.len(), 7);
+        let minute = 0x257e_78e0;
+        let hour = 0x4ee4_847a;
+        assert_eq!(&alarm_clock.bones[5..], &[hour, minute]);
+        alarm_clock.set_period(minute, 60.)?;
+        alarm_clock.set_period(hour, 720.)?;
+        let quarter = std::f32::consts::FRAC_1_SQRT_2;
+        for (bone, seconds) in [(minute, 900.), (hour, 10_800.)] {
+            let [x, y, z, w] = alarm_clock
+                .rotation_at(bone, seconds)
+                .context("missing saved clock track")?;
+            assert_eq!([x, y], [0., 0.]);
+            assert!((z + quarter).abs() < 1e-6 && (w - quarter).abs() < 1e-6);
+        }
         let mut controller = load_rig(city_hall.visual, city_hall.catalog, binding, read)?;
         assert_eq!(controller.bones.len(), 13);
         let hands = [(629045472, 60.0), (1323598970, 720.0)];

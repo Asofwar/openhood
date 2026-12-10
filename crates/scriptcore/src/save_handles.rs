@@ -934,7 +934,12 @@ fn stage_native_world(
                 )
             })
             .collect();
-        handles.set_visual_bindings(bindings)?;
+        let animation_rigs = saved
+            .objects
+            .iter()
+            .filter_map(|object| Some((object.guid, object.animation_rig?)))
+            .collect();
+        handles.set_visual_bindings(bindings, animation_rigs)?;
     }
     let _ = writeln!(
         io::stdout().lock(),

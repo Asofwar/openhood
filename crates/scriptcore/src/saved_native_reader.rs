@@ -127,6 +127,8 @@ struct Reader {
     time_controllers: HashMap<u64, crate::time_controller::TimeController>,
     #[cfg(native_stubs)]
     visual_bindings: HashMap<u64, VisualBinding>,
+    #[cfg(native_stubs)]
+    animation_rigs: HashMap<u64, Tgi>,
     world: NativeObjects,
     #[cfg(native_stubs)]
     routing: Option<SavedWorldRouting>,
@@ -281,6 +283,8 @@ impl SavedNativeReader {
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
             visual_bindings: HashMap::new(),
+            #[cfg(native_stubs)]
+            animation_rigs: HashMap::new(),
             world,
             #[cfg(native_stubs)]
             routing,
@@ -369,7 +373,11 @@ impl SavedNativeReader {
     }
 
     #[cfg(native_stubs)]
-    pub(crate) fn set_visual_bindings(&self, bindings: HashMap<u64, VisualBinding>) -> Result<()> {
+    pub(crate) fn set_visual_bindings(
+        &self,
+        bindings: HashMap<u64, VisualBinding>,
+        animation_rigs: HashMap<u64, Tgi>,
+    ) -> Result<()> {
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -379,6 +387,7 @@ impl SavedNativeReader {
             .filter(|reader| reader.handle == self.handle)
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
+        reader.animation_rigs = animation_rigs;
         Ok(())
     }
 }
@@ -861,7 +870,7 @@ pub(super) fn object_slot_pose(
 #[cfg(native_stubs)]
 pub(super) fn object_time_controller_source(
     guid: u64,
-) -> Option<(u32, Option<Tgi>, Option<Tgi>, VisualBinding)> {
+) -> Option<(u32, crate::time_controller::ClockSource)> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
@@ -876,7 +885,15 @@ pub(super) fn object_time_controller_source(
                 (false, _) => VisualBinding::Unresolved,
             },
         );
-    Some((reader.handle, object.visual, object.catalog, binding))
+    let rig = reader
+        .animation_rigs
+        .get(&guid)
+        .copied()
+        .filter(|_| !reader.dynamic.contains_key(&guid));
+    Some((
+        reader.handle,
+        crate::time_controller::ClockSource::new(rig, object.visual, object.catalog, binding),
+    ))
 }
 
 #[cfg(native_stubs)]
@@ -1310,6 +1327,38 @@ fn manager_for_position(
         }
     }
     selected.or((global != 0).then_some(global))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
+    let classify = || -> Option<bool> {
+        let Some(package) = crate::save_resource_scope::active_package().ok()? else {
+            return Some(true);
+        };
+        let selection = {
+            let readers = READERS.lock().ok()?;
+            let reader = readers.active.as_ref()?;
+            let id = manager_for_position(
+                reader.global_object_group,
+                &reader.lot_ids,
+                reader.routing.as_ref(),
+                0,
+                position,
+            )?;
+            (id, reader.global_object_group)
+        };
+        if selection.0 == selection.1 {
+            return Some(true);
+        }
+        crate::save_handles::position_is_outside_on_lot(&package, selection.0, position).ok()
+    };
+    match classify() {
+        Some(outside) => i8::from(outside),
+        None => {
+            record_unimplemented("World_IsPositionOutsideImpl");
+            0
+        }
+    }
 }
 
 #[cfg(native_stubs)]

@@ -4,10 +4,10 @@ use super::{table, Error, Reader};
 
 const MAX_CONTROLLER_DEPTH: u8 = 32;
 
-pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<(), Error> {
-    reader.skip(2)?; // Key ordinal.
+pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<u16, Error> {
+    let rig = u16::from_le_bytes(reader.array()?);
     if reader.array::<1>()? == [0] {
-        return Ok(());
+        return Ok(rig);
     }
     read_version(reader, 1, "lot animation controller table")?;
     let count = bounded_count(reader, 12)?;
@@ -15,7 +15,7 @@ pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<(), Error> {
         reader.skip(4)?; // Controller slot.
         read_controller(reader, 0)?;
     }
-    Ok(())
+    Ok(rig)
 }
 
 fn read_controller(reader: &mut Reader<'_>, depth: u8) -> Result<(), Error> {
