@@ -16,6 +16,12 @@ pub(crate) fn has_frame_producer() -> bool {
         .is_ok_and(|active| active.is_some())
 }
 
+/// Reports whether the application can receive saved-world frame requests.
+#[no_mangle]
+pub extern "system" fn oh_saved_has_frame_producer() -> i32 {
+    i32::from(has_frame_producer())
+}
+
 fn register(producer: Option<FrameProducer>) -> i32 {
     let Ok(mut active) = SAVED_FRAME_PRODUCER.write() else {
         return 0;
@@ -78,15 +84,15 @@ mod tests {
 
     #[test]
     fn saved_frame_requests_reach_only_the_registered_producer() {
-        assert!(!has_frame_producer());
+        assert_eq!(oh_saved_has_frame_producer(), 0);
         assert_eq!(oh_saved_produce_frame(17), 0);
         assert_eq!(oh_saved_set_frame_producer(Some(producer)), 1);
-        assert!(has_frame_producer());
+        assert_eq!(oh_saved_has_frame_producer(), 1);
         assert_eq!(oh_saved_set_frame_producer(Some(producer)), 0);
         assert_eq!(oh_saved_produce_frame(0), 0);
         assert_eq!(oh_saved_produce_frame(17), 17);
         assert_eq!(oh_saved_set_frame_producer(None), 1);
-        assert!(!has_frame_producer());
+        assert_eq!(oh_saved_has_frame_producer(), 0);
         assert_eq!(oh_saved_produce_frame(17), 0);
         extern "system" fn timed(_: u64, seconds: f32) -> u64 {
             u64::from(seconds.to_bits())
