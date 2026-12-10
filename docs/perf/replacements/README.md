@@ -59,3 +59,17 @@
 
 | id | Метод | Спецификация | Дифф-тест | Выигрыш |
 | --- | --- | --- | --- | --- |
+| `scoring-functions` | `Autonomy.FindAllScoringFunctions()` | [спецификация](Autonomy.FindAllScoringFunctions.md) | снимок реестра, `ScoringFunctionsCheck` | ожидает замера |
+| `parse-float` | `ParserFunctions.ParseFloat(string, float)` | [спецификация](ParserFunctions.ParseFloat.md) | запись и повтор | ожидает замера |
+| `parse-int` | `ParserFunctions.ParseInt(string, int)` | [спецификация](ParserFunctions.ParseInt.md) | запись и повтор | ожидает замера |
+| `parse-bool` | `ParserFunctions.ParseBool(string)` | [спецификация](ParserFunctions.ParseBool.md) | запись и повтор | ожидает замера |
+| `hash64`, `hash32` | `ResourceUtils.HashString64/32(string)` | [спецификация](ResourceUtils.HashString64.md) | запись и повтор | ожидает замера |
+
+## Выбор кандидатов
+
+Отбор сделан до 50-часового прогона P01, по профилю запуска Sunset Valley на openhood (Mono 6.12, отладочная сборка) и статическому анализу всех 179 462 методов сборок игры. Окончательный список зависит от P01.
+
+- Единственный крупный управляемый кандидат на запуске: `Autonomy.FindAllScoringFunctions`, 787 мс за один вызов, 163 тыс. аллокаций.
+- Остальная верхушка профиля — обёртки P/Invoke (время в нашем нативном мосте: `NameGuidMapService.GetGuidByName` 341 мс за 218 вызовов, `Simulator.LoadXml*`, `UserToolUtils.GetProduct`), ожидание планировщика (`Simulator.Sleep`) или методы экземпляров типов игры и методы с `out`-параметрами (`XmlDbRow.get_Item`, `XmlDbRowFast.TryGetValueInternal`, `EnumParser.TryParse`), которые механизм первой версии не берёт. Их собственное время в значительной части набегает от накладных расходов профилировщика на каждый вызов.
+- Парсеры и хеши выбраны как частые чистые функции: на запуске выигрыш мал, они проверяют механизм на реальных входах. `ParseFloat` дополнительно выявил ошибку культуры хоста.
+- Профилировщик в этом прогоне потерял около 1,16 млн событий из-за переполнения очереди, поэтому рейтинг приблизительный.
