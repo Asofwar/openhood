@@ -5,7 +5,7 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Output layout of the mixer. The profile option `AudioOutputMode` selects
-/// it (TS3W 0x8BEAA2): 0 mono, 1 stereo, 2 quad, 3 5.1; any other value
+/// it: 0 mono, 1 stereo, 2 quad, 3 5.1; any other value
 /// falls back to stereo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputMode {
@@ -92,7 +92,7 @@ pub struct PanParams {
 }
 
 impl Default for PanParams {
-    /// The constructor defaults (TS3W 0xEFD15A..0xEFD182).
+    /// The original constructor's defaults.
     fn default() -> Self {
         Self {
             angle: 0.,
@@ -123,8 +123,7 @@ pub enum Normalization {
 /// channel order. Unused entries are zero.
 pub type Gains = [[f32; 6]; 6];
 
-/// The `Pan2D1` panner (TS3W 0xEFD050 constructor, 0xEF16A0 speaker set,
-/// 0xEF1870 input positions, 0xEF2480 gains).
+/// The `Pan2D1` panner of positional voices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pan2D1 {
     inputs: usize,
@@ -209,7 +208,7 @@ impl Pan2D1 {
         }
     }
 
-    /// 0xEF1870: each placed input channel's point in the unit circle (the
+    /// Each placed input channel's point in the unit circle (the
     /// point is pulled onto the circle when outside), its squared radius
     /// and its direction.
     fn positions(&self, p: &PanParams) -> ([([f32; 2], f32, f32); 5], usize) {
@@ -267,7 +266,7 @@ impl Pan2D1 {
                 ([x, y], squared)
             };
             // A single channel keeps the requested direction, turned
-            // around when it sits at the listener (0xEF190A).
+            // around when it sits at the listener.
             let direction = if single {
                 azimuth + if p.distance > 0. { 0. } else { PI }
             } else {
@@ -287,7 +286,7 @@ impl Pan2D1 {
         for (input, &(point, radius, direction)) in positions[..count].iter().enumerate() {
             let row = &mut gains[input];
             if self.mode == OutputMode::Stereo {
-                // 0xEF24CA: a linear split of the lateral coordinate.
+                // A linear split of the lateral coordinate.
                 let left = 0.5 + 0.5 * point[1];
                 let right = 1. - left;
                 let k = scale / left.hypot(right);
@@ -308,7 +307,7 @@ impl Pan2D1 {
             }
         }
         if self.mode == OutputMode::Surround {
-            // 0xEF2A6B: the LFE output takes the source's LFE channel, or
+            // The LFE output takes the source's LFE channel, or
             // the sum of every input for other sources.
             let lfe = self.mode.mains();
             if self.inputs == 6 {
@@ -322,7 +321,7 @@ impl Pan2D1 {
         gains
     }
 
-    /// 0xEF1D20: the spread share. Each speaker is weighted by its distance
+    /// The spread share. Each speaker is weighted by its distance
     /// from the point, front and rear pairs split the power by the point's
     /// depth, and the whole share shrinks as the point leaves the centre.
     fn diffuse(&self, point: [f32; 2], radius: f32, center: f32) -> [f32; 5] {
@@ -362,7 +361,7 @@ impl Pan2D1 {
         ]
     }
 
-    /// 0xEF20A0: pairwise vector-base amplitude panning of the direction,
+    /// Pairwise vector-base amplitude panning of the direction,
     /// added with a weight equal to the squared radius. In 5.1 the front
     /// pair hands its common part to the centre speaker.
     fn directional(&self, slots: &mut [f32; 5], radius: f32, direction: f32, center: f32) {
@@ -404,7 +403,7 @@ impl Pan2D1 {
 }
 
 /// Frames over which a changed gain reaches its new value
-/// (TS3W 0xEF2640 with `CopyWithGainRamp`, 0xED0B10).
+/// (`CopyWithGainRamp` in the original mixer).
 pub const GAIN_RAMP_FRAMES: u32 = 64;
 
 /// A voice's channel gains with the mixer's linear ramp: after a change the

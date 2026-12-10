@@ -163,9 +163,8 @@ pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
     profile_option(name, 1..=3)
 }
 
-/// The mixer layout from the profile's `AudioOutputMode` (TS3W 0x865AFC
-/// reads it with default 1; 0x8BEAA2 maps 0..=3 to mono, stereo, quad and
-/// 5.1 and anything else to stereo). A missing or ambiguous entry keeps
+/// The mixer layout from the profile's `AudioOutputMode`, read with default
+/// 1; 0..=3 select mono, stereo, quad and 5.1 and anything else stereo. A missing or ambiguous entry keeps
 /// the default.
 pub(crate) fn output_mode() -> oh_audio::OutputMode {
     profile_option(b"audiooutputmode", i32::MIN..=i32::MAX).map_or(

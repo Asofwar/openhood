@@ -121,7 +121,7 @@ impl Listener {
         d.iter().map(|x| x * x).sum::<f32>().sqrt()
     }
 
-    /// TS3W 0x8A1F70: the panner parameters of a voice at `source`. Only
+    /// The panner parameters of a voice at `source`. Only
     /// the right and forward axes count. The direction is the clockwise
     /// azimuth from straight ahead; the pan distance is the planar distance
     /// over the near limit, capped at 1; a multichannel source also gets
