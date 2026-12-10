@@ -325,15 +325,33 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         }),
         gain,
         spatial,
-        polyphony: polyphony(tuning),
+        polyphony: polyphony(tuning, type_limit(vfs, tuning, mixer_quality())?),
     }))
+}
+
+/// The mixer's limit for the event's voice type, read from the `polyphony`
+/// record in the column of the mixer quality. Without a known quality or
+/// a loaded entry the type is not limited.
+fn type_limit(vfs: &Vfs, tuning: &audio_tuning::Tuning, quality: Option<i32>) -> Result<u32> {
+    let Some(column) = quality.and_then(|q| usize::try_from(q - 1).ok()) else {
+        return Ok(u32::MAX);
+    };
+    let Some(table) = vfs.get(&audio_tuning::event_key("polyphony")) else {
+        return Ok(u32::MAX);
+    };
+    let limits = audio_tuning::sound_type_limits(&vfs.read(&table)?)?;
+    Ok(limits[audio_tuning::sound_type_index(tuning.sound_type)]
+        .and_then(|row| row.get(column).copied())
+        .unwrap_or(u32::MAX))
 }
 
 /// The voice limit as the voice reads it: two voices and blocking unless
 /// the tuning says otherwise; every mode other than blocking steals.
-fn polyphony(tuning: &audio_tuning::Tuning) -> oh_audio::Polyphony {
+fn polyphony(tuning: &audio_tuning::Tuning, type_limit: u32) -> oh_audio::Polyphony {
     let defaults = oh_audio::Polyphony::default();
     oh_audio::Polyphony {
+        sound_type: audio_tuning::sound_type_index(tuning.sound_type),
+        type_limit,
         limit: tuning.polyphony.unwrap_or(defaults.limit),
         steal: tuning
             .polyphony_mode
@@ -717,7 +735,9 @@ mod tests {
             limit,
             steal,
             virtual_voice,
+            ..Default::default()
         };
+        let polyphony = |tuning: &audio_tuning::Tuning| polyphony(tuning, u32::MAX);
         assert_eq!(polyphony(&tuning(None, None, None)), limit(2, false, false));
         assert_eq!(
             polyphony(&tuning(Some(4), Some(audio_tuning::POLYPHONY_STEAL), None)),
@@ -733,6 +753,36 @@ mod tests {
         );
         // Any mode other than blocking steals.
         assert!(polyphony(&tuning(None, Some(0x1234), Some(false))).steal);
+    }
+
+    #[test]
+    fn the_type_limit_comes_from_the_polyphony_record_by_quality() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let footstep = audio_tuning::SOUND_TYPES[2];
+        let mut row = 3u32.to_be_bytes().to_vec();
+        row.extend(4u32.to_be_bytes());
+        for value in [2u32, 4, 10] {
+            row.extend(value.to_be_bytes());
+        }
+        let table = tuning_record(&[(footstep, 0x000A, 0x009C, &row)]);
+        let mut package = PackageWriter::new();
+        package.add(audio_tuning::event_key("polyphony"), &table, false)?;
+        let file = scratch.path().join("polyphony.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let steps = audio_tuning::Tuning {
+            sound_type: Some(footstep),
+            ..Default::default()
+        };
+        assert_eq!(type_limit(&vfs, &steps, Some(1))?, 2);
+        assert_eq!(type_limit(&vfs, &steps, Some(3))?, 10);
+        assert_eq!(type_limit(&vfs, &steps, None)?, u32::MAX);
+        // The default type has no entry in this table.
+        let plain = audio_tuning::Tuning::default();
+        assert_eq!(type_limit(&vfs, &plain, Some(2))?, u32::MAX);
+        let limits = polyphony(&steps, 4);
+        assert_eq!((limits.sound_type, limits.type_limit), (2, 4));
+        Ok(())
     }
 
     #[test]

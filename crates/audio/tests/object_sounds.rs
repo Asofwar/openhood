@@ -478,6 +478,7 @@ fn a_stealing_event_stops_its_oldest_voice_of_no_higher_priority() {
         limit: 2,
         steal: true,
         virtual_voice: false,
+        ..Polyphony::default()
     };
     let mut sounds = ObjectSounds::default();
     let first = sounds.reserve(1, "hit");
@@ -522,6 +523,7 @@ fn a_younger_voice_of_lower_priority_replaces_an_older_pick() {
         limit: 2,
         steal: true,
         virtual_voice: false,
+        ..Polyphony::default()
     };
     let mut sounds = ObjectSounds::default();
     let older_loud = sounds.reserve(1, "hit");
@@ -548,6 +550,7 @@ fn virtual_voices_pass_every_limit_and_are_never_replaced() {
         limit: 1,
         steal: true,
         virtual_voice: true,
+        ..Polyphony::default()
     };
     let mut sounds = ObjectSounds::default();
     let ids: Vec<_> = (1..=3)
@@ -594,4 +597,46 @@ fn a_positional_voice_allowed_out_of_range_starts_past_the_limit() {
     sounds.process_completions();
     assert!(!sounds.complete(blocked));
     assert!(sounds.stop_handle(first) && sounds.stop_handle(kept));
+}
+
+#[test]
+fn a_full_voice_type_refuses_or_steals_across_events() {
+    let footstep = |steal| Polyphony {
+        limit: 8,
+        steal,
+        sound_type: 2,
+        type_limit: 2,
+        ..Polyphony::default()
+    };
+    let mut sounds = ObjectSounds::default();
+    let play = |sounds: &mut ObjectSounds, owner: u64, event: &str, polyphony| {
+        let id = sounds.reserve(owner, event);
+        assert!(sounds.limit_voices(Some(owner), id, polyphony));
+        assert!(sounds.play_resident(owner, id, constant_loop(), 1.));
+        sounds.advance_frames(1);
+        id
+    };
+    let walk = play(&mut sounds, 1, "step_walk", footstep(false));
+    let run = play(&mut sounds, 2, "step_run", footstep(false));
+    // Another type is counted on its own.
+    let music = play(
+        &mut sounds,
+        3,
+        "music_radio",
+        Polyphony {
+            sound_type: 3,
+            type_limit: 1,
+            ..footstep(false)
+        },
+    );
+    // The type is full: a blocking event is refused even with room left
+    // in its own event.
+    let refused = play(&mut sounds, 4, "step_jump", footstep(false));
+    assert!(!sounds.complete(refused));
+    // A stealing event takes the oldest voice of the type from another event.
+    let stealer = play(&mut sounds, 5, "step_land", footstep(true));
+    assert!(!sounds.complete(walk));
+    for id in [run, music, stealer] {
+        assert!(sounds.stop_handle(id));
+    }
 }

@@ -22,6 +22,10 @@ pub struct Polyphony {
     pub steal: bool,
     /// The voice is admitted past every limit and is never replaced.
     pub virtual_voice: bool,
+    /// The mixer's voice type (`soundtype` index).
+    pub sound_type: usize,
+    /// Voices of that type that may sound at once, across all events.
+    pub type_limit: u32,
 }
 
 impl Default for Polyphony {
@@ -31,6 +35,8 @@ impl Default for Polyphony {
             limit: 2,
             steal: false,
             virtual_voice: false,
+            sound_type: 0,
+            type_limit: u32::MAX,
         }
     }
 }
@@ -295,14 +301,17 @@ impl ObjectSounds {
     }
 
     /// Voice admission for the reserved sound at `index`. A virtual voice
-    /// always starts. Otherwise the event's sounding voices are counted
-    /// across every owner; below the limit the voice starts, and so does a
-    /// voice allowed to start out of range. Past the limit a blocking event
-    /// is refused, and a stealing event stops one of its own voices whose
-    /// priority does not exceed the new one: walking the voices in start
-    /// order, a voice at least as old as the current pick replaces it, and
-    /// so does a younger one of lower priority. Without such a voice the
-    /// start is refused. A stopped voice completes as a stopped play does.
+    /// always starts. Otherwise two counts are taken over the sounding
+    /// voices of every owner: voices of the same event, and voices of the
+    /// same type. When both are below their limits the voice starts, and so
+    /// does a voice allowed to start out of range. Past a limit a blocking
+    /// event is refused. Any other mode stops one sounding voice whose
+    /// priority does not exceed the new one and that is not virtual; when
+    /// the event is full it must be of the same event, when the type is
+    /// full of the same type. Walking the voices in start order, a voice at
+    /// least as old as the current pick replaces it, and so does a younger
+    /// one of lower priority. Without such a voice the start is refused. A
+    /// stopped voice completes as a stopped play does.
     fn admit(&mut self, index: usize, priority: f32, out_of_range: bool) -> bool {
         let sound = &mut self.sounds[index];
         sound.priority = priority;
@@ -314,13 +323,25 @@ impl ObjectSounds {
             return true;
         }
         let event = sound.event.clone();
-        let same_event = |s: &Sound| {
-            matches!(s.state, State::Playing(_))
-                && s.polyphony.is_some()
-                && s.event.eq_ignore_ascii_case(&event)
+        let limited = |s: &Sound| matches!(s.state, State::Playing(_)) && s.polyphony.is_some();
+        let same_event = |s: &Sound| s.event.eq_ignore_ascii_case(&event);
+        let same_type = |s: &Sound| {
+            s.polyphony
+                .is_some_and(|p| p.sound_type == polyphony.sound_type)
         };
-        let sounding = self.sounds.iter().filter(|s| same_event(s)).count();
-        if sounding < polyphony.limit as usize || out_of_range {
+        let event_full = self
+            .sounds
+            .iter()
+            .filter(|s| limited(s) && same_event(s))
+            .count()
+            >= polyphony.limit as usize;
+        let type_full = self
+            .sounds
+            .iter()
+            .filter(|s| limited(s) && same_type(s))
+            .count()
+            >= polyphony.type_limit as usize;
+        if !(event_full || type_full) || out_of_range {
             return true;
         }
         if !polyphony.steal {
@@ -328,8 +349,12 @@ impl ObjectSounds {
         }
         let mut victim = None;
         let (mut best_age, mut best_priority) = (0, priority);
-        for s in self.sounds.iter().filter(|s| same_event(s)) {
-            if s.polyphony.is_some_and(|p| p.virtual_voice) || s.priority > priority {
+        for s in self.sounds.iter().filter(|s| limited(s)) {
+            if s.polyphony.is_some_and(|p| p.virtual_voice)
+                || s.priority > priority
+                || (event_full && !same_event(s))
+                || (type_full && !same_type(s))
+            {
                 continue;
             }
             if s.age >= best_age || s.priority < best_priority {
