@@ -1859,6 +1859,35 @@ pub(crate) fn add_stair_portals(guid: u64) -> i8 {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn remove_portals(guid: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return 0;
+    };
+    let lot = reader
+        .locations
+        .get(&guid)
+        .map_or(object.group, |location| location.lot);
+    if let Some(routing) = reader.routing.as_mut() {
+        return i8::from(routing.remove_portals(lot, guid));
+    }
+    *reader
+        .unimplemented
+        .entry("RouteManager_RemovePortals")
+        .or_default() += 1;
+    0
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;

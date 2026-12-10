@@ -417,6 +417,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::add_stair_portals(_arg0)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::remove_portals(_arg0)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
