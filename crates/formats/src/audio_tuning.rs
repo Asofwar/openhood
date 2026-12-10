@@ -24,6 +24,18 @@ const PRIORITY_CURVE: u32 = 0x1E4D_B1EB;
 const POLYPHONY: u32 = 0xBAF7_F4F9;
 const POLYPHONY_MODE: u32 = 0x07F2_8ACC;
 const IS_VIRTUAL: u32 = 0xBA13_4192;
+const SOUND_TYPE: u32 = 0x5199_7DB2;
+/// Name hashes of the mixer's voice types, by type index: `default`,
+/// `ambience`, `footstep`, `music`, `sting`, an unnamed type and `vox`.
+pub const SOUND_TYPES: [u32; 7] = [
+    0x2EA8_FB98,
+    0x0517_4939,
+    0x6F39_4B77,
+    0xEDF0_36D6,
+    0x687A_9528,
+    0x5C77_0DB7,
+    0x2068_1CD4,
+];
 /// `polyphonymode` value that refuses a voice past the limit.
 pub const POLYPHONY_BLOCK: u32 = 0xEE83_47B0;
 /// `polyphonymode` value that replaces a playing voice past the limit.
@@ -85,6 +97,8 @@ pub struct Tuning {
     pub polyphony_mode: Option<u32>,
     /// The voice ignores voice limits and is never replaced (`isvirtual`).
     pub is_virtual: Option<bool>,
+    /// Name hash of the voice type (`soundtype`), one of [`SOUND_TYPES`].
+    pub sound_type: Option<u32>,
 }
 
 impl Tuning {
@@ -108,7 +122,39 @@ impl Tuning {
         self.polyphony = self.polyphony.or(parent.polyphony);
         self.polyphony_mode = self.polyphony_mode.or(parent.polyphony_mode);
         self.is_virtual = self.is_virtual.or(parent.is_virtual);
+        self.sound_type = self.sound_type.or(parent.sound_type);
     }
+}
+
+/// The type index of a `soundtype` value; an absent or unknown type is
+/// the `default` type 0.
+pub fn sound_type_index(sound_type: Option<u32>) -> usize {
+    sound_type
+        .and_then(|hash| SOUND_TYPES.iter().position(|&known| known == hash))
+        .unwrap_or(0)
+}
+
+/// Reads the mixer's voice limits per type from the `polyphony` record:
+/// for each of [`SOUND_TYPES`], three unsigned limits for mixer quality
+/// 1, 2 and 3. Entries of another shape are not loaded.
+pub fn sound_type_limits(bytes: &[u8]) -> Result<[Option<[u32; 3]>; 7], Error> {
+    let mut limits = [None; 7];
+    properties(bytes, |property| {
+        let Some(index) = SOUND_TYPES.iter().position(|&key| key == property.key) else {
+            return Ok(());
+        };
+        if property.kind != UNSIGNED || property.flags & 0x30 == 0 || property.length != 3 {
+            return Ok(());
+        }
+        let mut value = Reader(property.bytes);
+        limits[index] = Some([
+            u32::from_be_bytes(value.array()?),
+            u32::from_be_bytes(value.array()?),
+            u32::from_be_bytes(value.array()?),
+        ]);
+        Ok(())
+    })?;
+    Ok(limits)
 }
 
 /// A tuning layout outside the validated subset or an invalid value.
@@ -148,13 +194,14 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 // The voice reads these with unsigned lookups, which skip
                 // other value types (float polyphony, a reference as the
                 // mode); the voice then keeps its defaults.
-                POLYPHONY | POLYPHONY_MODE => {
+                POLYPHONY | POLYPHONY_MODE | SOUND_TYPE => {
                     if (kind, flags) != (UNSIGNED, 0) {
                         return Ok(());
                     }
                     let field = match key {
                         POLYPHONY => &mut tuning.polyphony,
-                        _ => &mut tuning.polyphony_mode,
+                        POLYPHONY_MODE => &mut tuning.polyphony_mode,
+                        _ => &mut tuning.sound_type,
                     };
                     if field.replace(u32::from_be_bytes(value.array()?)).is_some() {
                         return Err(Error::Property(key));
@@ -501,5 +548,54 @@ mod tests {
         let mut bytes = 1u32.to_be_bytes().to_vec();
         scalar(&mut bytes, IS_VIRTUAL, FLOAT, &1f32.to_be_bytes());
         assert!(matches!(parse(&bytes), Err(Error::Layout { .. })));
+    }
+
+    #[test]
+    fn reads_sound_types_and_their_limit_table() {
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        assert_eq!(name("soundtype"), SOUND_TYPE);
+        for (index, type_name) in [
+            (0, "default"),
+            (1, "ambience"),
+            (2, "footstep"),
+            (3, "music"),
+            (4, "sting"),
+            (6, "vox"),
+        ] {
+            assert_eq!(SOUND_TYPES[index], name(type_name));
+            assert_eq!(sound_type_index(Some(name(type_name))), index);
+        }
+        assert_eq!(sound_type_index(None), 0);
+        assert_eq!(sound_type_index(Some(0x1234)), 0);
+
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(SOUND_TYPE.to_be_bytes());
+        bytes.extend(UNSIGNED.to_be_bytes());
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend(SOUND_TYPES[2].to_be_bytes());
+        assert_eq!(parse(&bytes).unwrap().sound_type, Some(SOUND_TYPES[2]));
+
+        let array = |bytes: &mut Vec<u8>, key: u32, values: &[u32]| {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(UNSIGNED.to_be_bytes());
+            bytes.extend(0x009Cu16.to_be_bytes());
+            bytes.extend((values.len() as u32).to_be_bytes());
+            bytes.extend(4u32.to_be_bytes());
+            for value in values {
+                bytes.extend(value.to_be_bytes());
+            }
+        };
+        let mut table = 3u32.to_be_bytes().to_vec();
+        array(&mut table, SOUND_TYPES[2], &[2, 4, 10]);
+        array(&mut table, SOUND_TYPES[4], &[1, 1]);
+        array(&mut table, 0x1234_5678, &[9, 9, 9]);
+        let limits = sound_type_limits(&table).unwrap();
+        assert_eq!(limits[2], Some([2, 4, 10]));
+        assert_eq!(limits[4], None);
+        assert_eq!(limits.iter().flatten().count(), 1);
     }
 }
