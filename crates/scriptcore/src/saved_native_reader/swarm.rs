@@ -1,11 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
-use oh_world::{native_objects::NativeObjects, particles::ParticleEffectRuntime};
+use oh_world::{
+    native_objects::NativeObjects,
+    particles::{ParticleEffectRuntime, ParticleRandom},
+};
 
 use oh_world::native_objects::{
     appearance::Appearance,
@@ -16,6 +19,11 @@ use super::{stage_object, READERS};
 
 /// Steam stores one pair of static managed method names for callback kind zero.
 static FINISHED: Mutex<Option<(String, String)>> = Mutex::new(None);
+static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
+    Mutex::new(ParticleRandom::new(
+        crate::random::configured_seed().unwrap_or(0),
+    ))
+});
 
 pub(crate) fn register(kind: u32, class: Option<String>, method: Option<String>) {
     if kind == 0 {
@@ -173,12 +181,7 @@ impl Scene {
                         .as_ref()
                         .map_err(|error| anyhow::anyhow!("{error}"))?
                         .clone();
-                    // Authored seeds take precedence in the emitter. Instance seeds
-                    // separate unseeded effects reproducibly in a captured world.
-                    let runtime = ParticleEffectRuntime::new(
-                        source.effect.clone(),
-                        (guid ^ (guid >> 32)) as u32,
-                    )?;
+                    let runtime = ParticleEffectRuntime::new(source.effect.clone())?;
                     slot.insert(Instance { source, runtime });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
@@ -207,11 +210,15 @@ impl Scene {
 
     pub(super) fn advance(&mut self, seconds: f32, world: &NativeObjects) {
         const IDENTITY: [[f32; 4]; 3] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut random = PARTICLE_RANDOM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (&guid, instance) in &mut self.instances {
             if let Some(pose) = world.world_pose(guid) {
-                if let Err(error) = instance
-                    .runtime
-                    .advance(seconds, pose.transform_affine(IDENTITY))
+                if let Err(error) =
+                    instance
+                        .runtime
+                        .advance(seconds, pose.transform_affine(IDENTITY), &mut random)
                 {
                     eprintln!("Swarm frame for {guid:#018X}: {error:#}");
                 }
