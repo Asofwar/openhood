@@ -1,5 +1,7 @@
 //! Version 7 Species Definitions collision dimensions used by the CAS service.
 
+use std::collections::BTreeMap;
+
 use oh_dbpf::Tgi;
 
 use crate::rcol::reader::Reader;
@@ -14,6 +16,7 @@ pub const RESOURCE_KEY: Tgi = Tgi {
 const AGE_MASK: u32 = 0x7F;
 const SPECIES_MASK: u32 = 0xCF00;
 const ADULT: u32 = 0x20;
+const HUMAN: u32 = 0x100;
 const LITTLE_DOG: u32 = 0x500;
 const ROW_FIELDS_SIZE: usize = 108;
 
@@ -36,43 +39,91 @@ pub fn little_dog_box_center(bytes: &[u8], flags: u32) -> Result<Option<[f32; 3]
     if flags & SPECIES_MASK != LITTLE_DOG {
         return Ok(None);
     }
-    let key = flags & (SPECIES_MASK | AGE_MASK);
-    let key = if key & AGE_MASK == 0 {
-        key | ADULT
-    } else {
-        key
-    };
-    let priorities = [
+    let priorities = lookup_keys(flags);
+    let mut best = None;
+    read_rows(bytes, |row_key, fields| {
+        if let Some(rank) = priorities.iter().position(|&key| key == row_key) {
+            if best.map_or(true, |(best_rank, _)| rank <= best_rank) {
+                best = Some((rank, fields));
+            }
+        }
+    })?;
+    best.map(|(_, fields)| box_center(fields)).transpose()
+}
+
+fn lookup_keys(flags: u32) -> [u32; 5] {
+    let age = flags & AGE_MASK;
+    let species = flags & SPECIES_MASK;
+    let key = (if age == 0 { ADULT } else { age }) | (if species == 0 { HUMAN } else { species });
+    [
         key,
         key | AGE_MASK,
         key | SPECIES_MASK,
         key | AGE_MASK | SPECIES_MASK,
         0,
-    ];
+    ]
+}
+
+fn read_rows<'a>(bytes: &'a [u8], mut visit: impl FnMut(u32, &'a [u8])) -> Result<(), Error> {
     let mut reader = Reader::new(bytes, "Species Definitions");
     let version = reader.word()?;
     if version != 7 {
         return Err(Error::Version(version));
     }
     let row_count = reader.count()?;
-    let mut best = None;
     for _ in 0..row_count {
         let row_key = reader.word()?;
         let [rig_length] = reader.array()?;
         reader.skip(usize::from(rig_length))?;
         let [pose_length] = reader.array()?;
         reader.skip(usize::from(pose_length))?;
-        let fields = reader.take(ROW_FIELDS_SIZE)?;
-        if let Some(rank) = priorities.iter().position(|&key| key == row_key) {
-            if best.map_or(true, |(best_rank, _)| rank <= best_rank) {
-                best = Some((rank, fields));
-            }
-        }
+        visit(row_key, reader.take(ROW_FIELDS_SIZE)?);
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Trailing);
     }
-    best.map(|(_, fields)| box_center(fields)).transpose()
+    Ok(())
+}
+
+/// The CAS dimensions used to construct a routing dynamic avoidance rectangle.
+pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, Option<[f32; 4]>>);
+
+impl DynamicAvoidanceDefinitions {
+    /// Reads version 7 resources. Within each resource, the last row for a key wins.
+    pub fn read<'a>(resources: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
+        let mut definitions = BTreeMap::new();
+        for bytes in resources {
+            let mut rows = BTreeMap::new();
+            read_rows(bytes, |key, fields| {
+                let [forward, backward, width] = [40, 44, 48].map(|offset| {
+                    f32::from_le_bytes(fields[offset..offset + 4].try_into().unwrap())
+                });
+                rows.insert(key, [width, forward, width, -backward]);
+            })?;
+            for (key, rect) in rows {
+                definitions
+                    .entry(key)
+                    .and_modify(|previous: &mut Option<[f32; 4]>| {
+                        if previous
+                            .is_some_and(|value| value.map(f32::to_bits) != rect.map(f32::to_bits))
+                        {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(rect));
+            }
+        }
+        Ok(Self(definitions))
+    }
+
+    /// Returns the two consecutive Vector2 values in the native Rect layout.
+    /// Returns `None` when the selected row differs between resources and depends on mount order.
+    pub fn rect(&self, flags: u32) -> Option<[f32; 4]> {
+        lookup_keys(flags)
+            .iter()
+            .find_map(|key| self.0.get(key).copied())
+            .unwrap_or(Some([0.125, 0.30, 0.125, 1.20]))
+    }
 }
 
 fn box_center(fields: &[u8]) -> Result<[f32; 3], Error> {
@@ -140,6 +191,58 @@ mod tests {
             Some([0.0, 1.0, 0.0])
         );
         assert_eq!(little_dog_box_center(&bytes, 0x420).unwrap(), None);
+    }
+
+    #[test]
+    fn selects_and_packs_dynamic_avoidance_rect() {
+        fn resource(rows: &[(u32, [f32; 3])]) -> Vec<u8> {
+            let keys = rows
+                .iter()
+                .map(|&(key, _)| (key, [0.0; 5]))
+                .collect::<Vec<_>>();
+            let mut bytes = fixture(&keys);
+            let row_size = 4 + b"\x03rig\x04pose".len() + ROW_FIELDS_SIZE;
+            let fields = 8 + row_size - ROW_FIELDS_SIZE;
+            for (index, (_, dimensions)) in rows.iter().enumerate() {
+                let start = fields + index * row_size + 40;
+                for (number, value) in bytes[start..start + 12].chunks_exact_mut(4).zip(dimensions)
+                {
+                    number.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            bytes
+        }
+
+        let pets = resource(&[
+            (0, [1.0, -2.0, 3.0]),
+            (0x017f, [2.0, -3.0, 4.0]),
+            (0xcf20, [3.0, -4.0, 5.0]),
+            (0x0120, [4.0, -5.0, 6.0]),
+        ]);
+        let island = resource(&[(0x0e20, [7.0, -8.0, 9.0])]);
+        let definitions = DynamicAvoidanceDefinitions::read([pets.as_slice(), &island]).unwrap();
+        assert_eq!(definitions.rect(0x0001_0120), Some([6.0, 4.0, 6.0, 5.0]));
+        assert_eq!(definitions.rect(0), Some([6.0, 4.0, 6.0, 5.0]));
+        assert_eq!(definitions.rect(0x0110), Some([4.0, 2.0, 4.0, 3.0]));
+        assert_eq!(definitions.rect(0x0420), Some([5.0, 3.0, 5.0, 4.0]));
+        assert_eq!(definitions.rect(0x0410), Some([3.0, 1.0, 3.0, 2.0]));
+        assert_eq!(definitions.rect(0x0e00), Some([9.0, 7.0, 9.0, 8.0]));
+
+        let update = resource(&[
+            (0x0120, [4.0, -5.0, 6.0]),
+            (0x0120, [1.0, -2.0, 3.0]),
+            (0x017f, [2.0, -3.0, 4.0]),
+        ]);
+        let definitions = DynamicAvoidanceDefinitions::read([update.as_slice()]).unwrap();
+        assert_eq!(definitions.rect(0x0120), Some([3.0, 1.0, 3.0, 2.0]));
+        let definitions = DynamicAvoidanceDefinitions::read([pets.as_slice(), &update]).unwrap();
+        assert_eq!(definitions.rect(0x0120), None);
+        assert_eq!(definitions.rect(0x0110), Some([4.0, 2.0, 4.0, 3.0]));
+        assert!(DynamicAvoidanceDefinitions::read([&pets[..pets.len() - 1]]).is_err());
+        assert_eq!(
+            DynamicAvoidanceDefinitions::read([]).unwrap().rect(0),
+            Some([0.125, 0.30, 0.125, 1.20])
+        );
     }
 
     #[test]

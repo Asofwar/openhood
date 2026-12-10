@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
+use oh_formats::species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY as SPECIES_KEY};
 use oh_formats::{lot, types};
 use types::XML;
 
@@ -31,6 +32,7 @@ type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
 struct XmlResources {
     vfs: Vfs,
     name_guids: OnceLock<NameGuidLookup>,
+    dynamic_avoidance: OnceLock<Option<DynamicAvoidanceDefinitions>>,
     parser: XmlParser,
     product_flags: u32,
 }
@@ -77,6 +79,7 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
         .set(XmlResources {
             vfs,
             name_guids: OnceLock::new(),
+            dynamic_avoidance: OnceLock::new(),
             parser,
             product_flags,
         })
@@ -119,6 +122,60 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
                 .with_context(|| format!("read installed resource {key}"))
         })
         .transpose()
+}
+
+/// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
+pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
+    let Some(resources) = XML_RESOURCES.get() else {
+        return [0; 16];
+    };
+    let definitions = resources.dynamic_avoidance.get_or_init(|| {
+        let load = || -> Result<DynamicAvoidanceDefinitions> {
+            let tables = resources
+                .vfs
+                .iter_type(SPECIES_KEY.type_id)
+                .filter(|entry| entry.tgi().instance == SPECIES_KEY.instance)
+                .filter_map(|entry| match resources.vfs.read(&entry) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "Cannot read installed species definitions {}: {error:#}",
+                            entry.tgi()
+                        );
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok(DynamicAvoidanceDefinitions::read(
+                tables.iter().map(|bytes| bytes.as_ref()),
+            )?)
+        };
+        match load() {
+            Ok(definitions) => Some(definitions),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Cannot load dynamic avoidance dimensions: {error:#}"
+                );
+                None
+            }
+        }
+    });
+    let Some(rect) = definitions
+        .as_ref()
+        .and_then(|definitions| definitions.rect(flags))
+    else {
+        crate::saved_native_reader::record_unimplemented(
+            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+        );
+        return [0; 16];
+    };
+    let mut bytes = [0; 16];
+    for (slot, value) in bytes.chunks_exact_mut(4).zip(rect) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 /// Returns the products detected when the local installation was mounted.

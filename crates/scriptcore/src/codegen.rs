@@ -336,6 +336,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))",
+            ),
             ("ScriptCore.SACS", "SACS_StopAllAnimationImpl") => (
                 Scalar("i32"), &[AbiKind::Aggregate(8)],
                 "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
@@ -880,6 +884,24 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn binds_dynamic_avoidance_rect_as_a_16_byte_value() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+            "aggregate:16",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([{ "name": "flags", "kind": "u32" }]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
     }
 
