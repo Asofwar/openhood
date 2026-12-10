@@ -69,6 +69,7 @@ namespace OpenHood.Compat
             internal WorldReadyBarrier Readiness;
             internal uint Reader;
             internal bool Prepared;
+            internal object Household;
             internal Dictionary<ulong, object> Promoted;
             internal Exception LookupFailure;
             internal bool InitializingSavedObjects;
@@ -399,7 +400,10 @@ namespace OpenHood.Compat
             try
             {
                 if (LoadGame(handle))
+                {
+                    RegisterLiveSavedProfile();
                     return new byte[0];
+                }
                 if (savedObjectReadFailure != null)
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 if (HasPreparedSave())
@@ -415,6 +419,21 @@ namespace OpenHood.Compat
                 if (!ReleaseLoadSaveFileInfo(handle))
                     throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
             }
+        }
+
+        private static void RegisterLiveSavedProfile()
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE")))
+                return;
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                throw new InvalidOperationException("The selected save has no active restored household.");
+            var gameplay = scope.Household.GetType().Assembly;
+            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            var lotId = (ulong)ReadField(scope.Household, "mLotId");
+            SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
+                lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                    && !Volatile.Read(ref scope.Prepared) && isLive());
         }
 
         private static void VerifySavedWorldNotifications(Type world)
@@ -743,7 +762,7 @@ namespace OpenHood.Compat
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
-            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness };
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;

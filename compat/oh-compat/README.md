@@ -24,6 +24,7 @@ $sources = @(
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
+    'SavedProfileFrameDriver.cs',
     'RouteLockBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'WorldReadyBarrier.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
