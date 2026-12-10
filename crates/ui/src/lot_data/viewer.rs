@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ use oh_render::{
 };
 use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
+use oh_world::lot_detail::Status as LotDetailStatus;
 
 use super::{
     demo, installed,
@@ -34,7 +35,9 @@ use super::{
     },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain,
-    structures::{prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
+    structures::{
+        prepare_structures_with_details, BuildingView, RoofVisibility, StructureKind, Structures,
+    },
 };
 use crate::viewer_data::{
     decode_image, load_default_diffuse_probe, load_default_specular_probe,
@@ -383,6 +386,7 @@ pub struct OpenLot {
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
+    wall_geometry: LotDetailStatus,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -604,7 +608,8 @@ fn prepare_open_lot(
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
-    let mut wall_elevations = BTreeMap::new();
+    let mut wall_heights = BTreeMap::new();
+    let mut wall_geometry = LotDetailStatus::Unknown;
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -626,7 +631,8 @@ fn prepare_open_lot(
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
-        wall_elevations = parts.wall_elevations;
+        wall_heights = parts.wall_heights;
+        wall_geometry = parts.wall_geometry;
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -645,8 +651,14 @@ fn prepare_open_lot(
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
             wall_cutaways = rooms.wall_cutaways;
+        } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
         }
-        structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
+        let opening_issues = installed::openings::apply(&mut lot, &vfs);
+        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+        structure_issues.extend(opening_issues);
         if let Some(roof) = parts.roof {
             let (issues, gable) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
@@ -656,15 +668,24 @@ fn prepare_open_lot(
                     roof_walls = gables.walls;
                     roof_atlas = gables.atlas;
                     if gables.skipped > 0 {
+                        if wall_geometry == LotDetailStatus::Complete {
+                            wall_geometry = LotDetailStatus::Unknown;
+                        }
                         structure_issues.push(format!(
                             "Skipped {} upper wall edges without matching distance geometry",
                             gables.skipped
                         ));
                     }
                 }
-                Err(error) => structure_issues.push(format!("World lot gable walls: {error:#}")),
+                Err(error) => {
+                    wall_geometry = LotDetailStatus::Failed;
+                    structure_issues.push(format!("World lot gable walls: {error:#}"));
+                }
             }
         } else if !parts.upper_edges.is_empty() {
+            if wall_geometry == LotDetailStatus::Complete {
+                wall_geometry = LotDetailStatus::Unknown;
+            }
             structure_issues.push("Skipped upper wall edges without a roof definition".into());
         }
         scene.replace(lot.clone())?;
@@ -1129,7 +1150,7 @@ fn prepare_open_lot(
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
-        &wall_elevations,
+        &wall_heights,
         atlas_gable,
     )?
     .map(|structures| -> Result<_> {
@@ -1143,6 +1164,21 @@ fn prepare_open_lot(
         Ok((structures, mesh))
     })
     .transpose()?;
+    if wall_geometry == LotDetailStatus::Complete {
+        let installed_walls: BTreeSet<_> = structures
+            .iter()
+            .flat_map(|(geometry, _)| geometry.parts())
+            .filter(|part| part.kind == StructureKind::Wall)
+            .map(|part| (part.level, part.id))
+            .collect();
+        if lot
+            .walls
+            .iter()
+            .any(|wall| !installed_walls.contains(&(wall.level, wall.id)))
+        {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+    }
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.bind_native_ids(&object_appearance.native_ids);
@@ -1242,6 +1278,7 @@ fn prepare_open_lot(
         world_terrain_selection,
         world_terrain_shadow,
         structures,
+        wall_geometry,
         objects,
         assets,
         object_gpu,
@@ -1720,6 +1757,16 @@ impl OpenLot {
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_clock_poses(poses);
         }
+    }
+
+    /// Reports whether the selected lot's room lighting has been built.
+    pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
+        LotDetailStatus::Unknown
+    }
+
+    /// Reports whether the installed lot's wall chunks were prepared and uploaded.
+    pub fn wall_geometry_readiness(&self) -> LotDetailStatus {
+        self.wall_geometry
     }
 
     /// Submits instances separately for comparison with the viewer's batched draws.

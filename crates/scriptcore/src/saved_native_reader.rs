@@ -5,7 +5,6 @@ use crate::{
     saved_world_objects::resource_substitutions::VisualBinding,
     saved_world_routing::SavedWorldRouting,
 };
-#[cfg(any(native_stubs, test))]
 use std::collections::BTreeSet;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,6 +15,7 @@ use std::{
 use std::{ffi::c_void, sync::OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use oh_world::lot_detail::Status as LotDetailStatus;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeTransform;
 use oh_world::native_objects::{
@@ -140,7 +140,6 @@ struct Reader {
     dynamic: HashMap<u64, DynamicObject>,
     #[cfg(native_stubs)]
     inventory_managers: HashMap<u64, u64>,
-    #[cfg(any(native_stubs, test))]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
@@ -166,6 +165,37 @@ pub(super) struct SavedPlacedLocation {
     pub(super) lot: u64,
     pub(super) level: i32,
     pub(super) room: Option<i16>,
+}
+
+/// Reports completion of the detailed renderer's lot-local object refresh.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_lot_spatial_readiness(lot: u64) -> i32 {
+    let status = match READERS.lock() {
+        Ok(readers) => match &readers.active {
+            Some(reader) => lot_spatial_readiness(reader, lot),
+            None => LotDetailStatus::Pending,
+        },
+        Err(_) => LotDetailStatus::Failed,
+    };
+    status as i32
+}
+
+fn lot_spatial_readiness(reader: &Reader, lot: u64) -> LotDetailStatus {
+    if !reader.lot_ids.contains(&lot) {
+        return LotDetailStatus::Unknown;
+    }
+    // The stock callback walks this lot's cells and updates routing footprints
+    // and visibility on the selected native objects before signalling the renderer.
+    if reader.world.iter().any(|object| object.group == lot)
+        || reader
+            .locations
+            .values()
+            .any(|location| location.lot == lot)
+    {
+        return LotDetailStatus::Unknown;
+    }
+    LotDetailStatus::Complete
 }
 
 /// Serialized state reconstructed into the service that owns each native type.
@@ -296,7 +326,6 @@ impl SavedNativeReader {
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
             inventory_managers: HashMap::new(),
-            #[cfg(any(native_stubs, test))]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
@@ -2600,17 +2629,36 @@ mod tests {
                 Some(SavedPayload::Unsupported(0x3344)),
             ],
             57,
-            vec![SavedLotBinding {
-                id: 99,
-                editable: 1,
-                reserved: 0,
-            }],
+            vec![
+                SavedLotBinding {
+                    id: 99,
+                    editable: 1,
+                    reserved: 0,
+                },
+                SavedLotBinding {
+                    id: 98,
+                    editable: 1,
+                    reserved: 0,
+                },
+            ],
             HashMap::new(),
             #[cfg(native_stubs)]
             None,
         )?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
+        assert_eq!(
+            oh_saved_lot_spatial_readiness(99),
+            LotDetailStatus::Unknown as i32
+        );
+        assert_eq!(
+            oh_saved_lot_spatial_readiness(98),
+            LotDetailStatus::Complete as i32
+        );
+        assert_eq!(
+            oh_saved_lot_spatial_readiness(97),
+            LotDetailStatus::Unknown as i32
+        );
         assert_eq!(global_object_manager_id(), 57);
         change_stair_state(0, guid, 1);
         change_stair_state(u64::MAX, guid, 0);
@@ -2661,7 +2709,7 @@ mod tests {
         assert_eq!(reader.bindings(), [binding]);
         assert_eq!(
             reader.lots().iter().map(|lot| lot.id).collect::<Vec<_>>(),
-            [99]
+            [99, 98]
         );
         assert_eq!(reader.object_count(), 2);
         assert_eq!(handle >> 24, 0x41);

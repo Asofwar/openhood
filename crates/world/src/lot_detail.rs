@@ -13,12 +13,36 @@ pub enum Status {
     Failed = 4,
 }
 
+/// The completion points required by the detailed lot renderer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Components {
+    pub spatial_updates: Status,
+    pub wall_geometry: Status,
+    pub room_lighting: Status,
+}
+
+impl Components {
+    pub fn status(self) -> Status {
+        let components = [self.spatial_updates, self.wall_geometry, self.room_lighting];
+        if components.contains(&Status::Failed) {
+            Status::Failed
+        } else if components.contains(&Status::Pending) {
+            Status::Pending
+        } else if components.iter().all(|status| *status == Status::Complete) {
+            Status::Complete
+        } else {
+            Status::Unknown
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Idle,
     Pending,
     Drawing,
     Loaded,
+    Unsupported,
     Failed,
 }
 
@@ -98,6 +122,7 @@ impl Registry {
             return match state.phase {
                 Phase::Pending | Phase::Drawing => Status::Pending,
                 Phase::Failed => Status::Failed,
+                Phase::Unsupported => Status::Unknown,
                 Phase::Idle | Phase::Loaded => Status::Complete,
             };
         }
@@ -110,6 +135,9 @@ impl Registry {
             .any(|state| matches!(state.phase, Phase::Pending | Phase::Drawing))
         {
             return Status::Pending;
+        }
+        if self.lots.values().any(|state| state.phase == Phase::Unsupported) {
+            return Status::Unknown;
         }
         Status::Complete
     }
@@ -156,7 +184,8 @@ impl Registry {
         state.phase = match status {
             Status::Complete => Phase::Loaded,
             Status::Failed => Phase::Failed,
-            _ => Phase::Pending,
+            Status::Pending => Phase::Pending,
+            Status::Unknown | Status::Absent => Phase::Unsupported,
         };
     }
 
@@ -212,5 +241,36 @@ mod tests {
         assert_eq!(world.status(2, 0), Status::Pending);
         world.finish_frame(new, Status::Complete);
         assert_eq!(world.status(2, 0), Status::Complete);
+    }
+
+    #[test]
+    fn component_readiness_preserves_failure_pending_and_unknown() {
+        let mut components = Components {
+            spatial_updates: Status::Complete,
+            wall_geometry: Status::Complete,
+            room_lighting: Status::Complete,
+        };
+        assert_eq!(components.status(), Status::Complete);
+        components.room_lighting = Status::Unknown;
+        assert_eq!(components.status(), Status::Unknown);
+        components.wall_geometry = Status::Pending;
+        assert_eq!(components.status(), Status::Pending);
+        components.spatial_updates = Status::Failed;
+        assert_eq!(components.status(), Status::Failed);
+    }
+
+    #[test]
+    fn an_uncovered_lot_does_not_become_loaded_or_keep_rendering() {
+        let mut world = Registry::new([1, 2], 1);
+        assert!(world.set_priority(2, 2));
+        let active = world.next_frame(0).unwrap();
+        world.finish_frame(active, Status::Complete);
+        let other = world.next_frame(0).unwrap();
+        world.finish_frame(other, Status::Unknown);
+        assert_eq!(world.status(2, 0), Status::Unknown);
+        assert_eq!(world.status(0, 0), Status::Unknown);
+        assert_eq!(world.next_frame(0), None);
+        assert!(world.set_priority(2, 0));
+        assert_eq!(world.status(0, 0), Status::Complete);
     }
 }
