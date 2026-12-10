@@ -185,7 +185,7 @@ fn lot_spatial_readiness(reader: &Reader, lot: u64) -> LotDetailStatus {
     if !reader.lot_ids.contains(&lot) {
         return LotDetailStatus::Unknown;
     }
-    // The stock callback walks this lot's cells and updates routing footprints
+    // The stock callback walks this lot's cells and updates wall cutouts
     // and visibility on the selected native objects before signalling the renderer.
     if reader.world.iter().any(|object| object.group == lot)
         || reader
