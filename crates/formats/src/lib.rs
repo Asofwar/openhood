@@ -4,6 +4,8 @@
 
 /// Resources selected by named object sound events.
 pub mod audio_tuning;
+/// Inline mono EA XAS audio stored in SNR resources.
+pub mod audio_xas;
 /// Character part catalog metadata and resource references.
 pub mod casp;
 /// Read-only texture recipe and skin tone reference tables.

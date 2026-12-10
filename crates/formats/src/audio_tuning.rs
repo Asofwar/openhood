@@ -10,6 +10,7 @@ const MAX_DISTANCE: u32 = 0x0359_3710;
 const MIN_DISTANCE: u32 = 0x0F61_6B72;
 const GAIN: u32 = 0x25DF_0108;
 const PARENT: u32 = 0x5F63_17D5;
+const SAMPLES: u32 = 0x701E_D91E;
 const UNSIGNED: u16 = 0x000A;
 const FLOAT: u16 = 0x000D;
 const UTF16: u16 = 0x0013;
@@ -38,6 +39,8 @@ pub struct Tuning {
     pub max_distance: Option<f32>,
     /// The property resource used as a parent by the native resolver.
     pub parent: Option<Tgi>,
+    /// Sample references as authored, including default type and group sentinels.
+    pub samples: Option<Vec<Tgi>>,
 }
 
 /// A tuning layout outside the validated subset or an invalid value.
@@ -71,6 +74,23 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 GAIN => &mut tuning.gain,
                 MIN_DISTANCE => &mut tuning.min_distance,
                 MAX_DISTANCE => &mut tuning.max_distance,
+                SAMPLES => {
+                    if (kind, flags) != (REFERENCE, 0x009C) {
+                        return Err(layout());
+                    }
+                    let mut samples = Vec::with_capacity(length);
+                    for _ in 0..length {
+                        samples.push(Tgi {
+                            instance: u64::from_le_bytes(value.array()?),
+                            type_id: u32::from_le_bytes(value.array()?),
+                            group: u32::from_le_bytes(value.array()?),
+                        });
+                    }
+                    if tuning.samples.replace(samples).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
                 PARENT => {
                     if (kind, flags, length) != (REFERENCE, 0x001C, 1) {
                         return Err(layout());
@@ -157,8 +177,8 @@ fn properties<'a>(
         let layout = || Error::Layout { key, kind, flags };
         let item_size = match (kind, flags) {
             (1, 0) => 1,
-            (UNSIGNED | FLOAT, 0 | 0x009C) => 4,
-            (UTF16, 0x009C) | (REFERENCE, 0x001C) => 16,
+            (0x0009, 0) | (UNSIGNED | FLOAT, 0 | 0x009C) => 4,
+            (UTF16, 0x009C) | (REFERENCE, 0x001C | 0x009C) => 16,
             _ => return Err(layout()),
         };
         let length = if flags == 0 {
