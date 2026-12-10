@@ -47,15 +47,33 @@ extern "system" {
 }
 
 pub(super) fn read_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
+    find_slot_resource(key, decode)?
+        .with_context(|| format!("missing installed slot resource {key}"))
+}
+
+/// Decodes a slot table from the active save or the installed resources.
+///
+/// Returns `None` when neither source holds the key.
+fn find_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
     ensure!(key.type_id == lot::RSLT_TYPE, "invalid slot key {key}");
     if let Some(table) = save_resource_scope::with_resource(&key, &decode)? {
-        return Ok(table);
+        return Ok(Some(table));
     }
     let vfs = resources::player_vfs()?;
-    let entry = vfs
-        .get(&key)
-        .with_context(|| format!("missing installed slot resource {key}"))?;
-    decode(&vfs.read(&entry)?)
+    vfs.get(&key)
+        .map(|entry| decode(&vfs.read(&entry)?))
+        .transpose()
+}
+
+/// Builds the name array for a slot component whose table may be absent.
+///
+/// A saved component can name an RSLT key that no package provides. Such a
+/// component has no static rows, so the result is the same `null` as an empty table.
+fn slot_name_words(category: &SlotCategory, resource: Option<&[u8]>) -> Result<*mut c_void> {
+    match resource {
+        Some(bytes) => allocate_words(&category.parse_names(bytes)?),
+        None => Ok(ptr::null_mut()),
+    }
 }
 
 /// Returns a count-prefixed uint32 array owned by the custom Mono result marshaler.
@@ -63,11 +81,17 @@ pub(super) fn slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
     let Some(key) = saved_native_reader::object_slot_resource(guid) else {
         return ptr::null_mut();
     };
-    let result = read_slot_resource(key, |bytes| category.parse_names(bytes))
-        .and_then(|names| allocate_words(&names));
+    // An absent table is not a failure: the component simply has no static slots.
+    let result = find_slot_resource(key, |bytes| slot_name_words(&category, Some(bytes)))
+        .and_then(|buffer| buffer.map_or_else(|| slot_name_words(&category, None), Ok));
     match result {
         Ok(buffer) => buffer,
-        Err(_) => {
+        Err(error) => {
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\t{} for {guid:016X} from {key} failed: {error:#}",
+                category.entry_point()
+            );
             saved_native_reader::record_unimplemented(category.entry_point());
             ptr::null_mut()
         }
@@ -271,4 +295,69 @@ pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
         ptr::copy_nonoverlapping(names.as_ptr(), result.add(1), names.len());
     }
     Ok(result.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" {
+        fn CoTaskMemFree(block: *mut c_void);
+    }
+
+    /// Builds a one-chunk RCOL holding an RSLT v4 block with one containment row.
+    fn containment_table(name: u32) -> Vec<u8> {
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 1, 0, 0, 0, name, 0, 0] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        for value in [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ] {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        let mut bytes = Vec::new();
+        for word in [
+            3,
+            1,
+            0,
+            0,
+            1,
+            1,
+            0,
+            lot::RSLT_TYPE,
+            0,
+            44,
+            chunk.len() as u32,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&chunk);
+        bytes
+    }
+
+    #[test]
+    fn absent_slot_table_yields_no_names() {
+        let buffer = slot_name_words(&SlotCategory::Containment, None).unwrap();
+        assert!(buffer.is_null());
+    }
+
+    #[test]
+    fn present_slot_table_yields_counted_names() {
+        let bytes = containment_table(0x0123_4567);
+        let buffer = slot_name_words(&SlotCategory::Containment, Some(&bytes)).unwrap();
+        assert!(!buffer.is_null());
+        let words = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 2) }.to_vec();
+        unsafe { CoTaskMemFree(buffer) };
+        assert_eq!(words, [1, 0x0123_4567]);
+        assert!(slot_name_words(&SlotCategory::Routing, Some(&bytes))
+            .unwrap()
+            .is_null());
+    }
+
+    #[test]
+    fn malformed_slot_table_is_still_an_error() {
+        assert!(slot_name_words(&SlotCategory::Containment, Some(b"RCOL")).is_err());
+    }
 }
