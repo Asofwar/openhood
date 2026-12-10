@@ -76,6 +76,10 @@ pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
 /// The original profile option is the numeric GraphicsRules setting (1-3).
 /// Absent or ambiguous input needs the hardware-based graphics rules selection.
 pub(super) fn mixer_quality() -> Option<i32> {
+    player_quality(b"audioquality")
+}
+
+pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
     let profile = std::env::var_os("OPENHOOD_USER_DIR")?;
     let data = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
@@ -93,7 +97,7 @@ pub(super) fn mixer_quality() -> Option<i32> {
         if !in_options
             || !line[..split]
                 .trim_ascii()
-                .eq_ignore_ascii_case(b"audioquality")
+                .eq_ignore_ascii_case(name)
         {
             continue;
         }

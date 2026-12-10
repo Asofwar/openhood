@@ -5,10 +5,8 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
-use oh_world::{
-    native_objects::NativeObjects,
-    particles::{ParticleEffectRuntime, ParticleRandom},
-};
+use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
+mod graph;
 
 use oh_world::native_objects::{
     appearance::Appearance,
@@ -131,8 +129,20 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                 return 0;
             };
             let name = &effect.name;
-            let result = reader.particle_scene.apply(guid, name, command);
+            let pose = reader
+                .world
+                .world_pose(guid)
+                .map(|p| p.transform_affine(graph::IDENTITY));
+            let result = reader
+                .particle_scene
+                .apply(guid, name, command, &mut reader.sounds, pose);
             if let Err(error) = result {
+                if matches!(command, EffectCommand::Start { .. }) {
+                    reader
+                        .particle_scene
+                        .failed_starts
+                        .insert(guid, format!("{error:#}"));
+                }
                 if super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire)
                     == reader.handle
                 {
@@ -147,17 +157,64 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
 
 struct Instance {
     source: Arc<LoadedParticleEffect>,
-    runtime: ParticleEffectRuntime,
+    runtime: graph::Graph,
+    frame_error: Option<String>,
+}
+
+impl Instance {
+    fn drawables(&self) -> impl Iterator<Item = oh_world::particles::ParticleDrawable<'_>> {
+        self.runtime.drawables()
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Scene {
+    view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
+    failed_starts: HashMap<u64, String>,
     sources: HashMap<String, Result<Arc<LoadedParticleEffect>, String>>,
 }
 
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_set_swarm_view_v1(
+    x: f32,
+    y: f32,
+    z: f32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    i32::from(reader.particle_scene.set_view([x, y, z], [fx, fy, fz]))
+}
+
 impl Scene {
-    fn apply(&mut self, guid: u64, name: &str, command: EffectCommand) -> Result<()> {
+    pub(super) fn set_view(&mut self, eye: [f32; 3], forward: [f32; 3]) -> bool {
+        let length = forward.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !eye.iter().all(|n| n.is_finite()) || !length.is_finite() || length == 0. {
+            return false;
+        }
+        self.view = Some(graph::View {
+            eye,
+            forward: forward.map(|v| v / length),
+        });
+        true
+    }
+
+    fn apply(
+        &mut self,
+        guid: u64,
+        name: &str,
+        command: EffectCommand,
+        mixer: &mut oh_audio::ObjectSounds,
+        pose: Option<oh_world::particles::ParticlePose>,
+    ) -> Result<()> {
         if name.is_empty() {
             return Ok(());
         }
@@ -181,14 +238,22 @@ impl Scene {
                         .as_ref()
                         .map_err(|error| anyhow::anyhow!("{error}"))?
                         .clone();
-                    let runtime = ParticleEffectRuntime::new(source.effect.clone())?;
-                    slot.insert(Instance { source, runtime });
+                    let runtime = graph::Graph::new(&source.effect)?;
+                    slot.insert(Instance {
+                        source,
+                        runtime,
+                        frame_error: None,
+                    });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
-                    instance.runtime.start();
+                    instance.runtime.start(mixer, pose)?;
                 }
+                self.failed_starts.remove(&guid);
             }
             EffectCommand::Stop { transition } => {
+                if let Some(error) = self.failed_starts.get(&guid) {
+                    bail!("scene could not start this effect: {error}");
+                }
                 ensure!(
                     matches!(transition, 0 | 1),
                     "unhandled stop transition {transition}"
@@ -197,30 +262,48 @@ impl Scene {
                     .get_mut(&guid)
                     .context("unresolved particle instance")?
                     .runtime
-                    .stop(transition == 1);
+                    .stop(transition == 1, mixer);
             }
             _ => bail!("unhandled particle transition {command:?}"),
         }
         Ok(())
     }
 
-    pub(super) fn remove(&mut self, guid: u64) {
-        self.instances.remove(&guid);
+    pub(super) fn remove(&mut self, guid: u64, mixer: &mut oh_audio::ObjectSounds) {
+        if let Some(mut instance) = self.instances.remove(&guid) {
+            instance.runtime.stop(true, mixer);
+        }
+        self.failed_starts.remove(&guid);
     }
 
-    pub(super) fn advance(&mut self, seconds: f32, world: &NativeObjects) {
-        const IDENTITY: [[f32; 4]; 3] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    pub(super) fn advance(
+        &mut self,
+        seconds: f32,
+        world: &NativeObjects,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
+        let Some(eye) = self.view else { return };
         let mut random = PARTICLE_RANDOM
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (&guid, instance) in &mut self.instances {
             if let Some(pose) = world.world_pose(guid) {
-                if let Err(error) =
-                    instance
-                        .runtime
-                        .advance(seconds, pose.transform_affine(IDENTITY), &mut random)
-                {
-                    eprintln!("Swarm frame for {guid:#018X}: {error:#}");
+                let error = instance
+                    .runtime
+                    .advance(
+                        seconds,
+                        pose.transform_affine(graph::IDENTITY),
+                        eye,
+                        &mut random,
+                        mixer,
+                    )
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                if error != instance.frame_error {
+                    if let Some(message) = &error {
+                        eprintln!("Swarm frame for {guid:#018X}: {message}");
+                    }
+                    instance.frame_error = error;
                 }
             }
         }
@@ -234,8 +317,22 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
     visit: Option<crate::particle_frame::ParticleVisitorV1>,
     context: *mut std::ffi::c_void,
 ) -> isize {
-    use crate::particle_frame::ParticlePacketV1;
     let Some(visit) = visit else { return -1 };
+    visit_particle_frame(|packet| visit(context, &packet.base))
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v2(
+    visit: Option<crate::particle_frame::ParticleVisitorV2>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    visit_particle_frame(|packet| visit(context, packet))
+}
+
+fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)) -> isize {
+    use crate::particle_frame::{ParticlePacketV1, ParticlePacketV2};
     let mut snapshot = Vec::new();
     let mut incomplete = false;
     {
@@ -245,9 +342,16 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
         let Some(reader) = readers.active.as_ref() else {
             return -1;
         };
+        incomplete |= reader
+            .particle_scene
+            .failed_starts
+            .keys()
+            .any(|&guid| reader.world.effect(guid).is_some_and(Effect::started));
         for (&guid, instance) in &reader.particle_scene.instances {
             if reader.world.effect(guid).is_some_and(Effect::started)
-                && reader.world.world_pose(guid).is_none()
+                && (reader.world.world_pose(guid).is_none()
+                    || reader.particle_scene.view.is_none()
+                    || instance.frame_error.is_some())
             {
                 incomplete = true;
                 continue;
@@ -265,7 +369,7 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
                         .filter(|g| reader.lot_ids.contains(g))
                 })
                 .unwrap_or_default();
-            for particle in instance.runtime.drawables() {
+            for particle in instance.drawables() {
                 let draw = particle.draw;
                 let Some(texture) = instance.source.textures.get(&draw.primary) else {
                     return -1;
@@ -296,12 +400,21 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
                     pixels: texture.rgba8.as_ptr(),
                     pixel_bytes: texture.rgba8.len(),
                 };
-                snapshot.push((packet, Arc::clone(&instance.source)));
+                snapshot.push((
+                    ParticlePacketV2 {
+                        base: packet,
+                        velocity: particle.velocity,
+                        velocity_stretch: particle.velocity_stretch,
+                        align_mode: particle.align_mode,
+                        emitter_axes: particle.emitter_axes,
+                    },
+                    Arc::clone(&instance.source),
+                ));
             }
         }
     }
     for (packet, _keep_textures_alive) in &snapshot {
-        visit(context, packet);
+        visit(packet);
     }
     if incomplete {
         -2
@@ -327,6 +440,7 @@ mod tests {
             None,
         )?;
         let guid = create(Some("ep2JunkPileTwinkleSmall".to_owned()));
+        ensure!(openhood_set_swarm_view_v1(32., 4., -19., 0., 0., 1.) == 1);
         ensure!(guid != 0 && has_started(guid) == 0);
         set_frame(guid, [32., 4., -19.], [0., 0., 1.], [0., 1., 0.]);
         ensure!(
@@ -344,7 +458,9 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("poisoned reader"))?;
             let reader = readers.active.as_mut().context("active reader")?;
             for _ in 0..120 {
-                reader.particle_scene.advance(1. / 60., &reader.world);
+                reader
+                    .particle_scene
+                    .advance(1. / 60., &reader.world, &mut reader.sounds);
             }
         }
         #[allow(unsafe_code)]
@@ -361,7 +477,22 @@ mod tests {
         }
         let mut ok = true;
         let ctx = std::ptr::from_mut(&mut ok).cast();
-        ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) > 0 && ok);
+        let count = openhood_visit_particle_frame_v1(Some(visit), ctx);
+        ensure!(count > 0 && ok);
+        #[allow(unsafe_code)]
+        extern "C" fn visit_v2(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV2,
+        ) {
+            // Both visitors borrow the same texture while the snapshot is alive.
+            let packet = unsafe { &*packet };
+            visit(context, &packet.base);
+            let ok = unsafe { &mut *context.cast::<bool>() };
+            *ok &= packet.align_mode == 0
+                && packet.velocity == [0.; 3]
+                && packet.velocity_stretch == 0.;
+        }
+        ensure!(openhood_visit_particle_frame_v2(Some(visit_v2), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
         ensure!(super::super::destroy_dynamic(guid) == Some(false));
