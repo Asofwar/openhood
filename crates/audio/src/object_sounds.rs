@@ -210,10 +210,8 @@ impl ObjectSounds {
             return false;
         };
         self.completions.retain(|&pending| pending != handle);
-        if !self.sounds[index].finish() {
-            if self.sounds.remove(index).owner.is_some() {
-                self.free.push_back(handle);
-            }
+        if !self.sounds[index].finish() && self.sounds.remove(index).owner.is_some() {
+            self.free.push_back(handle);
         }
         true
     }
