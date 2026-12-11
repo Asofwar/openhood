@@ -40,6 +40,8 @@ pub(crate) struct Resident {
     pub(crate) playlist: bool,
     /// Curves of game inputs that scale the voice gain while it plays.
     pub(crate) primitives: Vec<oh_audio::GainPrimitive>,
+    /// Fade out before the sample ends, crossfading a playlist.
+    pub(crate) early_fade: Option<oh_audio::EarlyFade>,
 }
 
 struct Samples {
@@ -125,6 +127,9 @@ impl Resident {
         }
         if !self.primitives.is_empty() {
             sounds.set_primitives(owner, handle, self.primitives.clone());
+        }
+        if let Some(fade) = self.early_fade {
+            sounds.set_early_fade(owner, handle, fade);
         }
     }
 
@@ -536,6 +541,13 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         },
         playlist: tuning.out_of_range_fallback.unwrap_or(false),
         primitives: gain_primitives(tuning),
+        early_fade: match tuning.early_fade {
+            Some(true) => Some(oh_audio::EarlyFade {
+                attack: envelope_frames(tuning.attack)?,
+                release: envelope_frames(tuning.release)?,
+            }),
+            _ => None,
+        },
     }))
 }
 

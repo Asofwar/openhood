@@ -76,6 +76,25 @@ struct Sound {
     paused: bool,
     /// Curves of game inputs that scale the voice's gain.
     primitives: Vec<GainPrimitive>,
+    /// The voice fades out before its sample ends (flag `6257EB2A`).
+    early_fade: Option<EarlyFade>,
+}
+
+/// Envelope lengths, in output frames, of an event that fades out before
+/// its sample ends: the release starts `release` frames before the end and
+/// a playlist's next sample fades in over `attack` frames meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EarlyFade {
+    pub attack: u64,
+    pub release: u64,
+}
+
+/// The fading end of a playlist sample after the next one took its ID: it
+/// plays out at its last gains without notifications.
+struct Tail {
+    voice: Voice,
+    gains: crate::pan::Gains,
+    filters: [DistanceFilters; 6],
 }
 
 /// A game input mapped through a curve onto the gain of a voice (an event
@@ -145,6 +164,8 @@ pub struct ObjectSounds {
     restarts: VecDeque<u32>,
     /// Game inputs of the gain primitives; an input never set reads zero.
     inputs: HashMap<String, f32>,
+    /// Playlist samples fading out under the next one.
+    tails: Vec<Tail>,
 }
 
 fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
@@ -165,6 +186,7 @@ impl Default for ObjectSounds {
             starts: 0,
             restarts: VecDeque::new(),
             inputs: HashMap::new(),
+            tails: Vec::new(),
         }
     }
 }
@@ -208,6 +230,7 @@ impl ObjectSounds {
             playlist: false,
             paused: false,
             primitives: Vec::new(),
+            early_fade: None,
         });
         handle
     }
@@ -240,6 +263,7 @@ impl ObjectSounds {
             playlist: false,
             paused: false,
             primitives: Vec::new(),
+            early_fade: None,
         });
         handle
     }
@@ -269,6 +293,7 @@ impl ObjectSounds {
             playlist: false,
             paused: false,
             primitives: Vec::new(),
+            early_fade: None,
         });
         handle
     }
@@ -349,6 +374,7 @@ impl ObjectSounds {
             playlist: false,
             paused: false,
             primitives: Vec::new(),
+            early_fade: None,
         });
         Some(handle)
     }
@@ -544,6 +570,52 @@ impl ObjectSounds {
         true
     }
 
+    /// Declare that a reserved sound's event fades out before its sample
+    /// ends (see [`EarlyFade`]).
+    pub fn set_early_fade(&mut self, owner: Option<u64>, handle: u32, fade: EarlyFade) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.early_fade = Some(fade);
+        true
+    }
+
+    /// Start the early fades that are due. A playlist hands its ID to the
+    /// next sample at once and lets the old one fade out as a tail; any
+    /// other voice fades out and ends as its sample would.
+    fn fade_early(&mut self) {
+        for sound in &mut self.sounds {
+            let Some(fade) = sound.early_fade else {
+                continue;
+            };
+            let State::Playing(voice) = &mut sound.state else {
+                continue;
+            };
+            if sound.paused || voice.releasing() || voice.remaining_frames() > fade.release {
+                continue;
+            }
+            if !sound.playlist {
+                voice.release(fade.release);
+                continue;
+            }
+            let State::Playing(mut voice) = std::mem::replace(&mut sound.state, State::Restarting)
+            else {
+                continue;
+            };
+            voice.release(fade.release);
+            self.tails.push(Tail {
+                voice,
+                gains: sound.gains.current(),
+                filters: sound.filters.clone(),
+            });
+            self.restarts.push_back(sound.handle);
+        }
+    }
+
     /// Set a game input the gain primitives read, such as `zoomlevel`.
     /// Voices take it at their next gain update.
     pub fn set_input(&mut self, name: &str, value: f32) {
@@ -593,7 +665,14 @@ impl ObjectSounds {
         };
         sound.gain = gain;
         sound.age = 0;
-        sound.state = State::Playing(Voice::resident(clip, gain));
+        let mut voice = Voice::resident(clip, gain);
+        if let Some(fade) = sound.early_fade {
+            voice.attack(fade.attack);
+        }
+        sound.state = State::Playing(voice);
+        // A new voice takes its first gains at once, without the ramp.
+        sound.gains = RampedGains::default();
+        sound.filters = Default::default();
         true
     }
 
@@ -963,6 +1042,9 @@ impl ObjectSounds {
     /// Advance the same 48 kHz clock as render without opening an audio device.
     pub fn advance_frames(&mut self, frames: u64) {
         self.process_completions();
+        self.fade_early();
+        self.tails
+            .retain_mut(|tail| tail.voice.advance(frames).is_none());
         let mut complete = Vec::new();
         for sound in &mut self.sounds {
             match &mut sound.state {
@@ -1041,6 +1123,7 @@ impl ObjectSounds {
     /// channel is an input of the panner (or of the conversion).
     fn update_gains(&mut self) {
         self.process_completions();
+        self.fade_early();
         self.start_waiting();
         let groups = self.group_sources();
         let mut cut = Vec::new();
@@ -1090,7 +1173,13 @@ impl ObjectSounds {
                     // An inaudible voice is held when it may sound out of
                     // range and cut otherwise.
                     let audible = level * sound.gain >= INAUDIBLE;
+                    let was_paused = sound.paused;
                     sound.paused = !audible && spatial.out_of_range;
+                    // A held voice that sounds again wakes with its new
+                    // gains at once, as on its first block.
+                    if was_paused && !sound.paused {
+                        sound.gains = RampedGains::default();
+                    }
                     if !audible && !spatial.out_of_range && matches!(sound.state, State::Playing(_))
                     {
                         cut.push(sound.handle);
@@ -1133,6 +1222,15 @@ impl ObjectSounds {
     }
 
     fn mix_frame(&mut self, frame: &mut [f32]) {
+        self.tails.retain_mut(|tail| {
+            for (channel, row) in tail.gains.iter().enumerate().take(tail.voice.channels()) {
+                let sample = tail.filters[channel].process(tail.voice.current(channel));
+                for (out, gain) in frame.iter_mut().zip(row) {
+                    *out += sample * gain;
+                }
+            }
+            tail.voice.advance(1).is_none()
+        });
         let mut ended = Vec::new();
         let restarts = &mut self.restarts;
         self.sounds.retain_mut(|s| {
