@@ -140,6 +140,148 @@ impl Solver {
     }
 }
 
+/// Lighting settings `+0x190` (`0x11D0A60`): distance attenuation scale.
+pub const ATTENUATION: f32 = 1.0;
+/// Lighting settings `+0x198` (`0x11D0A68`): light value scale.
+pub const LIGHT_SCALE: f32 = 0.075;
+/// `0x11D1160`: upper bound of a light's scalar value.
+pub const LIGHT_LIMIT: f32 = 2.0;
+/// `0x11D11A0`: slope of a shaded lamp's shade edge.
+pub const SHADE_SLOPE: f32 = 5.0;
+
+type V3 = [f32; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: V3, k: f32) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+/// Dot product in the TS3W lane order `(z + y) + x`.
+fn dot(a: V3, b: V3) -> f32 {
+    (a[2] * b[2] + a[1] * b[1]) + a[0] * b[0]
+}
+
+/// One Newton step after `rsqrtps`. The seed here is the exact value; TS3W
+/// seeds with the processor's 12-bit estimate.
+fn rsqrt(x: f32, steps: u32) -> f32 {
+    let mut r = 1.0 / x.sqrt();
+    for _ in 0..steps {
+        r += 0.5 * r * (1.0 - x * r * r);
+    }
+    r
+}
+
+/// One Newton step after `rcpps`, seeded with the exact value.
+fn rcp(x: f32) -> f32 {
+    let a = 1.0 / x;
+    a * (2.0 - x * a)
+}
+
+/// Common light fields read by the evaluate methods.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    /// World position `+0x120`.
+    pub position: V3,
+    /// Intensity `+0x130`.
+    pub intensity: f32,
+    /// First lane of `+0x10`.
+    pub gain: f32,
+    /// Colour `+0xE0`.
+    pub color: V3,
+}
+
+impl Light {
+    /// Scalar of the point lights: `intensity × gain × cos × atten × scale`,
+    /// at most [`LIGHT_LIMIT`].
+    fn scalar(self, cos: f32, distance_squared: f32) -> f32 {
+        let atten = rcp(ATTENUATION * distance_squared);
+        let value = self.intensity * self.gain * cos * atten * LIGHT_SCALE;
+        if value > LIGHT_LIMIT {
+            LIGHT_LIMIT
+        } else {
+            value
+        }
+    }
+
+    /// Normalised direction from the point to the light, the squared
+    /// distance and the wrapped cosine for normal `n` with wrap `wrap`.
+    fn toward(self, p: V3, n: V3, wrap: f32) -> (V3, f32, f32) {
+        let d = sub(self.position, p);
+        let d2 = dot(d, d);
+        let unit = scale(d, rsqrt(d2, 1));
+        let cos = (dot(n, unit) * (1.0 - wrap) + wrap).max(0.0);
+        (unit, d2, cos)
+    }
+
+    /// `BareBulb` evaluate `0x6BDE90`.
+    pub fn bare_bulb(self, p: V3, n: V3, wrap: f32) -> V3 {
+        let (_, d2, cos) = self.toward(p, n, wrap);
+        scale(self.color, self.scalar(cos, d2))
+    }
+
+    /// `Spot` evaluate `0x6BFFB0` with its cone term `0x6BDA10`.
+    pub fn spot(self, p: V3, n: V3, wrap: f32, cone: SpotCone) -> V3 {
+        let (unit, d2, cos) = self.toward(p, n, wrap);
+        let v = scale(unit, -1.0);
+        let t = ((dot(cone.axis, v) - cone.outer_cos) * cone.inverse_width).clamp(0.0, 1.0);
+        scale(self.color, self.scalar(cos, d2) * t)
+    }
+
+    /// `ShadedLamp` evaluate `0x6BE1C0` with its shade term `0x6BC940`.
+    pub fn shaded_lamp(self, p: V3, n: V3, wrap: f32, shade: LampShade) -> V3 {
+        let (unit, d2, cos) = self.toward(p, n, wrap);
+        let v = scale(unit, -1.0);
+        let down = scale(shade.up, -1.0);
+        let a = (dot(shade.up, v) - shade.up_cos) * SHADE_SLOPE;
+        let b = (dot(down, v) - shade.down_cos) * SHADE_SLOPE;
+        let tint = if a >= 1.0 || b >= 1.0 {
+            [1.0; 3]
+        } else if a <= 0.0 && b <= 0.0 {
+            shade.color
+        } else {
+            let m = if a > 0.0 { a } else { b };
+            [
+                shade.color[0] * (1.0 - m) + m,
+                shade.color[1] * (1.0 - m) + m,
+                shade.color[2] * (1.0 - m) + m,
+            ]
+        };
+        let value = self.scalar(cos, d2);
+        [
+            self.color[0] * tint[0] * value,
+            self.color[1] * tint[1] * value,
+            self.color[2] * tint[2] * value,
+        ]
+    }
+}
+
+/// `Spot` cone fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotCone {
+    /// World axis `+0x170`.
+    pub axis: V3,
+    /// `+0x158`: cosine of the cone angle plus 12 degrees.
+    pub outer_cos: f32,
+    /// `+0x154`: inverse of the soft edge width in cosine.
+    pub inverse_width: f32,
+}
+
+/// `ShadedLamp` shade fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LampShade {
+    /// World axis `+0x1A0`; `+0x190` is its negation.
+    pub up: V3,
+    /// `+0x174`, compared along [`LampShade::up`].
+    pub up_cos: f32,
+    /// `+0x170`, compared along the negated axis.
+    pub down_cos: f32,
+    /// Shade colour `+0x150`.
+    pub color: V3,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +353,60 @@ mod tests {
         assert!(pass_flag(2, 2, false));
         assert!(!pass_flag(2, 2, true));
         assert!(!pass_flag(0, 4, false));
+    }
+    #[test]
+    fn point_lights_follow_the_bare_bulb_formula() {
+        let light = Light {
+            position: [0.0, 2.0, 0.0],
+            intensity: 4.0,
+            gain: 1.0,
+            color: [1.0, 0.5, 0.25],
+        };
+        let up = [0.0, 1.0, 0.0];
+        let lit = light.bare_bulb([0.0; 3], up, 0.0);
+        let value = 4.0 * (1.0 / 4.0) * LIGHT_SCALE;
+        assert!((lit[0] - value).abs() < 1e-6);
+        assert!((lit[1] - value * 0.5).abs() < 1e-6);
+        assert_eq!(light.bare_bulb([0.0; 3], [0.0, -1.0, 0.0], 0.0), [0.0; 3]);
+        let half = light.bare_bulb([0.0; 3], [0.0, -1.0, 0.0], 0.5);
+        assert_eq!(half, [0.0; 3]);
+        let near = Light {
+            intensity: 1000.0,
+            ..light
+        };
+        assert_eq!(near.bare_bulb([0.0; 3], up, 0.0)[0], LIGHT_LIMIT);
+    }
+
+    #[test]
+    fn spot_cone_and_lamp_shade_tint_the_light() {
+        let light = Light {
+            position: [0.0, 2.0, 0.0],
+            intensity: 4.0,
+            gain: 1.0,
+            color: [1.0; 3],
+        };
+        let up = [0.0, 1.0, 0.0];
+        let cone = SpotCone {
+            axis: [0.0, -1.0, 0.0],
+            outer_cos: 0.5,
+            inverse_width: 4.0,
+        };
+        let bulb = light.bare_bulb([0.0; 3], up, 0.0);
+        assert_eq!(light.spot([0.0; 3], up, 0.0, cone), bulb);
+        let away = SpotCone {
+            axis: [0.0, 1.0, 0.0],
+            ..cone
+        };
+        assert_eq!(light.spot([0.0; 3], up, 0.0, away), [0.0; 3]);
+        let shade = LampShade {
+            up: [0.0, 1.0, 0.0],
+            up_cos: 0.9,
+            down_cos: 0.7,
+            color: [0.5; 3],
+        };
+        assert_eq!(light.shaded_lamp([0.0; 3], up, 0.0, shade), bulb);
+        let side = light.shaded_lamp([2.0, 2.0, 0.0], [-1.0, 0.0, 0.0], 0.0, shade);
+        let side_bulb = light.bare_bulb([2.0, 2.0, 0.0], [-1.0, 0.0, 0.0], 0.0);
+        assert!((side[0] - side_bulb[0] * 0.5).abs() < 1e-6);
     }
 }
