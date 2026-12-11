@@ -208,6 +208,8 @@ pub(crate) mod footprints;
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
 pub(crate) mod puddles;
+#[cfg(any(native_stubs, test))]
+mod shape_rays;
 #[cfg(native_stubs)]
 pub(crate) mod snow;
 #[cfg(native_stubs)]
