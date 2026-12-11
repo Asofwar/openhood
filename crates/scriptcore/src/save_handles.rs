@@ -515,13 +515,173 @@ pub(super) mod terrain {
     pub(crate) const LOT_POND: i32 = 0x80;
 }
 
+/// The ponds dug on a saved lot, in file order; `None` when the lot has no
+/// pond records.
+pub(super) fn lot_ponds(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+) -> Result<Option<Vec<lot::ponds::LotPond>>> {
+    match read_lot_resource(package, lot::ponds::pond_records_key(lot_id)) {
+        Ok(bytes) => Ok(Some(lot::ponds::parse_records(&bytes)?)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What the pond info of a lot pond reports, in world space.
+pub(super) struct LotPondInfo {
+    pub(super) position: [f32; 3],
+    pub(super) frame: [[f32; 3]; 4],
+    pub(super) best: [[f32; 3]; 4],
+    pub(super) level: f32,
+    pub(super) id: u32,
+    pub(super) object: u64,
+}
+
+/// The pond info of the first lot pond whose id matches `id` as a signed
+/// 16-bit value; `None` when the lot has no such pond.
+pub(super) fn lot_pond_info(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    id: u32,
+) -> Result<Option<LotPondInfo>> {
+    let Some(ponds) = lot_ponds(package, lot_id)? else {
+        return Ok(None);
+    };
+    let Some(pond) = ponds.iter().find(|pond| pond.id as i16 == id as i16) else {
+        return Ok(None);
+    };
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&ldes)?;
+    let (sin, cos) = desc.heading.sin_cos();
+    let origin = desc.origin;
+    // Corners from the far one round, the far edges pulled 0.9 m in and the
+    // near edges pushed 0.1 m out, turned into the world like the lot.
+    let corners = |[min_x, min_z, max_x, max_z]: [i32; 4]| {
+        let [min_x, min_z, max_x, max_z] = [min_x, min_z, max_x, max_z].map(|value| value as f32);
+        [
+            [max_x - 0.9, max_z - 0.9],
+            [max_x - 0.9, min_z - 0.1],
+            [min_x - 0.1, min_z - 0.1],
+            [min_x - 0.1, max_z - 0.9],
+        ]
+        .map(|[x, z]| {
+            [
+                x * cos + z * sin + origin[0],
+                pond.water_level,
+                z * cos - x * sin + origin[2],
+            ]
+        })
+    };
+    Ok(Some(LotPondInfo {
+        position: pond.position,
+        frame: corners(pond.frame),
+        best: corners(pond.inner),
+        level: pond.water_level,
+        id: (pond.id as i32).max(0) as u32,
+        object: pond.object,
+    }))
+}
+
+/// The id of the lot pond at the lattice vertex nearest a world point on
+/// level 0, or 0 where the vertex holds none, the point lies off the lot or
+/// the lot has no pond grid.
+pub(super) fn lot_pond_at(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    [x, z]: [f32; 2],
+) -> Result<u32> {
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&ldes)?;
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let inside = local
+        .iter()
+        .zip(desc.dimensions)
+        .all(|(&value, size)| (0. ..=size as f32).contains(&value));
+    if !inside {
+        return Ok(0);
+    }
+    let mut key = lot::ponds::pond_grid_key(lot_id);
+    let bytes = match read_lot_resource(package, key) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            key.group = lot::ponds::POND_GRID_FALLBACK_GROUP;
+            match read_lot_resource(package, key) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(0),
+            }
+        }
+    };
+    let grid = lot::ponds::BlockGrid::parse(&bytes)?;
+    let vertex = local.map(|value| (value + 0.5).floor() as u32);
+    // Grid values are signed; only positive ones name a pond.
+    Ok(grid
+        .value(vertex)
+        .map(|value| value as i16)
+        .filter(|&value| value > 0)
+        .map_or(0, |value| value as u32))
+}
+
+/// World height of a saved lot's level-0 floor under a world point, the
+/// ground the pond queries compare the water level with. The floor follows
+/// the two triangles of each tile, split along its higher diagonal.
+pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 2]) -> Result<f32> {
+    use lot::floors;
+
+    let read = |key| read_lot_resource(package, key);
+    let ldes = read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?;
+    let desc = lot::parse_description(&ldes)?;
+    let [lowest, highest] = desc.level_range;
+    ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let heights_bytes = read(floors::height_grid_key(lot_id))?;
+    let heights = floors::HeightGrid::parse(&heights_bytes)?;
+    let floor = heights
+        .height(local, u32::try_from(-lowest)?)
+        .context("missing floor height at position")? as f32;
+    Ok(floor + desc.origin[1])
+}
+
 /// Classifies a point that the routing places on an ordinary saved lot, as
 /// `World_GetTerrainTypeImpl` does (`0x789890`). On level 0 the lot floor
 /// decides first whether the point lies below the sea and the world ponds
 /// come next; the lot itself is then checked on its level 0 for pools, its
 /// own pond and floor tiles, whatever level was asked. `None` marks a case
 /// whose answer needs data OpenHood does not model: room types other than
-/// the exterior, world pond areas and laid floor patterns.
+/// the exterior, the class of world pond water and laid floor patterns.
 pub(super) fn terrain_type_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -593,10 +753,10 @@ pub(super) fn terrain_type_on_lot(
                 return Ok(near.then_some(terrain::SEA));
             }
         }
-        // `0xB5FC40` needs the pond's water area, built inside its tile bounds.
+        // A world pond whose water area holds the point above the floor.
         if ponds
             .iter()
-            .any(|pond| pond.water_level > height && pond.bounds_contain([x, z]))
+            .any(|pond| pond.water_level > height && pond.water_at([x, z]))
         {
             return Ok(None);
         }
@@ -739,6 +899,361 @@ pub(super) fn room_area_on_lot(
         Some(room) if room != 0 => grid.area(room, layer),
         _ => 0.,
     })
+}
+
+/// A saved lot as the rain puddles read it: floors, terrain, floor masks
+/// and patterns, outdoor rooms and the sea.
+pub(super) struct PuddleLot {
+    package: std::sync::Arc<oh_dbpf::Package>,
+    lot_id: u64,
+    frame: NativeGroupFrame,
+    dimensions: [u32; 2],
+    level_range: [i32; 2],
+    heights: Vec<u8>,
+    terrain: Vec<u8>,
+    mask: Vec<u8>,
+    patterns: Vec<u8>,
+    rooms: Vec<u8>,
+    exterior: Vec<u8>,
+    sea_level: Option<f32>,
+    cut_by_sea: bool,
+}
+
+/// Loads the puddle view of a saved lot. `None` for a diving lot, which
+/// never holds puddles.
+pub(super) fn puddle_lot(
+    package: std::sync::Arc<oh_dbpf::Package>,
+    lot_id: u64,
+    sea_level: Option<f32>,
+) -> Result<Option<PuddleLot>> {
+    use lot::{floors, rooms};
+
+    let read = |key| read_lot_resource(&package, key).map(|bytes| bytes.into_owned());
+    let description = read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?;
+    let desc = lot::parse_description(&description)?;
+    if (desc.class, desc.subtype) == (1, Some(0x50)) {
+        return Ok(None);
+    }
+    let heights = read(floors::height_grid_key(lot_id))?;
+    let mut lot = PuddleLot {
+        package: package.clone(),
+        lot_id,
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+        terrain: read(floors::terrain_grid_key(lot_id))?,
+        mask: read(floors::floor_mask_key(lot_id))?,
+        patterns: read(floors::floor_pattern_key(lot_id))?,
+        rooms: read(rooms::definition_key(lot_id, 0))?,
+        exterior: read(rooms::classification_key(lot_id)).unwrap_or_default(),
+        heights,
+        sea_level,
+        cut_by_sea: false,
+    };
+    lot.cut_by_sea = lot.edge_below_sea();
+    Ok(Some(lot))
+}
+
+impl PuddleLot {
+    fn layer(&self, level: i32) -> Option<u32> {
+        u32::try_from(level.checked_sub(self.level_range[0])?).ok()
+    }
+
+    fn heights(&self) -> Option<lot::floors::HeightGrid<'_>> {
+        lot::floors::HeightGrid::parse(&self.heights).ok()
+    }
+
+    /// Any vertex on the edge of the ground floor lies below the sea.
+    fn edge_below_sea(&self) -> bool {
+        let (Some(sea), Some(heights), Some(layer)) =
+            (self.sea_level, self.heights(), self.layer(0))
+        else {
+            return false;
+        };
+        let limit = f64::from(sea - self.frame.origin[1]);
+        let [width, depth] = self.dimensions;
+        let edge = (0..=width)
+            .flat_map(|x| [[x, 0], [x, depth]])
+            .chain((0..=depth).flat_map(|z| [[0, z], [width, z]]));
+        edge.into_iter().any(|[x, z]| {
+            heights
+                .height([x as f32, z as f32], layer)
+                .is_some_and(|height| height < limit)
+        })
+    }
+
+    /// A floor lies on the part: always on the ground, above it where the
+    /// mask bit is set and the sector has a pattern.
+    fn floor_at(&self, part: crate::rain_puddles::Part) -> bool {
+        if part.level == 0 {
+            return true;
+        }
+        let Some(layer) = self.layer(part.level) else {
+            return false;
+        };
+        let bit = part.sector.trailing_zeros() as usize;
+        let masked = lot::floors::FloorMask::parse(&self.mask)
+            .ok()
+            .and_then(|mask| mask.sectors(part.tile, layer))
+            .is_some_and(|sectors| sectors & part.sector != 0);
+        masked
+            && lot::floors::FloorPatterns::parse(&self.patterns)
+                .ok()
+                .and_then(|patterns| patterns.pattern(part.tile, layer, bit))
+                .is_some_and(|pattern| pattern != 0)
+    }
+
+    fn room_at(&self, part: crate::rain_puddles::Part) -> Option<i16> {
+        let layer = self.layer(part.level)?;
+        lot::rooms::parse(&self.rooms).ok()?.room_in_sector(
+            part.tile,
+            layer,
+            part.sector.trailing_zeros() as usize,
+        )
+    }
+
+    fn outdoor_room(&self, room: i16) -> bool {
+        room == 0
+            || lot::rooms::ExteriorRooms::parse(&self.exterior)
+                .is_ok_and(|exterior| exterior.contains(room))
+    }
+}
+
+impl PuddleLot {
+    /// Snow may lie on the part: not below ground, not a ground sector sunk
+    /// under the lot terrain, and not an outdoor floor sheltered by a roof
+    /// on its level or above or by a floor above. On the ground floor only
+    /// a floor at least a metre over the sea counts as sheltered; bare
+    /// ground under a roof stays open.
+    fn snow_open(&self, part: crate::rain_puddles::Part) -> bool {
+        use crate::rain_puddles::PuddleLot as _;
+
+        if part.level < 0 || (part.level == 0 && self.sunk(part)) {
+            return false;
+        }
+        if !self.floor_at(part)
+            || !self
+                .room_at(part)
+                .is_some_and(|room| self.outdoor_room(room))
+        {
+            return true;
+        }
+        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+        if part.level == 0 {
+            let limit = self
+                .sea_level
+                .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
+            if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
+                if floor < limit {
+                    return true;
+                }
+            }
+        }
+        let roofed = (part.level..=self.level_range[1]).any(|level| {
+            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
+                .is_ok_and(|covered| covered == Some(true))
+        });
+        let floored = (part.level + 1..=self.level_range[1])
+            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
+        !(roofed || floored)
+    }
+
+    /// Both vertices of the sector's outer edge have lot terrain above the
+    /// ground floor.
+    fn sunk(&self, part: crate::rain_puddles::Part) -> bool {
+        use crate::rain_puddles::PuddleLot as _;
+
+        let [x, z] = part.tile;
+        let edge = match part.sector {
+            1 => [[x, z], [x + 1, z]],
+            2 => [[x + 1, z], [x + 1, z + 1]],
+            4 => [[x, z + 1], [x + 1, z + 1]],
+            _ => [[x, z], [x, z + 1]],
+        };
+        let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
+        edge.into_iter().all(|[vx, vz]| {
+            let vertex = [vx as f32, vz as f32];
+            match (
+                terrain.as_ref().and_then(|t| t.height(vertex)),
+                self.floor(0, vertex),
+            ) {
+                (Some(ground), Some(floor)) => ground > floor,
+                _ => false,
+            }
+        })
+    }
+}
+
+/// Whether snow may lie at a world point on a saved lot, apart from a
+/// greenhouse: a lot without room data holds snow everywhere; a room other
+/// than room 0 or an exterior room holds none; otherwise the part of the
+/// tile under the point must be open. A diving lot holds none.
+pub(super) fn snow_on_lot(
+    package: std::sync::Arc<oh_dbpf::Package>,
+    lot_id: u64,
+    position: [f32; 3],
+    sea_level: Option<f32>,
+) -> Result<bool> {
+    if read_lot_resource(&package, lot::rooms::definition_key(lot_id, 0)).is_err() {
+        return Ok(true);
+    }
+    let (local, _, _, level) = saved_lot_point(&package, lot_id, position, true)?;
+    let (_, _, room) = lot_location_on_lot(&package, lot_id, position, 0)?;
+    let Some(lot) = puddle_lot(package, lot_id, sea_level)? else {
+        return Ok(false);
+    };
+    if room != 0 && !lot.outdoor_room(room) {
+        return Ok(false);
+    }
+    let [width, depth] = lot.dimensions;
+    let tile = [
+        (local[0].floor() as i64).clamp(0, i64::from(width) - 1) as i32,
+        (local[1].floor() as i64).clamp(0, i64::from(depth) - 1) as i32,
+    ];
+    let fraction = [local[0] - tile[0] as f32, local[1] - tile[1] as f32];
+    let part = crate::rain_puddles::Part {
+        level,
+        tile,
+        sector: crate::rain_puddles::sector(fraction),
+    };
+    Ok(lot.snow_open(part))
+}
+
+impl crate::scene_ray::FloorLot for PuddleLot {
+    fn dimensions(&self) -> [u32; 2] {
+        self.dimensions
+    }
+
+    fn levels(&self) -> [i32; 2] {
+        self.level_range
+    }
+
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
+        self.heights()?.height(point, self.layer(level)?)
+    }
+
+    fn has_floor(&self, level: i32, tile: [i32; 2], sector: u8) -> bool {
+        self.floor_at(crate::rain_puddles::Part {
+            level,
+            tile,
+            sector,
+        })
+    }
+
+    fn frame(&self) -> ([f32; 3], f32) {
+        (self.frame.origin, self.frame.heading)
+    }
+}
+
+impl crate::rain_puddles::PuddleLot for PuddleLot {
+    fn dimensions(&self) -> [u32; 2] {
+        self.dimensions
+    }
+
+    fn top_level(&self) -> i32 {
+        self.level_range[1]
+    }
+
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
+        self.heights()?.height(point, self.layer(level)?)
+    }
+
+    fn world(&self, [x, z]: [f32; 2], height: f64) -> [f32; 3] {
+        let (sin, cos) = self.frame.heading.sin_cos();
+        let origin = self.frame.origin;
+        [
+            origin[0] + cos * x + sin * z,
+            origin[1] + height as f32,
+            origin[2] - sin * x + cos * z,
+        ]
+    }
+
+    /// Open to the sky: not below ground, not a ground sector sunk under
+    /// the lot terrain, not under a roof on its level or above, and not an
+    /// outdoor floor with a floor above it. Roof floors whose coverage is
+    /// not modelled count as open.
+    fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
+        if part.level < 0 {
+            return false;
+        }
+        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+        let roofed = (part.level..=self.level_range[1]).any(|level| {
+            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
+                .is_ok_and(|covered| covered == Some(true))
+        });
+        if roofed {
+            return false;
+        }
+        let [x, z] = part.tile;
+        if part.level == 0 {
+            let edge = match part.sector {
+                1 => [[x, z], [x + 1, z]],
+                2 => [[x + 1, z], [x + 1, z + 1]],
+                4 => [[x, z + 1], [x + 1, z + 1]],
+                _ => [[x, z], [x, z + 1]],
+            };
+            let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
+            let sunk = edge.into_iter().all(|[vx, vz]| {
+                let vertex = [vx as f32, vz as f32];
+                match (
+                    terrain.as_ref().and_then(|t| t.height(vertex)),
+                    self.floor(0, vertex),
+                ) {
+                    (Some(ground), Some(floor)) => ground > floor,
+                    _ => false,
+                }
+            });
+            if sunk {
+                return false;
+            }
+        }
+        let covered = (part.level + 1..=self.level_range[1])
+            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
+        if !covered || !self.floor_at(part) {
+            return true;
+        }
+        if !self
+            .room_at(part)
+            .is_some_and(|room| self.outdoor_room(room))
+        {
+            return true;
+        }
+        if part.level == 0 {
+            let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+            let limit = self
+                .sea_level
+                .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
+            if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
+                if floor < limit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_floor(&self, part: crate::rain_puddles::Part) -> bool {
+        self.floor_at(part)
+    }
+
+    fn room(&self, part: crate::rain_puddles::Part) -> Option<i16> {
+        self.room_at(part)
+    }
+
+    fn cut_by_sea(&self) -> bool {
+        self.cut_by_sea
+    }
+
+    fn sea_level(&self) -> Option<f32> {
+        self.sea_level
+    }
 }
 
 /// Name, description and address keys from a saved lot's descriptor.
@@ -1723,16 +2238,33 @@ mod tests {
         // Other levels skip the sea and classify the lot's level 0.
         assert_eq!(classify(&dug, [1.0, 1.0], 1, &[]), Some(terrain::LOT));
         // A world pond whose tiles hold the point needs its water area.
-        let pond = WorldPond {
+        let pond = |frame: [i32; 4], water: bool| WorldPond {
             version: 5,
             water_level: 9.0,
-            tiles: [0, 0, 4, 4],
+            tiles: frame,
+            centre: [0.; 2],
+            geometry_version: 3,
+            surface: Vec::new(),
+            nodes: vec![oh_formats::world_pond::WaterNode {
+                rect: frame.map(|value| value as f32),
+                leaf: true,
+                water,
+                flags: 0,
+                depth: 0,
+                children: [-1; 4],
+            }],
+            roots: vec![vec![0]],
         };
-        assert_eq!(classify(&dry, [0.5, 0.5], 0, &[pond]), None);
-        let far = WorldPond {
-            tiles: [10, 10, 12, 12],
-            ..pond
-        };
+        assert_eq!(
+            classify(&dry, [0.5, 0.5], 0, &[pond([0, 0, 4, 4], true)]),
+            None
+        );
+        let dry_cell = pond([0, 0, 4, 4], false);
+        assert_eq!(
+            classify(&dry, [0.5, 0.5], 0, &[dry_cell]),
+            Some(terrain::LOT)
+        );
+        let far = pond([10, 10, 12, 12], true);
         assert_eq!(classify(&dry, [0.5, 0.5], 0, &[far]), Some(terrain::LOT));
         // A room at the cell may be a pool.
         assert_eq!(classify(&roomed, [0.5, 0.25], 1, &[]), None);
@@ -2510,4 +3042,65 @@ mod tests {
         lots.insert(43, lot);
         assert!(saved_lot_at_position(&lots, position, local).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world and OPENHOOD_GAME_DIR"]
+fn saved_lots_find_rain_puddles() -> Result<()> {
+    use crate::rain_puddles::{admissible_parts, puddles, Noise};
+
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+    );
+    let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+    let scratch = tempfile::tempdir()?;
+    let vfs = oh_vfs::Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+    let resource = vfs
+        .get(&Tgi {
+            type_id: crate::rain_puddles::NOISE_TYPE,
+            group: crate::rain_puddles::NOISE_GROUP,
+            instance: crate::rain_puddles::NOISE_INSTANCE,
+        })
+        .context("missing puddle noise map")?;
+    let bytes = vfs.read(&resource)?;
+    let texture = oh_formats::texture::parse(&bytes)?;
+    let (width, height) = texture
+        .mips()
+        .first()
+        .context("puddle noise map has no mips")?
+        .dimensions();
+    ensure!(width == height, "puddle noise map is not square");
+    let rgba = texture.to_rgba8(0)?;
+    let noise = Noise::new(width as usize, rgba.chunks_exact(4).map(|t| t[0]).collect())
+        .context("puddle noise map size")?;
+    let lots: Vec<u64> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .map(|entry| entry.tgi.instance)
+        .collect();
+    let (mut loaded, mut diving, mut parts_total, mut wet_total, mut dry_failures) =
+        (0, 0, 0, 0, 0);
+    for lot_id in &lots {
+        match puddle_lot(package.clone(), *lot_id, Some(10.)) {
+            Ok(Some(lot)) => {
+                loaded += 1;
+                let parts = admissible_parts(&lot, &noise);
+                parts_total += parts.len();
+                wet_total += puddles(&lot, &noise, &parts, 1.).len();
+                assert!(puddles(&lot, &noise, &parts, 0.05).is_empty());
+            }
+            Ok(None) => diving += 1,
+            Err(_) => dry_failures += 1,
+        }
+    }
+    println!(
+        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness",
+        lots.len()
+    );
+    ensure!(loaded > 0, "no saved lot loaded");
+    Ok(())
 }

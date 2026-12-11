@@ -11,6 +11,8 @@ use crate::{
 pub mod floors;
 pub mod managers;
 mod placements;
+/// Ponds dug on ordinary lots.
+pub mod ponds;
 pub mod rooms;
 mod slots;
 mod stairs;

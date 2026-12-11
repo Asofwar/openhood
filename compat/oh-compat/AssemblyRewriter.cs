@@ -107,13 +107,15 @@ namespace OpenHood.Compat
                 bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool lockKeysRedirected = RouteLockBridge.Redirect(module);
                 bool footprintRedirected = FootprintBridge.Redirect(module);
+                bool puddlesRedirected = PuddleBridge.Redirect(module);
+                bool pondsRedirected = PondBridge.Redirect(module);
                 bool frameWaitAdapted = RedirectFrameWait(module);
                 bool enumHashRedirected = EnumSimpleHash.Redirect(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected
+                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected
                     && !frameWaitAdapted && !enumHashRedirected && !continuationRedirected)
                     return image;
 

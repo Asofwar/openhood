@@ -77,9 +77,15 @@ mod object_audio;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod object_factory;
+#[cfg(any(native_stubs, test))]
+mod pond_water;
+#[cfg(any(native_stubs, test))]
+mod rain_puddles;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod resources;
+#[cfg(any(native_stubs, test))]
+mod road_network;
 #[cfg(any(native_stubs, test))]
 mod roof_volumes;
 #[cfg(any(native_stubs, test))]
@@ -123,6 +129,8 @@ mod saved_sacs;
 mod saved_world_objects;
 #[cfg(native_stubs)]
 mod saved_world_routing;
+#[cfg(any(native_stubs, test))]
+mod scene_ray;
 #[cfg(any(native_stubs, test))]
 mod sky_time;
 #[cfg(native_stubs)]

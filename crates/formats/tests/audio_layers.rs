@@ -1,5 +1,6 @@
 use oh_formats::audio_layers::{
-    layer_list, layer_list_names, layer_world_name, name_hash, parse_layer, LayerKind, IS_ENABLED,
+    layer_list, layer_list_names, layer_world_name, name_hash, parse_area_probe, parse_layer,
+    LayerKind, IS_ENABLED,
 };
 use proptest::prelude::*;
 
@@ -218,6 +219,7 @@ proptest! {
     #[test]
     fn arbitrary_bytes_do_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
         let _ = parse_layer(&bytes);
+        let _ = parse_area_probe(&bytes);
         let _ = layer_list(&bytes, &layer_list_names(Some("x"), &["_a"]));
     }
 }

@@ -30,7 +30,7 @@ $sources = @(
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs',
-    'RouteLockBridge.cs', 'FootprintBridge.cs',
+    'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
     'SavedTaskStack.cs', 'SavedTaskLayout.cs'

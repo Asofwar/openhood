@@ -40,6 +40,10 @@ pub(crate) struct World {
     /// Emitter type by catalog key; zero for objects that register none.
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
+    /// Floors of the saved lots for the scene ray, loaded on first use.
+    floor_lots: Option<Vec<crate::save_handles::PuddleLot>>,
+    /// The camera of the last scene ray and where it met the ground.
+    scene: Option<(View, Option<[f32; 3]>)>,
 }
 
 /// Build the layers of the active world. `world` is the stem of the world
@@ -60,6 +64,10 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
     let curves = vfs
         .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
         .unwrap_or_default();
+    let water = vfs
+        .and_then(|vfs| crate::object_audio::area_probe(vfs, "water", ambient_probes::WATER_AREA));
+    let pond =
+        vfs.and_then(|vfs| crate::object_audio::area_probe(vfs, "pond", ambient_probes::POND_AREA));
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let sky =
         crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
@@ -70,13 +78,15 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
             reader.ambient_sources.clear();
             reader.ambience = Some(World {
                 ambience: Ambience::new(layers, 1),
-                probes: Probes::default(),
+                probes: Probes::new(water, pond),
                 curves,
                 package,
                 sunrise: sky.sunrise,
                 sunset: sky.sunset,
                 kinds: HashMap::new(),
                 emitters: Vec::new(),
+                floor_lots: None,
+                scene: None,
             });
         }
     }
@@ -125,10 +135,22 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         lots: &reader.lot_ids,
         routing: reader.routing.as_ref(),
         package: world.package.as_deref(),
+        objects: &reader.world,
+        footprints: &reader.footprints,
     };
-    let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
+    let package = world.package.clone();
+    let hit = scene_hit(
+        &mut world.scene,
+        &mut world.floor_lots,
+        package,
+        &probe,
+        view,
+    );
+    let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye), hit);
+    // Event primitives of the voices read the same listener inputs.
     for (name, value) in world.probes.update(&probe, view, listeners) {
         world.ambience.set_input(name, value);
+        sounds.set_input(name, value);
     }
 
     gather_emitters(&reader.world, &mut world.kinds, &mut world.emitters);
@@ -139,6 +161,43 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
     world
         .ambience
         .update(seconds, listeners.emitters, &world.emitters, &mut host);
+}
+
+/// Where the view ray first meets the terrain or a lot floor. The ray is
+/// cast again only when the camera moves; otherwise the last hit holds.
+fn scene_hit(
+    scene: &mut Option<(View, Option<[f32; 3]>)>,
+    floor_lots: &mut Option<Vec<crate::save_handles::PuddleLot>>,
+    package: Option<Arc<Package>>,
+    probe: &Probe<'_>,
+    view: View,
+) -> Option<[f32; 3]> {
+    use crate::scene_ray::{self, Ray, MOVE_TOLERANCE};
+
+    let moved = |a: [f32; 3], b: [f32; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > MOVE_TOLERANCE);
+    if let Some((last, hit)) = *scene {
+        if !moved(last.eye, view.eye) && !moved(last.target, view.target) {
+            return hit;
+        }
+    }
+    let lots = floor_lots.get_or_insert_with(|| {
+        let Some(package) = package else {
+            return Vec::new();
+        };
+        let sea = probe.routing.and_then(|routing| routing.sea_level);
+        probe
+            .lots
+            .iter()
+            .filter(|&&lot| lot != probe.global)
+            .filter_map(|&lot| crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()?)
+            .collect()
+    });
+    let hit = Ray::view(view.eye, view.target).and_then(|ray| {
+        let terrain = probe.routing.map(|routing| &routing.heightmap);
+        scene_ray::cast(ray, terrain, lots.iter()).map(|t| ray.at(t))
+    });
+    *scene = Some((view, hit));
+    hit
 }
 
 /// The placed objects whose catalog record names an emitter type, at their
@@ -183,6 +242,8 @@ struct Probe<'a> {
     lots: &'a std::collections::BTreeSet<u64>,
     routing: Option<&'a SavedWorldRouting>,
     package: Option<&'a Package>,
+    objects: &'a oh_world::native_objects::NativeObjects,
+    footprints: &'a HashMap<u64, super::footprints::ObjectFootprint>,
 }
 
 impl Probe<'_> {
@@ -231,16 +292,23 @@ impl ProbeWorld for Probe<'_> {
     }
 
     fn ocean_cell(&self, x: f32, z: f32) -> bool {
-        let Some(sea) = self.sea_level() else {
+        let Some(routing) = self.routing else {
             return false;
+        };
+        // Every metre of the cell lies under the sea or in a world pond.
+        let water = super::ponds::SavedWater {
+            global: self.global,
+            lots: self.lots,
+            routing,
+            package: self.package,
+            objects: self.objects,
+            footprints: self.footprints,
         };
         let [x0, z0] = [x, z].map(|value| (value / OCEAN_CELL).floor() * OCEAN_CELL);
         let side = OCEAN_CELL as i32;
         (0..side).all(|i| {
-            (0..side).all(|j| {
-                self.ground(x0 + i as f32 + 0.5, z0 + j as f32 + 0.5)
-                    .is_some_and(|ground| ground <= sea)
-            })
+            (0..side)
+                .all(|j| crate::pond_water::wet(&water, [x0 + i as f32 + 0.5, z0 + j as f32 + 0.5]))
         })
     }
 
@@ -250,6 +318,27 @@ impl ProbeWorld for Probe<'_> {
 
     fn sea_level(&self) -> Option<f32> {
         self.routing?.sea_level
+    }
+
+    fn pond(&self, point: [f32; 3]) -> bool {
+        let [x, _, z] = point;
+        if let Some(lot) = self.lot(point) {
+            return self.package.is_some_and(|package| {
+                crate::save_handles::lot_pond_at(package, lot, [x, z]).is_ok_and(|id| id != 0)
+            });
+        }
+        let Some(routing) = self.routing else {
+            return false;
+        };
+        let water = super::ponds::SavedWater {
+            global: self.global,
+            lots: self.lots,
+            routing,
+            package: self.package,
+            objects: self.objects,
+            footprints: self.footprints,
+        };
+        crate::pond_water::pond_at(&water, [x, z], false).is_some()
     }
 }
 
@@ -274,6 +363,7 @@ impl AmbienceHost for Voices<'_> {
             return None;
         };
         let name = format!("{event:016X}");
+        let gain = voice.roll();
         let handle = match position {
             Some(position) => {
                 let spatial = voice.spatial.clone()?;
@@ -283,15 +373,17 @@ impl AmbienceHost for Voices<'_> {
                 if handle == 0 {
                     return None;
                 }
-                self.sounds.limit_voices(None, handle, voice.polyphony);
-                self.sounds.play_spatial(
-                    None,
-                    handle,
-                    voice.next_clip(),
-                    voice.gain,
-                    spatial,
-                    None,
-                );
+                voice.declare(self.sounds, None, handle);
+                let clip = voice.next_clip();
+                match gain {
+                    Some(gain) => {
+                        self.sounds
+                            .play_spatial(None, handle, clip, gain, spatial, None);
+                    }
+                    None => {
+                        self.sounds.submit_positioned_unavailable(handle);
+                    }
+                }
                 handle
             }
             None => {
@@ -299,9 +391,16 @@ impl AmbienceHost for Voices<'_> {
                 if handle == 0 {
                     return None;
                 }
-                self.sounds.limit_voices(None, handle, voice.polyphony);
-                self.sounds
-                    .play_global(handle, voice.next_clip(), voice.gain);
+                voice.declare(self.sounds, None, handle);
+                let clip = voice.next_clip();
+                match gain {
+                    Some(gain) => {
+                        self.sounds.play_global(handle, clip, gain);
+                    }
+                    None => {
+                        self.sounds.submit_positioned_unavailable(handle);
+                    }
+                }
                 handle
             }
         };

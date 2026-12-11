@@ -41,6 +41,87 @@ pub(crate) trait ProbeWorld {
     fn ground(&self, x: f32, z: f32) -> Option<f32>;
     /// Height of the sea surface, when the world has a sea.
     fn sea_level(&self) -> Option<f32>;
+    /// The point lies in a pond: the pond grid of the lot that holds it, or
+    /// any world pond off lots.
+    fn pond(&self, point: [f32; 3]) -> bool;
+}
+
+/// A circle of points around the focus listener, sampled every few
+/// updates (the mixer's `water` and `pond` records).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Area {
+    /// Updates from one sample to the next; zero samples every update.
+    pub(crate) period: u32,
+    pub(crate) radius: f32,
+    pub(crate) points: u32,
+}
+
+/// `water` as the installed records set it.
+pub(crate) const WATER_AREA: Area = Area {
+    period: 5,
+    radius: 30.,
+    points: 30,
+};
+/// `pond` as the installed records set it.
+pub(crate) const POND_AREA: Area = Area {
+    period: 5,
+    radius: 5.,
+    points: 20,
+};
+
+impl Area {
+    /// The record's settings over the installed values for those it lacks.
+    pub(crate) fn from_record(
+        record: oh_formats::audio_layers::AreaProbe,
+        installed: Area,
+    ) -> Self {
+        Self {
+            period: record.update_period.unwrap_or(installed.period),
+            radius: record.radius.unwrap_or(installed.radius),
+            points: record.points.unwrap_or(installed.points),
+        }
+    }
+
+    /// Share of the circle's points that pass `test`. The circle holds
+    /// `points / 2` pairs, each pair at angles `i·step` and `(i + ½)·step`
+    /// with `step = 2π / pairs`, at the centre's height; an odd point count
+    /// loses its last point but still divides by the full count.
+    pub(crate) fn share(&self, center: [f32; 3], test: impl Fn([f32; 3]) -> bool) -> f32 {
+        let pairs = self.points / 2;
+        if self.points == 0 || pairs == 0 {
+            return 0.;
+        }
+        let step = std::f32::consts::TAU / pairs as f32;
+        let at = |angle: f32| {
+            [
+                center[0] + self.radius * angle.cos(),
+                center[1],
+                center[2] + self.radius * angle.sin(),
+            ]
+        };
+        let hits = (0..pairs)
+            .flat_map(|i| [i as f32 * step, (i as f32 + 0.5) * step])
+            .filter(|&angle| test(at(angle)))
+            .count();
+        hits as f32 / self.points as f32
+    }
+}
+
+/// Share of the water circle whose terrain lies below the sea surface.
+pub(crate) fn water(world: &impl ProbeWorld, area: Area, focus: [f32; 3]) -> f32 {
+    let Some(sea) = world.sea_level() else {
+        return 0.;
+    };
+    area.share(focus, |point| {
+        world
+            .ground(point[0], point[2])
+            .is_some_and(|ground| sea > ground)
+    })
+}
+
+/// Share of the pond circle that lies in ponds.
+pub(crate) fn pond(world: &impl ProbeWorld, area: Area, focus: [f32; 3]) -> f32 {
+    area.share(focus, |point| world.pond(point))
 }
 
 /// The active camera.
@@ -96,9 +177,15 @@ impl Listeners {
     /// Place the listeners for a camera. The emitter listener sits a curve
     /// distance ahead of the eye along the view, at the target height plus a
     /// curve; the focus listener is the target, moved along the view by a
-    /// curve unless the eye is in a room. Without a scene ray cast the
-    /// target stands in for the first surface along the view.
-    pub(crate) fn new(view: View, curves: &ListenerCurves, eye_in_room: bool) -> Self {
+    /// curve unless the eye is in a room. The focus starts where the scene
+    /// ray along the view first meets the ground (`hit`), or at the target
+    /// when it meets nothing.
+    pub(crate) fn new(
+        view: View,
+        curves: &ListenerCurves,
+        eye_in_room: bool,
+        hit: Option<[f32; 3]>,
+    ) -> Self {
         let offset: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
         let d = distance(view.eye, view.target);
         let v = if d > 0. {
@@ -118,7 +205,8 @@ impl Listeners {
         } else {
             at(&curves.focus_shift)
         };
-        let focus = std::array::from_fn(|i| view.target[i] + shift * v[i]);
+        let base = hit.unwrap_or(view.target);
+        let focus = std::array::from_fn(|i| base[i] + shift * v[i]);
         Self {
             emitters,
             eye: view.eye,
@@ -134,20 +222,40 @@ pub(crate) struct Probes {
     ocean: f32,
     outside_lot: f32,
     undersea: f32,
+    /// `None` where the mixer has no such record: the input stays zero.
+    water_area: Option<Area>,
+    pond_area: Option<Area>,
+    water: f32,
+    pond: f32,
 }
 
 impl Probes {
+    pub(crate) fn new(water_area: Option<Area>, pond_area: Option<Area>) -> Self {
+        Self {
+            water_area,
+            pond_area,
+            ..Self::default()
+        }
+    }
+
     /// Sample the world for one layer update and return every listener input.
     pub(crate) fn update(
         &mut self,
         world: &impl ProbeWorld,
         view: View,
         listeners: Listeners,
-    ) -> [(&'static str, f32); 6] {
+    ) -> [(&'static str, f32); 8] {
         if self.updates % AREA_PERIOD == 0 {
             self.ocean = ocean(world, listeners.focus);
             self.outside_lot = outside_lot(world, listeners.focus);
             self.undersea = undersea(world, listeners.eye);
+        }
+        let due = |area: Area| self.updates % area.period.max(1) == 0;
+        if let Some(area) = self.water_area.filter(|&area| due(area)) {
+            self.water = water(world, area, listeners.focus);
+        }
+        if let Some(area) = self.pond_area.filter(|&area| due(area)) {
+            self.pond = pond(world, area, listeners.focus);
         }
         self.updates = self.updates.wrapping_add(1);
         [
@@ -157,6 +265,8 @@ impl Probes {
             ("roomsize", world.room_size(listeners.focus)),
             ("undersea", self.undersea),
             ("zoomlevel", zoom_level(view)),
+            ("water", self.water),
+            ("pond", self.pond),
         ]
     }
 }
@@ -289,6 +399,9 @@ mod tests {
         }
         fn sea_level(&self) -> Option<f32> {
             self.sea
+        }
+        fn pond(&self, point: [f32; 3]) -> bool {
+            point[0] < self.sea_below_x
         }
     }
 
@@ -423,18 +536,80 @@ mod tests {
         };
         // Looking straight down the x axis from 3 m.
         let camera = view([3., 5., 0.], [0., 5., 0.]);
-        let placed = Listeners::new(camera, &curves, false);
+        let placed = Listeners::new(camera, &curves, false, None);
         let ahead = 1. + (3. - 1.) * 39. / 99.;
         let up = 1. + (3. - 1.) * 89. / 99.;
         assert!((placed.emitters[0] - (3. - ahead)).abs() < 1e-5);
         assert!((placed.emitters[1] - (5. + up)).abs() < 1e-5);
         assert_eq!(placed.eye, camera.eye);
         assert!((placed.focus[0] - 6.).abs() < 1e-5, "{:?}", placed.focus);
-        let indoors = Listeners::new(camera, &curves, true);
+        let indoors = Listeners::new(camera, &curves, true, None);
         assert_eq!(indoors.focus, camera.target);
+        // A scene hit replaces the target as the start of the focus.
+        let hit = Listeners::new(camera, &curves, true, Some([1., 0., 2.]));
+        assert_eq!(hit.focus, [1., 0., 2.]);
         // Missing curves give one metre ahead, one up and one beyond.
-        let bare = Listeners::new(camera, &ListenerCurves::default(), false);
+        let bare = Listeners::new(camera, &ListenerCurves::default(), false, None);
         assert_eq!(bare.emitters, [2., 6., 0.]);
         assert_eq!(bare.focus, [-1., 5., 0.]);
+    }
+
+    #[test]
+    fn area_circles_count_pairs_of_points_and_divide_by_the_full_count() {
+        let area = Area {
+            period: 5,
+            radius: 30.,
+            points: 30,
+        };
+        // Points with x below zero: half of the circle around the origin.
+        let world = Flat {
+            sea_below_x: 0.,
+            ..Default::default()
+        };
+        let share = pond(&world, area, [0.; 3]);
+        assert!((share - 15. / 30.).abs() < 1e-6, "{share}");
+        // An odd count keeps its last pair only but divides by itself.
+        let odd = Area { points: 3, ..area };
+        assert_eq!(odd.share([0.; 3], |_| true), 2. / 3.);
+        assert_eq!(Area { points: 1, ..area }.share([0.; 3], |_| true), 0.);
+    }
+
+    #[test]
+    fn water_is_the_share_of_the_circle_over_terrain_below_the_sea() {
+        let mut world = Flat {
+            ground: 5.,
+            sea: Some(10.),
+            ..Default::default()
+        };
+        assert_eq!(water(&world, WATER_AREA, [0.; 3]), 1.);
+        world.sea = None;
+        assert_eq!(water(&world, WATER_AREA, [0.; 3]), 0.);
+        world.sea = Some(5.);
+        assert_eq!(water(&world, WATER_AREA, [0.; 3]), 0.);
+    }
+
+    #[test]
+    fn water_and_pond_are_sampled_by_their_own_period() {
+        let area = Area {
+            period: 2,
+            radius: 1.,
+            points: 4,
+        };
+        let mut probes = Probes::new(Some(area), None);
+        let mut world = Flat {
+            ground: 0.,
+            sea: Some(1.),
+            ..Default::default()
+        };
+        let (v, l) = (view([0., 10., 0.], [0.; 3]), camera([0., 10., 0.], [0.; 3]));
+        let input = |values: [(&str, f32); 8], name: &str| {
+            values.iter().find(|(n, _)| *n == name).unwrap().1
+        };
+        assert_eq!(input(probes.update(&world, v, l), "water"), 1.);
+        world.sea = None;
+        assert_eq!(input(probes.update(&world, v, l), "water"), 1.);
+        let values = probes.update(&world, v, l);
+        assert_eq!(input(values, "water"), 0.);
+        assert_eq!(input(values, "pond"), 0.);
     }
 }

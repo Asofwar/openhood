@@ -1,6 +1,6 @@
 use oh_audio::{
-    Clip, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm, ResponseCurve,
-    Spatial, GAIN_RAMP_FRAMES,
+    Clip, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm,
+    ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
@@ -658,4 +658,174 @@ fn global_voices_need_no_owner_or_position_and_report_when_they_end() {
     mixer.advance_frames(1);
     assert!(!mixer.is_active(handle));
     assert!(mixer.is_active(owned));
+}
+
+fn virtual_event() -> Polyphony {
+    Polyphony {
+        virtual_voice: true,
+        ..Polyphony::default()
+    }
+}
+
+fn start_virtual(sounds: &mut ObjectSounds, owner: u64, clip: ResidentPcm) -> u32 {
+    let id = sounds.reserve(owner, "fire_lp");
+    assert!(sounds.limit_voices(Some(owner), id, virtual_event()));
+    assert!(sounds.play_resident(owner, id, clip, 1.));
+    id
+}
+
+#[test]
+fn later_instances_of_a_virtual_event_join_the_first_voice() {
+    let mut sounds = ObjectSounds::default();
+    let first = start_virtual(&mut sounds, 1, constant_loop());
+    let second = start_virtual(&mut sounds, 2, constant_loop());
+    let third = start_virtual(&mut sounds, 3, constant_loop());
+    assert!(sounds.is_active(second) && sounds.is_active(third));
+    // One voice sounds for the three instances.
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25, 0.25]);
+    // A stopped first instance hands the voice to the latest one, which
+    // keeps the other instance; only the stopped one completes.
+    assert!(sounds.stop_handle(first));
+    sounds.process_completions();
+    assert!(!sounds.is_active(first));
+    assert!(sounds.is_active(second) && sounds.is_active(third));
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25, 0.25]);
+    // A stopped joined instance ends alone.
+    assert!(sounds.stop_handle(second));
+    sounds.process_completions();
+    assert!(!sounds.is_active(second) && sounds.is_active(third));
+}
+
+#[test]
+fn a_group_voice_that_ends_ends_its_joined_instances() {
+    let shot = ResidentPcm::new(Arc::from([0.25; 4]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let first = start_virtual(&mut sounds, 1, shot.clone());
+    let joined = start_virtual(&mut sounds, 2, shot);
+    // Another event and a non-virtual instance stay apart.
+    let other = sounds.reserve(3, "fire_lp");
+    assert!(sounds.play_resident(3, other, constant_loop(), 1.));
+    sounds.advance_frames(10);
+    sounds.process_completions();
+    assert!(!sounds.is_active(first) && !sounds.is_active(joined));
+    assert!(sounds.is_active(other));
+}
+
+#[test]
+fn removing_the_owner_of_a_group_voice_keeps_the_group_sounding() {
+    let mut sounds = ObjectSounds::default();
+    start_virtual(&mut sounds, 1, constant_loop());
+    let joined = start_virtual(&mut sounds, 2, constant_loop());
+    sounds.remove_owner(1);
+    sounds.process_completions();
+    assert!(sounds.is_active(joined));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25]);
+}
+
+#[test]
+fn a_voice_out_of_range_waits_five_seconds_for_the_listener() {
+    let spatial = Spatial::new(2., 40., 1., false);
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let late = sounds.reserve_positioned("bird", [50., 0., 0.]);
+    assert!(sounds.play_spatial(None, late, constant_loop(), 1., spatial.clone(), None));
+    let near = sounds.reserve_positioned("bird", [50., 0., 0.]);
+    assert!(sounds.play_spatial(None, near, constant_loop(), 1., spatial, None));
+    sounds.advance_frames(4 * 48_000);
+    assert!(sounds.is_active(late) && sounds.is_active(near));
+    // The listener comes close: the waiting voices start.
+    sounds.set_listener([45., 0., 0.], [1., 0., 0.], [0., 0., 1.]);
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert!(frames.iter().all(|f| f[0] + f[1] > 0.));
+    // Without the listener coming close the wait ends after five seconds.
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let lost = sounds.reserve_positioned("bird", [500., 0., 0.]);
+    assert!(sounds.play_spatial(
+        None,
+        lost,
+        constant_loop(),
+        1.,
+        Spatial::new(2., 40., 1., false),
+        None
+    ));
+    sounds.advance_frames(5 * 48_000);
+    sounds.process_completions();
+    assert!(!sounds.is_active(lost));
+}
+
+#[test]
+fn a_playlist_continues_on_the_same_id_until_stopped() {
+    let shot = ResidentPcm::new(Arc::from([0.25; 4]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "stereo_jazz");
+    assert!(sounds.set_playlist(Some(1), id));
+    assert!(sounds.play_resident(1, id, shot.clone(), 1.));
+    sounds.advance_frames(10);
+    assert!(sounds.is_active(id));
+    assert_eq!(sounds.take_restarts(), [(id, "stereo_jazz".to_owned())]);
+    assert!(sounds.take_restarts().is_empty());
+    assert!(sounds.restart(id, shot.clone(), 1.));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25]);
+    sounds.advance_frames(10);
+    assert_eq!(sounds.take_restarts().len(), 1);
+    assert!(sounds.end_restart(id));
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+}
+
+#[test]
+fn an_inaudible_voice_is_held_when_it_may_sound_out_of_range_and_cut_otherwise() {
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let silent = |out_of_range| Spatial::new(2., 40., 1., out_of_range);
+    let cut = sounds.reserve_positioned("quiet", [1., 0., 0.]);
+    assert!(sounds.play_spatial(None, cut, constant_loop(), 0., silent(false), None));
+    let held = sounds.reserve_positioned("quiet", [1., 0., 0.]);
+    assert!(sounds.play_spatial(None, held, constant_loop(), 0., silent(true), None));
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    sounds.process_completions();
+    assert!(!sounds.is_active(cut));
+    assert!(sounds.is_active(held));
+}
+
+#[test]
+fn gain_primitives_multiply_the_voice_gain_by_their_curves_each_update() {
+    let mut sounds = ObjectSounds::default();
+    let handle = sounds.reserve_global("zoomed");
+    let curve = |points: &[f32]| Some(ResponseCurve::new(points).unwrap());
+    assert!(sounds.set_primitives(
+        None,
+        handle,
+        vec![
+            GainPrimitive {
+                input: "zoomlevel".into(),
+                curve: curve(&[0., 0., 1., 1.]),
+            },
+            GainPrimitive {
+                input: "outside".into(),
+                curve: curve(&[0., 1., 1., 0.5]),
+            },
+        ],
+    ));
+    assert!(sounds.play_global(handle, constant_loop(), 1.));
+    // Inputs never set read zero: the zoom curve silences the voice.
+    assert_eq!(settled(&mut sounds), [0., 0.]);
+    sounds.set_input("ZoomLevel", 0.5);
+    let half = settled(&mut sounds);
+    sounds.set_input("outside", 1.);
+    let quarter = settled(&mut sounds);
+    assert!(half[0] > 0.);
+    assert!((quarter[0] - half[0] * 0.5).abs() < 1e-6);
+    // Primitives are declared on a reserved sound only.
+    assert!(!sounds.set_primitives(None, handle, Vec::new()));
 }
