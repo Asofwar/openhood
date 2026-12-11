@@ -898,10 +898,10 @@ impl WallOccluder {
         }
     }
 
-    /// `0x69AA90`: where the ray `p0 → p1` crosses the wall in the XZ plane,
-    /// as the parameter along the wall; soft rays use the extended segment.
-    pub fn intersect(&self, soft: bool, p0: V3, p1: V3) -> Option<f32> {
-        let [a, _, e] = self.segments[usize::from(soft)];
+    /// `0x69AA90`: where the ray `p0 → p1` crosses `segment` (0 the wall,
+    /// 1 and 2 the extended ones) in the XZ plane, as the parameter along it.
+    pub fn intersect(&self, segment: usize, p0: V3, p1: V3) -> Option<f32> {
+        let [a, _, e] = self.segments[segment];
         let d = sub(p1, p0);
         let o = sub(p0, a);
         let det = e[0] * d[2] - e[2] * d[0];
@@ -919,7 +919,7 @@ impl WallOccluder {
         if outside {
             return None;
         }
-        if soft && self.height_test {
+        if segment != 0 && self.height_test {
             let raised = [o[0], OCCLUDER_BASE, o[2]];
             let t = rcp(dot(self.normal, d)) * (0.0 - dot(self.normal, raised));
             let y = (t * d[1] + p0[1]) - a[1];
@@ -988,7 +988,7 @@ pub fn trace_walls(
         if skip && wall.skippable {
             continue;
         }
-        let Some(u) = wall.intersect(soft, p0, p1) else {
+        let Some(u) = wall.intersect(usize::from(soft), p0, p1) else {
             continue;
         };
         let k = if soft { wall.transmission(u) } else { 0.0 };
@@ -1015,8 +1015,79 @@ pub struct OccluderCluster {
     pub center: V3,
     /// Squared radius (`+0x10`).
     pub radius_squared: f32,
+    /// Squared radius plus 0.8 (`+0x20`), used to pick clusters per chunk.
+    pub reach_squared: f32,
     /// Member occluders (`+0x30`..`+0x34`).
     pub members: Vec<usize>,
+}
+
+impl OccluderCluster {
+    /// `0x69E310`: the cluster of one object's occluders, around the box of
+    /// their bound points.
+    pub fn new(occluders: &[ObjectOccluder], members: Vec<usize>) -> Self {
+        let (mut low, mut high) = ([16_777_216.0f32; 3], [-16_777_216.0f32; 3]);
+        for &m in &members {
+            for p in occluders[m].bound_points() {
+                for i in 0..3 {
+                    low[i] = minps(p[i], low[i]);
+                    high[i] = maxps(p[i], high[i]);
+                }
+            }
+        }
+        let span = sub(high, low);
+        let diagonal = dot(span, span).sqrt();
+        let sum = add(high, low);
+        let radius = diagonal * 0.5;
+        let reach = radius + 0.8;
+        Self {
+            center: scale(sum, 0.5),
+            radius_squared: radius * radius,
+            reach_squared: reach * reach,
+            members,
+        }
+    }
+}
+
+/// Mean position of a chunk's samples (`0x69F1E0`).
+pub fn sample_centroid(samples: &[Sample]) -> V3 {
+    let mut sum = [0.0; 3];
+    for s in samples {
+        sum = add(s.position, sum);
+    }
+    let n = samples.len() as u32 as f32;
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+/// `0x69DFF0`: walls on the way from the chunk centre to the light, by the
+/// wall extended by 0.7072 (`0x6A30B0` builds one list per light).
+pub fn chunk_walls(walls: &[WallOccluder], center: V3, light: V3) -> Vec<usize> {
+    (0..walls.len())
+        .filter(|&j| walls[j].intersect(2, center, light).is_some())
+        .collect()
+}
+
+/// `0x69E070` with `0x69D880`: clusters the line from the chunk centre to
+/// the light passes, kept when the light is inside them or they lie on the
+/// chunk side of it (`0x6A3140` builds one list per light).
+pub fn chunk_clusters(clusters: &[OccluderCluster], center: V3, light: V3) -> Vec<usize> {
+    let d = sub(light, center);
+    let dd = dot(d, d);
+    let inv = [d[0] / dd, d[1] / dd, d[2] / dd];
+    (0..clusters.len())
+        .filter(|&k| {
+            let cluster = &clusters[k];
+            let w = sub(cluster.center, center);
+            let off = sub(scale(inv, dot(w, d)), w);
+            if !(dot(off, off) - cluster.reach_squared).is_sign_negative() {
+                return false;
+            }
+            let to = sub(light, cluster.center);
+            if cluster.reach_squared > dot(to, to) {
+                return true;
+            }
+            dot(sub(cluster.center, light), d).is_sign_negative()
+        })
+        .collect()
 }
 
 /// `0x69D910` as lighting calls it: the product of the transmissions of the
@@ -1118,6 +1189,10 @@ pub enum ObjectOccluder {
         half: [f32; 4],
         /// Hit offsets kept when a plane is missed, `+0xE0`, `+0xF0`.
         missed: [V3; 2],
+        /// Corner in lot space `+0x60`.
+        corner: V3,
+        /// Sizes `+0xC0`, `+0xC4`.
+        sizes: [f32; 2],
     },
     /// `Lighting/3DDiscOccluder`.
     Disc {
@@ -1131,6 +1206,8 @@ pub enum ObjectOccluder {
         radius_squared: f32,
         /// Hit offsets kept when a plane is missed, `+0x80`, `+0x90`.
         missed: [V3; 2],
+        /// Normal as the record gives it, normalised (`+0x60`).
+        local_normal: V3,
     },
 }
 
@@ -1146,6 +1223,7 @@ impl ObjectOccluder {
                 axes,
                 half,
                 missed,
+                ..
             } => {
                 let mut hits = missed;
                 let planes = if slab { 2 } else { 1 };
@@ -1178,6 +1256,7 @@ impl ObjectOccluder {
                 normal,
                 radius_squared,
                 missed,
+                ..
             } => {
                 let mut hits = missed;
                 let planes = if slab { 2 } else { 1 };
@@ -1238,6 +1317,8 @@ impl ObjectOccluder {
             axes,
             half: [hu, hv, hu, hv],
             missed: [missed(p1), missed(p2)],
+            corner: transform(m, corner),
+            sizes: [su, sv],
         }
     }
 
@@ -1245,7 +1326,8 @@ impl ObjectOccluder {
     /// 1–3), normal (4–6), squared radius (7), slab thickness (13).
     pub fn disc(center: V3, normal: V3, radius_squared: f32, thickness: f32, m: [V3; 4]) -> Self {
         let c = transform(m, center);
-        let n = normalize(rotate(m, normalize(normal)));
+        let local_normal = normalize(normal);
+        let n = normalize(rotate(m, local_normal));
         let p2 = add(scale(n, thickness), c);
         let axis = if n[1] > n[0] && n[2] > n[0] {
             [1.0, 0.0, 0.0]
@@ -1268,6 +1350,56 @@ impl ObjectOccluder {
             normal: n,
             radius_squared,
             missed: [add(c, edge), add(edge, p2)],
+            local_normal,
+        }
+    }
+}
+
+impl ObjectOccluder {
+    /// Points virtual method `+0x20` adds to a bounding box (`0x69B1D0`,
+    /// `0x69B830`).
+    pub fn bound_points(&self) -> Vec<V3> {
+        match *self {
+            Self::Rect {
+                corner,
+                sizes,
+                axes,
+                ..
+            } => {
+                let a = scale(axes[0], sizes[0]);
+                let b = scale(axes[1], sizes[1]);
+                vec![
+                    corner,
+                    add(a, corner),
+                    add(b, corner),
+                    add(add(a, corner), b),
+                ]
+            }
+            Self::Disc {
+                points,
+                radius_squared,
+                local_normal: n,
+                ..
+            } => {
+                let c = points[0];
+                let r = radius_squared.sqrt();
+                let a = [n[1], n[0], n[2]];
+                let u = normalize([
+                    n[2] * a[1] - n[1] * a[2],
+                    n[0] * a[2] - n[2] * a[0],
+                    n[1] * a[0] - n[0] * a[1],
+                ]);
+                let v = scale(
+                    [
+                        n[2] * u[1] - n[1] * u[2],
+                        n[0] * u[2] - n[2] * u[0],
+                        n[1] * u[0] - n[0] * u[1],
+                    ],
+                    r,
+                );
+                let ru = scale(u, r);
+                vec![add(ru, c), sub(c, ru), add(v, c), sub(c, v)]
+            }
         }
     }
 }
@@ -1678,15 +1810,13 @@ mod tests {
     #[test]
     fn rays_cross_walls_in_the_ground_plane() {
         let w = wall(0, [0, 0], 2);
-        let u = w
-            .intersect(false, [0.5, 1.0, -1.0], [0.5, 5.0, 1.0])
-            .unwrap();
+        let u = w.intersect(0, [0.5, 1.0, -1.0], [0.5, 5.0, 1.0]).unwrap();
         assert!((u - 0.25).abs() < 1e-6);
-        assert_eq!(w.intersect(false, [3.0, 0.0, -1.0], [3.0, 0.0, 1.0]), None);
+        assert_eq!(w.intersect(0, [3.0, 0.0, -1.0], [3.0, 0.0, 1.0]), None);
         assert!(w
-            .intersect(true, [2.25, 0.0, -1.0], [2.25, 0.0, 1.0])
+            .intersect(1, [2.25, 0.0, -1.0], [2.25, 0.0, 1.0])
             .is_some());
-        assert_eq!(w.intersect(false, [0.0, 0.0, 1.0], [1.0, 0.0, 1.0]), None);
+        assert_eq!(w.intersect(0, [0.0, 0.0, 1.0], [1.0, 0.0, 1.0]), None);
         assert_eq!(w.transmission(0.5), 0.0);
         assert!((w.transmission(0.125) - 0.5).abs() < 1e-6);
     }
@@ -1732,11 +1862,13 @@ mod tests {
             OccluderCluster {
                 center: [0.0, 0.0, 0.0],
                 radius_squared: 1.0,
+                reach_squared: 1.0,
                 members: vec![0, 1],
             },
             OccluderCluster {
                 center: [0.0, 0.0, 5.0],
                 radius_squared: 1.0,
+                reach_squared: 1.0,
                 members: vec![2],
             },
         ];
@@ -1758,6 +1890,8 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             half: [1.0; 4],
             missed: [[100.0; 3]; 2],
+            corner: [0.0; 3],
+            sizes: [2.0; 2],
         };
         let down = |x: f32| rect.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
         assert_eq!(down(0.0), 0.0);
@@ -1772,6 +1906,8 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             half: [1.0; 4],
             missed: [[100.0; 3]; 2],
+            corner: [0.0; 3],
+            sizes: [2.0; 2],
         };
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.25, 0.0]), 0.0);
@@ -1785,6 +1921,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             radius_squared: 1.0,
             missed: [[100.0; 3]; 2],
+            local_normal: [0.0, 1.0, 0.0],
         };
         let down = |x: f32| disc.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
         assert_eq!(down(0.0), 0.0);
@@ -1796,6 +1933,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             radius_squared: 1.0,
             missed: [[100.0; 3]; 2],
+            local_normal: [0.0, 1.0, 0.0],
         };
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.5, 0.0]), 0.0);
@@ -1856,5 +1994,44 @@ mod tests {
             unreachable!()
         };
         assert!((dot(sub(missed[0], [10.0, 0.0, 20.0]), normal)).abs() < 1e-5);
+    }
+    #[test]
+    fn chunk_lists_keep_walls_and_clusters_towards_the_light() {
+        let walls = vec![wall(0, [0, 0], 2), wall(0, [0, 5], 2)];
+        let center = [1.0, 0.0, -1.0];
+        assert_eq!(chunk_walls(&walls, center, [1.0, 0.0, 1.0]), vec![0]);
+        assert_eq!(chunk_walls(&walls, center, [1.0, 0.0, 6.0]), vec![0, 1]);
+        assert_eq!(chunk_walls(&walls, center, [2.6, 0.0, 1.0]), vec![0]);
+        let m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+        let rect = ObjectOccluder::rect(
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            m,
+        );
+        let cluster = OccluderCluster::new(&[rect], vec![0]);
+        assert_eq!(cluster.center, [0.5, 1.0, 0.5]);
+        assert!((cluster.radius_squared - 0.5).abs() < 1e-6);
+        let reach = 0.5f32.sqrt() + 0.8;
+        assert_eq!(cluster.reach_squared, reach * reach);
+        let clusters = vec![cluster];
+        let below = [0.5, -1.0, 0.5];
+        assert_eq!(chunk_clusters(&clusters, below, [0.5, 3.0, 0.5]), vec![0]);
+        assert!(chunk_clusters(&clusters, below, [0.5, -0.9, 0.5]).is_empty());
+        assert!(chunk_clusters(&clusters, [5.0, 0.0, 0.0], [5.0, 3.0, 0.0]).is_empty());
+        let samples = [[0.0, 0.0, 0.0], [2.0, 0.0, 4.0]].map(|p| Sample {
+            position: p,
+            normal: [0.0; 4],
+            texel: [0; 2],
+        });
+        assert_eq!(sample_centroid(&samples), [1.0, 0.0, 2.0]);
+        let disc = ObjectOccluder::disc([0.0; 3], [0.0, 1.0, 0.0], 4.0, 0.0, m);
+        let points = disc.bound_points();
+        assert_eq!(points.len(), 4);
+        assert!(points
+            .iter()
+            .all(|p| (dot(*p, *p) - 4.0).abs() < 1e-5 && p[1] == 0.0));
     }
 }
