@@ -660,6 +660,85 @@ pub fn sum_lights(
     sum
 }
 
+/// One wall detail descriptor at `+0x28 + 16·d` and its atlas block origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WallDetail {
+    /// Wall width and height in texels.
+    pub size: [u32; 2],
+    /// Chunk width and height in texels.
+    pub chunk: [u32; 2],
+    /// Atlas block origin, the 16-bit fields `+0` and `+4` of `+0x58 + 32·d`.
+    pub origin: [u16; 2],
+}
+
+/// A lighting wall (`Lighting/LightingWall`) as step 2 walks it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallPart {
+    /// Wall start `+0x110`.
+    pub start: V3,
+    /// Wall direction and length `+0xF0`.
+    pub direction: V3,
+    /// Wall normal `+0x150`, with the cosine wrap in `w`.
+    pub normal: [f32; 4],
+    /// `+0x24`: chunk rows.
+    pub rows: u32,
+    /// Detail descriptors.
+    pub details: [WallDetail; 3],
+}
+
+/// A lightmap sample point: position, normal and atlas texel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    /// World position.
+    pub position: V3,
+    /// Normal with the wrap in `w`.
+    pub normal: [f32; 4],
+    /// Atlas texel `+0x20`, `+0x22`.
+    pub texel: [u16; 2],
+}
+
+impl WallPart {
+    /// Chunk count `0x6AB0D0`.
+    pub fn chunks(self) -> u32 {
+        self.rows * 3
+    }
+
+    /// Sample `0x6ABDD0` for wall texel `(x, y)` at detail `d`.
+    pub fn sample(self, d: usize, x: u32, y: u32) -> Sample {
+        let detail = self.details[d];
+        let up = 3.0 * y as f32 / detail.size[1] as f32;
+        let fx = x as f32 + 0.5;
+        let width = detail.size[0] as f32;
+        let along = |i: usize| fx * self.direction[i] / width + self.start[i];
+        let position = [0.0 + along(0), up + along(1), 0.0 + along(2)];
+        let v = (detail.size[1] as i64 - i64::from(y) - 1) as u16;
+        Sample {
+            position,
+            normal: self.normal,
+            texel: [
+                detail.origin[0].wrapping_add(x as u16),
+                detail.origin[1].wrapping_add(v),
+            ],
+        }
+    }
+
+    /// Samples of chunk `i` at detail `d` (`0x6AC070`), row by row.
+    pub fn chunk_samples(self, i: u32, d: usize) -> Vec<Sample> {
+        let detail = self.details[d];
+        let (col, row) = (i % 3, i / 3);
+        let [w, h] = detail.chunk;
+        let width = w + u32::from(col == 2);
+        let height = h + u32::from(row + 1 == self.rows);
+        let mut out = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                out.push(self.sample(d, w * col + x, h * row + y));
+            }
+        }
+        out
+    }
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -965,5 +1044,32 @@ mod tests {
         assert_eq!(sum, [0.25, 0.25, 0.25]);
         let all = sum_lights(colors, 0.0, |_| Some(1.0));
         assert!((all[0] - 1.501).abs() < 1e-6 && all[1] == 0.5);
+    }
+    #[test]
+    fn wall_chunks_add_a_border_texel_and_samples_follow_the_wall() {
+        let detail = WallDetail {
+            size: [12, 8],
+            chunk: [4, 4],
+            origin: [100, 200],
+        };
+        let wall = WallPart {
+            start: [0.0, 0.0, 0.0],
+            direction: [4.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0, 0.0],
+            rows: 2,
+            details: [detail; 3],
+        };
+        assert_eq!(wall.chunks(), 6);
+        assert_eq!(wall.chunk_samples(0, 0).len(), 16);
+        assert_eq!(wall.chunk_samples(2, 0).len(), 20);
+        assert_eq!(wall.chunk_samples(5, 0).len(), 25);
+        let s = wall.sample(0, 0, 0);
+        assert_eq!(s.position, [0.5 * 4.0 / 12.0, 0.0, 0.0]);
+        assert_eq!(s.texel, [100, 207]);
+        let top = wall.sample(0, 11, 8);
+        assert_eq!(top.position[1], 3.0);
+        assert_eq!(top.texel, [111, 199]);
+        let first = wall.chunk_samples(4, 0)[0];
+        assert_eq!(first.texel, [104, 203]);
     }
 }
