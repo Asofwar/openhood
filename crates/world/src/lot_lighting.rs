@@ -398,6 +398,8 @@ pub struct Window {
     pub gain: f32,
     /// `+0x100 & 0x20`: the window emits light.
     pub enabled: bool,
+    /// `CircleWindow` instead of `RectWindow`.
+    pub circle: bool,
     /// Sun state from `0x6BE900`.
     pub sun: WindowSun,
 }
@@ -418,9 +420,17 @@ pub struct WindowSun {
 }
 
 impl WindowSun {
-    /// `0x6BE900` for a sun direction and colour, window axes, tint `+0x1C0`
-    /// and the sky colours for keys 3 and 2 (`None` without `WorldManager`).
-    pub fn new(axes: [V3; 3], direction: V3, color: V3, tint: V3, sky: Option<[V3; 2]>) -> Self {
+    /// `0x6BE900` (or `0x6BF320` with `circle`) for a sun direction and
+    /// colour, window axes, tint `+0x1C0` and the sky colours for keys 3 and
+    /// 2 (`None` without `WorldManager`).
+    pub fn new(
+        axes: [V3; 3],
+        direction: V3,
+        color: V3,
+        tint: V3,
+        sky: Option<[V3; 2]>,
+        circle: bool,
+    ) -> Self {
         let frame = [
             dot(axes[0], direction),
             dot(axes[1], direction),
@@ -438,7 +448,7 @@ impl WindowSun {
             }
             None => [0.1, 0.3, 1.0],
         };
-        let frame = scale(frame, -8.0);
+        let frame = scale(frame, if circle { -64.0 } else { -8.0 });
         let mut sun = Self {
             frame,
             direction,
@@ -446,7 +456,7 @@ impl WindowSun {
             sky: mul(sky, tint),
             visible: above,
         };
-        if frame[1] > 0.0 {
+        if !circle && frame[1] > 0.0 {
             sun.visible = false;
             sun.color = [0.0; 3];
         }
@@ -515,7 +525,7 @@ impl Window {
     /// Sun shaft term `0x6BEBF0`: colour and coverage.
     pub fn sun_shaft(self, q: V3) -> (V3, f32) {
         let none = ([0.0; 3], 0.0);
-        if self.shaft < 0.0001 || q[2] <= 0.0 || !self.sun.visible {
+        if (!self.circle && self.shaft < 0.0001) || q[2] <= 0.0 || !self.sun.visible {
             return none;
         }
         let z = self.sun.frame[2];
@@ -527,18 +537,28 @@ impl Window {
             return none;
         }
         let h = [self.sun.frame[0] * t + q[0], self.sun.frame[1] * t + q[1]];
-        let edge = |i: usize| (1.0 - (h[i].abs() - self.half[i] + 1.0) * 0.66).clamp(0.0, 1.0);
-        let tilt = (3.0 * dot(self.axes[2], self.sun.direction).abs() - 1.0).clamp(0.0, 1.0);
-        let coverage = tilt * (edge(1) * edge(0));
+        let (bias, slope) = if self.circle {
+            (0.25, 2.0)
+        } else {
+            (1.0, 0.66)
+        };
+        let edge = |i: usize| (1.0 - (h[i].abs() - self.half[i] + bias) * slope).clamp(0.0, 1.0);
+        let coverage = if self.circle {
+            edge(1) * edge(0)
+        } else {
+            let tilt = (3.0 * dot(self.axes[2], self.sun.direction).abs() - 1.0).clamp(0.0, 1.0);
+            tilt * (edge(1) * edge(0))
+        };
         if coverage <= 0.0 {
             return none;
         }
         (scale(self.sun.color, SUN_SHAFT_SCALE * coverage), coverage)
     }
 
-    /// `RectWindow` evaluate `0x6BEFD0`; `open` is the virtual `+0x1C(1)`.
+    /// `RectWindow` (`0x6BEFD0`) or `CircleWindow` (`0x6BF880`) evaluate;
+    /// `open` is the virtual `+0x1C(1)`.
     pub fn evaluate(self, p: V3, n: V3, wrap: f32, open: bool) -> V3 {
-        if !self.enabled {
+        if !self.enabled || (self.circle && open) {
             return [0.0; 3];
         }
         let (v, q) = self.frame(p);
@@ -752,12 +772,12 @@ mod tests {
     #[test]
     fn rectangle_window_terms() {
         let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let sun = WindowSun::new(axes, [0.0, -0.6, -0.8], [1.0; 3], [1.0; 3], None);
+        let sun = WindowSun::new(axes, [0.0, -0.6, -0.8], [1.0; 3], [1.0; 3], None, false);
         assert!(!sun.visible);
-        let overhead = WindowSun::new(axes, [0.0, -0.6, 0.8], [1.0; 3], [0.5; 3], None);
+        let overhead = WindowSun::new(axes, [0.0, -0.6, 0.8], [1.0; 3], [0.5; 3], None, false);
         assert!(!overhead.visible);
         assert_eq!(overhead.color, [0.0; 3]);
-        let low = WindowSun::new(axes, [0.0, 0.6, 0.8], [1.0; 3], [0.5; 3], None);
+        let low = WindowSun::new(axes, [0.0, 0.6, 0.8], [1.0; 3], [0.5; 3], None, false);
         assert!(low.visible);
         assert_eq!(low.sky, [0.05, 0.15, 0.5]);
         assert_eq!(low.frame, [0.0, -4.8, -6.4]);
@@ -770,6 +790,7 @@ mod tests {
             color: [0.7; 3],
             gain: 1.0,
             enabled: true,
+            circle: false,
             sun: low,
         };
         assert_eq!(window.room_term([0.0, 0.0, -1.0]), [0.0; 3]);
@@ -794,5 +815,33 @@ mod tests {
             off.evaluate([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.0, false),
             [0.0; 3]
         );
+    }
+    #[test]
+    fn circle_windows_have_no_room_term_and_softer_edges() {
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let sun = WindowSun::new(axes, [0.0, 0.6, 0.8], [1.0; 3], [1.0; 3], None, true);
+        assert_eq!(sun.frame, [0.0, -38.4, -51.2]);
+        let up = WindowSun::new(axes, [0.0, -0.6, 0.8], [1.0; 3], [1.0; 3], None, true);
+        assert!(up.visible);
+        let window = Window {
+            position: [0.0; 3],
+            axes,
+            half: [1.0, 1.0],
+            area: 0.0,
+            shaft: 0.0,
+            color: [0.7; 3],
+            gain: 1.0,
+            enabled: true,
+            circle: true,
+            sun,
+        };
+        assert_eq!(
+            window.evaluate([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.0, true),
+            [0.0; 3]
+        );
+        let (_, k) = window.sun_shaft([0.0, 0.0, 1.0]);
+        assert!((k - 1.0).abs() < 1e-5);
+        let (_, edge) = window.sun_shaft([0.0, 1.75, 1.0]);
+        assert!((edge - 0.5).abs() < 1e-5);
     }
 }
