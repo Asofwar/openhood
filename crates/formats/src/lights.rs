@@ -13,6 +13,16 @@ pub struct LightRecord {
 }
 
 impl LightRecord {
+    /// Light position in words 1 to 3, which every light constructor reads.
+    pub fn position(&self) -> [f32; 3] {
+        [0, 1, 2].map(|index| f32::from_bits(self.words[index]))
+    }
+
+    /// Light intensity in word 7.
+    pub fn intensity(&self) -> f32 {
+        f32::from_bits(self.words[6])
+    }
+
     /// Light color in words 4 to 6, which the lighting solver accumulates.
     pub fn color(&self) -> [f32; 3] {
         [3, 4, 5].map(|index| f32::from_bits(self.words[index]))
@@ -89,7 +99,9 @@ mod tests {
         for (kind, color) in lights {
             let mut record = [0u32; 32];
             record[0] = *kind;
+            record[1..4].copy_from_slice(&[0.5f32, 1.5, -2.0].map(f32::to_bits));
             record[4..7].copy_from_slice(&color.map(f32::to_bits));
+            record[7] = 11f32.to_bits();
             for word in record {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -113,6 +125,8 @@ mod tests {
         assert_eq!(lights.lights.len(), 2);
         assert_eq!(lights.lights[0].kind, 3);
         assert_eq!(lights.lights[0].color(), [1.0, 0.5, 0.25]);
+        assert_eq!(lights.lights[0].position(), [0.5, 1.5, -2.0]);
+        assert_eq!(lights.lights[0].intensity(), 11.0);
         assert_eq!(lights.lights[1].kind, 7);
         assert_eq!(lights.occluder_count, 1);
         assert_eq!(lights.occluder_words, [1, 9]);
