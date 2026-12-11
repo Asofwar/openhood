@@ -1,0 +1,511 @@
+[
+  {
+    "assembly": "ScriptCore",
+    "token": 100663297,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_SleepImpl",
+    "result": "i8",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663298,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_WakeImpl",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u64"
+      },
+      {
+        "name": "arg1",
+        "kind": "i8"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663299,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_GetCurrentTaskImpl",
+    "result": "u64",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663300,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_GetTickCountImpl",
+    "result": "i64",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663301,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_AddObjectImpl",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "ptr"
+      },
+      {
+        "name": "arg1",
+        "kind": "u64"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663302,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_LoadXmlAsDocument",
+    "result": "ptr",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u64"
+      },
+      {
+        "name": "arg1",
+        "kind": "u32"
+      },
+      {
+        "name": "arg2",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663303,
+    "class": "ScriptCore.Simulator",
+    "module": "Sims3Common.dll",
+    "entry_point": "Simulator_LoadXmlAsString",
+    "result": "cstr",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u64"
+      },
+      {
+        "name": "arg1",
+        "kind": "u32"
+      },
+      {
+        "name": "arg2",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663304,
+    "class": "ScriptCore.GameUtils",
+    "module": "Sims3Common.dll",
+    "entry_point": "GameUtils_GetProductFlags",
+    "result": "u32",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663305,
+    "class": "ScriptCore.GameUtils",
+    "module": "Sims3Common.dll",
+    "entry_point": "GameUtils_StartupComplete",
+    "result": "void",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663306,
+    "class": "ScriptCore.GameUtils",
+    "module": "Sims3Common.dll",
+    "entry_point": "GameUtils_TransitionToNotInWorldImpl",
+    "result": "void",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663307,
+    "class": "ScriptCore.GameUtils",
+    "module": "Sims3Common.dll",
+    "entry_point": "GameUtils_GetCommandLineSwitch",
+    "result": "ptr",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "wstr"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663308,
+    "class": "ScriptCore.GameUtils",
+    "module": "Sims3Common.dll",
+    "entry_point": "GameUtils_TransitionToLoadWorldImpl",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "wstr"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663309,
+    "class": "ScriptCore.World",
+    "module": "Sims3Common.dll",
+    "entry_point": "World_ResourceExistsImpl",
+    "result": "i8",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "aggregate:16"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663310,
+    "class": "ScriptCore.UIManager",
+    "module": "Sims3Common.dll",
+    "entry_point": "UIManager_GetMainWindowImpl",
+    "result": "u32",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663311,
+    "class": "ScriptCore.UIManager",
+    "module": "Sims3Common.dll",
+    "entry_point": "UIManager_GetClassIDImpl",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663312,
+    "class": "ScriptCore.UIManager",
+    "module": "Sims3Common.dll",
+    "entry_point": "UIManager_LoadLayoutAndAddToWindowByIDImpl",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u64"
+      },
+      {
+        "name": "arg1",
+        "kind": "u32"
+      },
+      {
+        "name": "arg2",
+        "kind": "u32"
+      },
+      {
+        "name": "arg3",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663313,
+    "class": "ScriptCore.UIManager",
+    "module": "Sims3Common.dll",
+    "entry_point": "UIManager_GetWindowByExportIDImpl",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      },
+      {
+        "name": "arg1",
+        "kind": "i32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663314,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_CreateStopwatch",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "i32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663315,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_DestroyStopwatch",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663316,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_StartStopwatch",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663317,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_StopStopwatch",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663318,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_ResetStopwatch",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663319,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_RestartStopwatch",
+    "result": "void",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663320,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_GetElapsedTimeStopwatch",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663321,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_GetElapsedTimeFloatStopwatch",
+    "result": "f32",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663322,
+    "class": "ScriptCore.StopWatch",
+    "module": "Sims3Common.dll",
+    "entry_point": "StopWatch_IsRunningStopwatch",
+    "result": "i8",
+    "arguments": [
+      {
+        "name": "arg0",
+        "kind": "u32"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663323,
+    "class": "ScriptCore.OnlineFeatures",
+    "module": "Sims3Common.dll",
+    "entry_point": "OnlineFeaturesHost_IsSims3ServiceUnreachable",
+    "result": "i8",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663324,
+    "class": "ScriptCore.OnlineFeatures",
+    "module": "Sims3Common.dll",
+    "entry_point": "OnlineFeaturesHost_IsStatusUpdateComplete",
+    "result": "i8",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663325,
+    "class": "ScriptCore.OnlineFeatures",
+    "module": "Sims3Common.dll",
+    "entry_point": "OnlineFeaturesHost_Login",
+    "result": "u32",
+    "arguments": [
+      {
+        "name": "user",
+        "kind": "wstr"
+      },
+      {
+        "name": "password",
+        "kind": "wstr"
+      },
+      {
+        "name": "errorMessage",
+        "kind": "ptr"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663326,
+    "class": "ScriptCore.SocialFeatures",
+    "module": "Sims3Common.dll",
+    "entry_point": "SocialFeaturesHost_GetAvailableTravelSlot",
+    "result": "i32",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "ScriptCore",
+    "token": 100663327,
+    "class": "ScriptCore.VideoRecorder",
+    "module": "Sims3Common.dll",
+    "entry_point": "VideoRecorder_GetSettings",
+    "result": "ptr",
+    "arguments": [],
+    "error": null
+  },
+  {
+    "assembly": "Fixture",
+    "token": 100663328,
+    "class": "Fixture.Native",
+    "module": "Sims3Common.dll",
+    "entry_point": "Fixture_Defaults",
+    "result": "f64",
+    "arguments": [
+      {
+        "name": "number",
+        "kind": "f64"
+      },
+      {
+        "name": "text",
+        "kind": "wstr"
+      },
+      {
+        "name": "ansi",
+        "kind": "cstr"
+      },
+      {
+        "name": "bstr",
+        "kind": "bstr"
+      },
+      {
+        "name": "address",
+        "kind": "ptr"
+      }
+    ],
+    "error": null
+  },
+  {
+    "assembly": "Fixture",
+    "token": 100663329,
+    "class": "Fixture.Native",
+    "module": "UTFConnector.dll",
+    "entry_point": "Fixture_Silent",
+    "result": "i32",
+    "arguments": [
+      {
+        "name": "text",
+        "kind": "wstr"
+      }
+    ],
+    "error": null
+  }
+]
