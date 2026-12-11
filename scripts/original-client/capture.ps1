@@ -7,17 +7,24 @@
 #   capture.ps1 -Phase Capture   save already loaded and paused: recall each bookmark,
 #                                capture walls up with roof, then walls down
 #   capture.ps1 -Phase Quit      close the client and wait until DCCache is free
+#   capture.ps1 -Phase Restore   undo a virtual display session left over by a failed run
+#
+# -VirtualDisplay (with Launch) runs the client on the virtual display while the
+# physical monitors stay dark; Quit and Restore undo it (virtual-display.ps1).
+# Capture needs an elevated PowerShell when another window holds the foreground lock.
 #
 # Paths come from OPENHOOD_GAME_DIR (installation) and OPENHOOD_USER_DIR (user
 # folder with DCCache and Saves) unless given as parameters.
 param(
-    [ValidateSet('Launch', 'Capture', 'Quit')][string]$Phase = 'Capture',
+    [ValidateSet('Launch', 'Capture', 'Quit', 'Restore')][string]$Phase = 'Capture',
     [string]$GameDir = $env:OPENHOOD_GAME_DIR,
     [string]$UserDir = $env:OPENHOOD_USER_DIR,
     [string]$OutDir,
     [string]$Executable = 'TS3W.exe',
     [int]$SettleMilliseconds = 2500,
-    [int]$TimeoutSeconds = 240
+    [int]$TimeoutSeconds = 240,
+    [switch]$VirtualDisplay,
+    [int]$SessionMinutes = 15
 )
 $ErrorActionPreference = 'Stop'
 $processName = [IO.Path]::GetFileNameWithoutExtension($Executable)
@@ -78,6 +85,7 @@ public static class OhWin {
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
 }
 '@
@@ -87,6 +95,9 @@ public static class OhWin {
 function Send-ClientKeys([IntPtr]$Window, [string]$Keys) {
     [void][OhWin]::SetForegroundWindow($Window)
     Start-Sleep -Milliseconds 300
+    if ([OhWin]::GetForegroundWindow() -ne $Window) {
+        throw 'Windows kept another window in front of the client; run -Phase Capture from an elevated PowerShell.'
+    }
     [System.Windows.Forms.SendKeys]::SendWait($Keys)
 }
 
@@ -114,8 +125,18 @@ function Save-ClientArea([IntPtr]$Window, [string]$Path) {
     $Path
 }
 
+if ($VirtualDisplay -or $Phase -in 'Quit', 'Restore') { . (Join-Path $PSScriptRoot 'virtual-display.ps1') }
+
 switch ($Phase) {
-    'Launch' { Start-Client }
+    'Launch' {
+        if ($VirtualDisplay) {
+            Enter-VirtualDisplay $SessionMinutes
+            try { Start-Client } catch { Exit-VirtualDisplay; throw }
+        } else {
+            Start-Client
+        }
+    }
+    'Restore' { Exit-VirtualDisplay }
     'Capture' {
         if (-not $OutDir) { throw 'Pass -OutDir for the captures.' }
         Initialize-Win32
@@ -133,16 +154,20 @@ switch ($Phase) {
         }
     }
     'Quit' {
-        $client = Get-Client
-        [void]$client.CloseMainWindow()
-        'If the client asks whether to save the town, answer "Just quit" to keep the fixture unchanged.'
-        $deadline = (Get-Date).AddMinutes(3)
-        while ((Get-Process -Id $client.Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 3
+        try {
+            $client = Get-Client
+            [void]$client.CloseMainWindow()
+            'If the client asks whether to save the town, answer "Just quit" to keep the fixture unchanged.'
+            $deadline = (Get-Date).AddMinutes(3)
+            while ((Get-Process -Id $client.Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Seconds 3
+            }
+            if (Get-Process -Id $client.Id -ErrorAction SilentlyContinue) { throw 'The client is still running.' }
+            $locked = Get-LockedCache
+            if ($locked) { throw "DCCache still locked: $($locked -join ', ')" }
+            'Client closed, DCCache free.'
+        } finally {
+            Exit-VirtualDisplay
         }
-        if (Get-Process -Id $client.Id -ErrorAction SilentlyContinue) { throw 'The client is still running.' }
-        $locked = Get-LockedCache
-        if ($locked) { throw "DCCache still locked: $($locked -join ', ')" }
-        'Client closed, DCCache free.'
     }
 }
