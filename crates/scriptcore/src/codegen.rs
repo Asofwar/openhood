@@ -847,6 +847,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32")],
                 "crate::world_name::is_installed(_arg0)",
             ),
+            ("ScriptCore.World", "World_IsPosInsideGreenhouseImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::is_pos_inside_greenhouse(crate::native::read_vector3(_arg0.0))",
+            ),
             ("ScriptCore.World", "World_GetTerrainTypeImpl") => (
                 Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::terrain_type(_arg0, _arg1, _arg2)",

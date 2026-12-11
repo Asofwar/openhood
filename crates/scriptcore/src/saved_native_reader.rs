@@ -189,7 +189,7 @@ pub(crate) mod footprints;
 pub(crate) mod swarm;
 
 /// Resolved position on an ordinary lot, with its room when the grid is available.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct SavedPlacedLocation {
     pub(super) lot: u64,
     pub(super) level: i32,
@@ -1735,6 +1735,55 @@ fn manager_for_position(
     selected.or((global != 0).then_some(global))
 }
 
+/// `World_IsPosInsideGreenhouseImpl` (`0x786D30`): the lot under the point
+/// keeps a greenhouse circle (`Lot+0x31C`) around the last object added to
+/// it whose catalog entry has bit 17 of the secondary OBJD flags
+/// (`0xACD140`, `0xB01FC0`). Without such an object the answer is false.
+#[cfg(native_stubs)]
+pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
+    let classify = || -> Option<bool> {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        let lot = manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            0,
+            position,
+        )?;
+        if lot == reader.global_object_group {
+            return Some(false);
+        }
+        let mut greenhouses = 0;
+        for object in reader.world.iter() {
+            let on_lot = if reader.dynamic.contains_key(&object.guid) {
+                reader.dynamic[&object.guid].manager == Some(lot)
+            } else {
+                object.group == lot
+            };
+            if !on_lot {
+                continue;
+            }
+            let catalog = object.catalog?;
+            if catalog.type_id != oh_formats::types::OBJD {
+                continue;
+            }
+            let bytes = crate::object_factory::saved_or_catalog(catalog).ok()??;
+            if oh_formats::objd::catalog_marks_greenhouse(&bytes).ok()? {
+                greenhouses += 1;
+            }
+        }
+        (greenhouses == 0).then_some(false)
+    };
+    classify().map_or_else(
+        || {
+            record_unimplemented("World_IsPosInsideGreenhouseImpl");
+            0
+        },
+        i8::from,
+    )
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
@@ -2814,8 +2863,38 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
     let Some(handle) = reader.world.handle_for_guid(guid) else {
         return;
     };
+    let previous = reader.world.world_pose(guid).map(|pose| pose.position);
+    if !reader.dynamic.contains_key(&guid) {
+        // A saved object moved to its own position keeps its Transform within
+        // the 1/65536 m tolerance (`0x959900`); its Location is only
+        // re-evaluated (`0xC8B140`), which must give the stored lot, level
+        // and room again.
+        let unparented = reader
+            .world
+            .get(handle)
+            .is_some_and(|object| object.transform.is_some_and(|t| t.parent.is_none()));
+        let unchanged = previous == Some(position)
+            && unparented
+            && reader.locations.get(&guid).is_some_and(|placed| {
+                manager_for_position(
+                    reader.global_object_group,
+                    &reader.lot_ids,
+                    reader.routing.as_ref(),
+                    0,
+                    position,
+                ) == Some(placed.lot)
+                    && crate::save_handles::dynamic_floor_location(placed.lot, position)
+                        .is_some_and(|(_, again)| again == *placed)
+            });
+        if !unchanged {
+            *reader
+                .unimplemented
+                .entry("Objects_SetPosition")
+                .or_default() += 1;
+        }
+        return;
+    }
     let supported = reader.dynamic.get(&guid).is_some_and(|dynamic| {
-        let previous = reader.world.world_pose(guid).map(|pose| pose.position);
         if !dynamic.has_transform || previous.is_none() {
             return false;
         }

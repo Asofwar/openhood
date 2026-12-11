@@ -106,6 +106,12 @@ pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 13) != 0)
 }
 
+/// TS3W builds a lot's greenhouse around an object whose catalog entry has
+/// bit 17 of the secondary flags (`0xB01FC0`).
+pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 17) != 0)
+}
+
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;

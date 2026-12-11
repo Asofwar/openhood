@@ -64,6 +64,24 @@ fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
 }
 
 #[test]
+fn bit_17_of_the_secondary_flags_marks_a_greenhouse() {
+    for (version, flags, expected) in [
+        (0x21, 1_u32 << 17, true),
+        (0x21, 1 << 13, false),
+        (0x19, 0, false),
+    ] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags_offset = catalog_fields(&mut body, version);
+        if version >= 0x1a {
+            body[flags_offset + 4..flags_offset + 8].copy_from_slice(&flags.to_le_bytes());
+        }
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::catalog_marks_greenhouse(&bytes).unwrap(), expected);
+        assert_eq!(objd::catalog_blocks_snow(&bytes).unwrap(), flags == 1 << 13);
+    }
+}
+
+#[test]
 fn preserves_directed_wall_cutout_rows_in_catalog_order() {
     let version = 0x19;
     let mut body = 0u32.to_le_bytes().to_vec();
