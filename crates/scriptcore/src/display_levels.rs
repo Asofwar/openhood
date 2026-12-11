@@ -79,12 +79,6 @@ impl DisplayLevels {
     pub(crate) fn basement_shown(&self) -> bool {
         self.current < 0
     }
-
-    /// The floors of a level take part in scene queries: every level from
-    /// the lowest up to the shown one.
-    pub(crate) fn level_enabled(&self, level: i32) -> bool {
-        level >= self.min && level <= self.current
-    }
 }
 
 /// Lots and the active lot of the mounted world.
@@ -166,8 +160,5 @@ mod tests {
         levels.change(true);
         levels.change(true);
         assert_eq!(levels.current, 1);
-        assert!(levels.level_enabled(1) && levels.level_enabled(-1));
-        levels.set(0);
-        assert!(!levels.level_enabled(1));
     }
 }
