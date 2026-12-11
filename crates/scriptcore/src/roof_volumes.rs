@@ -120,12 +120,14 @@ fn covers_pieces(
                     || min[axis].fract() != 0.0
                     || max[axis].fract() != 0.0
             })
-            || !matches!(style(piece.shape_ref)?, Some((1 | 5 | 6, 0)))
+            || !matches!(style(piece.shape_ref)?, Some((1 | 3 | 5 | 6, 0)))
         {
             known = false;
             continue;
         }
-        // The original second predicate removes the overhang from these orthogonal roofs.
+        // These kinds share the coverage predicates (vtable `+0x48`, `+0x50`)
+        // and differ only in which ends get the 0.5 overhang (`0xA485A0`),
+        // which the second predicate removes again.
         if (0..2).all(|axis| (min[axis]..=max[axis]).contains(&position[axis])) {
             return Ok(Some(true));
         }
@@ -167,6 +169,23 @@ mod tests {
         assert_eq!(check([8.0, 8.0], 1)?, Some(true));
         assert_eq!(check([8.0, 8.0], 2)?, Some(false));
         assert_eq!(check([4.0, 4.0], -1)?, Some(false));
+        // Kind 3 covers the same rectangle; kind 2 is not verified.
+        let kinds = [piece([2.0, 34.0], [7.0, 38.0], 1, 3)];
+        let kind = |point| {
+            covers_pieces(&kinds, [40, 40], point, 1, |shape| {
+                Ok(Some((u32::from(shape), 0)))
+            })
+        };
+        assert_eq!(kind([7.0, 34.0])?, Some(true));
+        assert_eq!(kind([32.8, 18.4])?, Some(false));
+        let unverified = [piece([2.0, 34.0], [7.0, 38.0], 1, 2)];
+        assert_eq!(
+            covers_pieces(&unverified, [40, 40], [32.8, 18.4], 1, |shape| Ok(Some((
+                u32::from(shape),
+                0
+            ))))?,
+            None
+        );
         Ok(())
     }
 
