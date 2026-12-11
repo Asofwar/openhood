@@ -47,8 +47,10 @@ pub enum Building {
     Roof,
     /// Walls up without roofs.
     WallsUp,
-    /// Ground-floor cutaway, the nearest viewer mode to the client's walls-down.
+    /// Ground-floor cutaway: walls facing the camera are cut away.
     Cutaway,
+    /// Ground floor with every wall lowered, the client's walls-down mode.
+    WallsDown,
 }
 
 impl ViewSet {

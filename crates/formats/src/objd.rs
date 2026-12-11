@@ -34,7 +34,18 @@ pub struct Object {
     pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
     pub wall_cutouts: Vec<WallCutout>,
+    /// Wall placement word: the fourth u32 from the end of the placement block after the
+    /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
+    pub wall_placement: u32,
 }
+
+/// Observed in every installed catalog: both bits are set on windows, paintings, mirrors,
+/// sconces, shelves and wall cabinets. Pool ladders, diving boards, base and island
+/// cabinets, easel frames and leaning boards have 0x4000 without 0x0002 and stand on the
+/// floor or a pool edge.
+pub const WALL_MOUNTED: u32 = 0x4002;
+/// Observed on every fence gate and on no door or window.
+pub const FENCE_GATE: u32 = 0x1000;
 
 /// One wall mask and the four placement coordinates stored with it.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +59,12 @@ impl Object {
     /// Visible entries with a Buy Mode category appear in the purchase catalog.
     pub fn in_buy_catalog(&self) -> bool {
         self.show_in_catalog && (self.function_categories != 0 || self.room_categories != 0)
+    }
+
+    /// Hangs on a wall or fills a wall opening (doors and windows), but is not a fence gate.
+    pub fn on_wall(&self) -> bool {
+        self.wall_placement & WALL_MOUNTED == WALL_MOUNTED
+            || (!self.wall_cutouts.is_empty() && self.wall_placement & FENCE_GATE == 0)
     }
 }
 
@@ -85,7 +102,9 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
     }
 
     let model_link = lookup(&keys, body.count()?)?;
-    body.skip(if version >= 0x1a { 24 } else { 20 })?;
+    let placement = body.take(if version >= 0x1a { 24 } else { 20 })?;
+    let wall_placement =
+        u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let cutouts = usize::from(body.byte()?);
     let mut wall_cutouts = Vec::with_capacity(cutouts);
     for _ in 0..cutouts {
@@ -122,6 +141,7 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
         speedtree,
         materials,
         wall_cutouts,
+        wall_placement,
     })
 }
 

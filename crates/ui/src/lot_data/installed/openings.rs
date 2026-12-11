@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Mat2, Vec2};
@@ -14,19 +14,25 @@ const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
 const ALPHA_CUTOFF: u8 = 77;
 
-pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> Vec<String> {
+/// Cuts door and window openings into the lot's walls. Returns the issues and the
+/// objects that hang on a wall or fill a wall opening (see [`objd::Object::on_wall`]).
+pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, BTreeSet<u32>) {
     let mut definitions = BTreeMap::new();
     let mut masks = BTreeMap::new();
     let mut issues = Vec::new();
+    let mut on_wall = BTreeSet::new();
     for object in &lot.objects {
         let key = object.model.0;
-        let cuts = definitions
+        let definition = definitions
             .entry(key)
             .or_insert_with(|| read_cutouts(vfs, key));
-        let cuts = match cuts {
-            Ok(cuts) => cuts,
+        let (cuts, hangs) = match definition {
+            Ok(definition) => (&definition.0, definition.1),
             Err(_) => continue, // The shared object loader reports missing definitions.
         };
+        if hangs {
+            on_wall.insert(object.id);
+        }
         for (index, cut) in cuts.iter().enumerate() {
             let Some(texture) = cut.mask else {
                 continue;
@@ -71,14 +77,16 @@ pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> Vec<String> {
             }
         }
     }
-    issues
+    (issues, on_wall)
 }
 
-fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Vec<WallCutout>> {
+fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<WallCutout>, bool)> {
     let entry = vfs
         .get(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
-    Ok(objd::parse(&vfs.read(&entry)?)?.wall_cutouts)
+    let object = objd::parse(&vfs.read(&entry)?)?;
+    let on_wall = object.on_wall();
+    Ok((object.wall_cutouts, on_wall))
 }
 
 fn cut_line(object: &ObjectSpec, cut: &WallCutout) -> Option<(u32, Vec2, Vec2)> {
