@@ -92,9 +92,17 @@ pub(super) fn begin_initialization(handle: u32) -> bool {
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {
-            reader.handle == handle
-                && reader.unresolved.is_empty()
-                && reader.unimplemented.is_empty()
+            let ready = reader.unresolved.is_empty() && reader.unimplemented.is_empty();
+            if reader.handle == handle && !ready {
+                // Names the operations that stop the saved world, as InitObjects does per object.
+                eprintln!(
+                    "Saved world blocked by {} missing and {:?} unrestored payloads and unsupported calls {:?}",
+                    reader.unresolved.missing,
+                    reader.unresolved.unrestored,
+                    reader.unimplemented
+                );
+            }
+            reader.handle == handle && ready
         })
     })
 }
@@ -129,6 +137,9 @@ struct Reader {
     particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
+    /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
+    #[cfg(native_stubs)]
+    camera_tuning: BTreeMap<u32, camera::CameraTuning>,
     #[cfg(native_stubs)]
     time_controllers: HashMap<u64, crate::time_controller::TimeController>,
     #[cfg(native_stubs)]
@@ -362,6 +373,8 @@ impl SavedNativeReader {
             particle_scene: swarm::Scene::default(),
             #[cfg(native_stubs)]
             applied_camera: None,
+            #[cfg(native_stubs)]
+            camera_tuning: BTreeMap::new(),
             #[cfg(native_stubs)]
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4062,6 +4075,27 @@ mod tests {
             set_position_and_target(target, target);
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
             assert_eq!(pose, SavedCameraView { eye, target });
+
+            use camera::{load_tuning, tuning, CameraTuning};
+            load_tuning(2, Some(Some(vec![1.0, 2.5])), 1);
+            load_tuning(0, Some(None), 0);
+            load_tuning(4, Some(Some(vec![9.0])), 1);
+            assert_eq!(
+                tuning(2),
+                Some(CameraTuning {
+                    values: vec![1.0, 2.5],
+                    flag: true
+                })
+            );
+            assert_eq!(
+                tuning(0),
+                Some(CameraTuning {
+                    values: Vec::new(),
+                    flag: false
+                })
+            );
+            assert_eq!(tuning(4), None);
+            assert!(can_post_load(handle));
             pose
         };
         assert_eq!(

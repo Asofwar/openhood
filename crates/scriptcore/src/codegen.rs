@@ -817,6 +817,11 @@ fn native_forwarder(
             &[AbiKind::WideString],
             "crate::world_load::request(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default());",
         ),
+        ("ScriptCore.CameraController", "Camera_LoadTuning") => (
+            Void,
+            &[Scalar("u32"), Pointer, Scalar("i8")],
+            "crate::saved_native_reader::camera::load_tuning(_arg0, unsafe { crate::native::float_array(_arg1) }, _arg2);",
+        ),
         ("ScriptCore.CameraController", "Camera_SetPositionAndTarget") => (
             Void,
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
@@ -1792,6 +1797,22 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn passes_camera_tuning_values_as_a_counted_float_array() {
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "Camera_LoadTuning", "void");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CameraController");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "u32"},
+            {"name": "vars", "kind": "ptr"},
+            {"name": "b", "kind": "i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::camera::load_tuning(_arg0, unsafe { crate::native::float_array(_arg1) }, _arg2);"
+        ));
     }
 
     #[test]

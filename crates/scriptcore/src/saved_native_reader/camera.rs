@@ -27,6 +27,54 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
     }
 }
 
+/// Values one camera mode controller received from `Camera_LoadTuning`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CameraTuning {
+    pub(crate) values: Vec<f32>,
+    pub(crate) flag: bool,
+}
+
+/// `Camera_LoadTuning` (`0x73D5B0` -> `0x96B580`) passes the script's values
+/// to the controller of camera mode `kind`: 0, 1 and 3 have one controller,
+/// 2 feeds two controllers the same values, and other kinds are ignored. A
+/// null array reaches the controller as zero values.
+pub(crate) fn load_tuning(kind: u32, values: Option<Option<Vec<f32>>>, flag: i8) {
+    let Some(values) = values else {
+        record_initialization_stub("Camera_LoadTuning");
+        return;
+    };
+    if kind > 3 {
+        return;
+    }
+    let accepted = READERS.lock().is_ok_and(|mut readers| {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.camera_tuning.insert(
+                kind,
+                CameraTuning {
+                    values: values.unwrap_or_default(),
+                    flag: flag != 0,
+                },
+            );
+        }
+        true
+    });
+    if !accepted {
+        record_initialization_stub("Camera_LoadTuning");
+    }
+}
+
+#[cfg(test)]
+pub(super) fn tuning(kind: u32) -> Option<CameraTuning> {
+    READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()?
+        .camera_tuning
+        .get(&kind)
+        .cloned()
+}
+
 /// `World_IsObjectOnScreenImpl` (`0x78AAB0`) tests the object's bounding sphere
 /// against the active view frustum (`0x68D130`). Before
 /// `Camera.RestorePersistedState` places the camera, no view looks at the saved

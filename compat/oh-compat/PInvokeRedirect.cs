@@ -119,7 +119,8 @@ namespace OpenHood.Compat
 
                 AdjustCommandLineReturn(module);
                 AdjustProductGenericReturn(module);
-                AdjustVisualOverrideParameters(module);
+                AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
+                AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 AdjustWeatherSettings(module);
                 foreach (var entry in aliases)
                 {
@@ -281,26 +282,28 @@ namespace OpenHood.Compat
             }
         }
 
-        // Mono passes a SafeArray float[] argument as a bare data pointer, so
+        // Mono passes a SafeArray float[] argument (element type R4, or unset for
+        // Camera_LoadTuning) as a bare data pointer, so
         // the native side would not know how many values the script sent.
-        private static void AdjustVisualOverrideParameters(ModuleDefinition module)
+        private static void AdjustFloatArrayParameter(ModuleDefinition module, string typeName, string entryPoint,
+            int parameterCount, int index)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return;
-            var world = module.GetType("ScriptCore.World");
-            if (world == null)
+            var type = module.GetType(typeName);
+            if (type == null)
                 return;
 
-            foreach (var method in world.Methods)
+            foreach (var method in type.Methods)
             {
                 var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.EntryPoint != "World_ObjectSetVisualOverride"
+                if (import == null || import.EntryPoint != entryPoint
                     || import.Module == null || !IsEngineImportModule(import.Module.Name))
                     continue;
-                var values = method.Parameters.Count == 3 ? method.Parameters[2] : null;
+                var values = method.Parameters.Count == parameterCount ? method.Parameters[index] : null;
                 var array = values == null ? null : values.MarshalInfo as SafeArrayMarshalInfo;
                 if (values == null || values.ParameterType.FullName != "System.Single[]"
-                    || array == null || array.ElementType != VariantType.R4)
+                    || array == null || (array.ElementType != VariantType.R4 && array.ElementType != VariantType.None))
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
                 values.MarshalInfo = new CustomMarshalInfo
