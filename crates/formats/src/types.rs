@@ -65,6 +65,7 @@ resource_types! {
     OBJD = 0x319E_4F1D => "OBJD",
     WORLD_TERRAIN_PAINT = 0x3D86_32D0 => "World terrain paint",
     WORLD_TERRAIN_MESH = 0xAE39_399F => "World terrain mesh",
+    WORLD_ROADS = 0x9063_660E => "World roads",
     LOT_OBJECTS = 0x4D1A_5589 => "Lot object placements",
     ROOF_STYLE = 0x91ED_BD3E => "Catalog roof style",
     LOT_GRID = 0xB125_533A => "Lot grid",
