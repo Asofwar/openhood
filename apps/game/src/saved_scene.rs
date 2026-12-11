@@ -191,6 +191,10 @@ extern "system" fn set_lot_detail_priority(lot: u64, priority: u32) -> i32 {
         let Ok(mut details) = requests.details.lock() else {
             return 0;
         };
+        if !details.contains(lot) {
+            // TS3W leaves lots its lot manager does not hold untouched.
+            return 1;
+        }
         if !details.set_priority(lot, priority) {
             return 0;
         }

@@ -89,6 +89,12 @@ impl Registry {
         Self { active, lots }
     }
 
+    /// Whether the world's lot manager holds `lot`. TS3W's
+    /// `World_LotSetDetailPriority` (`0x788600`) ignores other lot ids.
+    pub fn contains(&self, lot: u64) -> bool {
+        self.lots.contains_key(&lot)
+    }
+
     /// Sets the stock PlayerSim/Home/Active detail-priority flags for a known lot.
     pub fn set_priority(&mut self, lot: u64, priority: u32) -> bool {
         let Some(state) = self.lots.get_mut(&lot).filter(|_| priority & !7 == 0) else {
@@ -216,6 +222,7 @@ mod tests {
         assert_eq!(world.status(1, 1), Status::Unknown);
         assert!(world.set_priority(2, 2));
         assert!(!world.set_priority(99, 2));
+        assert!(world.contains(3) && !world.contains(u64::MAX));
         assert!(!world.set_priority(3, 8));
         let active = world.next_frame(0).unwrap();
         assert_eq!(active.lot, 1);
