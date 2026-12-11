@@ -107,6 +107,134 @@ pub(super) fn cast(
     best.0.map(|index| (index, best.1))
 }
 
+/// Nearest record on the segment from `eye` to `target`, with the hit point
+/// (`0x686FD0`). The direction is normalised and the hit is kept only below
+/// the full length. TS3W normalises with `rsqrtps` refined by two Newton
+/// steps, which agrees with the exact reciprocal square root to the last
+/// bits or so.
+pub(super) fn segment(
+    eye: [f32; 3],
+    target: [f32; 3],
+    mask: u32,
+    items: &[IndexItem],
+) -> Option<(usize, [f32; 3])> {
+    let delta: [f32; 3] = std::array::from_fn(|axis| target[axis] - eye[axis]);
+    if delta.iter().all(|value| value.abs() <= f32::EPSILON) {
+        return None;
+    }
+    let inverse_length = 1.0 / dot(delta, delta).sqrt();
+    let direction = delta.map(|value| value * inverse_length);
+    let (index, t) = cast(eye, direction, mask, items)?;
+    (t * inverse_length < 1.0).then(|| {
+        (
+            index,
+            std::array::from_fn(|axis| direction[axis] * t + eye[axis]),
+        )
+    })
+}
+
+/// Record met by the sight line, as `0x789DD0` reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SightHit {
+    pub(super) guid: u64,
+    pub(super) point: [f32; 3],
+    /// Record flags (`+0x34`): `0x4` wall, `0x10` window side, `0x2` floor.
+    pub(super) flags: u32,
+    /// The record's shape reports type `0x065BAD16` (slot 1 of its vtable).
+    pub(super) floor_shape: bool,
+}
+
+/// The sight test met state that OpenHood does not reproduce yet.
+#[derive(Debug, PartialEq)]
+pub(super) struct Unsupported;
+
+/// World behind a sight test: the index cast and the three ways through.
+pub(super) trait SightWorld {
+    /// First record between the two points (`0x686FD0` with kind `0x10`).
+    fn cast(&mut self, eye: [f32; 3], target: [f32; 3]) -> Result<Option<SightHit>, Unsupported>;
+    /// New eye behind a wall that a door lets the line through
+    /// (`0xB12360`, `0xB08B20`, `0x784B50`), or `None`.
+    fn through_door(
+        &mut self,
+        hit: &SightHit,
+        eye: [f32; 3],
+    ) -> Result<Option<[f32; 3]>, Unsupported>;
+    /// New eye behind a window (`0xC68990`, `0xC6DE30`, `0xB01770`,
+    /// `0xB12360`, `0x784B50`), or `None`.
+    fn through_window(
+        &mut self,
+        hit: &SightHit,
+        eye: [f32; 3],
+    ) -> Result<Option<[f32; 3]>, Unsupported>;
+    /// Floor tile at the point lets the line through (`0x789A80`).
+    fn open_floor(&mut self, point: [f32; 3]) -> Result<bool, Unsupported>;
+}
+
+/// `0x106C770`: a pass this close to the target counts as seeing it.
+const REACHED: f32 = 0.05;
+/// `0xFF2A58`: step past a record the line passes through.
+const STEP: f32 = 0.04;
+/// OpenHood stops a line that keeps passing records; TS3W has no limit.
+const MAX_PASSES: usize = 4096;
+
+/// `0x789DD0` with an empty ignore list given by `World_CanSeeObjectImpl`:
+/// the line must hit the target itself before its centre. Passing the
+/// line through an ignored record, an open floor, and with `pass_through`
+/// a door or a window, restarts it just beyond.
+pub(super) fn can_see(
+    world: &mut impl SightWorld,
+    mut eye: [f32; 3],
+    target: u64,
+    target_center: [f32; 3],
+    ignored: &[u64],
+    pass_through: bool,
+) -> Result<bool, Unsupported> {
+    for _ in 0..MAX_PASSES {
+        let Some(hit) = world.cast(eye, target_center)? else {
+            return Ok(false);
+        };
+        if hit.guid == target {
+            return Ok(true);
+        }
+        let step_from_hit = |eye: &mut [f32; 3]| {
+            let rest: [f32; 3] = std::array::from_fn(|axis| target_center[axis] - hit.point[axis]);
+            let length = dot(rest, rest).sqrt();
+            if REACHED > length {
+                return true;
+            }
+            let scale = STEP / length;
+            *eye = std::array::from_fn(|axis| scale * rest[axis] + hit.point[axis]);
+            false
+        };
+        if ignored.contains(&hit.guid) {
+            if step_from_hit(&mut eye) {
+                return Ok(true);
+            }
+            continue;
+        }
+        let passage = if pass_through && hit.flags & 0x4 != 0 {
+            Some(world.through_door(&hit, eye)?)
+        } else if pass_through && hit.flags & 0x10 != 0 {
+            Some(world.through_window(&hit, eye)?)
+        } else {
+            None
+        };
+        match passage {
+            Some(Some(next)) => eye = next,
+            Some(None) => return Ok(false),
+            None => {
+                if hit.flags & 0x2 == 0 || !hit.floor_shape || !world.open_floor(hit.point)? {
+                    return Ok(false);
+                }
+                if step_from_hit(&mut eye) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Err(Unsupported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +513,154 @@ mod tests {
         assert!(cast(ray.0, ray.1, mask, std::slice::from_ref(&capsule)).is_some());
         capsule.groups = vec![0x9_ffff, 0x8_ffff];
         assert_eq!(cast(ray.0, ray.1, mask, &[capsule]), None);
+    }
+    struct Scripted {
+        hits: Vec<Option<SightHit>>,
+        door: Option<[f32; 3]>,
+        floor: bool,
+        eyes: Vec<[f32; 3]>,
+    }
+
+    impl SightWorld for Scripted {
+        fn cast(&mut self, eye: [f32; 3], _: [f32; 3]) -> Result<Option<SightHit>, Unsupported> {
+            self.eyes.push(eye);
+            Ok(self.hits.remove(0))
+        }
+        fn through_door(
+            &mut self,
+            _: &SightHit,
+            _: [f32; 3],
+        ) -> Result<Option<[f32; 3]>, Unsupported> {
+            Ok(self.door)
+        }
+        fn through_window(
+            &mut self,
+            _: &SightHit,
+            _: [f32; 3],
+        ) -> Result<Option<[f32; 3]>, Unsupported> {
+            Err(Unsupported)
+        }
+        fn open_floor(&mut self, _: [f32; 3]) -> Result<bool, Unsupported> {
+            Ok(self.floor)
+        }
+    }
+
+    fn hit(guid: u64, point: [f32; 3], flags: u32) -> Option<SightHit> {
+        Some(SightHit {
+            guid,
+            point,
+            flags,
+            floor_shape: flags & 0x2 != 0,
+        })
+    }
+
+    fn scripted(hits: Vec<Option<SightHit>>) -> Scripted {
+        Scripted {
+            hits,
+            door: None,
+            floor: false,
+            eyes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_line_must_reach_the_target_itself() {
+        let center = [0.0, 1.0, 0.0];
+        let mut world = scripted(vec![hit(7, [1.0, 1.0, 0.0], 0x40)]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], true),
+            Ok(true)
+        );
+        let mut world = scripted(vec![None]);
+        assert_eq!(
+            can_see(&mut world, [0.0, 1.5, 0.0], 7, center, &[], true),
+            Ok(false)
+        );
+        let mut world = scripted(vec![hit(9, [3.0, 1.0, 0.0], 0x40)]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], true),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn passes_restart_just_beyond_the_record() {
+        let center = [0.0, 1.0, 0.0];
+        let mut world = scripted(vec![
+            hit(9, [3.0, 1.0, 0.0], 0x40),
+            hit(7, [1.0, 1.0, 0.0], 0x40),
+        ]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[9], false),
+            Ok(true)
+        );
+        assert_eq!(world.eyes[1], [2.96, 1.0, 0.0]);
+        let mut world = scripted(vec![hit(9, [0.03, 1.0, 0.0], 0x40)]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[9], false),
+            Ok(true)
+        );
+
+        let floor = || hit(3, [0.0, 2.0, 0.0], 0x2);
+        let mut world = scripted(vec![floor(), hit(7, [0.0, 1.5, 0.0], 0x40)]);
+        world.floor = true;
+        assert_eq!(
+            can_see(&mut world, [0.0, 3.0, 0.0], 7, center, &[], false),
+            Ok(true)
+        );
+        let mut world = scripted(vec![floor()]);
+        assert_eq!(
+            can_see(&mut world, [0.0, 3.0, 0.0], 7, center, &[], false),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn doors_and_windows_pass_only_when_asked() {
+        let center = [0.0, 1.0, 0.0];
+        let wall = || hit(4, [3.0, 1.0, 0.0], 0x4);
+        let mut world = scripted(vec![wall(), hit(7, [1.0, 1.0, 0.0], 0x40)]);
+        world.door = Some([2.5, 1.0, 0.0]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], true),
+            Ok(true)
+        );
+        assert_eq!(world.eyes[1], [2.5, 1.0, 0.0]);
+        let mut world = scripted(vec![wall()]);
+        world.door = Some([2.5, 1.0, 0.0]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], false),
+            Ok(false)
+        );
+        let mut world = scripted(vec![hit(5, [3.0, 1.0, 0.0], 0x10)]);
+        assert_eq!(
+            can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], true),
+            Err(Unsupported)
+        );
+    }
+
+    #[test]
+    fn segments_stop_short_of_the_target() {
+        let capsule = item(
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+            1.5625,
+            0x9_0040,
+            Shape::Capsule {
+                radius: 0.35,
+                half_height: 0.9,
+            },
+        );
+        let items = [capsule];
+        let mask = LINE_OF_SIGHT_MASK | ENABLED;
+        let (index, point) = segment([5.0, 0.0, 0.0], [0.0; 3], mask, &items).unwrap();
+        assert_eq!(index, 0);
+        assert!((point[0] - 0.35).abs() < 1e-5);
+        assert_eq!(
+            segment([5.0, 0.0, 0.0], [0.4, 0.0, 0.0], mask, &items),
+            None
+        );
+        // A sim's eyes look down at its own centre from inside its capsule.
+        assert_eq!(segment([0.0, 0.79, 0.01], [0.0; 3], mask, &items), None);
     }
 }
