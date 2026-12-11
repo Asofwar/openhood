@@ -54,23 +54,24 @@ pub enum Occluder {
         center: [f32; 3],
         /// Words 4 to 6, normalised into `+0x60`.
         normal: [f32; 3],
-        /// Word 7, stored at `+0x70`.
-        radius: f32,
-        /// Word 13, stored at `+0x10`.
-        value: f32,
+        /// Word 7, the squared radius, stored at `+0x70`.
+        radius_squared: f32,
+        /// Word 13, the slab thickness, stored at `+0x10`.
+        thickness: f32,
     },
     /// Kind 1, `Lighting/3DRectOccluder`.
     Rect {
-        /// Words 1 to 3, stored at `+0x20`.
-        first: [f32; 3],
-        /// Words 4 to 6, normalised into `+0x30`.
-        direction: [f32; 3],
-        /// Words 7 to 9, stored at `+0x40`.
-        third: [f32; 3],
-        /// Words 10 to 12, stored at `+0x50`.
-        center: [f32; 3],
-        /// Word 13, stored at `+0x10`.
-        value: f32,
+        /// Words 1 to 3, the corner, stored at `+0x20`.
+        corner: [f32; 3],
+        /// Words 4 to 6, the normal, normalised into `+0x30`.
+        normal: [f32; 3],
+        /// Words 7 to 9, the first axis, stored at `+0x40`. Its length is
+        /// the reciprocal size.
+        u: [f32; 3],
+        /// Words 10 to 12, the second axis, stored at `+0x50`.
+        v: [f32; 3],
+        /// Word 13, the slab thickness, stored at `+0x10`.
+        thickness: f32,
     },
     /// Any other kind, which the solver skips.
     Skipped(u32),
@@ -94,15 +95,15 @@ fn occluder(words: &[u32]) -> Occluder {
         0 => Occluder::Disc {
             center: vector(1),
             normal: vector(4),
-            radius: float(7),
-            value: float(13),
+            radius_squared: float(7),
+            thickness: float(13),
         },
         1 => Occluder::Rect {
-            first: vector(1),
-            direction: vector(4),
-            third: vector(7),
-            center: vector(10),
-            value: float(13),
+            corner: vector(1),
+            normal: vector(4),
+            u: vector(7),
+            v: vector(10),
+            thickness: float(13),
         },
         kind => Occluder::Skipped(kind),
     }
@@ -219,14 +220,14 @@ mod tests {
             Occluder::Disc {
                 center: [1.0, 0.0, 0.0],
                 normal: [0.0; 3],
-                radius: 0.25,
-                value: 2.0,
+                radius_squared: 0.25,
+                thickness: 2.0,
             }
         );
         assert!(matches!(
             occluders[1],
             Occluder::Rect {
-                center: [3.0, 0.0, 0.0],
+                v: [3.0, 0.0, 0.0],
                 ..
             }
         ));

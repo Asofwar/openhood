@@ -169,7 +169,7 @@ fn dot(a: V3, b: V3) -> f32 {
 fn rsqrt(x: f32, steps: u32) -> f32 {
     let mut r = 1.0 / x.sqrt();
     for _ in 0..steps {
-        r += 0.5 * r * (1.0 - x * r * r);
+        r += (1.0 - r * r * x) * (0.5 * r);
     }
     r
 }
@@ -1202,6 +1202,76 @@ impl ObjectOccluder {
     }
 }
 
+/// `(x·r0 + y·r1) + z·r2`: a direction in lot space.
+fn rotate(m: [V3; 4], v: V3) -> V3 {
+    add(add(scale(m[0], v[0]), scale(m[1], v[1])), scale(m[2], v[2]))
+}
+
+/// Unit vector with the two-step `rsqrtps` of the occluder setters.
+fn normalize(v: V3) -> V3 {
+    scale(v, rsqrt(dot(v, v), 2))
+}
+
+impl ObjectOccluder {
+    /// A `LITE` rectangle record in lot space `m` (`0x69AD80`): corner
+    /// `corner` (words 1–3), normal (4–6), axes `u` (7–9) and `v` (10–12),
+    /// whose lengths are the reciprocal sizes, slab thickness (13).
+    pub fn rect(corner: V3, normal: V3, u: V3, v: V3, thickness: f32, m: [V3; 4]) -> Self {
+        let normal = rotate(m, normalize(normal));
+        let size = |a: V3| rcp2(dot(a, a).sqrt());
+        let (su, sv) = (size(u), size(v));
+        let (nu, nv) = (normalize(u), normalize(v));
+        let axes = [rotate(m, nu), rotate(m, nv)];
+        let center = add(add(scale(nu, su * 0.5), corner), scale(nv, sv * 0.5));
+        let p1 = transform(m, center);
+        let normal = normalize(normal);
+        let p2 = add(scale(normal, thickness), p1);
+        let missed = |p: V3| {
+            let a = sub(p, scale(scale(axes[0], su), 2.0));
+            sub(a, scale(scale(axes[1], sv), 2.0))
+        };
+        let (hu, hv) = (su * 0.5, sv * 0.5);
+        Self::Rect {
+            slab: thickness != 0.0,
+            points: [p1, p2],
+            normal,
+            axes,
+            half: [hu, hv, hu, hv],
+            missed: [missed(p1), missed(p2)],
+        }
+    }
+
+    /// A `LITE` disc record in lot space `m` (`0x69BA30`): centre (words
+    /// 1–3), normal (4–6), squared radius (7), slab thickness (13).
+    pub fn disc(center: V3, normal: V3, radius_squared: f32, thickness: f32, m: [V3; 4]) -> Self {
+        let c = transform(m, center);
+        let n = normalize(rotate(m, normalize(normal)));
+        let p2 = add(scale(n, thickness), c);
+        let axis = if n[1] > n[0] && n[2] > n[0] {
+            [1.0, 0.0, 0.0]
+        } else if n[0] > n[1] && n[2] > n[1] {
+            [0.0, 1.0, 0.0]
+        } else if n[0] > n[2] && n[1] > n[2] {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0; 3]
+        };
+        let cross = [
+            axis[2] * n[1] - axis[1] * n[2],
+            axis[0] * n[2] - axis[2] * n[0],
+            axis[1] * n[0] - axis[0] * n[1],
+        ];
+        let edge = scale(cross, radius_squared * 5.0);
+        Self::Disc {
+            slab: thickness != 0.0,
+            points: [c, p2],
+            normal: n,
+            radius_squared,
+            missed: [add(c, edge), add(edge, p2)],
+        }
+    }
+}
+
 /// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
 /// object passes, `None` when the light is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
@@ -1729,5 +1799,62 @@ mod tests {
         };
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.5, 0.0]), 0.0);
+    }
+    #[test]
+    fn lite_occluders_move_into_lot_space() {
+        let m = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [10.0, 0.0, 20.0],
+        ];
+        let rect = ObjectOccluder::rect(
+            [0.0, 1.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.25],
+            0.0,
+            m,
+        );
+        let ObjectOccluder::Rect {
+            points,
+            half,
+            axes,
+            slab,
+            ..
+        } = rect
+        else {
+            unreachable!()
+        };
+        assert!(!slab);
+        assert_eq!(axes, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(half, [1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(points[0], [11.0, 1.0, 22.0]);
+        assert_eq!(
+            rect.transmission([11.0, 3.0, 22.0], [11.0, -1.0, 22.0]),
+            0.0
+        );
+        assert_eq!(
+            rect.transmission([14.0, 3.0, 22.0], [14.0, -1.0, 22.0]),
+            1.0
+        );
+        let disc = ObjectOccluder::disc([1.0, 2.0, 3.0], [0.0, 3.0, 0.0], 0.25, 0.5, m);
+        let ObjectOccluder::Disc {
+            points,
+            normal,
+            missed,
+            ..
+        } = disc
+        else {
+            unreachable!()
+        };
+        assert_eq!(points, [[11.0, 2.0, 23.0], [11.0, 2.5, 23.0]]);
+        assert_eq!(normal, [0.0, 1.0, 0.0]);
+        assert_eq!(missed, points);
+        let tilted = ObjectOccluder::disc([0.0; 3], [1.0, 2.0, 3.0], 1.0, 0.0, m);
+        let ObjectOccluder::Disc { missed, normal, .. } = tilted else {
+            unreachable!()
+        };
+        assert!((dot(sub(missed[0], [10.0, 0.0, 20.0]), normal)).abs() < 1e-5);
     }
 }
