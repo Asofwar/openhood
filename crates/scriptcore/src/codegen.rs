@@ -512,6 +512,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "i8::from(crate::saved_native_reader::component_queries::lot_was_refreshed(_arg0))",
             ),
+            ("ScriptCore.World", "World_IsOnRoofImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::is_on_roof(_arg0))",
+            ),
             ("ScriptCore.World", "World_GetObjectTombRoomIdImpl") => (
                 Scalar("i16"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
@@ -1122,6 +1126,11 @@ fn native_forwarder(
             &[Scalar("u32")],
             "crate::windows::custom_control_id(_arg0)",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetChildByIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i8")],
+            "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
+        ),
         ("ScriptCore.UIManager", "UIManager_DestroyWindowImpl") => (
             Void,
             &[Scalar("u32")],
@@ -1679,6 +1688,13 @@ mod tests {
             ),
             (
                 "ScriptCore.World",
+                "World_IsOnRoofImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::is_on_roof(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
                 "World_GetObjectTombRoomIdImpl",
                 "i16",
                 json!([{"name": "id", "kind": "u64"}]),
@@ -1863,6 +1879,16 @@ mod tests {
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
                 "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_GetChildByIDImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "id", "kind": "u32"},
+                    {"name": "recursive", "kind": "i8"}
+                ]),
+                "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
             ),
             (
                 "UIManager_GetCursorPositionImpl",

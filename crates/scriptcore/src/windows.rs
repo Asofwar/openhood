@@ -69,12 +69,24 @@ pub(crate) fn custom_control_id(_handle: u32) -> u32 {
     0
 }
 
-/// `UIManager_DestroyWindowImpl` (`0x779430`) ignores handles without a live
-/// window. Tearing down a headless window and its layout is not modelled.
-pub(crate) fn destroy_window(handle: u32) {
-    if class_id(handle) != 0 {
-        crate::saved_native_reader::record_initialization_stub("UIManager_DestroyWindowImpl");
+/// `UIManager_DestroyWindowImpl` (`0x779430`) releases the reference that a
+/// handle lookup (`GetMainWindowImpl` `0x779540`, `GetChildByIDImpl`
+/// `0x77A7D0`) added before returning the handle. The window itself stays
+/// held by its parent, so nothing a script can observe changes.
+pub(crate) fn destroy_window(_handle: u32) {}
+
+/// TS3W's native UI host gives the main window child windows that no layout
+/// describes, among them the scene window (`0x034B248B`) and the top UI
+/// window (`0x0372D500`). The headless host creates none of them: this is an
+/// OpenHood decision, so a direct child of the main window is never found.
+/// `UIManager_GetChildByIDImpl` (`0x77A7D0`) returns 0 for a handle without a
+/// live window. Children of layout windows and recursive searches are not
+/// modelled.
+pub(crate) fn child_by_id(handle: u32, _id: u32, recursive: bool) -> u32 {
+    if class_id(handle) != 0 && (handle != MAIN_WINDOW || recursive) {
+        crate::saved_native_reader::record_unimplemented("UIManager_GetChildByIDImpl");
     }
+    0
 }
 
 /// The headless host has no pointer device. Its cursor rests at the screen
@@ -216,6 +228,16 @@ mod tests {
         assert_eq!(custom_control_id(0), 0);
         assert_eq!(custom_control_id(main_window()), 0);
         destroy_window(0);
+        destroy_window(main_window());
+    }
+
+    #[test]
+    fn the_headless_main_window_has_no_native_children() {
+        for id in [0x034B_248B, 0x0372_D500] {
+            assert_eq!(child_by_id(main_window(), id, false), 0);
+            assert_eq!(child_by_id(0, id, false), 0);
+            assert_eq!(child_by_id(u32::MAX, id, true), 0);
+        }
     }
 
     #[test]

@@ -305,6 +305,20 @@ pub(crate) fn tomb_room(guid: u64) -> i16 {
     })
 }
 
+/// Location flag (`+0x2C` bit 5) that routing sets when a Sim stands on a roof.
+const ON_ROOF: u32 = 0x20;
+
+/// `World_IsOnRoofImpl` (`0x7850C0`): an object with a Location component and
+/// its roof flag. The loader keeps the saved flags, and only native routing
+/// (`0xC89620` from `0xD04290` and `0xD06120`) changes the bit afterwards.
+pub(crate) fn is_on_roof(guid: u64) -> bool {
+    super::with_object(guid, |object| on_roof(object.location)).unwrap_or(false)
+}
+
+fn on_roof(location: Option<oh_world::native_objects::NativeLocation>) -> bool {
+    location.is_some_and(|location| location.flags & ON_ROOF != 0)
+}
+
 /// `World_LotWasRefreshedImpl`: whether loading the lot refreshed its catalog objects.
 pub(crate) fn lot_was_refreshed(lot: u64) -> bool {
     let Ok(readers) = READERS.lock() else {
@@ -414,6 +428,23 @@ pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_roof_flag_puts_an_object_on_a_roof() {
+        use oh_world::native_objects::NativeLocation;
+        let at = |flags| {
+            Some(NativeLocation {
+                flags,
+                x: 1.0,
+                z: 2.0,
+                level: 1,
+            })
+        };
+        assert!(on_roof(at(0x20)));
+        assert!(on_roof(at(0x32)));
+        assert!(!on_roof(at(0x92)));
+        assert!(!on_roof(None));
+    }
 
     #[test]
     fn finds_the_first_saved_child_in_a_slot_but_not_an_effect() {
