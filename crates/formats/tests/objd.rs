@@ -27,6 +27,32 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn reads_the_wall_placement_word_in_both_block_sizes() {
+    for version in [0x19, 0x21] {
+        for (wall, cutouts, on_wall) in [
+            (0, 0, false),
+            (0x0002, 0, false),
+            (0xCC02, 0, true),
+            (0x4000, 0, true),
+            (0x0002, 2, true),
+            (0x1002, 2, false),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            placed_catalog_fields(&mut body, version, wall, cutouts);
+            let object = objd::parse(&keyed_resource(version, body, &[OBJK])).unwrap();
+            assert_eq!(object.wall_placement, wall);
+            assert_eq!(object.wall_cutouts.len(), usize::from(cutouts));
+            assert_eq!(object.function_categories, 0x800);
+            assert_eq!(
+                object.on_wall(),
+                on_wall,
+                "{version:#x} {wall:#x} {cutouts}"
+            );
+        }
+    }
+}
+
+#[test]
 fn distinguishes_complate_texture_inputs() {
     let diffuse = Tgi {
         type_id: types::DDS,
@@ -169,6 +195,10 @@ proptest! {
 }
 
 fn catalog_fields(body: &mut Vec<u8>, version: u32) {
+    placed_catalog_fields(body, version, 0, 0);
+}
+
+fn placed_catalog_fields(body: &mut Vec<u8>, version: u32, wall_placement: u32, cutouts: u8) {
     body.push(0); // InstanceName (empty).
     body.extend(0x0Fu32.to_le_bytes());
     body.extend(0x1234u64.to_le_bytes());
@@ -181,11 +211,18 @@ fn catalog_fields(body: &mut Vec<u8>, version: u32) {
     body.push(1); // ShowInCatalog.
     body.extend([0; 29]);
     body.extend(0u32.to_le_bytes()); // OBJK index.
-    body.extend([0; 20]);
     if version >= 0x1A {
         body.extend([0; 4]);
     }
-    body.extend([0; 14]);
+    body.extend([0; 4]);
+    body.extend(wall_placement.to_le_bytes());
+    body.extend([0; 12]);
+    body.push(cutouts);
+    for _ in 0..cutouts {
+        body.extend([0; 20]);
+        body.extend(u32::MAX.to_le_bytes()); // No mask.
+    }
+    body.extend([0; 13]);
     body.extend(0x800u32.to_le_bytes());
     body.extend([0; 28]); // Subcategories and build category.
 }

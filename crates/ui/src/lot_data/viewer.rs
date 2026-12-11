@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -609,6 +609,7 @@ fn prepare_open_lot(
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
     let mut wall_elevations = BTreeMap::new();
+    let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -650,7 +651,9 @@ fn prepare_open_lot(
             rooms.assign(&mut lot);
             wall_cutaways = rooms.wall_cutaways;
         }
-        structure_issues.extend(installed::openings::apply(&mut lot, &vfs));
+        let (issues, hanging) = installed::openings::apply(&mut lot, &vfs);
+        structure_issues.extend(issues);
+        on_wall = hanging;
         if let Some(roof) = parts.roof {
             let (issues, gable) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
@@ -1162,6 +1165,7 @@ fn prepare_open_lot(
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.apply_placement_diffuse(&object_appearance.diffuse);
+    objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
     } else {
@@ -2210,6 +2214,8 @@ impl OpenLot {
                 objects::ObjectFrame::default(),
             )
         } else {
+            self.objects
+                .hide_wall_objects(matches!(options.view, BuildingView::WallsDown(_)));
             self.objects.update_with_terrain_shadow(
                 &self.assets,
                 camera,

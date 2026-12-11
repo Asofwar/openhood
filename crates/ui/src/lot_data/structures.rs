@@ -183,7 +183,8 @@ impl Structures {
                     _ => None,
                 };
             }
-            if part.stub != walls_down {
+            // Only walls have lowered copies; floors are shared by every view.
+            if part.kind == StructureKind::Wall && part.stub != walls_down {
                 return None;
             }
             if part
@@ -952,6 +953,25 @@ mod tests {
         assert!(visible_wall_heights(&structures, &visible)
             .iter()
             .all(|&(.., top)| top > WALLS_DOWN_HEIGHT));
+        Ok(())
+    }
+
+    #[test]
+    fn walls_down_keeps_the_floors_of_the_cutaway() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let structures = prepare_structures(&lot)?.unwrap();
+        let eye = [lot.size[0] as f32 * 0.5, 30., -10.];
+        let floors = |view| -> Result<Vec<usize>> {
+            let mut visible = Vec::new();
+            structures.visible_parts(eye, view, RoofVisibility::Hidden, &mut visible)?;
+            Ok(visible
+                .into_iter()
+                .filter(|&i| structures.parts[i].kind == StructureKind::Floor)
+                .collect())
+        };
+        let cutaway = floors(BuildingView::Cutaway(1))?;
+        assert!(!cutaway.is_empty());
+        assert_eq!(floors(BuildingView::WallsDown(1))?, cutaway);
         Ok(())
     }
 

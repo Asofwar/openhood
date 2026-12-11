@@ -340,6 +340,9 @@ pub struct LotObjects {
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
+    /// Placement IDs of objects that hang on a wall or fill a wall opening.
+    wall_objects: BTreeSet<u32>,
+    hide_wall_objects: bool,
 }
 
 impl LotObjects {
@@ -356,6 +359,8 @@ impl LotObjects {
             images: BTreeMap::new(),
             lod_distance,
             world_heading: 0.,
+            wall_objects: BTreeSet::new(),
+            hide_wall_objects: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -365,6 +370,17 @@ impl LotObjects {
         for placement in &mut self.placements {
             placement.diffuse = materials.get(&placement.id).copied();
         }
+    }
+
+    /// Marks placements that hang on a wall or fill a wall opening.
+    pub(super) fn set_wall_objects(&mut self, ids: BTreeSet<u32>) {
+        self.wall_objects = ids;
+    }
+
+    /// Hides the marked wall objects while walls are lowered. The original client hides
+    /// wall-mounted objects, doors and windows with the walls they belong to.
+    pub(super) fn hide_wall_objects(&mut self, hide: bool) {
+        self.hide_wall_objects = hide;
     }
 
     pub(super) fn set_world_heading(&mut self, heading: f32) {
@@ -543,7 +559,9 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         for (placement_index, placement) in self.placements.iter().enumerate() {
-            if levels.is_some_and(|levels| !levels.contains(&placement.level)) {
+            if levels.is_some_and(|levels| !levels.contains(&placement.level))
+                || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
+            {
                 frame.objects.insert(placement.id, ObjectStatus::Hidden);
                 continue;
             }
