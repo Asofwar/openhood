@@ -3585,23 +3585,36 @@ impl QueryCandidates {
         Some(candidates)
     }
 
-    /// Sorts spatial matches given as `(guid, in range, VisualState bit 0)`.
-    /// A shape out of range or hidden from queries is skipped. A single
-    /// match does not depend on the traversal order of the native index;
-    /// the order of several matches is not modelled.
-    fn add_range_matches(&mut self, matches: impl IntoIterator<Item = (u64, Option<bool>, bool)>) {
+    /// Sorts spatial matches into the traversal order of the native index.
+    /// Each match is `(guid, in range, VisualState bit 0, index node)`. A
+    /// shape out of range or hidden from queries is skipped. Matches in
+    /// distinct nodes follow the depth-first order of the tree; matches that
+    /// share a node, or whose node is unknown, keep the original insertion
+    /// order, which is not modelled, and stay uncertain.
+    fn add_range_matches(
+        &mut self,
+        matches: impl IntoIterator<Item = (u64, Option<bool>, bool, Option<IndexNode>)>,
+    ) {
         let mut inside = Vec::new();
-        for (guid, range, query_visible) in matches {
+        for (guid, range, query_visible, node) in matches {
             match range {
-                Some(true) if query_visible => inside.push(guid),
+                Some(true) if query_visible => inside.push((guid, node)),
                 Some(_) => (),
                 None => self.uncertain.push(guid),
             }
         }
-        if inside.len() == 1 {
-            self.confirmed.append(&mut inside);
+        let mut ordered = inside
+            .iter()
+            .map(|(guid, node)| Some((node.clone()?, *guid)))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        ordered.sort();
+        if ordered.len() == inside.len() && ordered.windows(2).all(|pair| pair[0].0 != pair[1].0) {
+            self.confirmed
+                .extend(ordered.into_iter().map(|(_, guid)| guid));
         } else {
-            self.uncertain.append(&mut inside);
+            self.uncertain
+                .extend(inside.into_iter().map(|(guid, _)| guid));
         }
     }
 
@@ -3831,7 +3844,16 @@ pub(crate) fn query_in_range(
                         }
                     }
                 });
-            (guid, range, query_visible)
+            let node = reader
+                .spatial_shapes
+                .get(&guid)
+                .filter(|shape| matches!(shape, SavedSpatialShape::Human))
+                .zip(reader.world.world_pose(guid))
+                .and_then(|(_, pose)| {
+                    let center = human_shape_center(pose.position, pose.up);
+                    index_node(center, HUMAN_BOUNDING_RADIUS)
+                });
+            (guid, range, query_visible, node)
         }));
     })
     .map_or(std::ptr::null_mut(), |candidates| {
@@ -3849,10 +3871,63 @@ fn box_in_range(position: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool
     compare_range(dx * dx + dy * dy + dz * dz, radius)
 }
 
+const HUMAN_HALF_HEIGHT: f32 = 0.9;
+const HUMAN_CAPSULE_RADIUS: f32 = 0.35;
+/// `0x6827A0` stores the squared sum of the capsule's radius and half
+/// height as the bounding radius of the shape.
+const HUMAN_BOUNDING_RADIUS: f32 = HUMAN_HALF_HEIGHT + HUMAN_CAPSULE_RADIUS;
+/// `0x681A70`, called from the world constructor `0x6822B0`.
+const INDEX_SIZE: f32 = 4096.0;
+const INDEX_DEPTHS: i16 = 11;
+
+fn human_shape_center(position: [f32; 3], up: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| position[axis] + HUMAN_HALF_HEIGHT * up[axis])
+}
+
+/// The node of the TS3W loose quadtree (`0x6811D0`) that holds a shape,
+/// as the child quadrants from the root. Child `k` is `2 * (z > cz) + (x > cx)`;
+/// a query visits a node's own list before its children in that order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexNode(Vec<u8>);
+
+/// Follows `0x6818F0`: a shape outside the index area or larger than it is
+/// not inserted. From the root at the centre, the shape moves into the child
+/// quadrant on its side while that child's loose square (half size
+/// `0.75 * size / 2^depth`) contains its bounding circle (`0x680EC0`), up to
+/// depth 10.
+fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
+    let inside = center
+        .into_iter()
+        .all(|value| (0.0..=INDEX_SIZE).contains(&value));
+    if !inside || radius * radius >= INDEX_SIZE * INDEX_SIZE {
+        return None;
+    }
+    let [x, _, z] = center;
+    let (mut node_x, mut node_z) = (INDEX_SIZE * 0.5, INDEX_SIZE * 0.5);
+    let mut path = Vec::new();
+    let mut depth: i16 = 0;
+    while depth + 1 < INDEX_DEPTHS {
+        let span = INDEX_SIZE / f32::from(2_i16 << depth);
+        let offset = span * 0.5;
+        let loose = span * 1.5 * 0.5;
+        let right = (node_x - x).is_sign_negative();
+        let far = (node_z - z).is_sign_negative();
+        let side = |positive: bool| if positive { 1.0 } else { -1.0 };
+        let child_x = side(right) * offset + node_x;
+        let child_z = side(far) * offset + node_z;
+        if loose - radius < (x - child_x).abs().max((z - child_z).abs()) {
+            break;
+        }
+        path.push(u8::from(far) * 2 + u8::from(right));
+        (node_x, node_z) = (child_x, child_z);
+        depth += 1;
+    }
+    Some(IndexNode(path))
+}
+
 fn human_in_range(position: [f32; 3], up: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
-    const HALF_HEIGHT: f32 = 0.9;
-    const CAPSULE_RADIUS: f32 = 0.35;
-    let center: [f32; 3] = std::array::from_fn(|axis| position[axis] + HALF_HEIGHT * up[axis]);
+    const CAPSULE_RADIUS: f32 = HUMAN_CAPSULE_RADIUS;
+    let center = human_shape_center(position, up);
     let dx = center[0] - query[0];
     let dz = center[2] - query[2];
     let dy = center[1] - query[1];
@@ -3879,8 +3954,8 @@ mod tests {
 
     #[cfg(native_stubs)]
     #[test]
-    fn a_single_visible_match_in_range_is_confirmed() {
-        let sort = |matches: Vec<(u64, Option<bool>, bool)>| {
+    fn range_matches_follow_the_index_traversal() {
+        let sort = |matches: Vec<(u64, Option<bool>, bool, Option<IndexNode>)>| {
             let mut candidates = QueryCandidates {
                 confirmed: Vec::new(),
                 uncertain: Vec::new(),
@@ -3888,23 +3963,73 @@ mod tests {
             candidates.add_range_matches(matches);
             (candidates.confirmed, candidates.uncertain)
         };
+        let node = |path: &[u8]| Some(IndexNode(path.to_vec()));
         assert_eq!(
             sort(vec![
-                (1, Some(false), true),
-                (2, Some(true), true),
-                (3, Some(true), false)
+                (1, Some(false), true, node(&[0])),
+                (2, Some(true), true, node(&[1])),
+                (3, Some(true), false, node(&[2])),
             ]),
             (vec![2], vec![])
         );
+        // The parent's own list comes before its children, then child order.
         assert_eq!(
-            sort(vec![(1, Some(true), true), (2, Some(true), true)]),
+            sort(vec![
+                (1, Some(true), true, node(&[0, 3])),
+                (2, Some(true), true, node(&[0, 1, 2])),
+                (3, Some(true), true, node(&[0])),
+            ]),
+            (vec![3, 2, 1], vec![])
+        );
+        // A shared node keeps the unmodelled insertion order.
+        assert_eq!(
+            sort(vec![
+                (1, Some(true), true, node(&[2])),
+                (2, Some(true), true, node(&[2]))
+            ]),
             (vec![], vec![1, 2])
         );
         assert_eq!(
-            sort(vec![(1, None, true), (2, Some(true), true)]),
+            sort(vec![
+                (1, Some(true), true, None),
+                (2, Some(true), true, node(&[2]))
+            ]),
+            (vec![], vec![1, 2])
+        );
+        assert_eq!(
+            sort(vec![
+                (1, None, true, None),
+                (2, Some(true), true, node(&[2]))
+            ]),
             (vec![2], vec![1])
         );
-        assert_eq!(sort(vec![(1, Some(false), true)]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn index_nodes_follow_the_loose_quadtree() {
+        // Two Aurora Skies sims 1.6 m apart part at the 16 m node.
+        let first = index_node([759.7178, 17.6, 1222.4166], HUMAN_BOUNDING_RADIUS).unwrap();
+        let second = index_node([761.2871, 17.6, 1222.3741], HUMAN_BOUNDING_RADIUS).unwrap();
+        assert_eq!(first.0.len(), 10);
+        assert_eq!(second.0.len(), 10);
+        assert_eq!(first.0[..7], second.0[..7]);
+        assert!(first < second);
+        // The root's first quadrant is the low x, low z one.
+        assert_eq!(index_node([10.0, 0.0, 10.0], 1.0).unwrap().0[0], 0);
+        assert_eq!(index_node([3000.0, 0.0, 10.0], 1.0).unwrap().0[0], 1);
+        assert_eq!(index_node([10.0, 0.0, 3000.0], 1.0).unwrap().0[0], 2);
+        // The loose bound takes a shape on the centre line into the low child.
+        assert_eq!(index_node([2048.0, 0.0, 2048.0], 2.0).unwrap().0[0], 0);
+        assert_eq!(
+            index_node([2048.0, 0.0, 2048.0], 1000.0).unwrap().0,
+            Vec::<u8>::new()
+        );
+        // A larger bounding circle stops higher in the tree.
+        let wide = index_node([759.7178, 17.6, 1222.4166], 2.0).unwrap();
+        assert!(wide.0.len() < first.0.len() && first.0.starts_with(&wide.0));
+        assert_eq!(index_node([-1.0, 0.0, 10.0], 1.0), None);
+        assert_eq!(index_node([10.0, 5000.0, 10.0], 1.0), None);
+        assert_eq!(index_node([10.0, 0.0, 10.0], 4096.0), None);
     }
     use oh_dbpf::Tgi;
     use oh_world::native_objects::NativeSpatialComponents;
