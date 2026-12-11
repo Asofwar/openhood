@@ -739,6 +739,84 @@ impl WallPart {
     }
 }
 
+/// A floor tile as `0x6AABE0` lays out its `N × N` sample points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorTile {
+    /// Atlas texel origin `(u, v)`.
+    pub origin: [i32; 2],
+    /// Diagonal nudge on `j == i`, `(x, z)` in tile space.
+    pub nudge_main: [f32; 2],
+    /// Diagonal nudge on `j == N − 1 − i`, `(x, z)` in tile space.
+    pub nudge_anti: [f32; 2],
+    /// Texels per cell side `N` (tile descriptor `+8`).
+    pub texels: u32,
+    /// Tile normal (descriptor `+0x10`); samples carry wrap 0.
+    pub normal: V3,
+    /// Tile matrix rows and translation.
+    pub matrix: [V3; 3],
+    /// Translation of the tile matrix (`+0x30`).
+    pub translation: V3,
+    /// Start offset in tile space.
+    pub start: V3,
+}
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+impl FloorTile {
+    /// `M · (x, y, z)` in the lane order of `0x6AABE0`.
+    fn apply(self, x: f32, y: f32, z: f32) -> V3 {
+        let [r0, r1, r2] = self.matrix;
+        add(add(scale(r0, x), scale(r1, y)), scale(r2, z))
+    }
+
+    /// Diagonal nudge `(0·r1 + x·r0) + z·r2`.
+    fn nudge(self, n: [f32; 2]) -> V3 {
+        let [r0, r1, r2] = self.matrix;
+        add(add(scale(r1, 0.0), scale(r0, n[0])), scale(r2, n[1]))
+    }
+
+    /// Sample points row by row (`i` outer, `j` inner).
+    pub fn samples(self) -> Vec<Sample> {
+        let n = self.texels;
+        let inv = 1.0 / n as f32;
+        let half = inv * 0.5;
+        let step_row = self.apply(0.0, 0.0, inv);
+        let step_col = self.apply(inv, 0.0, 0.0);
+        let p0 = [half + self.start[0], self.start[1], half + self.start[2]];
+        let [r0, r1, r2] = self.matrix;
+        let mut row = add(
+            add(add(scale(r0, p0[0]), self.translation), scale(r1, p0[1])),
+            scale(r2, p0[2]),
+        );
+        let mut out = Vec::with_capacity((n * n) as usize);
+        for i in 0..n {
+            let mut current = row;
+            for j in 0..n {
+                let mut adjust = [0.0; 3];
+                if j == i {
+                    adjust = add(self.nudge(self.nudge_main), adjust);
+                }
+                if j == n - i - 1 {
+                    adjust = add(self.nudge(self.nudge_anti), adjust);
+                }
+                out.push(Sample {
+                    position: add(adjust, current),
+                    normal: [self.normal[0], self.normal[1], self.normal[2], 0.0],
+                    texel: [
+                        (self.origin[0] + j as i32) as u16,
+                        (self.origin[1] + i as i32) as u16,
+                    ],
+                });
+                current = add(step_col, current);
+            }
+            row = add(row, step_row);
+        }
+        out
+    }
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -1071,5 +1149,40 @@ mod tests {
         assert_eq!(top.texel, [111, 199]);
         let first = wall.chunk_samples(4, 0)[0];
         assert_eq!(first.texel, [104, 203]);
+    }
+    #[test]
+    fn floor_tiles_sample_texel_centres_with_diagonal_nudges() {
+        let tile = FloorTile {
+            origin: [10, 20],
+            nudge_main: [0.0, 0.0],
+            nudge_anti: [0.0, 0.0],
+            texels: 2,
+            normal: [0.0, 1.0, 0.0],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: [5.0, 0.0, 7.0],
+            start: [0.0; 3],
+        };
+        let samples = tile.samples();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0].position, [5.25, 0.0, 7.25]);
+        assert_eq!(samples[1].position, [5.75, 0.0, 7.25]);
+        assert_eq!(samples[2].position, [5.25, 0.0, 7.75]);
+        assert_eq!(samples[3].texel, [11, 21]);
+        assert_eq!(samples[0].normal, [0.0, 1.0, 0.0, 0.0]);
+        let nudged = FloorTile {
+            nudge_main: [0.1, 0.0],
+            nudge_anti: [0.0, -0.1],
+            ..tile
+        };
+        let samples = nudged.samples();
+        assert_eq!(samples[0].position, [5.35, 0.0, 7.25]);
+        assert_eq!(samples[1].position, [5.75, 0.0, 7.15]);
+        let three = FloorTile {
+            texels: 3,
+            ..nudged
+        }
+        .samples();
+        assert_eq!(three[4].position[0], 5.0 + 0.5 + 0.1);
+        assert_eq!(three[4].position[2], 7.0 + 0.5 - 0.1);
     }
 }
