@@ -25,6 +25,9 @@ const POLYPHONY: u32 = 0xBAF7_F4F9;
 const POLYPHONY_MODE: u32 = 0x07F2_8ACC;
 const IS_VIRTUAL: u32 = 0xBA13_4192;
 const SOUND_TYPE: u32 = 0x5199_7DB2;
+const PROBABILITY: u32 = 0x8FC9_308E;
+const RANDOM_GAIN: u32 = 0x02FB_13C1;
+const PRIMITIVES: u32 = 0x3DA0_A727;
 /// Name hashes of the mixer's voice types, by type index: `default`,
 /// `ambience`, `footstep`, `music`, `sting`, an unnamed type and `vox`.
 pub const SOUND_TYPES: [u32; 7] = [
@@ -100,6 +103,16 @@ pub struct Tuning {
     pub is_virtual: Option<bool>,
     /// Name hash of the voice type (`soundtype`), one of [`SOUND_TYPES`].
     pub sound_type: Option<u32>,
+    /// Chance that a play produces a voice (`probability`).
+    pub probability: Option<f32>,
+    /// Range `[min, max]` of a random gain factor rolled per play
+    /// (`randomgain`), as authored.
+    pub random_gain: Option<Vec<f32>>,
+    /// `target:input:curve` strings (`primitives`), as authored.
+    pub primitives: Option<Vec<String>>,
+    /// Every float array of the record by key, the curves the primitives
+    /// name among them.
+    pub curves: std::collections::BTreeMap<u32, Vec<f32>>,
 }
 
 impl Tuning {
@@ -124,6 +137,20 @@ impl Tuning {
         self.polyphony_mode = self.polyphony_mode.or(parent.polyphony_mode);
         self.is_virtual = self.is_virtual.or(parent.is_virtual);
         self.sound_type = self.sound_type.or(parent.sound_type);
+        self.probability = self.probability.or(parent.probability);
+        self.random_gain = self.random_gain.take().or(parent.random_gain);
+        self.primitives = self.primitives.take().or(parent.primitives);
+        for (key, curve) in parent.curves {
+            self.curves.entry(key).or_insert(curve);
+        }
+    }
+
+    /// The primitives with their curves, looked up through the whole
+    /// inheritance chain.
+    pub fn resolved_primitives(&self) -> Vec<crate::audio_layers::Primitive> {
+        self.primitives.as_deref().map_or_else(Vec::new, |names| {
+            crate::audio_layers::resolve_primitives(names, |key| self.curves.get(&key))
+        })
     }
 }
 
@@ -233,10 +260,8 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                         HIGHPASS_CURVE => &mut tuning.highpass_curve,
                         _ => &mut tuning.priority_curve,
                     };
-                    let mut values = Vec::with_capacity(length);
-                    for _ in 0..length {
-                        values.push(f32::from_be_bytes(value.array()?));
-                    }
+                    let values = crate::audio_layers::float_array(length, bytes)?;
+                    tuning.curves.insert(key, values.clone());
                     if curve.replace(values).is_some() {
                         return Err(Error::Property(key));
                     }
@@ -272,6 +297,28 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     }
                     return Ok(());
                 }
+                // Other layouts of these are not read by the voice.
+                PROBABILITY => {
+                    if (kind, flags) == (FLOAT, 0) {
+                        let number = f32::from_be_bytes(value.array()?);
+                        if number.is_finite() && tuning.probability.replace(number).is_some() {
+                            return Err(Error::Property(key));
+                        }
+                    }
+                    return Ok(());
+                }
+                RANDOM_GAIN => {
+                    if kind == FLOAT && flags & 0x30 != 0 {
+                        let mut values = Vec::with_capacity(length);
+                        for _ in 0..length {
+                            values.push(f32::from_be_bytes(value.array()?));
+                        }
+                        if tuning.random_gain.replace(values).is_some() {
+                            return Err(Error::Property(key));
+                        }
+                    }
+                    return Ok(());
+                }
                 PARENT => {
                     if (kind, flags, length) != (REFERENCE, 0x001C, 1) {
                         return Err(layout());
@@ -293,6 +340,20 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                         instance,
                     };
                     if tuning.parent.replace(parent).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                PRIMITIVES if matches!(kind, ASCII | UTF16) => {
+                    let names = crate::audio_layers::strings(kind, length, bytes)?;
+                    if tuning.primitives.replace(names).is_some() {
+                        return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                _ if (kind, flags) == (FLOAT, 0x009C) => {
+                    let values = crate::audio_layers::float_array(length, bytes)?;
+                    if tuning.curves.insert(key, values).is_some() {
                         return Err(Error::Property(key));
                     }
                     return Ok(());
@@ -463,6 +524,44 @@ mod tests {
         assert_eq!(child.highpass_curve, None);
         bytes[8..10].copy_from_slice(&0u16.to_be_bytes());
         assert!(matches!(parse(&bytes), Err(Error::Layout { .. })));
+    }
+
+    #[test]
+    fn primitives_find_their_curves_anywhere_in_the_chain() {
+        let curve_key = crate::audio_layers::name_hash("distancecurve");
+        let mut parent = 1u32.to_be_bytes().to_vec();
+        parent.extend(curve_key.to_be_bytes());
+        parent.extend(FLOAT.to_be_bytes());
+        parent.extend(0x009Cu16.to_be_bytes());
+        parent.extend(4u32.to_be_bytes());
+        parent.extend(4u32.to_be_bytes());
+        for value in [0f32, 0., 1., 1.] {
+            parent.extend(value.to_be_bytes());
+        }
+        let names = ["gain:zoomlevel:distancecurve", "gain:pond:pondcurve"];
+        let data: Vec<u8> = names
+            .iter()
+            .flat_map(|name| {
+                let mut entry = (name.len() as u32).to_be_bytes().to_vec();
+                entry.extend(name.as_bytes());
+                entry
+            })
+            .collect();
+        let mut child = 1u32.to_be_bytes().to_vec();
+        child.extend(PRIMITIVES.to_be_bytes());
+        child.extend(ASCII.to_be_bytes());
+        child.extend(0x009Cu16.to_be_bytes());
+        child.extend(2u32.to_be_bytes());
+        child.extend(16u32.to_be_bytes());
+        child.extend(data);
+        let mut tuning = parse(&child).unwrap();
+        tuning.inherit(parse(&parent).unwrap());
+        // The pond curve is in neither record, so its primitive is dropped.
+        let primitives = tuning.resolved_primitives();
+        assert_eq!(primitives.len(), 1);
+        assert_eq!(primitives[0].target, crate::audio_layers::name_hash("gain"));
+        assert_eq!(primitives[0].input, "zoomlevel");
+        assert_eq!(primitives[0].curve, Some(vec![0., 0., 1., 1.]));
     }
 
     #[test]

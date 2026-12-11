@@ -106,6 +106,42 @@ pub fn float_arrays(bytes: &[u8]) -> Result<std::collections::HashMap<u32, Vec<f
     Ok(arrays)
 }
 
+const UPDATE_PERIOD: u32 = 0xCB3F_671D;
+const POINT_COUNT: u32 = 0xECBB_5B04;
+
+/// Settings of an area probe record (the mixer's `water` and `pond`):
+/// how many updates apart it samples, and the circle of points it tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AreaProbe {
+    /// `updateperiod`: updates between two samples.
+    pub update_period: Option<u32>,
+    /// `radius` of the circle in metres.
+    pub radius: Option<f32>,
+    /// Number of points on the circle (`ECBB5B04`, name not known).
+    pub points: Option<u32>,
+}
+
+/// Reads the scalar settings of an area probe record; other properties
+/// and other layouts are skipped.
+pub fn parse_area_probe(bytes: &[u8]) -> Result<AreaProbe, Error> {
+    let mut probe = AreaProbe::default();
+    properties(bytes, |property| {
+        let mut value = Reader(property.bytes);
+        match (property.key, property.kind, property.flags) {
+            (UPDATE_PERIOD, UNSIGNED, 0) => {
+                probe.update_period = Some(u32::from_be_bytes(value.array()?))
+            }
+            (POINT_COUNT, UNSIGNED, 0) => probe.points = Some(u32::from_be_bytes(value.array()?)),
+            (RADIUS, FLOAT, 0) => {
+                probe.radius = Some(f32::from_be_bytes(value.array()?)).filter(|r| r.is_finite())
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(probe)
+}
+
 /// Reads an ambient layer. `None` when the record is not a layer: no known
 /// `type`, no `sound`, no `delay` or no `polyphony`, or a distributed layer
 /// without its emitter type and radius.
@@ -136,27 +172,10 @@ pub fn parse_layer(bytes: &[u8]) -> Result<Option<Layer>, Error> {
             (EMITTER, UNSIGNED, 0) => emitter = Some(u32::from_be_bytes(value.array()?)),
             (RADIUS, FLOAT, 0) => radius = Some(f32::from_be_bytes(value.array()?)),
             (PRIMITIVES, ASCII | UTF16, _) => {
-                for _ in 0..property.length {
-                    let units = u32::from_be_bytes(value.array()?) as usize;
-                    let text = if property.kind == UTF16 {
-                        let raw = value.take(units.checked_mul(2).ok_or(Error::Truncated)?)?;
-                        String::from_utf16_lossy(
-                            &raw.chunks_exact(2)
-                                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                                .collect::<Vec<_>>(),
-                        )
-                    } else {
-                        String::from_utf8_lossy(value.take(units)?).into_owned()
-                    };
-                    primitive_names.push(text);
-                }
+                primitive_names.extend(strings(property.kind, property.length, property.bytes)?)
             }
             (key, FLOAT, 0x009C) => {
-                let mut values = Vec::with_capacity(property.length);
-                for _ in 0..property.length {
-                    values.push(f32::from_be_bytes(value.array()?));
-                }
-                curves.insert(key, values);
+                curves.insert(key, float_array(property.length, property.bytes)?);
             }
             _ => {}
         }
@@ -179,24 +198,7 @@ pub fn parse_layer(bytes: &[u8]) -> Result<Option<Layer>, Error> {
     let (Some(sound), Some(delay)) = (sound.filter(|s| *s != 0), delay) else {
         return Ok(None);
     };
-    let primitives = primitive_names
-        .iter()
-        .filter_map(|text| {
-            let mut fields = text.split(':');
-            let target = fields.next().filter(|t| !t.is_empty())?;
-            let input = fields.next().filter(|i| !i.is_empty())?;
-            // A named curve the record does not hold drops the primitive.
-            let curve = match fields.next().filter(|c| !c.is_empty()) {
-                Some(curve) => Some(curves.get(&name_hash(curve))?.clone()),
-                None => None,
-            };
-            Some(Primitive {
-                target: name_hash(target),
-                input: input.to_ascii_lowercase(),
-                curve,
-            })
-        })
-        .collect();
+    let primitives = resolve_primitives(&primitive_names, |key| curves.get(&key));
     Ok(Some(Layer {
         kind,
         sound,
@@ -205,6 +207,63 @@ pub fn parse_layer(bytes: &[u8]) -> Result<Option<Layer>, Error> {
         stop_when_disabled,
         primitives,
     }))
+}
+
+/// Primitives from their `target:input:curve` strings; the curve is looked
+/// up by the FNV-1 hash of its name. A string without a target or an input,
+/// or naming a curve that `curve` does not find, is dropped.
+pub fn resolve_primitives<'a>(
+    names: &[String],
+    curve: impl Fn(u32) -> Option<&'a Vec<f32>>,
+) -> Vec<Primitive> {
+    names
+        .iter()
+        .filter_map(|text| {
+            let mut fields = text.split(':');
+            let target = fields.next().filter(|t| !t.is_empty())?;
+            let input = fields.next().filter(|i| !i.is_empty())?;
+            let curve = match fields.next().filter(|c| !c.is_empty()) {
+                Some(name) => Some(curve(name_hash(name))?.clone()),
+                None => None,
+            };
+            Some(Primitive {
+                target: name_hash(target),
+                input: input.to_ascii_lowercase(),
+                curve,
+            })
+        })
+        .collect()
+}
+
+/// The strings of an ASCII or UTF-16 array property: each a big-endian
+/// length in code units, then the units.
+pub(crate) fn strings(kind: u16, length: usize, bytes: &[u8]) -> Result<Vec<String>, Error> {
+    let mut value = Reader(bytes);
+    let mut names = Vec::with_capacity(length.min(bytes.len() / 4));
+    for _ in 0..length {
+        let units = u32::from_be_bytes(value.array()?) as usize;
+        names.push(if kind == UTF16 {
+            let raw = value.take(units.checked_mul(2).ok_or(Error::Truncated)?)?;
+            String::from_utf16_lossy(
+                &raw.chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            String::from_utf8_lossy(value.take(units)?).into_owned()
+        });
+    }
+    Ok(names)
+}
+
+/// The big-endian floats of a float array property.
+pub(crate) fn float_array(length: usize, bytes: &[u8]) -> Result<Vec<f32>, Error> {
+    let mut value = Reader(bytes);
+    let mut values = Vec::with_capacity(length.min(bytes.len() / 4));
+    for _ in 0..length {
+        values.push(f32::from_be_bytes(value.array()?));
+    }
+    Ok(values)
 }
 
 /// The world part of a list name from the stem of the world's file name.
@@ -253,22 +312,10 @@ pub fn layer_list(bytes: &[u8], candidates: &[String]) -> Result<Option<Vec<Stri
     let mut lists = std::collections::HashMap::new();
     properties(bytes, |property| {
         if matches!(property.kind, ASCII | UTF16) {
-            let mut value = Reader(property.bytes);
-            let mut names = Vec::with_capacity(property.length);
-            for _ in 0..property.length {
-                let units = u32::from_be_bytes(value.array()?) as usize;
-                names.push(if property.kind == UTF16 {
-                    let raw = value.take(units.checked_mul(2).ok_or(Error::Truncated)?)?;
-                    String::from_utf16_lossy(
-                        &raw.chunks_exact(2)
-                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    String::from_utf8_lossy(value.take(units)?).into_owned()
-                });
-            }
-            lists.insert(property.key, names);
+            lists.insert(
+                property.key,
+                strings(property.kind, property.length, property.bytes)?,
+            );
         }
         Ok(())
     })?;
@@ -291,6 +338,7 @@ mod tests {
             ("delay", DELAY),
             ("polyphony", POLYPHONY),
             ("radius", RADIUS),
+            ("updateperiod", UPDATE_PERIOD),
             ("primitives", PRIMITIVES),
             ("isenabled", IS_ENABLED),
             ("tree", 0xC602_CD31),
@@ -300,6 +348,30 @@ mod tests {
         ] {
             assert_eq!(name_hash(name), key, "{name}");
         }
+    }
+
+    #[test]
+    fn area_probes_read_their_period_radius_and_point_count() {
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        for (key, kind, value) in [
+            (UPDATE_PERIOD, UNSIGNED, 5u32.to_be_bytes()),
+            (RADIUS, FLOAT, 30f32.to_be_bytes()),
+            (POINT_COUNT, UNSIGNED, 30u32.to_be_bytes()),
+        ] {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(kind.to_be_bytes());
+            bytes.extend(0u16.to_be_bytes());
+            bytes.extend(value);
+        }
+        assert_eq!(
+            parse_area_probe(&bytes).unwrap(),
+            AreaProbe {
+                update_period: Some(5),
+                radius: Some(30.),
+                points: Some(30),
+            }
+        );
+        assert!(parse_area_probe(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

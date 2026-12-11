@@ -32,6 +32,14 @@ pub(crate) struct Resident {
     pub(crate) spatial: Option<oh_audio::Spatial>,
     /// The event's voice limit, applied when a voice starts.
     pub(crate) polyphony: oh_audio::Polyphony,
+    /// Chance that a play produces a voice.
+    pub(crate) probability: f32,
+    /// Range of the random gain factor rolled per play, when it spans one.
+    pub(crate) random_gain: Option<[f32; 2]>,
+    /// The event plays its samples one after another until stopped.
+    pub(crate) playlist: bool,
+    /// Curves of game inputs that scale the voice gain while it plays.
+    pub(crate) primitives: Vec<oh_audio::GainPrimitive>,
 }
 
 struct Samples {
@@ -60,12 +68,13 @@ impl Deck {
         }
     }
 
+    /// The mixer's own generator: a 32-bit LCG whose bits 16..48 of the
+    /// 64-bit product scale the bound.
     fn below(&mut self, bound: usize) -> usize {
-        // xorshift32 in place of the game's global generator.
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 17;
-        self.random ^= self.random << 5;
-        self.random as usize % bound
+        let product = u64::from(self.random) * 0x41C6_4E6D + 0x3039;
+        self.random = product as u32;
+        let high = (product >> 16) as u32;
+        ((u64::from(high) * bound as u64) >> 32) as usize
     }
 
     fn draw(&mut self) -> usize {
@@ -90,7 +99,46 @@ impl Deck {
     }
 }
 
+/// The C runtime generator the voice rolls `probability` and `randomgain`
+/// with, as a value in 0..=1.
+fn runtime_random() -> f32 {
+    static STATE: Mutex<u32> = Mutex::new(1);
+    let Ok(mut state) = STATE.lock() else {
+        return 0.;
+    };
+    *state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+    ((*state >> 16) & 0x7FFF) as f32 * (1. / 32767.)
+}
+
 impl Resident {
+    /// Declare the event's voice limit, playlist flag and gain primitives
+    /// on a reserved sound before its play is submitted.
+    pub(crate) fn declare(
+        &self,
+        sounds: &mut oh_audio::ObjectSounds,
+        owner: Option<u64>,
+        handle: u32,
+    ) {
+        sounds.limit_voices(owner, handle, self.polyphony);
+        if self.playlist {
+            sounds.set_playlist(owner, handle);
+        }
+        if !self.primitives.is_empty() {
+            sounds.set_primitives(owner, handle, self.primitives.clone());
+        }
+    }
+
+    /// Rolls a play of the event: `None` when its probability refuses the
+    /// voice, otherwise the gain of the voice with the random gain factor.
+    pub(crate) fn roll(&self) -> Option<f32> {
+        roll(
+            self.probability,
+            self.random_gain,
+            self.gain,
+            runtime_random,
+        )
+    }
+
     /// The sample for a new voice of this event.
     pub(crate) fn next_clip(&self) -> ResidentPcm {
         let index = match self.samples.deck.lock() {
@@ -99,6 +147,23 @@ impl Resident {
         };
         self.samples.clips[index].clone()
     }
+}
+
+/// A play sounds when the roll is at most the probability; the gain then
+/// takes `min + r * (max - min)` of a random gain range.
+fn roll(
+    probability: f32,
+    random_gain: Option<[f32; 2]>,
+    gain: f32,
+    mut random: impl FnMut() -> f32,
+) -> Option<f32> {
+    if random() > probability {
+        return None;
+    }
+    Some(match random_gain {
+        Some([min, max]) => gain * (min + random() * (max - min)),
+        None => gain,
+    })
 }
 
 fn suppressed(error: &anyhow::Error) -> bool {
@@ -205,6 +270,27 @@ pub(crate) fn listener_curves(vfs: &Vfs) -> Result<crate::ambient_probes::Listen
         height: curve(LISTENER_HEIGHT),
         focus_shift: curve(LISTENER_FOCUS_SHIFT),
     })
+}
+
+/// The mixer's area probe record of this name (`water` or `pond`), its
+/// missing settings taken from `installed`; `None` where no package
+/// supplies a readable record.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn area_probe(
+    vfs: &Vfs,
+    name: &str,
+    installed: crate::ambient_probes::Area,
+) -> Option<crate::ambient_probes::Area> {
+    let found = catalog_search(vfs, audio_tuning::event_key(name), |bytes| {
+        oh_formats::audio_layers::parse_area_probe(bytes).ok()
+    })
+    .ok()?;
+    match found {
+        CatalogRecord::Present(_, record) => {
+            Some(crate::ambient_probes::Area::from_record(record, installed))
+        }
+        _ => None,
+    }
 }
 
 /// The original profile option is the numeric GraphicsRules setting (1-3).
@@ -359,6 +445,30 @@ fn spatial(
     }))
 }
 
+/// The event primitives that act on a voice: those with target `gain`.
+/// The other targets events carry change nothing audible: `isenabled` is
+/// read by ambient layers only, and the `atmospherichipass` value goes to a
+/// voice parameter no filter reads (the distance high-pass is its own
+/// curve). A primitive whose curve is not a valid curve is dropped.
+fn gain_primitives(tuning: &audio_tuning::Tuning) -> Vec<oh_audio::GainPrimitive> {
+    let gain = oh_formats::audio_layers::name_hash("gain");
+    tuning
+        .resolved_primitives()
+        .into_iter()
+        .filter(|primitive| primitive.target == gain)
+        .filter_map(|primitive| {
+            let curve = match primitive.curve {
+                Some(points) => Some(oh_audio::ResponseCurve::new(&points)?),
+                None => None,
+            };
+            Some(oh_audio::GainPrimitive {
+                input: primitive.input,
+                curve,
+            })
+        })
+        .collect()
+}
+
 /// The group of a sample's audio resources. TS3W keeps the sample group's
 /// top bits, which name an expansion, over the audio group `0x1407EC`
 /// (`0x8B7E71`, `0x8B7E82`): an EP6 sample in group `0x58000000` resolves in
@@ -419,6 +529,13 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         gain,
         spatial,
         polyphony: polyphony(tuning, type_limit(vfs, tuning, mixer_quality())?),
+        probability: tuning.probability.unwrap_or(1.),
+        random_gain: match tuning.random_gain.as_deref() {
+            Some(&[min, max, ..]) if max > min => Some([min, max]),
+            _ => None,
+        },
+        playlist: tuning.out_of_range_fallback.unwrap_or(false),
+        primitives: gain_primitives(tuning),
     }))
 }
 
@@ -1334,6 +1451,19 @@ mod tests {
             Some(Some(oh_audio::Spatial::new(2., 40., 1., true)))
         );
         Ok(())
+    }
+
+    #[test]
+    fn plays_roll_their_probability_then_their_random_gain() {
+        let rolls = |values: &'static [f32]| {
+            let mut values = values.iter().copied();
+            move || values.next().unwrap()
+        };
+        assert_eq!(roll(1., None, 0.5, rolls(&[1.])), Some(0.5));
+        assert_eq!(roll(0.6, None, 0.5, rolls(&[0.6])), Some(0.5));
+        assert_eq!(roll(0.6, None, 0.5, rolls(&[0.61])), None);
+        let gain = roll(1., Some([0.5, 1.5]), 2., rolls(&[0., 0.25])).unwrap();
+        assert!((gain - 1.5).abs() < 1e-6);
     }
 
     #[test]
