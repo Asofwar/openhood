@@ -3926,12 +3926,12 @@ fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
 }
 
 fn human_in_range(position: [f32; 3], up: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
-    const CAPSULE_RADIUS: f32 = HUMAN_CAPSULE_RADIUS;
     let center = human_shape_center(position, up);
     let dx = center[0] - query[0];
     let dz = center[2] - query[2];
     let dy = center[1] - query[1];
-    let shifted_dy = center[1] - CAPSULE_RADIUS - query[1];
+    // The capsule's offset method (`0x6827D0`) returns minus the half height.
+    let shifted_dy = center[1] - HUMAN_HALF_HEIGHT - query[1];
     if !dy.is_finite() || !shifted_dy.is_finite() {
         return None;
     }
@@ -4111,12 +4111,13 @@ mod tests {
             human_in_range(base, upright, [26.01, 0.9, 16.0], 1.0),
             Some(false)
         );
+        // The lower point lies a half height below the centre, at the feet.
         assert_eq!(
-            human_in_range(base, upright, [25.0, 0.5, 16.0], 0.06),
+            human_in_range(base, upright, [25.0, -0.01, 16.0], 0.02),
             Some(true)
         );
         assert_eq!(
-            human_in_range(base, upright, [25.0, 0.0, 16.0], 0.1),
+            human_in_range(base, upright, [25.0, 0.45, 16.0], 0.4),
             Some(false)
         );
         let tilted = [-1.0, 0.0, 0.0];
