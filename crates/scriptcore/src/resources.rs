@@ -435,6 +435,13 @@ fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {
         .fold(1, |flags, (index, _)| flags | (1 << (index + 1)))
 }
 
+/// Reads a loose file of the game installation, such as the shared sky
+/// settings in `GameData/Shared/NonPackaged/Ini`.
+#[cfg(native_stubs)]
+pub(crate) fn game_file(relative: &str) -> Option<Vec<u8>> {
+    std::fs::read(configured_path("OPENHOOD_GAME_DIR").ok()?.join(relative)).ok()
+}
+
 fn configured_path(variable: &str) -> Result<PathBuf> {
     env::var_os(variable)
         .filter(|value| !value.is_empty())

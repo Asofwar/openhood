@@ -57,6 +57,8 @@ mod catalog_products;
 #[cfg(any(native_stubs, test))]
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
+mod clouds;
+#[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]
 mod footprints;
@@ -90,6 +92,8 @@ mod save_handles;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;
 mod save_slot;
+#[cfg(any(native_stubs, test))]
+mod weather;
 pub use save_slot::SavedLotSelection;
 #[cfg(any(native_stubs, test))]
 mod save_stream;

@@ -216,6 +216,16 @@ pub(crate) fn saved_day(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*bytes.get(4..)?.first_chunk()?))
 }
 
+/// The world mode of an Into the Future world in the world state resource:
+/// from version 4 the word after the cycle day.
+pub(crate) fn saved_world_mode(bytes: &[u8]) -> Option<u32> {
+    let version = u32::from_le_bytes(*bytes.first_chunk()?);
+    if version < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(*bytes.get(8..)?.first_chunk()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +323,19 @@ mod tests {
         moon.pending_mode = None;
         assert_eq!(moon.days_until_full(), 0);
         assert_eq!(moon.phase(true), 0);
+    }
+
+    #[test]
+    fn the_saved_world_mode_needs_version_four() {
+        assert_eq!(
+            saved_world_mode(&[3, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            saved_world_mode(&[4, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0]),
+            Some(2)
+        );
+        assert_eq!(saved_world_mode(&[4, 0, 0, 0, 5, 0, 0, 0]), None);
     }
 
     #[test]

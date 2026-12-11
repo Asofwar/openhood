@@ -849,6 +849,18 @@ fn native_forwarder(
             ("ScriptCore.World", "World_SetAdvancedTime") => (
                 Void, &[Scalar("i64")], "crate::ambient_world::set_advanced_time(_arg0)",
             ),
+            ("ScriptCore.WeatherControl", "WeatherControl_SetSettings") => (
+                Void, &[Pointer], "crate::weather::set_settings(unsafe { crate::native::float_array(_arg0) })",
+            ),
+            ("ScriptCore.WeatherControl", "WeatherControl_GetSettings") => (
+                Pointer, &[], "crate::weather::settings_result()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_SetWeatherOverride") => (
+                Void, &[Scalar("f32"), Scalar("f32")], "crate::clouds::set_override(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_RandomizeCloudinessImmediately") => (
+                Void, &[Scalar("f32")], "crate::clouds::randomize(_arg0)",
+            ),
             ("ScriptCore.World", "World_ForceMoonCycleImpl") => (
                 Void, &[Scalar("i32")], "crate::lunar_cycle::force_cycle(_arg0)",
             ),

@@ -1,5 +1,5 @@
 //! World ambient layers of the mounted save: built when the world mounts,
-//! updated with the sound clock from the world clock, the weather, the lunar
+//! updated with the sound clock from the world clock, the weather settings, the lunar
 //! cycle, the listener probes and the tree emitters of the placed objects.
 
 use std::{collections::HashMap, sync::Arc};
@@ -36,15 +36,16 @@ pub(crate) struct World {
     /// Hour of sunrise from the sky settings; the lunar day changes two
     /// hours later.
     sunrise: f32,
+    sunset: f32,
     /// Emitter type by catalog key; zero for objects that register none.
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
 }
 
 /// Build the layers of the active world. `world` is the stem of the world
-/// file and `moon_day` the cycle day its saved state holds. Missing content
+/// file; `moon_day` and `world_mode` come from its saved world state. Missing content
 /// leaves the world without layers.
-pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>) {
+pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32) {
     let flags = crate::resources::installed_product_flags();
     let suffixes: Vec<&str> = [(PETS, "_pets"), (SEASONS, "_seasons")]
         .into_iter()
@@ -60,11 +61,10 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>) {
         .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
         .unwrap_or_default();
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let sunrise = crate::save_resource_scope::sky_times()
-        .map_or(crate::sky_time::SkyTimes::UNLOADED.sunrise, |times| {
-            times.sunrise
-        });
+    let sky =
+        crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
     crate::lunar_cycle::with(|moon| moon.load_day(moon_day.unwrap_or(0)));
+    crate::weather::reset(world_mode);
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             reader.ambient_sources.clear();
@@ -73,7 +73,8 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>) {
                 probes: Probes::default(),
                 curves,
                 package,
-                sunrise,
+                sunrise: sky.sunrise,
+                sunset: sky.sunset,
                 kinds: HashMap::new(),
                 emitters: Vec::new(),
             });
@@ -91,12 +92,15 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         .ambience
         .release_finished(|handle| sounds.is_active(handle));
 
-    // Without a world weather system the snapshot is dry and seasonless.
+    // The season scripts send the weather; without them it stays dry summer.
+    let weather = crate::weather::with(|settings| settings.audio());
     let tick = i64::try_from(crate::tasks::oh_task_now()).unwrap_or(0);
     let seconds_of_day = crate::ambient_world::seconds_of_day(tick);
-    for (name, value) in crate::ambient_world::inputs(Default::default(), seconds_of_day) {
+    for (name, value) in crate::ambient_world::inputs(weather, seconds_of_day) {
         world.ambience.set_input(name, value);
     }
+    // The sky's cloudiness drifts here; only the sky reads it.
+    crate::weather::frame(seconds_of_day / 3600., seconds, world.sunrise, world.sunset);
     let installed = crate::lunar_cycle::installed();
     let sunrise = world.sunrise;
     let phase = crate::lunar_cycle::with(|moon| {
