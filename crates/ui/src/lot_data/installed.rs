@@ -209,18 +209,18 @@ pub(super) fn read_lot_with_ground_context(
         &mut wall_labels,
         &mut wall_heights,
     ) {
-        Ok((skipped, additional)) => {
+        Ok((skipped, platform)) => {
             if skipped != 0 {
                 issues.push(format!(
                     "Skipped {skipped} wall edges with unsupported geometry or attributes"
                 ));
             }
-            if additional != 0 {
+            if platform != 0 {
                 issues.push(format!(
-                    "{additional} supplemental wall edges need their authored wall definitions"
+                    "Skipped {platform} platform wall edges outside the floor grid"
                 ));
             }
-            if skipped == 0 && additional == 0 {
+            if skipped == 0 && platform == 0 {
                 Status::Complete
             } else {
                 Status::Unknown
@@ -439,21 +439,15 @@ fn read_walls(
         graph.grid_size == heights.size,
         "wall graph does not match the elevation grid"
     );
-    let supplemental = Tgi {
+    let platform = Tgi {
         type_id: types::LOT_WALL,
-        group: 0x002e_7b01,
+        group: PLATFORM_WALL_GROUP,
         instance: key.instance,
     };
-    let supplemental_count = if package
-        .entries()
-        .iter()
-        .any(|entry| entry.tgi == supplemental)
-    {
-        lot::parse_walls(&resource(package, supplemental)?)?
-            .edges
-            .len()
+    let platform = if package.entries().iter().any(|entry| entry.tgi == platform) {
+        Some(lot::parse_walls(&resource(package, platform)?)?)
     } else {
-        0
+        None
     };
     let mut base_elevation = None;
     for edge in &graph.edges {
@@ -531,10 +525,78 @@ fn read_walls(
     if let Some(elevation) = base_elevation {
         spec.levels[0].elevation = elevation;
     }
-    Ok((
-        graph.edges.len() - spec.walls.len() - upper_edges.len(),
-        supplemental_count,
-    ))
+    let skipped = graph.edges.len() - spec.walls.len() - upper_edges.len();
+    let platform_skipped = platform.map_or(0, |platform| {
+        add_platform_walls(&platform, lowest_level, heights, spec, wall_heights)
+    });
+    Ok((skipped, platform_skipped))
+}
+
+/// The sixth wall graph of a lot (`0x512E7B50` folded to group `002E7B01`).
+const PLATFORM_WALL_GROUP: u32 = 0x002e_7b01;
+/// Platform walls get IDs apart from the main graph's edge IDs.
+pub(super) const PLATFORM_WALL_ID: u32 = 0x8000_0000;
+/// `0xC5C9D0` height mode 6, chosen for wall category 4 (`0xC4DCA3`).
+const PLATFORM_WALL_HEIGHT: f32 = 0.1875;
+
+/// Every edge of the platform graph is drawn with the catalog wall
+/// `Platform` (`0xC5AE4D`). Its type 9 puts it in render category 4 with
+/// pool walls (`0xC4B460`), whose sides run from the floor of their level to
+/// 0.1875 m above it at each end (`0xC51A80`, `0xC5CB50`). Returns the
+/// number of edges left out.
+fn add_platform_walls(
+    graph: &lot::Walls,
+    lowest_level: i32,
+    heights: &lot::HeightGrid<'_>,
+    spec: &mut LotSpec,
+    wall_heights: &mut BTreeMap<u32, WallHeights>,
+) -> usize {
+    let mut skipped = 0;
+    for edge in &graph.edges {
+        let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
+        let wall = (|| {
+            if to.floor != from.floor || edge.id & PLATFORM_WALL_ID != 0 {
+                return None;
+            }
+            let level = u32::try_from(from.floor.checked_sub(lowest_level)?).ok()?;
+            let [a, b] = [from.position, to.position].map(|coords| grid_point(coords, spec.size));
+            let (a, b) = (a?, b?);
+            if a == b {
+                return None;
+            }
+            let [bottom_a, bottom_b] = [a, b].map(|[x, z]| heights.sample(level, x, z));
+            Some((level, a, b, [bottom_a?, bottom_b?]))
+        })();
+        let Some((level, a, b, bottom)) = wall else {
+            skipped += 1;
+            continue;
+        };
+        if spec.levels.iter().all(|item| item.id != level) {
+            spec.levels.push(LevelSpec {
+                id: level,
+                elevation: bottom[0],
+            });
+        }
+        let id = PLATFORM_WALL_ID | edge.id;
+        wall_heights.insert(
+            id,
+            WallHeights {
+                bottom,
+                top: bottom.map(|height| height + PLATFORM_WALL_HEIGHT),
+            },
+        );
+        spec.walls.push(WallSpec {
+            id,
+            level,
+            room: None,
+            from: a,
+            to: b,
+            height: PLATFORM_WALL_HEIGHT,
+            material: 0,
+            openings: Vec::new(),
+        });
+    }
+    skipped
 }
 
 fn grid_point(point: [f32; 2], size: [u32; 2]) -> Option<[u32; 2]> {
@@ -950,6 +1012,64 @@ mod tests {
             [[0, 0], [2, 0]]
         );
         assert_eq!(elevations, BTreeMap::from([(1, [0.75; 4])]));
+        Ok(())
+    }
+
+    #[test]
+    fn platform_walls_rise_a_fixed_height_above_their_floor() -> Result<()> {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.levels.truncate(1);
+        spec.walls.clear();
+        let mut heights: Vec<_> = [1u32, 6, 2, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let floor: Vec<f32> = (0..12).map(|index| index as f32 * 0.5).collect();
+        heights.extend(
+            floor
+                .iter()
+                .copied()
+                .chain([3.0; 12])
+                .flat_map(f32::to_le_bytes),
+        );
+        let heights = lot::parse_height_grid(&heights)?;
+        let vertex = |x: f32, floor| lot::WallVertex {
+            position: [x, 0.],
+            floor,
+        };
+        let graph = lot::Walls {
+            grid_size: [6, 2],
+            kind: 5,
+            vertices: BTreeMap::from([
+                (1, vertex(1., 0)),
+                (2, vertex(2., 0)),
+                (3, vertex(9., 0)),
+                (4, vertex(2., 1)),
+            ]),
+            labels: Vec::new(),
+            edges: [(7, [1, 2]), (8, [2, 3]), (9, [2, 4])]
+                .map(|(id, vertices)| lot::WallEdge {
+                    id,
+                    vertices,
+                    labels: [0; 2],
+                })
+                .into(),
+        };
+        let mut wall_heights = BTreeMap::new();
+        let skipped = add_platform_walls(&graph, 0, &heights, &mut spec, &mut wall_heights);
+        assert_eq!(skipped, 2);
+        let id = PLATFORM_WALL_ID | 7;
+        assert_eq!(
+            spec.walls
+                .iter()
+                .map(|wall| (wall.id, wall.level, wall.from, wall.to))
+                .collect::<Vec<_>>(),
+            [(id, 0, [1, 0], [2, 0])]
+        );
+        let wall = wall_heights[&id];
+        assert_eq!(wall.bottom, [1.0, 2.0]);
+        assert_eq!(wall.top, [1.1875, 2.1875]);
         Ok(())
     }
 
