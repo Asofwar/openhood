@@ -290,3 +290,160 @@ impl<'a> TerrainGrid<'a> {
         Some(height)
     }
 }
+
+/// Identifies the per-tile floor sector mask of an ordinary lot.
+pub fn floor_mask_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x0093_D6A5,
+        instance: lot_id,
+    }
+}
+
+/// Identifies the per-sector floor patterns of an ordinary lot.
+pub fn floor_pattern_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x0093_DEB7,
+        instance: lot_id,
+    }
+}
+
+fn grid_header<'a>(bytes: &'a [u8], kind: &'static str) -> Result<([u32; 3], &'a [u8]), Error> {
+    let mut header = Reader::new(bytes, kind);
+    let version = header.word()?;
+    if version != 1 {
+        return Err(Error::Version { kind, version });
+    }
+    Ok((
+        [header.word()?, header.word()?, header.word()?],
+        header.remaining(),
+    ))
+}
+
+fn grid_length(dimensions: [u32; 3], cell: usize) -> Option<usize> {
+    dimensions
+        .into_iter()
+        .try_fold(cell, |len, dim| len.checked_mul(dim as usize))
+        .filter(|&len| len != 0)
+}
+
+/// Version-one byte per tile and layer: bit `k` of the low nibble marks a
+/// floor on sector `1 << k` (the diagonal quarters towards -z, +x, +z, -x).
+/// Header: version, tiles in X, tiles in Z, layers; cells layer-major, then
+/// X, then Z.
+#[derive(Debug)]
+pub struct FloorMask<'a> {
+    dimensions: [u32; 3],
+    cells: &'a [u8],
+}
+
+impl<'a> FloorMask<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (dimensions, cells) = grid_header(bytes, "lot floor mask")?;
+        if grid_length(dimensions, 1) != Some(cells.len()) {
+            return Err(Error::Invalid("lot floor mask size"));
+        }
+        Ok(Self { dimensions, cells })
+    }
+
+    /// Tiles in X and Z followed by the layer count.
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.dimensions
+    }
+
+    /// The low-nibble sector bits of a tile on a zero-based layer.
+    pub fn sectors(&self, [x, z]: [i32; 2], layer: u32) -> Option<u8> {
+        let [width, depth, layers] = self.dimensions;
+        let [x, z] = [u32::try_from(x).ok()?, u32::try_from(z).ok()?];
+        if x >= width || z >= depth || layer >= layers {
+            return None;
+        }
+        let index = (layer as usize * width as usize + x as usize) * depth as usize + z as usize;
+        self.cells.get(index).map(|cell| cell & 0x0F)
+    }
+}
+
+/// Version-one floor pattern per sector: four little-endian u16 per cell,
+/// entry `k` for sector `1 << k`, zero where no floor lies. The header
+/// counts lattice vertices (tiles + 1) and layers; tiles index the cells
+/// with those strides.
+#[derive(Debug)]
+pub struct FloorPatterns<'a> {
+    dimensions: [u32; 3],
+    cells: &'a [u8],
+}
+
+impl<'a> FloorPatterns<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (dimensions, cells) = grid_header(bytes, "lot floor patterns")?;
+        if grid_length(dimensions, 8) != Some(cells.len()) {
+            return Err(Error::Invalid("lot floor pattern size"));
+        }
+        Ok(Self { dimensions, cells })
+    }
+
+    /// Vertex counts in X and Z followed by the layer count.
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.dimensions
+    }
+
+    /// The pattern of one sector (`0..4`) of a tile on a zero-based layer.
+    pub fn pattern(&self, [x, z]: [i32; 2], layer: u32, sector: usize) -> Option<u16> {
+        let [width, depth, layers] = self.dimensions;
+        let [x, z] = [u32::try_from(x).ok()?, u32::try_from(z).ok()?];
+        if x >= width || z >= depth || layer >= layers || sector >= 4 {
+            return None;
+        }
+        let index = ((layer as usize * width as usize + x as usize) * depth as usize + z as usize)
+            * 8
+            + sector * 2;
+        let value = self.cells.get(index..)?.first_chunk()?;
+        Some(u16::from_le_bytes(*value))
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+
+    fn grid(dimensions: [u32; 3], cells: &[u8]) -> Vec<u8> {
+        let mut bytes = 1_u32.to_le_bytes().to_vec();
+        for value in dimensions {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(cells);
+        bytes
+    }
+
+    #[test]
+    fn floor_masks_keep_the_low_nibble_by_layer_x_z() {
+        let bytes = grid([2, 1, 2], &[0xFF, 0x0F, 0xF0, 0x05]);
+        let mask = FloorMask::parse(&bytes).unwrap();
+        assert_eq!(mask.sectors([0, 0], 0), Some(0x0F));
+        assert_eq!(mask.sectors([1, 0], 1), Some(0x05));
+        assert_eq!(mask.sectors([0, 0], 1), Some(0));
+        assert_eq!(mask.sectors([2, 0], 0), None);
+        assert!(FloorMask::parse(&grid([2, 1, 2], &[0; 3])).is_err());
+    }
+
+    #[test]
+    fn floor_patterns_index_tiles_with_vertex_strides() {
+        let mut cells = vec![0_u8; 2 * 2 * 8];
+        // Vertex grid 2×2, tile (1, 0): cell (1 * 2 + 0) * 8, sector 2.
+        cells[16 + 4..16 + 6].copy_from_slice(&79_u16.to_le_bytes());
+        let bytes = grid([2, 2, 1], &cells);
+        let patterns = FloorPatterns::parse(&bytes).unwrap();
+        assert_eq!(patterns.pattern([1, 0], 0, 2), Some(79));
+        assert_eq!(patterns.pattern([1, 0], 0, 1), Some(0));
+        assert_eq!(patterns.pattern([0, 0], 1, 0), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn floor_grids_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..96)) {
+            let _ = FloorMask::parse(&bytes);
+            let _ = FloorPatterns::parse(&bytes);
+        }
+    }
+}

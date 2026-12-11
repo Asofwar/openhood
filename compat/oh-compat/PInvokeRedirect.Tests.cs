@@ -82,6 +82,7 @@ internal static class PInvokeRedirectTests
         CheckRoomIdsResult();
         CheckFloatArrayArgument();
         CheckFloatArrayResult();
+        CheckPuddleBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -157,6 +158,18 @@ internal static class PInvokeRedirectTests
         Require(values.Length == 2 && values[0] == 0.5f && values[1] == -1f,
             "float result carries its count and values");
         marshaler.CleanUpNativeData(buffer);
+    }
+
+    private static void CheckPuddleBuffer()
+    {
+        var kept = new float[3];
+        Require(!PuddleBridge.Take(IntPtr.Zero, ref kept) && kept.Length == 3, "no puddles keep the array");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) + 6 * sizeof(float));
+        Marshal.WriteInt32(buffer, 6);
+        Marshal.Copy(new[] { 1f, 2f, 3f, 4f, 5f, 6f }, 0, IntPtr.Add(buffer, sizeof(int)), 6);
+        float[] positions = kept;
+        Require(PuddleBridge.Take(buffer, ref positions) && positions.Length == 6 && positions[5] == 6f,
+            "puddle triples replace the array");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)

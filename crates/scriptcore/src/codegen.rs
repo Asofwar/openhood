@@ -869,6 +869,9 @@ fn native_forwarder(
             ("ScriptCore.World", "World_RandomizeCloudinessImmediately") => (
                 Void, &[Scalar("f32")], "crate::clouds::randomize(_arg0)",
             ),
+            ("ScriptCore.World", "World_HasAnyValidRainPuddlesOnLotImpl") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::puddles::has_rain_puddles(_arg0)",
+            ),
             ("ScriptCore.World", "World_ForceMoonCycleImpl") => (
                 Void, &[Scalar("i32")], "crate::lunar_cycle::force_cycle(_arg0)",
             ),
