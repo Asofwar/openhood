@@ -1,0 +1,351 @@
+//! `World_CanSeeObjectImpl` over the records OpenHood can place in the
+//! TS3W spatial index.
+//!
+//! Sim capsules are built exactly. Every other source is only excluded:
+//! the answer is given when no record of that source can lie on the sight
+//! line, and the call stays unsupported otherwise. Lot floor groups and
+//! the passes through doors, windows and floors are not reproduced, so a
+//! line that first meets anything but a Sim is unsupported too.
+#![cfg_attr(not(native_stubs), allow(dead_code))]
+
+/// Horizontal reach of walls, fences, stairs and floors past the padded lot
+/// bounds. Wall boxes are 0.075 m thick on each side of a tile edge
+/// (`0xFF2ABC` in `0xB51290`); the others stand on the lot's tiles.
+pub(super) const LOT_BUILD_REACH: f32 = 1.0;
+/// Horizontal reach of roof collision fields past the padded lot bounds
+/// (`0xB98430` sizes them from the roof mesh, overhang included).
+pub(super) const ROOF_REACH: f32 = 10.0;
+/// Bounds a Model component starts with (`0x94AA60`).
+pub(super) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
+/// Reach of a body OpenHood cannot shape: pets and models without bounds.
+pub(super) const UNSHAPED_REACH: f32 = 50.0;
+
+/// Squared distance from a point to the segment.
+pub(super) fn segment_distance_squared(segment: [[f32; 3]; 2], point: [f32; 3]) -> f32 {
+    let [start, end] = segment;
+    let along: [f32; 3] = std::array::from_fn(|axis| end[axis] - start[axis]);
+    let offset: [f32; 3] = std::array::from_fn(|axis| point[axis] - start[axis]);
+    let length = along.iter().map(|value| value * value).sum::<f32>();
+    let t = if length > 0.0 {
+        (along.iter().zip(offset).map(|(a, o)| a * o).sum::<f32>() / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (0..3)
+        .map(|axis| (offset[axis] - along[axis] * t).powi(2))
+        .sum()
+}
+
+/// Whether the segment stays above the terrain heightfield: its lowest point
+/// is above every height sample of the one-metre cells under it. A
+/// heightfield surface never rises above its highest sample. `None` when
+/// a sample is missing.
+pub(super) fn above_terrain(
+    segment: [[f32; 3]; 2],
+    height: impl Fn(u32, u32) -> Option<f32>,
+) -> Option<bool> {
+    let [start, end] = segment;
+    let span = |axis: usize| {
+        let (low, high) = (start[axis].min(end[axis]), start[axis].max(end[axis]));
+        (low.floor(), high.ceil())
+    };
+    let ((x0, x1), (z0, z1)) = (span(0), span(2));
+    if x0 < 0.0 || z0 < 0.0 {
+        return None;
+    }
+    let lowest = start[1].min(end[1]);
+    let mut highest = f32::MIN;
+    for z in z0 as u32..=z1 as u32 {
+        for x in x0 as u32..=x1 as u32 {
+            highest = highest.max(height(x, z)?);
+        }
+    }
+    Some(lowest > highest)
+}
+
+/// Whether the lot-local segment comes within `reach` of the padded lot
+/// bounds `[min x, min z, max x, max z]` horizontally.
+pub(super) fn near_lot(local: [[f32; 3]; 2], bounds: [f32; 4], reach: f32) -> bool {
+    let [start, end] = local;
+    let [min_x, min_z, max_x, max_z] = bounds;
+    start[0].max(end[0]) >= min_x - reach
+        && start[0].min(end[0]) <= max_x + reach
+        && start[2].max(end[2]) >= min_z - reach
+        && start[2].min(end[2]) <= max_z + reach
+}
+
+#[cfg(native_stubs)]
+mod bridge {
+    use super::super::line_of_sight::{
+        self, IndexItem, SightHit, SightWorld, Unsupported, ENABLED, LINE_OF_SIGHT_MASK,
+    };
+    use super::super::physics_bodies::{body, rotation_from_axes, BodySource, BodyState};
+    use super::super::{Reader, SavedSpatialShape, READERS};
+    use super::*;
+    use oh_dbpf::Tgi;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const ENTRY: &str = "World_CanSeeObjectImpl";
+
+    struct Sims<'a> {
+        target: u64,
+        guids: Vec<u64>,
+        /// Whether each Sim stands on a lot and so in a lot floor group.
+        on_lot: Vec<bool>,
+        items: &'a [IndexItem],
+    }
+
+    impl SightWorld for Sims<'_> {
+        fn cast(
+            &mut self,
+            eye: [f32; 3],
+            target: [f32; 3],
+        ) -> Result<Option<SightHit>, Unsupported> {
+            let mask = LINE_OF_SIGHT_MASK | ENABLED;
+            let Some((index, point)) = line_of_sight::segment(eye, target, mask, self.items) else {
+                return Ok(None);
+            };
+            let guid = self.guids[index];
+            // A hidden lot level would drop the record from the cast.
+            if guid != self.target && self.on_lot[index] {
+                return Err(Unsupported);
+            }
+            Ok(Some(SightHit {
+                guid,
+                point,
+                flags: self.items[index].flags,
+                floor_shape: false,
+            }))
+        }
+
+        fn through_door(
+            &mut self,
+            _: &SightHit,
+            _: [f32; 3],
+        ) -> Result<Option<[f32; 3]>, Unsupported> {
+            Err(Unsupported)
+        }
+
+        fn through_window(
+            &mut self,
+            _: &SightHit,
+            _: [f32; 3],
+        ) -> Result<Option<[f32; 3]>, Unsupported> {
+            Err(Unsupported)
+        }
+
+        fn open_floor(&mut self, _: [f32; 3]) -> Result<bool, Unsupported> {
+            Err(Unsupported)
+        }
+    }
+
+    fn state(reader: &Reader, guid: u64) -> Option<BodyState> {
+        let pose = reader.world.world_pose(guid)?;
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        Some(BodyState {
+            position: pose.position,
+            rotation: rotation_from_axes(pose.x_axis(), pose.up, pose.z_axis()),
+            shown: object.spatial.query_visible,
+            visible_for_los: reader.world.visible_for_los(guid),
+        })
+    }
+
+    /// VPXY bounds by model key; `None` when the proxy cannot be read.
+    ///
+    /// Saved keys name group 0 while the installed proxies sit in group 1,
+    /// so a key without an exact match takes the proxy of its instance when
+    /// all mounted copies share one key.
+    /// A null key keeps the Model component's initial bounds (`0x94AA60`).
+    fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
+        type Bounds = Option<[[f32; 3]; 2]>;
+        static CACHE: OnceLock<Mutex<HashMap<Tgi, Bounds>>> = OnceLock::new();
+        if key.instance == 0 {
+            return Some(INITIAL_MODEL_BOUNDS);
+        }
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(found) = cache.lock().ok()?.get(&key) {
+            return *found;
+        }
+        let bounds = crate::resources::player_vfs().ok().and_then(|vfs| {
+            let entry = vfs.get(&key).or_else(|| {
+                let matches = vfs.instance_matches(key.type_id, key.instance);
+                let first = *matches.first()?;
+                matches
+                    .iter()
+                    .all(|other| other.tgi() == first.tgi())
+                    .then_some(first)
+            })?;
+            oh_formats::objd::parse_vpxy_bounds(&vfs.read(&entry).ok()?).ok()
+        });
+        cache.lock().ok()?.insert(key, bounds);
+        bounds
+    }
+
+    fn lot_has_roof(lot: u64) -> Option<bool> {
+        let package = crate::save_resource_scope::active_package().ok()??;
+        crate::save_handles::lot_has_roof_pieces(&package, lot).ok()
+    }
+
+    /// The answer when no record OpenHood cannot build lies on the line.
+    fn decide(reader: &Reader, eye: [f32; 3], target: u64) -> Result<bool, Unsupported> {
+        if !matches!(
+            reader.spatial_shapes.get(&target),
+            Some(SavedSpatialShape::Human)
+        ) {
+            return Err(Unsupported);
+        }
+        let Some(target_body) = state(reader, target).and_then(|s| body(BodySource::Human, s))
+        else {
+            return Ok(false);
+        };
+        let segment = [eye, target_body.center];
+        let near =
+            |point: [f32; 3], reach: f32| segment_distance_squared(segment, point) <= reach * reach;
+
+        let mut guids = Vec::new();
+        let mut on_lot = Vec::new();
+        let mut items = Vec::new();
+        for object in reader.world.iter() {
+            if object.spatial.physics_visible_for_los.is_none() {
+                continue;
+            }
+            let guid = object.guid;
+            let Some(state) = state(reader, guid) else {
+                continue;
+            };
+            match reader.spatial_shapes.get(&guid) {
+                Some(SavedSpatialShape::Human) => {
+                    if let Some(item) = body(BodySource::Human, state) {
+                        guids.push(guid);
+                        on_lot.push(object.location.is_some_and(|at| at.level != i32::MAX));
+                        items.push(item);
+                    }
+                }
+                Some(SavedSpatialShape::LittleDog(_)) => {
+                    if near(state.position, UNSHAPED_REACH) {
+                        return Err(Unsupported);
+                    }
+                }
+                None if object.spatial.sim => {
+                    if near(state.position, UNSHAPED_REACH) {
+                        return Err(Unsupported);
+                    }
+                }
+                None => {
+                    let bounds = object.visual.and_then(model_bounds);
+                    let Some(bounds) = bounds else {
+                        if near(state.position, UNSHAPED_REACH) {
+                            return Err(Unsupported);
+                        }
+                        continue;
+                    };
+                    // Whatever its group, a model body on the line decides
+                    // through state OpenHood does not keep.
+                    let source = BodySource::Model {
+                        bounds,
+                        steering: true,
+                    };
+                    if let Some(item) = body(source, state) {
+                        let mask = LINE_OF_SIGHT_MASK | ENABLED;
+                        if line_of_sight::segment(eye, segment[1], mask, &[item]).is_some() {
+                            return Err(Unsupported);
+                        }
+                    }
+                }
+            }
+        }
+
+        let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+        let heights = |x: u32, z: u32| routing.heightmap.sample_height(x as f32, z as f32);
+        if above_terrain(segment, heights) != Some(true) {
+            return Err(Unsupported);
+        }
+        for lot in &routing.lots {
+            let local = segment.map(|point| lot.world_to_local(point));
+            if near_lot(local, lot.local_bounds(), LOT_BUILD_REACH) {
+                return Err(Unsupported);
+            }
+            if near_lot(local, lot.local_bounds(), ROOF_REACH)
+                && lot_has_roof(lot.id()) != Some(false)
+            {
+                return Err(Unsupported);
+            }
+        }
+
+        let mut world = Sims {
+            target,
+            guids,
+            on_lot,
+            items: &items,
+        };
+        line_of_sight::can_see(&mut world, eye, target, segment[1], &[], true)
+    }
+
+    /// `World_CanSeeObjectImpl` (`0x78F090`).
+    pub(crate) fn can_see_object(eye: [f32; 3], target: u64, pass_through: bool) -> i8 {
+        let answer = {
+            let Ok(readers) = READERS.lock() else {
+                return 0;
+            };
+            let Some(reader) = readers.active.as_ref() else {
+                return 0;
+            };
+            if !eye.into_iter().all(f32::is_finite) {
+                Err(Unsupported)
+            } else {
+                // Passing through needs a door, window or floor hit, which
+                // already makes the call unsupported.
+                let _ = pass_through;
+                decide(reader, eye, target)
+            }
+        };
+        match answer {
+            Ok(seen) => i8::from(seen),
+            Err(Unsupported) => {
+                super::super::record_unimplemented(ENTRY);
+                0
+            }
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) use bridge::can_see_object;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_measure_their_nearest_point() {
+        let segment = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(segment_distance_squared(segment, [2.0, 3.0, 0.0]), 9.0);
+        assert_eq!(segment_distance_squared(segment, [6.0, 0.0, 0.0]), 4.0);
+        assert_eq!(segment_distance_squared(segment, [-1.0, 0.0, 1.0]), 2.0);
+    }
+
+    #[test]
+    fn terrain_clears_only_below_the_lowest_point() {
+        let flat = |_, _| Some(16.75);
+        let line = [[759.7, 18.4, 1222.4], [759.7, 17.6, 1222.4]];
+        assert_eq!(above_terrain(line, flat), Some(true));
+        let bump = |x, z| Some(if (x, z) == (760, 1223) { 17.7 } else { 16.75 });
+        assert_eq!(above_terrain(line, bump), Some(false));
+        assert_eq!(above_terrain(line, |_, _| None), None);
+        assert_eq!(
+            above_terrain([[-1.0, 5.0, 0.0], [1.0, 5.0, 0.0]], flat),
+            None
+        );
+    }
+
+    #[test]
+    fn lots_reach_past_their_padded_bounds() {
+        let bounds = [-0.5, -0.5, 40.5, 40.5];
+        let outside = [[22.5, 12.67, -1.55], [22.5, 11.88, -1.55]];
+        assert!(!near_lot(outside, bounds, LOT_BUILD_REACH));
+        assert!(near_lot(outside, bounds, ROOF_REACH));
+        let crossing = [[-20.0, 1.0, 10.0], [60.0, 1.0, 10.0]];
+        assert!(near_lot(crossing, bounds, 0.0));
+    }
+}

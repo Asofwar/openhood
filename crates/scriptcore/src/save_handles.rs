@@ -410,6 +410,18 @@ impl SavedLotFootprint {
     }
 }
 
+/// Whether the lot's roof resource lists any roof piece.
+pub(super) fn lot_has_roof_pieces(package: &oh_dbpf::Package, lot_id: u64) -> Result<bool> {
+    let key = Tgi {
+        type_id: types::LOT_ROOF,
+        group: 0,
+        instance: lot_id,
+    };
+    Ok(!lot::parse_roof(&read_lot_resource(package, key)?)?
+        .pieces
+        .is_empty())
+}
+
 fn read_lot_resource(package: &oh_dbpf::Package, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
     let entry = package
         .entries()

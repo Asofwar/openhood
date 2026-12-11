@@ -53,6 +53,52 @@ fn rotate(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| second[i] * 2.0 + vector[i])
 }
 
+/// Unit quaternion `x, y, z, w` of a rotation given by its world axes.
+pub(super) fn rotation_from_axes(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {
+    // Columns of the rotation are the local axes in world space.
+    let (m00, m11, m22) = (x[0], y[1], z[2]);
+    let trace = m00 + m11 + m22;
+    let quaternion = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (y[2] - z[1]) / s,
+            (z[0] - x[2]) / s,
+            (x[1] - y[0]) / s,
+            s / 4.0,
+        ]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [
+            s / 4.0,
+            (y[0] + x[1]) / s,
+            (z[0] + x[2]) / s,
+            (y[2] - z[1]) / s,
+        ]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [
+            (y[0] + x[1]) / s,
+            s / 4.0,
+            (z[1] + y[2]) / s,
+            (z[0] - x[2]) / s,
+        ]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [
+            (z[0] + x[2]) / s,
+            (z[1] + y[2]) / s,
+            s / 4.0,
+            (x[1] - y[0]) / s,
+        ]
+    };
+    let length = quaternion
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    quaternion.map(|value| value / length)
+}
+
 fn squared_length(vector: [f32; 3]) -> f32 {
     vector[2] * vector[2] + vector[1] * vector[1] + vector[0] * vector[0]
 }
@@ -168,6 +214,31 @@ mod tests {
             steering: true,
         };
         assert_eq!(body(steering, hidden).unwrap().flags, 0x20);
+    }
+
+    #[test]
+    fn axes_give_the_quaternion_that_turns_them() {
+        let turns = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2],
+            [0.0, 1.0, 0.0, 0.0],
+            [FRAC_1_SQRT_2, 0.0, 0.0, FRAC_1_SQRT_2],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        for rotation in turns {
+            let axes =
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|a| rotate(rotation, a));
+            let found = rotation_from_axes(axes[0], axes[1], axes[2]);
+            let sign = if found[3] * rotation[3] + found[1] * rotation[1] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            for (a, b) in found.iter().zip(rotation) {
+                assert!((a * sign - b).abs() < 1e-6, "{found:?} != {rotation:?}");
+            }
+        }
     }
 
     #[test]

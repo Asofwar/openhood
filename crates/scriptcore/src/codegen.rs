@@ -258,6 +258,11 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::visible_for_los(_arg0, Some(_arg1 as u8 != 0))",
             ),
+            ("ScriptCore.World", "World_CanSeeObjectImpl") => (
+                Scalar("i8"),
+                &[AbiKind::Aggregate(12), Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::can_see_object(crate::native::read_vector3(_arg0.0), _arg1, _arg2 != 0)",
+            ),
             ("ScriptCore.Objects", "Objects_IsVisibleForLOS") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::visible_for_los(_arg0, None)",
             ),
@@ -1390,6 +1395,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
+                                | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
                                 | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
                         )
@@ -1817,6 +1823,30 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_line_of_sight_to_the_saved_world_with_a_byte_flag() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_CanSeeObjectImpl",
+            "i8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name": "eyePos", "kind": "aggregate:12"},
+            {"name": "targetId", "kind": "u64"},
+            {"name": "passThrough", "kind": "i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::can_see_object(crate::native::read_vector3(_arg0.0), _arg1, _arg2 != 0)"
+        ));
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg0.0)"));
     }
 
     #[test]

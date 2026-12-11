@@ -208,6 +208,10 @@ pub(crate) mod footprints;
 mod line_of_sight;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
+#[cfg(any(native_stubs, test))]
+mod sight;
+#[cfg(native_stubs)]
+pub(crate) use sight::can_see_object;
 #[cfg(native_stubs)]
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
