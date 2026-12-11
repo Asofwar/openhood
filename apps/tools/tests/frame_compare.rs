@@ -77,7 +77,7 @@ fn reads_the_repository_view_set() -> anyhow::Result<()> {
     assert!(set
         .views
         .iter()
-        .any(|view| view.building == Building::Cutaway));
+        .any(|view| view.building == Building::WallsDown));
     assert!(set.views.iter().all(|view| view.original.is_some()));
     let dir = tempfile::tempdir()?;
     let bad = dir.path().join("bad.json");
