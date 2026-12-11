@@ -31,6 +31,13 @@ pub struct StructurePart {
     stub: bool,
 }
 
+impl StructurePart {
+    /// Tells whether this range is the lowered copy of a wall used by [`BuildingView::WallsDown`].
+    pub fn lowered(&self) -> bool {
+        self.stub
+    }
+}
+
 /// Height of the lowered walls shown in [`BuildingView::WallsDown`], in meters.
 ///
 /// Provisional: the value is not read from game data and still has to be matched
