@@ -1404,6 +1404,57 @@ impl ObjectOccluder {
     }
 }
 
+/// Smoothing passes over a finished level-2 lightmap (`0x1158B1C`).
+pub const LIGHTMAP_SMOOTH_PASSES: u32 = 2;
+
+/// Per-byte average rounding up: `(a | b) − ((a ^ b) >> 1 & 0x7F7F7F7F)`.
+fn average_up(a: u32, b: u32) -> u32 {
+    (a | b).wrapping_sub((a ^ b) >> 1 & 0x7f7f_7f7f)
+}
+
+/// One part's pass of `0x69F650` (the default branch, `0x11D02E4 == 0`):
+/// a `[1, 2, 1]` filter along rows, then down columns, in place over the
+/// inclusive texel rectangle `[x0, y0, x1, y1]` of an atlas `stride` texels
+/// wide.
+pub fn smooth_region(atlas: &mut [u32], stride: usize, region: [u32; 4]) {
+    let [x0, y0, x1, y1] = region.map(|v| v as usize);
+    let at = |x: usize, y: usize| y * stride + x;
+    for y in y0..=y1 {
+        let mut prev = atlas[at(x0, y)];
+        for x in x0..x1 {
+            let m = average_up(atlas[at(x + 1, y)], prev);
+            let cur = atlas[at(x, y)];
+            atlas[at(x, y)] = average_up(cur, m);
+            prev = cur;
+        }
+        let cur = atlas[at(x1, y)];
+        atlas[at(x1, y)] = average_up(average_up(cur, prev), cur);
+    }
+    let row = |atlas: &[u32], y: usize| atlas[at(x0, y)..=at(x1, y)].to_vec();
+    let mut above = row(atlas, y0);
+    for y in y0..y1 {
+        let original = row(atlas, y);
+        for (i, x) in (x0..=x1).enumerate() {
+            let m = average_up(above[i], atlas[at(x, y + 1)]);
+            atlas[at(x, y)] = average_up(m, atlas[at(x, y)]);
+        }
+        above = original;
+    }
+    for (i, x) in (x0..=x1).enumerate() {
+        let cur = atlas[at(x, y1)];
+        atlas[at(x, y1)] = average_up(average_up(above[i], cur), cur);
+    }
+}
+
+/// `0x69F650`: [`LIGHTMAP_SMOOTH_PASSES`] passes over every part's region.
+pub fn smooth_lightmap(atlas: &mut [u32], stride: usize, regions: &[[u32; 4]]) {
+    for _ in 0..LIGHTMAP_SMOOTH_PASSES {
+        for &region in regions {
+            smooth_region(atlas, stride, region);
+        }
+    }
+}
+
 /// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
 /// object passes, `None` when the light is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
@@ -2033,5 +2084,24 @@ mod tests {
         assert!(points
             .iter()
             .all(|p| (dot(*p, *p) - 4.0).abs() < 1e-5 && p[1] == 0.0));
+    }
+    #[test]
+    fn lightmap_smoothing_rounds_bytes_up_and_keeps_flat_areas() {
+        assert_eq!(average_up(0x0000_0001, 0x0000_0002), 0x0000_0002);
+        assert_eq!(average_up(0xFF00_FF00, 0x0101_0101), 0x8001_8001);
+        let mut flat = vec![0x8040_2010u32; 16];
+        smooth_lightmap(&mut flat, 4, &[[0, 0, 3, 3]]);
+        assert!(flat.iter().all(|&p| p == 0x8040_2010));
+        let mut spot = vec![0u32; 9];
+        spot[4] = 0x0000_0040;
+        smooth_region(&mut spot, 3, [0, 0, 2, 2]);
+        assert_eq!(spot[4], 0x0000_0010);
+        assert_eq!(spot[1], 0x0000_0008);
+        assert_eq!(spot[0], 0x0000_0004);
+        let mut outside = vec![7u32; 16];
+        outside[5] = 0x0000_0040;
+        smooth_region(&mut outside, 4, [1, 1, 2, 2]);
+        assert_eq!(outside[0], 7);
+        assert_eq!(outside[15], 7);
     }
 }
