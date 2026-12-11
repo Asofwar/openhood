@@ -17,6 +17,11 @@ pub mod vehicle;
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
 
+/// Lighting component colour (`+0x1C..+0x24`). A new component holds
+/// `-1` in every channel; the colour is not saved with the object.
+#[derive(Component)]
+struct LightColor([f32; 3]);
+
 #[derive(Event)]
 struct LightDimmerChanged {
     owner: u64,
@@ -721,6 +726,51 @@ impl NativeObjects {
         self.world.trigger(LightDimmerChanged { owner, value });
     }
 
+    /// `World_LightSetColorImpl` (`0x78A410` -> `0x9496C0`): stores the colour
+    /// and reports whether the change message is sent. An already set colour
+    /// within 2^-16 per channel is left as it is.
+    pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.lighting_dimmer.is_some())
+        {
+            return false;
+        }
+        let current = self
+            .world
+            .get::<LightColor>(entity)
+            .map_or([-1.0; 3], |color| color.0);
+        let same = current.iter().all(|value| *value >= 0.0)
+            && current
+                .iter()
+                .zip(color)
+                .all(|(old, new)| (old - new).abs() <= 1.0 / 65536.0);
+        if same {
+            return false;
+        }
+        self.world.entity_mut(entity).insert(LightColor(color));
+        true
+    }
+
+    pub fn light_color(&self, owner: u64) -> Option<[f32; 3]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        self.world
+            .get::<NativeObjectState>(entity)?
+            .lighting_dimmer?;
+        Some(
+            self.world
+                .get::<LightColor>(entity)
+                .map_or([-1.0; 3], |color| color.0),
+        )
+    }
+
     /// Receives synchronous dimmer notifications for the scene attached to this world.
     pub fn observe_light_dimmer(
         &mut self,
@@ -1117,6 +1167,38 @@ mod tests {
         assert_eq!(world.light_dimmer(18), 0.0);
         assert_eq!(world.light_dimmer(19), 0.0);
         assert_eq!(*writes.lock().unwrap(), [(17, 1.5), (17, -3.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn light_color_starts_unset_and_skips_a_matching_write() -> Result<()> {
+        let mut light = object(17, None);
+        light.lighting_dimmer = Some(1.0);
+        let mut world = NativeObjects::from_saved([light, object(18, None)])?;
+        assert_eq!(world.light_color(17), Some([-1.0; 3]));
+        assert!(world.set_light_color(17, [0.5, 0.25, 1.0]));
+        assert!(!world.set_light_color(17, [0.5, 0.25, 1.0 + 1.0 / 131072.0]));
+        assert!(world.set_light_color(17, [0.5, 0.25, 0.9]));
+        assert_eq!(world.light_color(17), Some([0.5, 0.25, 0.9]));
+        assert!(world.set_light_color(17, [-1.0, 0.0, 0.0]));
+        assert!(world.set_light_color(17, [-1.0, 0.0, 0.0]));
+        assert!(!world.set_light_color(18, [1.0; 3]));
+        assert_eq!(world.light_color(18), None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_effect_takes_a_color_scale() -> Result<()> {
+        use effect::Effect;
+        let mut world = NativeObjects::from_saved([object(17, None), object(18, None)])?;
+        assert!(world.insert_effect(17, Effect::new("fx".into())));
+        assert_eq!(world.set_effect_color_scale(17, [1.0, 0.5, 0.0]), Some(()));
+        assert_eq!(
+            world.effect(17).and_then(|fx| fx.color_scale),
+            Some([1.0, 0.5, 0.0])
+        );
+        assert_eq!(world.set_effect_color_scale(18, [1.0; 3]), None);
+        assert_eq!(world.set_effect_color_scale(19, [1.0; 3]), None);
         Ok(())
     }
 

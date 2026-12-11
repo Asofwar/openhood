@@ -774,6 +774,10 @@ fn native_forwarder(
             ("ScriptCore.VisualEffect", "Swarm_StopVisualEffect") => (
                 Scalar("i8"), &[Scalar("u64"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Stop{transition:_arg1})",
             ),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectColorScale") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::swarm::set_color_scale(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
             ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
             ),
@@ -800,6 +804,10 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_LightSetDimmerImpl") => (
                 Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::set_light_dimmer(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_LightSetColorImpl") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::set_light_color(_arg0, _arg1, _arg2, _arg3)",
             ),
             ("ScriptCore.World", "World_GetGlobalObjectManagerId") => (
                 Scalar("u64"),

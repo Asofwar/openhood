@@ -103,6 +103,20 @@ pub(crate) fn set_frame(guid: u64, position: [f32; 3], forward: [f32; 3], up: [f
     }
 }
 
+pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if reader.world.set_effect_color_scale(guid, scale).is_some() {
+        return 1;
+    }
+    mark_unrestored(reader, guid, "Swarm_SetEffectColorScale");
+    0
+}
+
 pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;

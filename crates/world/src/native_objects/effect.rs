@@ -10,6 +10,8 @@ pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
 pub struct Effect {
     pub name: String,
     started: bool,
+    /// The last colour scale sent to the effect (Swarm parameter 6).
+    pub color_scale: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,7 @@ impl Effect {
         Self {
             name,
             started: false,
+            color_scale: None,
         }
     }
 
@@ -118,6 +121,14 @@ impl NativeObjects {
     pub fn effect(&self, guid: u64) -> Option<&Effect> {
         self.world
             .get(self.entity_for_handle(self.handle_for_guid(guid)?)?)
+    }
+
+    /// `Swarm_SetEffectColorScale` (`0x7771E0` -> `0x776ED0`) sends parameter
+    /// 6 to the effect component; `None` when the object has no such component.
+    pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
+        Some(())
     }
 
     pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {

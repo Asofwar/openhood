@@ -2261,6 +2261,23 @@ pub(crate) fn set_light_dimmer(owner: u64, value: f32) {
     reader.world.set_light_dimmer(owner, value);
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn set_light_color(owner: u64, red: f32, green: f32, blue: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.dynamic.contains_key(&owner) {
+        *reader
+            .unimplemented
+            .entry("World_LightSetColorImpl")
+            .or_default() += 1;
+    }
+    reader.world.set_light_color(owner, [red, green, blue]);
+}
+
 /// The lot lookup precedes every read of the native stair manager or staircase GUID.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn change_stair_state(lot: u64, stair: u64, enabled: i8) {
