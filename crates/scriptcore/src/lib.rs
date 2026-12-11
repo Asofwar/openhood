@@ -44,6 +44,8 @@ pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(native_stubs, test))]
+mod ambient_world;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod boot_events;

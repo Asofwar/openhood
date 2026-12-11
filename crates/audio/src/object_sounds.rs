@@ -175,6 +175,57 @@ impl ObjectSounds {
         handle
     }
 
+    /// Reserve a global ID for a sound without owner or position, such as a
+    /// world ambient layer's voice.
+    pub fn reserve_global(&mut self, name: &str) -> u32 {
+        let Some(handle) = self.free.pop_front() else {
+            return 0;
+        };
+        self.sounds.push(Sound {
+            owner: None,
+            effect_position: None,
+            spatial: None,
+            gains: RampedGains::default(),
+            filters: Default::default(),
+            handle,
+            event: name.into(),
+            retain_on_finish: false,
+            state: State::Reserved,
+            polyphony: None,
+            priority: 0.,
+            age: 0,
+        });
+        handle
+    }
+
+    /// Start a resident voice without position on a handle from
+    /// [`Self::reserve_global`]. A voice past its limits completes instead.
+    pub fn play_global(&mut self, handle: u32, clip: ResidentPcm, gain: f32) -> bool {
+        if !gain.is_finite() {
+            return false;
+        }
+        let Some(index) = self.sounds.iter().position(|s| {
+            s.owner.is_none()
+                && s.effect_position.is_none()
+                && s.handle == handle
+                && matches!(s.state, State::Reserved)
+        }) else {
+            return false;
+        };
+        if !self.admit(index, gain, false) {
+            return self.submit_unavailable_for(None, handle);
+        }
+        self.sounds[index].state = State::Playing(Voice::resident(clip, gain));
+        true
+    }
+
+    /// Whether a handle still names a reserved or playing sound.
+    pub fn is_active(&self, handle: u32) -> bool {
+        self.sounds
+            .iter()
+            .any(|s| s.handle == handle && matches!(s.state, State::Reserved | State::Playing(_)))
+    }
+
     /// A visual effect owns its voice directly, outside object audio component limits.
     pub fn play_effect(
         &mut self,

@@ -640,3 +640,22 @@ fn a_full_voice_type_refuses_or_steals_across_events() {
         assert!(sounds.stop_handle(id));
     }
 }
+
+#[test]
+fn global_voices_need_no_owner_or_position_and_report_when_they_end() {
+    let mut mixer = ObjectSounds::default();
+    let handle = mixer.reserve_global("ambient");
+    assert!(handle != 0 && mixer.is_active(handle));
+    // A handle reserved for an owner or a point is not a global voice.
+    let owned = mixer.reserve(5, "owned");
+    let clip = ResidentPcm::new(Arc::from([0.5f32; 480]), 48_000, None).unwrap();
+    assert!(!mixer.play_global(owned, clip.clone(), 1.));
+    assert!(mixer.play_global(handle, clip, 1.));
+    let mut frames = vec![[0f32; 2]; 600];
+    mixer.render(&mut frames);
+    assert!(frames[0][0] != 0. && frames[0][1] != 0.);
+    assert!(frames[500..].iter().all(|f| *f == [0., 0.]));
+    mixer.advance_frames(1);
+    assert!(!mixer.is_active(handle));
+    assert!(mixer.is_active(owned));
+}

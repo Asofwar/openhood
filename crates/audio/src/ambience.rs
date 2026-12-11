@@ -243,6 +243,13 @@ impl Ambience {
         false
     }
 
+    /// Hand back the slots of sounds that are no longer `active`.
+    pub fn release_finished(&mut self, active: impl Fn(u32) -> bool) {
+        for state in &mut self.layers {
+            state.voices.retain(|&handle| active(handle));
+        }
+    }
+
     /// Stop every layer's sounds and forget them (the world is leaving).
     pub fn stop_all(&mut self, host: &mut impl AmbienceHost) {
         for state in &mut self.layers {

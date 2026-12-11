@@ -182,12 +182,24 @@ pub fn parse_layer(bytes: &[u8]) -> Result<Option<Layer>, Error> {
     }))
 }
 
+/// The world part of a list name from the stem of the world's file name.
+/// The mixer joins the two words of `Oasis Landing` only; every other stem
+/// is used as it is.
+pub fn layer_world_name(stem: &str) -> String {
+    if stem == "Oasis Landing" {
+        "OasisLanding".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
 /// Candidate list names, in the order the mixer tries them: the world name
-/// without spaces, then the plain list; for each, every combination of the
-/// installed suffixes (in their given order), most suffixes first.
+/// (see [`layer_world_name`]), then the plain list; for each, every
+/// combination of the installed suffixes (in their given order), most
+/// suffixes first.
 pub fn layer_list_names(world: Option<&str>, suffixes: &[&str]) -> Vec<String> {
     let mut bases = Vec::new();
-    if let Some(world) = world.map(|w| w.replace(' ', "")).filter(|w| !w.is_empty()) {
+    if let Some(world) = world.filter(|w| !w.is_empty()) {
         bases.push(format!("layers_{world}"));
     }
     bases.push("layers".to_owned());
@@ -268,7 +280,7 @@ mod tests {
     #[test]
     fn list_names_try_every_suffix_combination_largest_first() {
         assert_eq!(
-            layer_list_names(Some("Isla Paradiso"), &["_pets", "_seasons"]),
+            layer_list_names(Some("IslaParadiso"), &["_pets", "_seasons"]),
             [
                 "layers_IslaParadiso_pets_seasons",
                 "layers_IslaParadiso_pets",
