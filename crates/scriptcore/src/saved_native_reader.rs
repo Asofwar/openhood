@@ -3585,6 +3585,26 @@ impl QueryCandidates {
         Some(candidates)
     }
 
+    /// Sorts spatial matches given as `(guid, in range, VisualState bit 0)`.
+    /// A shape out of range or hidden from queries is skipped. A single
+    /// match does not depend on the traversal order of the native index;
+    /// the order of several matches is not modelled.
+    fn add_range_matches(&mut self, matches: impl IntoIterator<Item = (u64, Option<bool>, bool)>) {
+        let mut inside = Vec::new();
+        for (guid, range, query_visible) in matches {
+            match range {
+                Some(true) if query_visible => inside.push(guid),
+                Some(_) => (),
+                None => self.uncertain.push(guid),
+            }
+        }
+        if inside.len() == 1 {
+            self.confirmed.append(&mut inside);
+        } else {
+            self.uncertain.append(&mut inside);
+        }
+    }
+
     fn result<T>(
         mut self,
         type_token: *mut c_void,
@@ -3790,26 +3810,29 @@ pub(crate) fn query_in_range(
         return std::ptr::null_mut();
     }
     QueryCandidates::from_reader(|reader, candidates| {
-        for &guid in &reader.spatial_guids {
-            let known_outside = reader
+        candidates.add_range_matches(reader.spatial_guids.iter().map(|&guid| {
+            let query_visible = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle))
+                .is_some_and(|object| object.spatial.query_visible);
+            let range = reader
                 .spatial_shapes
                 .get(&guid)
                 .zip(reader.world.world_pose(guid))
-                .is_some_and(|(shape, pose)| match shape {
-                    SavedSpatialShape::Human => {
-                        human_in_range(pose.position, pose.up, center, radius) == Some(false)
-                    }
-                    SavedSpatialShape::LittleDog(local) => {
+                .and_then(|(shape, pose)| {
+                    let capsule = human_in_range(pose.position, pose.up, center, radius);
+                    match shape {
+                        SavedSpatialShape::Human => capsule,
                         // An unbound native Sim link can still choose the default capsule.
-                        box_in_range(pose.transform_point(*local), center, radius) == Some(false)
-                            && human_in_range(pose.position, pose.up, center, radius) == Some(false)
+                        SavedSpatialShape::LittleDog(local) => {
+                            let body = box_in_range(pose.transform_point(*local), center, radius);
+                            (body == capsule).then_some(body).flatten()
+                        }
                     }
                 });
-            if !known_outside {
-                // A matching shape still needs the original spatial insertion state.
-                candidates.uncertain.push(guid);
-            }
-        }
+            (guid, range, query_visible)
+        }));
     })
     .map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
@@ -3853,6 +3876,36 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 mod tests {
 
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_single_visible_match_in_range_is_confirmed() {
+        let sort = |matches: Vec<(u64, Option<bool>, bool)>| {
+            let mut candidates = QueryCandidates {
+                confirmed: Vec::new(),
+                uncertain: Vec::new(),
+            };
+            candidates.add_range_matches(matches);
+            (candidates.confirmed, candidates.uncertain)
+        };
+        assert_eq!(
+            sort(vec![
+                (1, Some(false), true),
+                (2, Some(true), true),
+                (3, Some(true), false)
+            ]),
+            (vec![2], vec![])
+        );
+        assert_eq!(
+            sort(vec![(1, Some(true), true), (2, Some(true), true)]),
+            (vec![], vec![1, 2])
+        );
+        assert_eq!(
+            sort(vec![(1, None, true), (2, Some(true), true)]),
+            (vec![2], vec![1])
+        );
+        assert_eq!(sort(vec![(1, Some(false), true)]), (vec![], vec![]));
+    }
     use oh_dbpf::Tgi;
     use oh_world::native_objects::NativeSpatialComponents;
 

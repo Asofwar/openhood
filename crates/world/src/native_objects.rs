@@ -84,6 +84,9 @@ pub struct NativeSpatialComponents {
     pub footprint: bool,
     /// The placement contains a native Model component.
     pub model: bool,
+    /// Bit 0 of the saved VisualState flags, which admits the object's
+    /// shapes to native spatial queries.
+    pub query_visible: bool,
 }
 
 /// Key update requested through the native routing API.

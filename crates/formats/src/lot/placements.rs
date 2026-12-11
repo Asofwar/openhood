@@ -158,6 +158,9 @@ pub struct Placement<'a> {
     pub sim_outfit_refs: Option<[u16; 2]>,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
     pub visual_state: Option<(u32, u32)>,
+    /// The leading flag word of the version 8 VisualState component. Bit 0
+    /// admits the object's shapes to native spatial queries.
+    pub visual_state_flags: Option<u16>,
     /// Version-six script metadata if this placement has a verified managed link.
     pub script: Option<PlacementScript<'a>>,
     /// Saved per-polygon state of the Footprint component, when present.
@@ -336,6 +339,7 @@ impl<'a> Placements<'a> {
             let mut animation_tracks = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
+            let mut visual_state_flags = None;
             let mut script = None;
             let mut footprint = None;
             for hash in &prefix.components {
@@ -366,6 +370,7 @@ impl<'a> Placements<'a> {
                     (0x50b3_d17c, 8) => reader
                         .array::<10>()
                         .map(|body| {
+                            visual_state_flags = Some(u16::from_le_bytes([body[0], body[1]]));
                             visual_state = Some((
                                 u32::from_le_bytes(body[2..6].try_into().unwrap()),
                                 u32::from_le_bytes(body[6..10].try_into().unwrap()),
@@ -446,6 +451,7 @@ impl<'a> Placements<'a> {
                 animation_tracks,
                 sim_outfit_refs,
                 visual_state,
+                visual_state_flags,
                 script,
                 footprint,
                 record_bytes: &records[..records.len() - reader.remaining().len()],
@@ -1129,6 +1135,7 @@ mod tests {
             animation_tracks: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,
+            visual_state_flags: None,
             script: None,
             footprint: None,
             record_bytes: &[],

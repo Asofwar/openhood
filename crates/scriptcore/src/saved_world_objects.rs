@@ -351,6 +351,9 @@ fn join_placement(
             steering: prefix.components.contains(&STEERING),
             footprint: prefix.components.contains(&FOOTPRINT),
             model: prefix.components.contains(&MODEL),
+            query_visible: placement
+                .visual_state_flags
+                .is_some_and(|flags| flags & 1 != 0),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         audio: prefix.components.contains(&0x3fc4_0859),
@@ -615,9 +618,11 @@ mod tests {
         model_body[16..20].copy_from_slice(&123u32.to_le_bytes());
         let model = (0x2954_e734, 14, &model_body[..]);
         let visual = (0x50b3_d17c, 8, &[0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
+        let shown = (0x50b3_d17c, 8, &[1, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
         for (components, expected) in [
             (&[][..], (false, false, false, false)),
             (&[model, visual][..], (false, false, false, false)),
+            (&[shown][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
             (&[physics][..], (false, true, false, false)),
             (&[physics_true][..], (false, true, false, false)),
@@ -650,8 +655,9 @@ mod tests {
             );
             assert_eq!(
                 object.visual_state,
-                components.contains(&visual).then_some((3, 4))
+                (components.contains(&visual) || components.contains(&shown)).then_some((3, 4))
             );
+            assert_eq!(object.spatial.query_visible, components.contains(&shown));
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 object.lighting_dimmer,
