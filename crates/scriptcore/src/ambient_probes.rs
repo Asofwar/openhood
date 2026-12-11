@@ -177,9 +177,15 @@ impl Listeners {
     /// Place the listeners for a camera. The emitter listener sits a curve
     /// distance ahead of the eye along the view, at the target height plus a
     /// curve; the focus listener is the target, moved along the view by a
-    /// curve unless the eye is in a room. Without a scene ray cast the
-    /// target stands in for the first surface along the view.
-    pub(crate) fn new(view: View, curves: &ListenerCurves, eye_in_room: bool) -> Self {
+    /// curve unless the eye is in a room. The focus starts where the scene
+    /// ray along the view first meets the ground (`hit`), or at the target
+    /// when it meets nothing.
+    pub(crate) fn new(
+        view: View,
+        curves: &ListenerCurves,
+        eye_in_room: bool,
+        hit: Option<[f32; 3]>,
+    ) -> Self {
         let offset: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
         let d = distance(view.eye, view.target);
         let v = if d > 0. {
@@ -199,7 +205,8 @@ impl Listeners {
         } else {
             at(&curves.focus_shift)
         };
-        let focus = std::array::from_fn(|i| view.target[i] + shift * v[i]);
+        let base = hit.unwrap_or(view.target);
+        let focus = std::array::from_fn(|i| base[i] + shift * v[i]);
         Self {
             emitters,
             eye: view.eye,
@@ -529,17 +536,20 @@ mod tests {
         };
         // Looking straight down the x axis from 3 m.
         let camera = view([3., 5., 0.], [0., 5., 0.]);
-        let placed = Listeners::new(camera, &curves, false);
+        let placed = Listeners::new(camera, &curves, false, None);
         let ahead = 1. + (3. - 1.) * 39. / 99.;
         let up = 1. + (3. - 1.) * 89. / 99.;
         assert!((placed.emitters[0] - (3. - ahead)).abs() < 1e-5);
         assert!((placed.emitters[1] - (5. + up)).abs() < 1e-5);
         assert_eq!(placed.eye, camera.eye);
         assert!((placed.focus[0] - 6.).abs() < 1e-5, "{:?}", placed.focus);
-        let indoors = Listeners::new(camera, &curves, true);
+        let indoors = Listeners::new(camera, &curves, true, None);
         assert_eq!(indoors.focus, camera.target);
+        // A scene hit replaces the target as the start of the focus.
+        let hit = Listeners::new(camera, &curves, true, Some([1., 0., 2.]));
+        assert_eq!(hit.focus, [1., 0., 2.]);
         // Missing curves give one metre ahead, one up and one beyond.
-        let bare = Listeners::new(camera, &ListenerCurves::default(), false);
+        let bare = Listeners::new(camera, &ListenerCurves::default(), false, None);
         assert_eq!(bare.emitters, [2., 6., 0.]);
         assert_eq!(bare.focus, [-1., 5., 0.]);
     }
