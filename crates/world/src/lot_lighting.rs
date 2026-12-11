@@ -637,6 +637,29 @@ pub fn pack_argb(c: [f32; 4]) -> u32 {
     edx | byte(c[2])
 }
 
+/// Light sum `0x69FD60`: each light's colour at the sample, skipped when
+/// the room threshold `+0x63C` exceeds its channel sum, then scaled by the
+/// visibility the room's occluder tests return (`None` hides the light).
+pub fn sum_lights(
+    colors: impl IntoIterator<Item = V3>,
+    threshold: f32,
+    mut visibility: impl FnMut(usize) -> Option<f32>,
+) -> V3 {
+    let mut sum = [0.0; 3];
+    for (index, c) in colors.into_iter().enumerate() {
+        if threshold > (c[2] + c[1]) + c[0] {
+            continue;
+        }
+        let Some(k) = visibility(index) else {
+            continue;
+        };
+        for i in 0..3 {
+            sum[i] += k * c[i];
+        }
+    }
+    sum
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -933,5 +956,14 @@ mod tests {
             },
         );
         assert!((lit[0] - 0.84 * 0.5).abs() < 1e-6);
+    }
+    #[test]
+    fn light_sums_skip_dim_and_hidden_lights() {
+        let colors = [[0.001, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 0.0, 0.0]];
+        let threshold = DETAILS[0].light_threshold();
+        let sum = sum_lights(colors, threshold, |i| (i != 2).then_some(0.5));
+        assert_eq!(sum, [0.25, 0.25, 0.25]);
+        let all = sum_lights(colors, 0.0, |_| Some(1.0));
+        assert!((all[0] - 1.501).abs() < 1e-6 && all[1] == 0.5);
     }
 }
