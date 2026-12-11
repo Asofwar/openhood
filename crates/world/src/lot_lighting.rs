@@ -1455,6 +1455,30 @@ pub fn smooth_lightmap(atlas: &mut [u32], stride: usize, regions: &[[u32; 4]]) {
     }
 }
 
+/// Least colour sum a light needs to join a room (`0x10459E4`).
+pub const LIGHT_MIN_COLOR: f32 = 0.003;
+
+/// `0x6C7820`: a registered light joins the room when its entry is in the
+/// room (`+0x1C`), the owner has flag `+0x90 & 2`, the light emits
+/// (`+0x100 & 0x20`), its colour `+0xE0` sums to at least
+/// [`LIGHT_MIN_COLOR`] (`0x6BC520`) and its kind `+0xB0` is at least 3; an
+/// owner with `+0x90 & 4` only gives bare bulbs (kind 11).
+pub fn room_takes_light(
+    entry_room: u32,
+    room: u32,
+    owner_flags: u32,
+    light_flags: u32,
+    color: V3,
+    kind: i32,
+) -> bool {
+    entry_room == room
+        && owner_flags & 2 != 0
+        && light_flags & 0x20 != 0
+        && dot([1.0; 3], color) >= LIGHT_MIN_COLOR
+        && kind >= 3
+        && (owner_flags & 4 == 0 || kind == 11)
+}
+
 /// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
 /// object passes, `None` when the light is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
@@ -2103,5 +2127,17 @@ mod tests {
         smooth_region(&mut outside, 4, [1, 1, 2, 2]);
         assert_eq!(outside[0], 7);
         assert_eq!(outside[15], 7);
+    }
+    #[test]
+    fn rooms_take_bright_emitting_lights_of_their_own() {
+        let c = [0.001, 0.001, 0.001];
+        assert!(room_takes_light(3, 3, 2, 0x20, c, 4));
+        assert!(!room_takes_light(2, 3, 2, 0x20, c, 4));
+        assert!(!room_takes_light(3, 3, 0, 0x20, c, 4));
+        assert!(!room_takes_light(3, 3, 2, 0, c, 4));
+        assert!(!room_takes_light(3, 3, 2, 0x20, [0.001, 0.001, 0.0], 4));
+        assert!(!room_takes_light(3, 3, 2, 0x20, c, 2));
+        assert!(!room_takes_light(3, 3, 6, 0x20, c, 4));
+        assert!(room_takes_light(3, 3, 6, 0x20, c, 11));
     }
 }
