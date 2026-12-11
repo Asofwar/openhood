@@ -54,7 +54,7 @@ pub(super) struct View {
 enum Child {
     Particles(Box<emitter::Emitter>),
     Sound {
-        prepared: PreparedSwarmSound,
+        prepared: Box<PreparedSwarmSound>,
         voice: Option<SwarmSoundInstance>,
     },
     Meta(Box<meta::Meta>),
@@ -270,7 +270,7 @@ impl Graph {
                         sound.location_update_delta,
                     )?;
                     Child::Sound {
-                        prepared,
+                        prepared: Box::new(prepared),
                         voice: None,
                     }
                 }
