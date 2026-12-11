@@ -105,7 +105,14 @@ fn camera_hides_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()
         RoofVisibility::ExteriorOnly,
         &mut visible,
     )?;
-    assert_eq!(visible.len(), building.parts().len());
+    assert_eq!(
+        visible.len(),
+        building
+            .parts()
+            .iter()
+            .filter(|part| !part.lowered())
+            .count()
+    );
     assert!(building
         .visible_parts(
             [2., 5., -6.],
