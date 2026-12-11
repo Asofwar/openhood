@@ -47,11 +47,14 @@ pub struct RoomIndex {
     pub large: Vec<u16>,
 }
 
-/// Reads both label lists from the version-nine Room Index in stored order.
+/// Reads both label lists from a Room Index in stored order.
+///
+/// TS3W reads the two lists from version 7 on (`0xB53751`); older indexes
+/// hold none and the native loader rebuilds them.
 pub fn parse_index(bytes: &[u8]) -> Result<RoomIndex, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 9 {
+    if version < 7 {
         return Err(Error::Version {
             kind: "lot room index",
             version: u32::from(version),
@@ -112,9 +115,12 @@ mod tests {
         let mut wrong_count = bytes;
         wrong_count[8] = 2;
         assert!(parse_index(&wrong_count).is_err());
-        let mut wrong_version = bytes;
-        wrong_version[0] = 8;
-        assert!(parse_index(&wrong_version).is_err());
+        let mut later = bytes;
+        later[0] = 13;
+        assert_eq!(parse_index(&later).unwrap().large, [5, 1, 7]);
+        let mut old = bytes;
+        old[0] = 6;
+        assert!(parse_index(&old).is_err());
     }
 
     #[test]
