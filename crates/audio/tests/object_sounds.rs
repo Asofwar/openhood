@@ -1,6 +1,6 @@
 use oh_audio::{
-    Clip, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm,
-    ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
+    Clip, EarlyFade, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony,
+    ResidentPcm, ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
@@ -828,4 +828,64 @@ fn gain_primitives_multiply_the_voice_gain_by_their_curves_each_update() {
     assert!((quarter[0] - half[0] * 0.5).abs() < 1e-6);
     // Primitives are declared on a reserved sound only.
     assert!(!sounds.set_primitives(None, handle, Vec::new()));
+}
+
+#[test]
+fn a_crossfading_playlist_starts_its_next_sample_one_release_before_the_end() {
+    let shot = ResidentPcm::new(Arc::from([0.5; 400]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "music_fade");
+    assert!(sounds.set_playlist(Some(1), id));
+    let fade = EarlyFade {
+        attack: 100,
+        release: 100,
+    };
+    assert!(sounds.set_early_fade(Some(1), id, fade));
+    assert!(sounds.play_resident(1, id, shot.clone(), 1.));
+    // Not yet due: 400 frames remain.
+    let mut frames = vec![[0f32; 2]; 300];
+    sounds.render(&mut frames);
+    assert!(sounds.take_restarts().is_empty());
+    // The next update finds 100 frames left: the ID moves on at once.
+    let mut frames = vec![[0f32; 2]; 1];
+    sounds.render(&mut frames);
+    assert_eq!(sounds.take_restarts(), [(id, "music_fade".to_owned())]);
+    assert!(sounds.restart(id, shot.clone(), 1.));
+    let mut frames = vec![[0f32; 2]; 100];
+    sounds.render(&mut frames);
+    // The old sample fades out while the new one fades in: the sum of two
+    // linear ramps stays at the full level.
+    let level = |frame: [f32; 2]| frame[0] + frame[1];
+    let full = level(frames[50]);
+    assert!(full > 0.);
+    assert!(frames[1..99]
+        .iter()
+        .all(|f| (level(*f) - full).abs() < 0.02 * full));
+    sounds.process_completions();
+    assert!(sounds.is_active(id));
+}
+
+#[test]
+fn an_early_fade_without_a_playlist_releases_before_the_end_and_completes() {
+    let shot = ResidentPcm::new(Arc::from([0.5; 400]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "fade_out");
+    assert!(sounds.set_early_fade(
+        Some(1),
+        id,
+        EarlyFade {
+            attack: 0,
+            release: 200,
+        }
+    ));
+    assert!(sounds.play_resident(1, id, shot, 1.));
+    let mut frames = vec![[0f32; 2]; 250];
+    sounds.render(&mut frames);
+    let mut frames = vec![[0f32; 2]; 160];
+    sounds.render(&mut frames);
+    // The release ran from the second render: the level falls.
+    assert!(frames[100][0] < frames[0][0] && frames[0][0] < 0.5);
+    assert!(frames[159][0] == 0.);
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
 }

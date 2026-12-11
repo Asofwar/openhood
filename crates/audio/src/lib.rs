@@ -17,7 +17,7 @@ mod synth;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub use device::{DeviceError, Output};
 pub use mixer::{Bank, Command, Listener, MixError, Mixer, MixerStats, Sound};
-pub use object_sounds::{GainPrimitive, ObjectSounds, Polyphony};
+pub use object_sounds::{EarlyFade, GainPrimitive, ObjectSounds, Polyphony};
 pub use pan::{
     fold_to_stereo, rechannel, to_device_order, Gains, Normalization, OutputMode, Pan2D1,
     PanParams, Speaker, GAIN_RAMP_FRAMES,

@@ -28,6 +28,7 @@ const SOUND_TYPE: u32 = 0x5199_7DB2;
 const PROBABILITY: u32 = 0x8FC9_308E;
 const RANDOM_GAIN: u32 = 0x02FB_13C1;
 const PRIMITIVES: u32 = 0x3DA0_A727;
+const EARLY_FADE: u32 = 0x6257_EB2A;
 /// Name hashes of the mixer's voice types, by type index: `default`,
 /// `ambience`, `footstep`, `music`, `sting`, an unnamed type and `vox`.
 pub const SOUND_TYPES: [u32; 7] = [
@@ -108,6 +109,9 @@ pub struct Tuning {
     /// Range `[min, max]` of a random gain factor rolled per play
     /// (`randomgain`), as authored.
     pub random_gain: Option<Vec<f32>>,
+    /// The voice fades out `release` seconds before its sample ends; a
+    /// playlist crossfades into its next sample (`6257EB2A`).
+    pub early_fade: Option<bool>,
     /// `target:input:curve` strings (`primitives`), as authored.
     pub primitives: Option<Vec<String>>,
     /// Every float array of the record by key, the curves the primitives
@@ -140,6 +144,7 @@ impl Tuning {
         self.probability = self.probability.or(parent.probability);
         self.random_gain = self.random_gain.take().or(parent.random_gain);
         self.primitives = self.primitives.take().or(parent.primitives);
+        self.early_fade = self.early_fade.or(parent.early_fade);
         for (key, curve) in parent.curves {
             self.curves.entry(key).or_insert(curve);
         }
@@ -236,7 +241,7 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     }
                     return Ok(());
                 }
-                OUT_OF_RANGE | OUT_OF_RANGE_FALLBACK | POSITIONAL | IS_VIRTUAL => {
+                OUT_OF_RANGE | OUT_OF_RANGE_FALLBACK | POSITIONAL | IS_VIRTUAL | EARLY_FADE => {
                     if (kind, flags) != (1, 0) {
                         return Err(layout());
                     }
@@ -244,6 +249,7 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                         OUT_OF_RANGE => &mut tuning.out_of_range,
                         OUT_OF_RANGE_FALLBACK => &mut tuning.out_of_range_fallback,
                         IS_VIRTUAL => &mut tuning.is_virtual,
+                        EARLY_FADE => &mut tuning.early_fade,
                         _ => &mut tuning.positional,
                     };
                     if flag.replace(value.array::<1>()?[0] != 0).is_some() {
