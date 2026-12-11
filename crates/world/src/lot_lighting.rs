@@ -579,6 +579,64 @@ impl Window {
     }
 }
 
+/// Lighting settings `+0x2C8` (`0x11D0B98`): height term weight.
+pub const HEIGHT_WEIGHT: f32 = 0.16;
+/// Lighting settings `+0x2D0` (`0x11D0BA0`): brightness to alpha scale.
+pub const ALPHA_SCALE: f32 = 1.0;
+
+/// Pass data the texel shader reads: floor height (first field) and the
+/// ambient colour at `+0x10` when the pass flag is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassAmbient {
+    /// First field of the pass.
+    pub height: f32,
+    /// `+0x10`, added when present.
+    pub color: Option<V3>,
+}
+
+/// Brightness compression `0x69EC40`.
+pub fn compress(s: V3) -> V3 {
+    let third = 1.0 / 3.0_f32;
+    let l = (s[2] * third + s[1] * third) + s[0] * third;
+    if l < 0.01 {
+        return s;
+    }
+    let e = (f64::from(-l)).exp();
+    let k = ((2.0 / (1.0 + e) - 1.0) / f64::from(l)) as f32;
+    scale(s, k)
+}
+
+/// Texel colour of `0x6A31D0` after the light sum `sum` for a sample at
+/// height `y`: RGB and alpha, each at most 1.
+pub fn shade_texel(sum: V3, y: f32, sunny: bool, room_scale: f32, pass: PassAmbient) -> [f32; 4] {
+    if sunny {
+        return [sum[0].min(1.0), sum[1].min(1.0), sum[2].min(1.0), 0.0];
+    }
+    let mut r = compress(scale(sum, room_scale));
+    let t = (((r[2] + r[1]) + r[0]) * ALPHA_SCALE).clamp(0.0, 1.0);
+    let third = 1.0 / 3.0_f32;
+    let f = HEIGHT_WEIGHT * ((y - pass.height) * third) * 2.0 + (1.0 - HEIGHT_WEIGHT);
+    let alpha = f * (1.0 - t);
+    if let Some(c) = pass.color {
+        for i in 0..3 {
+            r[i] += alpha * c[i];
+        }
+    }
+    [r[0].min(1.0), r[1].min(1.0), r[2].min(1.0), alpha.min(1.0)]
+}
+
+/// `0x60CD10`: pack `(r, g, b, a)` into `0xAARRGGBB`, rounding `v · 255`
+/// to the nearest even integer.
+pub fn pack_argb(c: [f32; 4]) -> u32 {
+    let byte = |v: f32| -> u32 {
+        let x = v * 255.0 + 12_582_912.0;
+        x.to_bits().wrapping_sub(0x4B40_0000)
+    };
+    let edx = (byte(c[3]) << 8 | byte(c[0])) << 8;
+    let edx = (edx | byte(c[1])) << 8;
+    edx | byte(c[2])
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -843,5 +901,37 @@ mod tests {
         assert!((k - 1.0).abs() < 1e-5);
         let (_, edge) = window.sun_shaft([0.0, 1.75, 1.0]);
         assert!((edge - 0.5).abs() < 1e-5);
+    }
+    #[test]
+    fn texels_are_compressed_shaded_and_packed() {
+        assert_eq!(pack_argb([1.0, 0.0, 0.0, 0.0]), 0x00FF_0000);
+        assert_eq!(pack_argb([0.5, 0.25, 0.75, 1.0]), 0xFF80_40BF);
+        assert_eq!(compress([0.01, 0.0, 0.0]), [0.01, 0.0, 0.0]);
+        let c = compress([3.0, 3.0, 3.0]);
+        let expected = 3.0 * ((2.0 / (1.0 + (-3.0f64).exp()) - 1.0) / 3.0) as f32;
+        assert!((c[0] - expected).abs() < 1e-6);
+        let pass = PassAmbient {
+            height: 0.0,
+            color: None,
+        };
+        assert_eq!(
+            shade_texel([2.0, 0.5, 0.0], 0.0, true, 1.0, pass),
+            [1.0, 0.5, 0.0, 0.0]
+        );
+        let dark = shade_texel([0.0; 3], 0.75, false, 1.0, pass);
+        assert_eq!(dark[..3], [0.0; 3]);
+        assert!((dark[3] - 0.92).abs() < 1e-6);
+        assert_eq!(shade_texel([0.0; 3], 3.0, false, 1.0, pass)[3], 1.0);
+        let lit = shade_texel(
+            [0.0; 3],
+            0.0,
+            false,
+            1.0,
+            PassAmbient {
+                height: 0.0,
+                color: Some([0.5, 0.0, 0.0]),
+            },
+        );
+        assert!((lit[0] - 0.84 * 0.5).abs() < 1e-6);
     }
 }
