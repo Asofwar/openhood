@@ -1115,6 +1115,32 @@ pub(super) fn snow_on_lot(
     Ok(lot.snow_open(part))
 }
 
+impl crate::scene_ray::FloorLot for PuddleLot {
+    fn dimensions(&self) -> [u32; 2] {
+        self.dimensions
+    }
+
+    fn levels(&self) -> [i32; 2] {
+        self.level_range
+    }
+
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
+        self.heights()?.height(point, self.layer(level)?)
+    }
+
+    fn has_floor(&self, level: i32, tile: [i32; 2], sector: u8) -> bool {
+        self.floor_at(crate::rain_puddles::Part {
+            level,
+            tile,
+            sector,
+        })
+    }
+
+    fn frame(&self) -> ([f32; 3], f32) {
+        (self.frame.origin, self.frame.heading)
+    }
+}
+
 impl crate::rain_puddles::PuddleLot for PuddleLot {
     fn dimensions(&self) -> [u32; 2] {
         self.dimensions

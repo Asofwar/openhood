@@ -40,6 +40,10 @@ pub(crate) struct World {
     /// Emitter type by catalog key; zero for objects that register none.
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
+    /// Floors of the saved lots for the scene ray, loaded on first use.
+    floor_lots: Option<Vec<crate::save_handles::PuddleLot>>,
+    /// The camera of the last scene ray and where it met the ground.
+    scene: Option<(View, Option<[f32; 3]>)>,
 }
 
 /// Build the layers of the active world. `world` is the stem of the world
@@ -81,6 +85,8 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
                 sunset: sky.sunset,
                 kinds: HashMap::new(),
                 emitters: Vec::new(),
+                floor_lots: None,
+                scene: None,
             });
         }
     }
@@ -132,7 +138,15 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         objects: &reader.world,
         footprints: &reader.footprints,
     };
-    let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
+    let package = world.package.clone();
+    let hit = scene_hit(
+        &mut world.scene,
+        &mut world.floor_lots,
+        package,
+        &probe,
+        view,
+    );
+    let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye), hit);
     // Event primitives of the voices read the same listener inputs.
     for (name, value) in world.probes.update(&probe, view, listeners) {
         world.ambience.set_input(name, value);
@@ -147,6 +161,43 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
     world
         .ambience
         .update(seconds, listeners.emitters, &world.emitters, &mut host);
+}
+
+/// Where the view ray first meets the terrain or a lot floor. The ray is
+/// cast again only when the camera moves; otherwise the last hit holds.
+fn scene_hit(
+    scene: &mut Option<(View, Option<[f32; 3]>)>,
+    floor_lots: &mut Option<Vec<crate::save_handles::PuddleLot>>,
+    package: Option<Arc<Package>>,
+    probe: &Probe<'_>,
+    view: View,
+) -> Option<[f32; 3]> {
+    use crate::scene_ray::{self, Ray, MOVE_TOLERANCE};
+
+    let moved = |a: [f32; 3], b: [f32; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > MOVE_TOLERANCE);
+    if let Some((last, hit)) = *scene {
+        if !moved(last.eye, view.eye) && !moved(last.target, view.target) {
+            return hit;
+        }
+    }
+    let lots = floor_lots.get_or_insert_with(|| {
+        let Some(package) = package else {
+            return Vec::new();
+        };
+        let sea = probe.routing.and_then(|routing| routing.sea_level);
+        probe
+            .lots
+            .iter()
+            .filter(|&&lot| lot != probe.global)
+            .filter_map(|&lot| crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()?)
+            .collect()
+    });
+    let hit = Ray::view(view.eye, view.target).and_then(|ray| {
+        let terrain = probe.routing.map(|routing| &routing.heightmap);
+        scene_ray::cast(ray, terrain, lots.iter()).map(|t| ray.at(t))
+    });
+    *scene = Some((view, hit));
+    hit
 }
 
 /// The placed objects whose catalog record names an emitter type, at their

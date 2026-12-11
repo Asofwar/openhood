@@ -130,6 +130,8 @@ mod saved_world_objects;
 #[cfg(native_stubs)]
 mod saved_world_routing;
 #[cfg(any(native_stubs, test))]
+mod scene_ray;
+#[cfg(any(native_stubs, test))]
 mod sky_time;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
