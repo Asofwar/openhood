@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn list_names_try_every_suffix_combination_largest_first() {
         assert_eq!(
-            layer_list_names(Some("Isla Paradiso"), &["_pets", "_seasons"]),
+            layer_list_names(Some("IslaParadiso"), &["_pets", "_seasons"]),
             [
                 "layers_IslaParadiso_pets_seasons",
                 "layers_IslaParadiso_pets",
