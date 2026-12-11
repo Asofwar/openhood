@@ -89,6 +89,67 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<World
     })
 }
 
+/// The `WorldName` of one `.world` package, as `0x5A2110` picks it: the
+/// stored identifier, or the legacy name of the file.
+fn package_world_name(package: &Package, stem: &str) -> Result<i32> {
+    Ok(match stored_identity(package)? {
+        Some(identity) if identity.name != -1 => identity.name,
+        _ => legacy_name(stem),
+    })
+}
+
+/// `GameUtils_IsWorldInstalled` (`0xEC1000` -> `0xAAFDA0`): whether an
+/// installed `.world` package has this `WorldName`. The original scans the
+/// world folders once per name and caches the answer either way, so a
+/// scan of every installed world gives the same result.
+#[cfg(native_stubs)]
+pub(crate) fn is_installed(name: u32) -> i8 {
+    static INSTALLED: std::sync::OnceLock<Option<std::collections::BTreeSet<i32>>> =
+        std::sync::OnceLock::new();
+    let installed = INSTALLED.get_or_init(|| installed_names().ok());
+    match installed {
+        Some(names) => i8::from(names.contains(&(name as i32))),
+        None => {
+            crate::saved_native_reader::record_unimplemented("GameUtils_IsWorldInstalled");
+            0
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+fn installed_names() -> Result<std::collections::BTreeSet<i32>> {
+    use std::path::PathBuf;
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|path| !path.is_empty())
+        .context("set OPENHOOD_GAME_DIR")?;
+    let root = PathBuf::from(root).canonicalize()?;
+    let user = std::env::var_os("OPENHOOD_USER_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).canonicalize())
+        .transpose()?;
+    let user_worlds = user.as_ref().map(|path| path.join("InstalledWorlds"));
+    let install = oh_vfs::GameInstall::discover_with_user_content(&root, user.as_deref())?;
+    let mut names = std::collections::BTreeSet::new();
+    for path in install.sources().iter().map(|source| source.path()) {
+        let world = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("world"));
+        let located = path.starts_with(&root)
+            || user_worlds
+                .as_ref()
+                .is_some_and(|dir| path.starts_with(dir));
+        if !world || !located {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        names.insert(package_world_name(&Package::open(path)?, stem)?);
+    }
+    Ok(names)
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn current() -> i32 {
     crate::save_resource_scope::world_identity().map_or_else(
@@ -135,6 +196,23 @@ mod tests {
         assert!(read(&[2; 10]).is_err());
         assert_eq!(legacy_name("Sunset Valley"), 0x0859_db3c);
         assert_eq!(legacy_name("Sunset Valley Copy"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_installed_world_is_named_by_its_record_then_its_file() -> Result<()> {
+        let package = |bytes: &[u8]| -> Result<Package> {
+            let mut writer = PackageWriter::new();
+            writer.add(WORLD_INFO, bytes, true)?;
+            Ok(Package::from_bytes(writer.finish()?)?)
+        };
+        let stored = package(&[1, 0, 0x8b, 0x7c, 0xe0, 0x0d, 0, 0, 0, 0])?;
+        assert_eq!(package_world_name(&stored, "Aurora Skies")?, 0x0de0_7c8b);
+        let unnamed = package(&[1, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0])?;
+        assert_eq!(package_world_name(&unnamed, "Riverview")?, 0x0859_db43);
+        assert_eq!(package_world_name(&unnamed, "My Town")?, 0);
+        let empty = Package::from_bytes(PackageWriter::new().finish()?)?;
+        assert_eq!(package_world_name(&empty, "Sunset Valley")?, 0x0859_db3c);
         Ok(())
     }
 

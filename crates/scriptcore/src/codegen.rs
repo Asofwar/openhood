@@ -822,6 +822,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::set_reset_state(_arg0, _arg1);",
             ),
+            ("ScriptCore.GameUtils", "GameUtils_IsWorldInstalled") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::world_name::is_installed(_arg0)",
+            ),
             ("ScriptCore.World", "World_GetTerrainTypeImpl") => (
                 Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::terrain_type(_arg0, _arg1, _arg2)",
