@@ -7,7 +7,9 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot_routing, types, world_bounds, world_heightmap, world_routing, world_water};
+use oh_formats::{
+    lot_routing, types, world_bounds, world_heightmap, world_pond, world_routing, world_water,
+};
 
 use crate::save_slot::IndexedSaveSlot;
 
@@ -23,6 +25,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
     /// The sea surface height, when the world has a water resource.
     pub(crate) sea_level: Option<f32>,
+    /// The world's ponds; a saved pond replaces the installed one of its instance.
+    pub(crate) ponds: Vec<world_pond::WorldPond>,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
@@ -211,6 +215,7 @@ impl SavedWorldRouting {
             Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
             Err(_) => None,
         };
+        let ponds = ponds(slot.active_world(), installed)?;
         ensure!(
             graph.dimensions.map(|tiles| tiles as usize * 32) == bounds.dimensions()
                 && heightmap.dimensions() == bounds.dimensions().map(|size| size + 1)
@@ -268,6 +273,7 @@ impl SavedWorldRouting {
             bounds,
             heightmap,
             sea_level,
+            ponds,
             lots,
             portals,
             shape_spaces,
@@ -275,6 +281,25 @@ impl SavedWorldRouting {
             outlines: HashMap::new(),
         })
     }
+}
+
+/// Every pond resource of the world, by instance.
+fn ponds(saved: &Package, installed: &Package) -> Result<Vec<world_pond::WorldPond>> {
+    let mut ponds = std::collections::BTreeMap::new();
+    for package in [installed, saved] {
+        for entry in package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == world_pond::TYPE_ID && entry.tgi.group == 0)
+        {
+            let bytes = package
+                .read(entry)
+                .with_context(|| format!("read {}", entry.tgi))?;
+            let pond = world_pond::parse(&bytes).with_context(|| format!("parse {}", entry.tgi))?;
+            ponds.insert(entry.tgi.instance, pond);
+        }
+    }
+    Ok(ponds.into_values().collect())
 }
 
 fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {

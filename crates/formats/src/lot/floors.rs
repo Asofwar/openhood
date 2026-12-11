@@ -24,6 +24,64 @@ pub fn terrain_grid_key(lot_id: u64) -> Tgi {
     }
 }
 
+/// Identifies the floor pattern layer of an ordinary lot.
+pub fn pattern_layer_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x0093_DEB7,
+        instance: lot_id,
+    }
+}
+
+/// Version-one floor pattern identifiers, four per tile and layer.
+#[derive(Debug)]
+pub struct PatternLayer<'a> {
+    dimensions: [u32; 3],
+    tiles: &'a [u8],
+}
+
+impl<'a> PatternLayer<'a> {
+    /// Reads the three dimensions and borrows the complete array of tiles.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut header = Reader::new(bytes, "lot floor patterns");
+        let version = header.word()?;
+        if version != 1 {
+            return Err(Error::Version {
+                kind: "lot floor patterns",
+                version,
+            });
+        }
+        let dimensions = [header.word()?, header.word()?, header.word()?];
+        let tiles = header.remaining();
+        let length = dimensions
+            .into_iter()
+            .try_fold(8_usize, |len, dim| len.checked_mul(dim as usize));
+        if length.filter(|&length| length != 0) != Some(tiles.len()) {
+            return Err(Error::Invalid("lot floor pattern size"));
+        }
+        Ok(Self { dimensions, tiles })
+    }
+
+    /// Dimensions in the order X, Z, layer count.
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.dimensions
+    }
+
+    /// The four pattern identifiers of an integer tile on a zero-based layer.
+    pub fn tile(&self, [x, z]: [u32; 2], layer: u32) -> Option<[u16; 4]> {
+        let [width, depth, layers] = self.dimensions;
+        if x >= width || z >= depth || layer >= layers {
+            return None;
+        }
+        let index =
+            ((layer as usize * width as usize + x as usize) * depth as usize + z as usize) * 8;
+        let bytes = self.tiles.get(index..index + 8)?;
+        Some(std::array::from_fn(|i| {
+            u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+        }))
+    }
+}
+
 /// Version-one lattice of floor elevation samples.
 #[derive(Debug)]
 pub struct HeightGrid<'a> {
@@ -82,6 +140,15 @@ impl<'a> HeightGrid<'a> {
         let stride = depth as usize;
         let start = (layer as usize * width as usize + x0) * stride + z0;
         Some((start, [x - x0 as f32, z - z0 as f32]))
+    }
+
+    /// Reads the stored elevation of one vertex on a zero-based layer.
+    pub fn vertex(&self, [x, z]: [u32; 2], layer: u32) -> Option<f32> {
+        let [width, depth, layers] = self.dimensions;
+        if x >= width || z >= depth || layer >= layers {
+            return None;
+        }
+        self.sample((layer as usize * width as usize + x as usize) * depth as usize + z as usize)
     }
 
     fn sample(&self, index: usize) -> Option<f32> {
@@ -201,6 +268,11 @@ impl<'a> TerrainGrid<'a> {
     pub fn dimensions(&self) -> [u32; 2] {
         let [width, depth, _] = self.0.dimensions();
         [width, depth]
+    }
+
+    /// Reads the stored height of one vertex.
+    pub fn vertex(&self, position: [u32; 2]) -> Option<f32> {
+        self.0.vertex(position, 0)
     }
 
     /// Samples the terrain using the fixed diagonal from the tile origin.

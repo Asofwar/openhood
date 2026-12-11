@@ -198,6 +198,8 @@ fn samples_lot_floor_triangles_and_selects_a_level() {
     assert_eq!(grid.height([0.25, 0.25], 2), Some(4.0));
     assert_eq!(grid.height([0.75, 0.75], 2), Some(4.5));
     assert_eq!(grid.height([1.0, 1.0], 1), Some(6.0));
+    assert_eq!(grid.vertex([1, 0], 2), Some(5.0));
+    assert_eq!(grid.vertex([0, 2], 0), None);
     assert_eq!(grid.level_at([0.75, 4.45, 0.75], -1, Some(4.0)), Some(1));
     assert_eq!(grid.level_at([0.75, 4.45, 0.75], -1, Some(4.5)), Some(0));
     assert_eq!(grid.level_at([0.25, -4.0, 0.25], -1, None), Some(-1));
@@ -228,7 +230,33 @@ fn samples_lot_terrain_along_its_fixed_diagonal() {
     assert!((grid.height([0.4, 0.75]).unwrap() - 4.1).abs() < 1e-7);
     assert_eq!(grid.height([1.0, 1.0]), Some(4.0));
     assert_eq!(grid.height([1.01, 0.0]), None);
+    assert_eq!(grid.vertex([0, 1]), Some(5.0));
+    assert_eq!(grid.vertex([1, 1]), Some(4.0));
+    assert_eq!(grid.vertex([2, 0]), None);
     assert!(TerrainGrid::parse(&data[..data.len() - 2]).is_err());
+}
+
+#[test]
+fn reads_floor_pattern_tiles_by_layer_x_and_z() {
+    use oh_formats::lot::floors::PatternLayer;
+
+    let mut data = Vec::new();
+    for field in [1_u32, 2, 3, 2] {
+        data.extend(field.to_le_bytes());
+    }
+    for tile in 0..12_u16 {
+        for corner in 0..4 {
+            data.extend((tile * 10 + corner).to_le_bytes());
+        }
+    }
+    let layer = PatternLayer::parse(&data).unwrap();
+    assert_eq!(layer.dimensions(), [2, 3, 2]);
+    assert_eq!(layer.tile([0, 0], 0), Some([0, 1, 2, 3]));
+    assert_eq!(layer.tile([1, 2], 0), Some([50, 51, 52, 53]));
+    assert_eq!(layer.tile([0, 1], 1), Some([70, 71, 72, 73]));
+    assert_eq!(layer.tile([2, 0], 0), None);
+    assert_eq!(layer.tile([0, 0], 2), None);
+    assert!(PatternLayer::parse(&data[..data.len() - 1]).is_err());
 }
 
 #[test]

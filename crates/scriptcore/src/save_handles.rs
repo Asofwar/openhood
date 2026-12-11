@@ -494,6 +494,147 @@ fn saved_lot_point(
     Ok(([x, z], [width, depth, levels], lowest, level))
 }
 
+/// Height added at fountain rooms when `0xC6A250` measures a lot (`0x1078618`).
+const FOUNTAIN_LIFT: f32 = 0.1875;
+
+/// The `TerrainType` flags of `0x789890` that a saved lot can produce.
+pub(super) mod terrain {
+    pub(crate) const SEA: i32 = 2;
+    pub(crate) const LOT: i32 = 0x10;
+    pub(crate) const LOT_POND: i32 = 0x80;
+}
+
+/// Classifies a point that the routing places on an ordinary saved lot, as
+/// `World_GetTerrainTypeImpl` does (`0x789890`). On level 0 the lot floor
+/// decides first whether the point lies below the sea and the world ponds
+/// come next; the lot itself is then checked on its level 0 for pools, its
+/// own pond and floor tiles, whatever level was asked. `None` marks a case
+/// whose answer needs data OpenHood does not model: room types other than
+/// the exterior, world pond areas and laid floor patterns.
+pub(super) fn terrain_type_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    [x, z]: [f32; 2],
+    level: i32,
+    sea_level: Option<f32>,
+    ponds: &[oh_formats::world_pond::WorldPond],
+) -> Result<Option<i32>> {
+    use lot::{floors, rooms};
+
+    let read = |key| read_lot_resource(package, key);
+    let bytes = read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?;
+    let desc = lot::parse_description(&bytes)?;
+    let [lowest, highest] = desc.level_range;
+    ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
+    let layer = u32::try_from(-lowest)?;
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let heights_bytes = read(floors::height_grid_key(lot_id))?;
+    let heights = floors::HeightGrid::parse(&heights_bytes)?;
+    let room_bytes = read(rooms::resource_key(lot_id))?;
+    let room_grid = rooms::parse(&room_bytes)?;
+    let [width, depth] = desc.dimensions;
+    // `0x784AD0` keeps the cell inside the lot.
+    let cell = [
+        (local[0].floor() as i64).clamp(0, i64::from(width) - 1) as i32,
+        (local[1].floor() as i64).clamp(0, i64::from(depth) - 1) as i32,
+    ];
+    // Room 0 is the lot exterior, which is neither a pool nor a fountain.
+    let exterior = |[x, z]: [i32; 2], level: i32| {
+        let Some(layer) = level
+            .checked_sub(lowest)
+            .and_then(|layer| u32::try_from(layer).ok())
+        else {
+            return true;
+        };
+        (0..4).all(|sector| {
+            room_grid
+                .room_in_sector([x, z], layer, sector)
+                .map_or(true, |room| room == 0)
+        })
+    };
+
+    if level == 0 {
+        let floor = heights
+            .height(local, layer)
+            .context("missing floor height at position")? as f32;
+        let height = floor + desc.origin[1];
+        if let Some(sea) = sea_level {
+            if sea > height + FOUNTAIN_LIFT {
+                return Ok(Some(terrain::SEA));
+            }
+            if sea > height {
+                // `0xB06A10` lifts the height only at fountain rooms near the point.
+                let near = (-1..=1)
+                    .flat_map(|dx| (-1..=1).map(move |dz| [cell[0] + dx, cell[1] + dz]))
+                    .all(|cell| exterior(cell, 0));
+                return Ok(near.then_some(terrain::SEA));
+            }
+        }
+        // `0xB5FC40` needs the pond's water area, built inside its tile bounds.
+        if ponds
+            .iter()
+            .any(|pond| pond.water_level > height && pond.bounds_contain([x, z]))
+        {
+            return Ok(None);
+        }
+    }
+
+    // Pools are rooms of type 3 or 6 on level 0 or below it (`0xAD1C00`, `0xAD1B90`).
+    if !exterior(cell, 0) || !exterior(cell, -1) {
+        return Ok(None);
+    }
+
+    // `0xAB19F0`: the sector's edge is pond when its two vertices hold water
+    // above the level-0 floor. Without the water grid `0xAEBFA0` puts the water
+    // one unit below the floor.
+    if let Some(entry) = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == floors::terrain_grid_key(lot_id))
+    {
+        let water_bytes = package.read(entry)?;
+        let water = floors::TerrainGrid::parse(&water_bytes)?;
+        let wet = |dx: i32, dz: i32| -> Result<bool> {
+            let vertex = [u32::try_from(cell[0] + dx)?, u32::try_from(cell[1] + dz)?];
+            let surface = water.vertex(vertex).context("missing lot water vertex")?;
+            let floor = heights
+                .vertex(vertex, layer)
+                .context("missing lot floor vertex")?;
+            Ok(surface > floor)
+        };
+        let [dx, dz] = [local[0] - cell[0] as f32, local[1] - cell[1] as f32];
+        let edge = match (dx > dz, 1.0 - dx > dz) {
+            (true, true) => [(0, 0), (1, 0)],
+            (true, false) => [(1, 0), (1, 1)],
+            (false, false) => [(0, 1), (1, 1)],
+            (false, true) => [(0, 0), (0, 1)],
+        };
+        if wet(edge[0].0, edge[0].1)? && wet(edge[1].0, edge[1].1)? {
+            return Ok(Some(terrain::LOT_POND));
+        }
+    }
+
+    // `0xA8FA60` skips zero pattern identifiers of the level-0 tile.
+    let pattern_bytes = read(floors::pattern_layer_key(lot_id))?;
+    let patterns = floors::PatternLayer::parse(&pattern_bytes)?;
+    let tile = patterns
+        .tile(cell.map(|value| value as u32), layer)
+        .context("missing lot floor pattern tile")?;
+    Ok((tile == [0; 4]).then_some(terrain::LOT))
+}
+
 /// Distance below which a height above the floor snaps to zero.
 const FLOOR_SNAP: f32 = 0.075;
 
@@ -1468,6 +1609,131 @@ fn stage_native_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 2x2 lot at the world origin with levels 0 and 1, whose level-0
+    /// floor dips to `floor` at vertex (1, 1).
+    fn terrain_lot(floor: f32, water: Option<f32>, room: i16, pattern: u16) -> oh_dbpf::Package {
+        let lot_id = 0x77;
+        let mut ldes = 69_u16.to_le_bytes().to_vec();
+        ldes.extend([0; 24]);
+        ldes.extend(0_u32.to_le_bytes());
+        ldes.extend([0; 8]);
+        for value in [0.0_f32, 5.0, 0.0, 0.0] {
+            ldes.extend(value.to_le_bytes());
+        }
+        for value in [2_u32, 2, 0, 1] {
+            ldes.extend(value.to_le_bytes());
+        }
+        ldes.extend([0; 16]);
+        for _ in 0..3 {
+            ldes.extend(0_u32.to_le_bytes());
+        }
+        ldes.extend([0; 20]);
+        let grid = |header: &[u32], values: Vec<u8>| {
+            let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+            bytes.extend(values);
+            bytes
+        };
+        let floors: Vec<u8> = (0..18)
+            .map(|index| match index {
+                4 => floor,
+                0..=8 => 0.0_f32,
+                _ => 3.0,
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let rooms: Vec<u8> = (0..32)
+            .map(|index| if index == 0 { room } else { 0 })
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let patterns: Vec<u8> = (0..32)
+            .map(|index| if index == 0 { pattern } else { 0 })
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut writer = oh_dbpf::PackageWriter::new();
+        let key = |type_id, group| Tgi {
+            type_id,
+            group,
+            instance: lot_id,
+        };
+        writer.add(key(types::LDES, 0), &ldes, false).unwrap();
+        writer
+            .add(
+                lot::floors::height_grid_key(lot_id),
+                &grid(&[1, 3, 3, 2], floors),
+                false,
+            )
+            .unwrap();
+        writer
+            .add(
+                lot::rooms::resource_key(lot_id),
+                &grid(&[1, 2, 2, 2], rooms),
+                false,
+            )
+            .unwrap();
+        writer
+            .add(
+                lot::floors::pattern_layer_key(lot_id),
+                &grid(&[1, 2, 2, 2], patterns),
+                false,
+            )
+            .unwrap();
+        if let Some(level) = water {
+            let surface = (0..9).flat_map(|_| level.to_le_bytes()).collect();
+            writer
+                .add(
+                    lot::floors::terrain_grid_key(lot_id),
+                    &grid(&[1, 3, 3], surface),
+                    false,
+                )
+                .unwrap();
+        }
+        oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn lot_points_are_sea_pond_floor_or_ground_as_ts3w_classifies_them() {
+        use oh_formats::world_pond::WorldPond;
+
+        let classify = |package: &oh_dbpf::Package, point, level, ponds: &[WorldPond]| {
+            terrain_type_on_lot(package, 0x77, point, level, Some(4.9), ponds).unwrap()
+        };
+        // The lot floor lies at Y 5, above the sea at 4.9: plain lot ground.
+        let dry = terrain_lot(0.0, None, 0, 0);
+        assert_eq!(classify(&dry, [0.5, 0.5], 0, &[]), Some(terrain::LOT));
+        // A dug floor at the vertex sinks the point below the sea.
+        let dug = terrain_lot(-2.0, None, 0, 0);
+        assert_eq!(classify(&dug, [1.0, 1.0], 0, &[]), Some(terrain::SEA));
+        // Within the fountain lift an exterior cell stays sea; a room may be a fountain.
+        let shallow = terrain_lot(-0.2, None, 0, 0);
+        assert_eq!(classify(&shallow, [1.0, 1.0], 0, &[]), Some(terrain::SEA));
+        let roomed = terrain_lot(-0.2, None, 3, 0);
+        assert_eq!(classify(&roomed, [1.0, 1.0], 0, &[]), None);
+        // Other levels skip the sea and classify the lot's level 0.
+        assert_eq!(classify(&dug, [1.0, 1.0], 1, &[]), Some(terrain::LOT));
+        // A world pond whose tiles hold the point needs its water area.
+        let pond = WorldPond {
+            version: 5,
+            water_level: 9.0,
+            tiles: [0, 0, 4, 4],
+        };
+        assert_eq!(classify(&dry, [0.5, 0.5], 0, &[pond]), None);
+        let far = WorldPond {
+            tiles: [10, 10, 12, 12],
+            ..pond
+        };
+        assert_eq!(classify(&dry, [0.5, 0.5], 0, &[far]), Some(terrain::LOT));
+        // A room at the cell may be a pool.
+        assert_eq!(classify(&roomed, [0.5, 0.25], 1, &[]), None);
+        // Water above the floor at both vertices of the sector's edge is a lot pond.
+        let wet = terrain_lot(0.0, Some(0.5), 0, 0);
+        assert_eq!(classify(&wet, [0.5, 0.25], 0, &[]), Some(terrain::LOT_POND));
+        let low = terrain_lot(0.0, Some(-1.0), 0, 0);
+        assert_eq!(classify(&low, [0.5, 0.25], 0, &[]), Some(terrain::LOT));
+        // Laid floor patterns are not modelled.
+        let tiled = terrain_lot(0.0, None, 0, 12);
+        assert_eq!(classify(&tiled, [0.5, 0.25], 0, &[]), None);
+    }
 
     #[test]
     fn floor_heights_snap_within_the_tolerance() {
