@@ -204,6 +204,8 @@ pub(crate) mod component_queries;
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
+#[cfg(any(native_stubs, test))]
+mod line_of_sight;
 #[cfg(native_stubs)]
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
