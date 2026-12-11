@@ -504,13 +504,44 @@ pub(super) mod terrain {
     pub(crate) const LOT_POND: i32 = 0x80;
 }
 
+/// World height of a saved lot's level-0 floor under a world point, the
+/// ground the pond queries compare the water level with. The floor follows
+/// the two triangles of each tile, split along its higher diagonal.
+pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 2]) -> Result<f32> {
+    use lot::floors;
+
+    let read = |key| read_lot_resource(package, key);
+    let desc = lot::parse_description(&read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?)?;
+    let [lowest, highest] = desc.level_range;
+    ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let heights_bytes = read(floors::height_grid_key(lot_id))?;
+    let heights = floors::HeightGrid::parse(&heights_bytes)?;
+    let floor = heights
+        .height(local, u32::try_from(-lowest)?)
+        .context("missing floor height at position")? as f32;
+    Ok(floor + desc.origin[1])
+}
+
 /// Classifies a point that the routing places on an ordinary saved lot, as
 /// `World_GetTerrainTypeImpl` does (`0x789890`). On level 0 the lot floor
 /// decides first whether the point lies below the sea and the world ponds
 /// come next; the lot itself is then checked on its level 0 for pools, its
 /// own pond and floor tiles, whatever level was asked. `None` marks a case
 /// whose answer needs data OpenHood does not model: room types other than
-/// the exterior, world pond areas and laid floor patterns.
+/// the exterior, the class of world pond water and laid floor patterns.
 pub(super) fn terrain_type_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -582,10 +613,10 @@ pub(super) fn terrain_type_on_lot(
                 return Ok(near.then_some(terrain::SEA));
             }
         }
-        // `0xB5FC40` needs the pond's water area, built inside its tile bounds.
+        // A world pond whose water area holds the point above the floor.
         if ponds
             .iter()
-            .any(|pond| pond.water_level > height && pond.bounds_contain([x, z]))
+            .any(|pond| pond.water_level > height && pond.water_at([x, z]))
         {
             return Ok(None);
         }
@@ -1941,16 +1972,33 @@ mod tests {
         // Other levels skip the sea and classify the lot's level 0.
         assert_eq!(classify(&dug, [1.0, 1.0], 1, &[]), Some(terrain::LOT));
         // A world pond whose tiles hold the point needs its water area.
-        let pond = WorldPond {
+        let pond = |frame: [i32; 4], water: bool| WorldPond {
             version: 5,
             water_level: 9.0,
-            tiles: [0, 0, 4, 4],
+            tiles: frame,
+            centre: [0.; 2],
+            geometry_version: 3,
+            surface: Vec::new(),
+            nodes: vec![oh_formats::world_pond::WaterNode {
+                rect: frame.map(|value| value as f32),
+                leaf: true,
+                water,
+                flags: 0,
+                depth: 0,
+                children: [-1; 4],
+            }],
+            roots: vec![vec![0]],
         };
-        assert_eq!(classify(&dry, [0.5, 0.5], 0, &[pond]), None);
-        let far = WorldPond {
-            tiles: [10, 10, 12, 12],
-            ..pond
-        };
+        assert_eq!(
+            classify(&dry, [0.5, 0.5], 0, &[pond([0, 0, 4, 4], true)]),
+            None
+        );
+        let dry_cell = pond([0, 0, 4, 4], false);
+        assert_eq!(
+            classify(&dry, [0.5, 0.5], 0, &[dry_cell]),
+            Some(terrain::LOT)
+        );
+        let far = pond([10, 10, 12, 12], true);
         assert_eq!(classify(&dry, [0.5, 0.5], 0, &[far]), Some(terrain::LOT));
         // A room at the cell may be a pool.
         assert_eq!(classify(&roomed, [0.5, 0.25], 1, &[]), None);

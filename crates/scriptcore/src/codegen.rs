@@ -869,6 +869,17 @@ fn native_forwarder(
             ("ScriptCore.World", "World_RandomizeCloudinessImmediately") => (
                 Void, &[Scalar("f32")], "crate::clouds::randomize(_arg0)",
             ),
+            ("ScriptCore.World", "World_GetNumPonds") => (
+                Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::ponds::pond_count(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetPondAtPoint") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::ponds::pond_at_point(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            ("ScriptCore.World", "World_GetPondLevelImpl") => (
+                Scalar("i8"), &[Scalar("f32"), Scalar("f32"), Pointer],
+                "unsafe { crate::saved_native_reader::ponds::pond_level(_arg0, _arg1, _arg2) }",
+            ),
             ("ScriptCore.World", "World_HasAnyValidRainPuddlesOnLotImpl") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::puddles::has_rain_puddles(_arg0)",
             ),
@@ -1267,6 +1278,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
+                                | ("ScriptCore.World", "World_GetPondAtPoint", 1)
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");

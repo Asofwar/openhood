@@ -231,16 +231,21 @@ impl ProbeWorld for Probe<'_> {
     }
 
     fn ocean_cell(&self, x: f32, z: f32) -> bool {
-        let Some(sea) = self.sea_level() else {
+        let Some(routing) = self.routing else {
             return false;
+        };
+        // Every metre of the cell lies under the sea or in a world pond.
+        let water = super::ponds::SavedWater {
+            global: self.global,
+            lots: self.lots,
+            routing,
+            package: self.package,
         };
         let [x0, z0] = [x, z].map(|value| (value / OCEAN_CELL).floor() * OCEAN_CELL);
         let side = OCEAN_CELL as i32;
         (0..side).all(|i| {
-            (0..side).all(|j| {
-                self.ground(x0 + i as f32 + 0.5, z0 + j as f32 + 0.5)
-                    .is_some_and(|ground| ground <= sea)
-            })
+            (0..side)
+                .all(|j| crate::pond_water::wet(&water, [x0 + i as f32 + 0.5, z0 + j as f32 + 0.5]))
         })
     }
 
