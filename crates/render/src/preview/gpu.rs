@@ -612,7 +612,7 @@ impl PreviewRenderer {
             address_mode_v: AddressMode::Repeat,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Nearest,
+            mipmap_filter: MipmapFilterMode::Linear,
             ..Default::default()
         });
         let bloom_sampler = device.create_sampler(&SamplerDescriptor {

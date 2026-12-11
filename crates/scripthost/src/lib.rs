@@ -17,7 +17,13 @@ pub mod scheduler;
 mod script_time;
 pub mod task_runtime;
 
-pub use legacy::LegacyLoadReport;
+pub use legacy::{LegacyLoadReport, ReplacementStatus};
+
+/// Environment variable with the default method replacement configuration.
+///
+/// The syntax is described in `docs/perf/replacements/README.md`, for example
+/// `all`, `all=shadow` or `parse-float,-parse-int`. Unset or empty leaves every image unchanged.
+pub const METHOD_REPLACEMENTS_ENV: &str = "OPENHOOD_REPLACEMENTS";
 pub use script_time::legacy_script_ticks;
 
 /// Value in a supported static managed method signature.
@@ -36,6 +42,7 @@ pub enum ManagedValue {
 /// privileges. Use assemblies from trusted sources and keep Mono loaded until process exit.
 pub struct ScriptHost {
     requests: Sender<Request>,
+    method_replacements: Option<String>,
 }
 
 type Reply<T> = Sender<Result<T>>;
@@ -67,6 +74,9 @@ impl ScriptHost {
         .map_err(|error| anyhow!("{error}"))?;
         Ok(Self {
             requests: requests.clone(),
+            method_replacements: std::env::var(METHOD_REPLACEMENTS_ENV)
+                .ok()
+                .filter(|config| !config.trim().is_empty()),
         })
     }
 
