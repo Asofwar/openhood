@@ -78,6 +78,20 @@ struct Sound {
     primitives: Vec<GainPrimitive>,
     /// The voice fades out before its sample ends (flag `6257EB2A`).
     early_fade: Option<EarlyFade>,
+    /// Fade-in at start and fade-out at a script stop.
+    envelope: Envelope,
+    /// A script stop is fading the voice out; it completes at the end.
+    stopping: bool,
+}
+
+/// Envelope lengths of an event's voices, in output frames: every voice
+/// fades in over `attack` (`fadein`), and a voice the script stops fades
+/// out over `release` (`fadeout`) when the event has one. Without a
+/// release the stop is immediate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Envelope {
+    pub attack: u64,
+    pub release: Option<u64>,
 }
 
 /// Envelope lengths, in output frames, of an event that fades out before
@@ -231,6 +245,8 @@ impl ObjectSounds {
             paused: false,
             primitives: Vec::new(),
             early_fade: None,
+            envelope: Envelope::default(),
+            stopping: false,
         });
         handle
     }
@@ -264,6 +280,8 @@ impl ObjectSounds {
             paused: false,
             primitives: Vec::new(),
             early_fade: None,
+            envelope: Envelope::default(),
+            stopping: false,
         });
         handle
     }
@@ -294,6 +312,8 @@ impl ObjectSounds {
             paused: false,
             primitives: Vec::new(),
             early_fade: None,
+            envelope: Envelope::default(),
+            stopping: false,
         });
         handle
     }
@@ -375,6 +395,8 @@ impl ObjectSounds {
             paused: false,
             primitives: Vec::new(),
             early_fade: None,
+            envelope: Envelope::default(),
+            stopping: false,
         });
         Some(handle)
     }
@@ -467,9 +489,14 @@ impl ObjectSounds {
         sound.gain = gain;
         sound.started = self.starts;
         sound.parent = parent;
+        sound.stopping = false;
         sound.state = match parent {
             Some(_) => State::Joined,
-            None => State::Playing(Voice::resident(clip, gain)),
+            None => {
+                let mut voice = Voice::resident(clip, gain);
+                voice.attack(sound.envelope.attack);
+                State::Playing(voice)
+            }
         };
     }
 
@@ -584,6 +611,20 @@ impl ObjectSounds {
         true
     }
 
+    /// Declare the fade-in and fade-out of a reserved sound's event before
+    /// its play is submitted.
+    pub fn set_envelope(&mut self, owner: Option<u64>, handle: u32, envelope: Envelope) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.envelope = envelope;
+        true
+    }
+
     /// Start the early fades that are due. A playlist hands its ID to the
     /// next sample at once and lets the old one fade out as a tail; any
     /// other voice fades out and ends as its sample would.
@@ -595,7 +636,11 @@ impl ObjectSounds {
             let State::Playing(voice) = &mut sound.state else {
                 continue;
             };
-            if sound.paused || voice.releasing() || voice.remaining_frames() > fade.release {
+            if sound.paused
+                || sound.stopping
+                || voice.releasing()
+                || voice.remaining_frames() > fade.release
+            {
                 continue;
             }
             if !sound.playlist {
@@ -666,9 +711,11 @@ impl ObjectSounds {
         sound.gain = gain;
         sound.age = 0;
         let mut voice = Voice::resident(clip, gain);
-        if let Some(fade) = sound.early_fade {
-            voice.attack(fade.attack);
-        }
+        voice.attack(
+            sound
+                .early_fade
+                .map_or(sound.envelope.attack, |fade| fade.attack),
+        );
         sound.state = State::Playing(voice);
         // A new voice takes its first gains at once, without the ramp.
         sound.gains = RampedGains::default();
@@ -808,8 +855,12 @@ impl ObjectSounds {
                 best_priority = s.priority;
             }
         }
-        match victim {
-            Some(handle) => self.stop_handle(handle),
+        // A stolen voice stops at once, without its fade-out.
+        match victim.and_then(|handle| self.sounds.iter().position(|s| s.handle == handle)) {
+            Some(index) => {
+                self.stop_now(index);
+                true
+            }
             None => false,
         }
     }
@@ -967,9 +1018,30 @@ impl ObjectSounds {
         true
     }
 
-    /// Stop a sounding or joined sound as its script does; a group voice
-    /// passes to the latest joined instance.
+    /// Stop a sounding or joined sound as its script does. A started,
+    /// unpaused voice whose event has a fade-out fades and completes at the
+    /// end of the fade; a further stop meanwhile does nothing. Any other
+    /// voice stops at once.
     fn stop_index(&mut self, index: usize) {
+        let sound = &mut self.sounds[index];
+        if sound.stopping {
+            return;
+        }
+        if let (State::Playing(voice), false, Some(release)) =
+            (&mut sound.state, sound.paused, sound.envelope.release)
+        {
+            if release > 0 {
+                voice.release(release);
+                sound.stopping = true;
+                return;
+            }
+        }
+        self.stop_now(index);
+    }
+
+    /// Stop at once; a group voice passes to the latest joined instance.
+    fn stop_now(&mut self, index: usize) {
+        self.sounds[index].stopping = false;
         match self.sounds[index].state {
             State::Playing(_) => {
                 if !self.hand_on(index) {
@@ -1018,8 +1090,30 @@ impl ObjectSounds {
         for index in 0..self.sounds.len() {
             if self.sounds[index].owner == Some(owner)
                 && matches!(self.sounds[index].state, State::Playing(_))
+                && !self.hand_on(index)
             {
-                self.hand_on(index);
+                // The removed object's voices stop as its script would stop
+                // them: each fades out over its own fade-out, untracked.
+                let sound = &mut self.sounds[index];
+                if let (State::Playing(voice), false, Some(release)) =
+                    (&mut sound.state, sound.paused, sound.envelope.release)
+                {
+                    if release > 0 {
+                        if !sound.stopping {
+                            voice.release(release);
+                        }
+                        let State::Playing(voice) =
+                            std::mem::replace(&mut sound.state, State::Finished)
+                        else {
+                            continue;
+                        };
+                        self.tails.push(Tail {
+                            voice,
+                            gains: sound.gains.current(),
+                            filters: sound.filters.clone(),
+                        });
+                    }
+                }
             }
         }
         self.sounds.retain(|s| {
@@ -1061,6 +1155,12 @@ impl ObjectSounds {
         }
         complete.sort_by_key(|&(offset, _)| offset);
         for (_, handle) in complete {
+            if let Some(index) = self.sounds.iter().position(|s| s.handle == handle) {
+                if self.sounds[index].stopping {
+                    self.finish_stop(index);
+                    continue;
+                }
+            }
             if let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) {
                 if Self::sample_ended(sound, &mut self.restarts) {
                     continue;
@@ -1222,6 +1322,7 @@ impl ObjectSounds {
     }
 
     fn mix_frame(&mut self, frame: &mut [f32]) {
+        let mut stopped = Vec::new();
         self.tails.retain_mut(|tail| {
             for (channel, row) in tail.gains.iter().enumerate().take(tail.voice.channels()) {
                 let sample = tail.filters[channel].process(tail.voice.current(channel));
@@ -1255,6 +1356,10 @@ impl ObjectSounds {
             if voice.advance(1).is_none() {
                 return true;
             }
+            if s.stopping {
+                stopped.push(s.handle);
+                return true;
+            }
             if Self::sample_ended(s, restarts) {
                 return true;
             }
@@ -1270,6 +1375,20 @@ impl ObjectSounds {
         for handle in ended {
             self.end_group(handle);
         }
+        for handle in stopped {
+            if let Some(index) = self.sounds.iter().position(|s| s.handle == handle) {
+                self.finish_stop(index);
+            }
+        }
+    }
+
+    /// The fade-out of a script stop ended (or the sample did meanwhile):
+    /// the sound completes, or a group voice passes on at full level.
+    fn finish_stop(&mut self, index: usize) {
+        if let State::Playing(voice) = &mut self.sounds[index].state {
+            voice.clear_ramp();
+        }
+        self.stop_now(index);
     }
 }
 
