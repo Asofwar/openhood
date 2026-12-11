@@ -963,6 +963,50 @@ pub(super) fn lot_location_on_lot(
     Ok((local.map(|value| value.floor() as i32), level, room))
 }
 
+/// `World_GetRoomIdImpl` (`0x785210`): the room of a definition at the corner
+/// of a lot tile. `0xAF9770` keeps the low byte of each floored coordinate,
+/// which `0xC05430` reads back signed, and the corner falls in the sector
+/// `0xAF9580` codes as 8. A tile or level outside the grid gives -1.
+pub(super) fn room_at_lot_tile(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    [x, z]: [i32; 2],
+    level: i8,
+    definition: i32,
+) -> Result<i16> {
+    use lot::rooms;
+
+    ensure!(
+        (0..4).contains(&definition),
+        "room definition outside the native table"
+    );
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let lowest = lot::parse_description(&ldes)?.level_range[0];
+    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let grid = rooms::parse(&bytes)?;
+    Ok(room_at_tile_corner(&grid, [x, z], level, lowest))
+}
+
+fn room_at_tile_corner(
+    grid: &lot::rooms::RoomGrid<'_>,
+    [x, z]: [i32; 2],
+    level: i8,
+    lowest: i32,
+) -> i16 {
+    let tile = [x as i8, z as i8].map(i32::from);
+    u32::try_from(i32::from(level) - lowest)
+        .ok()
+        .and_then(|layer| grid.room_in_sector(tile, layer, 3))
+        .unwrap_or(-1)
+}
+
 /// Area in tiles of the room of the selected definition under a world
 /// position on an ordinary saved lot; zero outside any room.
 pub(super) fn room_area_on_lot(
@@ -2257,6 +2301,34 @@ fn stage_native_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_rooms_take_the_corner_sector_and_wrap_coordinates_to_a_byte() -> Result<()> {
+        // 2x2 tiles, levels -1 and 0; each sector holds 100*layer + 10*x + z + sector.
+        let mut bytes: Vec<u8> = [1_u32, 2, 2, 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        for layer in 0..2_i16 {
+            for x in 0..2_i16 {
+                for z in 0..2_i16 {
+                    for sector in 0..4_i16 {
+                        bytes.extend((100 * layer + 10 * x + z + 1000 * sector).to_le_bytes());
+                    }
+                }
+            }
+        }
+        let grid = lot::rooms::parse(&bytes)?;
+        let room = |tile, level| room_at_tile_corner(&grid, tile, level, -1);
+        assert_eq!(room([1, 0], 0), 3110);
+        assert_eq!(room([0, 1], -1), 3001);
+        assert_eq!(room([257, 1], 0), 3111);
+        assert_eq!(room([2, 0], 0), -1);
+        assert_eq!(room([255, 0], 0), -1);
+        assert_eq!(room([0, 0], 1), -1);
+        assert_eq!(room([0, 0], -2), -1);
+        Ok(())
+    }
 
     /// A 2x2 lot at the world origin with levels 0 and 1, whose level-0
     /// floor dips to `floor` at vertex (1, 1).

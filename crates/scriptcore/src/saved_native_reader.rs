@@ -680,6 +680,43 @@ pub(crate) fn wall_exists_between(lot: u64, from: [u8; 12], to: [u8; 12]) -> i8 
     }
 }
 
+/// `World_GetRoomIdImpl` for a managed `LotLocation` (X, Z, level byte); a
+/// lot that is not loaded has no rooms (`0xC62D40`) and gives -1.
+#[cfg(native_stubs)]
+pub(crate) fn room_at_lot_location(lot: u64, location: [u8; 12], definition: i32) -> i16 {
+    let word = |at: usize| {
+        i32::from_le_bytes([
+            location[at],
+            location[at + 1],
+            location[at + 2],
+            location[at + 3],
+        ])
+    };
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let Ok(mut readers) = READERS.lock() else {
+        return -1;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return -1;
+    };
+    if !reader.lot_ids.contains(&lot) {
+        return -1;
+    }
+    let tile = [word(0), word(4)];
+    match package.as_deref().map(|package| {
+        crate::save_handles::room_at_lot_tile(package, lot, tile, location[8] as i8, definition)
+    }) {
+        Some(Ok(room)) => room,
+        _ => {
+            *reader
+                .unimplemented
+                .entry("World_GetRoomIdImpl")
+                .or_default() += 1;
+            -1
+        }
+    }
+}
+
 /// `World_ObjectSetNeverFade`: objects without VisualState ignore the call.
 #[cfg(native_stubs)]
 pub(crate) fn object_set_never_fade(guid: u64, enabled: bool) {

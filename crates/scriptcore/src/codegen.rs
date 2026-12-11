@@ -852,6 +852,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::camera::object_on_screen(_arg0)",
             ),
+            ("ScriptCore.World", "World_GetRoomIdImpl") => (
+                Scalar("i16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::room_at_lot_location(_arg0, _arg1.0, _arg2)",
+            ),
             ("ScriptCore.World", "World_WallExistsBetweenImpl") => (
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::wall_exists_between(_arg0, _arg1.0, _arg2.0)",
@@ -1632,6 +1636,17 @@ mod tests {
                 "i8",
                 json!([{"name": "id", "kind": "u64"}]),
                 "camera::object_on_screen(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetRoomIdImpl",
+                "i16",
+                json!([
+                    {"name": "lot", "kind": "u64"},
+                    {"name": "location", "kind": "aggregate:12"},
+                    {"name": "definition", "kind": "i32"}
+                ]),
+                "room_at_lot_location(_arg0, _arg1.0, _arg2)",
             ),
             (
                 "ScriptCore.World",
