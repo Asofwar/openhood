@@ -186,7 +186,11 @@ pub(crate) mod component_queries;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
+pub(crate) mod ponds;
+#[cfg(native_stubs)]
 pub(crate) mod puddles;
+#[cfg(native_stubs)]
+pub(crate) mod snow;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 

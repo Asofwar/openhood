@@ -78,10 +78,14 @@ mod object_audio;
 #[allow(unsafe_code)]
 mod object_factory;
 #[cfg(any(native_stubs, test))]
+mod pond_water;
+#[cfg(any(native_stubs, test))]
 mod rain_puddles;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod resources;
+#[cfg(any(native_stubs, test))]
+mod road_network;
 #[cfg(any(native_stubs, test))]
 mod roof_volumes;
 #[cfg(any(native_stubs, test))]

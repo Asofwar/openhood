@@ -125,6 +125,8 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         lots: &reader.lot_ids,
         routing: reader.routing.as_ref(),
         package: world.package.as_deref(),
+        objects: &reader.world,
+        footprints: &reader.footprints,
     };
     let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
     for (name, value) in world.probes.update(&probe, view, listeners) {
@@ -183,6 +185,8 @@ struct Probe<'a> {
     lots: &'a std::collections::BTreeSet<u64>,
     routing: Option<&'a SavedWorldRouting>,
     package: Option<&'a Package>,
+    objects: &'a oh_world::native_objects::NativeObjects,
+    footprints: &'a HashMap<u64, super::footprints::ObjectFootprint>,
 }
 
 impl Probe<'_> {
@@ -231,16 +235,23 @@ impl ProbeWorld for Probe<'_> {
     }
 
     fn ocean_cell(&self, x: f32, z: f32) -> bool {
-        let Some(sea) = self.sea_level() else {
+        let Some(routing) = self.routing else {
             return false;
+        };
+        // Every metre of the cell lies under the sea or in a world pond.
+        let water = super::ponds::SavedWater {
+            global: self.global,
+            lots: self.lots,
+            routing,
+            package: self.package,
+            objects: self.objects,
+            footprints: self.footprints,
         };
         let [x0, z0] = [x, z].map(|value| (value / OCEAN_CELL).floor() * OCEAN_CELL);
         let side = OCEAN_CELL as i32;
         (0..side).all(|i| {
-            (0..side).all(|j| {
-                self.ground(x0 + i as f32 + 0.5, z0 + j as f32 + 0.5)
-                    .is_some_and(|ground| ground <= sea)
-            })
+            (0..side)
+                .all(|j| crate::pond_water::wet(&water, [x0 + i as f32 + 0.5, z0 + j as f32 + 0.5]))
         })
     }
 

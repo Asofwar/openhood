@@ -337,6 +337,7 @@ mod tests {
             heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
             sea_level: None,
             ponds: Vec::new(),
+            roads: None,
             lots: Vec::new(),
             portals: Default::default(),
             stairs: Default::default(),
