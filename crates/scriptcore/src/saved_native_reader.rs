@@ -153,6 +153,9 @@ struct Reader {
     dynamic: HashMap<u64, DynamicObject>,
     #[cfg(native_stubs)]
     inventory_managers: HashMap<u64, u64>,
+    /// Objects whose scripts asked the simulator for a reset.
+    #[cfg(native_stubs)]
+    reset_requests: BTreeSet<u64>,
     #[cfg(any(native_stubs, test))]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
@@ -334,6 +337,8 @@ impl SavedNativeReader {
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
             inventory_managers: HashMap::new(),
+            #[cfg(native_stubs)]
+            reset_requests: BTreeSet::new(),
             #[cfg(any(native_stubs, test))]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -498,6 +503,43 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
             let count = reader.unimplemented.entry(entry_point).or_default();
             *count = count.saturating_add(1);
         }
+    }
+}
+
+/// `ScriptProxy_SetResetState` (`0x76B070` -> `0xD803B0`): marks or clears
+/// the object's reset request in the simulator.
+#[cfg(native_stubs)]
+pub(crate) fn set_reset_state(guid: u64, status: i32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if !apply_reset_state(&mut reader.reset_requests, guid, status) {
+        *reader
+            .unimplemented
+            .entry("ScriptProxy_SetResetState")
+            .or_default() += 1;
+    }
+}
+
+/// Applies a managed `eResetStatus`: 0 is `kResetNone`, 1 is
+/// `kResetRequested`. The simulator consumes a request on its next update
+/// (`0xD80680`), so a load only records it. Returns `false` for a status the
+/// managed enum does not define.
+#[cfg(any(native_stubs, test))]
+fn apply_reset_state(requests: &mut BTreeSet<u64>, guid: u64, status: i32) -> bool {
+    match status {
+        0 => {
+            requests.remove(&guid);
+            true
+        }
+        1 => {
+            requests.insert(guid);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -3858,5 +3900,16 @@ mod tests {
         assert_eq!(world_terrain_type(0, false, Some(10.1), 10.1), None);
         assert_eq!(world_terrain_type(0, true, Some(9.5), 10.1), None);
         assert_eq!(world_terrain_type(1, false, Some(9.5), 10.1), None);
+    }
+
+    #[test]
+    fn a_reset_request_is_recorded_until_cleared() {
+        let mut requests = BTreeSet::new();
+        assert!(apply_reset_state(&mut requests, 7, 1));
+        assert!(requests.contains(&7));
+        assert!(apply_reset_state(&mut requests, 7, 0));
+        assert!(requests.is_empty());
+        assert!(!apply_reset_state(&mut requests, 7, 2));
+        assert!(requests.is_empty());
     }
 }

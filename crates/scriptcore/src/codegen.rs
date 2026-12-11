@@ -809,6 +809,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_GetSunsetTime") => (
                 Scalar("f32"), &[], "crate::sky_time::sunset()",
             ),
+            ("ScriptCore.ScriptProxy", "ScriptProxy_SetResetState") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::set_reset_state(_arg0, _arg1);",
+            ),
             ("ScriptCore.World", "World_GetTerrainTypeImpl") => (
                 Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::terrain_type(_arg0, _arg1, _arg2)",
