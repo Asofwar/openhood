@@ -817,6 +817,253 @@ impl FloorTile {
     }
 }
 
+/// Smallest light factor a sample still receives (`0x106D6CC`, `0xFF31AC`).
+pub const VISIBLE_MIN: f32 = 0.01;
+/// Height the wall height test puts in place of the ray offset (`0x1158A50`).
+pub const OCCLUDER_BASE: f32 = 1.0;
+/// Junction tolerance `0x106E33C`.
+pub const JUNCTION_TOLERANCE: f32 = 0.1;
+
+/// `((x·r0 + r3) + y·r1) + z·r2`.
+fn transform(m: [V3; 4], p: V3) -> V3 {
+    add(
+        add(add(scale(m[0], p[0]), m[3]), scale(m[1], p[1])),
+        scale(m[2], p[2]),
+    )
+}
+
+/// A wall occluder (`0x69ACE0`, endpoints from `0x69A460`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallOccluder {
+    /// Segments `(start, end, start − end)`: the wall `+0x40`, the wall
+    /// extended by 0.5 `+0x70` and by 0.7072 `+0xA0`.
+    pub segments: [[V3; 3]; 3],
+    /// Wall length `+0xE0`.
+    pub length: f32,
+    /// Plane normal of the height test `+0xD0`.
+    pub normal: V3,
+    /// `+0xEC & 1`: the trace may skip this wall.
+    pub skippable: bool,
+    /// `+0xEC & 2`: soft hits also pass the height test.
+    pub height_test: bool,
+    /// Walls meeting the start and the end, `+0xE4` and `+0xE8` (`0x69D720`).
+    pub junctions: [u32; 2],
+}
+
+impl WallOccluder {
+    /// Builds the occluder of a wall of `kind` (`+0x10`, 0..7) at cell
+    /// `(x, z)` spanning `span` cells, at height `height`, in lot space `m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        kind: u32,
+        cell: [u32; 2],
+        span: u32,
+        height: f32,
+        m: [V3; 4],
+        normal: V3,
+        skippable: bool,
+        height_test: bool,
+    ) -> Self {
+        let (x, z, w) = (f64::from(cell[0]), f64::from(cell[1]), f64::from(span));
+        let f = |v: f64| v as f32;
+        let (p, q) = match kind {
+            0 => ([f(x), f(z)], [f(x + w), f(z)]),
+            1 => ([f(x), f(z + 1.0)], [f(x + w), f(z + 1.0)]),
+            2 => ([f(x + 1.0), f(z)], [f(x + 1.0), f(z + w)]),
+            3 => ([f(x), f(z)], [f(x), f(z + w)]),
+            4 | 5 => {
+                let z1 = f64::from(cell[1].wrapping_add(1));
+                ([f(x), f(z + 1.0)], [f(x + w), f(z1 - w)])
+            }
+            6 | 7 => ([f(x), f(z)], [f(x + w), f(z + w)]),
+            _ => ([0.0; 2], [0.0; 2]),
+        };
+        let a = transform(m, [p[0], height, p[1]]);
+        let b = transform(m, [q[0], height, q[1]]);
+        let d = sub(a, b);
+        let length = dot(d, d).sqrt();
+        let unit = [d[0] / length, d[1] / length, d[2] / length];
+        let segment = |k: f32| {
+            let start = add(scale(unit, k), a);
+            let end = sub(b, scale(unit, k));
+            [start, end, sub(start, end)]
+        };
+        Self {
+            segments: [[a, b, d], segment(0.5), segment(0.7072)],
+            length,
+            normal,
+            skippable,
+            height_test,
+            junctions: [0; 2],
+        }
+    }
+
+    /// `0x69AA90`: where the ray `p0 → p1` crosses the wall in the XZ plane,
+    /// as the parameter along the wall; soft rays use the extended segment.
+    pub fn intersect(&self, soft: bool, p0: V3, p1: V3) -> Option<f32> {
+        let [a, _, e] = self.segments[usize::from(soft)];
+        let d = sub(p1, p0);
+        let o = sub(p0, a);
+        let det = e[0] * d[2] - e[2] * d[0];
+        if det == 0.0 {
+            return None;
+        }
+        let r = rcp(det);
+        let n1 = e[2] * o[0] - e[0] * o[2];
+        let n2 = o[2] * d[0] - o[0] * d[2];
+        let u = r * n2;
+        let outside = (r * n1 + 0.0).is_sign_negative()
+            || (u + 0.0).is_sign_negative()
+            || (r * -n1 + 1.0).is_sign_negative()
+            || (r * -n2 + 1.0).is_sign_negative();
+        if outside {
+            return None;
+        }
+        if soft && self.height_test {
+            let raised = [o[0], OCCLUDER_BASE, o[2]];
+            let t = rcp(dot(self.normal, d)) * (0.0 - dot(self.normal, raised));
+            let y = (t * d[1] + p0[1]) - a[1];
+            return (1.0 > y).then_some(u);
+        }
+        Some(u)
+    }
+
+    /// `0x69A8C0`: light passing a soft wall hit near its ends.
+    pub fn transmission(&self, u: f32) -> f32 {
+        let x = (0.5 - (u - 0.5).abs()) * self.length / 0.5;
+        1.0 - if (x - 1.0).is_sign_negative() { x } else { 1.0 }
+    }
+
+    /// `0x69A940`: `p` is within the tolerance of an end in the XZ plane.
+    fn touches_end(&self, p: V3) -> bool {
+        self.segments[0][..2].iter().any(|&end| {
+            let v = sub(p, end);
+            JUNCTION_TOLERANCE > dot([v[0], 0.0, v[2]], [v[0], 0.0, v[2]])
+        })
+    }
+
+    /// `0x69A9F0`: `p` lies on the wall.
+    fn contains(&self, p: V3) -> bool {
+        let [a, b, _] = self.segments[0];
+        let (pa, pb) = (sub(p, a), sub(p, b));
+        self.length + JUNCTION_TOLERANCE > dot(pa, pa).sqrt() + dot(pb, pb).sqrt()
+    }
+}
+
+/// `0x69D720`: counts the walls meeting each end, 1 per shared end and 100
+/// per wall passing through it, the wall itself included.
+pub fn count_junctions(walls: &mut [WallOccluder]) {
+    for i in 0..walls.len() {
+        for end in 0..2 {
+            let p = walls[i].segments[0][end];
+            let mut count = 0u32;
+            for other in walls.iter() {
+                if other.touches_end(p) {
+                    count += 1;
+                } else if other.contains(p) {
+                    count += 100;
+                }
+            }
+            walls[i].junctions[end] = count;
+        }
+    }
+}
+
+/// `0x69D4C0` as lighting calls it: the light factor the walls in `list`
+/// leave on the ray from the light `p0` to the sample `p1`, or `None` when
+/// no wall is hit.
+pub fn trace_walls(
+    walls: &[WallOccluder],
+    list: &[usize],
+    p0: V3,
+    p1: V3,
+    soft: bool,
+    skip: bool,
+) -> Option<f32> {
+    let mut visible = 1.0f32;
+    let mut hit = false;
+    let (mut crossed, mut junction) = (0u32, 0u32);
+    for &index in list {
+        let wall = &walls[index];
+        if skip && wall.skippable {
+            continue;
+        }
+        let Some(u) = wall.intersect(soft, p0, p1) else {
+            continue;
+        };
+        let k = if soft { wall.transmission(u) } else { 0.0 };
+        hit = true;
+        if k > VISIBLE_MIN {
+            crossed += 1;
+            junction = junction.max(wall.junctions[if 0.5 > u { 0 } else { 1 }]);
+        }
+        visible = if k > visible { visible } else { k };
+        if VISIBLE_MIN > k {
+            return Some(visible);
+        }
+    }
+    if junction > crossed {
+        visible = 0.0;
+    }
+    hit.then_some(visible)
+}
+
+/// A group of object occluders inside a bounding sphere (64 bytes at `+0x10`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OccluderCluster {
+    /// Sphere centre.
+    pub center: V3,
+    /// Squared radius (`+0x10`).
+    pub radius_squared: f32,
+    /// Member occluders (`+0x30`..`+0x34`).
+    pub members: Vec<usize>,
+}
+
+/// `0x69D910` as lighting calls it: the product of the transmissions of the
+/// object occluders whose cluster the line `p0 → p1` passes; stops once it
+/// is at most [`VISIBLE_MIN`].
+pub fn trace_objects(
+    clusters: &[OccluderCluster],
+    list: &[usize],
+    p0: V3,
+    p1: V3,
+    mut transmission: impl FnMut(usize) -> f32,
+) -> f32 {
+    let d = sub(p1, p0);
+    let dd = dot(d, d);
+    let inv = [d[0] / dd, d[1] / dd, d[2] / dd];
+    let mut visible = 1.0f32;
+    for &index in list {
+        let cluster = &clusters[index];
+        let w = sub(cluster.center, p0);
+        let along = dot(w, d);
+        let off = sub(scale(inv, along), w);
+        if !(dot(off, off) - cluster.radius_squared).is_sign_negative() {
+            continue;
+        }
+        for &member in &cluster.members {
+            visible *= transmission(member);
+            if VISIBLE_MIN >= visible {
+                return visible;
+            }
+        }
+    }
+    visible
+}
+
+/// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
+/// object passes, `None` when the light is hidden.
+pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
+    let mut k = 1.0f32;
+    for v in [walls, objects].into_iter().flatten() {
+        k *= v;
+        if VISIBLE_MIN > k {
+            return None;
+        }
+    }
+    Some(k)
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -1184,5 +1431,101 @@ mod tests {
         .samples();
         assert_eq!(three[4].position[0], 5.0 + 0.5 + 0.1);
         assert_eq!(three[4].position[2], 7.0 + 0.5 - 0.1);
+    }
+    fn identity() -> [V3; 4] {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]]
+    }
+
+    fn wall(kind: u32, cell: [u32; 2], span: u32) -> WallOccluder {
+        WallOccluder::new(kind, cell, span, 0.0, identity(), [0.0; 3], false, false)
+    }
+
+    #[test]
+    fn wall_occluders_follow_their_kind() {
+        assert_eq!(wall(0, [2, 3], 4).segments[0][1], [6.0, 0.0, 3.0]);
+        assert_eq!(wall(1, [2, 3], 4).segments[0][0], [2.0, 0.0, 4.0]);
+        assert_eq!(wall(2, [2, 3], 4).segments[0][1], [3.0, 0.0, 7.0]);
+        assert_eq!(wall(3, [2, 3], 4).segments[0][1], [2.0, 0.0, 7.0]);
+        let anti = wall(4, [2, 3], 1);
+        assert_eq!(anti.segments[0][..2], [[2.0, 0.0, 4.0], [3.0, 0.0, 3.0]]);
+        let w = wall(0, [0, 0], 2);
+        assert_eq!(w.length, 2.0);
+        assert_eq!(w.segments[1][0], [-0.5, 0.0, 0.0]);
+        assert_eq!(w.segments[1][1], [2.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn rays_cross_walls_in_the_ground_plane() {
+        let w = wall(0, [0, 0], 2);
+        let u = w
+            .intersect(false, [0.5, 1.0, -1.0], [0.5, 5.0, 1.0])
+            .unwrap();
+        assert!((u - 0.25).abs() < 1e-6);
+        assert_eq!(w.intersect(false, [3.0, 0.0, -1.0], [3.0, 0.0, 1.0]), None);
+        assert!(w
+            .intersect(true, [2.25, 0.0, -1.0], [2.25, 0.0, 1.0])
+            .is_some());
+        assert_eq!(w.intersect(false, [0.0, 0.0, 1.0], [1.0, 0.0, 1.0]), None);
+        assert_eq!(w.transmission(0.5), 0.0);
+        assert!((w.transmission(0.125) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wall_traces_take_the_darkest_hit_and_close_junctions() {
+        let mut walls = vec![wall(0, [0, 0], 2), wall(3, [2, 0], 2), wall(3, [0, 0], 1)];
+        count_junctions(&mut walls);
+        assert_eq!(walls[0].junctions, [2, 2]);
+        assert_eq!(walls[1].junctions, [2, 1]);
+        let all = [0, 1, 2];
+        let hard = trace_walls(
+            &walls,
+            &all,
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            false,
+            false,
+        );
+        assert_eq!(hard, Some(0.0));
+        assert_eq!(
+            trace_walls(&walls, &all, [5.0, 0.0, 5.0], [6.0, 0.0, 6.0], true, false),
+            None
+        );
+        let soft = trace_walls(
+            &walls,
+            &[0],
+            [1.875, 0.0, -1.0],
+            [1.875, 0.0, 1.0],
+            true,
+            false,
+        );
+        assert!(soft.unwrap() == 0.0);
+        let mut skip = walls.clone();
+        skip[0].skippable = true;
+        let p = ([1.0, 0.0, -1.0], [1.0, 0.0, 1.0]);
+        assert_eq!(trace_walls(&skip, &[0], p.0, p.1, false, true), None);
+    }
+
+    #[test]
+    fn object_clusters_multiply_member_transmissions() {
+        let clusters = vec![
+            OccluderCluster {
+                center: [0.0, 0.0, 0.0],
+                radius_squared: 1.0,
+                members: vec![0, 1],
+            },
+            OccluderCluster {
+                center: [0.0, 0.0, 5.0],
+                radius_squared: 1.0,
+                members: vec![2],
+            },
+        ];
+        let k = |m: usize| [0.5, 0.5, 0.0][m];
+        let v = trace_objects(&clusters, &[0, 1], [-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], k);
+        assert_eq!(v, 0.25);
+        let v = trace_objects(&clusters, &[0, 1], [-2.0, 0.0, 5.0], [2.0, 0.0, 5.0], k);
+        assert_eq!(v, 0.0);
+        assert_eq!(light_visibility(Some(0.5), Some(0.5)), Some(0.25));
+        assert_eq!(light_visibility(None, Some(0.005)), None);
+        assert_eq!(light_visibility(None, None), Some(1.0));
     }
 }
