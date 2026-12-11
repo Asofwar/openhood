@@ -42,6 +42,72 @@ pub struct ObjectLights {
     pub occluder_words: Vec<u32>,
 }
 
+/// Words in one occluder record.
+pub const OCCLUDER_RECORD_WORDS: usize = 14;
+
+/// One occluder record as `0x6B1190` turns it into a solver occluder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Occluder {
+    /// Kind 0, `Lighting/3DDiscOccluder`.
+    Disc {
+        /// Words 1 to 3, stored at `+0x50`; the rectangle shares this slot.
+        center: [f32; 3],
+        /// Words 4 to 6, normalised into `+0x60`.
+        normal: [f32; 3],
+        /// Word 7, stored at `+0x70`.
+        radius: f32,
+        /// Word 13, stored at `+0x10`.
+        value: f32,
+    },
+    /// Kind 1, `Lighting/3DRectOccluder`.
+    Rect {
+        /// Words 1 to 3, stored at `+0x20`.
+        first: [f32; 3],
+        /// Words 4 to 6, normalised into `+0x30`.
+        direction: [f32; 3],
+        /// Words 7 to 9, stored at `+0x40`.
+        third: [f32; 3],
+        /// Words 10 to 12, stored at `+0x50`.
+        center: [f32; 3],
+        /// Word 13, stored at `+0x10`.
+        value: f32,
+    },
+    /// Any other kind, which the solver skips.
+    Skipped(u32),
+}
+
+impl ObjectLights {
+    /// Splits the occluder words into the records the solver walks.
+    pub fn occluders(&self) -> Vec<Occluder> {
+        self.occluder_words
+            .chunks_exact(OCCLUDER_RECORD_WORDS)
+            .take(self.occluder_count.into())
+            .map(occluder)
+            .collect()
+    }
+}
+
+fn occluder(words: &[u32]) -> Occluder {
+    let float = |index: usize| f32::from_bits(words[index]);
+    let vector = |index: usize| [float(index), float(index + 1), float(index + 2)];
+    match words[0] {
+        0 => Occluder::Disc {
+            center: vector(1),
+            normal: vector(4),
+            radius: float(7),
+            value: float(13),
+        },
+        1 => Occluder::Rect {
+            first: vector(1),
+            direction: vector(4),
+            third: vector(7),
+            center: vector(10),
+            value: float(13),
+        },
+        kind => Occluder::Skipped(kind),
+    }
+}
+
 /// Reads the LITE chunk of a light scenegraph as `0x69D0B0` does.
 pub fn parse_lights(graph: &Rcol<'_>) -> Result<ObjectLights, Error> {
     let chunk = graph
@@ -130,6 +196,41 @@ mod tests {
         assert_eq!(lights.lights[1].kind, 7);
         assert_eq!(lights.occluder_count, 1);
         assert_eq!(lights.occluder_words, [1, 9]);
+    }
+
+    #[test]
+    fn occluder_records_are_fourteen_words_by_kind() {
+        let mut words = vec![0u32; 3 * OCCLUDER_RECORD_WORDS];
+        words[1] = 1f32.to_bits();
+        words[7] = 0.25f32.to_bits();
+        words[13] = 2f32.to_bits();
+        words[14] = 1;
+        words[14 + 10] = 3f32.to_bits();
+        words[28] = 5;
+        let lights = ObjectLights {
+            version: 4,
+            lights: Vec::new(),
+            occluder_count: 3,
+            occluder_words: words,
+        };
+        let occluders = lights.occluders();
+        assert_eq!(
+            occluders[0],
+            Occluder::Disc {
+                center: [1.0, 0.0, 0.0],
+                normal: [0.0; 3],
+                radius: 0.25,
+                value: 2.0,
+            }
+        );
+        assert!(matches!(
+            occluders[1],
+            Occluder::Rect {
+                center: [3.0, 0.0, 0.0],
+                ..
+            }
+        ));
+        assert_eq!(occluders[2], Occluder::Skipped(5));
     }
 
     #[test]
