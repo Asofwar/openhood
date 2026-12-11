@@ -253,7 +253,7 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
     i8::from(resource_exists_by_key(&key))
 }
 
-fn resource_exists_by_key(key: &Tgi) -> bool {
+pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
     (key.type_id != XML && save_resource_scope::contains(key))
         || XML_RESOURCES
             .get()

@@ -472,6 +472,25 @@ impl NativeObjects {
             .model_source
     }
 
+    /// The Model component's key at `+8`, as `World_ObjectSetModel` compares
+    /// it (`0x78C8C7`). `None` when the object has no Model component,
+    /// `Some(false)` when the key is already the current one.
+    pub fn set_model_source(&mut self, owner: u64, key: oh_dbpf::Tgi) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        appearance.material?;
+        let current = appearance.model_source.unwrap_or(oh_dbpf::Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        });
+        if current == key {
+            return Some(false);
+        }
+        appearance.model_source = Some(key);
+        Some(true)
+    }
+
     pub fn model_draw_state(&self, owner: u64) -> Option<&ModelDrawState> {
         self.world
             .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)

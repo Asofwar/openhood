@@ -188,6 +188,19 @@ pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3
     crate::saved_native_reader::start_sound_at_position(&name, position)
 }
 
+/// `0x7CFDD0`: FNV-1 over the `towlower` units of a model name, folded to
+/// 24 bits. Null hashes to zero; non-ASCII names are not supported.
+pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> Option<u32> {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return Some(0);
+    };
+    let hash = units.into_iter().try_fold(0x811c9dc5u32, |h, unit| {
+        let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
+        Some(h.wrapping_mul(0x01000193) ^ u32::from(byte.to_ascii_lowercase()))
+    })?;
+    Some((hash & 0x00ff_ffff) ^ (hash >> 24))
+}
+
 /// Hash the supported ASCII subset of the game's lowercased UTF-16 names.
 /// Null has a separate native meaning (clear material or skip geometry).
 pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {
@@ -312,8 +325,20 @@ include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
 
 #[cfg(test)]
 mod tests {
-    use super::{steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
+    use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn model_names_hash_case_blind_into_24_bits() {
+        let hash = |name: &str| {
+            let units = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+            unsafe { model_name_hash(units.as_ptr()) }
+        };
+        assert_eq!(hash("fooPlant"), Some(0x57_f589));
+        assert_eq!(hash("FOOPLANT"), Some(0x57_f589));
+        assert_eq!(hash("ф"), None);
+        assert_eq!(unsafe { model_name_hash(std::ptr::null()) }, Some(0));
+    }
 
     #[test]
     fn steering_label_converts_each_utf16_unit() {

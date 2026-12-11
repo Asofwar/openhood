@@ -704,6 +704,62 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
     }
 }
 
+#[cfg(any(native_stubs, test))]
+const MODEL: u32 = 0x0166_1233;
+
+/// The MODL key `World_ObjectSetModel` (`0x78C810`) builds from a name hash
+/// and a product group. The base game (group 0) falls back to the first
+/// expansion's key when only that one exists (`0x7D80E0`, `0x7D7580`).
+#[cfg(any(native_stubs, test))]
+fn model_key(hash: u32, group: u32, exists: impl Fn(&Tgi) -> bool) -> Tgi {
+    let key = Tgi {
+        type_id: MODEL,
+        group: 1 ^ group,
+        instance: u64::from(hash ^ group),
+    };
+    if group != 0 || exists(&key) {
+        return key;
+    }
+    let expansion = Tgi {
+        group: key.group ^ 0x0800_0000,
+        instance: if key.instance & 0xf800_0000 == 0 {
+            key.instance ^ 0x0800_0000
+        } else {
+            key.instance
+        },
+        ..key
+    };
+    if exists(&expansion) {
+        expansion
+    } else {
+        key
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_set_model(guid: u64, hash: Option<u32>, group: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let changed = hash.and_then(|hash| {
+        let key = model_key(hash, group, |key| {
+            crate::resources::resource_exists_by_key(key)
+        });
+        reader.world.set_model_source(guid, key)
+    });
+    // A new key reloads the model and clears the keys at `+0x18` and `+0x28`
+    // (`0x94C6F0`, `0x94AD20`); the scene does not follow that yet.
+    if hash.is_none() || changed == Some(true) {
+        *reader
+            .unimplemented
+            .entry("World_ObjectSetModel")
+            .or_default() += 1;
+    }
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn update_appearance(
     guid: u64,
@@ -3975,6 +4031,25 @@ mod tests {
         assert_eq!(offset_of!(SavedLotBinding, id), 0);
         assert_eq!(offset_of!(SavedLotBinding, editable), 8);
         assert_eq!(offset_of!(SavedLotBinding, reserved), 12);
+    }
+
+    #[test]
+    fn model_keys_carry_the_product_group() {
+        let key = |instance: u64, group| Tgi {
+            type_id: MODEL,
+            group,
+            instance,
+        };
+        let base = key(0x57_f589, 1);
+        let expansion = key(0x0857_f589, 0x0800_0001);
+        assert_eq!(model_key(0x57_f589, 0, |_| false), base);
+        assert_eq!(model_key(0x57_f589, 0, |k| *k == base), base);
+        assert_eq!(model_key(0x57_f589, 0, |k| *k == expansion), expansion);
+        // An explicit expansion group is used without a lookup.
+        assert_eq!(
+            model_key(0x57_f589, 0x1000_0000, |_| unreachable!()),
+            key(0x1057_f589, 0x1000_0001)
+        );
     }
 
     #[test]

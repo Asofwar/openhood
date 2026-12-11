@@ -866,6 +866,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::set_dynamic_hidden(_arg0, _arg1);",
             ),
+            ("ScriptCore.World", "World_ObjectSetModel") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
+                "crate::saved_native_reader::object_set_model(_arg0, unsafe {crate::native::model_name_hash(_arg1)}, _arg2);",
+            ),
             ("ScriptCore.World", "World_ObjectSetMaterial") => (
                 Void, &[Scalar("u64"), AbiKind::WideString, Scalar("f32"), Scalar("i8")],
                 "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(|name| oh_world::native_objects::appearance::Command::Material{name, duration:_arg2, transition:_arg3!=0}), \"World_ObjectSetMaterial\");",

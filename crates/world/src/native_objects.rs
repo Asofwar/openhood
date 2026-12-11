@@ -1285,6 +1285,31 @@ mod tests {
     }
 
     #[test]
+    fn set_model_compares_with_the_model_component_key() -> Result<()> {
+        use appearance::Appearance;
+        let key = |instance| Tgi {
+            type_id: 0x0166_1233,
+            group: 1,
+            instance,
+        };
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, None)])?;
+        world.restore_appearance(
+            1,
+            Appearance {
+                model_source: Some(key(5)),
+                ..Appearance::from_catalog(true, true)
+            },
+        );
+        world.restore_appearance(2, Appearance::from_catalog(false, true));
+        assert_eq!(world.set_model_source(1, key(5)), Some(false));
+        assert_eq!(world.set_model_source(1, key(6)), Some(true));
+        assert_eq!(world.saved_model_source(1), Some(key(6)));
+        assert_eq!(world.set_model_source(2, key(6)), None);
+        assert_eq!(world.set_model_source(3, key(6)), None);
+        Ok(())
+    }
+
+    #[test]
     fn scene_pump_delivers_city_hall_blend_and_publishes_dirty_weight() -> Result<()> {
         use appearance::{Appearance, Command};
         let guid = 0x2a9e0050b9d0a980;
