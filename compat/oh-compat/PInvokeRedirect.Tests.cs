@@ -81,6 +81,7 @@ internal static class PInvokeRedirectTests
         CheckSlotNamesResult();
         CheckRoomIdsResult();
         CheckFloatArrayArgument();
+        CheckFloatArrayResult();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -142,6 +143,19 @@ internal static class PInvokeRedirectTests
         Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), values, 0, 2);
         Require(Marshal.ReadInt32(buffer) == 2 && values[0] == 0f && values[1] == 1f,
             "float array argument carries its count and values");
+        marshaler.CleanUpNativeData(buffer);
+    }
+
+    private static void CheckFloatArrayResult()
+    {
+        var marshaler = FloatArrayMarshaler.GetInstance("result");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "null float result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) + 2 * sizeof(float));
+        Marshal.WriteInt32(buffer, 2);
+        Marshal.Copy(new[] { 0.5f, -1f }, 0, IntPtr.Add(buffer, sizeof(int)), 2);
+        var values = (float[])marshaler.MarshalNativeToManaged(buffer);
+        Require(values.Length == 2 && values[0] == 0.5f && values[1] == -1f,
+            "float result carries its count and values");
         marshaler.CleanUpNativeData(buffer);
     }
 

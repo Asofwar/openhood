@@ -120,6 +120,7 @@ namespace OpenHood.Compat
                 AdjustCommandLineReturn(module);
                 AdjustProductGenericReturn(module);
                 AdjustVisualOverrideParameters(module);
+                AdjustWeatherSettings(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
@@ -309,6 +310,45 @@ namespace OpenHood.Compat
                     Cookie = string.Empty
                 };
                 values.HasFieldMarshal = true;
+            }
+        }
+
+        // WeatherControl exchanges its settings as SafeArray float[] values.
+        // OpenHood passes both directions as count-prefixed buffers.
+        private static void AdjustWeatherSettings(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var weather = module.GetType("ScriptCore.WeatherControl");
+            if (weather == null)
+                return;
+
+            foreach (var method in weather.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var marshal = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
+                    Cookie = import.EntryPoint == "WeatherControl_GetSettings" ? "result" : string.Empty
+                };
+                if (import.EntryPoint == "WeatherControl_SetSettings")
+                {
+                    var values = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                    if (values == null || values.ParameterType.FullName != "System.Single[]")
+                        throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                    values.MarshalInfo = marshal;
+                    values.HasFieldMarshal = true;
+                }
+                else if (import.EntryPoint == "WeatherControl_GetSettings")
+                {
+                    if (method.ReturnType.FullName != "System.Single[]" || method.Parameters.Count != 0)
+                        throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                    method.MethodReturnType.MarshalInfo = marshal;
+                    method.MethodReturnType.HasFieldMarshal = true;
+                }
             }
         }
 

@@ -1,5 +1,5 @@
 //! World ambient layers of the mounted save: built when the world mounts,
-//! updated with the sound clock from the world clock, the weather, the lunar
+//! updated with the sound clock from the world clock, the weather settings, the lunar
 //! cycle, the listener probes and the tree emitters of the placed objects.
 
 use std::{collections::HashMap, sync::Arc};
@@ -65,6 +65,7 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>) {
             times.sunrise
         });
     crate::lunar_cycle::with(|moon| moon.load_day(moon_day.unwrap_or(0)));
+    crate::weather::reset();
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             reader.ambient_sources.clear();
@@ -91,10 +92,11 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         .ambience
         .release_finished(|handle| sounds.is_active(handle));
 
-    // Without a world weather system the snapshot is dry and seasonless.
+    // The season scripts send the weather; without them it stays dry summer.
+    let weather = crate::weather::with(|settings| settings.audio());
     let tick = i64::try_from(crate::tasks::oh_task_now()).unwrap_or(0);
     let seconds_of_day = crate::ambient_world::seconds_of_day(tick);
-    for (name, value) in crate::ambient_world::inputs(Default::default(), seconds_of_day) {
+    for (name, value) in crate::ambient_world::inputs(weather, seconds_of_day) {
         world.ambience.set_input(name, value);
     }
     let installed = crate::lunar_cycle::installed();
