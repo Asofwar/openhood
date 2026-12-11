@@ -990,7 +990,6 @@ pub(crate) fn update_appearance(
                 geometry.is_some_and(|name| reader.world.can_bind_geometry(guid, name));
             (changes.material && !can_bind)
                 || (changes.geometry && !can_bind_geometry)
-                || changes.opacity.is_some()
                 || changes
                     .blend
                     .is_some_and(|(_, duration, reset)| !reset || !duration.is_finite())

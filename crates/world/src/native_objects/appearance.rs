@@ -15,6 +15,19 @@ enum SceneAction {
     },
     Material(u32),
     Geometry(u32),
+    Opacity(OpacityMessage),
+}
+
+/// VisualState opacity message `048A2325` (`0x95F580`, posted by `0x960870`):
+/// the fade duration, the force flag, the start colour (the RGB with the
+/// alpha of the third argument, which `World_ObjectSetOpacity` passes as 0)
+/// and the target colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpacityMessage {
+    pub duration: f32,
+    pub force: bool,
+    pub start_argb: u32,
+    pub target_argb: u32,
 }
 
 /// Render-facing material weight after scene updates, indexed by the full saved GUID.
@@ -30,6 +43,9 @@ pub struct ModelDrawState {
     /// Whether the stored tan fixup uses the female (kind 10) coloration.
     pub tan_fixup_female: bool,
     pub blend_weight: Option<f32>,
+    /// The last opacity message delivered to the scene model. How the scene
+    /// interpolates it is not reproduced yet.
+    pub opacity: Option<OpacityMessage>,
     pub revision: u64,
     /// Per-group shader inputs selected from the model's MTST.
     pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
@@ -468,6 +484,18 @@ impl NativeObjects {
         };
         let changes = state.apply(command);
         let material = state.material;
+        if let (Some(visual), Some(duration)) = (state.visual, changes.opacity) {
+            let rgb = visual.argb & 0x00ff_ffff;
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Opacity(OpacityMessage {
+                    duration,
+                    force: false,
+                    start_argb: rgb,
+                    target_argb: visual.argb,
+                }),
+            });
+        }
         if let Some(visual) = state.visual.filter(|_| changes.geometry) {
             self.material_messages.push_back(SceneMessage {
                 entity,
@@ -569,6 +597,13 @@ impl NativeObjects {
                 reset,
             } = message.action
             else {
+                if let SceneAction::Opacity(opacity) = message.action {
+                    if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
+                        draw.opacity = Some(opacity);
+                        draw.revision = draw.revision.wrapping_add(1);
+                    }
+                    continue;
+                }
                 let mut drawables = self
                     .world
                     .query::<(&CatalogMaterials, &mut ModelDrawState)>();
@@ -609,7 +644,7 @@ impl NativeObjects {
                         }
                         draw.bound_geometry = groups;
                     }
-                    SceneAction::Blend { .. } => unreachable!(),
+                    SceneAction::Blend { .. } | SceneAction::Opacity(_) => unreachable!(),
                 }
                 draw.revision = draw.revision.wrapping_add(1);
                 continue;

@@ -1422,6 +1422,25 @@ mod tests {
         world.update_appearance(guid, Command::Geometry(77));
         world.advance_material_blends(0.);
         assert_eq!(world.model_draw_state(guid).unwrap().bound_geometry, [base]);
+        let fade = world.update_appearance(
+            guid,
+            Command::Opacity {
+                target: 0.5,
+                duration: 2.,
+            },
+        );
+        assert_eq!(fade.opacity, Some(2.));
+        assert_eq!(world.model_draw_state(guid).unwrap().opacity, None);
+        world.advance_material_blends(0.);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().opacity,
+            Some(super::appearance::OpacityMessage {
+                duration: 2.,
+                force: false,
+                start_argb: 0x00ff_ffff,
+                target_argb: 0x80ff_ffff,
+            })
+        );
         Ok(())
     }
 
