@@ -1051,6 +1051,157 @@ pub fn trace_objects(
     visible
 }
 
+/// Smallest `|N·d|` a ray needs to cross an occluder plane (`0x11D0240`).
+pub const PLANE_PARALLEL: f32 = 0.0001;
+
+/// `maxps a, b`.
+fn maxps(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// `minps a, b`.
+fn minps(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// `0x69B4C0`: the segment `p0 → p1` (`d = p1 − p0`, `r = 1/(N·d)`) against
+/// the plane through `point`. Writes the hit relative to `point` whenever
+/// the hit is not behind `p0`, even when it lies past `p1`.
+fn cross_plane(normal: V3, point: V3, p0: V3, p1: V3, d: V3, r: f32, out: &mut V3) -> bool {
+    let t = (0.0 - dot(sub(p0, point), normal)) * r;
+    if 0.0 > t {
+        return false;
+    }
+    let hit = add(scale(d, t), p0);
+    *out = sub(hit, point);
+    let far = dot(sub(p1, hit), d);
+    far.partial_cmp(&0.0) != Some(std::cmp::Ordering::Less)
+}
+
+/// `0x69B590` (one plane) and `0x69B650` (two parallel planes).
+fn cross_planes(normal: V3, points: &[V3], p0: V3, p1: V3, outs: &mut [V3]) -> bool {
+    let d = sub(p1, p0);
+    let dn = dot(normal, d);
+    if PLANE_PARALLEL > maxps(-dn, dn) {
+        return false;
+    }
+    let r = rcp(dn);
+    let mut any = false;
+    for (point, out) in points.iter().zip(outs.iter_mut()) {
+        any |= cross_plane(normal, *point, p0, p1, d, r, out);
+    }
+    any
+}
+
+/// An object occluder shape: the member type of [`OccluderCluster`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObjectOccluder {
+    /// `Lighting/Lighting3DOccluderRect`.
+    Rect {
+        /// `+0x10 != 0`: a slab between two planes.
+        slab: bool,
+        /// Plane points `+0x70`, `+0x80`.
+        points: [V3; 2],
+        /// Plane normal `+0x90`.
+        normal: V3,
+        /// Rectangle axes `+0xA0`, `+0xB0`.
+        axes: [V3; 2],
+        /// Half sizes `+0xD0`: the first plane in lanes 0–1, the second in 2–3.
+        half: [f32; 4],
+        /// Hit offsets kept when a plane is missed, `+0xE0`, `+0xF0`.
+        missed: [V3; 2],
+    },
+    /// `Lighting/3DDiscOccluder`.
+    Disc {
+        /// `+0x10 != 0`: a slab between two planes.
+        slab: bool,
+        /// Plane points `+0x20`, `+0x30`.
+        points: [V3; 2],
+        /// Plane normal `+0x40`.
+        normal: V3,
+        /// Squared radius `+0x70`.
+        radius_squared: f32,
+        /// Hit offsets kept when a plane is missed, `+0x80`, `+0x90`.
+        missed: [V3; 2],
+    },
+}
+
+impl ObjectOccluder {
+    /// Light passing the shape between `p0` and `p1`: virtual method `+0x14`
+    /// (`0x69BEA0` for rectangles, `0x69C1A0` for discs).
+    pub fn transmission(&self, p0: V3, p1: V3) -> f32 {
+        match *self {
+            Self::Rect {
+                slab,
+                points,
+                normal,
+                axes,
+                half,
+                missed,
+            } => {
+                let mut hits = missed;
+                let planes = if slab { 2 } else { 1 };
+                if !cross_planes(normal, &points[..planes], p0, p1, &mut hits[..planes]) {
+                    return 1.0;
+                }
+                let q = [
+                    dot(axes[0], hits[0]),
+                    dot(axes[1], hits[0]),
+                    dot(axes[0], hits[1]),
+                    dot(axes[1], hits[1]),
+                ];
+                let f: Vec<f32> = (0..2 * planes)
+                    .map(|i| {
+                        let m = maxps(-q[i], q[i]);
+                        let v = 1.0 - ((m - half[i]) + 0.15) * 2.0;
+                        minps(maxps(v, 0.0), 1.0)
+                    })
+                    .collect();
+                let first = 1.0 - f[1] * f[0];
+                if slab {
+                    (1.0 - f[3] * f[2]) * first
+                } else {
+                    first
+                }
+            }
+            Self::Disc {
+                slab,
+                points,
+                normal,
+                radius_squared,
+                missed,
+            } => {
+                let mut hits = missed;
+                let planes = if slab { 2 } else { 1 };
+                if !cross_planes(normal, &points[..planes], p0, p1, &mut hits[..planes]) {
+                    return 1.0;
+                }
+                let g = |h: V3| ((dot(h, h) - radius_squared) + 0.0625) * 4.0;
+                if slab {
+                    let a = minps(maxps(g(hits[0]), 0.0), 1.0);
+                    let b = minps(maxps(g(hits[1]), 0.0), 1.0);
+                    b * a
+                } else {
+                    let v = maxps(0.0, g(hits[0]));
+                    if 1.0 < v {
+                        1.0
+                    } else {
+                        v
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
 /// object passes, `None` when the light is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
@@ -1527,5 +1678,56 @@ mod tests {
         assert_eq!(light_visibility(Some(0.5), Some(0.5)), Some(0.25));
         assert_eq!(light_visibility(None, Some(0.005)), None);
         assert_eq!(light_visibility(None, None), Some(1.0));
+    }
+    #[test]
+    fn rect_occluders_shade_with_a_soft_border() {
+        let rect = ObjectOccluder::Rect {
+            slab: false,
+            points: [[0.0; 3]; 2],
+            normal: [0.0, 1.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            half: [1.0; 4],
+            missed: [[100.0; 3]; 2],
+        };
+        let down = |x: f32| rect.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
+        assert_eq!(down(0.0), 0.0);
+        assert_eq!(down(2.0), 1.0);
+        assert!((down(1.1) - 0.5).abs() < 1e-6);
+        assert_eq!(rect.transmission([0.0, 2.0, 0.0], [0.0, 1.0, 0.0]), 1.0);
+        assert_eq!(rect.transmission([0.0, 2.0, 0.0], [5.0, 2.0, 0.0]), 1.0);
+        let slab = ObjectOccluder::Rect {
+            slab: true,
+            points: [[0.0; 3], [0.0, -0.5, 0.0]],
+            normal: [0.0, 1.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            half: [1.0; 4],
+            missed: [[100.0; 3]; 2],
+        };
+        assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
+        assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.25, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn disc_occluders_compare_squared_distances() {
+        let disc = ObjectOccluder::Disc {
+            slab: false,
+            points: [[0.0; 3]; 2],
+            normal: [0.0, 1.0, 0.0],
+            radius_squared: 1.0,
+            missed: [[100.0; 3]; 2],
+        };
+        let down = |x: f32| disc.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
+        assert_eq!(down(0.0), 0.0);
+        assert_eq!(down(2.0), 1.0);
+        assert!((down(1.0) - 0.25).abs() < 1e-6);
+        let slab = ObjectOccluder::Disc {
+            slab: true,
+            points: [[0.0; 3], [0.0, -1.0, 0.0]],
+            normal: [0.0, 1.0, 0.0],
+            radius_squared: 1.0,
+            missed: [[100.0; 3]; 2],
+        };
+        assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
+        assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.5, 0.0]), 0.0);
     }
 }
