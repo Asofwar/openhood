@@ -267,7 +267,6 @@ impl Graph {
                     let prepared = prepare_swarm_sound(
                         crate::resources::player_vfs()?,
                         sound.sound_id,
-                        sound.flags,
                         sound.location_update_delta,
                     )?;
                     Child::Sound {
@@ -505,9 +504,15 @@ impl Occurrence {
     }
 }
 
+/// Placement bit 0 is stored with the child (`0x91AF45`, `0x91AF5B`,
+/// `0x91AF76`) but neither the graph nor a component reads it: TS3W Steam
+/// 1.67.2 tests the child flags only for bits 1, 2, 5, 6, 9 and 11, and the
+/// command flags for bits 1 to 4.
+const PLACEMENT_UNREAD: u32 = 1;
+
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
     ensure!(
-        p.flags == 0
+        p.flags & !PLACEMENT_UNREAD == 0
             && p.app_flags_mask == 0
             && p.selection_group == 0
             && p.time_scale == 1.
@@ -754,5 +759,19 @@ pub(super) mod tests {
         assert!(!graph.is_live());
         assert!(drawables(&graph).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn placement_bit_zero_does_not_change_a_nested_visual_or_sound() {
+        let mut placement = super::super::meta::tests::placement();
+        placement.flags = PLACEMENT_UNREAD;
+        assert!(ensure_neutral_modifiers(&placement).is_ok());
+        for flags in [1 << 1, 1 << 3, 1 << 5] {
+            placement.flags = flags;
+            assert!(ensure_neutral_modifiers(&placement).is_err(), "{flags:#x}");
+        }
+        placement.flags = PLACEMENT_UNREAD;
+        placement.time_scale = 2.;
+        assert!(ensure_neutral_modifiers(&placement).is_err());
     }
 }

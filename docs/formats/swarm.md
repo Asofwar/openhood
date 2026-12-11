@@ -63,7 +63,13 @@ Sound kind 5 v1 rows occupy 24 bytes. In order they contain the
 32-bit flags, 64-bit event instance, and three 32-bit floats for
 location update interval, play time and volume. The waterfall
 references v1 sound row 1671 with event instance `7C97319A25C39CDA`.
-Playback resolves that event through the audio system.
+Playback resolves that event through the audio system. The row flags do
+not change the voice. When the component starts (`0x9123E0`), TS3W Steam
+1.67.2 copies bits 0 and 1 into the play message (`0x912483`). Bit 0 is
+not sent on. Bit 1 becomes property `0x0347538C`, which is written in three
+places and read nowhere in TS3W.exe or TSLHost.dll. The message always
+carries the source position. The waterfall row has flags 2, the
+`ep6bubblecolumn_main` row has flags 8, and both play the same way.
 
 The Swarm library uses a half-open component LOD range. TS3W Steam
 1.67.2.024037 selects a component when its stored start is at most the
@@ -224,6 +230,12 @@ placement, and the owner's pose maps them to the world when they are drawn.
   Type 1, and type 0 with heavy drag, use substeps of 1/100 s with the
   directional force, the attractor (bits 23 and 24) and drag. Other rows use
   one trapezoidal step.
+- **Placement flag 1.** TS3W Steam 1.67.2 copies the placement flags into
+  each child (`0x91AF45`, `0x91AF5B`, `0x91AF76`). The visual graph reads
+  bits 1 to 4 of the command and bits 1, 2, 5, 6, 9 and 11 of the child.
+  No code there tests bit 0, and the sound component start (`0x9123E0`)
+  reads only its own row. A nested visual or a sound with only this bit set
+  therefore plays as one without it, as in `ep6bubblecolumn_main`.
 - **Linked emitters (`0x91AF0E`, `0x8FD250`).** Placement flag 2 chains
   emitters in command order, and placement flag 4 ends a chain. A particle
   of a linked emitter that lives out its life, or is killed by a cycle,

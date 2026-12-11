@@ -332,6 +332,14 @@ fn spatial(
     }))
 }
 
+/// The group of a sample's audio resources. TS3W keeps the sample group's
+/// top bits, which name an expansion, over the audio group `0x1407EC`
+/// (`0x8B7E71`, `0x8B7E82`): an EP6 sample in group `0x58000000` resolves in
+/// `0x581407EC`.
+fn sample_group(group: u32) -> u32 {
+    (group & 0xF814_07EC) | 0x0014_07EC
+}
+
 fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
     let Some(samples) = tuning.samples.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(Source::Unsupported);
@@ -344,13 +352,13 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
     };
     let mut clips = Vec::with_capacity(samples.len());
     for sample in samples {
-        if sample.instance == 0 || sample.type_id != u32::MAX || sample.group != 0 {
+        if sample.instance == 0 || sample.type_id != u32::MAX {
             return Ok(Source::Unsupported);
         }
         // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
         let key = Tgi {
             type_id: AUDIO_SNR,
-            group: descriptor.group,
+            group: sample_group(sample.group),
             instance: sample.instance,
         };
         if vfs
@@ -585,17 +593,29 @@ impl SwarmSoundInstance {
     }
 }
 
+/// The flags of a Swarm sound row do not change its voice. TS3W Steam 1.67.2
+/// copies only bits 0 and 1 into the play message (`0x912483`): bit 0 is not
+/// sent, and bit 1 becomes property `0x0347538C`, which no reader in TS3W.exe
+/// or TSLHost.dll looks up. The source position is always sent.
+/// The length of a Swarm voice's attack or release ramp. Without its property
+/// the attack keeps the voice's cleared length 0 (`0x8B08F5`, read at
+/// `0x8ABC99`), and the release ramp is skipped, so the voice stops at once
+/// (`0x8AC531` to `0x8AC5A3`).
+fn envelope_frames(seconds: Option<f32>) -> Result<u64> {
+    let seconds = seconds.unwrap_or(0.);
+    anyhow::ensure!(seconds >= 0., "unsupported Swarm sound envelope");
+    Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
+}
+
 pub(crate) fn prepare_swarm_sound(
     vfs: &Vfs,
     event: u64,
-    flags: u32,
     location_update_delta: f32,
 ) -> Result<PreparedSwarmSound> {
     anyhow::ensure!(
         location_update_delta.is_finite(),
         "invalid Swarm location update interval"
     );
-    anyhow::ensure!(flags == 2, "unsupported Swarm sound flags {flags:#x}");
     let key = Tgi {
         instance: event,
         ..audio_tuning::event_key("")
@@ -613,20 +633,14 @@ pub(crate) fn prepare_swarm_sound(
             });
         }
     }
-    let frames = |seconds: Option<f32>| -> Result<u64> {
-        let seconds = seconds
-            .filter(|s| *s >= 0.)
-            .context("unsupported Swarm sound envelope")?;
-        Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
-    };
     let Source::Resident(voice) = resident_source(vfs, key, &tuning)? else {
         anyhow::bail!("unsupported Swarm resident sound {event:016X}");
     };
     Ok(PreparedSwarmSound {
         voice: Some(voice),
         interval: location_update_delta,
-        attack_frames: frames(tuning.attack)?,
-        release_frames: frames(tuning.release)?,
+        attack_frames: envelope_frames(tuning.attack)?,
+        release_frames: envelope_frames(tuning.release)?,
     })
 }
 
@@ -680,7 +694,7 @@ mod tests {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
         let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
         let vfs = Vfs::new(game.sources().to_vec())?;
-        let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 2, 0.25)?;
+        let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 0.25)?;
         assert_eq!(sound.voice.as_ref().unwrap().gain, 0.3);
         let mut mixer = ObjectSounds::default();
         let mut reference = ObjectSounds::default();
@@ -1293,5 +1307,26 @@ mod tests {
         }
         let mut single = Deck::new(1, 5);
         assert!((0..5).all(|_| single.draw() == 0));
+    }
+
+    #[test]
+    fn a_sample_resolves_in_its_expansion_audio_group() {
+        assert_eq!(sample_group(0), 0x0014_07EC);
+        assert_eq!(sample_group(0x5800_0000), 0x5814_07EC);
+        // Bits outside the expansion field and the audio group are dropped.
+        assert_eq!(sample_group(0x0000_0013), 0x0014_07EC);
+        assert_eq!(sample_group(0xFFFF_FFFF), 0xF814_07EC);
+    }
+
+    #[test]
+    fn a_missing_swarm_envelope_property_is_an_instant_ramp() -> Result<()> {
+        assert_eq!(envelope_frames(None)?, 0);
+        assert_eq!(
+            envelope_frames(Some(0.5))?,
+            u64::from(oh_audio::SAMPLE_RATE) / 2
+        );
+        assert!(envelope_frames(Some(-1.)).is_err());
+        assert!(envelope_frames(Some(f32::NAN)).is_err());
+        Ok(())
     }
 }
