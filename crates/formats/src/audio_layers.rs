@@ -24,6 +24,13 @@ const ASCII: u16 = 0x0012;
 const UTF16: u16 = 0x0013;
 const REFERENCE: u16 = 0x03E8;
 
+/// Listener curve: distance ahead of the eye of the emitter listener.
+pub const LISTENER_FORWARD: u32 = 0x0A14_95CB;
+/// Listener curve: height of the emitter listener above the camera target.
+pub const LISTENER_HEIGHT: u32 = 0x1607_4FA6;
+/// Listener curve: shift of the focus listener along the view.
+pub const LISTENER_FOCUS_SHIFT: u32 = 0xF8DE_B1C3;
+
 /// `isenabled`: a layer runs while this target is not zero.
 pub const IS_ENABLED: u32 = 0x12F4_AE88;
 /// `polyphony` as a primitive target.
@@ -79,6 +86,24 @@ pub struct Layer {
 /// any value is capped at [`MAX_LAYER_VOICES`].
 pub fn layer_polyphony(value: f32) -> u32 {
     (value.abs().trunc().min(u32::MAX as f32) as u32).min(MAX_LAYER_VOICES)
+}
+
+/// Float array properties of a record (flags `0x009C`), such as the
+/// `x, y` pairs of the curves in the mixer's `listener` record.
+pub fn float_arrays(bytes: &[u8]) -> Result<std::collections::HashMap<u32, Vec<f32>>, Error> {
+    let mut arrays = std::collections::HashMap::new();
+    properties(bytes, |property| {
+        if (property.kind, property.flags) == (FLOAT, 0x009C) {
+            let mut value = Reader(property.bytes);
+            let mut values = Vec::with_capacity(property.length);
+            for _ in 0..property.length {
+                values.push(f32::from_be_bytes(value.array()?));
+            }
+            arrays.insert(property.key, values);
+        }
+        Ok(())
+    })?;
+    Ok(arrays)
 }
 
 /// Reads an ambient layer. `None` when the record is not a layer: no known

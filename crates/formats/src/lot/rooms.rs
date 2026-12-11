@@ -110,6 +110,25 @@ impl RoomGrid<'_> {
         self.room_in_sector([cell_x as i32, cell_z as i32], layer, sector)
     }
 
+    /// Area in tiles that `room` covers on a zero-based layer: each of the
+    /// four triangular sectors of a tile counts a quarter.
+    pub fn area(&self, room: i16, layer: u32) -> f32 {
+        let [width, depth, layers] = self.dimensions;
+        if layer >= layers {
+            return 0.;
+        }
+        let tile = 8 * width as usize * depth as usize;
+        let start = layer as usize * tile;
+        let Some(cells) = self.cells.get(start..start + tile) else {
+            return 0.;
+        };
+        let sectors = cells
+            .chunks_exact(2)
+            .filter(|pair| i16::from_le_bytes([pair[0], pair[1]]) == room)
+            .count();
+        sectors as f32 / 4.
+    }
+
     /// Reads one directed sector of an integer tile on a zero-based layer.
     pub fn room_in_sector(&self, [x, z]: [i32; 2], layer: u32, sector: usize) -> Option<i16> {
         let [width, depth, layers] = self.dimensions;
@@ -162,6 +181,25 @@ mod tests {
             bytes.extend(room.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn area_counts_quarter_tiles_of_one_room_on_one_level() {
+        let mut bytes = Vec::new();
+        for field in [1_u32, 2, 2, 2] {
+            bytes.extend(field.to_le_bytes());
+        }
+        // Level 0: three full tiles of room 5 and half a tile of it.
+        let level0 = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0];
+        let level1 = [5; 16];
+        for room in level0.into_iter().chain(level1) {
+            bytes.extend(i16::to_le_bytes(room));
+        }
+        let grid = parse(&bytes).unwrap();
+        assert_eq!(grid.area(5, 0), 3.5);
+        assert_eq!(grid.area(5, 1), 4.);
+        assert_eq!(grid.area(7, 0), 0.);
+        assert_eq!(grid.area(5, 2), 0.);
     }
 
     #[test]

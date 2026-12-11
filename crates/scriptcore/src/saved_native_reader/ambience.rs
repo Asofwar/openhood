@@ -1,24 +1,50 @@
 //! World ambient layers of the mounted save: built when the world mounts,
-//! updated with the sound clock from the world clock, the weather and the
-//! script camera.
+//! updated with the sound clock from the world clock, the weather, the lunar
+//! cycle, the listener probes and the tree emitters of the placed objects.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use oh_audio::{
-    ambience::{Ambience, AmbienceHost},
+    ambience::{Ambience, AmbienceHost, Emitter},
     ObjectSounds,
 };
+use oh_dbpf::{Package, Tgi};
+use oh_formats::types;
 
-use super::{Reader, READERS};
+use super::{manager_for_position, Reader, READERS};
+use crate::ambient_probes::{
+    self, ListenerCurves, Listeners, ProbeWorld, Probes, View, OCEAN_CELL,
+};
 use crate::object_audio::{audio_position, mixer_quality, resolve_instance, Source};
+use crate::saved_world_routing::SavedWorldRouting;
 
 /// Product bits of the packs whose list variants the mixer tries.
 const PETS: u32 = 0x200;
 const SEASONS: u32 = 0x8000;
+/// Room definition the `outside` probe reads.
+const OUTSIDE_ROOMS: i32 = 0;
+/// Room definition the `roomsize` probe reads.
+const SIZE_ROOMS: i32 = 1;
+
+/// The ambience of the mounted world and the state its inputs keep.
+pub(crate) struct World {
+    ambience: Ambience,
+    probes: Probes,
+    curves: ListenerCurves,
+    /// The saved world, for room and level lookups on lots.
+    package: Option<Arc<Package>>,
+    /// Hour of sunrise from the sky settings; the lunar day changes two
+    /// hours later.
+    sunrise: f32,
+    /// Emitter type by catalog key; zero for objects that register none.
+    kinds: HashMap<Tgi, u32>,
+    emitters: Vec<Emitter>,
+}
 
 /// Build the layers of the active world. `world` is the stem of the world
-/// file. Missing content leaves the world without layers.
-pub(crate) fn start(world: Option<&str>) {
+/// file and `moon_day` the cycle day its saved state holds. Missing content
+/// leaves the world without layers.
+pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>) {
     let flags = crate::resources::installed_product_flags();
     let suffixes: Vec<&str> = [(PETS, "_pets"), (SEASONS, "_seasons")]
         .into_iter()
@@ -26,37 +52,201 @@ pub(crate) fn start(world: Option<&str>) {
         .map(|(_, suffix)| suffix)
         .collect();
     let name = world.map(oh_formats::audio_layers::layer_world_name);
-    let layers = crate::resources::player_vfs()
-        .and_then(|vfs| crate::object_audio::ambient_layers(vfs, name.as_deref(), &suffixes))
+    let vfs = crate::resources::player_vfs().ok();
+    let layers = vfs
+        .and_then(|vfs| crate::object_audio::ambient_layers(vfs, name.as_deref(), &suffixes).ok())
         .unwrap_or_default();
+    let curves = vfs
+        .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
+        .unwrap_or_default();
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let sunrise = crate::save_resource_scope::sky_times()
+        .map_or(crate::sky_time::SkyTimes::UNLOADED.sunrise, |times| {
+            times.sunrise
+        });
+    crate::lunar_cycle::with(|moon| moon.load_day(moon_day.unwrap_or(0)));
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             reader.ambient_sources.clear();
-            reader.ambience = Some(Ambience::new(layers, 1));
+            reader.ambience = Some(World {
+                ambience: Ambience::new(layers, 1),
+                probes: Probes::default(),
+                curves,
+                package,
+                sunrise,
+                kinds: HashMap::new(),
+                emitters: Vec::new(),
+            });
         }
     }
 }
 
 /// One layer update of `seconds` after the sound clock advanced.
 pub(super) fn update(reader: &mut Reader, seconds: f32) {
-    let Some(ambience) = reader.ambience.as_mut() else {
+    let Some(world) = reader.ambience.as_mut() else {
         return;
     };
     let sounds = &mut reader.sounds;
-    ambience.release_finished(|handle| sounds.is_active(handle));
+    world
+        .ambience
+        .release_finished(|handle| sounds.is_active(handle));
+
     // Without a world weather system the snapshot is dry and seasonless.
     let tick = i64::try_from(crate::tasks::oh_task_now()).unwrap_or(0);
     let seconds_of_day = crate::ambient_world::seconds_of_day(tick);
     for (name, value) in crate::ambient_world::inputs(Default::default(), seconds_of_day) {
-        ambience.set_input(name, value);
+        world.ambience.set_input(name, value);
     }
-    let listener = reader.applied_camera.map_or([0.; 3], |camera| camera.eye);
+    let installed = crate::lunar_cycle::installed();
+    let sunrise = world.sunrise;
+    let phase = crate::lunar_cycle::with(|moon| {
+        moon.advance(seconds_of_day / 3600., sunrise);
+        moon.phase(installed)
+    });
+    world
+        .ambience
+        .set_input("isfullmoon", crate::ambient_world::full_moon(phase));
+
+    let Some(camera) = reader.applied_camera else {
+        return;
+    };
+    // Only the main game camera is driven by the scripts here.
+    let view = View {
+        eye: camera.eye,
+        target: camera.target,
+        zoom_range: Some(ambient_probes::ZOOM_RANGE),
+    };
+    let probe = Probe {
+        global: reader.global_object_group,
+        lots: &reader.lot_ids,
+        routing: reader.routing.as_ref(),
+        package: world.package.as_deref(),
+    };
+    let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
+    for (name, value) in world.probes.update(&probe, view, listeners) {
+        world.ambience.set_input(name, value);
+    }
+
+    gather_emitters(&reader.world, &mut world.kinds, &mut world.emitters);
     let mut host = Voices {
         sounds,
         sources: &mut reader.ambient_sources,
     };
-    // World emitters (tree points) are not registered yet.
-    ambience.update(seconds, listener, &[], &mut host);
+    world
+        .ambience
+        .update(seconds, listeners.emitters, &world.emitters, &mut host);
+}
+
+/// The placed objects whose catalog record names an emitter type, at their
+/// world positions.
+fn gather_emitters(
+    objects: &oh_world::native_objects::NativeObjects,
+    kinds: &mut HashMap<Tgi, u32>,
+    emitters: &mut Vec<Emitter>,
+) {
+    emitters.clear();
+    let vfs = crate::resources::player_vfs().ok();
+    for object in objects.iter() {
+        let Some(catalog) = object.catalog.filter(|key| key.type_id == types::OBJD) else {
+            continue;
+        };
+        if !object.audio {
+            continue;
+        }
+        let kind = *kinds.entry(catalog).or_insert_with(|| {
+            vfs.and_then(|vfs| vfs.get(&catalog))
+                .and_then(|resource| vfs?.read(&resource).ok())
+                .and_then(|bytes| oh_formats::objd::ambience(&bytes).ok())
+                .unwrap_or(0)
+        });
+        if kind == 0 {
+            continue;
+        }
+        let Some(position) = object.world_position() else {
+            continue;
+        };
+        emitters.push(Emitter {
+            kind,
+            position,
+            hidden: false,
+        });
+    }
+}
+
+/// World queries of the probes over the mounted save.
+struct Probe<'a> {
+    global: u64,
+    lots: &'a std::collections::BTreeSet<u64>,
+    routing: Option<&'a SavedWorldRouting>,
+    package: Option<&'a Package>,
+}
+
+impl Probe<'_> {
+    fn lot(&self, point: [f32; 3]) -> Option<u64> {
+        manager_for_position(self.global, self.lots, self.routing, 0, point)
+            .filter(|&lot| lot != self.global)
+    }
+
+    /// The point is in a room (any but room 0) of the given definition on a lot.
+    fn room(&self, point: [f32; 3], definition: i32) -> Option<(i32, i16)> {
+        let lot = self.lot(point)?;
+        let (_, level, room) =
+            crate::save_handles::lot_location_on_lot(self.package?, lot, point, definition).ok()?;
+        Some((level, room))
+    }
+
+    fn in_room(&self, point: [f32; 3]) -> bool {
+        self.room(point, OUTSIDE_ROOMS)
+            .is_some_and(|(_, room)| room != 0)
+    }
+}
+
+impl ProbeWorld for Probe<'_> {
+    fn basement_shown(&self) -> bool {
+        // Level visibility is not modelled; the view shows the ground floor.
+        false
+    }
+
+    fn inside(&self, point: [f32; 3]) -> bool {
+        if let Some((level, room)) = self.room(point, OUTSIDE_ROOMS) {
+            return room != 0 || level < 0;
+        }
+        self.ground(point[0], point[2])
+            .is_some_and(|ground| point[1] < ground)
+    }
+
+    fn on_lot(&self, point: [f32; 3]) -> bool {
+        self.lot(point).is_some()
+    }
+
+    fn room_size(&self, point: [f32; 3]) -> f32 {
+        let (Some(lot), Some(package)) = (self.lot(point), self.package) else {
+            return 0.;
+        };
+        crate::save_handles::room_area_on_lot(package, lot, point, SIZE_ROOMS).unwrap_or(0.)
+    }
+
+    fn ocean_cell(&self, x: f32, z: f32) -> bool {
+        let Some(sea) = self.sea_level() else {
+            return false;
+        };
+        let [x0, z0] = [x, z].map(|value| (value / OCEAN_CELL).floor() * OCEAN_CELL);
+        let side = OCEAN_CELL as i32;
+        (0..side).all(|i| {
+            (0..side).all(|j| {
+                self.ground(x0 + i as f32 + 0.5, z0 + j as f32 + 0.5)
+                    .is_some_and(|ground| ground <= sea)
+            })
+        })
+    }
+
+    fn ground(&self, x: f32, z: f32) -> Option<f32> {
+        self.routing?.heightmap.sample_height(x, z)
+    }
+
+    fn sea_level(&self) -> Option<f32> {
+        self.routing?.sea_level
+    }
 }
 
 struct Voices<'a> {
@@ -71,7 +261,8 @@ impl AmbienceHost for Voices<'_> {
             .entry(event)
             .or_insert_with(|| {
                 crate::resources::player_vfs()
-                    .and_then(|vfs| resolve_instance(vfs, event, mixer_quality()))
+                    .ok()
+                    .and_then(|vfs| resolve_instance(vfs, event, mixer_quality()).ok())
                     .unwrap_or(Source::Unsupported)
             })
             .clone();

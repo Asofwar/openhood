@@ -565,6 +565,30 @@ pub(super) fn lot_location_on_lot(
     Ok((local.map(|value| value.floor() as i32), level, room))
 }
 
+/// Area in tiles of the room of the selected definition under a world
+/// position on an ordinary saved lot; zero outside any room.
+pub(super) fn room_area_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    definition: i32,
+) -> Result<f32> {
+    use lot::rooms;
+
+    let (local, dimensions, lowest, level) = saved_lot_point(package, lot_id, position, true)?;
+    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let grid = rooms::parse(&bytes)?;
+    ensure!(
+        grid.dimensions() == dimensions,
+        "room grid does not match LDES"
+    );
+    let layer = u32::try_from(level - lowest)?;
+    Ok(match grid.room(local, layer) {
+        Some(room) if room != 0 => grid.area(room, layer),
+        _ => 0.,
+    })
+}
+
 /// Name, description and address keys from a saved lot's descriptor.
 pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[String; 3]> {
     let bytes = read_lot_resource(
@@ -1321,7 +1345,21 @@ fn stage_native_world(
         locations,
         routing,
     )?;
-    crate::saved_native_reader::ambience::start(slot.active_world_name());
+    let moon_day = slot
+        .active_world()
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi
+                == Tgi {
+                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
+                    group: 1,
+                    instance: 1,
+                }
+        })
+        .and_then(|entry| slot.active_world().read(entry).ok())
+        .and_then(|bytes| crate::lunar_cycle::saved_day(&bytes));
+    crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day);
     if let Ok(signatures) = signatures {
         let bindings = saved
             .objects

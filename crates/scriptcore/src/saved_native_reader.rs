@@ -116,7 +116,7 @@ struct Reader {
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
     #[cfg(native_stubs)]
-    ambience: Option<oh_audio::ambience::Ambience>,
+    ambience: Option<ambience::World>,
     #[cfg(native_stubs)]
     ambient_sources: HashMap<u64, crate::object_audio::Source>,
     #[cfg(native_stubs)]

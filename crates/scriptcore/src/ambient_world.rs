@@ -96,6 +96,17 @@ pub(crate) fn inputs(weather: Weather, seconds_of_day: f32) -> [(&'static str, f
     ]
 }
 
+/// `isfullmoon`: one while the moon phase is full (phase 0). Without the
+/// pack that adds the lunar cycle the phase query answers 0, so the input
+/// stays at one.
+pub(crate) fn full_moon(phase: i32) -> f32 {
+    if phase == 0 {
+        1.
+    } else {
+        0.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +128,12 @@ mod tests {
         assert_eq!(seconds_of_day_from(10, 20, 54_000 - 30), 0.);
         let hours = inputs(Weather::default(), seconds_of_day_from(2_250 * 18, 0, 0));
         assert_eq!(hours[6], ("timeofday", 18.));
+    }
+
+    #[test]
+    fn only_a_full_moon_sets_isfullmoon() {
+        assert_eq!(full_moon(0), 1.);
+        assert_eq!(full_moon(4), 0.);
     }
 
     #[test]
