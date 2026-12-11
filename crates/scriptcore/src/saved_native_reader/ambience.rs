@@ -285,6 +285,7 @@ impl AmbienceHost for Voices<'_> {
             return None;
         };
         let name = format!("{event:016X}");
+        let gain = voice.roll();
         let handle = match position {
             Some(position) => {
                 let spatial = voice.spatial.clone()?;
@@ -295,14 +296,16 @@ impl AmbienceHost for Voices<'_> {
                     return None;
                 }
                 self.sounds.limit_voices(None, handle, voice.polyphony);
-                self.sounds.play_spatial(
-                    None,
-                    handle,
-                    voice.next_clip(),
-                    voice.gain,
-                    spatial,
-                    None,
-                );
+                let clip = voice.next_clip();
+                match gain {
+                    Some(gain) => {
+                        self.sounds
+                            .play_spatial(None, handle, clip, gain, spatial, None);
+                    }
+                    None => {
+                        self.sounds.submit_positioned_unavailable(handle);
+                    }
+                }
                 handle
             }
             None => {
@@ -311,8 +314,15 @@ impl AmbienceHost for Voices<'_> {
                     return None;
                 }
                 self.sounds.limit_voices(None, handle, voice.polyphony);
-                self.sounds
-                    .play_global(handle, voice.next_clip(), voice.gain);
+                let clip = voice.next_clip();
+                match gain {
+                    Some(gain) => {
+                        self.sounds.play_global(handle, clip, gain);
+                    }
+                    None => {
+                        self.sounds.submit_positioned_unavailable(handle);
+                    }
+                }
                 handle
             }
         };

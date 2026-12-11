@@ -2108,6 +2108,30 @@ fn advance_sound_clock(reader: &mut Reader) {
         .unwrap_or(u64::MAX);
     reader.sounds.advance_frames(frame - reader.sound_frame);
     reader.sound_frame = frame;
+    continue_playlists(reader);
+}
+
+/// Playlist events whose sample ended continue on the same ID with the
+/// next sample of their deck; one that cannot ends as its sample did.
+#[cfg(native_stubs)]
+fn continue_playlists(reader: &mut Reader) {
+    for (handle, event) in reader.sounds.take_restarts() {
+        let next = match reader.sound_sources.get(&event) {
+            Some(crate::object_audio::Source::Resident(voice)) => {
+                let clip = voice.next_clip();
+                voice.roll().map(|gain| (clip, gain))
+            }
+            _ => None,
+        };
+        match next {
+            Some((clip, gain)) => {
+                reader.sounds.restart(handle, clip, gain);
+            }
+            None => {
+                reader.sounds.end_restart(handle);
+            }
+        }
+    }
 }
 
 #[cfg(native_stubs)]
@@ -2199,7 +2223,17 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
             reader
                 .sounds
                 .limit_voices(Some(owner), handle, voice.polyphony);
+            if voice.playlist {
+                reader.sounds.set_playlist(Some(owner), handle);
+            }
             let clip = voice.next_clip();
+            // A play its probability refuses completes without a voice.
+            let Some(gain) = voice.roll() else {
+                if !reader.sounds.submit_unavailable(owner, handle) {
+                    unsupported(reader);
+                }
+                return handle;
+            };
             let started = match voice.spatial.clone() {
                 Some(spatial) => {
                     let position = reader
@@ -2211,12 +2245,12 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
                             Some(owner),
                             handle,
                             clip,
-                            voice.gain,
+                            gain,
                             spatial,
                             position,
                         )
                 }
-                None => reader.sounds.play_resident(owner, handle, clip, voice.gain),
+                None => reader.sounds.play_resident(owner, handle, clip, gain),
             };
             if !started {
                 unsupported(reader);
@@ -2271,11 +2305,18 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
         }
         crate::object_audio::Source::Resident(voice) => {
             reader.sounds.limit_voices(None, handle, voice.polyphony);
+            if voice.playlist {
+                reader.sounds.set_playlist(None, handle);
+            }
             let clip = voice.next_clip();
+            let Some(gain) = voice.roll() else {
+                reader.sounds.submit_positioned_unavailable(handle);
+                return handle;
+            };
             let started = match voice.spatial.clone() {
                 Some(spatial) => reader
                     .sounds
-                    .play_spatial(None, handle, clip, voice.gain, spatial, None),
+                    .play_spatial(None, handle, clip, gain, spatial, None),
                 // TS3W posts a world point for any event; a voice without
                 // a distance response is not a validated case.
                 None => false,

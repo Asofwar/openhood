@@ -727,3 +727,73 @@ fn removing_the_owner_of_a_group_voice_keeps_the_group_sounding() {
     sounds.render(&mut frames);
     assert_dry(&frames, &[0.25]);
 }
+
+#[test]
+fn a_voice_out_of_range_waits_five_seconds_for_the_listener() {
+    let spatial = Spatial::new(2., 40., 1., false);
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let late = sounds.reserve_positioned("bird", [50., 0., 0.]);
+    assert!(sounds.play_spatial(None, late, constant_loop(), 1., spatial.clone(), None));
+    let near = sounds.reserve_positioned("bird", [50., 0., 0.]);
+    assert!(sounds.play_spatial(None, near, constant_loop(), 1., spatial, None));
+    sounds.advance_frames(4 * 48_000);
+    assert!(sounds.is_active(late) && sounds.is_active(near));
+    // The listener comes close: the waiting voices start.
+    sounds.set_listener([45., 0., 0.], [1., 0., 0.], [0., 0., 1.]);
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert!(frames.iter().all(|f| f[0] + f[1] > 0.));
+    // Without the listener coming close the wait ends after five seconds.
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let lost = sounds.reserve_positioned("bird", [500., 0., 0.]);
+    assert!(sounds.play_spatial(
+        None,
+        lost,
+        constant_loop(),
+        1.,
+        Spatial::new(2., 40., 1., false),
+        None
+    ));
+    sounds.advance_frames(5 * 48_000);
+    sounds.process_completions();
+    assert!(!sounds.is_active(lost));
+}
+
+#[test]
+fn a_playlist_continues_on_the_same_id_until_stopped() {
+    let shot = ResidentPcm::new(Arc::from([0.25; 4]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "stereo_jazz");
+    assert!(sounds.set_playlist(Some(1), id));
+    assert!(sounds.play_resident(1, id, shot.clone(), 1.));
+    sounds.advance_frames(10);
+    assert!(sounds.is_active(id));
+    assert_eq!(sounds.take_restarts(), [(id, "stereo_jazz".to_owned())]);
+    assert!(sounds.take_restarts().is_empty());
+    assert!(sounds.restart(id, shot.clone(), 1.));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25]);
+    sounds.advance_frames(10);
+    assert_eq!(sounds.take_restarts().len(), 1);
+    assert!(sounds.end_restart(id));
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+}
+
+#[test]
+fn an_inaudible_voice_is_held_when_it_may_sound_out_of_range_and_cut_otherwise() {
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let silent = |out_of_range| Spatial::new(2., 40., 1., out_of_range);
+    let cut = sounds.reserve_positioned("quiet", [1., 0., 0.]);
+    assert!(sounds.play_spatial(None, cut, constant_loop(), 0., silent(false), None));
+    let held = sounds.reserve_positioned("quiet", [1., 0., 0.]);
+    assert!(sounds.play_spatial(None, held, constant_loop(), 0., silent(true), None));
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    sounds.process_completions();
+    assert!(!sounds.is_active(cut));
+    assert!(sounds.is_active(held));
+}

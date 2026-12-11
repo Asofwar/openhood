@@ -25,6 +25,8 @@ const POLYPHONY: u32 = 0xBAF7_F4F9;
 const POLYPHONY_MODE: u32 = 0x07F2_8ACC;
 const IS_VIRTUAL: u32 = 0xBA13_4192;
 const SOUND_TYPE: u32 = 0x5199_7DB2;
+const PROBABILITY: u32 = 0x8FC9_308E;
+const RANDOM_GAIN: u32 = 0x02FB_13C1;
 /// Name hashes of the mixer's voice types, by type index: `default`,
 /// `ambience`, `footstep`, `music`, `sting`, an unnamed type and `vox`.
 pub const SOUND_TYPES: [u32; 7] = [
@@ -100,6 +102,11 @@ pub struct Tuning {
     pub is_virtual: Option<bool>,
     /// Name hash of the voice type (`soundtype`), one of [`SOUND_TYPES`].
     pub sound_type: Option<u32>,
+    /// Chance that a play produces a voice (`probability`).
+    pub probability: Option<f32>,
+    /// Range `[min, max]` of a random gain factor rolled per play
+    /// (`randomgain`), as authored.
+    pub random_gain: Option<Vec<f32>>,
 }
 
 impl Tuning {
@@ -124,6 +131,8 @@ impl Tuning {
         self.polyphony_mode = self.polyphony_mode.or(parent.polyphony_mode);
         self.is_virtual = self.is_virtual.or(parent.is_virtual);
         self.sound_type = self.sound_type.or(parent.sound_type);
+        self.probability = self.probability.or(parent.probability);
+        self.random_gain = self.random_gain.take().or(parent.random_gain);
     }
 }
 
@@ -269,6 +278,28 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     }
                     if tuning.samples.replace(samples).is_some() {
                         return Err(Error::Property(key));
+                    }
+                    return Ok(());
+                }
+                // Other layouts of these are not read by the voice.
+                PROBABILITY => {
+                    if (kind, flags) == (FLOAT, 0) {
+                        let number = f32::from_be_bytes(value.array()?);
+                        if number.is_finite() && tuning.probability.replace(number).is_some() {
+                            return Err(Error::Property(key));
+                        }
+                    }
+                    return Ok(());
+                }
+                RANDOM_GAIN => {
+                    if kind == FLOAT && flags & 0x30 != 0 {
+                        let mut values = Vec::with_capacity(length);
+                        for _ in 0..length {
+                            values.push(f32::from_be_bytes(value.array()?));
+                        }
+                        if tuning.random_gain.replace(values).is_some() {
+                            return Err(Error::Property(key));
+                        }
                     }
                     return Ok(());
                 }

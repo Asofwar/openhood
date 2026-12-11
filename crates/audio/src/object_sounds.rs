@@ -9,6 +9,11 @@ use crate::{
 
 const MIXER_HANDLES: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
+/// Output frames a positional voice that is out of range waits for the
+/// listener before it fails: five seconds.
+const WAIT_FRAMES: u64 = 5 * 48_000;
+/// Level under which a positional voice counts as inaudible.
+const INAUDIBLE: f32 = 1e-6;
 
 /// How many voices of one event may sound at once and what a further
 /// start does (`polyphony`, `polyphonymode` and `isvirtual` in the
@@ -65,6 +70,10 @@ struct Sound {
     /// Handle of the voice that sounds for this instance of a virtual
     /// event; set only while the sound is [`State::Joined`].
     parent: Option<u32>,
+    /// The event plays its samples one after another until stopped.
+    playlist: bool,
+    /// The voice is held while inaudible.
+    paused: bool,
 }
 
 enum State {
@@ -75,6 +84,14 @@ enum State {
     /// A started instance of a virtual event whose first instance sounds
     /// for it: it has no voice of its own.
     Joined,
+    /// A positional voice out of the listener's range, waiting to start.
+    Waiting {
+        clip: ResidentPcm,
+        gain: f32,
+        waited: u64,
+    },
+    /// A playlist voice whose sample ended, waiting for its next sample.
+    Restarting,
 }
 
 impl Sound {
@@ -103,6 +120,8 @@ pub struct ObjectSounds {
     frame: Vec<f32>,
     /// Voices started so far.
     starts: u64,
+    /// Playlist voices whose sample ended, in order.
+    restarts: VecDeque<u32>,
 }
 
 fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
@@ -121,6 +140,7 @@ impl Default for ObjectSounds {
             panners: panners(OutputMode::Stereo),
             frame: vec![0.; OutputMode::Stereo.channels()],
             starts: 0,
+            restarts: VecDeque::new(),
         }
     }
 }
@@ -161,6 +181,8 @@ impl ObjectSounds {
             gain: 0.,
             started: 0,
             parent: None,
+            playlist: false,
+            paused: false,
         });
         handle
     }
@@ -190,6 +212,8 @@ impl ObjectSounds {
             gain: 0.,
             started: 0,
             parent: None,
+            playlist: false,
+            paused: false,
         });
         handle
     }
@@ -216,6 +240,8 @@ impl ObjectSounds {
             gain: 0.,
             started: 0,
             parent: None,
+            playlist: false,
+            paused: false,
         });
         handle
     }
@@ -245,7 +271,14 @@ impl ObjectSounds {
     pub fn is_active(&self, handle: u32) -> bool {
         self.sounds.iter().any(|s| {
             s.handle == handle
-                && matches!(s.state, State::Reserved | State::Playing(_) | State::Joined)
+                && matches!(
+                    s.state,
+                    State::Reserved
+                        | State::Playing(_)
+                        | State::Joined
+                        | State::Waiting { .. }
+                        | State::Restarting
+                )
         })
     }
 
@@ -286,6 +319,8 @@ impl ObjectSounds {
             gain: 0.,
             started: 0,
             parent: None,
+            playlist: false,
+            paused: false,
         });
         Some(handle)
     }
@@ -349,7 +384,14 @@ impl ObjectSounds {
             .listener
             .is_some_and(|l| spatial.culls(l.distance(position)))
         {
-            return self.submit_unavailable_for(owner, handle);
+            let sound = &mut self.sounds[index];
+            sound.spatial = Some(spatial);
+            sound.state = State::Waiting {
+                clip,
+                gain,
+                waited: 0,
+            };
+            return true;
         }
         let priority = self
             .listener
@@ -453,6 +495,122 @@ impl ObjectSounds {
         };
         sound.polyphony = Some(polyphony);
         true
+    }
+
+    /// Mark a reserved sound's event as a playlist: when a sample ends by
+    /// itself the sound keeps its ID and asks for the next sample (see
+    /// [`Self::take_restarts`]) instead of completing.
+    pub fn set_playlist(&mut self, owner: Option<u64>, handle: u32) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.playlist = true;
+        true
+    }
+
+    /// Playlist sounds whose sample ended, with their event names; each
+    /// takes [`Self::restart`] or [`Self::end_restart`].
+    pub fn take_restarts(&mut self) -> Vec<(u32, String)> {
+        let mut restarts = Vec::new();
+        while let Some(handle) = self.restarts.pop_front() {
+            if let Some(sound) = self
+                .sounds
+                .iter()
+                .find(|s| s.handle == handle && matches!(s.state, State::Restarting))
+            {
+                restarts.push((handle, sound.event.clone()));
+            }
+        }
+        restarts
+    }
+
+    /// Continue a playlist sound with its next sample, without a completion;
+    /// the instances joined to it stay with it.
+    pub fn restart(&mut self, handle: u32, clip: ResidentPcm, gain: f32) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.handle == handle && matches!(s.state, State::Restarting))
+        else {
+            return false;
+        };
+        sound.gain = gain;
+        sound.age = 0;
+        sound.state = State::Playing(Voice::resident(clip, gain));
+        true
+    }
+
+    /// End a playlist sound that cannot continue, as a sample that ended.
+    pub fn end_restart(&mut self, handle: u32) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.handle == handle && matches!(s.state, State::Restarting))
+        else {
+            return false;
+        };
+        sound.state = State::CompletionPending;
+        self.completions.push_back(handle);
+        self.end_group(handle);
+        true
+    }
+
+    /// A sample that ended by itself: a playlist sound waits for its next
+    /// sample and stays; any other sound is done.
+    fn sample_ended(sound: &mut Sound, restarts: &mut VecDeque<u32>) -> bool {
+        if sound.playlist {
+            sound.state = State::Restarting;
+            restarts.push_back(sound.handle);
+            return true;
+        }
+        false
+    }
+
+    /// Start the waiting voices the listener has come within range of, and
+    /// fail those that waited five seconds.
+    fn start_waiting(&mut self) {
+        for index in 0..self.sounds.len() {
+            let sound = &mut self.sounds[index];
+            let State::Waiting { waited, .. } = sound.state else {
+                continue;
+            };
+            let in_range = match (self.listener, &sound.spatial, sound.effect_position) {
+                (Some(listener), Some(spatial), Some(position)) => {
+                    !spatial.culls(listener.distance(position))
+                }
+                _ => true,
+            };
+            if !in_range {
+                if waited >= WAIT_FRAMES {
+                    sound.state = State::CompletionPending;
+                    self.completions.push_back(sound.handle);
+                }
+                continue;
+            }
+            let State::Waiting { clip, gain, .. } =
+                std::mem::replace(&mut sound.state, State::Reserved)
+            else {
+                continue;
+            };
+            let (owner, handle) = (sound.owner, sound.handle);
+            let (spatial, position) = (sound.spatial.clone(), sound.effect_position);
+            let priority = match (self.listener, spatial.as_ref(), position) {
+                (Some(listener), Some(spatial), Some(position)) => {
+                    spatial.priority(gain, listener.distance(position))
+                }
+                _ => gain,
+            };
+            let out_of_range = spatial.as_ref().is_some_and(|spatial| spatial.out_of_range);
+            if self.admit(index, priority, out_of_range) {
+                self.start(index, clip, gain);
+            } else {
+                self.submit_unavailable_for(owner, handle);
+            }
+        }
     }
 
     /// Voice admission for the reserved sound at `index`. A virtual voice
@@ -754,18 +912,29 @@ impl ObjectSounds {
         self.process_completions();
         let mut complete = Vec::new();
         for sound in &mut self.sounds {
-            if let State::Playing(voice) = &mut sound.state {
-                sound.age = sound.age.saturating_add(frames);
-                if let Some(offset) = voice.advance(frames) {
-                    complete.push((offset, sound.handle));
+            match &mut sound.state {
+                State::Playing(_) if sound.paused => {}
+                State::Playing(voice) => {
+                    sound.age = sound.age.saturating_add(frames);
+                    if let Some(offset) = voice.advance(frames) {
+                        complete.push((offset, sound.handle));
+                    }
                 }
+                State::Waiting { waited, .. } => *waited = waited.saturating_add(frames),
+                _ => {}
             }
         }
         complete.sort_by_key(|&(offset, _)| offset);
         for (_, handle) in complete {
+            if let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) {
+                if Self::sample_ended(sound, &mut self.restarts) {
+                    continue;
+                }
+            }
             self.end_group(handle);
             self.complete(handle);
         }
+        self.start_waiting();
     }
 
     /// Select the mixer layout (`Config.AudioOutputMode`). Voices keep
@@ -819,7 +988,9 @@ impl ObjectSounds {
     /// channel is an input of the panner (or of the conversion).
     fn update_gains(&mut self) {
         self.process_completions();
+        self.start_waiting();
         let groups = self.group_sources();
+        let mut cut = Vec::new();
         let listener = self.listener;
         let (mode, panners) = (self.mode, &self.panners);
         let outputs = mode.channels();
@@ -856,6 +1027,14 @@ impl ObjectSounds {
                         filters.update(spatial, distance);
                     }
                     let level = level.unwrap_or_else(|| spatial.attenuation(distance));
+                    // An inaudible voice is held when it may sound out of
+                    // range and cut otherwise.
+                    let audible = level * sound.gain >= INAUDIBLE;
+                    sound.paused = !audible && spatial.out_of_range;
+                    if !audible && !spatial.out_of_range && matches!(sound.state, State::Playing(_))
+                    {
+                        cut.push(sound.handle);
+                    }
                     let gains = panner.gains(&listener.pan(spatial, source, inputs));
                     gains.map(|row| row.map(|g| g * level))
                 }
@@ -867,6 +1046,13 @@ impl ObjectSounds {
                 .iter()
                 .all(|row| row[outputs..].iter().all(|g| *g == 0.)));
             sound.gains.set(target);
+        }
+        for handle in cut {
+            if let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) {
+                sound.state = State::CompletionPending;
+                self.completions.push_back(handle);
+            }
+            self.end_group(handle);
         }
     }
 
@@ -888,7 +1074,14 @@ impl ObjectSounds {
 
     fn mix_frame(&mut self, frame: &mut [f32]) {
         let mut ended = Vec::new();
+        let restarts = &mut self.restarts;
         self.sounds.retain_mut(|s| {
+            if let State::Waiting { waited, .. } = &mut s.state {
+                *waited += 1;
+            }
+            if s.paused {
+                return true;
+            }
             let State::Playing(voice) = &mut s.state else {
                 return true;
             };
@@ -902,6 +1095,9 @@ impl ObjectSounds {
             s.gains.advance();
             s.age += 1;
             if voice.advance(1).is_none() {
+                return true;
+            }
+            if Self::sample_ended(s, restarts) {
                 return true;
             }
             ended.push(s.handle);
