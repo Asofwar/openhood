@@ -27,6 +27,8 @@ pub mod geom;
 /// MPEG-1 Layer III granule decoding for EA Layer 3.
 mod layer3;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
+/// Authored object lights from LITE scenegraph chunks.
+pub mod lights;
 pub mod lot;
 /// Lot placement and boundary portal decoding.
 pub mod lot_routing;
