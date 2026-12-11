@@ -20,10 +20,12 @@ use oh_formats::{
 };
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::graph::{Host, View};
+use oh_audio::ObjectSounds;
+
+use super::graph::{resolve, Host, View};
 use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
-    transform_point, velocity_frame, Frame, Walk, FLOOR_SURFACE,
+    transform_point, velocity_frame, Child, Frame, Walk, FLOOR_SURFACE,
 };
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
@@ -139,19 +141,18 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
         for surface in &env.surfaces {
             let floor = surface.id == FLOOR_SURFACE
                 && surface.flags & !SURFACE_COLLIDES == 0
-                && surface.points.is_empty();
+                && surface.points.is_empty()
+                && surface.death_effect.is_empty();
             // A plane hit kills the particle at probability 1 and never at
             // probability 0; other values draw from the game's global
             // generator (`0x92B7F8`).
             let plane = surface.id == PLANE_SURFACE
                 && surface.flags == SURFACE_COLLIDES
                 && surface.points.len() == 3
-                && surface.collision_radius == 0.
+                && surface.collision_radius >= 0.
                 && (surface.death_probability == 0. || surface.death_probability == 1.);
             ensure!(
-                (floor || plane)
-                    && surface.hit_effect.is_empty()
-                    && surface.death_effect.is_empty(),
+                (floor || plane) && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
             );
@@ -210,6 +211,13 @@ pub(super) struct Emitter {
     /// Set once the surfaces are placed (`0x8FF5B4`, flag `+0x1F8`).
     surfaces_resolved: bool,
     planes: Vec<Plane>,
+    /// The death visual of each authored surface, resolved up front.
+    surface_deaths: Vec<Option<Arc<LoadedParticleEffect>>>,
+    /// Particles a plane killed this update: where, and which plane.
+    struck: Vec<([f32; 3], usize)>,
+    /// Death visuals started at struck particles, which TS3W leaves to run
+    /// on their own (`0x92B510`).
+    lingering: Vec<Child>,
     // Per-update state.
     emit: f32,
     birth_size: f32,
@@ -230,12 +238,19 @@ impl Emitter {
         effect: Arc<ParticleEffect>,
         index: usize,
         placement: &ComponentPlacement,
+        host: &mut dyn Host,
     ) -> Result<Self> {
         let e = effect
             .emitters
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("invalid particle emitter reference"))?;
         validate(e, placement)?;
+        let surface_deaths = e
+            .environment
+            .surfaces
+            .iter()
+            .map(|surface| resolve(host, &surface.death_effect))
+            .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
                 placement.emit_scale[0],
@@ -257,6 +272,9 @@ impl Emitter {
             frame: None,
             surfaces_resolved: false,
             planes: Vec::new(),
+            surface_deaths,
+            struck: Vec::new(),
+            lingering: Vec::new(),
             emit: 1.,
             birth_size: 1.,
             draw_size: 1.,
@@ -319,8 +337,16 @@ impl Emitter {
         }
     }
 
+    /// A hard stop also ends the death visuals this emitter started.
+    pub(super) fn stop_lingering(&mut self, mixer: &mut ObjectSounds) {
+        for mut child in self.lingering.drain(..) {
+            child.graph.stop(true, mixer);
+        }
+    }
+
+    /// Whether particles or death visuals it started are still live.
     pub(super) fn is_active(&self) -> bool {
-        self.active
+        self.active || !self.lingering.is_empty()
     }
 
     #[cfg(test)]
@@ -343,16 +369,44 @@ impl Emitter {
     /// `0x8FEFB0`.
     pub(super) fn advance(
         &mut self,
+        dt: f32,
+        frame: &Frame,
+        view: View,
+        rng: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        self.frame = Some(*frame);
+        if self.active {
+            self.update(dt, frame, view, rng, host)?;
+        }
+        for (position, surface) in std::mem::take(&mut self.struck) {
+            if let Some(source) = &self.surface_deaths[surface] {
+                self.lingering.push(Child::at_death(
+                    source.clone(),
+                    frame.pose,
+                    position,
+                    rng,
+                    mixer,
+                    host,
+                )?);
+            }
+        }
+        for child in &mut self.lingering {
+            child.advance(dt, view, rng, mixer, host)?;
+        }
+        self.lingering.retain(|child| child.graph.is_live());
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
         mut dt: f32,
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
         host: &mut dyn Host,
     ) -> Result<()> {
-        self.frame = Some(*frame);
-        if !self.active {
-            return Ok(());
-        }
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
         if e.flags & CLAMP_TO_CYCLE != 0 && !self.stopping {
@@ -388,9 +442,9 @@ impl Emitter {
             self.walk.apply(&mut self.force);
         }
         if e.flags & SURFACES != 0 && !self.surfaces_resolved {
-            for surface in &e.environment.surfaces {
+            for (index, surface) in e.environment.surfaces.iter().enumerate() {
                 if surface.id == PLANE_SURFACE {
-                    self.planes.push(Plane::new(surface, &frame.local));
+                    self.planes.push(Plane::new(surface, index, frame));
                     continue;
                 }
                 let world = child_pose(frame.pose, &frame.local).map(|row| row[3]);
@@ -476,11 +530,13 @@ impl Emitter {
             attractor,
             weight,
             planes,
+            size: self.draw_size,
+            struck: &mut self.struck,
         };
         match e.physics_type {
             2 => path_step(e, particle, dt, &frame.local),
-            1 => detailed(e, particle, dt, &motion, frame),
-            _ if e.drag * dt > 0.05 => detailed(e, particle, dt, &motion, frame),
+            1 => detailed(e, particle, dt, motion, frame),
+            _ if e.drag * dt > 0.05 => detailed(e, particle, dt, motion, frame),
             _ => {
                 // `0x8F3520`: one trapezoidal step.
                 particle.age += dt;
@@ -798,6 +854,9 @@ impl Emitter {
         tint: [f32; 4],
         visit: &mut dyn FnMut(&'a Arc<LoadedParticleEffect>, ParticleDrawable<'a>),
     ) {
+        for child in &self.lingering {
+            child.graph.visit(tint, visit);
+        }
         let Some(frame) = self.frame else {
             return;
         };
@@ -873,15 +932,22 @@ struct Motion<'a> {
     attractor: [f32; 3],
     weight: f32,
     planes: &'a [Plane],
+    /// The emitter's draw size multiplier, which scales collision radii.
+    size: f32,
+    struck: &'a mut Vec<([f32; 3], usize)>,
 }
 
 /// A placed quad surface (`0x929630`): its corners and unit normal in the
 /// particle space, and the axis dropped to test a hit inside it.
 struct Plane {
+    /// The authored surface, which names the death visual.
+    surface: usize,
     normal: [f32; 3],
     offset: f32,
     corners: [[f32; 3]; 4],
     axis: usize,
+    /// The authored radius times the owner's world scale (`+0x110`).
+    radius: f32,
     bounce: f32,
     slide: f32,
     kills: bool,
@@ -891,7 +957,8 @@ impl Plane {
     /// The quad spans a corner and two edges; the normal is the edges' cross
     /// product. Both go through the component placement, as particles are
     /// born.
-    fn new(surface: &oh_formats::swarm::Surface, local: &ParticlePose) -> Self {
+    fn new(surface: &oh_formats::swarm::Surface, index: usize, frame: &Frame) -> Self {
+        let local = &frame.local;
         let [p, u, v] = [surface.points[0], surface.points[1], surface.points[2]];
         let corner = |a: f32, b: f32| -> [f32; 3] {
             transform_point(local, std::array::from_fn(|i| p[i] + u[i] * a + v[i] * b))
@@ -924,33 +991,40 @@ impl Plane {
             2
         };
         Self {
+            surface: index,
             normal,
             offset,
             corners,
             axis,
+            radius: surface.collision_radius * split(&frame.pose).1,
             bounce: surface.bounce,
             slide: surface.slide,
             kills: surface.death_probability == 1.,
         }
     }
 
-    /// `0x928CB0` with a zero radius: where the step from `from` to `to`
-    /// crosses the quad against its normal.
-    fn hit(&self, from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
+    /// `0x928CB0`: where a sphere of `radius` moving from `from` to `to`
+    /// touches the quad against its normal. A sphere that already overlaps
+    /// the plane from the front is pushed back to touching it.
+    fn hit(&self, from: [f32; 3], to: [f32; 3], radius: f32) -> Option<[f32; 3]> {
         let delta: [f32; 3] = std::array::from_fn(|i| to[i] - from[i]);
         let approach = dot(self.normal, delta);
         if approach >= -1e-5 {
             return None;
         }
-        let t = -(dot(self.normal, from) + self.offset) * (1. / approach);
-        if !(0. ..=1.).contains(&t) {
+        let gap = -(dot(self.normal, from) + self.offset);
+        let inverse = 1. / approach;
+        let t = (gap + radius) * inverse;
+        if t > 1. || (t < 0. && inverse * gap < 0.) {
             return None;
         }
         let point: [f32; 3] = std::array::from_fn(|i| from[i] + delta[i] * t);
-        // `0x928C30`: the corners about the point with the dominant normal
-        // axis dropped, then a crossing count along the first kept axis.
+        // `0x928C30`: the touching point on the sphere with the dominant
+        // normal axis dropped, then a crossing count along the first kept
+        // axis.
+        let touch: [f32; 3] = std::array::from_fn(|i| point[i] - self.normal[i] * radius);
         let flat = self.corners.map(|c| {
-            let mut kept = (0..3).filter(|&i| i != self.axis).map(|i| c[i] - point[i]);
+            let mut kept = (0..3).filter(|&i| i != self.axis).map(|i| c[i] - touch[i]);
             [kept.next().unwrap_or(0.), kept.next().unwrap_or(0.)]
         });
         let mut crossings = 0;
@@ -969,12 +1043,19 @@ impl Plane {
     /// `0x92B680`: a hit particle stops at the surface, then dies or bounces
     /// off it with the normal part scaled by `1 + bounce` and the tangential
     /// part by `1 - slide`.
-    fn collide(&self, from: [f32; 3], particle: &mut Particle) -> bool {
-        let Some(point) = self.hit(from, particle.position) else {
+    fn collide(
+        &self,
+        from: [f32; 3],
+        particle: &mut Particle,
+        size: f32,
+        struck: &mut Vec<([f32; 3], usize)>,
+    ) -> bool {
+        let Some(point) = self.hit(from, particle.position, self.radius * size) else {
             return true;
         };
         particle.position = point;
         if self.kills {
+            struck.push((point, self.surface));
             return false;
         }
         let along = dot(self.normal, particle.velocity);
@@ -996,7 +1077,7 @@ fn detailed(
     e: &ParticleRecord,
     particle: &mut Particle,
     dt: f32,
-    motion: &Motion,
+    motion: Motion,
     frame: &Frame,
 ) -> bool {
     let Motion {
@@ -1004,7 +1085,9 @@ fn detailed(
         attractor,
         weight,
         planes,
-    } = *motion;
+        size,
+        struck,
+    } = motion;
     particle.age += dt;
     if particle.age >= particle.lifetime {
         return false;
@@ -1048,8 +1131,16 @@ fn detailed(
         }
         // `0x8FC411`: floor surfaces never collide off lots (checked on the
         // first update), so only planes act here.
-        if e.flags & SURFACES != 0 && !planes.iter().all(|p| p.collide(from, particle)) {
-            return false;
+        if e.flags & SURFACES != 0 {
+            // `0x8F3DDA`: radii scale with the particle's drawn size.
+            let t = particle.age / particle.lifetime;
+            let size = sample(&e.size, t, 1.) * particle.size * size;
+            if !planes
+                .iter()
+                .all(|p| p.collide(from, particle, size, struck))
+            {
+                return false;
+            }
         }
         remaining -= h;
         if remaining <= 0. {
@@ -1341,7 +1432,6 @@ mod tests {
     use super::super::graph::{Graph, IDENTITY};
     use super::super::meta::tests::{effect_with, placement};
     use super::*;
-    use oh_audio::ObjectSounds;
     use oh_formats::swarm::{
         Attractor, CommandTarget, Environment, ParticleDraw, ParticleEmitter, PathPoint,
         RandomWalk, Surface, VisualCommand,
@@ -1453,7 +1543,7 @@ mod tests {
     }
 
     fn emitter(row: ParticleRecord) -> Result<Emitter> {
-        Emitter::new(effect(vec![row]), 0, &placement())
+        Emitter::new(effect(vec![row]), 0, &placement(), &mut TestHost::default())
     }
 
     const FRAME: Frame = Frame {
@@ -1468,9 +1558,10 @@ mod tests {
 
     fn run(e: &mut Emitter, steps: &[f32]) -> Result<Vec<(usize, bool)>> {
         let (mut rng, mut host) = (ParticleRandom::new(1), TestHost::default());
+        let mut mixer = ObjectSounds::default();
         let mut out = Vec::new();
         for &dt in steps {
-            e.advance(dt, &FRAME, VIEW, &mut rng, &mut host)?;
+            e.advance(dt, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
             out.push((e.particles.len(), e.is_active()));
         }
         Ok(out)
@@ -1677,25 +1768,41 @@ mod tests {
 
     #[test]
     fn a_plane_is_hit_only_inside_its_quad_and_against_its_normal() {
-        let plane = Plane::new(&lid(1.), &IDENTITY);
+        let plane = Plane::new(&lid(1.), 0, &FRAME);
         assert_eq!(plane.normal, [0., 0., -1.]);
         assert_eq!(plane.axis, 2);
         assert_eq!(
-            plane.hit([0.1, 0.2, 0.4], [0.1, 0.2, 0.6]),
+            plane.hit([0.1, 0.2, 0.4], [0.1, 0.2, 0.6], 0.),
             Some([0.1, 0.2, 0.5])
         );
         // Outside the quad, short of it, and leaving it the other way.
-        assert_eq!(plane.hit([0.6, 0., 0.4], [0.6, 0., 0.6]), None);
-        assert_eq!(plane.hit([0., 0., 0.3], [0., 0., 0.4]), None);
-        assert_eq!(plane.hit([0., 0., 0.6], [0., 0., 0.4]), None);
+        assert_eq!(plane.hit([0.6, 0., 0.4], [0.6, 0., 0.6], 0.), None);
+        assert_eq!(plane.hit([0., 0., 0.3], [0., 0., 0.4], 0.), None);
+        assert_eq!(plane.hit([0., 0., 0.6], [0., 0., 0.4], 0.), None);
+        // A sphere touches the plane a radius early, and one that already
+        // overlaps it from the front is pushed back; one behind it is not.
+        let near = plane.hit([0., 0., 0.3], [0., 0., 0.4], 0.125).map(|p| p[2]);
+        assert!((near.unwrap_or(0.) - 0.375).abs() < 1e-6, "{near:?}");
+        let inside = plane
+            .hit([0., 0., 0.45], [0., 0., 0.55], 0.125)
+            .map(|p| p[2]);
+        assert!((inside.unwrap_or(0.) - 0.375).abs() < 1e-6, "{inside:?}");
+        assert_eq!(plane.hit([0., 0., 0.55], [0., 0., 0.65], 0.125), None);
+        // The touching point, not the centre, must lie inside the quad.
+        assert!(plane.hit([0.45, 0., 0.3], [0.45, 0., 0.4], 0.125).is_some());
     }
 
     #[test]
     fn a_plane_kills_or_bounces_a_hit_particle() {
+        let mut struck = Vec::new();
         let mut particle = moving([0., 0., 0.6], [0.3, 0., 1.]);
-        assert!(!Plane::new(&lid(1.), &IDENTITY).collide([0., 0., 0.4], &mut particle));
+        let plane = Plane::new(&lid(1.), 3, &FRAME);
+        assert!(!plane.collide([0., 0., 0.4], &mut particle, 1., &mut struck));
+        assert_eq!(struck, [([0., 0., 0.5], 3)]);
         let mut particle = moving([0., 0., 0.6], [0.3, 0., 1.]);
-        assert!(Plane::new(&lid(0.), &IDENTITY).collide([0., 0., 0.4], &mut particle));
+        let plane = Plane::new(&lid(0.), 0, &FRAME);
+        assert!(plane.collide([0., 0., 0.4], &mut particle, 1., &mut struck));
+        assert_eq!(struck.len(), 1);
         assert_eq!(particle.position, [0., 0., 0.5]);
         // Slide 1 keeps the tangential part; bounce 0.5 reverses half the
         // normal part.
@@ -1723,6 +1830,53 @@ mod tests {
         // Particles live half a second before they reach the lid.
         assert_eq!(capped, Some((5, true)));
         assert!(capped_top <= 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plane_death_visual_starts_where_the_particle_died_and_lingers() -> Result<()> {
+        // The splash visual holds one emitter whose particles live 10 s.
+        let mut splash = effect_with(Vec::new(), Vec::new());
+        splash.emitters = vec![row(0)];
+        splash.commands = vec![VisualCommand {
+            placement: ComponentPlacement {
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        }];
+        let mut host = TestHost::default();
+        host.effects.insert(
+            "splash".into(),
+            Arc::new(LoadedParticleEffect {
+                effect: Arc::new(splash),
+                textures: Default::default(),
+            }),
+        );
+        let mut r = row(SURFACES | BURST);
+        (r.emitter.rate, r.emitter.rate_cycles) = (vec![1.], 1);
+        r.emitter.physics_type = 1;
+        r.emitter.emit_direction = [[0., 0., 1.]; 2];
+        r.emitter.emit_speed = [1.; 2];
+        let mut surface = lid(1.);
+        surface.death_effect = "splash".into();
+        r.environment.surfaces = vec![surface];
+        let mut e = Emitter::new(effect(vec![r]), 0, &placement(), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        e.start(&mut rng);
+        for _ in 0..8 {
+            e.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        assert!(e.particles.is_empty());
+        assert_eq!(e.lingering.len(), 1);
+        let at = e.lingering[0].pose.map(|row| row[3]);
+        // The Swarm up axis is the world Y axis.
+        assert!((at[1] - 0.5).abs() < 1e-6 && at[0].abs() < 1e-6, "{at:?}");
+        assert!(e.is_active());
+        e.stop(true);
+        e.stop_lingering(&mut mixer);
+        assert!(e.lingering.is_empty() && !e.is_active());
         Ok(())
     }
 }

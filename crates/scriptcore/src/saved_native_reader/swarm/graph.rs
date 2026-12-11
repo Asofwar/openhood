@@ -217,7 +217,7 @@ impl Graph {
                     frame = compose(parent, local_frame(placement));
                     let linked = placement.flags & emitter::LINK != 0;
                     let this = self.occurrences.len();
-                    let child = emitter::Emitter::new(effect.clone(), index, placement)
+                    let child = emitter::Emitter::new(effect.clone(), index, placement, host)
                         .with_context(|| format!("Swarm particle emitter {index}"))?;
                     if linked {
                         if let Some(previous) = chain {
@@ -422,7 +422,7 @@ impl Graph {
                         local: from_swarm(occurrence.parent),
                         lod: occurrence.scales,
                     };
-                    emitter.advance(seconds, &frame, view, random, host)?;
+                    emitter.advance(seconds, &frame, view, random, mixer, host)?;
                 }
                 Child::Sound {
                     voice: Some(instance),
@@ -492,7 +492,12 @@ impl Occurrence {
     fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
         let mode = hard || self.force_hard_stop;
         match &mut self.child {
-            Child::Particles(emitter) => emitter.stop(mode),
+            Child::Particles(emitter) => {
+                emitter.stop(mode);
+                if mode {
+                    emitter.stop_lingering(mixer);
+                }
+            }
             Child::Sound { voice, .. } => {
                 if let Some(live) = voice.take() {
                     live.stop(mixer, mode);

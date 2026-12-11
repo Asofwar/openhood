@@ -185,15 +185,24 @@ system in which each particle owns a running child visual.
   edges. On the emitter's first update (`0x929630`) the corners go
   through the component placement as particles are born, and the normal
   is the edges' normalized cross product turned by the placement. A
-  substep hits the plane when it moves against the normal and the segment
-  from the previous position crosses the plane inside the quad
-  (`0x928CB0`). The inside test drops the normal's largest axis and
-  counts edge crossings. A hit particle stops at the crossing
-  (`0x92B680`). Death probability 1 then kills it. Otherwise the normal
+  substep hits the plane when it moves against the normal and a sphere
+  moving from the previous position touches the plane inside the quad
+  (`0x928CB0`). A sphere that already overlaps the plane from the front
+  is pushed back to touching it. The sphere's radius is the surface radius
+  times the owner's world scale and the particle's drawn size
+  (`0x8F3DDA`). The inside test takes the sphere's touching point, drops
+  the normal's largest axis and counts edge crossings. A hit particle
+  stops with its centre where the sphere touches (`0x92B680`). Death
+  probability 1 then kills it, and the surface's death visual starts at
+  that point under the owner's pose (`0x92B510`). TS3W hands the visual
+  to the world, so OpenHood keeps it with the emitter until it finishes
+  and ends it only on a hard stop. Otherwise the normal
   part of its velocity is reversed and scaled by the bounce, and the
   tangential part is scaled by the slide, both as `v - n(1 + bounce) -
   t(1 - slide)`. `ep6bubblecolumn_main` caps its column with such a plane,
-  so the bubbles vanish at the top.
+  so the bubbles vanish at the top. The fishing spot effects such as
+  `fishanchovyactive` let jumping fish fall back through a water plane
+  with a radius of 0.05, and each one starts a splash.
 
 A sequence (vtable `0x1040810`) starts its elements' visuals one at a
 time. Each start begins at the first element.
@@ -275,9 +284,9 @@ placement, and the owner's pose maps them to the world when they are drawn.
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood rejects rows with world gravity or wind,
-  surfaces other than the building floor collider and planes, plane
-  collision radii, death probabilities between 0 and 1, hit and death
-  effects, loop boxes, terrain maps,
+  surfaces other than the building floor collider and planes, death
+  probabilities between 0 and 1, hit effects, floor death effects, loop
+  boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.
 

@@ -268,12 +268,28 @@ struct Particle {
 
 /// A started child visual and the world pose it was last given.
 pub(super) struct Child {
-    graph: Graph,
-    pose: ParticlePose,
+    pub(super) graph: Graph,
+    pub(super) pose: ParticlePose,
 }
 
 impl Child {
-    fn advance(
+    /// Starts a visual where a particle died, under the owner's pose; it
+    /// lives on until it finishes.
+    pub(super) fn at_death(
+        source: Arc<LoadedParticleEffect>,
+        owner: ParticlePose,
+        position: [f32; 3],
+        rng: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<Self> {
+        let mut graph = Graph::new(source, host)?;
+        let pose = child_pose(owner, &placed(position));
+        graph.start(mixer, Some(pose), rng)?;
+        Ok(Self { graph, pose })
+    }
+
+    pub(super) fn advance(
         &mut self,
         seconds: f32,
         view: View,
@@ -685,10 +701,14 @@ impl Meta {
             }
         }
         if let (Some(source), false) = (&self.death, self.hard_stop) {
-            let mut graph = Graph::new(source.clone(), host)?;
-            let pose = child_pose(frame.pose, &placed(particle.position));
-            graph.start(mixer, Some(pose), rng)?;
-            self.lingering.push(Child { graph, pose });
+            self.lingering.push(Child::at_death(
+                source.clone(),
+                frame.pose,
+                particle.position,
+                rng,
+                mixer,
+                host,
+            )?);
         }
         Ok(())
     }
