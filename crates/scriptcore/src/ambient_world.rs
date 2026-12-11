@@ -1,7 +1,7 @@
 //! Game inputs of the world ambient layers: the world clock and the
 //! weather snapshot the mixer reads before each layer update.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// Simulation ticks in one game day.
 const TICKS_PER_DAY: i64 = 54_000;
@@ -10,6 +10,20 @@ const SECONDS_PER_TICK: f32 = 1.6;
 
 static START_TICKS: AtomicI64 = AtomicI64::new(0);
 static ADVANCED_TICKS: AtomicI64 = AtomicI64::new(0);
+static CUSTOM_LIGHT_RIGGING: AtomicBool = AtomicBool::new(false);
+
+/// `World_EnableCustomLightRiggingImpl` (`0x786C70` -> `0x6AFDA0`): the
+/// lighting manager keeps the flag at `+0xDD` and rereads
+/// `CustomLightRigging.ini` (`0x6AFC70`). Only the renderer reads either.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn enable_custom_light_rigging(enabled: bool) {
+    CUSTOM_LIGHT_RIGGING.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn custom_light_rigging() -> bool {
+    CUSTOM_LIGHT_RIGGING.load(Ordering::Relaxed)
+}
 
 /// `World_SetStartTime`: the calendar start of the world in ticks.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
@@ -85,6 +99,14 @@ pub(crate) fn inputs(weather: Weather, seconds_of_day: f32) -> [(&'static str, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_light_rigging_keeps_the_last_flag() {
+        enable_custom_light_rigging(true);
+        assert!(custom_light_rigging());
+        enable_custom_light_rigging(false);
+        assert!(!custom_light_rigging());
+    }
 
     #[test]
     fn the_clock_wraps_at_one_day_and_counts_start_and_advance() {

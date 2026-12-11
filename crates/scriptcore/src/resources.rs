@@ -243,6 +243,17 @@ pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
     task_string(&units, 0u16).map_or(null_mut(), |value| value.cast())
 }
 
+/// `CASUtils_CASPartLoadImpl` (`0x5A86A0` -> `0x5A7650`) returns the 72-byte
+/// `CASPart`. The CAS part catalog (`0x5AEDF0`) holds only CASP
+/// (`034AEECB`) keys, so the empty key is never found and the result keeps
+/// a zero key. Other keys need the catalog, which OpenHood does not build.
+pub(crate) fn cas_part_load(resource_key: [u8; 16]) -> [u8; 72] {
+    if resource_key != [0; 16] {
+        crate::saved_native_reader::record_unimplemented("CASUtils_CASPartLoadImpl");
+    }
+    [0; 72]
+}
+
 /// Checks the installed VFS for the exact key in the Windows ResourceKey layout.
 pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
     let key = Tgi {
@@ -432,7 +443,12 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{counted_resource, decode_xml_text, product_flags};
+    use super::{cas_part_load, counted_resource, decode_xml_text, product_flags};
+
+    #[test]
+    fn the_empty_cas_part_key_loads_an_empty_part() {
+        assert_eq!(cas_part_load([0; 16]), [0; 72]);
+    }
 
     #[test]
     fn player_mod_can_restore_a_suppressed_audio_event() -> anyhow::Result<()> {

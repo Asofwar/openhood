@@ -3141,6 +3141,7 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
 }
 
 #[cfg(native_stubs)]
+#[derive(Clone)]
 struct QueryCandidates {
     confirmed: Vec<u64>,
     uncertain: Vec<u64>,
@@ -3286,6 +3287,50 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
             std::ptr::null_mut(),
         )
     })
+}
+
+/// `Query_GetObjects` (`0x749630`) asks the simulator (`+0xC0`, `0xD798F0`)
+/// without a candidate list. It then walks its hash tables of published
+/// objects (`+0x1658`) and of objects waiting to be added (`+0x1678`), in
+/// bucket order. OpenHood does not keep that order, so it answers only when
+/// at most one object has the type.
+#[cfg(native_stubs)]
+pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
+    const ENTRY: &str = "Query_GetObjects";
+    if type_token.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(candidates) = QueryCandidates::from_reader(|reader, candidates| {
+        let saved = reader
+            .world
+            .iter()
+            .filter(|object| {
+                object.managed_record.is_some() && !reader.dynamic.contains_key(&object.guid)
+            })
+            .map(|object| object.guid);
+        let added = reader
+            .dynamic
+            .iter()
+            .filter(|(_, dynamic)| dynamic.published)
+            .map(|(&guid, _)| guid);
+        candidates.confirmed = saved.chain(added).collect();
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let matches =
+        candidates
+            .clone()
+            .result(type_token, ENTRY, QUERY_COUNT_LOOKUP.get().copied(), 0);
+    if matches > 1 {
+        record_unimplemented(ENTRY);
+        return std::ptr::null_mut();
+    }
+    candidates.result(
+        type_token,
+        ENTRY,
+        QUERY_LOOKUP.get().copied(),
+        std::ptr::null_mut(),
+    )
 }
 
 /// Counts targets selected by the same lot roster and type filtering as the array query.

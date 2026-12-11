@@ -316,6 +316,11 @@ fn native_forwarder(
                 &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
                 "crate::saved_native_reader::query_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
             ),
+            ("ScriptCore.Queries", "Query_GetObjects") => (
+                Pointer,
+                &[Pointer],
+                "crate::saved_native_reader::query_all(_arg0)",
+            ),
             ("ScriptCore.Queries", "Query_GetGlobalObjects") => (
                 Pointer,
                 &[Pointer],
@@ -427,6 +432,14 @@ fn native_forwarder(
             ("ScriptCore.Animation", "Animation_PlayPose") => (
                 Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
                 "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
+                AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
+                "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_EnableCustomLightRiggingImpl") => (
+                Void, &[Scalar("i8")],
+                "crate::ambient_world::enable_custom_light_rigging(_arg0 != 0);",
             ),
             ("ScriptCore.CASUtils", "CASUtils_GetOutfitInGameObjectImpl") => (
                 AbiKind::Aggregate(16), &[Scalar("u64")],
