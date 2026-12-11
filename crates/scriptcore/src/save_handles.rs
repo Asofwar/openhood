@@ -2487,7 +2487,11 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
         .context("missing puddle noise map")?;
     let bytes = vfs.read(&resource)?;
     let texture = oh_formats::texture::parse(&bytes)?;
-    let (width, height) = texture.dimensions();
+    let (width, height) = texture
+        .mips()
+        .first()
+        .context("puddle noise map has no mips")?
+        .dimensions();
     ensure!(width == height, "puddle noise map is not square");
     let rgba = texture.to_rgba8(0)?;
     let noise = Noise::new(width as usize, rgba.chunks_exact(4).map(|t| t[0]).collect())

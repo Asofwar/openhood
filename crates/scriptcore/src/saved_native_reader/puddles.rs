@@ -20,7 +20,7 @@ fn noise() -> Option<&'static Noise> {
             })?;
             let bytes = vfs.read(&resource).ok()?;
             let texture = oh_formats::texture::parse(&bytes).ok()?;
-            let (width, height) = texture.dimensions();
+            let (width, height) = texture.mips().first()?.dimensions();
             if width != height {
                 return None;
             }
