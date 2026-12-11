@@ -504,6 +504,71 @@ pub(super) mod terrain {
     pub(crate) const LOT_POND: i32 = 0x80;
 }
 
+/// The ponds dug on a saved lot, in file order; `None` when the lot has no
+/// pond records.
+pub(super) fn lot_ponds(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+) -> Result<Option<Vec<lot::ponds::LotPond>>> {
+    match read_lot_resource(package, lot::ponds::pond_records_key(lot_id)) {
+        Ok(bytes) => Ok(Some(lot::ponds::parse_records(&bytes)?)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The id of the lot pond at the lattice vertex nearest a world point on
+/// level 0, or 0 where the vertex holds none, the point lies off the lot or
+/// the lot has no pond grid.
+pub(super) fn lot_pond_at(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    [x, z]: [f32; 2],
+) -> Result<u32> {
+    let desc = lot::parse_description(&read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?)?;
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let inside = local
+        .iter()
+        .zip(desc.dimensions)
+        .all(|(&value, size)| (0. ..=size as f32).contains(&value));
+    if !inside {
+        return Ok(0);
+    }
+    let mut key = lot::ponds::pond_grid_key(lot_id);
+    let bytes = match read_lot_resource(package, key) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            key.group = lot::ponds::POND_GRID_FALLBACK_GROUP;
+            match read_lot_resource(package, key) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(0),
+            }
+        }
+    };
+    let grid = lot::ponds::BlockGrid::parse(&bytes)?;
+    let vertex = local.map(|value| (value + 0.5).floor() as u32);
+    // Grid values are signed; only positive ones name a pond.
+    Ok(grid
+        .value(vertex)
+        .map(|value| value as i16)
+        .filter(|&value| value > 0)
+        .map_or(0, |value| value as u32))
+}
+
 /// World height of a saved lot's level-0 floor under a world point, the
 /// ground the pond queries compare the water level with. The floor follows
 /// the two triangles of each tile, split along its higher diagonal.

@@ -83,6 +83,7 @@ internal static class PInvokeRedirectTests
         CheckFloatArrayArgument();
         CheckFloatArrayResult();
         CheckPuddleBuffer();
+        CheckPondIdBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -170,6 +171,25 @@ internal static class PInvokeRedirectTests
         float[] positions = kept;
         Require(PuddleBridge.Take(buffer, ref positions) && positions.Length == 6 && positions[5] == 6f,
             "puddle triples replace the array");
+    }
+
+    private static void CheckPondIdBuffer()
+    {
+        var kept = new uint[2];
+        Require(!PondBridge.TakeIds(IntPtr.Zero, ref kept) && kept.Length == 2, "an unknown lot keeps the array");
+        IntPtr empty = Marshal.AllocCoTaskMem(2 * sizeof(int));
+        Marshal.WriteInt32(empty, 1);
+        Marshal.WriteInt32(empty, sizeof(int), 0);
+        uint[] none = kept;
+        Require(PondBridge.TakeIds(empty, ref none) && none.Length == 0, "a lot without ponds gives an empty array");
+        IntPtr buffer = Marshal.AllocCoTaskMem(4 * sizeof(int));
+        Marshal.WriteInt32(buffer, 3);
+        Marshal.WriteInt32(buffer, sizeof(int), 2);
+        Marshal.WriteInt32(buffer, 2 * sizeof(int), 7);
+        Marshal.WriteInt32(buffer, 3 * sizeof(int), 9);
+        uint[] ids = kept;
+        Require(PondBridge.TakeIds(buffer, ref ids) && ids.Length == 2 && ids[0] == 7 && ids[1] == 9,
+            "pond ids replace the array");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)
