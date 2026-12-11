@@ -35,6 +35,10 @@ const NO_HEADING: f32 = -999.;
 /// The world surface of a quad given by a corner and two edges (vtable
 /// `0x1040D74`).
 const PLANE_SURFACE: u64 = 0x8e88_fab0;
+/// The world surface that collides with the floor of the building level
+/// holding the emitter (collide `0x927DB0`). Its first point's X raises
+/// that floor (`0x928837`).
+const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 /// Surface flag bit 0: particles collide with the surface (`0x92B78F`).
 const SURFACE_COLLIDES: u32 = 1;
 
@@ -139,9 +143,9 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let floor = surface.id == FLOOR_SURFACE
+            let floor = (surface.id == FLOOR_SURFACE && surface.points.is_empty()
+                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
                 && surface.flags & !SURFACE_COLLIDES == 0
-                && surface.points.is_empty()
                 && surface.death_effect.is_empty();
             // A plane hit kills the particle at probability 1 and never at
             // probability 0; other values draw from the game's global
@@ -1129,8 +1133,8 @@ fn detailed(
         for axis in 0..3 {
             particle.velocity[axis] = (particle.velocity[axis] + f[axis] * h) * damping;
         }
-        // `0x8FC411`: floor surfaces never collide off lots (checked on the
-        // first update), so only planes act here.
+        // `0x8FC411`: building-level surfaces never collide off lots
+        // (checked on the first update), so only planes act here.
         if e.flags & SURFACES != 0 {
             // `0x8F3DDA`: radii scale with the particle's drawn size.
             let t = particle.age / particle.lifetime;
@@ -1730,6 +1734,30 @@ mod tests {
         heavy.emitter.gravity = 1.;
         assert!(emitter(heavy).is_err());
         assert!(emitter(row(1 << 26)).is_err());
+    }
+
+    #[test]
+    fn a_level_floor_surface_takes_at_most_its_height_point() {
+        let floor = |points| {
+            let mut row = row(SURFACES);
+            row.environment.surfaces.push(Surface {
+                flags: SURFACE_COLLIDES,
+                id: LEVEL_FLOOR_SURFACE,
+                bounce: 0.,
+                slide: 1.,
+                collision_radius: 0.,
+                death_probability: 0.,
+                pin_offset: 0.,
+                hit_effect: String::new(),
+                death_effect: String::new(),
+                points,
+            });
+            emitter(row)
+        };
+        // As `fishLobsterInactive` lists it.
+        assert!(floor(vec![[0.; 3]]).is_ok());
+        assert!(floor(Vec::new()).is_ok());
+        assert!(floor(vec![[0.; 3]; 2]).is_err());
     }
 
     /// A unit quad at height 0.5 whose normal faces down, as

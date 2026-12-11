@@ -177,10 +177,15 @@ system in which each particle owns a running child visual.
   position.
 - **Collision.** Surfaces act only in detailed motion, after each
   substep's velocity update (`0x8FC411`), and only when the row sets
-  flag bit 12. The building floor and ceiling collider `0x058B6F45`
-  (collide `0x927DB0`) looks up a building level that contains the
-  emitter, so it never collides off lots. OpenHood reports an error for
-  such an emitter on a lot, because building levels are not modelled yet.
+  flag bit 12. Two world surfaces collide with building levels: the floor
+  and ceiling collider `0x058B6F45` (collide `0x9278B0`) and the level
+  floor `0x058B9734` (collide `0x927DB0`, used by `fishLobsterInactive`),
+  whose first point's X raises the floor (`0x928837`). On its first update
+  each registers the emitter's point with the building manager
+  (`0x6AD210`). That picks a level only for a point inside a building
+  between the level's height and the next. Off lots there is no level, so
+  both never collide. OpenHood reports an error for such an emitter on a
+  lot, because building levels are not modelled yet.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update (`0x929630`) the corners go
   through the component placement as particles are born, and the normal
@@ -284,7 +289,7 @@ placement, and the owner's pose maps them to the world when they are drawn.
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood rejects rows with world gravity or wind,
-  surfaces other than the building floor collider and planes, death
+  surfaces other than the two building-level colliders and planes, death
   probabilities between 0 and 1, hit effects, floor death effects, loop
   boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
