@@ -85,6 +85,8 @@ mod rain_puddles;
 #[allow(unsafe_code)]
 mod resources;
 #[cfg(any(native_stubs, test))]
+mod road_network;
+#[cfg(any(native_stubs, test))]
 mod roof_volumes;
 #[cfg(any(native_stubs, test))]
 mod room_markers;

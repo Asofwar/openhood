@@ -71,6 +71,8 @@ pub mod world_bounds;
 pub mod world_heightmap;
 /// Installed world's ponds.
 pub mod world_pond;
+/// Installed world's road network.
+pub mod world_roads;
 /// Installed world's tiled routing graph.
 pub mod world_routing;
 pub mod world_water;

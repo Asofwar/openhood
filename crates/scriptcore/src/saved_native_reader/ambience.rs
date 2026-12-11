@@ -125,6 +125,8 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         lots: &reader.lot_ids,
         routing: reader.routing.as_ref(),
         package: world.package.as_deref(),
+        objects: &reader.world,
+        footprints: &reader.footprints,
     };
     let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
     for (name, value) in world.probes.update(&probe, view, listeners) {
@@ -183,6 +185,8 @@ struct Probe<'a> {
     lots: &'a std::collections::BTreeSet<u64>,
     routing: Option<&'a SavedWorldRouting>,
     package: Option<&'a Package>,
+    objects: &'a oh_world::native_objects::NativeObjects,
+    footprints: &'a HashMap<u64, super::footprints::ObjectFootprint>,
 }
 
 impl Probe<'_> {
@@ -240,6 +244,8 @@ impl ProbeWorld for Probe<'_> {
             lots: self.lots,
             routing,
             package: self.package,
+            objects: self.objects,
+            footprints: self.footprints,
         };
         let [x0, z0] = [x, z].map(|value| (value / OCEAN_CELL).floor() * OCEAN_CELL);
         let side = OCEAN_CELL as i32;

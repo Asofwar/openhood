@@ -8,7 +8,8 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
-    lot_routing, types, world_bounds, world_heightmap, world_pond, world_routing, world_water,
+    lot_routing, types, world_bounds, world_heightmap, world_pond, world_roads, world_routing,
+    world_water,
 };
 
 use crate::save_slot::IndexedSaveSlot;
@@ -27,6 +28,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) sea_level: Option<f32>,
     /// The world's ponds; a saved pond replaces the installed one of its instance.
     pub(crate) ponds: Vec<world_pond::WorldPond>,
+    /// The world's road network, when it has one.
+    pub(crate) roads: Option<crate::road_network::Roads>,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
@@ -216,6 +219,10 @@ impl SavedWorldRouting {
             Err(_) => None,
         };
         let ponds = ponds(slot.active_world(), installed)?;
+        let roads = match load(world_roads::TYPE_ID) {
+            Ok(bytes) => Some(crate::road_network::Roads::new(world_roads::parse(&bytes)?)),
+            Err(_) => None,
+        };
         ensure!(
             graph.dimensions.map(|tiles| tiles as usize * 32) == bounds.dimensions()
                 && heightmap.dimensions() == bounds.dimensions().map(|size| size + 1)
@@ -274,6 +281,7 @@ impl SavedWorldRouting {
             heightmap,
             sea_level,
             ponds,
+            roads,
             lots,
             portals,
             shape_spaces,

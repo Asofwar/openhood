@@ -876,6 +876,14 @@ fn native_forwarder(
                 Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::ponds::pond_at_point(_arg0, crate::native::read_vector3(_arg1.0))",
             ),
+            ("ScriptCore.World", "World_GetPondInfo") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u64"), Pointer],
+                "unsafe { crate::saved_native_reader::ponds::pond_info(_arg0, _arg1, _arg2) }",
+            ),
+            ("ScriptCore.World", "World_HasAnySnowAtPoint") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::snow::has_any_snow(crate::native::read_vector3(_arg0.0))",
+            ),
             ("ScriptCore.World", "World_GetPondLevelImpl") => (
                 Scalar("i8"), &[Scalar("f32"), Scalar("f32"), Pointer],
                 "unsafe { crate::saved_native_reader::ponds::pond_level(_arg0, _arg1, _arg2) }",
@@ -1279,6 +1287,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
+                                | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");

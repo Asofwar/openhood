@@ -1,11 +1,15 @@
 //! World pond natives over the mounted save.
 
-use std::{collections::BTreeSet, ffi::c_void};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ffi::c_void,
+};
 
 use oh_dbpf::Package;
 use oh_formats::world_pond::WorldPond;
+use oh_world::native_objects::NativeObjects;
 
-use super::{manager_for_position, READERS};
+use super::{footprints::ObjectFootprint, manager_for_position, READERS};
 use crate::pond_water::{self, WaterWorld};
 use crate::saved_world_routing::SavedWorldRouting;
 
@@ -15,6 +19,71 @@ pub(crate) struct SavedWater<'a> {
     pub(crate) lots: &'a BTreeSet<u64>,
     pub(crate) routing: &'a SavedWorldRouting,
     pub(crate) package: Option<&'a Package>,
+    pub(crate) objects: &'a NativeObjects,
+    pub(crate) footprints: &'a HashMap<u64, ObjectFootprint>,
+}
+
+impl SavedWater<'_> {
+    /// Whether the bridge object's footprint, placed at the object's pose,
+    /// holds the point; `false` when the object or its footprint is missing.
+    fn footprint_holds(&self, guid: u64, [x, z]: [f32; 2]) -> bool {
+        let has_component = self
+            .objects
+            .handle_for_guid(guid)
+            .and_then(|handle| self.objects.get(handle))
+            .is_some_and(|object| object.spatial.footprint);
+        let Some(pose) = self.objects.world_pose(guid).filter(|_| has_component) else {
+            return false;
+        };
+        let loaded;
+        let state = match self.footprints.get(&guid) {
+            Some(ObjectFootprint::Loaded(state)) => state,
+            Some(ObjectFootprint::Saved(saved)) => match crate::footprints::load(saved.clone()) {
+                Ok(Some(state)) => {
+                    loaded = state;
+                    &loaded
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        state.routing_outlines(false).into_iter().any(|outline| {
+            let world: Vec<[f32; 2]> = outline
+                .iter()
+                .map(|&[px, pz]| {
+                    let [wx, _, wz] = pose.transform_point([px, 0., pz]);
+                    [wx, wz]
+                })
+                .collect();
+            polygon_holds(&world, [x, z])
+        })
+    }
+}
+
+/// Edge tolerance of the bridge footprint test.
+const FOOTPRINT_TOLERANCE: f32 = 0.001_337;
+
+/// Whether a point lies inside a polygon or within the tolerance of an edge.
+fn polygon_holds(polygon: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
+    let mut inside = false;
+    for (index, &a) in polygon.iter().enumerate() {
+        let b = polygon[(index + 1) % polygon.len()];
+        let edge = [b[0] - a[0], b[1] - a[1]];
+        let length = edge[0] * edge[0] + edge[1] * edge[1];
+        let k = if length > 0. {
+            (((x - a[0]) * edge[0] + (z - a[1]) * edge[1]) / length).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let near = [a[0] + k * edge[0] - x, a[1] + k * edge[1] - z];
+        if near[0] * near[0] + near[1] * near[1] <= FOOTPRINT_TOLERANCE * FOOTPRINT_TOLERANCE {
+            return true;
+        }
+        if (a[1] > z) != (b[1] > z) && x < a[0] + (z - a[1]) * edge[0] / edge[1] {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 impl WaterWorld for SavedWater<'_> {
@@ -37,14 +106,15 @@ impl WaterWorld for SavedWater<'_> {
         self.routing.heightmap.sample_height(x, z)
     }
 
-    fn under_bridge(&self, _: [f32; 2]) -> bool {
-        // Road bridges come from the world road network, which is not read yet.
-        false
+    fn under_bridge(&self, point: [f32; 2]) -> bool {
+        self.routing.roads.as_ref().is_some_and(|roads| {
+            roads.under_bridge(point, |check| self.footprint_holds(check.object, point))
+        })
     }
 }
 
 /// Runs a query against the mounted save's water.
-fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
+pub(crate) fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
     let package = crate::save_resource_scope::active_package().ok()?;
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
@@ -53,6 +123,8 @@ fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
         lots: &reader.lot_ids,
         routing: reader.routing.as_ref()?,
         package: package.as_deref(),
+        objects: &reader.world,
+        footprints: &reader.footprints,
     };
     Some(query(&water))
 }
@@ -144,6 +216,82 @@ pub extern "system" fn oh_world_pond_positions(lot: u64) -> *mut c_void {
     };
     let bits: Vec<u32> = positions.iter().map(|value| value.to_bits()).collect();
     crate::slots::allocate_words(&bits).unwrap_or(std::ptr::null_mut())
+}
+
+/// Byte offsets within the managed pond info.
+mod info {
+    pub(super) const POSITION: usize = 0x00;
+    pub(super) const FRAME: usize = 0x0C;
+    pub(super) const BEST: usize = 0x3C;
+    pub(super) const LEVEL: usize = 0x6C;
+    pub(super) const ID: usize = 0x70;
+    pub(super) const OBJECT: usize = 0x78;
+}
+
+/// `World_GetPondInfo`: fills the pond info of a world pond (lot id 0, pond
+/// ids from 1: its frame corners at the water level, the level and the id)
+/// or of a lot pond (every field). `false` leaves the info untouched.
+///
+/// # Safety
+///
+/// A non-null `output` must be the writable 0x80-byte pond info supplied by
+/// Mono.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn pond_info(id: u32, lot: u64, output: *mut c_void) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    let bytes = output.cast::<u8>();
+    let write = |offset: usize, values: &[f32]| {
+        for (index, value) in values.iter().enumerate() {
+            unsafe {
+                bytes
+                    .add(offset + index * 4)
+                    .cast::<f32>()
+                    .write_unaligned(*value)
+            };
+        }
+    };
+    let write_id = |value: u32| unsafe { bytes.add(info::ID).cast::<u32>().write_unaligned(value) };
+    if lot == 0 {
+        let found = with_water(|water| {
+            let pond = water.ponds().get((id as usize).checked_sub(1)?)?;
+            Some((pond_water::pond_corners(pond), pond.water_level))
+        })
+        .flatten();
+        let Some((corners, level)) = found else {
+            return 0;
+        };
+        for (index, [x, z]) in corners.into_iter().enumerate() {
+            write(info::FRAME + index * 12, &[x, level, z]);
+        }
+        write(info::LEVEL, &[level]);
+        write_id(id);
+        return 1;
+    }
+    let Some(found) = with_lot(lot, |package| {
+        crate::save_handles::lot_pond_info(package, lot, id)
+            .ok()
+            .flatten()
+    }) else {
+        return 0;
+    };
+    write(info::POSITION, &found.position);
+    for (index, corner) in found.frame.iter().enumerate() {
+        write(info::FRAME + index * 12, corner);
+    }
+    for (index, corner) in found.best.iter().enumerate() {
+        write(info::BEST + index * 12, corner);
+    }
+    write(info::LEVEL, &[found.level]);
+    write_id(found.id);
+    unsafe {
+        bytes
+            .add(info::OBJECT)
+            .cast::<u64>()
+            .write_unaligned(found.object)
+    };
+    1
 }
 
 /// `World_GetPondLevelImpl`: the level of the world pond under the point,

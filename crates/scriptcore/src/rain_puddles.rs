@@ -52,8 +52,7 @@ impl Noise {
 
 /// Quarter of a tile cut by its diagonals: 1 towards -z, 2 towards +x,
 /// 4 towards +z, 8 towards -x.
-#[cfg(test)]
-fn sector([fx, fz]: [f32; 2]) -> u8 {
+pub(crate) fn sector([fx, fz]: [f32; 2]) -> u8 {
     match (fx > fz, fx + fz < 1.) {
         (true, true) => 1,
         (true, false) => 2,

@@ -190,6 +190,8 @@ pub(crate) mod ponds;
 #[cfg(native_stubs)]
 pub(crate) mod puddles;
 #[cfg(native_stubs)]
+pub(crate) mod snow;
+#[cfg(native_stubs)]
 pub(crate) mod swarm;
 
 /// Resolved position on an ordinary lot, with its room when the grid is available.
