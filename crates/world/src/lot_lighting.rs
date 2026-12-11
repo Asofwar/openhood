@@ -680,10 +680,18 @@ pub struct WallPart {
     pub direction: V3,
     /// Wall normal `+0x150`, with the cosine wrap in `w`.
     pub normal: [f32; 4],
-    /// `+0x24`: chunk rows.
+    /// `+0x24`: chunk rows, the wall length in cells.
     pub rows: u32,
     /// Detail descriptors.
     pub details: [WallDetail; 3],
+    /// Wall kind `+8` (as [`WallOccluder`] kinds).
+    pub kind: u32,
+    /// Lot cell `+0x14`, `+0x18`.
+    pub cell: [u32; 2],
+    /// Floor height, `y` of `+0x100`.
+    pub height: f32,
+    /// Wall layer flags `+0xC..+0x12`.
+    pub layers: [bool; 7],
 }
 
 /// A lightmap sample point: position, normal and atlas texel.
@@ -732,11 +740,255 @@ impl WallPart {
         let mut out = Vec::with_capacity((width * height) as usize);
         for y in 0..height {
             for x in 0..width {
-                out.push(self.sample(d, w * col + x, h * row + y));
+                out.push(self.sample(d, h * row + y, w * col + x));
             }
         }
         out
     }
+}
+
+/// Wall part offsets from the cell corner by kind (`0x6AB280`):
+/// `(x, z)` added to the cell, and whether the normal turns the other way.
+const PART_OFFSETS: [(f32, f32, bool); 8] = [
+    (0.0, 0.05, false),
+    (0.0, 0.95, true),
+    (0.95, 0.0, false),
+    (0.05, 0.0, true),
+    (0.0, 0.9647, true),
+    (0.0353, 1.0, false),
+    (0.0353, 0.0, true),
+    (0.0, 0.0353, false),
+];
+
+/// Cell steps along a wall of each kind (`0xFF3788`, `0xFF37A8`).
+pub const PART_STEPS: [(i32, i32); 8] = [
+    (1, 0),
+    (1, 0),
+    (0, 1),
+    (0, 1),
+    (1, -1),
+    (1, -1),
+    (1, 1),
+    (1, 1),
+];
+
+/// Wall normal from the wall direction `v` and up, lane by lane as
+/// `0x6AB280` crosses them.
+fn part_normal(v: V3, flip: bool) -> V3 {
+    let n = normalize(v);
+    let u = [0.0, 1.0, 0.0];
+    if flip {
+        [
+            n[2] * u[1] - n[1] * u[2],
+            n[0] * u[2] - n[2] * u[0],
+            n[1] * u[0] - n[0] * u[1],
+        ]
+    } else {
+        [
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        ]
+    }
+}
+
+impl WallPart {
+    /// `0x6AB280`: a wall of `n` cells of `kind` from lot cell `cell` at
+    /// floor `height`, with `texels` per cell at each detail (`0xFF36AC`)
+    /// and lot matrix `m` (`+0xF8` of the solver). Atlas origins start at 0.
+    pub fn new(
+        kind: u32,
+        cell: [u32; 2],
+        n: u32,
+        height: f32,
+        layers: [bool; 7],
+        texels: [u32; 3],
+        m: [V3; 4],
+    ) -> Self {
+        let (ox, oz, flip) = PART_OFFSETS[kind as usize];
+        let at = |c: u32, o: f32| (f64::from(c) + f64::from(o)) as f32;
+        let origin = [at(cell[0], ox), height, at(cell[1], oz)];
+        let m_f = n as f32;
+        let local = match kind {
+            0 | 1 => [m_f, 0.0, 0.0],
+            2 | 3 => [0.0, 0.0, m_f],
+            4 | 5 => [m_f, 0.0, -0.0 - m_f],
+            _ => [m_f, 0.0, m_f],
+        };
+        let direction = rotate(m, local);
+        let n3 = part_normal(direction, flip);
+        let wrap = if layers[6] { 1.0 } else { 0.0 };
+        let cell_length = dot(local, local).sqrt() / m_f;
+        let details = texels.map(|t| {
+            let along = if cell_length > 1.0 { t + 1 } else { t };
+            WallDetail {
+                size: [n * along + 1, 3 * t + 1],
+                chunk: [t, along],
+                origin: [0, 0],
+            }
+        });
+        WallPart {
+            start: transform(m, origin),
+            direction,
+            normal: [n3[0], n3[1], n3[2], wrap],
+            rows: n,
+            details,
+            kind,
+            cell,
+            height,
+            layers,
+        }
+    }
+
+    /// The wall occluder `0x6ABD10` builds for this part (`0x69ACE0`).
+    pub fn occluder(&self, skippable: bool, m: [V3; 4]) -> WallOccluder {
+        let normal = [self.normal[0], self.normal[1], self.normal[2]];
+        WallOccluder::new(
+            self.kind,
+            self.cell,
+            self.rows,
+            self.height,
+            m,
+            normal,
+            skippable,
+            self.layers[5],
+        )
+    }
+}
+
+/// A cell of the solver grid (`+0x260`) as room walls read it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightingCell {
+    /// Room of each triangle: `+0x7C`, `+0x90`, `+0xA4`, `+0xB8`.
+    pub rooms: [u32; 4],
+    /// Wall bits by layer (`+0x48`), bit `k` for wall kind `k`.
+    pub masks: [u16; 7],
+    /// Floor height `+0x78`.
+    pub height: f32,
+}
+
+impl LightingCell {
+    /// `0x6A9760`: any triangle belongs to `room`.
+    pub fn in_room(&self, room: u32) -> bool {
+        self.rooms.contains(&room)
+    }
+
+    /// `0x6A9890`: the triangles a wall of `kind` faces belong to `room`.
+    pub fn faces_room(&self, kind: u32, room: u32) -> bool {
+        let [a, b, c, d] = self.rooms.map(|r| r == room);
+        match kind {
+            0 => a,
+            1 => c,
+            2 => b,
+            3 => d,
+            4 => a && d,
+            5 => c && b,
+            6 => a && b,
+            7 => c && d,
+            _ => false,
+        }
+    }
+}
+
+/// A room's cells in the solver grid: `cells[y·stride + x]` over the lot,
+/// the room's corner `+0x1C`, `+0x24` and size `+0xC0`, `+0xC4`.
+#[derive(Clone, Copy, Debug)]
+pub struct RoomCells<'a> {
+    /// Grid cells, `None` where the grid holds none.
+    pub cells: &'a [Option<LightingCell>],
+    /// Grid row length `+0x264`.
+    pub stride: u32,
+    /// Room number `+0xC`.
+    pub room: u32,
+    /// Room corner in lot cells.
+    pub corner: [u32; 2],
+    /// Room size in cells.
+    pub size: [u32; 2],
+}
+
+impl RoomCells<'_> {
+    /// `0x69EF70`: the room's cell at local `(x, y)`, if in the room.
+    pub fn local(&self, x: i64, y: i64) -> Option<LightingCell> {
+        if x < 0 || y < 0 || x >= i64::from(self.size[0]) || y >= i64::from(self.size[1]) {
+            return None;
+        }
+        let gx = i64::from(self.corner[0]) + x;
+        let gy = i64::from(self.corner[1]) + y;
+        let cell = (*self
+            .cells
+            .get((gy * i64::from(self.stride) + gx) as usize)?)?;
+        cell.in_room(self.room).then_some(cell)
+    }
+}
+
+/// A wall part `0x6A2490` found: local cell, length and layers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallRun {
+    /// Wall kind.
+    pub kind: u32,
+    /// Room-local start cell.
+    pub cell: [u32; 2],
+    /// Length in cells.
+    pub n: u32,
+    /// Layers with the wall bit (`0x6AA1C0`).
+    pub layers: [bool; 7],
+}
+
+/// `0x6A26C0`: the room's wall parts, kinds 0, 1, 3, 2, 6, 7, 4, 5 in turn.
+/// For each kind (`0x6A2490`) rows run from the top when the kind steps
+/// `y` up and from the bottom otherwise; a run starts at each cell with
+/// the kind's bit and not yet covered, and grows while the cells stay in
+/// the room, face it and carry the same bit in every layer.
+pub fn wall_runs(room: RoomCells) -> Vec<WallRun> {
+    let [w, h] = room.size.map(i64::from);
+    let mut covered = std::collections::HashSet::new();
+    let mut runs = Vec::new();
+    for kind in [0u32, 1, 3, 2, 6, 7, 4, 5] {
+        let (dx, dy) = PART_STEPS[kind as usize];
+        let (dx, dy) = (i64::from(dx), i64::from(dy));
+        let bit = 1u16 << kind;
+        let step = if dy > 0 { 1 } else { -1 };
+        let mut y = if dy > 0 { 0 } else { h - 1 };
+        while (0..h).contains(&y) {
+            for x in 0..w {
+                let Some(start) = room.local(x, y) else {
+                    continue;
+                };
+                if start.masks.iter().all(|m| m & bit == 0) {
+                    continue;
+                }
+                let (mut cx, mut cy, mut n) = (x, y, 0u32);
+                while cx < w {
+                    let Some(cur) = room.local(cx, cy) else {
+                        break;
+                    };
+                    if covered.contains(&(x, y, kind))
+                        || (0..7).any(|i| cur.masks[i] & bit != start.masks[i] & bit)
+                        || !cur.faces_room(kind, room.room)
+                    {
+                        break;
+                    }
+                    cx += dx;
+                    cy += dy;
+                    n += 1;
+                }
+                if n == 0 {
+                    continue;
+                }
+                for i in 0..i64::from(n) {
+                    covered.insert((x + dx * i, y + dy * i, kind));
+                }
+                runs.push(WallRun {
+                    kind,
+                    cell: [x as u32, y as u32],
+                    n,
+                    layers: start.masks.map(|m| m & bit != 0),
+                });
+            }
+            y += step;
+        }
+    }
+    runs
 }
 
 /// A floor tile as `0x6AABE0` lays out its `N × N` sample points.
@@ -1876,6 +2128,10 @@ mod tests {
             normal: [0.0, 0.0, 1.0, 0.0],
             rows: 2,
             details: [detail; 3],
+            kind: 0,
+            cell: [0, 0],
+            height: 0.0,
+            layers: [false; 7],
         };
         assert_eq!(wall.chunks(), 6);
         assert_eq!(wall.chunk_samples(0, 0).len(), 16);
@@ -2233,5 +2489,85 @@ mod tests {
         assert!(open.iter().all(|&c| c == [0.5; 3]));
         let dim = light_chunk(&near, &lights, [false, false], room, 2.0, white);
         assert!(dim.iter().all(|&c| c == [0.0; 3]));
+    }
+    #[test]
+    fn wall_chunks_run_columns_up_the_wall_and_rows_along_it() {
+        let part = WallPart::new(0, [3, 5], 2, 0.0, [false; 7], [1, 1, 1], identity());
+        assert_eq!(part.details[0].size, [3, 4]);
+        assert_eq!(part.details[0].chunk, [1, 1]);
+        let mut wide = part;
+        wide.details[0] = WallDetail {
+            size: [5, 4],
+            chunk: [1, 2],
+            origin: [100, 200],
+        };
+        assert_eq!(wide.chunk_samples(0, 0).len(), 2);
+        assert_eq!(wide.chunk_samples(2, 0).len(), 4);
+        assert_eq!(wide.chunk_samples(5, 0).len(), 6);
+        assert_eq!(wide.chunk_samples(4, 0)[0].texel, [102, 202]);
+        assert_eq!(wide.chunk_samples(4, 0)[1].texel, [103, 202]);
+    }
+
+    #[test]
+    fn wall_parts_sit_off_the_cell_edge_and_face_their_room() {
+        let m = identity();
+        let layers = [false, false, false, false, false, true, true];
+        let a = WallPart::new(0, [3, 5], 2, 1.5, layers, [1, 2, 4], m);
+        assert_eq!(a.start, [3.0, 1.5, (5.0f64 + 0.05f64) as f32]);
+        assert_eq!(a.direction, [2.0, 0.0, 0.0]);
+        assert_eq!(a.normal, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(a.details[2].size, [9, 13]);
+        let b = WallPart::new(1, [3, 5], 2, 0.0, [false; 7], [1, 2, 4], m);
+        assert_eq!(b.normal, [0.0, 0.0, -1.0, 0.0]);
+        let d = WallPart::new(6, [3, 5], 2, 0.0, [false; 7], [1, 2, 4], m);
+        assert_eq!(d.direction, [2.0, 0.0, 2.0]);
+        assert_eq!(d.details[0].chunk, [1, 2]);
+        assert_eq!(d.details[0].size, [5, 4]);
+        let e = WallPart::new(4, [3, 5], 1, 0.0, [false; 7], [1, 2, 4], m);
+        assert_eq!(e.direction, [1.0, 0.0, -1.0]);
+        let occ = a.occluder(true, m);
+        assert!(occ.skippable && occ.height_test);
+    }
+
+    #[test]
+    fn rooms_merge_matching_wall_cells_into_runs() {
+        let room = 7;
+        let wall = LightingCell {
+            rooms: [room; 4],
+            masks: [1, 0, 0, 0, 0, 0, 0],
+            height: 0.0,
+        };
+        let bare = LightingCell {
+            masks: [0; 7],
+            ..wall
+        };
+        let other = LightingCell {
+            rooms: [2; 4],
+            ..wall
+        };
+        let cells = [
+            Some(wall),
+            Some(wall),
+            Some(wall),
+            Some(other),
+            Some(bare),
+            Some(wall),
+            None,
+            Some(wall),
+        ];
+        let grid = RoomCells {
+            cells: &cells,
+            stride: 4,
+            room,
+            corner: [0, 0],
+            size: [4, 2],
+        };
+        let runs = wall_runs(grid);
+        let found: Vec<([u32; 2], u32)> = runs.iter().map(|r| (r.cell, r.n)).collect();
+        assert_eq!(found, vec![([1, 1], 1), ([3, 1], 1), ([0, 0], 3)]);
+        assert!(runs
+            .iter()
+            .all(|r| r.kind == 0 && r.layers[0] && !r.layers[1]));
+        assert_eq!(grid.local(3, 0), None);
     }
 }
