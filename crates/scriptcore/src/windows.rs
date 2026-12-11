@@ -62,6 +62,41 @@ pub(crate) fn class_id(handle: u32) -> u32 {
     }
 }
 
+/// `UIManager_GetCustomControlIDImpl` (`0x77A660`) returns the id of a
+/// custom control and 0 for an invalid handle or a standard window. Every
+/// headless window is a standard `Window`.
+pub(crate) fn custom_control_id(_handle: u32) -> u32 {
+    0
+}
+
+/// `UIManager_DestroyWindowImpl` (`0x779430`) ignores handles without a live
+/// window. Tearing down a headless window and its layout is not modelled.
+pub(crate) fn destroy_window(handle: u32) {
+    if class_id(handle) != 0 {
+        crate::saved_native_reader::record_initialization_stub("UIManager_DestroyWindowImpl");
+    }
+}
+
+/// The headless host has no pointer device. Its cursor rests at the screen
+/// origin, which no displayed window covers, so `UIManager_GetWindowFromPointImpl`
+/// finds no window there. TS3W reads both from its input and window manager
+/// (`0x77ADB0`, `0x779650`).
+pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
+
+/// # Safety
+///
+/// A non-null `out` must be writable for two `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn cursor_position(out: *mut core::ffi::c_void) {
+    if !out.is_null() {
+        unsafe { out.cast::<[f32; 2]>().write_unaligned(HEADLESS_CURSOR) };
+    }
+}
+
+pub(crate) fn window_from_point(_point: *mut core::ffi::c_void) -> u32 {
+    0
+}
+
 pub(crate) fn load_layout(instance: u64, group: u32, type_id: u32) -> u32 {
     if type_id != LAYOUT_TYPE {
         return 0;
@@ -169,6 +204,18 @@ mod tests {
         assert_eq!(class_id(main_window()), WINDOW_CLASS);
         assert_eq!(class_id(0), 0);
         assert_eq!(class_id(u32::MAX), 0);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_headless_pointer_rests_outside_every_window() {
+        let mut cursor = [1.0_f32, 2.0];
+        unsafe { cursor_position(cursor.as_mut_ptr().cast()) };
+        assert_eq!(cursor, HEADLESS_CURSOR);
+        assert_eq!(window_from_point(cursor.as_mut_ptr().cast()), 0);
+        assert_eq!(custom_control_id(0), 0);
+        assert_eq!(custom_control_id(main_window()), 0);
+        destroy_window(0);
     }
 
     #[test]

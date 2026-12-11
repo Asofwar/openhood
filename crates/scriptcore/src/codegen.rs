@@ -1112,6 +1112,26 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::windows::class_id(_arg0)",
             ),
+        ("ScriptCore.UIManager", "UIManager_GetCustomControlIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::custom_control_id(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DestroyWindowImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_window(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetCursorPositionImpl") => (
+            Void,
+            &[Pointer],
+            "unsafe { crate::windows::cursor_position(_arg0) };",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetWindowFromPointImpl") => (
+            Scalar("u32"),
+            &[Pointer],
+            "crate::windows::window_from_point(_arg0)",
+        ),
         ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
             Scalar("u32"),
             &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
@@ -1797,6 +1817,43 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_the_headless_pointer_and_window_teardown() {
+        for (entry, result, arguments, call) in [
+            (
+                "UIManager_GetCustomControlIDImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::custom_control_id(_arg0)",
+            ),
+            (
+                "UIManager_DestroyWindowImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_GetCursorPositionImpl",
+                "void",
+                json!([{"name": "p", "kind": "ptr"}]),
+                "unsafe { crate::windows::cursor_position(_arg0) };",
+            ),
+            (
+                "UIManager_GetWindowFromPointImpl",
+                "u32",
+                json!([{"name": "p", "kind": "ptr"}]),
+                "crate::windows::window_from_point(_arg0)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.UIManager");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
     }
 
     #[test]
