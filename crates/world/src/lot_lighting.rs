@@ -1020,8 +1020,9 @@ impl CatalogWall {
     }
 
     /// Lighting layers `0xC58B50` hands `0x6A4910`: flag bits `0x400`,
-    /// `0x2000`, `0x4000`, `0x8000` (`0x10781DC`), layer 0 off when a
-    /// category 2 wall leaves the lot (`outside`), layer 4 for category 2,
+    /// `0x2000`, `0x4000`, `0x8000` (`0x10781DC`), layer 0 off when an
+    /// end of a category 2 (`Attic`) wall is not under a roof of its level
+    /// (`outside`, `0xBE8880`), layer 4 for category 2,
     /// layer 5 for `+0x94 == 7`, layer 6 for pool and fountain walls.
     pub fn layers(self, outside: bool) -> [bool; 7] {
         let mut layers = [false; 7];

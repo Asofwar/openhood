@@ -76,6 +76,26 @@ big-endian.
 | `D2F9FA9B993B137C` | `Normal` | 12 | 10 | `0x1FDCF` | 5 |
 | `DFFB4B30272B030B` | `Normal` | 12 | 11 | `0xFDCB` | 7 |
 
+Все стены `9151E6BC` базовой игры: `DeltaBuild0` заменяет запись
+`FullBuild0` с тем же ключом.
+
+| Экземпляр | Имя | `+0x88` | `+0x90` | `+0x94` |
+|---|---|---|---|---|
+| `14EDBF7EECDAC3D6` | `Deck` | 4 | `0x1DBF0` | 4 |
+| `2A6F465F137CE4C0` | `Platform` | 9 | `0xE849` | 6 |
+| `41B34ACD2EBEB4CE` | `Foundation` | 6 | `0x1FFF1` | 1 |
+| `4E2AC17BAECCA09A` | `StiltedFoundation…` | 14 | `0x1FBF7` | 1 |
+| `7E96100B2A80131C` | `Frieze` | 8 | `0x1FFDF` | 1 |
+| `ACCBE77EB1D18D97` | `Pool` | 7 | `0xFFF3` | 1 |
+| `B76D4997A19D6098` | `Normal` | 1 | `0x1FFDF` | 1 |
+| `BF12E161D3102E7C` | `StiltedFoundation…` | 12 | `0x1FBF0` | 1 |
+| `C8FBCFC530F5246A` | `Attic` | 2 | `0x1EDCF` | 2 |
+| `D0352D4D760C7C62` | `StiltedFoundation…` | 13 | `0x1FBF7` | 1 |
+| `D2F9FA9B993B137C` | `Normal` | 10 | `0x1FDCF` | 5 |
+| `DFFB4B30272B030B` | `Normal` | 11 | `0xFDCB` | 7 |
+| `E2E6DC49C73ED2D5` | `Fountain` | 7 | `0xFBF1` | 1 |
+| `F643B06170A064A6` | `GameObjectTest` | 1 | `0x1EFFF` | 0 |
+
 Тип 9 у `Platform` совпадает с категорией 4 из `0xC4B460` (см. `lot.md`).
 
 ## Источники
