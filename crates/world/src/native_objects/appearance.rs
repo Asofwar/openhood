@@ -22,6 +22,8 @@ enum SceneAction {
 #[derive(Component, Debug, Default)]
 pub struct ModelDrawState {
     pub propagate_fade: bool,
+    /// Scene model flag `0x20` (`0x6FD430`): the model keeps full opacity instead of fading.
+    pub never_fade: bool,
     /// Named shader property switches and visual override effects of the scene model.
     pub shader_switches: std::collections::BTreeMap<u32, bool>,
     pub visual_overrides: std::collections::BTreeMap<u32, Vec<f32>>,
@@ -39,6 +41,13 @@ pub const TAN_FIXUP: u32 = 0x2463_ae7d;
 
 #[derive(Component)]
 struct SnowSceneExcluded;
+
+/// VisualState fade bits carried by scene message `07A02860`.
+#[derive(Clone, Copy)]
+enum FadeFlag {
+    Propagate,
+    Never,
+}
 
 #[derive(Component, Clone)]
 pub struct CatalogMaterials {
@@ -58,6 +67,8 @@ pub struct Appearance {
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
     pub propagate_fade: bool,
+    /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
+    pub never_fade: bool,
     /// The ghost look last requested: its type, then the Sim's age, gender
     /// and species. A type above zero sets the ghost flag (`0x10000`).
     pub ghost: [u32; 2],
@@ -115,6 +126,7 @@ impl Appearance {
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
                 propagate_fade: false,
+                never_fade: false,
                 ghost: [0; 2],
                 snow_blockers: 0,
                 geometry,
@@ -239,6 +251,16 @@ impl NativeObjects {
 
     /// The version-eight loader clears the propagate-fade bit before PostLoad.
     pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
+        self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
+    }
+
+    /// `World_ObjectSetNeverFade` (`0x78CD20`, `0x95F4D0`) toggles VisualState bit
+    /// `0x200`, which the loader also clears. The scene stores it as model flag `0x20`.
+    pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {
+        self.set_fade_flag(owner, enabled, FadeFlag::Never)
+    }
+
+    fn set_fade_flag(&mut self, owner: u64, enabled: bool, flag: FadeFlag) -> bool {
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -251,12 +273,19 @@ impl NativeObjects {
         let Some(visual) = appearance.visual.as_mut() else {
             return false;
         };
-        if visual.propagate_fade == enabled {
+        let stored = match flag {
+            FadeFlag::Propagate => &mut visual.propagate_fade,
+            FadeFlag::Never => &mut visual.never_fade,
+        };
+        if *stored == enabled {
             return false;
         }
-        visual.propagate_fade = enabled;
+        *stored = enabled;
         if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
-            draw.propagate_fade = enabled;
+            match flag {
+                FadeFlag::Propagate => draw.propagate_fade = enabled,
+                FadeFlag::Never => draw.never_fade = enabled,
+            }
             draw.revision = draw.revision.wrapping_add(1);
         }
         true

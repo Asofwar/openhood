@@ -1527,6 +1527,12 @@ mod tests {
         world.propagate_fade(owner, true);
         world.propagate_fade(owner, true);
         assert_eq!(world.model_draw_state(owner).unwrap().revision, 1);
+        assert!(world.set_never_fade(owner, true));
+        assert!(!world.set_never_fade(owner, true));
+        assert!(world.model_draw_state(owner).unwrap().never_fade);
+        assert!(world.set_never_fade(owner, false));
+        assert_eq!(world.model_draw_state(owner).unwrap().revision, 3);
+        assert!(!world.set_never_fade(owner + 1, true));
         assert!(world.remove_visual_override(owner, 8));
         assert!(!world.restore_snow_reasons(owner, false, false));
         world.set_leaf_snow(owner, false, true);

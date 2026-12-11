@@ -19,11 +19,18 @@ pub(crate) struct AnimationTracks {
     saved: BTreeSet<u32>,
     /// Poses pushed since the load, by priority.
     poses: BTreeMap<u32, Tgi>,
+    /// Flag `0x20000` of the component word `+0x2C`, clear after construction
+    /// and not saved: forced discontinuity on parenting is switched off.
+    discontinuous_parenting_off: bool,
 }
 
 impl AnimationTracks {
     fn has(&self, priority: u32) -> bool {
         self.saved.contains(&priority) || self.poses.contains_key(&priority)
+    }
+
+    fn force_discontinuous_on_parenting(&mut self, enabled: bool) {
+        self.discontinuous_parenting_off = !enabled;
     }
 }
 
@@ -45,6 +52,7 @@ impl SavedComponents {
             animation: animation_component.then(|| AnimationTracks {
                 saved: object.animation_tracks.iter().copied().collect(),
                 poses: BTreeMap::new(),
+                discontinuous_parenting_off: false,
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
         }
@@ -128,6 +136,19 @@ pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
     });
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_PlayPose");
+    }
+}
+
+/// `Animation_EnableDisableForceDiscontinuousOnParenting` (`0x73B090`): a true
+/// argument clears flag `0x20000`, false sets it. Without the component it does nothing.
+pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
+    let known = with_components(guid, |components| {
+        if let Some(tracks) = components.animation.as_mut() {
+            tracks.force_discontinuous_on_parenting(enabled);
+        }
+    });
+    if matches!(known, Known::Unmodelled) {
+        record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
     }
 }
 
@@ -408,11 +429,22 @@ mod tests {
         let mut tracks = AnimationTracks {
             saved: [10_000].into(),
             poses: BTreeMap::new(),
+            discontinuous_parenting_off: false,
         };
         assert!(tracks.has(10_000));
         assert!(!tracks.has(5));
         tracks.poses.insert(5, key_from_bytes([1; 16]));
         assert!(tracks.has(5));
+    }
+
+    #[test]
+    fn disabling_forced_discontinuity_sets_the_component_flag() {
+        let mut tracks = AnimationTracks::default();
+        assert!(!tracks.discontinuous_parenting_off);
+        tracks.force_discontinuous_on_parenting(false);
+        assert!(tracks.discontinuous_parenting_off);
+        tracks.force_discontinuous_on_parenting(true);
+        assert!(!tracks.discontinuous_parenting_off);
     }
 
     #[test]

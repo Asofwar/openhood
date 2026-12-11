@@ -580,6 +580,17 @@ pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     reader.world.propagate_fade(guid, enabled);
 }
 
+/// `World_ObjectSetNeverFade`: objects without VisualState ignore the call.
+#[cfg(native_stubs)]
+pub(crate) fn object_set_never_fade(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut() {
+        reader.world.set_never_fade(guid, enabled);
+    }
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn object_remove_visual_override(guid: u64, kind: u16) -> i8 {
     let Ok(mut readers) = READERS.lock() else {

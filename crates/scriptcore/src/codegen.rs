@@ -441,6 +441,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
                 "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
             ),
+            ("ScriptCore.Animation", "Animation_EnableDisableForceDiscontinuousOnParenting") => (
+                Void, &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitLoadImpl") => (
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
@@ -795,6 +799,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ObjectPropagateFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_ObjectSetNeverFade") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::object_set_never_fade(_arg0,_arg1 as u8!=0);",
             ),
             ("ScriptCore.World", "World_ObjectRemoveVisualOverride") => (
                 Scalar("i8"), &[Scalar("u64"),Scalar("u32")],
@@ -1458,6 +1466,20 @@ mod tests {
                 "void",
                 json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}, {"name": "clip", "kind": "aggregate:16"}]),
                 "component_queries::play_pose(_arg0, _arg1, _arg2.0)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_EnableDisableForceDiscontinuousOnParenting",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "enable", "kind": "i8"}]),
+                "component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_ObjectSetNeverFade",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "enabled", "kind": "i32"}]),
+                "object_set_never_fade(_arg0,_arg1 as u8!=0)",
             ),
             (
                 "ScriptCore.CASUtils",
