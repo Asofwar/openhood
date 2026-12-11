@@ -592,6 +592,8 @@ pub(super) fn room_area_on_lot(
 /// A saved lot as the rain puddles read it: floors, terrain, floor masks
 /// and patterns, outdoor rooms and the sea.
 pub(super) struct PuddleLot {
+    package: std::sync::Arc<oh_dbpf::Package>,
+    lot_id: u64,
     frame: NativeGroupFrame,
     dimensions: [u32; 2],
     level_range: [i32; 2],
@@ -608,13 +610,13 @@ pub(super) struct PuddleLot {
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
 /// never holds puddles.
 pub(super) fn puddle_lot(
-    package: &oh_dbpf::Package,
+    package: std::sync::Arc<oh_dbpf::Package>,
     lot_id: u64,
     sea_level: Option<f32>,
 ) -> Result<Option<PuddleLot>> {
     use lot::{floors, rooms};
 
-    let read = |key| read_lot_resource(package, key).map(|bytes| bytes.into_owned());
+    let read = |key| read_lot_resource(&package, key).map(|bytes| bytes.into_owned());
     let description = read(Tgi {
         type_id: types::LDES,
         group: 0,
@@ -626,6 +628,8 @@ pub(super) fn puddle_lot(
     }
     let heights = read(floors::height_grid_key(lot_id))?;
     let mut lot = PuddleLot {
+        package: package.clone(),
+        lot_id,
         frame: NativeGroupFrame {
             origin: desc.origin,
             heading: desc.heading,
@@ -734,10 +738,19 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
     }
 
     /// Open to the sky: not below ground, not a ground sector sunk under
-    /// the lot terrain, and not an outdoor floor with a floor above it.
-    /// Roofs are not yet read, so parts under a roof alone count as open.
+    /// the lot terrain, not under a roof on its level or above, and not an
+    /// outdoor floor with a floor above it. Roof floors whose coverage is
+    /// not modelled count as open.
     fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
         if part.level < 0 {
+            return false;
+        }
+        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+        let roofed = (part.level..=self.level_range[1]).any(|level| {
+            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
+                .is_ok_and(|covered| covered == Some(true))
+        });
+        if roofed {
             return false;
         }
         let [x, z] = part.tile;
@@ -2449,4 +2462,61 @@ mod tests {
         lots.insert(43, lot);
         assert!(saved_lot_at_position(&lots, position, local).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world and OPENHOOD_GAME_DIR"]
+fn saved_lots_find_rain_puddles() -> Result<()> {
+    use crate::rain_puddles::{admissible_parts, puddles, Noise};
+
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+    );
+    let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+    let scratch = tempfile::tempdir()?;
+    let vfs = oh_vfs::Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+    let resource = vfs
+        .get(&Tgi {
+            type_id: crate::rain_puddles::NOISE_TYPE,
+            group: crate::rain_puddles::NOISE_GROUP,
+            instance: crate::rain_puddles::NOISE_INSTANCE,
+        })
+        .context("missing puddle noise map")?;
+    let bytes = vfs.read(&resource)?;
+    let texture = oh_formats::texture::parse(&bytes)?;
+    let (width, height) = texture.dimensions();
+    ensure!(width == height, "puddle noise map is not square");
+    let rgba = texture.to_rgba8(0)?;
+    let noise = Noise::new(width as usize, rgba.chunks_exact(4).map(|t| t[0]).collect())
+        .context("puddle noise map size")?;
+    let lots: Vec<u64> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .map(|entry| entry.tgi.instance)
+        .collect();
+    let (mut loaded, mut diving, mut parts_total, mut wet_total, mut dry_failures) =
+        (0, 0, 0, 0, 0);
+    for lot_id in &lots {
+        match puddle_lot(package.clone(), *lot_id, Some(10.)) {
+            Ok(Some(lot)) => {
+                loaded += 1;
+                let parts = admissible_parts(&lot, &noise);
+                parts_total += parts.len();
+                wet_total += puddles(&lot, &noise, &parts, 1.).len();
+                assert!(puddles(&lot, &noise, &parts, 0.05).is_empty());
+            }
+            Ok(None) => diving += 1,
+            Err(_) => dry_failures += 1,
+        }
+    }
+    println!(
+        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness",
+        lots.len()
+    );
+    ensure!(loaded > 0, "no saved lot loaded");
+    Ok(())
 }

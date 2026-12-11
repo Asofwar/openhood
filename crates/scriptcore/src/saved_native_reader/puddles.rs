@@ -51,7 +51,7 @@ fn lot(lot_id: u64) -> Option<crate::save_handles::PuddleLot> {
             .and_then(|routing| routing.sea_level)
     };
     let package = crate::save_resource_scope::active_package().ok()??;
-    crate::save_handles::puddle_lot(&package, lot_id, sea_level)
+    crate::save_handles::puddle_lot(package, lot_id, sea_level)
         .ok()
         .flatten()
 }
