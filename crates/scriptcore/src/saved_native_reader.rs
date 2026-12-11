@@ -188,6 +188,8 @@ pub(crate) mod camera;
 #[cfg(native_stubs)]
 pub(crate) mod component_queries;
 #[cfg(native_stubs)]
+pub(crate) mod display_level;
+#[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod ponds;

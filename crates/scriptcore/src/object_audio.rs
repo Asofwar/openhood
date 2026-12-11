@@ -42,6 +42,8 @@ pub(crate) struct Resident {
     pub(crate) primitives: Vec<oh_audio::GainPrimitive>,
     /// Fade out before the sample ends, crossfading a playlist.
     pub(crate) early_fade: Option<oh_audio::EarlyFade>,
+    /// Fade-in of every voice and fade-out of a script stop.
+    pub(crate) envelope: oh_audio::Envelope,
 }
 
 struct Samples {
@@ -131,6 +133,7 @@ impl Resident {
         if let Some(fade) = self.early_fade {
             sounds.set_early_fade(owner, handle, fade);
         }
+        sounds.set_envelope(owner, handle, self.envelope);
     }
 
     /// Rolls a play of the event: `None` when its probability refuses the
@@ -541,6 +544,10 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         },
         playlist: tuning.out_of_range_fallback.unwrap_or(false),
         primitives: gain_primitives(tuning),
+        envelope: oh_audio::Envelope {
+            attack: fade_frames(tuning.attack.unwrap_or(0.)),
+            release: tuning.release.map(fade_frames),
+        },
         early_fade: match tuning.early_fade {
             Some(true) => Some(oh_audio::EarlyFade {
                 attack: envelope_frames(tuning.attack)?,
@@ -757,6 +764,16 @@ impl SwarmSoundInstance {
 /// the attack keeps the voice's cleared length 0 (`0x8B08F5`, read at
 /// `0x8ABC99`), and the release ramp is skipped, so the voice stops at once
 /// (`0x8AC531` to `0x8AC5A3`).
+/// Output frames of an object voice's fade-in or fade-out; a negative or
+/// invalid length is no fade.
+fn fade_frames(seconds: f32) -> u64 {
+    if seconds > 0. && seconds.is_finite() {
+        (f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64
+    } else {
+        0
+    }
+}
+
 fn envelope_frames(seconds: Option<f32>) -> Result<u64> {
     let seconds = seconds.unwrap_or(0.);
     anyhow::ensure!(seconds >= 0., "unsupported Swarm sound envelope");

@@ -901,6 +901,42 @@ pub(super) fn room_area_on_lot(
     })
 }
 
+/// The display level state of a saved lot: the level saved in its
+/// description, its level range, and whether a roof starts on its highest
+/// level (a lot without a roof resource has none).
+pub(super) fn lot_display_levels(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+) -> Result<crate::display_levels::DisplayLevels> {
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&ldes)?;
+    let top = desc.level_range[1];
+    let roof_key = Tgi {
+        type_id: types::LOT_ROOF,
+        group: 0,
+        instance: lot_id,
+    };
+    let roof_on_top = match read_lot_resource(package, roof_key) {
+        Ok(bytes) => lot::parse_roof(&bytes)?
+            .pieces
+            .iter()
+            .any(|piece| piece.floors[0] == top && top >= 0),
+        Err(_) => false,
+    };
+    Ok(crate::display_levels::DisplayLevels::loaded(
+        desc.display_level,
+        desc.level_range,
+        roof_on_top,
+    ))
+}
+
 /// A saved lot as the rain puddles read it: floors, terrain, floor masks
 /// and patterns, outdoor rooms and the sea.
 pub(super) struct PuddleLot {

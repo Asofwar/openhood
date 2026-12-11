@@ -1,6 +1,6 @@
 use oh_audio::{
-    Clip, EarlyFade, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony,
-    ResidentPcm, ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
+    Clip, EarlyFade, Envelope, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams,
+    Polyphony, ResidentPcm, ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
@@ -888,4 +888,112 @@ fn an_early_fade_without_a_playlist_releases_before_the_end_and_completes() {
     assert!(frames[159][0] == 0.);
     sounds.process_completions();
     assert!(!sounds.is_active(id));
+}
+
+#[test]
+fn voices_fade_in_and_a_script_stop_fades_out_before_completing() {
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "faded");
+    let envelope = Envelope {
+        attack: 100,
+        release: Some(200),
+    };
+    assert!(sounds.set_envelope(Some(1), id, envelope));
+    assert!(sounds.play_resident(1, id, constant_loop(), 1.));
+    let mut frames = vec![[0f32; 2]; 150];
+    sounds.render(&mut frames);
+    // Linear fade-in over 100 frames, then the full level.
+    assert_eq!(frames[0][0], 0.);
+    assert!(frames[50][0] > 0. && frames[50][0] < frames[120][0]);
+    let full = frames[120][0];
+    assert!(sounds.stop(1, id));
+    // Still fading: the ID stays busy and a second stop does nothing.
+    sounds.process_completions();
+    assert!(sounds.is_active(id));
+    let mut frames = vec![[0f32; 2]; 100];
+    sounds.render(&mut frames);
+    assert!(frames[99][0] < full && frames[99][0] > 0.);
+    let mut frames = vec![[0f32; 2]; 101];
+    sounds.render(&mut frames);
+    assert_eq!(frames[100][0], 0.);
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+}
+
+#[test]
+fn a_voice_without_a_fade_out_or_on_pause_stops_at_once() {
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "plain");
+    assert!(sounds.set_envelope(
+        Some(1),
+        id,
+        Envelope {
+            attack: 0,
+            release: None,
+        }
+    ));
+    assert!(sounds.play_resident(1, id, constant_loop(), 1.));
+    assert!(sounds.stop(1, id));
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+}
+
+#[test]
+fn a_stolen_voice_stops_at_once_despite_its_fade_out() {
+    let mut sounds = ObjectSounds::default();
+    let limit = Polyphony {
+        limit: 1,
+        steal: true,
+        ..Polyphony::default()
+    };
+    let first = sounds.reserve(1, "stolen");
+    assert!(sounds.limit_voices(Some(1), first, limit));
+    assert!(sounds.set_envelope(
+        Some(1),
+        first,
+        Envelope {
+            attack: 0,
+            release: Some(48_000),
+        }
+    ));
+    assert!(sounds.play_resident(1, first, constant_loop(), 1.));
+    sounds.advance_frames(10);
+    let second = sounds.reserve(2, "stolen");
+    assert!(sounds.limit_voices(Some(2), second, limit));
+    assert!(sounds.play_resident(2, second, constant_loop(), 1.));
+    sounds.process_completions();
+    assert!(!sounds.is_active(first));
+    assert!(sounds.is_active(second));
+}
+
+#[test]
+fn a_fading_group_voice_passes_on_at_full_level_when_its_fade_ends() {
+    let mut sounds = ObjectSounds::default();
+    let envelope = Envelope {
+        attack: 0,
+        release: Some(100),
+    };
+    let start = |sounds: &mut ObjectSounds, owner: u64| {
+        let id = sounds.reserve(owner, "fire_lp");
+        assert!(sounds.limit_voices(Some(owner), id, virtual_event()));
+        assert!(sounds.set_envelope(Some(owner), id, envelope));
+        assert!(sounds.play_resident(owner, id, constant_loop(), 1.));
+        id
+    };
+    let first = start(&mut sounds, 1);
+    let second = start(&mut sounds, 2);
+    assert!(sounds.stop_handle(first));
+    let mut frames = vec![[0f32; 2]; 50];
+    sounds.render(&mut frames);
+    assert!(frames[49][0] < frames[0][0]);
+    sounds.process_completions();
+    assert!(sounds.is_active(first));
+    let mut frames = vec![[0f32; 2]; 60];
+    sounds.render(&mut frames);
+    sounds.process_completions();
+    assert!(!sounds.is_active(first) && sounds.is_active(second));
+    // The voice the second instance took over sounds at full level.
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25, 0.25]);
 }
