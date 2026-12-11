@@ -144,7 +144,11 @@ impl WorldTerrainSelection {
     fn update(&mut self, queue: &wgpu::Queue, terrain: &GpuMesh, camera: &CameraView) -> u8 {
         let mask = self.near_chunks(camera);
         if self.current != Some(mask) {
-            terrain.set_world_terrain_near_chunks(queue, mask);
+            terrain.set_world_terrain_near_detail(
+                queue,
+                mask,
+                self.settings.near_baked_texel_metres(),
+            );
             self.current = Some(mask);
         }
         mask

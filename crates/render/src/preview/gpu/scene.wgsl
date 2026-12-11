@@ -332,6 +332,17 @@ fn sample_far_world(
     return WorldPaintSample(color, ordinary_visibility - world_visibility, mapped_lighting, true);
 }
 
+fn min_footprint(gradient: vec2<f32>, minimum: f32) -> vec2<f32> {
+    let length = length(gradient);
+    if minimum <= 0.0 || length >= minimum {
+        return gradient;
+    }
+    if length == 0.0 {
+        return vec2(minimum, 0.0);
+    }
+    return gradient * (minimum / length);
+}
+
 fn sample_world_paint(
     input: VertexOutput, base: vec3<f32>, use_far_light: bool, ordinary_visibility: f32,
     use_far_normals: bool,
@@ -340,8 +351,10 @@ fn sample_world_paint(
     let world = world_paint.transform.xy
         + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
     let uv = world * 0.125;
-    let dx = dpdx(uv);
-    let dy = dpdy(uv);
+    // Low-detail chunks bake their color layers, so the footprint never drops below a baked texel.
+    let baked = world_paint.light_params.y * 0.125;
+    let dx = min_footprint(dpdx(uv), baked);
+    let dy = min_footprint(dpdy(uv), baked);
     let composite_dx = dpdx(world / 256.0);
     let composite_dy = dpdy(world / 256.0);
     for (var index = 0u; index < u32(world_paint.shape.w); index += 1u) {

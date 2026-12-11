@@ -119,8 +119,9 @@ pub(super) struct WorldTerrainLod {
 }
 
 impl WorldTerrainLod {
-    pub(super) fn set_near_chunks(&self, queue: &Queue, near_mask: u8) {
-        let params = self.baseline.with_near_chunks(near_mask);
+    pub(super) fn set_near_chunks(&self, queue: &Queue, near_mask: u8, baked_texel_metres: f32) {
+        let mut params = self.baseline.with_near_chunks(near_mask);
+        params.light_params[1] = baked_texel_metres.max(0.);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
 }
