@@ -349,6 +349,8 @@ pub struct LotFrameStatus {
     pub distant_world_terrain_mesh_draws: usize,
     /// Whether the authored sea surface was submitted in the main camera.
     pub sea_surface_drawn: bool,
+    /// Whether the streets around the lot were submitted in the main camera.
+    pub streets_drawn: bool,
     /// Camera-visible neighboring lots drawn with their authored distance models.
     pub neighborhood_lod_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
@@ -374,6 +376,7 @@ pub struct OpenLot {
     exterior_terrain: Vec<ExteriorTerrainChunk>,
     distant_terrain: Vec<WorldContextMesh>,
     sea: Option<SeaSurface>,
+    streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
@@ -1026,6 +1029,7 @@ fn prepare_open_lot(
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
     let mut sea = None;
+    let mut streets = None;
     let mut neighborhood_lods = Vec::new();
     if let Some(((world, ground), origin_y)) = world_source
         .as_deref()
@@ -1086,7 +1090,16 @@ fn prepare_open_lot(
                     distant_terrain = context.terrain;
                     neighborhood_lods = context.neighbors;
                     structure_issues.extend(context.issues);
-                    match prepare_sea(gpu, preview, assets.vfs(), source, context.remaining_bytes) {
+                    let mut remaining = context.remaining_bytes;
+                    match prepare_streets(gpu, preview, assets.vfs(), source, remaining) {
+                        Ok(Some((mesh, bytes))) => {
+                            streets = Some(mesh);
+                            remaining -= bytes;
+                        }
+                        Ok(None) => {}
+                        Err(error) => structure_issues.push(format!("World streets: {error:#}")),
+                    }
+                    match prepare_sea(gpu, preview, assets.vfs(), source, remaining) {
                         Ok(mesh) => sea = Some(mesh),
                         Err(error) => {
                             structure_issues.push(format!("World sea surface: {error:#}"))
@@ -1229,6 +1242,7 @@ fn prepare_open_lot(
         exterior_terrain,
         distant_terrain,
         sea,
+        streets,
         clear_noon_lighting: false,
         neighborhood_lods,
         saved_exterior,
@@ -1457,6 +1471,29 @@ fn prepare_sea(
         surface: WorldContextMesh::new(mesh, &sea.mesh),
         surface_y: sea.surface_y,
     })
+}
+
+/// Uploads the streets near the selected lot with their textures, returning the bytes used.
+fn prepare_streets(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    vfs: &Vfs,
+    source: NeighborhoodSource<'_>,
+    budget: usize,
+) -> Result<Option<(WorldContextMesh, usize)>> {
+    let Some(streets) = installed::roads::load(source.world, vfs, source.origin, source.heading)?
+    else {
+        return Ok(None);
+    };
+    let bytes = streets.mesh.buffer_bytes() + streets.texture_bytes();
+    ensure!(
+        bytes <= budget,
+        "streets exceed the remaining world context budget"
+    );
+    let materials = preview.upload_images(device, queue, &streets.textures);
+    let assignments: Vec<_> = (0..streets.textures.len()).map(Some).collect();
+    let mesh = preview.upload(device, &streets.mesh, &materials, &assignments)?;
+    Ok(Some((WorldContextMesh::new(mesh, &streets.mesh), bytes)))
 }
 
 fn plan_neighborhood_lods(
@@ -1713,6 +1750,11 @@ impl OpenLot {
     /// Whether the installed sea geometry and its authored material are resident.
     pub fn has_sea_surface(&self) -> bool {
         self.sea.is_some()
+    }
+
+    /// Whether streets around the installed lot were built from the world's roads.
+    pub fn has_streets(&self) -> bool {
+        self.streets.is_some()
     }
 
     /// Number of neighboring lot distance models with authored textures uploaded.
@@ -2093,6 +2135,7 @@ impl OpenLot {
                     self.distant_terrain
                         .iter()
                         .chain(&self.neighborhood_lods)
+                        .chain(&self.streets)
                         .filter_map(|mesh| {
                             mesh.batch_if_visible(|bounds| {
                                 views.iter().any(|view| view.aabb_visible(bounds))
@@ -2242,6 +2285,12 @@ impl OpenLot {
                 .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
         );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
+        let streets = self
+            .streets
+            .as_ref()
+            .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
+        let streets_drawn = streets.is_some();
+        surfaces.extend(streets);
         let sea = self
             .sea
             .as_ref()
@@ -2277,6 +2326,7 @@ impl OpenLot {
             world_terrain_mesh_draws,
             distant_world_terrain_mesh_draws,
             sea_surface_drawn,
+            streets_drawn,
             neighborhood_lod_draws,
             used_world_terrain_shadow,
             world_terrain_shadow_casters,

@@ -11,6 +11,7 @@ mod placements;
 pub mod room_grid;
 pub mod world_ground;
 pub mod world_mesh;
+pub mod world_roads;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
     PlacementTransform, Placements,

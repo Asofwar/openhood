@@ -21,6 +21,7 @@ pub(super) mod lot_context;
 pub(super) mod lot_paint;
 pub(super) mod openings;
 pub(super) mod paint_mip;
+pub(super) mod roads;
 pub(super) mod roofs;
 mod rooms;
 pub(super) mod sea_material;
