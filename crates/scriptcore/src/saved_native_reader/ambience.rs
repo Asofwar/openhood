@@ -41,9 +41,9 @@ pub(crate) struct World {
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
     /// Floors of the saved lots for the scene ray, loaded on first use.
-    floor_lots: Option<Vec<crate::save_handles::PuddleLot>>,
-    /// The camera of the last scene ray and where it met the ground.
-    scene: Option<(View, Option<[f32; 3]>)>,
+    floor_lots: Option<Vec<(u64, crate::save_handles::PuddleLot)>>,
+    /// The last scene ray.
+    scene: Option<Scene>,
 }
 
 /// Build the layers of the active world. `world` is the stem of the world
@@ -73,6 +73,7 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
         crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
     crate::lunar_cycle::with(|moon| moon.load_day(moon_day.unwrap_or(0)));
     crate::weather::reset(world_mode);
+    crate::display_levels::reset();
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             reader.ambient_sources.clear();
@@ -166,20 +167,14 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
 /// Where the view ray first meets the terrain or a lot floor. The ray is
 /// cast again only when the camera moves; otherwise the last hit holds.
 fn scene_hit(
-    scene: &mut Option<(View, Option<[f32; 3]>)>,
-    floor_lots: &mut Option<Vec<crate::save_handles::PuddleLot>>,
+    scene: &mut Option<Scene>,
+    floor_lots: &mut Option<Vec<(u64, crate::save_handles::PuddleLot)>>,
     package: Option<Arc<Package>>,
     probe: &Probe<'_>,
     view: View,
 ) -> Option<[f32; 3]> {
     use crate::scene_ray::{self, Ray, MOVE_TOLERANCE};
 
-    let moved = |a: [f32; 3], b: [f32; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > MOVE_TOLERANCE);
-    if let Some((last, hit)) = *scene {
-        if !moved(last.eye, view.eye) && !moved(last.target, view.target) {
-            return hit;
-        }
-    }
     let lots = floor_lots.get_or_insert_with(|| {
         let Some(package) = package else {
             return Vec::new();
@@ -189,15 +184,82 @@ fn scene_hit(
             .lots
             .iter()
             .filter(|&&lot| lot != probe.global)
-            .filter_map(|&lot| crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()?)
+            .filter_map(|&lot| {
+                let floors = crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()??;
+                Some((lot, floors))
+            })
             .collect()
     });
+    // Each lot's floors above its shown level are switched off.
+    let shown: Vec<Shown<'_>> = lots
+        .iter()
+        .map(|(lot, floors)| Shown {
+            floors,
+            top: probe.package.and_then(|package| {
+                crate::display_levels::with_lot(
+                    *lot,
+                    || super::display_level::load(package, *lot),
+                    |levels| levels.current,
+                )
+            }),
+        })
+        .collect();
+    // The ray is cast again when the camera moves or a lot changes the
+    // level it shows.
+    let tops: Vec<Option<i32>> = shown.iter().map(|lot| lot.top).collect();
+    let moved = |a: [f32; 3], b: [f32; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > MOVE_TOLERANCE);
+    if let Some(last) = scene.as_ref() {
+        if !moved(last.view.eye, view.eye)
+            && !moved(last.view.target, view.target)
+            && last.tops == tops
+        {
+            return last.hit;
+        }
+    }
     let hit = Ray::view(view.eye, view.target).and_then(|ray| {
         let terrain = probe.routing.map(|routing| &routing.heightmap);
-        scene_ray::cast(ray, terrain, lots.iter()).map(|t| ray.at(t))
+        scene_ray::cast(ray, terrain, shown.iter()).map(|t| ray.at(t))
     });
-    *scene = Some((view, hit));
+    *scene = Some(Scene { view, tops, hit });
     hit
+}
+
+/// The camera and shown levels of the last scene ray, and where it met the
+/// ground.
+pub(crate) struct Scene {
+    view: View,
+    tops: Vec<Option<i32>>,
+    hit: Option<[f32; 3]>,
+}
+
+/// A lot's floors up to its shown level.
+struct Shown<'a> {
+    floors: &'a crate::save_handles::PuddleLot,
+    /// The shown level; `None` leaves every level on.
+    top: Option<i32>,
+}
+
+impl crate::scene_ray::FloorLot for Shown<'_> {
+    fn dimensions(&self) -> [u32; 2] {
+        crate::scene_ray::FloorLot::dimensions(self.floors)
+    }
+
+    fn levels(&self) -> [i32; 2] {
+        let [low, high] = crate::scene_ray::FloorLot::levels(self.floors);
+        [low, self.top.map_or(high, |top| top.min(high))]
+    }
+
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
+        crate::scene_ray::FloorLot::floor(self.floors, level, point)
+    }
+
+    fn has_floor(&self, level: i32, tile: [i32; 2], sector: u8) -> bool {
+        crate::scene_ray::FloorLot::has_floor(self.floors, level, tile, sector)
+    }
+
+    fn frame(&self) -> ([f32; 3], f32) {
+        crate::scene_ray::FloorLot::frame(self.floors)
+    }
 }
 
 /// The placed objects whose catalog record names an emitter type, at their
@@ -267,9 +329,17 @@ impl Probe<'_> {
 }
 
 impl ProbeWorld for Probe<'_> {
+    /// The active lot shows a level below the ground.
     fn basement_shown(&self) -> bool {
-        // Level visibility is not modelled; the view shows the ground floor.
-        false
+        let (Some(lot), Some(package)) = (crate::display_levels::active(), self.package) else {
+            return false;
+        };
+        crate::display_levels::with_lot(
+            lot,
+            || super::display_level::load(package, lot),
+            |levels| levels.basement_shown(),
+        )
+        .unwrap_or(false)
     }
 
     fn inside(&self, point: [f32; 3]) -> bool {

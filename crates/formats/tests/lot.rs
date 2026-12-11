@@ -101,6 +101,7 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.dimensions, [25, 40]);
         assert_eq!(lot.origin, [10., 2., -15.]);
         assert_eq!(lot.heading, 1.);
+        assert_eq!(lot.display_level, 3);
         assert_eq!(lot.class, 1);
         assert_eq!(lot.subtype, (version >= 43).then_some(9));
         assert_eq!(lot.tail, [7, 8]);
@@ -469,7 +470,10 @@ fn descriptor(version: u16) -> Vec<u8> {
     }
     bytes.extend([10f32, 2., -15., 1.].into_iter().flat_map(f32::to_le_bytes));
     words(&mut bytes, &[25, 40]);
-    bytes.extend([0; 24]);
+    // Level range, two floats, the display level and a word.
+    bytes.extend([0; 16]);
+    words(&mut bytes, &[3]);
+    bytes.extend([0; 4]);
     words(&mut bytes, &[1]);
     bytes.extend([b'N', 0]);
     words(&mut bytes, &[0, 1]);
