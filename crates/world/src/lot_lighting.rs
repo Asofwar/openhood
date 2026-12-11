@@ -258,6 +258,104 @@ impl Light {
     }
 }
 
+impl Light {
+    /// Scalar of the tube and area lights: no cosine term.
+    fn unlit_scalar(self, distance: f32) -> f32 {
+        self.scalar(1.0, distance * distance)
+    }
+
+    /// `Tube` evaluate `0x6BFA70` with its nearest vector `0x6BD100`.
+    pub fn tube(self, p: V3, n: V3, wrap: f32, tube: TubeAxis) -> V3 {
+        let a = self.position;
+        let e = sub(tube.end, a);
+        let w = sub(p, a);
+        let t = dot(e, w);
+        let u = if t < 0.0 {
+            w
+        } else if t > tube.length * tube.length {
+            sub(p, tube.end)
+        } else {
+            sub(w, scale(e, t / dot(e, e)))
+        };
+        let u2 = dot(u, u);
+        let r = rsqrt(u2, 2);
+        let distance = if u2 == 0.0 { 0.0 } else { r * u2 };
+        let unit = scale(u, -r);
+        let cos = (dot(unit, n) * (1.0 - wrap) + wrap).max(0.0);
+        let value = self.unlit_scalar(distance);
+        scale(self.color, value * cos)
+    }
+
+    /// `RectArea` (`0x6BFBA0`) or `DiscArea` (`0x6BFDC0`) evaluate.
+    pub fn area(self, p: V3, area: AreaShape) -> V3 {
+        let v = sub(self.position, p);
+        let q = [dot(area.x, v), dot(area.y, v), dot(area.normal, v)];
+        let c = match area.extent {
+            AreaExtent::Rect { half } => [
+                q[0].max(-half[0]).min(half[0]),
+                q[1].max(-half[1]).min(half[1]),
+                0.0,
+            ],
+            AreaExtent::Disc {
+                radius_squared,
+                radius,
+            } => {
+                let c = [q[0], q[1], 0.0];
+                let s = dot(c, c);
+                if s > radius_squared {
+                    scale(c, rcp(s.sqrt()) * radius)
+                } else {
+                    c
+                }
+            }
+        };
+        let diff = sub(q, c);
+        let d2 = dot(diff, diff);
+        let value = self.unlit_scalar(d2.sqrt());
+        let facing = (diff[2] * rsqrt(d2, 2)).clamp(0.0, 1.0);
+        scale(self.color, value * facing)
+    }
+}
+
+/// `Tube` segment fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TubeAxis {
+    /// Second end `+0x170`; the first is the light position.
+    pub end: V3,
+    /// `+0x1A0`, the length the projection is compared with.
+    pub length: f32,
+}
+
+/// Area light frame `+0x170`, `+0x190`, `+0x180`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaShape {
+    /// First in-plane axis `+0x170`.
+    pub x: V3,
+    /// Second in-plane axis `+0x190`.
+    pub y: V3,
+    /// Facing axis `+0x180`.
+    pub normal: V3,
+    /// Rectangle or disc extent.
+    pub extent: AreaExtent,
+}
+
+/// Area light extent from `+0x1A0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AreaExtent {
+    /// Half sizes `+0x1A0`, `+0x1A4`.
+    Rect {
+        /// Half width and half height.
+        half: [f32; 2],
+    },
+    /// Squared radius `+0x1A0` and radius `+0x1A4`.
+    Disc {
+        /// Squared radius.
+        radius_squared: f32,
+        /// Radius.
+        radius: f32,
+    },
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -408,5 +506,44 @@ mod tests {
         let side = light.shaded_lamp([2.0, 2.0, 0.0], [-1.0, 0.0, 0.0], 0.0, shade);
         let side_bulb = light.bare_bulb([2.0, 2.0, 0.0], [-1.0, 0.0, 0.0], 0.0);
         assert!((side[0] - side_bulb[0] * 0.5).abs() < 1e-6);
+    }
+    #[test]
+    fn tube_and_area_lights_use_the_nearest_point() {
+        let light = Light {
+            position: [0.0, 2.0, 0.0],
+            intensity: 4.0,
+            gain: 1.0,
+            color: [1.0; 3],
+        };
+        let up = [0.0, 1.0, 0.0];
+        let tube = TubeAxis {
+            end: [4.0, 2.0, 0.0],
+            length: 4.0,
+        };
+        let below = light.tube([2.0, 0.0, 0.0], up, 0.0, tube);
+        assert!((below[0] - 4.0 * 0.25 * LIGHT_SCALE).abs() < 1e-6);
+        let past = light.tube([6.0, 0.0, 0.0], up, 0.0, tube);
+        let corner = 4.0 * (1.0 / 8.0) * LIGHT_SCALE * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((past[0] - corner).abs() < 1e-6);
+        let area = AreaShape {
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 0.0, 1.0],
+            normal: [0.0, 1.0, 0.0],
+            extent: AreaExtent::Rect { half: [1.0, 1.0] },
+        };
+        let under = light.area([0.5, 0.0, 0.0], area);
+        assert!((under[0] - 4.0 * 0.25 * LIGHT_SCALE).abs() < 1e-6);
+        assert_eq!(light.area([0.0, 4.0, 0.0], area), [0.0; 3]);
+        let disc = AreaShape {
+            extent: AreaExtent::Disc {
+                radius_squared: 1.0,
+                radius: 1.0,
+            },
+            ..area
+        };
+        let far = light.area([3.0, 0.0, 0.0], disc);
+        let d2 = 4.0 + 4.0;
+        let expected = 4.0 / d2 * LIGHT_SCALE * (2.0 / d2.sqrt());
+        assert!((far[0] - expected).abs() < 1e-6);
     }
 }
