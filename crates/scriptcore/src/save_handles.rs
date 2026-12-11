@@ -967,6 +967,21 @@ pub(super) fn lot_location_on_lot(
 /// of a lot tile. `0xAF9770` keeps the low byte of each floored coordinate,
 /// which `0xC05430` reads back signed, and the corner falls in the sector
 /// `0xAF9580` codes as 8. A tile or level outside the grid gives -1.
+/// The lowest level of the mounted save's lot description (`Lot+0x17C`).
+pub(super) fn lot_lowest_level(lot_id: u64) -> Option<i32> {
+    let key = Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    };
+    save_resource_scope::with_resource(
+        &key,
+        |data| Ok(lot::parse_description(data)?.level_range[0]),
+    )
+    .ok()
+    .flatten()
+}
+
 pub(super) fn room_at_lot_tile(
     package: &oh_dbpf::Package,
     lot_id: u64,

@@ -239,9 +239,13 @@ pub(super) struct SavedPlacedLocation {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_saved_lot_spatial_readiness(lot: u64) -> i32 {
+    #[cfg(native_stubs)]
+    let lowest = crate::save_handles::lot_lowest_level(lot);
+    #[cfg(not(native_stubs))]
+    let lowest = None;
     let status = match READERS.lock() {
-        Ok(readers) => match &readers.active {
-            Some(reader) => lot_spatial_readiness(reader, lot),
+        Ok(mut readers) => match readers.active.as_mut() {
+            Some(reader) => walk_lot_objects(reader, lot, lowest),
             None => LotDetailStatus::Pending,
         },
         Err(_) => LotDetailStatus::Failed,
@@ -249,21 +253,80 @@ pub extern "system" fn oh_saved_lot_spatial_readiness(lot: u64) -> i32 {
     status as i32
 }
 
-fn lot_spatial_readiness(reader: &Reader, lot: u64) -> LotDetailStatus {
+/// Detail stage `0x12` (`0xACB130`): the lot visits every object in its
+/// cell grid and sets VisualState bit `0x40` when the lot is the world's
+/// active lot (`0x960F90`). The cell grid holds the lot manager's objects
+/// with a Location from the lowest level up (`0xACD140`). Location's wall
+/// cutout refresh (`0xB105B0`) and event `0x068F4078` belong to the renderer.
+fn walk_lot_objects(reader: &mut Reader, lot: u64, lowest: Option<i32>) -> LotDetailStatus {
     if !reader.lot_ids.contains(&lot) {
         return LotDetailStatus::Unknown;
     }
-    // The stock callback walks this lot's cells and updates wall cutouts
-    // and visibility on the selected native objects before signalling the renderer.
-    if reader.world.iter().any(|object| object.group == lot)
-        || reader
-            .locations
-            .values()
-            .any(|location| location.lot == lot)
-    {
-        return LotDetailStatus::Unknown;
+    #[cfg(native_stubs)]
+    let active = crate::display_levels::active() == Some(lot);
+    #[cfg(not(native_stubs))]
+    let active = false;
+    if set_lot_objects_active(reader, lot, lowest, active) {
+        LotDetailStatus::Complete
+    } else {
+        LotDetailStatus::Unknown
     }
-    LotDetailStatus::Complete
+}
+
+fn set_lot_objects_active(reader: &mut Reader, lot: u64, lowest: Option<i32>, on: bool) -> bool {
+    let Some(members) = lot_cell_objects(reader, lot, lowest) else {
+        return false;
+    };
+    for guid in members {
+        reader.world.set_on_active_lot(guid, on);
+    }
+    true
+}
+
+/// `0xACBBA0`, run by `World_SetActiveLotImpl` for an ordinary lot.
+#[cfg(native_stubs)]
+fn mark_active_lot_objects(lot: u64, on: bool) {
+    let lowest = crate::save_handles::lot_lowest_level(lot);
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.lot_ids.contains(&lot) && !set_lot_objects_active(reader, lot, lowest, on) {
+        *reader
+            .unimplemented
+            .entry("World_SetActiveLotImpl")
+            .or_default() += 1;
+    }
+}
+
+/// The objects in the lot's cell grid, or `None` when membership is unknown.
+fn lot_cell_objects(reader: &Reader, lot: u64, lowest: Option<i32>) -> Option<Vec<u64>> {
+    let mut members = Vec::new();
+    for object in reader.world.iter() {
+        #[cfg(native_stubs)]
+        let manager = manager_of_object(reader, object.guid);
+        #[cfg(not(native_stubs))]
+        let manager = Some(object.group);
+        if in_lot_cells(manager == Some(lot), object.location, lowest)? {
+            members.push(object.guid);
+        }
+    }
+    Some(members)
+}
+
+/// `0xACD140` files an object of the lot's manager with a Location in the
+/// cells of each of its levels from the lot's lowest one up.
+fn in_lot_cells(
+    managed: bool,
+    location: Option<oh_world::native_objects::NativeLocation>,
+    lowest: Option<i32>,
+) -> Option<bool> {
+    match location {
+        Some(location) if managed => Some(location.level >= lowest?),
+        _ => Some(false),
+    }
 }
 
 /// Serialized state reconstructed into the service that owns each native type.
@@ -4078,6 +4141,25 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn lot_cells_hold_managed_located_objects_from_the_lowest_level() {
+        use oh_world::native_objects::NativeLocation;
+        let at = |level| {
+            Some(NativeLocation {
+                flags: 0,
+                x: 1.0,
+                z: 1.0,
+                level,
+            })
+        };
+        assert_eq!(in_lot_cells(true, at(0), Some(-1)), Some(true));
+        assert_eq!(in_lot_cells(true, at(-2), Some(-1)), Some(false));
+        assert_eq!(in_lot_cells(false, at(0), Some(0)), Some(false));
+        assert_eq!(in_lot_cells(true, None, Some(0)), Some(false));
+        assert_eq!(in_lot_cells(true, at(0), None), None);
+        assert_eq!(in_lot_cells(false, at(0), None), Some(false));
+    }
 
     #[test]
     fn a_frame_reports_each_unmanaged_object_once() {

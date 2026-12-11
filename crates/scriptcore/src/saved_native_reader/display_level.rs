@@ -35,7 +35,19 @@ pub(crate) fn display_level_info(lot: u64) -> [u8; 24] {
     bytes
 }
 
-/// `World_SetActiveLotImpl`.
+/// `World_SetActiveLotImpl` (`0x786B90` -> `0xC63040`): on a change the
+/// previous lot's objects lose VisualState bit `0x40` and the new lot's
+/// objects gain it (`0xACBBA0`).
 pub(crate) fn set_active_lot(lot: u64) {
+    let previous = display_levels::active().unwrap_or(0);
+    if previous == lot {
+        return;
+    }
+    if previous != 0 {
+        super::mark_active_lot_objects(previous, false);
+    }
     display_levels::set_active(lot);
+    if lot != 0 {
+        super::mark_active_lot_objects(lot, true);
+    }
 }

@@ -1506,6 +1506,21 @@ mod tests {
     }
 
     #[test]
+    fn the_active_lot_bit_lives_in_visual_state() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(5, None), object(6, None)])?;
+        world.restore_appearance(5, Appearance::from_catalog(true, true));
+        world.restore_appearance(6, Appearance::from_catalog(true, false));
+        assert_eq!(world.on_active_lot(5), Some(false));
+        assert_eq!(world.set_on_active_lot(5, true), Some(true));
+        assert_eq!(world.set_on_active_lot(5, true), Some(false));
+        assert_eq!(world.on_active_lot(5), Some(true));
+        assert_eq!(world.set_on_active_lot(6, true), None);
+        assert_eq!(world.set_on_active_lot(7, true), None);
+        Ok(())
+    }
+
+    #[test]
     fn alien_and_tan_fixups_are_stored_on_the_model() -> Result<()> {
         use super::appearance::{Appearance, ALIEN_FIXUP, TAN_FIXUP};
         let owner = 78;

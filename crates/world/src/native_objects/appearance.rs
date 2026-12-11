@@ -85,6 +85,9 @@ pub struct VisualState {
     pub propagate_fade: bool,
     /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
     pub never_fade: bool,
+    /// VisualState bit `0x40`: the object lies on the world's active lot.
+    /// The loader clears it; the lot object walks set it (`0x960F90`).
+    pub on_active_lot: bool,
     /// The ghost look last requested: its type, then the Sim's age, gender
     /// and species. A type above zero sets the ghost flag (`0x10000`).
     pub ghost: [u32; 2],
@@ -143,6 +146,7 @@ impl Appearance {
             visual: visual.map(|(geometry, argb)| VisualState {
                 propagate_fade: false,
                 never_fade: false,
+                on_active_lot: false,
                 ghost: [0; 2],
                 snow_blockers: 0,
                 geometry,
@@ -272,6 +276,29 @@ impl NativeObjects {
 
     /// `World_ObjectSetNeverFade` (`0x78CD20`, `0x95F4D0`) toggles VisualState bit
     /// `0x200`, which the loader also clears. The scene stores it as model flag `0x20`.
+    /// `0x960F90`: stores VisualState bit `0x40`. A change resends the
+    /// object's visibility state to the scene (`0x9601D0`). `None` without
+    /// a VisualState, otherwise whether the bit changed.
+    pub fn set_on_active_lot(&mut self, owner: u64, on: bool) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
+        if visual.on_active_lot == on {
+            return Some(false);
+        }
+        visual.on_active_lot = on;
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        Some(true)
+    }
+
+    /// VisualState bit `0x40`, or `None` without a VisualState.
+    pub fn on_active_lot(&self, owner: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.on_active_lot)
+    }
+
     pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {
         self.set_fade_flag(owner, enabled, FadeFlag::Never)
     }
