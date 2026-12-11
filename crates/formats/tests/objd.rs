@@ -122,17 +122,25 @@ fn preserves_directed_wall_cutout_rows_in_catalog_order() {
         for value in [x, -0.5, -x, -0.5] {
             records.extend(value.to_le_bytes());
         }
-        records.extend(0_u32.to_le_bytes());
-        records.extend(0_u32.to_le_bytes());
+        records.extend(u32::from(x > 0.).to_le_bytes()); // Mode.
+        records.extend(u32::from(x < 0.).to_le_bytes()); // Mask key index.
     }
     body.splice(count + 1..count + 1, records);
-    let bytes = keyed_resource(version, body, &[OBJK]);
+    let mask = Tgi {
+        type_id: 0x00B2_D882,
+        group: 0,
+        instance: 9,
+    };
+    let bytes = keyed_resource(version, body, &[OBJK, mask]);
     let cutouts = objd::wall_cutouts(&bytes).unwrap();
+    assert_eq!(objd::parse(&bytes).unwrap().wall_cutouts, cutouts);
+    assert_eq!([cutouts[0].mode, cutouts[1].mode], [0, 1]);
+    assert_eq!(cutouts[0].mask, Some(mask));
+    assert_eq!(cutouts[1].mask, Some(OBJK));
     assert_eq!(cutouts[0].start, [-0.5, -0.5]);
     assert_eq!(cutouts[0].end, [0.5, -0.5]);
     assert_eq!(cutouts[1].start, cutouts[0].end);
     assert_eq!(cutouts[1].end, cutouts[0].start);
-    assert_eq!(cutouts[1].mode, 0);
 }
 
 #[test]

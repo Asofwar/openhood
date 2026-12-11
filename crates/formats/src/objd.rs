@@ -44,7 +44,7 @@ pub struct Object {
     /// The sole nonzero SpeedTree key in the catalog record, if present.
     pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
-    pub wall_cutouts: Vec<WallCutout>,
+    pub wall_cutouts: Vec<DirectedWallCutout>,
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
     pub wall_placement: u32,
@@ -58,14 +58,6 @@ pub const WALL_MOUNTED: u32 = 0x4002;
 /// Observed on every fence gate and on no door or window.
 pub const FENCE_GATE: u32 = 0x1000;
 
-/// One wall mask and the four placement coordinates stored with it.
-#[derive(Debug, Clone, Copy)]
-pub struct WallCutout {
-    pub bounds: [f32; 4],
-    pub level_offset: i32,
-    pub mask: Option<Tgi>,
-}
-
 /// Catalog-controlled opening in a building surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cutout {
@@ -73,14 +65,18 @@ pub enum Cutout {
     Floor,
 }
 
-/// One directed wall cutout segment in catalog coordinates: the same 24-byte row
-/// as [`WallCutout`], read as two endpoints, a mode word and the mask key index.
+/// One directed wall cutout segment in catalog coordinates.
+///
+/// TS3W reads the fifth word as a mode, not as a level offset: the cutout applies on
+/// the object's own level. Every row in the installed catalogs has mode 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectedWallCutout {
     pub start: [f32; 2],
     pub end: [f32; 2],
     pub mode: u32,
     pub mask_key_index: u32,
+    /// The wall mask resolved from the key index, if it names a resource.
+    pub mask: Option<Tgi>,
 }
 
 impl Object {
@@ -98,59 +94,41 @@ impl Object {
 
 /// Reads catalog fields, the object key and material presets from a PC OBJD.
 pub fn parse(data: &[u8]) -> Result<Object, Error> {
-    Ok(parse_catalog(data, true)?.0)
+    parse_catalog(data, true)
 }
 
 /// Reads an OBJD's indexed model link without decoding its material presets.
 pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
-    Ok(parse_catalog(data, false)?.0.model_link)
+    Ok(parse_catalog(data, false)?.model_link)
 }
 
 /// Reads the spatial cutout selector without decoding material presets.
 pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
-    Ok(parse_catalog(data, false)?.0.cutout)
+    Ok(parse_catalog(data, false)?.cutout)
 }
 
 /// Reads the directed cutout rows in their serialized order.
 pub fn wall_cutouts(data: &[u8]) -> Result<Vec<DirectedWallCutout>, Error> {
-    let (_, records) = parse_catalog(data, false)?;
-    records
-        .chunks_exact(24)
-        .map(|row| {
-            let mut row = Reader(row);
-            let mut point = || Ok([f32::from_bits(row.word()?), f32::from_bits(row.word()?)]);
-            let start = point()?;
-            let end = point()?;
-            if !start.into_iter().chain(end).all(f32::is_finite) {
-                return Err(Error::Invalid("wall cutout coordinates"));
-            }
-            Ok(DirectedWallCutout {
-                start,
-                end,
-                mode: row.word()?,
-                mask_key_index: row.word()?,
-            })
-        })
-        .collect()
+    Ok(parse_catalog(data, false)?.wall_cutouts)
 }
 
 /// Reads the ambient emitter type without decoding material presets.
 pub fn ambience(data: &[u8]) -> Result<u32, Error> {
-    Ok(parse_catalog(data, false)?.0.ambience)
+    Ok(parse_catalog(data, false)?.ambience)
 }
 
 /// VisualState uses bit thirteen of the secondary catalog flags when restoring snow.
 pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
-    Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 13) != 0)
+    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 13) != 0)
 }
 
 /// TS3W builds a lot's greenhouse around an object whose catalog entry has
 /// bit 17 of the secondary flags (`0xB01FC0`).
 pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
-    Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 17) != 0)
+    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
 }
 
-fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), Error> {
+fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
@@ -196,20 +174,28 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
     let wall_placement =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let cutouts = usize::from(body.byte()?);
-    let wall_rows = body.take(cutouts * 24)?;
-    let mut wall_cutouts = Vec::with_capacity(cutouts);
-    for row in wall_rows.chunks_exact(24) {
-        let mut row = Reader(row);
-        let mut float = || row.word().map(f32::from_bits);
-        let bounds = [float()?, float()?, float()?, float()?];
-        let level_offset = row.word()? as i32;
-        let index = row.count()?;
-        wall_cutouts.push(WallCutout {
-            bounds,
-            level_offset,
-            mask: lookup(&keys, index).ok().flatten(),
-        });
-    }
+    let wall_cutouts = body
+        .take(cutouts * 24)?
+        .chunks_exact(24)
+        .map(|row| {
+            let mut row = Reader(row);
+            let mut point = || Ok([f32::from_bits(row.word()?), f32::from_bits(row.word()?)]);
+            let start = point()?;
+            let end = point()?;
+            if !start.into_iter().chain(end).all(f32::is_finite) {
+                return Err(Error::Invalid("wall cutout coordinates"));
+            }
+            let mode = row.word()?;
+            let mask_key_index = row.word()?;
+            Ok(DirectedWallCutout {
+                start,
+                end,
+                mode,
+                mask_key_index,
+                mask: lookup(&keys, mask_key_index as usize).ok().flatten(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     body.skip(5)?; // Script flag and diagonal model index.
     let ambience = body.word()?;
     let room_categories = body.word()?;
@@ -222,33 +208,30 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
     let speedtree = plants
         .next()
         .filter(|first| plants.all(|key| key == *first));
-    Ok((
-        Object {
-            name_key,
-            internal_name,
-            instance_name,
-            price,
-            show_in_catalog,
-            secondary_flags,
-            function_categories,
-            room_categories,
-            build_categories,
-            model_link,
-            cutout: if cutouts > 0 {
-                Some(Cutout::Wall)
-            } else if object_flags & (1 << 25) != 0 {
-                Some(Cutout::Floor)
-            } else {
-                None
-            },
-            ambience,
-            speedtree,
-            materials,
-            wall_cutouts,
-            wall_placement,
+    Ok(Object {
+        name_key,
+        internal_name,
+        instance_name,
+        price,
+        show_in_catalog,
+        secondary_flags,
+        function_categories,
+        room_categories,
+        build_categories,
+        model_link,
+        cutout: if cutouts > 0 {
+            Some(Cutout::Wall)
+        } else if object_flags & (1 << 25) != 0 {
+            Some(Cutout::Floor)
+        } else {
+            None
         },
-        wall_rows,
-    ))
+        ambience,
+        speedtree,
+        materials,
+        wall_cutouts,
+        wall_placement,
+    })
 }
 
 /// Shape and fallback materials from a version-two Catalog Roof Style resource.

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat2, Vec2};
 use oh_dbpf::Tgi;
-use oh_formats::objd::{self, WallCutout};
+use oh_formats::objd::{self, DirectedWallCutout};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
 use oh_world::lot::{LotSpec, ObjectSpec, Opening, WallSpec};
@@ -37,11 +37,12 @@ pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, BTreeSet<u32>
             let Some(texture) = cut.mask else {
                 continue;
             };
+            // The same mask stored in both directions cuts the wall once.
             if cuts[..index].iter().any(|earlier| {
                 earlier.mask == cut.mask
-                    && earlier.level_offset == cut.level_offset
-                    && earlier.bounds
-                        == [cut.bounds[2], cut.bounds[3], cut.bounds[0], cut.bounds[1]]
+                    && earlier.mode == cut.mode
+                    && earlier.start == cut.end
+                    && earlier.end == cut.start
             }) {
                 continue;
             }
@@ -80,7 +81,7 @@ pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, BTreeSet<u32>
     (issues, on_wall)
 }
 
-fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<WallCutout>, bool)> {
+fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<DirectedWallCutout>, bool)> {
     let entry = vfs
         .get(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
@@ -89,12 +90,13 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<WallCutout>, bool)> {
     Ok((object.wall_cutouts, on_wall))
 }
 
-fn cut_line(object: &ObjectSpec, cut: &WallCutout) -> Option<(u32, Vec2, Vec2)> {
-    if object.position[1].abs() > GRID_EPSILON {
+fn cut_line(object: &ObjectSpec, cut: &DirectedWallCutout) -> Option<(u32, Vec2, Vec2)> {
+    // TS3W cuts on the object's own level; only mode 0 occurs in the installed catalogs.
+    if object.position[1].abs() > GRID_EPSILON || cut.mode != 0 {
         return None;
     }
-    let level = object.level.checked_add_signed(cut.level_offset)?;
-    let [ax, az, bx, bz] = cut.bounds;
+    let level = object.level;
+    let ([ax, az], [bx, bz]) = (cut.start, cut.end);
     let [x, _, z] = object.position;
     let origin = Vec2::new(x, z);
     let rotation = Mat2::from_angle(-object.yaw);
@@ -199,4 +201,40 @@ fn read_mask(vfs: &Vfs, key: Tgi) -> Result<Vec<Opening>> {
             ],
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use oh_world::lot::AssetKey;
+
+    use super::*;
+
+    #[test]
+    fn cuts_on_the_object_level_whatever_the_mode_word_would_add() {
+        let object = ObjectSpec {
+            id: 1,
+            level: 2,
+            room: None,
+            model: AssetKey(Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0,
+            }),
+            position: [4., 0., 6.],
+            yaw: 0.,
+            scale: 1.,
+        };
+        let mut cut = DirectedWallCutout {
+            start: [-0.5, -0.5],
+            end: [0.5, -0.5],
+            mode: 0,
+            mask_key_index: 1,
+            mask: None,
+        };
+        let (level, a, b) = cut_line(&object, &cut).unwrap();
+        assert_eq!(level, 2);
+        assert_eq!((a, b), (Vec2::new(3.5, 5.5), Vec2::new(4.5, 5.5)));
+        cut.mode = 1;
+        assert!(cut_line(&object, &cut).is_none());
+    }
 }
