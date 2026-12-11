@@ -156,6 +156,9 @@ struct Reader {
     /// Objects whose scripts asked the simulator for a reset.
     #[cfg(native_stubs)]
     reset_requests: BTreeSet<u64>,
+    /// Dynamic objects added to an object manager so far.
+    #[cfg(native_stubs)]
+    manager_adds: u64,
     #[cfg(any(native_stubs, test))]
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
@@ -339,6 +342,8 @@ impl SavedNativeReader {
             inventory_managers: HashMap::new(),
             #[cfg(native_stubs)]
             reset_requests: BTreeSet::new(),
+            #[cfg(native_stubs)]
+            manager_adds: 0,
             #[cfg(any(native_stubs, test))]
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -1298,6 +1303,9 @@ struct DynamicObject {
     published: bool,
     #[cfg(native_stubs)]
     manager: Option<u64>,
+    /// When the object joined its manager, counted per load.
+    #[cfg(native_stubs)]
+    manager_order: u64,
     #[cfg(native_stubs)]
     has_transform: bool,
     #[cfg(native_stubs)]
@@ -1603,6 +1611,8 @@ pub(crate) fn add_object_to_managers(
             return None;
         }
         dynamic.manager = Some(manager);
+        reader.manager_adds += 1;
+        dynamic.manager_order = reader.manager_adds;
         Some(())
     })();
     if placed.is_none() {
@@ -3127,6 +3137,54 @@ fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
     })
 }
 
+/// `Query_GetGlobalObjects` (`0x749DD0`): the objects of a type that the
+/// global object manager holds, in its list order.
+#[cfg(native_stubs)]
+pub(crate) fn query_global(type_token: *mut c_void) -> *mut c_void {
+    if type_token.is_null() {
+        return std::ptr::null_mut();
+    }
+    QueryCandidates::from_reader(|reader, candidates| {
+        let global = reader.global_object_group;
+        let saved = reader.world.iter().filter(|object| {
+            object.group == global
+                && object.managed_record.is_some()
+                && !reader.dynamic.contains_key(&object.guid)
+                && !reader.inventory_managers.contains_key(&object.guid)
+        });
+        let added = reader
+            .dynamic
+            .iter()
+            .filter(|(_, dynamic)| dynamic.manager == Some(global))
+            .map(|(&guid, dynamic)| (dynamic.manager_order, guid));
+        candidates.confirmed = manager_list(saved.map(|object| object.guid), added);
+    })
+    .map_or(std::ptr::null_mut(), |candidates| {
+        candidates.result(
+            type_token,
+            "Query_GetGlobalObjects",
+            QUERY_LOOKUP.get().copied(),
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// A manager's object list (`Lot+0x14`): the objects loaded into it in saved
+/// order, then later additions in the order they joined. Adding appends
+/// (`0xAA8FB0`) and removing keeps the order of the rest (`0xC70150`,
+/// `0x5C0970`).
+#[cfg(any(native_stubs, test))]
+fn manager_list(
+    saved: impl Iterator<Item = u64>,
+    added: impl Iterator<Item = (u64, u64)>,
+) -> Vec<u64> {
+    let mut added: Vec<_> = added.collect();
+    added.sort_unstable();
+    saved
+        .chain(added.into_iter().map(|(_, guid)| guid))
+        .collect()
+}
+
 /// Queries the restored ordinary lot roster in its saved order.
 #[cfg(native_stubs)]
 pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut c_void {
@@ -3911,5 +3969,11 @@ mod tests {
         assert!(requests.is_empty());
         assert!(!apply_reset_state(&mut requests, 7, 2));
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn a_manager_lists_loaded_objects_then_additions_in_join_order() {
+        let list = manager_list([5, 3].into_iter(), [(2, 40), (1, 90)].into_iter());
+        assert_eq!(list, [5, 3, 90, 40]);
     }
 }

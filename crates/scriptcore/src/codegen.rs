@@ -316,6 +316,11 @@ fn native_forwarder(
                 &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
                 "crate::saved_native_reader::query_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
             ),
+            ("ScriptCore.Queries", "Query_GetGlobalObjects") => (
+                Pointer,
+                &[Pointer],
+                "crate::saved_native_reader::query_global(_arg0)",
+            ),
             ("ScriptCore.Queries", "Query_GetObjectsOnLot") => (
                 Pointer,
                 &[Pointer, Scalar("u64"), Scalar("i32")],
