@@ -8,8 +8,6 @@
 
 use std::sync::Mutex;
 
-/// Sky states in the order of the cloudiness scale.
-pub(crate) const STATES: [&str; 5] = ["clear", "partlycloudy", "overcast", "stormy", "custom"];
 /// Sky hours between two random cloudiness values, unless the sky settings
 /// say otherwise.
 pub(crate) const DEFAULT_INTERVAL: f32 = 8.;
@@ -48,15 +46,81 @@ pub(crate) fn probability_weight(bytes: &[u8]) -> Option<f32> {
     ini_number(bytes, "ProbabilityWeight")
 }
 
-/// Sky state weights and the transition interval from a world's sky ini
-/// files, read through `ini` by name (such as `sky_clearsky`).
-pub(crate) fn sky_settings(ini: impl Fn(&str) -> Option<Vec<u8>>) -> ([f32; 5], f32) {
-    let weights = STATES.map(|state| {
-        ini(&format!("sky_{state}sky"))
-            .and_then(|bytes| probability_weight(&bytes))
-            .unwrap_or(0.)
+/// Texture type and group of a world's per-state environment maps.
+pub(crate) const ENVIRONMENT_TEXTURE_TYPE: u32 = 0x00B2_D882;
+pub(crate) const ENVIRONMENT_TEXTURE_GROUP: u32 = 0x0076_A684;
+/// `ProbabilityWeight` of a settings file without the key: full weight
+/// on the scale the loader multiplies by.
+const MISSING_WEIGHT: f32 = 255.;
+
+/// The environment names of the sky states.
+const ENVIRONMENT_STATES: [&str; 5] = ["Clear", "PartlyCloudy", "Overcast", "Stormy", "Special"];
+/// The fallback sky names of the sky states.
+const SKY_STATES: [&str; 5] = ["Clear", "PartlyCloudy", "Overcast", "Stormy", "Custom"];
+
+/// Where a world keeps the settings of each sky state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StateFiles {
+    /// `WorldEnvt_<state>`: the world's environment map; when the world has
+    /// it, the settings come from `environment_ini`.
+    pub(crate) texture: String,
+    pub(crate) environment_ini: String,
+    /// `Sky_<state>Sky`: the shared settings of worlds without their own.
+    pub(crate) sky_ini: String,
+}
+
+/// The settings files of the five sky states for a world. The future world
+/// modes (1 and 2) use their own environment variants, and a few worlds
+/// carry a name prefix such as `DOT05_`.
+pub(crate) fn state_files(world_mode: u32, prefix: &str) -> [StateFiles; 5] {
+    let variant = match world_mode {
+        1 => "_Dumpster",
+        2 => "_Rainbow",
+        _ => "",
+    };
+    std::array::from_fn(|index| StateFiles {
+        texture: format!("{prefix}WorldEnvt_{}{variant}", ENVIRONMENT_STATES[index]),
+        environment_ini: format!(
+            "{prefix}WorldEnvtIni_{}{variant}",
+            ENVIRONMENT_STATES[index]
+        ),
+        sky_ini: format!("Sky_{}Sky", SKY_STATES[index]),
+    })
+}
+
+/// The settings name prefix of a world, by its world file stem.
+pub(crate) fn world_prefix(world: Option<&str>) -> &'static str {
+    match world
+        .map(|name| name.replace(' ', "").to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("luckypalms") => "DOT05_",
+        Some("sunlittides") => "DOT06_",
+        _ => "",
+    }
+}
+
+/// Sky state weights and the transition interval of a world. `has_texture`
+/// tells whether the world has an environment map; `ini` reads a settings
+/// file by name. A file without `ProbabilityWeight` weighs 255; a missing
+/// file 0.
+pub(crate) fn sky_settings(
+    files: &[StateFiles; 5],
+    has_texture: impl Fn(&str) -> bool,
+    ini: impl Fn(&str) -> Option<Vec<u8>>,
+) -> ([f32; 5], f32) {
+    let weights = std::array::from_fn(|index| {
+        let state = &files[index];
+        let name = if has_texture(&state.texture) {
+            &state.environment_ini
+        } else {
+            &state.sky_ini
+        };
+        ini(name).map_or(0., |bytes| {
+            probability_weight(&bytes).unwrap_or(MISSING_WEIGHT)
+        })
     });
-    let interval = ini("skycommon")
+    let interval = ini("SkyCommon")
         .and_then(|bytes| ini_number(&bytes, "WeatherRandomizeInterval"))
         .unwrap_or(DEFAULT_INTERVAL);
     (weights, interval)
@@ -291,16 +355,36 @@ mod tests {
     }
 
     #[test]
-    fn sky_settings_read_each_state_and_the_interval() {
-        let (weights, interval) = sky_settings(|name| match name {
-            "sky_clearsky" => Some(b"ProbabilityWeight=0.2".to_vec()),
-            "sky_partlycloudysky" => Some(b"ProbabilityWeight=0.35".to_vec()),
-            "skycommon" => Some(b"[MiscSkyParams]\nWeatherRandomizeInterval=6\n".to_vec()),
+    fn worlds_with_environment_maps_use_their_own_state_settings() {
+        let files = state_files(0, "");
+        assert_eq!(files[0].environment_ini, "WorldEnvtIni_Clear");
+        assert_eq!(files[4].sky_ini, "Sky_CustomSky");
+        assert_eq!(ini_instance("WorldEnvtIni_Clear"), 0x967B_C6C3_B380_8C00);
+        assert_eq!(
+            ini_instance(&state_files(1, "")[4].environment_ini),
+            0x9603_A9CB_B3C6_F357
+        );
+        assert_eq!(
+            ini_instance(&state_files(2, "")[0].environment_ini),
+            0x7F45_FAE2_45A1_B52B
+        );
+        assert_eq!(world_prefix(Some("Lucky Palms")), "DOT05_");
+        let ini = |name: &str| match name {
+            "WorldEnvtIni_Clear" => Some(b"[MiscParams]\nProbabilityWeight=0.2\n".to_vec()),
+            "WorldEnvtIni_Overcast" => Some(b"[MiscParams]\n".to_vec()),
+            "Sky_PartlyCloudySky" => Some(b"ProbabilityWeight=0.35".to_vec()),
+            "SkyCommon" => Some(b"[MiscSkyParams]\nWeatherRandomizeInterval=6\n".to_vec()),
             _ => None,
-        });
-        assert_eq!(weights, [0.2, 0.35, 0., 0., 0.]);
-        assert_eq!(interval, 6.);
-        assert_eq!(sky_settings(|_| None), ([0.; 5], DEFAULT_INTERVAL));
+        };
+        let with_maps = |name: &str| name.ends_with("Clear") || name.ends_with("Overcast");
+        assert_eq!(
+            sky_settings(&files, with_maps, ini),
+            ([0.2, 0.35, 255., 0., 0.], 6.)
+        );
+        assert_eq!(
+            sky_settings(&files, |_| false, |_| None),
+            ([0.; 5], DEFAULT_INTERVAL)
+        );
     }
 
     #[test]
@@ -325,19 +409,31 @@ mod tests {
                 }
             }
         }
-        let mut weighted = 0;
+        let mut own = 0;
+        let files = state_files(0, "");
         for world in &worlds {
             let package = oh_dbpf::Package::open(world)?;
-            let (weights, interval) = sky_settings(|name| {
-                let entry = package.entries().iter().find(|entry| {
-                    entry.tgi.type_id == SKY_INI_TYPE && entry.tgi.instance == ini_instance(name)
-                })?;
-                package.read(entry).ok().map(|bytes| bytes.into_owned())
-            });
+            let find = |type_id: u32, name: &str| {
+                package.entries().iter().find(|entry| {
+                    entry.tgi.type_id == type_id && entry.tgi.instance == ini_instance(name)
+                })
+            };
+            let (weights, interval) = sky_settings(
+                &files,
+                |name| find(ENVIRONMENT_TEXTURE_TYPE, name).is_some(),
+                |name| {
+                    let entry = find(SKY_INI_TYPE, name)?;
+                    package.read(entry).ok().map(|bytes| bytes.into_owned())
+                },
+            );
             assert!(interval > 0.);
-            weighted += usize::from(weights.iter().any(|w| *w > 0.));
+            own += usize::from(weights.iter().any(|w| *w > 0.));
         }
-        println!("{} worlds, {weighted} with sky state weights", worlds.len());
+        let weighted = own;
+        println!(
+            "{} worlds, {weighted} with their own sky state weights",
+            worlds.len()
+        );
         assert!(weighted > 0);
         Ok(())
     }

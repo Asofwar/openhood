@@ -1365,16 +1365,45 @@ fn stage_native_world(
         .as_deref()
         .and_then(crate::lunar_cycle::saved_world_mode)
         .unwrap_or(0);
-    let (sky_weights, sky_interval) = crate::clouds::sky_settings(|name| {
-        let installed = slot.installed_base().ok()?;
+    let sky_files = crate::clouds::state_files(
+        world_mode,
+        crate::clouds::world_prefix(slot.active_world_name()),
+    );
+    // The world package first, then its installed base and the game's
+    // packages; the shared state files lie loose in the installation.
+    let find = |type_id: u32, group: u32, name: &str| -> Option<Vec<u8>> {
         let key = Tgi {
-            type_id: crate::clouds::SKY_INI_TYPE,
-            group: 0,
+            type_id,
+            group,
             instance: crate::clouds::ini_instance(name),
         };
-        let entry = installed.entries().iter().find(|entry| entry.tgi == key)?;
-        installed.read(entry).ok().map(|bytes| bytes.into_owned())
-    });
+        let mut packages = vec![slot.active_world()];
+        packages.extend(slot.installed_base().ok());
+        for package in packages {
+            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
+                return package.read(entry).ok().map(|bytes| bytes.into_owned());
+            }
+        }
+        let vfs = crate::resources::player_vfs().ok()?;
+        let resource = vfs.get(&key)?;
+        vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
+    };
+    let (sky_weights, sky_interval) = crate::clouds::sky_settings(
+        &sky_files,
+        |name| {
+            find(
+                crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+                crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+                name,
+            )
+            .is_some()
+        },
+        |name| {
+            find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+                crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+            })
+        },
+    );
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
