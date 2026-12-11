@@ -356,6 +356,209 @@ pub enum AreaExtent {
     },
 }
 
+/// Lighting settings `+0x1B0` (`0x11D0A80`): window depth softening.
+pub const WINDOW_SOFTEN: f32 = 1.0;
+/// Lighting settings `+0x1B8` (`0x11D0A88`): window sky light scale.
+pub const WINDOW_SKY_SCALE: f32 = 5.0;
+/// Lighting settings `+0x1C0` (`0x11D0A90`): window sky light range.
+pub const WINDOW_RANGE: f32 = 15.0;
+/// Lighting settings `+0x1D0` (`0x11D0AA0`): sky factor with the sun hidden.
+pub const WINDOW_SKY_HIDDEN_SUN: f32 = 1.5;
+/// Lighting settings `+0x1D8` (`0x11D0AA8`): sky factor with the sun visible.
+pub const WINDOW_SKY_VISIBLE_SUN: f32 = 1.0;
+/// Lighting settings `+0x1E0` (`0x11D0AB0`): sun shaft scale.
+pub const SUN_SHAFT_SCALE: f32 = 64.0;
+/// Lighting settings `+0x1F0` (`0x11D0AC0`): ground colour under a window.
+pub const WINDOW_GROUND: V3 = [0.2, 0.25, 0.2];
+/// Lighting settings `+0x218` (`0x11D0AE8`): sky colour saturation.
+pub const WINDOW_SATURATION: f32 = 0.5;
+
+/// Two Newton steps after `rcpps`, seeded with the exact value.
+fn rcp2(x: f32) -> f32 {
+    let a = rcp(x);
+    a * (2.0 - x * a)
+}
+
+/// A rectangle window light (`RectWindow`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    /// World position `+0x120`.
+    pub position: V3,
+    /// Window axes `+0x190`, `+0x1B0` and the normal `+0x1A0`.
+    pub axes: [V3; 3],
+    /// Half sizes `+0x210`.
+    pub half: [f32; 2],
+    /// Area `+0x208`.
+    pub area: f32,
+    /// Sun shaft brightness `+0x220`.
+    pub shaft: f32,
+    /// Colour taken from the neighbouring room, `+0x150`.
+    pub color: V3,
+    /// First lane of `+0x10`.
+    pub gain: f32,
+    /// `+0x100 & 0x20`: the window emits light.
+    pub enabled: bool,
+    /// Sun state from `0x6BE900`.
+    pub sun: WindowSun,
+}
+
+/// Window sun state written by `0x6BE900`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowSun {
+    /// `+0x180`: sun direction in window axes, negated and scaled by 8.
+    pub frame: V3,
+    /// `+0x1D0`: world sun direction.
+    pub direction: V3,
+    /// `+0x1F0`: sun colour times the window tint.
+    pub color: V3,
+    /// `+0x1E0`: sky colour times the window tint.
+    pub sky: V3,
+    /// `+0x200`: the sun is above the window plane.
+    pub visible: bool,
+}
+
+impl WindowSun {
+    /// `0x6BE900` for a sun direction and colour, window axes, tint `+0x1C0`
+    /// and the sky colours for keys 3 and 2 (`None` without `WorldManager`).
+    pub fn new(axes: [V3; 3], direction: V3, color: V3, tint: V3, sky: Option<[V3; 2]>) -> Self {
+        let frame = [
+            dot(axes[0], direction),
+            dot(axes[1], direction),
+            dot(axes[2], direction),
+        ];
+        let above = frame[2] >= 0.0;
+        let mul = |a: V3, b: V3| [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+        let sky = match sky {
+            Some([day, night]) => {
+                if above {
+                    day
+                } else {
+                    night
+                }
+            }
+            None => [0.1, 0.3, 1.0],
+        };
+        let frame = scale(frame, -8.0);
+        let mut sun = Self {
+            frame,
+            direction,
+            color: mul(color, tint),
+            sky: mul(sky, tint),
+            visible: above,
+        };
+        if frame[1] > 0.0 {
+            sun.visible = false;
+            sun.color = [0.0; 3];
+        }
+        sun
+    }
+}
+
+impl Window {
+    fn frame(self, p: V3) -> (V3, V3) {
+        let v = sub(self.position, p);
+        let q = [
+            dot(self.axes[0], v),
+            dot(self.axes[1], v),
+            dot(self.axes[2], v),
+        ];
+        (v, q)
+    }
+
+    /// Neighbour room term `0x6BEEC0`.
+    pub fn room_term(self, q: V3) -> V3 {
+        if q[2] <= 0.0 {
+            return [0.0; 3];
+        }
+        let a = rcp(dot(q, q) + 1.0);
+        let factor = if WINDOW_SOFTEN > q[2] {
+            a * q[2] * rcp(WINDOW_SOFTEN)
+        } else {
+            a
+        };
+        scale(self.color, factor)
+    }
+
+    /// Sky term `0x6BE440`.
+    pub fn sky_term(self, q: V3) -> V3 {
+        if q[2] <= 0.0 {
+            return [0.0; 3];
+        }
+        let u = scale(q, rsqrt(dot(q, q), 2));
+        let up = (u[1] + 1.0) * 0.5;
+        let mut f = (WINDOW_RANGE - dot(q, q).sqrt()) * rcp(WINDOW_RANGE);
+        if f <= 0.0 {
+            return [0.0; 3];
+        }
+        if f > 1.0 {
+            f = 1.0;
+        }
+        if WINDOW_SOFTEN > q[2] {
+            f = f * q[2] * rcp(WINDOW_SOFTEN);
+        }
+        let c = self.sun.sky;
+        let l = (0.12 * c[2] + 0.67 * c[1]) + 0.21 * c[0];
+        let sun = if self.sun.visible {
+            WINDOW_SKY_VISIBLE_SUN
+        } else {
+            WINDOW_SKY_HIDDEN_SUN
+        };
+        let k = self.area * WINDOW_SKY_SCALE * f;
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            let soft = (c[i] - l) * WINDOW_SATURATION + l;
+            out[i] = (soft * up + (1.0 - up) * WINDOW_GROUND[i]) * sun * k;
+        }
+        out
+    }
+
+    /// Sun shaft term `0x6BEBF0`: colour and coverage.
+    pub fn sun_shaft(self, q: V3) -> (V3, f32) {
+        let none = ([0.0; 3], 0.0);
+        if self.shaft < 0.0001 || q[2] <= 0.0 || !self.sun.visible {
+            return none;
+        }
+        let z = self.sun.frame[2];
+        if z.abs() < 1e-6 {
+            return none;
+        }
+        let t = -q[2] * rcp2(z);
+        if !(0.0..=1.0).contains(&t) {
+            return none;
+        }
+        let h = [self.sun.frame[0] * t + q[0], self.sun.frame[1] * t + q[1]];
+        let edge = |i: usize| (1.0 - (h[i].abs() - self.half[i] + 1.0) * 0.66).clamp(0.0, 1.0);
+        let tilt = (3.0 * dot(self.axes[2], self.sun.direction).abs() - 1.0).clamp(0.0, 1.0);
+        let coverage = tilt * (edge(1) * edge(0));
+        if coverage <= 0.0 {
+            return none;
+        }
+        (scale(self.sun.color, SUN_SHAFT_SCALE * coverage), coverage)
+    }
+
+    /// `RectWindow` evaluate `0x6BEFD0`; `open` is the virtual `+0x1C(1)`.
+    pub fn evaluate(self, p: V3, n: V3, wrap: f32, open: bool) -> V3 {
+        if !self.enabled {
+            return [0.0; 3];
+        }
+        let (v, q) = self.frame(p);
+        let cos = |u: V3| (dot(n, u) * (1.0 - wrap) + wrap).max(0.0);
+        if open {
+            let u = scale(v, rsqrt(dot(v, v), 2));
+            return scale(self.room_term(q), 1.2 * cos(u));
+        }
+        let (sun, _) = self.sun_shaft(q);
+        let sun = scale(sun, cos(self.sun.direction));
+        let u = scale(v, rsqrt(dot(v, v), 2));
+        let sky = scale(self.sky_term(q), cos(u));
+        [
+            (sun[0] + sky[0]) * self.gain,
+            (sun[1] + sky[1]) * self.gain,
+            (sun[2] + sky[2]) * self.gain,
+        ]
+    }
+}
+
 /// `Spot` cone fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotCone {
@@ -545,5 +748,51 @@ mod tests {
         let d2 = 4.0 + 4.0;
         let expected = 4.0 / d2 * LIGHT_SCALE * (2.0 / d2.sqrt());
         assert!((far[0] - expected).abs() < 1e-6);
+    }
+    #[test]
+    fn rectangle_window_terms() {
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let sun = WindowSun::new(axes, [0.0, -0.6, -0.8], [1.0; 3], [1.0; 3], None);
+        assert!(!sun.visible);
+        let overhead = WindowSun::new(axes, [0.0, -0.6, 0.8], [1.0; 3], [0.5; 3], None);
+        assert!(!overhead.visible);
+        assert_eq!(overhead.color, [0.0; 3]);
+        let low = WindowSun::new(axes, [0.0, 0.6, 0.8], [1.0; 3], [0.5; 3], None);
+        assert!(low.visible);
+        assert_eq!(low.sky, [0.05, 0.15, 0.5]);
+        assert_eq!(low.frame, [0.0, -4.8, -6.4]);
+        let window = Window {
+            position: [0.0; 3],
+            axes,
+            half: [1.0, 1.0],
+            area: 4.0,
+            shaft: 1.0,
+            color: [0.7; 3],
+            gain: 1.0,
+            enabled: true,
+            sun: low,
+        };
+        assert_eq!(window.room_term([0.0, 0.0, -1.0]), [0.0; 3]);
+        let near = window.room_term([0.0, 0.0, 0.5]);
+        assert!((near[0] - 0.7 * 0.8 * 0.5).abs() < 1e-6);
+        let sky = window.sky_term([0.0, 0.0, 2.0]);
+        let l = 0.12 * 0.5 + 0.67 * 0.15 + 0.21 * 0.05;
+        let soft = (0.05 - l) * 0.5 + l;
+        let expected = (soft * 0.5 + 0.5 * 0.2) * 1.0 * 4.0 * 5.0 * (13.0 / 15.0);
+        assert!((sky[0] - expected).abs() < 1e-5);
+        assert_eq!(window.sky_term([0.0, 0.0, 20.0]), [0.0; 3]);
+        let (shaft, k) = window.sun_shaft([0.0, 0.0, 1.0]);
+        assert!((k - 0.505).abs() < 1e-6);
+        assert!((shaft[0] - 0.5 * 64.0 * k).abs() < 1e-4);
+        let (_, k) = window.sun_shaft([0.0, 0.75, 0.1]);
+        assert!(k > 0.0 && k <= 1.0);
+        let off = Window {
+            enabled: false,
+            ..window
+        };
+        assert_eq!(
+            off.evaluate([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.0, false),
+            [0.0; 3]
+        );
     }
 }
