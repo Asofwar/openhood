@@ -2070,7 +2070,7 @@ impl OpenLot {
         let selected = match options.view {
             BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
-            BuildingView::Cutaway(level) => {
+            BuildingView::Cutaway(level) | BuildingView::WallsDown(level) => {
                 let elevation = self
                     .levels
                     .iter()

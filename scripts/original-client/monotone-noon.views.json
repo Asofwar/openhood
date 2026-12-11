@@ -3,10 +3,10 @@
   "resolution": [1024, 768],
   "views": [
     {"name": "front-left-3q-roof", "eye": [-11.2, 28.0, -23.3], "target": [12.2, 1.0, 10.2], "building": "roof", "original": "front-left-3q-roof.png"},
-    {"name": "front-left-3q-walls-down", "eye": [-11.2, 28.0, -23.3], "target": [12.2, 1.0, 10.2], "building": "cutaway", "original": "front-left-3q-walls-down.png"},
+    {"name": "front-left-3q-walls-down", "eye": [-11.2, 28.0, -23.3], "target": [12.2, 1.0, 10.2], "building": "walls-down", "original": "front-left-3q-walls-down.png"},
     {"name": "top-down-roof", "eye": [9.7, 34.0, 5.5], "target": [11.0, 0.0, 9.0], "building": "roof", "original": "top-down-roof.png"},
-    {"name": "top-down-walls-down", "eye": [9.7, 34.0, 5.5], "target": [11.0, 0.0, 9.0], "building": "cutaway", "original": "top-down-walls-down.png"},
+    {"name": "top-down-walls-down", "eye": [9.7, 34.0, 5.5], "target": [11.0, 0.0, 9.0], "building": "walls-down", "original": "top-down-walls-down.png"},
     {"name": "right-side-3q-roof", "eye": [-12.5, 34.0, 8.0], "target": [7.5, 0.0, 9.5], "building": "roof", "original": "right-side-3q-roof.png"},
-    {"name": "right-side-3q-walls-down", "eye": [-12.5, 34.0, 8.0], "target": [7.5, 0.0, 9.5], "building": "cutaway", "original": "right-side-3q-walls-down.png"}
+    {"name": "right-side-3q-walls-down", "eye": [-12.5, 34.0, 8.0], "target": [7.5, 0.0, 9.5], "building": "walls-down", "original": "right-side-3q-walls-down.png"}
   ]
 }

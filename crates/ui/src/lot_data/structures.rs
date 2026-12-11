@@ -27,7 +27,15 @@ pub struct StructurePart {
     pub material: u32,
     cut_plane: Option<(Vec2, Vec2)>,
     facing: Option<(Vec2, Vec2, bool)>,
+    /// Lowered copy of a wall, drawn only in [`BuildingView::WallsDown`].
+    stub: bool,
 }
+
+/// Height of the lowered walls shown in [`BuildingView::WallsDown`], in meters.
+///
+/// Provisional: the value is not read from game data and still has to be matched
+/// against a walls-down capture of the original client.
+pub const WALLS_DOWN_HEIGHT: f32 = 0.25;
 
 /// Shows the full building or opens a particular level by its authored ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +44,19 @@ pub enum BuildingView {
     SavedExterior,
     Exterior,
     Cutaway(u32),
+    /// Opens the level like [`BuildingView::Cutaway`], but every visible wall is lowered
+    /// to [`WALLS_DOWN_HEIGHT`] instead of cut by the camera.
+    WallsDown(u32),
+}
+
+impl BuildingView {
+    /// Returns the opened level, if this view opens one.
+    pub fn opened_level(self) -> Option<u32> {
+        match self {
+            Self::Cutaway(level) | Self::WallsDown(level) => Some(level),
+            Self::SavedExterior | Self::Exterior => None,
+        }
+    }
 }
 
 /// Controls roof visibility independently of the wall cutaway.
@@ -52,6 +73,8 @@ pub struct Structures {
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
     elevations: BTreeMap<u32, f32>,
+    /// Lowest terrain height of the lot; a level below it is a basement.
+    ground: f32,
 }
 
 impl Structures {
@@ -103,6 +126,30 @@ impl Structures {
         Ok((gpu, errors))
     }
 
+    /// Tells whether a level's floors and walls are drawn in `view`.
+    ///
+    /// Exterior views show the building from outside, so only levels at or above the
+    /// ground count as shown; an opened level shows itself and every level below it.
+    pub fn level_shown(&self, view: BuildingView, level: u32) -> bool {
+        let Some(&elevation) = self.elevations.get(&level) else {
+            return false;
+        };
+        match view {
+            BuildingView::SavedExterior | BuildingView::Exterior => elevation >= self.ground,
+            BuildingView::Cutaway(open) | BuildingView::WallsDown(open) => self
+                .elevations
+                .get(&open)
+                .is_some_and(|&top| open == level || elevation < top),
+        }
+    }
+
+    /// Tells whether a level below the lot's terrain is shown in `view`.
+    pub fn basement_shown(&self, view: BuildingView) -> bool {
+        self.elevations
+            .iter()
+            .any(|(&level, &elevation)| elevation < self.ground && self.level_shown(view, level))
+    }
+
     /// Selects existing draw ranges from a world-space eye position.
     pub fn visible_parts(
         &self,
@@ -117,7 +164,7 @@ impl Structures {
                 visible.clear();
                 return Ok(());
             }
-            BuildingView::Cutaway(level) => Some((
+            BuildingView::Cutaway(level) | BuildingView::WallsDown(level) => Some((
                 level,
                 *self
                     .elevations
@@ -125,6 +172,7 @@ impl Structures {
                     .context("unknown cutaway level")?,
             )),
         };
+        let walls_down = matches!(view, BuildingView::WallsDown(_));
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
@@ -135,6 +183,9 @@ impl Structures {
                     _ => None,
                 };
             }
+            if part.stub != walls_down {
+                return None;
+            }
             if part
                 .facing
                 .is_some_and(|(origin, normal, front)| ((eye - origin).dot(normal) >= 0.) != front)
@@ -143,9 +194,10 @@ impl Structures {
             }
             if let Some((level, elevation)) = selected {
                 if part.level == level {
-                    if part
-                        .cut_plane
-                        .is_some_and(|(origin, outward)| (eye - origin).dot(outward) > 0.)
+                    if !walls_down
+                        && part
+                            .cut_plane
+                            .is_some_and(|(origin, outward)| (eye - origin).dot(outward) > 0.)
                     {
                         return None;
                     }
@@ -313,9 +365,14 @@ pub(super) fn prepare_structures_with_details(
             .get(&wall.id)
             .copied()
             .unwrap_or(elevations[&wall.level]);
-        let mut face = |material, facing, back| {
+        let mut face = |material, facing, back, stub| {
             let first = mesh.indices.len();
-            wall_faces(&mut mesh, wall, from, to, elevation, back);
+            let top = if stub {
+                WALLS_DOWN_HEIGHT.min(wall.height)
+            } else {
+                wall.height
+            };
+            wall_faces(&mut mesh, wall, from, to, elevation, top, back);
             push_part(
                 &mut mesh,
                 &mut parts,
@@ -327,15 +384,18 @@ pub(super) fn prepare_structures_with_details(
                     material,
                     cut_plane,
                     facing,
+                    stub,
                 },
             );
         };
-        match wall_finishes.get(&wall.id) {
-            Some(&[front, back]) => {
-                face(front, Some((from, side, true)), false);
-                face(back, Some((from, side, false)), true);
+        for stub in [false, true] {
+            match wall_finishes.get(&wall.id) {
+                Some(&[front, back]) => {
+                    face(front, Some((from, side, true)), false, stub);
+                    face(back, Some((from, side, false)), true, stub);
+                }
+                None => face(wall.material, None, false, stub),
             }
-            None => face(wall.material, None, false),
         }
     }
     for floor in &lot.floors {
@@ -365,6 +425,7 @@ pub(super) fn prepare_structures_with_details(
                     material,
                     cut_plane: None,
                     facing: None,
+                    stub: false,
                 },
             );
         };
@@ -405,6 +466,7 @@ pub(super) fn prepare_structures_with_details(
                 material: roof.material,
                 cut_plane: None,
                 facing: None,
+                stub: false,
             },
         );
         for walls in roof_walls.iter().filter(|walls| walls.roof_id == roof.id) {
@@ -423,6 +485,7 @@ pub(super) fn prepare_structures_with_details(
                     material: walls.material,
                     cut_plane: None,
                     facing: None,
+                    stub: false,
                 },
             );
         }
@@ -435,6 +498,12 @@ pub(super) fn prepare_structures_with_details(
         mesh: prepare_mesh(&mesh)?,
         parts,
         elevations,
+        ground: lot
+            .terrain
+            .heights
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min),
     }))
 }
 
@@ -465,6 +534,7 @@ fn wall_faces(
     from: Vec2,
     to: Vec2,
     elevation: f32,
+    top: f32,
     reverse_winding: bool,
 ) {
     let mut columns = vec![0., 1.];
@@ -484,8 +554,10 @@ fn wall_faces(
         let front = from.lerp(to, left);
         let back = from.lerp(to, right);
         let mut bottom = 0.;
-        for [top, next] in gaps.chain([[wall.height, wall.height]]) {
-            if top > bottom {
+        for [gap_bottom, next] in gaps.chain([[wall.height, wall.height]]) {
+            let face_top = gap_bottom.min(top);
+            if face_top > bottom {
+                let top = face_top;
                 let mut positions = [
                     xyz(front, elevation + bottom),
                     xyz(back, elevation + bottom),
@@ -507,6 +579,9 @@ fn wall_faces(
                 push_face(mesh, &positions, &uv);
             }
             bottom = bottom.max(next);
+            if bottom >= top {
+                break;
+            }
         }
     }
 }
@@ -732,6 +807,7 @@ fn push_face(mesh: &mut Mesh, positions: &[Vec3], uv: &[[f32; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_world::lot::LevelSpec;
 
     #[test]
     fn roof_atlas_orients_both_sides_of_an_x_axis_ridge() {
@@ -817,6 +893,131 @@ mod tests {
                 .collect();
             assert_eq!(drawn, [material]);
         }
+        Ok(())
+    }
+
+    fn visible_wall_heights(structures: &Structures, visible: &[usize]) -> Vec<(u32, u32, f32)> {
+        let mesh = structures.mesh();
+        visible
+            .iter()
+            .map(|&i| (&structures.parts[i], &mesh.parts[i]))
+            .filter(|(part, _)| part.kind == StructureKind::Wall)
+            .map(|(part, range)| {
+                let top = range
+                    .clone()
+                    .map(|i| mesh.vertices[mesh.triangles[i as usize] as usize].position[1])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (
+                    part.id,
+                    part.level,
+                    top - structures.elevations[&part.level],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn walls_down_lowers_every_wall_of_the_shown_levels() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let structures = prepare_structures(&lot)?.unwrap();
+        let mut visible = Vec::new();
+        let center = [lot.size[0] as f32 * 0.5, 30., lot.size[1] as f32 * 0.5];
+        for (view, lowered) in [
+            (BuildingView::WallsDown(1), true),
+            (BuildingView::Cutaway(1), false),
+        ] {
+            structures.visible_parts(center, view, RoofVisibility::Hidden, &mut visible)?;
+            let walls = visible_wall_heights(&structures, &visible);
+            assert!(walls.iter().all(|&(_, level, _)| level == 1));
+            assert_eq!(
+                walls
+                    .iter()
+                    .all(|&(.., top)| top <= WALLS_DOWN_HEIGHT + 1e-5),
+                lowered
+            );
+            if lowered {
+                let mut ids: Vec<_> = walls.iter().map(|&(id, ..)| id).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let expected = lot.walls.iter().filter(|wall| wall.level == 1).count();
+                assert_eq!(ids.len(), expected);
+            }
+        }
+        structures.visible_parts(
+            center,
+            BuildingView::Exterior,
+            RoofVisibility::Hidden,
+            &mut visible,
+        )?;
+        assert!(visible_wall_heights(&structures, &visible)
+            .iter()
+            .all(|&(.., top)| top > WALLS_DOWN_HEIGHT));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lowered_wall_keeps_its_door_gap() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        let wall = &mut lot.walls[0];
+        wall.height = 3.;
+        wall.openings = vec![oh_world::lot::Opening {
+            along: [0.25, 0.5],
+            vertical: [0., 2.],
+        }];
+        let level = wall.level;
+        let structures = prepare_structures(&lot)?.unwrap();
+        let mut visible = Vec::new();
+        structures.visible_parts(
+            [0., 30., 0.],
+            BuildingView::WallsDown(level),
+            RoofVisibility::Hidden,
+            &mut visible,
+        )?;
+        let mesh = structures.mesh();
+        let from = grid_point(lot.walls[0].from, lot.cell_size);
+        let to = grid_point(lot.walls[0].to, lot.cell_size);
+        let along = |v: u32| {
+            let p = mesh.vertices[mesh.triangles[v as usize] as usize].position;
+            (Vec2::new(p[0], p[2]) - from).dot(to - from) / (to - from).length_squared()
+        };
+        let mut drawn = 0;
+        let covered = visible
+            .iter()
+            .filter(|&&i| structures.parts[i].kind == StructureKind::Wall)
+            .flat_map(|&i| mesh.parts[i].clone().step_by(3))
+            .any(|first| {
+                drawn += 1;
+                let at: Vec<_> = (first..first + 3).map(along).collect();
+                let lo = at.iter().copied().fold(f32::INFINITY, f32::min);
+                let hi = at.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                lo < 0.375 && hi > 0.375
+            });
+        assert!(drawn > 0);
+        assert!(!covered, "the lowered wall must not close the door gap");
+        Ok(())
+    }
+
+    #[test]
+    fn a_basement_counts_as_shown_only_once_its_level_is_opened() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.levels.insert(
+            0,
+            LevelSpec {
+                id: 7,
+                elevation: -3.,
+            },
+        );
+        let structures = prepare_structures(&lot)?.unwrap();
+        assert!(!structures.basement_shown(BuildingView::Exterior));
+        assert!(!structures.basement_shown(BuildingView::SavedExterior));
+        assert!(structures.basement_shown(BuildingView::Cutaway(7)));
+        assert!(structures.basement_shown(BuildingView::WallsDown(1)));
+        assert!(structures.level_shown(BuildingView::Cutaway(1), 1));
+        assert!(!structures.level_shown(BuildingView::Cutaway(1), 2));
+        assert!(structures.level_shown(BuildingView::Exterior, 2));
+        assert!(!structures.level_shown(BuildingView::Exterior, 7));
+        assert!(!structures.level_shown(BuildingView::Exterior, 99));
         Ok(())
     }
 

@@ -352,6 +352,7 @@ impl LotApp {
                     BuildingView::SavedExterior => "Saved exterior".into(),
                     BuildingView::Exterior => "Exterior".into(),
                     BuildingView::Cutaway(id) => format!("Level {id}"),
+                    BuildingView::WallsDown(id) => format!("Level {id}, walls down"),
                 })
                 .show_ui(ui, |ui| {
                     if lot.has_saved_exterior() {
@@ -367,6 +368,11 @@ impl LotApp {
                             &mut self.options.view,
                             BuildingView::Cutaway(level.id),
                             format!("Level {}", level.id),
+                        );
+                        ui.selectable_value(
+                            &mut self.options.view,
+                            BuildingView::WallsDown(level.id),
+                            format!("Level {}, walls down", level.id),
                         );
                     }
                 });

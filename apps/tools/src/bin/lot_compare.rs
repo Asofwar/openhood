@@ -78,6 +78,7 @@ fn main() -> Result<()> {
             Building::Roof => (BuildingView::Exterior, RoofVisibility::Always),
             Building::WallsUp => (BuildingView::Exterior, RoofVisibility::Hidden),
             Building::Cutaway => (BuildingView::Cutaway(0), RoofVisibility::Hidden),
+            Building::WallsDown => (BuildingView::WallsDown(0), RoofVisibility::Hidden),
         };
         let options = LotFrameOptions {
             view: building,
