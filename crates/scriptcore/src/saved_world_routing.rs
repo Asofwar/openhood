@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot_routing, types, world_bounds, world_heightmap, world_routing};
+use oh_formats::{lot_routing, types, world_bounds, world_heightmap, world_routing, world_water};
 
 use crate::save_slot::IndexedSaveSlot;
 
@@ -21,6 +21,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) graph: world_routing::Graph,
     pub(crate) bounds: world_bounds::WorldBounds,
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
+    /// The sea surface height, when the world has a water resource.
+    pub(crate) sea_level: Option<f32>,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
@@ -205,6 +207,10 @@ impl SavedWorldRouting {
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
+        let sea_level = match load(world_water::TYPE_ID) {
+            Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
+            Err(_) => None,
+        };
         ensure!(
             graph.dimensions.map(|tiles| tiles as usize * 32) == bounds.dimensions()
                 && heightmap.dimensions() == bounds.dimensions().map(|size| size + 1)
@@ -261,6 +267,7 @@ impl SavedWorldRouting {
             graph,
             bounds,
             heightmap,
+            sea_level,
             lots,
             portals,
             shape_spaces,

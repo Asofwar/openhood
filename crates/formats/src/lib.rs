@@ -71,3 +71,4 @@ pub mod world_bounds;
 pub mod world_heightmap;
 /// Installed world's tiled routing graph.
 pub mod world_routing;
+pub mod world_water;

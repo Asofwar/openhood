@@ -1630,6 +1630,61 @@ pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
     }
 }
 
+/// `World_GetTerrainTypeImpl` (`0x789890`): the terrain class at a world
+/// point, as the `TerrainType` flags.
+#[cfg(native_stubs)]
+pub(crate) fn terrain_type(x: f32, z: f32, level: i32) -> i32 {
+    let classify = || -> Option<i32> {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        let routing = reader.routing.as_ref()?;
+        let lot = manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            Some(routing),
+            0,
+            [x, 0., z],
+        )?;
+        let height = routing.heightmap.sample_height(x, z);
+        world_terrain_type(
+            level,
+            lot != reader.global_object_group,
+            height,
+            routing.sea_level?,
+        )
+    };
+    classify().unwrap_or_else(|| {
+        record_unimplemented("World_GetTerrainTypeImpl");
+        TERRAIN_WORLD
+    })
+}
+
+#[cfg(native_stubs)]
+const TERRAIN_WORLD: i32 = 1;
+#[cfg(any(native_stubs, test))]
+const TERRAIN_SEA: i32 = 2;
+/// The terrain height of a point outside the world (`0x1078624`).
+#[cfg(any(native_stubs, test))]
+const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
+
+/// The part of `0x789890` that OpenHood reproduces. On level 0 a point whose
+/// terrain lies below the sea level is sea (`0x7898D4`); off lots the terrain
+/// is the world heightmap (`0xC6A50A`), and outside the world it is -100. The
+/// other classes need world ponds (`0xC60E70`), roads (`0xB87D30`) or the
+/// lot's own terrain, pools and floors, which are not modelled yet.
+#[cfg(any(native_stubs, test))]
+fn world_terrain_type(
+    level: i32,
+    on_lot: bool,
+    height: Option<f32>,
+    sea_level: f32,
+) -> Option<i32> {
+    if level != 0 || on_lot {
+        return None;
+    }
+    (sea_level > height.unwrap_or(OUTSIDE_WORLD_HEIGHT)).then_some(TERRAIN_SEA)
+}
+
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
 
@@ -3789,5 +3844,19 @@ mod tests {
         assert_eq!(offset_of!(SavedLotBinding, id), 0);
         assert_eq!(offset_of!(SavedLotBinding, editable), 8);
         assert_eq!(offset_of!(SavedLotBinding, reserved), 12);
+    }
+
+    #[test]
+    fn terrain_below_the_sea_level_off_lots_is_sea() {
+        assert_eq!(
+            world_terrain_type(0, false, Some(9.5), 10.1),
+            Some(TERRAIN_SEA)
+        );
+        // Outside the heightmap the terrain is far below any sea.
+        assert_eq!(world_terrain_type(0, false, None, 10.1), Some(TERRAIN_SEA));
+        // Land, lots and upper levels need data OpenHood does not model.
+        assert_eq!(world_terrain_type(0, false, Some(10.1), 10.1), None);
+        assert_eq!(world_terrain_type(0, true, Some(9.5), 10.1), None);
+        assert_eq!(world_terrain_type(1, false, Some(9.5), 10.1), None);
     }
 }
