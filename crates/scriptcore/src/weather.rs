@@ -13,7 +13,9 @@ use crate::ambient_world::Weather;
 /// Values in one weather set.
 pub(crate) const SETTINGS: usize = 23;
 
-/// Meaning of each index of a weather set.
+/// Meaning of each index of a weather set. The terrain, foliage and fog
+/// values wait for the renderer.
+#[allow(dead_code)]
 pub(crate) mod index {
     /// Precipitation type; the integer part counts. 1 and 5 rain, 2 hail,
     /// 3 snow, 4 blizzard.
@@ -121,6 +123,7 @@ impl Settings {
     }
 
     /// The renderer takes the settings once after each new set.
+    #[allow(dead_code)]
     pub(crate) fn take_changed(&mut self) -> Option<[f32; SETTINGS]> {
         std::mem::take(&mut self.changed).then_some(self.values)
     }

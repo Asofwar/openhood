@@ -61,10 +61,8 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
         .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
         .unwrap_or_default();
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let sunrise = crate::save_resource_scope::sky_times()
-        .map_or(crate::sky_time::SkyTimes::UNLOADED.sunrise, |times| {
-            times.sunrise
-        });
+    let sky =
+        crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
     crate::lunar_cycle::with(|moon| moon.load_day(moon_day.unwrap_or(0)));
     crate::weather::reset(world_mode);
     if let Ok(mut readers) = READERS.lock() {
