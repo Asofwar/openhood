@@ -58,6 +58,13 @@ struct Sound {
     priority: f32,
     /// Output frames played, compared when a voice is replaced.
     age: u64,
+    /// Gain the voice was started with.
+    gain: f32,
+    /// Start order, to find the latest instance of a virtual group.
+    started: u64,
+    /// Handle of the voice that sounds for this instance of a virtual
+    /// event; set only while the sound is [`State::Joined`].
+    parent: Option<u32>,
 }
 
 enum State {
@@ -65,6 +72,9 @@ enum State {
     CompletionPending,
     Finished,
     Playing(Voice),
+    /// A started instance of a virtual event whose first instance sounds
+    /// for it: it has no voice of its own.
+    Joined,
 }
 
 impl Sound {
@@ -91,6 +101,8 @@ pub struct ObjectSounds {
     /// Panners by source channel count; three channels have none.
     panners: [Option<Pan2D1>; 7],
     frame: Vec<f32>,
+    /// Voices started so far.
+    starts: u64,
 }
 
 fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
@@ -108,6 +120,7 @@ impl Default for ObjectSounds {
             mode: OutputMode::Stereo,
             panners: panners(OutputMode::Stereo),
             frame: vec![0.; OutputMode::Stereo.channels()],
+            starts: 0,
         }
     }
 }
@@ -145,6 +158,9 @@ impl ObjectSounds {
             polyphony: None,
             priority: 0.,
             age: 0,
+            gain: 0.,
+            started: 0,
+            parent: None,
         });
         handle
     }
@@ -171,6 +187,9 @@ impl ObjectSounds {
             polyphony: None,
             priority: 0.,
             age: 0,
+            gain: 0.,
+            started: 0,
+            parent: None,
         });
         handle
     }
@@ -194,6 +213,9 @@ impl ObjectSounds {
             polyphony: None,
             priority: 0.,
             age: 0,
+            gain: 0.,
+            started: 0,
+            parent: None,
         });
         handle
     }
@@ -215,15 +237,16 @@ impl ObjectSounds {
         if !self.admit(index, gain, false) {
             return self.submit_unavailable_for(None, handle);
         }
-        self.sounds[index].state = State::Playing(Voice::resident(clip, gain));
+        self.start(index, clip, gain);
         true
     }
 
     /// Whether a handle still names a reserved or playing sound.
     pub fn is_active(&self, handle: u32) -> bool {
-        self.sounds
-            .iter()
-            .any(|s| s.handle == handle && matches!(s.state, State::Reserved | State::Playing(_)))
+        self.sounds.iter().any(|s| {
+            s.handle == handle
+                && matches!(s.state, State::Reserved | State::Playing(_) | State::Joined)
+        })
     }
 
     /// A visual effect owns its voice directly, outside object audio component limits.
@@ -260,6 +283,9 @@ impl ObjectSounds {
             polyphony: None,
             priority: 0.,
             age: 0,
+            gain: 0.,
+            started: 0,
+            parent: None,
         });
         Some(handle)
     }
@@ -331,10 +357,88 @@ impl ObjectSounds {
         if !self.admit(index, priority, spatial.out_of_range) {
             return self.submit_unavailable_for(owner, handle);
         }
-        let sound = &mut self.sounds[index];
-        sound.spatial = Some(spatial);
-        sound.state = State::Playing(Voice::resident(clip, gain));
+        self.sounds[index].spatial = Some(spatial);
+        self.start(index, clip, gain);
         true
+    }
+
+    /// Start an admitted sound. A further instance of a virtual event joins
+    /// the voice of its first sounding instance instead of sounding itself.
+    fn start(&mut self, index: usize, clip: ResidentPcm, gain: f32) {
+        self.starts += 1;
+        let parent = self.group_voice(index);
+        let sound = &mut self.sounds[index];
+        sound.gain = gain;
+        sound.started = self.starts;
+        sound.parent = parent;
+        sound.state = match parent {
+            Some(_) => State::Joined,
+            None => State::Playing(Voice::resident(clip, gain)),
+        };
+    }
+
+    /// The sounding first instance of the sound's virtual event, if any:
+    /// instances are grouped by event name regardless of owner or position.
+    fn group_voice(&self, index: usize) -> Option<u32> {
+        let sound = &self.sounds[index];
+        if !sound.polyphony.is_some_and(|p| p.virtual_voice) {
+            return None;
+        }
+        self.sounds
+            .iter()
+            .enumerate()
+            .find(|(other, s)| {
+                *other != index
+                    && matches!(s.state, State::Playing(_))
+                    && s.polyphony.is_some_and(|p| p.virtual_voice)
+                    && s.event.eq_ignore_ascii_case(&sound.event)
+            })
+            .map(|(_, s)| s.handle)
+    }
+
+    /// A voice stopped by its script hands itself to the latest instance
+    /// that joined it, with the other instances, so the group keeps
+    /// sounding without a break. Returns whether it was handed on.
+    fn hand_on(&mut self, index: usize) -> bool {
+        let handle = self.sounds[index].handle;
+        let Some(heir) = self
+            .sounds
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent == Some(handle) && matches!(s.state, State::Joined))
+            .max_by_key(|(_, s)| s.started)
+            .map(|(heir, _)| heir)
+        else {
+            return false;
+        };
+        let heir_handle = self.sounds[heir].handle;
+        let state = std::mem::replace(&mut self.sounds[index].state, State::CompletionPending);
+        let gains = std::mem::take(&mut self.sounds[index].gains);
+        let filters = std::mem::take(&mut self.sounds[index].filters);
+        let new = &mut self.sounds[heir];
+        new.state = state;
+        new.gains = gains;
+        new.filters = filters;
+        new.parent = None;
+        for sound in &mut self.sounds {
+            if sound.parent == Some(handle) {
+                sound.parent = (sound.handle != heir_handle).then_some(heir_handle);
+            }
+        }
+        self.completions.push_back(handle);
+        true
+    }
+
+    /// A voice that ended by itself or failed to start ends the instances
+    /// that joined it.
+    fn end_group(&mut self, handle: u32) {
+        for sound in &mut self.sounds {
+            if sound.parent == Some(handle) && matches!(sound.state, State::Joined) {
+                sound.parent = None;
+                sound.state = State::CompletionPending;
+                self.completions.push_back(sound.handle);
+            }
+        }
     }
 
     /// Declare the voice limit of a reserved sound's event before its
@@ -548,7 +652,7 @@ impl ObjectSounds {
         if !self.admit(index, gain, false) {
             return self.submit_unavailable(owner, handle);
         }
-        self.sounds[index].state = State::Playing(Voice::resident(clip, gain));
+        self.start(index, clip, gain);
         true
     }
 
@@ -566,14 +670,32 @@ impl ObjectSounds {
 
     /// Stop an active sound by its global mixer ID.
     pub fn stop_handle(&mut self, handle: u32) -> bool {
-        let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) else {
+        let Some(index) = self.sounds.iter().position(|s| s.handle == handle) else {
             return false;
         };
-        if matches!(sound.state, State::Playing(_)) {
-            sound.state = State::CompletionPending;
-            self.completions.push_back(handle);
-        }
+        self.stop_index(index);
         true
+    }
+
+    /// Stop a sounding or joined sound as its script does; a group voice
+    /// passes to the latest joined instance.
+    fn stop_index(&mut self, index: usize) {
+        match self.sounds[index].state {
+            State::Playing(_) => {
+                if !self.hand_on(index) {
+                    let sound = &mut self.sounds[index];
+                    sound.state = State::CompletionPending;
+                    self.completions.push_back(sound.handle);
+                }
+            }
+            State::Joined => {
+                let sound = &mut self.sounds[index];
+                sound.parent = None;
+                sound.state = State::CompletionPending;
+                self.completions.push_back(sound.handle);
+            }
+            _ => {}
+        }
     }
 
     /// Cancel an owner's reserved or playing instance.
@@ -594,16 +716,22 @@ impl ObjectSounds {
 
     /// Stop an active owner's voices without clearing the saved event names.
     pub fn stop_all(&mut self, owner: u64) {
-        for sound in &mut self.sounds {
-            if sound.owner == Some(owner) && matches!(sound.state, State::Playing(_)) {
-                sound.state = State::CompletionPending;
-                self.completions.push_back(sound.handle);
+        for index in 0..self.sounds.len() {
+            if self.sounds[index].owner == Some(owner) {
+                self.stop_index(index);
             }
         }
     }
 
     /// Destroy an Audio component and return every ID still owned by it.
     pub fn remove_owner(&mut self, owner: u64) {
+        for index in 0..self.sounds.len() {
+            if self.sounds[index].owner == Some(owner)
+                && matches!(self.sounds[index].state, State::Playing(_))
+            {
+                self.hand_on(index);
+            }
+        }
         self.sounds.retain(|s| {
             if s.owner != Some(owner) {
                 return true;
@@ -635,6 +763,7 @@ impl ObjectSounds {
         }
         complete.sort_by_key(|&(offset, _)| offset);
         for (_, handle) in complete {
+            self.end_group(handle);
             self.complete(handle);
         }
     }
@@ -690,6 +819,7 @@ impl ObjectSounds {
     /// channel is an input of the panner (or of the conversion).
     fn update_gains(&mut self) {
         self.process_completions();
+        let groups = self.group_sources();
         let listener = self.listener;
         let (mode, panners) = (self.mode, &self.panners);
         let outputs = mode.channels();
@@ -702,13 +832,30 @@ impl ObjectSounds {
                 (Some(listener), Some(spatial), Some(source)) => Some((listener, spatial, source)),
                 _ => None,
             };
+            // A group voice sounds from the weighted centre of its instances.
+            let group = positional.and_then(|(listener, spatial, source)| {
+                let joined = groups.get(&sound.handle)?;
+                Some(group_mix(listener, spatial, (source, sound.gain), joined))
+            });
             let target = match (positional, &panners[inputs]) {
                 (Some((listener, spatial, source)), Some(panner)) => {
+                    let (source, level) = match group {
+                        Some(Some((centre, volume))) => {
+                            let level = if sound.gain > 0. {
+                                volume / sound.gain
+                            } else {
+                                0.
+                            };
+                            (centre, Some(level))
+                        }
+                        Some(None) => (source, Some(0.)),
+                        None => (source, None),
+                    };
                     let distance = listener.distance(source);
                     for filters in &mut sound.filters[..inputs] {
                         filters.update(spatial, distance);
                     }
-                    let level = spatial.attenuation(distance);
+                    let level = level.unwrap_or_else(|| spatial.attenuation(distance));
                     let gains = panner.gains(&listener.pan(spatial, source, inputs));
                     gains.map(|row| row.map(|g| g * level))
                 }
@@ -723,7 +870,24 @@ impl ObjectSounds {
         }
     }
 
+    /// Positions and gains of the instances joined to each group voice.
+    fn group_sources(&self) -> std::collections::HashMap<u32, Vec<([f32; 3], f32)>> {
+        let mut groups: std::collections::HashMap<u32, Vec<_>> = Default::default();
+        for sound in &self.sounds {
+            if let (Some(parent), State::Joined, Some(position)) =
+                (sound.parent, &sound.state, sound.effect_position)
+            {
+                groups
+                    .entry(parent)
+                    .or_default()
+                    .push((position, sound.gain));
+            }
+        }
+        groups
+    }
+
     fn mix_frame(&mut self, frame: &mut [f32]) {
+        let mut ended = Vec::new();
         self.sounds.retain_mut(|s| {
             let State::Playing(voice) = &mut s.state else {
                 return true;
@@ -740,6 +904,7 @@ impl ObjectSounds {
             if voice.advance(1).is_none() {
                 return true;
             }
+            ended.push(s.handle);
             if s.finish() {
                 return true;
             }
@@ -748,5 +913,101 @@ impl ObjectSounds {
             }
             false
         });
+        for handle in ended {
+            self.end_group(handle);
+        }
+    }
+}
+
+/// Where a group voice sounds and how loud: each instance within the
+/// voice's range weighs `1 / ((d / a)² + 1e-12)`, with `d` its distance to
+/// the listener and `a` its attenuation at that distance times its gain.
+/// The voice sits at the weighted centre, at the weighted gain times the
+/// attenuation of the nearest instance. `None` when no instance is in range.
+fn group_mix(
+    listener: Listener,
+    spatial: &Spatial,
+    own: ([f32; 3], f32),
+    joined: &[([f32; 3], f32)],
+) -> Option<([f32; 3], f32)> {
+    let mut weights = 0.;
+    let mut centre = [0.; 3];
+    let mut gain = 0.;
+    let mut nearest: Option<f32> = None;
+    for &(position, instance_gain) in std::iter::once(&own).chain(joined) {
+        let distance = listener.distance(position);
+        if distance > spatial.max_distance {
+            continue;
+        }
+        let reach = spatial.attenuation(distance) * instance_gain;
+        let ratio = if reach > 0. {
+            distance / reach
+        } else {
+            f32::INFINITY
+        };
+        let weight = 1. / (ratio * ratio + 1e-12);
+        weights += weight;
+        for axis in 0..3 {
+            centre[axis] += weight * position[axis];
+        }
+        gain += weight * instance_gain;
+        nearest = Some(nearest.map_or(distance, |nearest: f32| nearest.min(distance)));
+    }
+    let nearest = nearest?;
+    if weights <= 0. || !weights.is_finite() {
+        return Some((own.0, 0.));
+    }
+    Some((
+        centre.map(|value| value / weights),
+        gain / weights * spatial.attenuation(nearest),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listener() -> Listener {
+        Listener {
+            position: [0.; 3],
+            right: [1., 0., 0.],
+            forward: [0., 0., 1.],
+        }
+    }
+
+    #[test]
+    fn a_group_voice_sits_between_its_instances_and_follows_the_nearest() {
+        let spatial = Spatial::new(1., 40., 1., false);
+        // Two equal instances at the same distance meet in the middle.
+        let (centre, volume) = group_mix(
+            listener(),
+            &spatial,
+            ([4., 0., 0.], 1.),
+            &[([-4., 0., 0.], 1.)],
+        )
+        .unwrap();
+        assert!(centre.iter().all(|value| value.abs() < 1e-4), "{centre:?}");
+        assert!((volume - spatial.attenuation(4.)).abs() < 1e-6);
+        // A nearer instance pulls the centre and sets the level.
+        let (centre, volume) = group_mix(
+            listener(),
+            &spatial,
+            ([10., 0., 0.], 1.),
+            &[([2., 0., 0.], 1.)],
+        )
+        .unwrap();
+        assert!(centre[0] > 2. && centre[0] < 6., "{centre:?}");
+        assert!((volume - spatial.attenuation(2.)).abs() < 1e-3);
+        // Instances beyond the range do not count; with none in range the
+        // voice is silent.
+        let (centre, _) = group_mix(
+            listener(),
+            &spatial,
+            ([2., 0., 0.], 1.),
+            &[([90., 0., 0.], 1.)],
+        )
+        .unwrap();
+        assert!((centre[0] - 2.).abs() < 1e-6);
+        assert!(group_mix(listener(), &spatial, ([50., 0., 0.], 1.), &[]).is_none());
     }
 }

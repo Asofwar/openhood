@@ -659,3 +659,71 @@ fn global_voices_need_no_owner_or_position_and_report_when_they_end() {
     assert!(!mixer.is_active(handle));
     assert!(mixer.is_active(owned));
 }
+
+fn virtual_event() -> Polyphony {
+    Polyphony {
+        virtual_voice: true,
+        ..Polyphony::default()
+    }
+}
+
+fn start_virtual(sounds: &mut ObjectSounds, owner: u64, clip: ResidentPcm) -> u32 {
+    let id = sounds.reserve(owner, "fire_lp");
+    assert!(sounds.limit_voices(Some(owner), id, virtual_event()));
+    assert!(sounds.play_resident(owner, id, clip, 1.));
+    id
+}
+
+#[test]
+fn later_instances_of_a_virtual_event_join_the_first_voice() {
+    let mut sounds = ObjectSounds::default();
+    let first = start_virtual(&mut sounds, 1, constant_loop());
+    let second = start_virtual(&mut sounds, 2, constant_loop());
+    let third = start_virtual(&mut sounds, 3, constant_loop());
+    assert!(sounds.is_active(second) && sounds.is_active(third));
+    // One voice sounds for the three instances.
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25, 0.25]);
+    // A stopped first instance hands the voice to the latest one, which
+    // keeps the other instance; only the stopped one completes.
+    assert!(sounds.stop_handle(first));
+    sounds.process_completions();
+    assert!(!sounds.is_active(first));
+    assert!(sounds.is_active(second) && sounds.is_active(third));
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25, 0.25]);
+    // A stopped joined instance ends alone.
+    assert!(sounds.stop_handle(second));
+    sounds.process_completions();
+    assert!(!sounds.is_active(second) && sounds.is_active(third));
+}
+
+#[test]
+fn a_group_voice_that_ends_ends_its_joined_instances() {
+    let shot = ResidentPcm::new(Arc::from([0.25; 4]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let first = start_virtual(&mut sounds, 1, shot.clone());
+    let joined = start_virtual(&mut sounds, 2, shot);
+    // Another event and a non-virtual instance stay apart.
+    let other = sounds.reserve(3, "fire_lp");
+    assert!(sounds.play_resident(3, other, constant_loop(), 1.));
+    sounds.advance_frames(10);
+    sounds.process_completions();
+    assert!(!sounds.is_active(first) && !sounds.is_active(joined));
+    assert!(sounds.is_active(other));
+}
+
+#[test]
+fn removing_the_owner_of_a_group_voice_keeps_the_group_sounding() {
+    let mut sounds = ObjectSounds::default();
+    start_virtual(&mut sounds, 1, constant_loop());
+    let joined = start_virtual(&mut sounds, 2, constant_loop());
+    sounds.remove_owner(1);
+    sounds.process_completions();
+    assert!(sounds.is_active(joined));
+    let mut frames = [[0.; 2]; 1];
+    sounds.render(&mut frames);
+    assert_dry(&frames, &[0.25]);
+}
