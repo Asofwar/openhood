@@ -206,6 +206,8 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
+#[cfg(any(native_stubs, test))]
+mod physics_bodies;
 #[cfg(native_stubs)]
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
