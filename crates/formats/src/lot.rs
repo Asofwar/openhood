@@ -74,6 +74,9 @@ pub struct Description<'a> {
     pub dimensions: [u32; 2],
     /// Minimum and maximum levels, inclusive.
     pub level_range: [i32; 2],
+    /// Level the lot was shown at when saved (the display level), as stored:
+    /// not clamped to `level_range`.
+    pub display_level: i32,
     pub class: u32,
     pub subtype: Option<u32>,
     /// Localization keys of the lot name, description and street address, in that order.
@@ -110,7 +113,9 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         i32::from_le_bytes(reader.array()?),
         i32::from_le_bytes(reader.array()?),
     ];
-    reader.skip(16)?;
+    reader.skip(8)?;
+    let display_level = i32::from_le_bytes(reader.array()?);
+    reader.skip(4)?;
     let text_keys = [
         read_utf16(&mut reader)?,
         read_utf16(&mut reader)?,
@@ -129,6 +134,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         heading,
         dimensions,
         level_range,
+        display_level,
         class,
         subtype,
         text_keys,

@@ -886,6 +886,22 @@ fn native_forwarder(
             ("ScriptCore.World", "World_RandomizeCloudinessImmediately") => (
                 Void, &[Scalar("f32")], "crate::clouds::randomize(_arg0)",
             ),
+            ("ScriptCore.World", "World_LotSetDisplayLevelImpl") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::display_level::set_display_level(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_LotChangeDisplayLevelImpl") => (
+                Void, &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::display_level::change_display_level(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.World", "World_LotGetDisplayLevelInfoImpl") => (
+                AbiKind::Aggregate(24), &[Scalar("u64")],
+                "NativeAggregate24(crate::saved_native_reader::display_level::display_level_info(_arg0))",
+            ),
+            ("ScriptCore.World", "World_SetActiveLotImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::display_level::set_active_lot(_arg0)",
+            ),
             ("ScriptCore.World", "World_GetNumPonds") => (
                 Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::ponds::pond_count(_arg0)",
             ),
