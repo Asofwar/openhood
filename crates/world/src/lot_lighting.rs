@@ -890,6 +890,160 @@ impl LightingCell {
     }
 }
 
+impl LightingCell {
+    /// `0x6A4910` through `0x6A9500`: set or clear the bit of wall `kind`
+    /// in every layer, then copy the masks into the cell (`+0x48`).
+    pub fn set_wall(&mut self, kind: u32, layers: [bool; 7]) {
+        let bit = 1u16 << kind;
+        for (mask, on) in self.masks.iter_mut().zip(layers) {
+            if on {
+                *mask |= bit;
+            } else {
+                *mask &= !bit;
+            }
+        }
+    }
+}
+
+/// `0x6A43B0`: the wall kind of a cell side type, 0 for unknown types.
+pub fn wall_kind(side: u32) -> u32 {
+    match side {
+        1 => 3,
+        2 => 0,
+        4 => 2,
+        8 => 1,
+        0x12 => 4,
+        0x14 => 5,
+        0x21 => 7,
+        0x23 => 6,
+        _ => 0,
+    }
+}
+
+/// One cell side a wall covers: lot cell (signed bytes), level and side
+/// type (`+4` plus `+8` of the TS3W record).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellSide {
+    /// Cell `(x, z)`.
+    pub cell: [i8; 2],
+    /// Level.
+    pub level: i8,
+    /// Side type, see [`wall_kind`].
+    pub side: u32,
+}
+
+/// `0xC46EF0` then `0xC4B770`: the side a wall from `a` to `b` (lot
+/// corners `(x, z)`) covers, and the same side seen from the other cell.
+pub fn wall_sides(a: [i32; 2], b: [i32; 2], level: i8) -> [CellSide; 2] {
+    let [xa, za] = a;
+    let [xb, zb] = b;
+    let ((x, z), base, sub) = if zb > za {
+        if xb > xa {
+            ((xa, za), 0x20, 1)
+        } else if xa > xb {
+            ((xb, za), 0x10, 2)
+        } else {
+            ((xa - 1, za), 4, 0)
+        }
+    } else if za > zb {
+        if xa > xb {
+            ((xb, zb), 0x20, 3)
+        } else if xb > xa {
+            ((xa, zb), 0x10, 4)
+        } else {
+            ((xb, zb), 1, 0)
+        }
+    } else if xb > xa {
+        ((xa, za), 2, 0)
+    } else {
+        ((xb, zb - 1), 8, 0)
+    };
+    let cell = [x as i8, z as i8];
+    let (step, opposite) = match base {
+        1 => ([-1, 0], 4),
+        2 => ([0, -1], 8),
+        4 => ([1, 0], 1),
+        8 => ([0, 1], 2),
+        other => ([0, 0], other),
+    };
+    let mirrored_sub = match sub {
+        1 => 3,
+        2 => 4,
+        3 => 1,
+        4 => 2,
+        _ => 0,
+    };
+    [
+        CellSide {
+            cell,
+            level,
+            side: base + sub,
+        },
+        CellSide {
+            cell: [cell[0].wrapping_add(step[0]), cell[1].wrapping_add(step[1])],
+            level,
+            side: opposite + mirrored_sub,
+        },
+    ]
+}
+
+/// The catalog wall fields the lighting layers read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CatalogWall {
+    /// `+0x88` wall type.
+    pub kind: u32,
+    /// `+0x90` flags.
+    pub flags: u32,
+    /// `+0x94`.
+    pub shape: u32,
+    /// The wall is `Platform` (`0xC8B3F0`).
+    pub platform: bool,
+    /// The wall is `Pool` or `Fountain` (`0xC5BE80(…, 1)`).
+    pub pool_or_fountain: bool,
+}
+
+impl CatalogWall {
+    /// `0xC4B460`: wall category; `Platform` is 4, otherwise by type.
+    pub fn category(self) -> u32 {
+        if self.platform {
+            return 4;
+        }
+        match self.kind {
+            2 => 2,
+            4 => 1,
+            7 => 6,
+            9 => 4,
+            10 => 3,
+            11 => 5,
+            _ => 0,
+        }
+    }
+
+    /// Lighting layers `0xC58B50` hands `0x6A4910`: flag bits `0x400`,
+    /// `0x2000`, `0x4000`, `0x8000` (`0x10781DC`), layer 0 off when a
+    /// category 2 wall leaves the lot (`outside`), layer 4 for category 2,
+    /// layer 5 for `+0x94 == 7`, layer 6 for pool and fountain walls.
+    pub fn layers(self, outside: bool) -> [bool; 7] {
+        let mut layers = [false; 7];
+        for (i, bit) in [0x400, 0x2000, 0x4000, 0x8000].into_iter().enumerate() {
+            layers[i] = self.flags & bit != 0;
+        }
+        if outside {
+            layers[0] = false;
+        }
+        layers[5] = self.shape == 7;
+        layers[6] = self.pool_or_fountain;
+        layers[4] = self.category() == 2;
+        layers
+    }
+}
+
+/// `0xADB2E0`: triangle rooms of a cell from its four room-grid labels,
+/// sign-extended as `0x6A86F0` receives them.
+pub fn cell_rooms(labels: [u16; 4]) -> [u32; 4] {
+    labels.map(|l| l as i16 as i32 as u32)
+}
+
 /// A room's cells in the solver grid: `cells[y·stride + x]` over the lot,
 /// the room's corner `+0x1C`, `+0x24` and size `+0xC0`, `+0xC4`.
 #[derive(Clone, Copy, Debug)]
@@ -2569,5 +2723,51 @@ mod tests {
             .iter()
             .all(|r| r.kind == 0 && r.layers[0] && !r.layers[1]));
         assert_eq!(grid.local(3, 0), None);
+    }
+    #[test]
+    fn walls_mark_both_cells_they_separate() {
+        let sides = |a, b| wall_sides(a, b, 0).map(|s| (s.cell, wall_kind(s.side)));
+        assert_eq!(sides([2, 3], [4, 3]), [([2, 3], 0), ([2, 2], 1)]);
+        assert_eq!(sides([4, 3], [2, 3]), [([2, 2], 1), ([2, 3], 0)]);
+        assert_eq!(sides([2, 3], [2, 5]), [([1, 3], 2), ([2, 3], 3)]);
+        assert_eq!(sides([2, 5], [2, 3]), [([2, 3], 3), ([1, 3], 2)]);
+        assert_eq!(sides([2, 3], [3, 4]), [([2, 3], 7), ([2, 3], 6)]);
+        assert_eq!(sides([3, 4], [2, 3]), [([2, 3], 6), ([2, 3], 7)]);
+        assert_eq!(sides([3, 3], [2, 4]), [([2, 3], 4), ([2, 3], 5)]);
+        assert_eq!(sides([2, 4], [3, 3]), [([2, 3], 5), ([2, 3], 4)]);
+        assert_eq!(sides([0, 0], [0, 1])[0].0, [-1, 0]);
+    }
+
+    #[test]
+    fn catalog_walls_choose_their_lighting_layers() {
+        let wall = CatalogWall {
+            kind: 2,
+            flags: 0x400 | 0x8000,
+            shape: 7,
+            platform: false,
+            pool_or_fountain: true,
+        };
+        assert_eq!(wall.category(), 2);
+        assert_eq!(
+            wall.layers(false),
+            [true, false, false, true, true, true, true]
+        );
+        assert!(!wall.layers(true)[0]);
+        let platform = CatalogWall {
+            platform: true,
+            ..wall
+        };
+        assert_eq!(platform.category(), 4);
+        assert!(!platform.layers(false)[4]);
+        let mut cell = LightingCell {
+            rooms: cell_rooms([0, 3, 0xFFFF, 3]),
+            masks: [0; 7],
+            height: 0.0,
+        };
+        assert_eq!(cell.rooms[2], u32::MAX);
+        cell.set_wall(5, [true, false, true, false, false, false, false]);
+        cell.set_wall(5, [false, false, true, false, false, false, false]);
+        assert_eq!(cell.masks[0], 0);
+        assert_eq!(cell.masks[2], 1 << 5);
     }
 }
