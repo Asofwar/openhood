@@ -180,6 +180,33 @@ fn catalog_search<T>(
     })
 }
 
+/// Listener curves from the mixer's `listener` record; curves it lacks, or
+/// a record no package supplies, rise from (0, 0) to (1, 1).
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn listener_curves(vfs: &Vfs) -> Result<crate::ambient_probes::ListenerCurves> {
+    use oh_formats::audio_layers::{
+        float_arrays, LISTENER_FOCUS_SHIFT, LISTENER_FORWARD, LISTENER_HEIGHT,
+    };
+    let found = catalog_search(vfs, audio_tuning::event_key("listener"), |bytes| {
+        float_arrays(bytes).ok()
+    })?;
+    let arrays = match found {
+        CatalogRecord::Present(_, arrays) => arrays,
+        _ => Default::default(),
+    };
+    let curve = |key| {
+        arrays
+            .get(&key)
+            .and_then(|values| oh_audio::ResponseCurve::new(values))
+            .unwrap_or_else(crate::ambient_probes::unit_curve)
+    };
+    Ok(crate::ambient_probes::ListenerCurves {
+        forward: curve(LISTENER_FORWARD),
+        height: curve(LISTENER_HEIGHT),
+        focus_shift: curve(LISTENER_FOCUS_SHIFT),
+    })
+}
+
 /// The original profile option is the numeric GraphicsRules setting (1-3).
 /// Absent or ambiguous input needs the hardware-based graphics rules selection.
 pub(super) fn mixer_quality() -> Option<i32> {
@@ -1125,6 +1152,26 @@ mod tests {
     }
 
     /// Every installed world list resolves; prints only counts.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn installed_listener_curves_load() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        let curves = listener_curves(&vfs)?;
+        let unit = crate::ambient_probes::unit_curve();
+        let authored = [&curves.forward, &curves.height, &curves.focus_shift]
+            .into_iter()
+            .filter(|curve| (curve.evaluate(3.) - unit.evaluate(3.)).abs() > 1e-6)
+            .count();
+        println!("{authored} of 3 listener curves authored");
+        assert_eq!(authored, 3);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires local Steam 1.67.2 game content"]
     fn installed_ambient_layers_parse() -> Result<()> {
