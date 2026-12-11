@@ -1297,7 +1297,7 @@ NaN.
 `WallPart::occluder`; клетки — `LightingCell` и `RoomCells`. Сетку
 наполняют `cell_rooms`, `wall_sides`, `wall_kind`, `LightingCell::set_wall`
 и `CatalogWall::layers`. Поля `+0x88`, `+0x90`, `+0x94` каталожной стены
-OpenHood пока не читает. Шаги Ньютона у `rsqrt` в модуле теперь
+читает `oh_formats::catalog_wall` (формат — `docs/formats/catalog-wall.md`). Шаги Ньютона у `rsqrt` в модуле теперь
 идут в порядке TS3W, `(r·r)·x`.
 
 В OpenHood это `WallOccluder`, `count_junctions`, `trace_walls`,
