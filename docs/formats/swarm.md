@@ -175,11 +175,25 @@ system in which each particle owns a running child visual.
 - **Death (`0x8EA860`).** When a particle dies, its child is stopped and
   kept until it finishes. The death visual starts at the particle
   position.
-- **Collision.** The only surface in the accepted rows is the building
-  floor and ceiling collider `0x058B6F45` (collide `0x927DB0`). It looks
-  up a building level that contains the emitter, so it never collides
-  off lots. OpenHood reports an error for such an emitter on a lot,
-  because building levels are not modelled yet.
+- **Collision.** Surfaces act only in detailed motion, after each
+  substep's velocity update (`0x8FC411`), and only when the row sets
+  flag bit 12. The building floor and ceiling collider `0x058B6F45`
+  (collide `0x927DB0`) looks up a building level that contains the
+  emitter, so it never collides off lots. OpenHood reports an error for
+  such an emitter on a lot, because building levels are not modelled yet.
+- **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
+  edges. On the emitter's first update (`0x929630`) the corners go
+  through the component placement as particles are born, and the normal
+  is the edges' normalized cross product turned by the placement. A
+  substep hits the plane when it moves against the normal and the segment
+  from the previous position crosses the plane inside the quad
+  (`0x928CB0`). The inside test drops the normal's largest axis and
+  counts edge crossings. A hit particle stops at the crossing
+  (`0x92B680`). Death probability 1 then kills it. Otherwise the normal
+  part of its velocity is reversed and scaled by the bounce, and the
+  tangential part is scaled by the slide, both as `v - n(1 + bounce) -
+  t(1 - slide)`. `ep6bubblecolumn_main` caps its column with such a plane,
+  so the bubbles vanish at the top.
 
 A sequence (vtable `0x1040810`) starts its elements' visuals one at a
 time. Each start begins at the first element.
@@ -261,7 +275,9 @@ placement, and the owner's pose maps them to the world when they are drawn.
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood rejects rows with world gravity or wind,
-  surfaces other than the building floor collider, loop boxes, terrain maps,
+  surfaces other than the building floor collider and planes, plane
+  collision radii, death probabilities between 0 and 1, hit and death
+  effects, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.
 
