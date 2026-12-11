@@ -58,12 +58,18 @@ pub(crate) const DEFAULTS: [f32; SETTINGS] = {
     values
 };
 
+/// World mode of an Into the Future world: 1 dystopia, 2 utopia, 4 the
+/// third mode; 0 for ordinary worlds.
+pub(crate) const DYSTOPIA: u32 = 1;
+pub(crate) const UTOPIA: u32 = 2;
+
 /// The weather the engine holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
     values: [f32; SETTINGS],
     /// A set arrived that the renderer has not taken yet.
     changed: bool,
+    world_mode: u32,
 }
 
 impl Default for Settings {
@@ -71,6 +77,7 @@ impl Default for Settings {
         Self {
             values: DEFAULTS,
             changed: false,
+            world_mode: 0,
         }
     }
 }
@@ -84,8 +91,28 @@ impl Settings {
             return false;
         };
         self.values = values;
+        self.apply_world_mode();
         self.changed = true;
         true
+    }
+
+    /// Set the world mode the saved world state names.
+    pub(crate) fn set_world_mode(&mut self, mode: u32) {
+        self.world_mode = mode;
+        self.apply_world_mode();
+    }
+
+    /// The future worlds keep their own foliage whatever the scripts send:
+    /// the dystopia bare and discoloured, the utopia leafy and discoloured.
+    /// Applied to each set and again every frame.
+    pub(crate) fn apply_world_mode(&mut self) {
+        let leaf_loss = match self.world_mode {
+            DYSTOPIA => 1.,
+            UTOPIA => 0.,
+            _ => return,
+        };
+        self.values[index::LEAF_LOSS] = leaf_loss;
+        self.values[index::FOLIAGE_COLOR] = 1.;
     }
 
     /// `WeatherControl_GetSettings`: the last set taken.
@@ -126,9 +153,29 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> R {
 }
 
 /// Return to the defaults when a world mounts; the season scripts send
-/// their saved set again after loading.
-pub(crate) fn reset() {
-    with(|settings| *settings = Settings::default());
+/// their saved set again after loading. `world_mode` comes from the saved
+/// world state.
+pub(crate) fn reset(world_mode: u32) {
+    with(|settings| {
+        *settings = Settings::default();
+        settings.set_world_mode(world_mode);
+    });
+}
+
+/// One frame of the weather: the world mode's foliage, then the sky
+/// cloudiness at game hour `hours`, `seconds` of real time after the last
+/// frame. Returns the cloudiness the sky shows.
+pub(crate) fn frame(hours: f32, seconds: f32, sunrise: f32, sunset: f32) -> f32 {
+    let values = with(|settings| {
+        settings.apply_world_mode();
+        settings.values()
+    });
+    let sky = crate::clouds::sky_hours(
+        hours,
+        sunrise + values[index::SUNRISE_OFFSET],
+        sunset + values[index::SUNSET_OFFSET],
+    );
+    crate::clouds::with(|clouds| clouds.update(sky, seconds, values[index::CLOUDINESS_TARGET]))
 }
 
 /// `WeatherControl_SetSettings` with the buffer the compat layer builds
@@ -208,6 +255,31 @@ mod tests {
                 ("isseason", 2.),
             ]
         );
+    }
+
+    #[test]
+    fn future_worlds_overwrite_their_foliage() {
+        let mut settings = Settings::default();
+        settings.set_world_mode(DYSTOPIA);
+        let mut values = DEFAULTS;
+        values[index::LEAF_LOSS] = 0.3;
+        values[index::AUTUMN_FOLIAGE] = 1.;
+        values[index::FOLIAGE_COLOR] = 0.2;
+        settings.set(&values);
+        let kept = settings.values();
+        assert_eq!(
+            (
+                kept[index::LEAF_LOSS],
+                kept[index::AUTUMN_FOLIAGE],
+                kept[index::FOLIAGE_COLOR]
+            ),
+            (1., 1., 1.)
+        );
+        settings.set_world_mode(UTOPIA);
+        assert_eq!(settings.values()[index::LEAF_LOSS], 0.);
+        let mut plain = Settings::default();
+        plain.set(&values);
+        assert_eq!(plain.values(), values);
     }
 
     #[test]

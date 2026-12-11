@@ -1345,7 +1345,7 @@ fn stage_native_world(
         locations,
         routing,
     )?;
-    let moon_day = slot
+    let world_state = slot
         .active_world()
         .entries()
         .iter()
@@ -1357,9 +1357,26 @@ fn stage_native_world(
                     instance: 1,
                 }
         })
-        .and_then(|entry| slot.active_world().read(entry).ok())
-        .and_then(|bytes| crate::lunar_cycle::saved_day(&bytes));
-    crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day);
+        .and_then(|entry| slot.active_world().read(entry).ok());
+    let moon_day = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_day);
+    let world_mode = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_world_mode)
+        .unwrap_or(0);
+    let (sky_weights, sky_interval) = crate::clouds::sky_settings(|name| {
+        let installed = slot.installed_base().ok()?;
+        let key = Tgi {
+            type_id: crate::clouds::SKY_INI_TYPE,
+            group: 0,
+            instance: crate::clouds::ini_instance(name),
+        };
+        let entry = installed.entries().iter().find(|entry| entry.tgi == key)?;
+        installed.read(entry).ok().map(|bytes| bytes.into_owned())
+    });
+    crate::clouds::start(sky_weights, sky_interval);
+    crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
         let bindings = saved
             .objects

@@ -57,6 +57,8 @@ mod catalog_products;
 #[cfg(any(native_stubs, test))]
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
+mod clouds;
+#[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]
 mod footprints;
