@@ -347,6 +347,30 @@ mod tests {
     }
 
     #[test]
+    fn an_added_portal_matches_a_saved_one_by_direction_and_level() {
+        use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+
+        let point = |x, z, level| PortalEndpoint { x, z, level };
+        let mut routing = fixture(0, false);
+        routing.portals.insert(
+            7,
+            vec![PortalCost {
+                owner: 9,
+                cost: 2.0,
+                start: point(3.0, 4.0, 0),
+                end: point(3.0, 6.0, 1),
+            }],
+        );
+        let (start, end) = (point(3.004, 3.996, 0), point(2.996, 6.004, 1));
+        assert!(routing.has_portal(7, 9, start, end));
+        assert!(!routing.has_portal(7, 9, end, start));
+        assert!(!routing.has_portal(7, 8, start, end));
+        assert!(!routing.has_portal(6, 9, start, end));
+        assert!(!routing.has_portal(7, 9, point(3.006, 4.0, 0), end));
+        assert!(!routing.has_portal(7, 9, start, point(3.0, 6.0, 2)));
+    }
+
+    #[test]
     fn updates_every_matching_portal_in_the_owners_lot() {
         use oh_formats::lot_routing::PortalCost;
         let mut world = fixture(0, false);

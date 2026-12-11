@@ -2508,6 +2508,49 @@ pub(crate) fn add_stair_portals(guid: u64) -> i8 {
     0
 }
 
+/// `RouteManager_AddPortal` (`0x757E10`) finds the lot under the start, turns
+/// both ends into lot-local endpoints and returns no handle when the lot
+/// already holds that portal of the owner, as saved lots do on load. Creating
+/// a new portal changes the navigation data and is not modelled yet.
+#[cfg(native_stubs)]
+pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3]) -> u32 {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(lot) = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        start,
+    ) else {
+        return 0;
+    };
+    if lot == reader.global_object_group {
+        return 0;
+    }
+    let existing =
+        package
+            .as_deref()
+            .zip(reader.routing.as_ref())
+            .and_then(|(package, routing)| {
+                let from = crate::save_handles::portal_endpoint_on_lot(package, lot, start).ok()?;
+                let to = crate::save_handles::portal_endpoint_on_lot(package, lot, end).ok()?;
+                Some(routing.has_portal(lot, owner, from, to))
+            });
+    if existing != Some(true) {
+        *reader
+            .unimplemented
+            .entry("RouteManager_AddPortal")
+            .or_default() += 1;
+    }
+    0
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn remove_portals(guid: u64) -> i8 {
     let Ok(mut readers) = READERS.lock() else {

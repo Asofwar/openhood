@@ -494,6 +494,17 @@ fn saved_lot_point(
     Ok(([x, z], [width, depth, levels], lowest, level))
 }
 
+/// Lot-local X/Z and routing level of a world position on an ordinary saved
+/// lot, as `RouteManager_AddPortal` derives a portal endpoint (`0xADD800`).
+pub(super) fn portal_endpoint_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<oh_formats::lot_routing::PortalEndpoint> {
+    let ([x, z], _, _, level) = saved_lot_point(package, lot_id, position, false)?;
+    Ok(oh_formats::lot_routing::PortalEndpoint { x, z, level })
+}
+
 /// Height added at fountain rooms when `0xC6A250` measures a lot (`0x1078618`).
 const FOUNTAIN_LIFT: f32 = 0.1875;
 

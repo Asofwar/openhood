@@ -530,6 +530,15 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::add_stair_portals(_arg0)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPortal") => (
+                Scalar("u32"),
+                &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("i32"), Scalar("u64")],
+                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0))",
+            ),
+            ("ScriptCore.World", "World_HandToolGetObjectHeld") => (
+                // Only the build and buy hand tool (game mode 4) holds objects (`0xCFE470`).
+                Scalar("u64"), &[], "0",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::remove_portals(_arg0)",

@@ -153,6 +153,19 @@ impl SavedWorldRouting {
             .filter(move |portal| portal.owner == owner)
     }
 
+    /// Whether the lot already holds a portal of the owner between the two
+    /// lot-local endpoints, in this direction (`0x82A2B0`).
+    pub(super) fn has_portal(
+        &self,
+        lot: u64,
+        owner: u64,
+        start: lot_routing::PortalEndpoint,
+        end: lot_routing::PortalEndpoint,
+    ) -> bool {
+        self.portals_for_owner(lot, owner)
+            .any(|portal| stairs::close(start, portal.start) && stairs::close(end, portal.end))
+    }
+
     pub(super) fn stair_portals_unchanged(&self, lot: u64, owner: u64) -> bool {
         self.modular_stair(lot, owner)
             .is_some_and(|stair| stairs::unchanged(stair, self.portals_for_owner(lot, owner)))

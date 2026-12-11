@@ -85,7 +85,7 @@ pub(super) fn unchanged<'a>(
     true
 }
 
-fn close(a: PortalEndpoint, b: PortalEndpoint) -> bool {
+pub(super) fn close(a: PortalEndpoint, b: PortalEndpoint) -> bool {
     a.level == b.level && (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005
 }
 
