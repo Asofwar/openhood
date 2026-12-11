@@ -53,6 +53,9 @@ pub struct Appearance {
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
     pub propagate_fade: bool,
+    /// The ghost look last requested: its type, then the Sim's age, gender
+    /// and species. A type above zero sets the ghost flag (`0x10000`).
+    pub ghost: [u32; 2],
     snow_blockers: u32,
     pub geometry: u32,
     pub argb: u32,
@@ -107,6 +110,7 @@ impl Appearance {
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
                 propagate_fade: false,
+                ghost: [0; 2],
                 snow_blockers: 0,
                 geometry,
                 argb,
@@ -201,6 +205,31 @@ impl NativeObjects {
             .and_then(|h| self.entity_for_handle(h))
             .and_then(|e| self.world.get::<Appearance>(e))
             .is_some_and(|a| a.visual.is_some())
+    }
+
+    /// `World_ObjectSetGhostState` (`0x78D0F0` -> `0x95F6E0`): stores the
+    /// ghost look in VisualState. The original also sends it to the scene
+    /// as message `0x22`. Returns `false` without a VisualState.
+    pub fn set_ghost_state(
+        &mut self,
+        owner: u64,
+        ghost_type: u32,
+        age_gender_species: u32,
+    ) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        visual.ghost = [ghost_type, age_gender_species];
+        true
     }
 
     /// The version-eight loader clears the propagate-fade bit before PostLoad.

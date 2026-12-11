@@ -1356,6 +1356,27 @@ mod tests {
     }
 
     #[test]
+    fn a_ghost_state_is_kept_in_visual_state() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(5, None), object(6, None)])?;
+        world.restore_appearance(5, Appearance::from_catalog(true, true));
+        world.restore_appearance(6, Appearance::from_catalog(true, false));
+        assert!(world.set_ghost_state(5, 23, 0x2010));
+        assert!(!world.set_ghost_state(6, 23, 0x2010));
+        let entity = world
+            .entity_for_handle(world.handle_for_guid(5).unwrap())
+            .unwrap();
+        let visual = world
+            .world
+            .get::<Appearance>(entity)
+            .unwrap()
+            .visual
+            .unwrap();
+        assert_eq!(visual.ghost, [23, 0x2010]);
+        Ok(())
+    }
+
+    #[test]
     fn vehicle_visual_commands_update_the_selected_model_properties() -> Result<()> {
         use super::appearance::{Appearance, ModelDrawState};
         let owner = 77;

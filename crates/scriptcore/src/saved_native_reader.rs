@@ -549,6 +549,20 @@ fn apply_reset_state(requests: &mut BTreeSet<u64>, guid: u64, status: i32) -> bo
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn object_set_ghost_state(guid: u64, ghost_type: u32, age_gender_species: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    // Like the original, an object without VisualState ignores the call.
+    reader
+        .world
+        .set_ghost_state(guid, ghost_type, age_gender_species);
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     let Ok(mut readers) = READERS.lock() else {
         return;

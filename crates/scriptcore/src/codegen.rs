@@ -742,6 +742,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.World", "World_ObjectSetGhostState") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::object_set_ghost_state(_arg0, _arg1, _arg2);",
+            ),
             ("ScriptCore.World", "World_ObjectPropagateFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
