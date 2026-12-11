@@ -351,6 +351,15 @@ pub fn objk_has_component(data: &[u8], component: u32) -> Result<bool, Error> {
         .any(|id| id == component.to_le_bytes()))
 }
 
+/// Reads the byte that follows the OBJK properties. TS3W keeps it in the
+/// Model component: 1 marks the model `0x80000000` and 2 marks it
+/// `0x40000000`, which limits the physics box of terrain objects.
+pub fn parse_objk_visibility(data: &[u8]) -> Result<u8, Error> {
+    let mut tail = None;
+    read_objk_tail(data, |_, _, _| Ok(()), &mut tail)?;
+    tail.ok_or(Error::Truncated)
+}
+
 fn objk_sections(data: &[u8]) -> Result<(&[u8], Reader<'_>, Vec<Tgi>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     if version != 7 {
@@ -362,7 +371,15 @@ fn objk_sections(data: &[u8]) -> Result<(&[u8], Reader<'_>, Vec<Tgi>), Error> {
 
 fn read_objk<'a>(
     data: &'a [u8],
+    visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    read_objk_tail(data, visit, &mut None)
+}
+
+fn read_objk_tail<'a>(
+    data: &'a [u8],
     mut visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+    tail: &mut Option<u8>,
 ) -> Result<(), Error> {
     let (_, mut body, keys) = objk_sections(data)?;
     for _ in 0..body.byte()? {
@@ -378,6 +395,7 @@ fn read_objk<'a>(
         };
         visit(name, property, &keys)?;
     }
+    *tail = body.byte().ok();
     Ok(())
 }
 
@@ -403,12 +421,29 @@ pub struct VisualReference {
 
 /// Reads indexed visual resources without filtering their types.
 pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error> {
-    let graph;
+    read_vpxy(data).map(|(references, _)| references)
+}
+
+/// Reads the model-space bounding box of a VPXY as its minimum and maximum
+/// corners. TS3W sizes an object's physics box from it.
+pub fn parse_vpxy_bounds(data: &[u8]) -> Result<[[f32; 3]; 2], Error> {
+    let (_, mut tail) = read_vpxy(data)?;
+    if tail.byte()? != 2 {
+        return Err(Error::Invalid("VPXY bounds tag"));
+    }
+    let mut bounds = [[0.0; 3]; 2];
+    for value in bounds.as_flattened_mut() {
+        *value = f32::from_le_bytes(tail.array()?);
+    }
+    Ok(bounds)
+}
+
+fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     let data = if data.starts_with(b"VPXY") {
         data
     } else {
-        graph = rcol::parse(data).map_err(|_| Error::Invalid("VPXY RCOL"))?;
-        graph
+        rcol::parse(data)
+            .map_err(|_| Error::Invalid("VPXY RCOL"))?
             .chunks
             .iter()
             .find(|chunk| chunk.data.starts_with(b"VPXY"))
@@ -438,7 +473,7 @@ pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error>
             _ => return Err(Error::Invalid("VPXY entry type")),
         }
     }
-    Ok(references)
+    Ok((references, body))
 }
 
 fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {

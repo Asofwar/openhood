@@ -382,6 +382,11 @@ fn reads_the_objk_script_class_independently_of_its_model() {
         Some("Fixture.Phone")
     );
     assert_eq!(objd::parse_objk(&bytes).unwrap(), Some(OBJK));
+    assert_eq!(objd::parse_objk_visibility(&bytes).unwrap(), 0);
+    assert_eq!(
+        objd::parse_objk_visibility(&keyed_resource(7, vec![0, 0, 2], &[])).unwrap(),
+        2
+    );
     assert_eq!(
         objd::parse_objk_script_class(&keyed_resource(7, vec![0, 0, 0], &[])).unwrap(),
         None
@@ -475,10 +480,18 @@ fn visual_proxy_resolves_model_entries_and_skips_other_keys() {
     body.extend(1u32.to_le_bytes());
     body.push(1);
     body.extend(1u32.to_le_bytes()); // Second entry repeats the model key.
-    body.extend([0; 30]); // Bounds and footprint flag.
+    body.push(2); // Bounds tag.
+    for value in [-0.5f32, 0.0, -0.25, 0.5, 1.75, 0.25] {
+        body.extend(value.to_le_bytes());
+    }
+    body.extend([0; 5]); // Unused word and footprint flag.
     let mut proxy = b"VPXY".to_vec();
     proxy.extend(keyed_resource(4, body, &[OBJK, model]));
     assert_eq!(objd::parse_vpxy(&proxy).unwrap(), [model]);
+    assert_eq!(
+        objd::parse_vpxy_bounds(&proxy).unwrap(),
+        [[-0.5, 0.0, -0.25], [0.5, 1.75, 0.25]]
+    );
 }
 
 proptest! {
@@ -488,6 +501,8 @@ proptest! {
         let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
+        let _ = objd::parse_vpxy_bounds(&data);
+        let _ = objd::parse_objk_visibility(&data);
     }
 }
 
