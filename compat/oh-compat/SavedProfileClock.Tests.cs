@@ -8,6 +8,22 @@ public static class SavedProfileClockTests
 {
     public static int Main()
     {
+        var sample = typeof(ManagedTaskBridge).GetMethod("SecondsOfDay",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        var at = (Func<long, float>)Delegate.CreateDelegate(typeof(Func<long, float>), sample);
+        Require(at(54000L * 1000000 + 1) == 1.6f, "old calendar retains single-tick precision");
+        Require(at(54000) == 0 && at(2250) == 3600, "midnight and one hour");
+        Require(at(-1) == -1.6f, "signed native remainder");
+
+        var bind = typeof(ManagedTaskBridge).GetMethod("BindCalendar", BindingFlags.NonPublic | BindingFlags.Static);
+        var sampleCalendar = (Func<float?>)bind.Invoke(null, new object[] { typeof(SimClock) });
+        Require(sampleCalendar() == null, "early frames have no calendar singleton");
+        SimClockUtils.Activate();
+        SimClock.StartTicks = 53900;
+        SimClock.Counter = 25;
+        SimClock.TicksAdvanced = 76;
+        Require(sampleCalendar() == 1.6f, "frame samples all three managed clock components");
+
         var type = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileClock", true);
         var begin = type.GetMethod("Begin", BindingFlags.Static | BindingFlags.NonPublic);
         var observe = type.GetMethod("ObserveElapsedTicks", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -65,6 +81,11 @@ public static class SavedProfileClockTests
     private static void VerifyWorkload(Household saved)
     {
         const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
+        var fixture = typeof(SavedProfileClockTests).Assembly;
+        var adapter = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileSpeed", true);
+        var bind = adapter.GetMethod("Bind", PrivateStatic);
+        var useFastSpeed = (Action)bind.Invoke(null, new object[] { fixture, fixture });
+        Require(Sims3.Gameplay.Gameflow.Requests == 0, "binding does not change the original speed");
         var workloadType = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true);
         var register = workloadType.GetMethod("Register", PrivateStatic);
         var prepare = workloadType.GetMethod("Prepare", PrivateStatic);
@@ -72,25 +93,36 @@ public static class SavedProfileClockTests
         Rejects(() => prepare.Invoke(null, null));
 
         bool ready = false;
-        bool accelerated = false;
         int frames = 0;
         register.Invoke(null, new object[]
         {
-            typeof(SavedProfileClockTests).Assembly,
+            fixture,
             saved,
             new Func<bool>(() => ready),
-            new Action(() => accelerated = true),
+            useFastSpeed,
             new Action(() =>
             {
-                Require(accelerated, "set the simulation driver's speed before its first frame");
+                Require(Sims3.Gameplay.Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Triple,
+                    "set the simulation driver's speed before its first frame");
                 ++frames;
                 SimClock.Counter += 28126;
             })
         });
         Rejects(() => prepare.Invoke(null, null));
         Rejects(() => run.Invoke(null, null));
-        Require(!accelerated && frames == 0, "do not start the workload before scene readiness");
+        Require(Sims3.Gameplay.Gameflow.Requests == 0 && frames == 0,
+            "do not request speed before scene readiness");
         ready = true;
+        Household.ActiveHousehold = new Household();
+        Rejects(() => prepare.Invoke(null, null));
+        Require(Sims3.Gameplay.Gameflow.Requests == 0, "do not request speed for a different household");
+        Household.ActiveHousehold = saved;
+        Sims3.Gameplay.Gameflow.Locked = true;
+        Rejects(() => prepare.Invoke(null, null));
+        Rejects(() => run.Invoke(null, null));
+        Require(Sims3.Gameplay.Gameflow.Requests == 1 && frames == 0,
+            "do not start the workload when the original game rejects the speed request");
+        Sims3.Gameplay.Gameflow.Locked = false;
         Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
         Require((long)run.Invoke(null, null) == 112504 && frames == 4,
             "finish only after completed frames reach the clock target");
@@ -124,6 +156,49 @@ public static class SavedProfileClockTests
     }
 }
 
+namespace Sims3.SimIFace
+{
+    public class Gameflow
+    {
+        public enum GameSpeed
+        {
+            Normal = 1,
+            Triple = 3,
+            Skip = 4
+        }
+    }
+}
+
+namespace Sims3.Gameplay
+{
+    public static class Gameflow
+    {
+        public enum SetGameSpeedContext
+        {
+            User = 2,
+            Automation = 3
+        }
+
+        public static bool Locked { get; set; }
+        public static int Requests { get; private set; }
+        public static SimIFace.Gameflow.GameSpeed CurrentGameSpeed { get; private set; }
+
+        public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, SetGameSpeedContext context)
+        {
+            if (context != SetGameSpeedContext.Automation || speed != SimIFace.Gameflow.GameSpeed.Triple)
+                throw new InvalidOperationException("Expected a sustained profile speed in Automation context.");
+            ++Requests;
+            if (!Locked)
+                CurrentGameSpeed = speed;
+        }
+
+        public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, bool force)
+        {
+            throw new InvalidOperationException("The workload should use the public context-based overload.");
+        }
+    }
+}
+
 namespace Sims3.Gameplay.CAS
 {
     public sealed class Household
@@ -137,6 +212,12 @@ namespace Sims3.Gameplay.Utilities
     public enum TimeUnit
     {
         Hours = 2
+    }
+
+    public sealed class SimClockUtils
+    {
+        private static SimClockUtils sSingleton;
+        public static void Activate() { if (sSingleton == null) sSingleton = new SimClockUtils(); }
     }
 
     public static class SimClock

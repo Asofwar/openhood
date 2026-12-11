@@ -48,7 +48,7 @@ impl ClockSource {
                 // Animation v7 clears the prior rig, then queries the RIG interface.
                 if key.type_id == types::RIG {
                     if let Some(bytes) = read(key)? {
-                        return TimeController::from_rig(&bytes)
+                        return TimeController::from_rig(key, &bytes)
                             .with_context(|| format!("read saved animation rig {key}"));
                     }
                 }
@@ -65,13 +65,15 @@ impl ClockSource {
 
 #[derive(Default)]
 pub(super) struct TimeController {
+    rig: Option<Tgi>,
     bones: Vec<u32>,
     periods: BTreeMap<usize, f32>,
 }
 
 impl TimeController {
-    fn from_rig(bytes: &[u8]) -> Result<Self> {
+    fn from_rig(key: Tgi, bytes: &[u8]) -> Result<Self> {
         Ok(Self {
+            rig: Some(key),
             bones: rig::parse(bytes)?
                 .bones
                 .iter()
@@ -93,9 +95,32 @@ impl TimeController {
         Ok(())
     }
 
+    pub(super) fn frame_tracks(
+        &self,
+        guid: u64,
+        seconds: f32,
+        tracks: &mut Vec<crate::clock_frame::ClockTrackV1>,
+    ) {
+        let Some(rig) = self.rig else { return };
+        for (&index, &period) in &self.periods {
+            if let Some(rotation) = Self::rotation(period, seconds) {
+                tracks.push(crate::clock_frame::ClockTrackV1 {
+                    guid,
+                    rig_group: rig.group,
+                    rig_instance: rig.instance,
+                    bone: self.bones[index],
+                    rotation,
+                });
+            }
+        }
+    }
+
     pub(super) fn rotation_at(&self, bone: u32, world_seconds: f32) -> Option<[f32; 4]> {
         let index = self.bones.iter().position(|&hash| hash == bone)?;
-        let period = self.periods.get(&index)?;
+        Self::rotation(*self.periods.get(&index)?, world_seconds)
+    }
+
+    fn rotation(period: f32, world_seconds: f32) -> Option<[f32; 4]> {
         let half_angle =
             (1.0 / period) * (world_seconds * (1.0 / 60.0)) * -std::f32::consts::TAU / 2.0;
         if !half_angle.is_finite() {
@@ -152,7 +177,7 @@ fn load_rig<'a>(
         (proxy, bytes)
     };
     ensure!(key.type_id == types::RIG, "unsupported clock visual {key}");
-    TimeController::from_rig(&bytes).with_context(|| format!("read clock rig {key}"))
+    TimeController::from_rig(key, &bytes).with_context(|| format!("read clock rig {key}"))
 }
 
 pub(crate) fn create(guid: u64) {
@@ -222,6 +247,7 @@ mod tests {
     #[test]
     fn time_controller_replaces_the_track_for_a_known_bone() -> Result<()> {
         let mut controller = TimeController {
+            rig: None,
             bones: vec![3, 7],
             periods: BTreeMap::new(),
         };
@@ -325,6 +351,19 @@ mod tests {
         assert_eq!(&alarm_clock.bones[5..], &[hour, minute]);
         alarm_clock.set_period(minute, 60.)?;
         alarm_clock.set_period(hour, 720.)?;
+        let mut tracks = Vec::new();
+        alarm_clock.frame_tracks(alarm.guid, 900., &mut tracks);
+        assert_eq!(tracks.len(), 2);
+        for track in tracks {
+            assert_eq!(
+                (track.guid, track.rig_group, track.rig_instance),
+                (alarm.guid, key.group, key.instance)
+            );
+            assert_eq!(
+                Some(track.rotation),
+                alarm_clock.rotation_at(track.bone, 900.)
+            );
+        }
         let quarter = std::f32::consts::FRAC_1_SQRT_2;
         for (bone, seconds) in [(minute, 900.), (hour, 10_800.)] {
             let [x, y, z, w] = alarm_clock

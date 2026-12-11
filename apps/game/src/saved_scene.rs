@@ -1,0 +1,696 @@
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    sync::{
+        mpsc::{self, Sender},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_render::preview::{
+    wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+};
+use oh_scriptcore::SavedLotSelection;
+use oh_ui::lot_data::{
+    structures::{BuildingView, RoofVisibility},
+    viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
+};
+use oh_world::lot_detail::{Components, Registry as LotDetails, Request as DetailRequest, Status};
+
+const FRAME_SIZE: [u32; 2] = [640, 360];
+const ASSET_BUDGET: usize = 256 * 1024 * 1024;
+
+mod clocks;
+mod particles;
+
+#[derive(Clone, Copy)]
+struct LiveSceneSources {
+    particles: particles::Source,
+    clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
+}
+
+impl LiveSceneSources {
+    fn load(library: &libloading::Library) -> Result<Self> {
+        let particles = particles::Source::load(library)?;
+        // SAFETY: ScriptCore exports the versioned clock visitor with this ABI.
+        let clocks = *unsafe {
+            library.get::<oh_scriptcore::clock_frame::VisitClockFrameV1>(
+                b"oh_saved_visit_clock_frame_v1",
+            )
+        }
+        .context("find the live clock frame visitor")?;
+        Ok(Self { particles, clocks })
+    }
+}
+
+#[cfg(test)]
+type ProduceFrame = extern "system" fn(u64) -> u64;
+type SetFrameProducer = extern "system" fn(Option<extern "system" fn(u64, f32) -> u64>) -> i32;
+type LotDetailCallback = extern "system" fn(u64, u32) -> i32;
+type SetLotDetailCallback = extern "system" fn(Option<LotDetailCallback>) -> i32;
+type LotSpatialReadiness = extern "system" fn(u64) -> i32;
+
+static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
+
+/// Keeps the producer registered on the same native library that Mono imports.
+pub(super) struct SavedSceneBinding {
+    setter: SetFrameProducer,
+    detail_status_setter: SetLotDetailCallback,
+    detail_priority_setter: SetLotDetailCallback,
+    _worker: SavedSceneWorker,
+    // Join the worker before releasing its native function pointers.
+    _library: libloading::Library,
+}
+
+impl SavedSceneBinding {
+    pub(super) fn attach(library: &Path, game: &Path, save: &Path) -> Result<Self> {
+        // SAFETY: `library` is the trusted OpenHood DLL already selected for Mono.
+        let library = unsafe { libloading::Library::new(library) }
+            .context("open the frame producer library mapped into Mono")?;
+        // SAFETY: this export is defined as SetFrameProducer by oh-scriptcore.
+        let setter =
+            *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_timed_frame_producer") }
+                .context("find the saved frame registration export")?;
+        // SAFETY: both exports carry the LotDetailCallback ABI defined by oh-scriptcore.
+        let detail_status_setter =
+            *unsafe { library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_status") }
+                .context("find the saved lot detail status registration export")?;
+        let detail_priority_setter = *unsafe {
+            library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_priority_sink")
+        }
+        .context("find the saved lot detail priority registration export")?;
+        let sources = LiveSceneSources::load(&library)?;
+        // SAFETY: the saved native reader export accepts one lot GUID and returns a detail status.
+        let spatial_readiness =
+            *unsafe { library.get::<LotSpatialReadiness>(b"oh_saved_lot_spatial_readiness") }
+                .context("find the saved lot spatial readiness export")?;
+        let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
+        let mut requests = REQUESTS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("frame lock poisoned"))?;
+        ensure!(
+            requests.is_none(),
+            "saved scene producer is already attached"
+        );
+        *requests = worker.requests.clone();
+        if setter(Some(produce_frame)) != 1 {
+            requests.take();
+            anyhow::bail!("native library rejected saved scene producer registration");
+        }
+        if detail_status_setter(Some(lot_detail_status)) != 1 {
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected saved lot detail status registration");
+        }
+        if detail_priority_setter(Some(set_lot_detail_priority)) != 1 {
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected saved lot detail priority registration");
+        }
+        Ok(Self {
+            setter,
+            detail_status_setter,
+            detail_priority_setter,
+            _library: library,
+            _worker: worker,
+        })
+    }
+}
+
+impl Drop for SavedSceneBinding {
+    fn drop(&mut self) {
+        // Unregister waits until any native frame callback has returned.
+        (self.setter)(None);
+        (self.detail_priority_setter)(None);
+        (self.detail_status_setter)(None);
+        REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = REQUESTS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("frame lock poisoned"))
+            .and_then(|requests| {
+                requests
+                    .as_ref()
+                    .context("saved scene producer is unavailable")
+                    .and_then(|requests| request_frame(requests, lot_id, world_seconds.is_finite().then_some(world_seconds)))
+            });
+        match result {
+            Ok(frame) => {
+                if frame.number == 1 {
+                    let _ = writeln!(
+                        io::stdout().lock(),
+                        "BOOT_STAGE\tCompleted saved-lot frame {} (lot {:016X}, {} placements, {} drawn, {} pending)",
+                        frame.number, frame.lot_id, frame.status.placed, frame.status.drawn,
+                        frame.status.pending_resources,
+                    );
+                }
+                frame.number
+            }
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "Saved scene render failed: {error:#}");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+extern "system" fn lot_detail_status(lot: u64, selector: u32) -> i32 {
+    catch_unwind(|| {
+        let Some(requests) = REQUESTS.lock().ok().and_then(|active| active.clone()) else {
+            return Status::Unknown as i32;
+        };
+        let Ok(mut details) = requests.details.lock() else {
+            return Status::Failed as i32;
+        };
+        if details.status(lot, selector) == Status::Pending {
+            requests.queue_detail_frame(&mut details, lot);
+        }
+        details.status(lot, selector) as i32
+    })
+    .unwrap_or(Status::Failed as i32)
+}
+
+extern "system" fn set_lot_detail_priority(lot: u64, priority: u32) -> i32 {
+    catch_unwind(|| {
+        let Some(requests) = REQUESTS.lock().ok().and_then(|active| active.clone()) else {
+            return 0;
+        };
+        let Ok(mut details) = requests.details.lock() else {
+            return 0;
+        };
+        if !details.set_priority(lot, priority) {
+            return 0;
+        }
+        if details.requested_revision(lot).is_none() {
+            return i32::from(requests.sender.send(SceneRequest::Evict(lot)).is_ok());
+        }
+        i32::from(requests.queue_detail_frame(&mut details, 0))
+    })
+    .unwrap_or(0)
+}
+
+struct CompletedSavedFrame {
+    number: u64,
+    lot_id: u64,
+    status: LotFrameStatus,
+    wall_geometry: Status,
+    room_lighting: Status,
+}
+
+struct FrameRequest {
+    lot_id: u64,
+    world_seconds: Option<f32>,
+    reply: Sender<Result<CompletedSavedFrame>>,
+}
+
+enum SceneRequest {
+    Frame(FrameRequest),
+    Detail(DetailRequest),
+    Evict(u64),
+}
+
+#[derive(Clone)]
+struct SceneRequests {
+    sender: Sender<SceneRequest>,
+    details: Arc<Mutex<LotDetails>>,
+}
+
+impl SceneRequests {
+    fn queue_detail_frame(&self, details: &mut LotDetails, lot: u64) -> bool {
+        if let Some(request) = details.next_frame(lot) {
+            if self.sender.send(SceneRequest::Detail(request)).is_err() {
+                details.finish_frame(request, Status::Failed);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct SavedSceneWorker {
+    requests: Option<SceneRequests>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SavedSceneWorker {
+    fn start(
+        game: &Path,
+        save: &Path,
+        live: Option<LiveSceneSources>,
+        spatial_readiness: LotSpatialReadiness,
+    ) -> Result<Self> {
+        let selection = SavedLotSelection::open(save).context("select the saved household lot")?;
+        let active_lot = selection.key.instance;
+        let selections: BTreeMap<_, _> = selection
+            .world_lots()?
+            .into_iter()
+            .map(|key| {
+                (
+                    key.instance,
+                    SavedLotSelection {
+                        world: selection.world.clone(),
+                        key,
+                    },
+                )
+            })
+            .collect();
+        let details = Arc::new(Mutex::new(LotDetails::new(
+            selections.keys().copied(),
+            active_lot,
+        )));
+        let worker_details = Arc::clone(&details);
+        let game = game.to_path_buf();
+        let (sender, incoming) = mpsc::channel::<SceneRequest>();
+        let worker = thread::Builder::new()
+            .name("saved-lot-renderer".to_owned())
+            .spawn(move || {
+                let mut renderer = None;
+                for message in incoming {
+                    match message {
+                        SceneRequest::Frame(request) => {
+                            let mut detail_request = None;
+                            let result = (|| {
+                                let selection = selections
+                                    .get(&request.lot_id)
+                                    .context("requested lot does not match the saved world")?;
+                                let revision = {
+                                    let mut details = worker_details.lock().map_err(|_| {
+                                        anyhow::anyhow!("saved lot detail lock poisoned")
+                                    })?;
+                                    let revision = details
+                                        .requested_revision(request.lot_id)
+                                        .context("saved lot detail is not requested")?;
+                                    detail_request = details.next_frame(request.lot_id);
+                                    revision
+                                };
+                                draw_lot(
+                                    &mut renderer,
+                                    &game,
+                                    selection,
+                                    revision,
+                                    live.map(|sources| (sources, request.world_seconds)),
+                                )
+                            })();
+                            if let Some(detail_request) = detail_request {
+                                complete_detail_frame(
+                                    &worker_details,
+                                    detail_request,
+                                    &result,
+                                    spatial_readiness,
+                                );
+                            }
+                            let _ = request.reply.send(result);
+                        }
+                        SceneRequest::Detail(request) => {
+                            let current = worker_details
+                                .lock()
+                                .ok()
+                                .and_then(|details| details.requested_revision(request.lot));
+                            if current == Some(request.revision) {
+                                let result = draw_lot(
+                                    &mut renderer,
+                                    &game,
+                                    &selections[&request.lot],
+                                    request.revision,
+                                    None,
+                                );
+                                complete_detail_frame(
+                                    &worker_details,
+                                    request,
+                                    &result,
+                                    spatial_readiness,
+                                );
+                            }
+                        }
+                        SceneRequest::Evict(lot) => {
+                            if let Some(Ok(renderer)) = &mut renderer {
+                                renderer.lots.remove(&lot);
+                            }
+                        }
+                    }
+                }
+            })
+            .context("start the saved-lot render worker")?;
+        Ok(Self {
+            requests: Some(SceneRequests { sender, details }),
+            thread: Some(worker),
+        })
+    }
+}
+
+impl Drop for SavedSceneWorker {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn request_frame(
+    requests: &SceneRequests,
+    lot_id: u64,
+    world_seconds: Option<f32>,
+) -> Result<CompletedSavedFrame> {
+    let (reply, frame) = mpsc::channel();
+    requests
+        .sender
+        .send(SceneRequest::Frame(FrameRequest {
+            lot_id,
+            world_seconds,
+            reply,
+        }))
+        .context("submit a saved-lot render request")?;
+    frame
+        .recv()
+        .context("receive the completed saved-lot frame")?
+}
+
+fn complete_detail_frame(
+    details: &Mutex<LotDetails>,
+    request: DetailRequest,
+    result: &Result<CompletedSavedFrame>,
+    spatial_readiness: LotSpatialReadiness,
+) {
+    let outcome = match result {
+        Ok(frame) => {
+            let spatial_updates = match spatial_readiness(request.lot) {
+                value if value == Status::Complete as i32 => Status::Complete,
+                value if value == Status::Pending as i32 => Status::Pending,
+                value if value == Status::Failed as i32 => Status::Failed,
+                _ => Status::Unknown,
+            };
+            let components = Components {
+                spatial_updates,
+                wall_geometry: frame.wall_geometry,
+                room_lighting: frame.room_lighting,
+            };
+            let outcome = components.status();
+            if matches!(outcome, Status::Unknown | Status::Failed) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved lot {:016X} detail: {outcome:?} {components:?}",
+                    frame.lot_id,
+                );
+            }
+            outcome
+        }
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Saved lot {:016X} detail load failed: {error:#}",
+                request.lot
+            );
+            Status::Failed
+        }
+    };
+    if let Ok(mut details) = details.lock() {
+        details.finish_frame(request, outcome);
+    }
+}
+
+fn draw_lot(
+    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
+    game: &Path,
+    selection: &SavedLotSelection,
+    revision: u64,
+    live: Option<(LiveSceneSources, Option<f32>)>,
+) -> Result<CompletedSavedFrame> {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match renderer
+            .get_or_insert_with(|| SavedSceneRenderer::open().map_err(|error| format!("{error:#}")))
+        {
+            Ok(renderer) => renderer.draw(game, selection, revision, live),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        }
+    }));
+    match result {
+        Ok(result) => result,
+        Err(_) => {
+            *renderer = Some(Err("saved scene renderer panicked".into()));
+            Err(anyhow::anyhow!("saved scene renderer panicked"))
+        }
+    }
+}
+
+struct SavedSceneRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    preview: PreviewRenderer,
+    renderer: SceneRenderer,
+    target: RenderTarget,
+    lots: BTreeMap<u64, (u64, OpenLot)>,
+    particles: particles::SceneParticles,
+    frames: u64,
+}
+
+impl SavedSceneRenderer {
+    fn open() -> Result<Self> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .context("find an offscreen wgpu adapter")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+            ..Default::default()
+        }))
+        .context("open the renderer's GPU device")?;
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, FRAME_SIZE);
+        finish_gpu_work(&device, validation)?;
+        Ok(Self {
+            device,
+            queue,
+            preview,
+            renderer,
+            target,
+            lots: BTreeMap::new(),
+            particles: Default::default(),
+            frames: 0,
+        })
+    }
+
+    fn draw(
+        &mut self,
+        game: &Path,
+        selection: &SavedLotSelection,
+        revision: u64,
+        live: Option<(LiveSceneSources, Option<f32>)>,
+    ) -> Result<CompletedSavedFrame> {
+        let lot_id = selection.key.instance;
+        if !matches!(self.lots.get(&lot_id), Some((current, _)) if *current == revision) {
+            let path = selection
+                .world
+                .to_str()
+                .context("saved world path is not Unicode")?;
+            let preset = format!("world:{path}#{}", selection.key);
+            let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let loaded = open_lot_with_install(
+                &preset,
+                &[],
+                (Some(game), None),
+                0,
+                ASSET_BUDGET,
+                (&self.device, &self.queue),
+                &self.preview,
+            );
+            finish_gpu_work(&self.device, validation)?;
+            self.lots.insert(
+                lot_id,
+                (revision, loaded.context("open the requested saved lot")?),
+            );
+        }
+        let (_, lot) = self
+            .lots
+            .get_mut(&lot_id)
+            .context("requested saved lot is unavailable")?;
+        let poses = match live {
+            Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
+            _ => Vec::new(),
+        };
+        lot.set_clock_poses(&poses);
+        let camera = lot.start.view(self.target.size)?;
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let particle_pass = match live {
+            Some((sources, _world_seconds)) => self.particles.prepare(
+                sources.particles,
+                lot_id,
+                lot,
+                &camera,
+                (&self.device, &self.queue),
+            )?,
+            None => None,
+        };
+        let frame = lot.draw_with_particles(
+            (&self.device, &self.queue),
+            &self.preview,
+            &self.renderer,
+            &self.target,
+            &camera,
+            (
+                &LotFrameOptions {
+                    view: BuildingView::Exterior,
+                    roofs: RoofVisibility::ExteriorOnly,
+                    light: SceneLight::default(),
+                },
+                particle_pass,
+            ),
+        );
+        finish_gpu_work(&self.device, validation)?;
+        let (status, _) = frame.context("draw the active saved lot")?;
+        if live.is_some() {
+            self.particles.report_completed(lot_id);
+            self.frames = self
+                .frames
+                .checked_add(1)
+                .context("saved frame counter overflowed")?;
+        }
+        Ok(CompletedSavedFrame {
+            number: self.frames,
+            lot_id,
+            status,
+            wall_geometry: lot.wall_geometry_readiness(),
+            room_lighting: lot.lot_lighting_readiness(),
+        })
+    }
+}
+
+fn finish_gpu_work(device: &wgpu::Device, validation: wgpu::ErrorScopeGuard) -> Result<()> {
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .context("wait for saved-lot GPU work")?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error).context("validate saved-lot GPU work");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod stock_callback;
+
+#[cfg(test)]
+static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" fn spatial_ready(_: u64) -> i32 {
+        Status::Complete as i32
+    }
+
+    #[test]
+    fn detail_completion_uses_the_stock_components() {
+        for (walls, lighting, expected) in [
+            (Status::Complete, Status::Complete, Status::Complete),
+            (Status::Complete, Status::Pending, Status::Pending),
+            (Status::Complete, Status::Unknown, Status::Unknown),
+            (Status::Failed, Status::Pending, Status::Failed),
+        ] {
+            let mut details = LotDetails::new([1], 1);
+            let request = details.next_frame(1).unwrap();
+            let details = Mutex::new(details);
+            let frame = CompletedSavedFrame {
+                number: 1,
+                lot_id: 1,
+                status: LotFrameStatus {
+                    loading: 2,
+                    pending_resources: 1,
+                    detail_load_failures: 1,
+                    ..Default::default()
+                },
+                wall_geometry: walls,
+                room_lighting: lighting,
+            };
+            complete_detail_frame(&details, request, &Ok(frame), spatial_ready);
+            assert_eq!(details.lock().unwrap().status(1, 0), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_a_slot_without_a_saved_world() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let slot = directory.path().join("Fixture.sims3");
+        std::fs::create_dir(&slot)?;
+        let error = SavedSceneWorker::start(directory.path(), &slot, None, spatial_ready)
+            .err()
+            .expect("empty save must be rejected before creating a GPU device");
+        assert!(format!("{error:#}").contains("contains no .nhd worlds"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed game resources, the P01 save and its native bridge DLL"]
+    fn renders_repeated_completed_frames_of_the_saved_lot() -> Result<()> {
+        let _test = INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let dll =
+            std::env::var_os("OPENHOOD_NATIVE_LIBRARY").context("set OPENHOOD_NATIVE_LIBRARY")?;
+        let selection = SavedLotSelection::open(Path::new(&save))?;
+        let lot_id = selection.key.instance;
+        // SAFETY: the test explicitly selects its locally generated oh-scriptcore DLL.
+        let library = unsafe { libloading::Library::new(&dll) }?;
+        // SAFETY: the oh-scriptcore export accepts a lot ID and returns a frame number.
+        let produce = unsafe { library.get::<ProduceFrame>(b"oh_saved_produce_frame") }?;
+        assert_eq!(produce(lot_id), 0);
+        {
+            let binding =
+                SavedSceneBinding::attach(Path::new(&dll), Path::new(&game), Path::new(&save))?;
+            let requests = binding._worker.requests.as_ref().unwrap();
+            assert_eq!(
+                requests.details.lock().unwrap().status(0, 0),
+                Status::Pending
+            );
+            assert_eq!(produce(lot_id.wrapping_add(1)), 0);
+            assert_eq!(produce(lot_id), 1);
+            assert_eq!(produce(lot_id), 2);
+
+            let started = std::time::Instant::now();
+            loop {
+                let frame = request_frame(requests, lot_id, None)?;
+                let detail = requests.details.lock().unwrap().status(0, 0);
+                assert_ne!(
+                    detail,
+                    Status::Complete,
+                    "a standalone renderer has no native lot"
+                );
+                let elapsed = started.elapsed();
+                if frame.status.drawn > 0 {
+                    eprintln!(
+                        "{elapsed:?}: saved lot {:016X}, frame {}, {} placements, {} drawn, {} loading, {} pending, detail {detail:?}",
+                        frame.lot_id, frame.number, frame.status.placed, frame.status.drawn,
+                        frame.status.loading, frame.status.pending_resources
+                    );
+                    break;
+                }
+                ensure!(
+                    elapsed < std::time::Duration::from_secs(45),
+                    "saved objects never reached a GPU frame ({} loading, {} pending)",
+                    frame.status.loading,
+                    frame.status.pending_resources,
+                );
+            }
+        }
+        assert_eq!(produce(lot_id), 0);
+        Ok(())
+    }
+}

@@ -21,6 +21,9 @@ use crate::viewer_data::{
 };
 
 mod animation;
+mod clocks;
+pub use clocks::ClockPose;
+use clocks::{ClockBindings, PosedClock};
 mod gpu;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
@@ -170,6 +173,7 @@ pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<Prepa
 }
 
 struct Placement {
+    native_id: Option<u64>,
     id: u32,
     level: u32,
     key: Tgi,
@@ -221,6 +225,7 @@ pub struct ObjectInstance {
 
 /// Objects with identical geometry detail and material bindings.
 pub struct ObjectGroup {
+    clock: Option<PosedClock>,
     pub key: Tgi,
     pub lod: u32,
     pub instances: Vec<ObjectInstance>,
@@ -238,6 +243,7 @@ struct TextureFrame {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
+    clock: Option<(u64, Tgi, usize)>,
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
@@ -280,6 +286,10 @@ impl ObjectGroup {
                 })
         });
         BatchKey {
+            clock: self
+                .clock
+                .as_ref()
+                .map(|clock| (clock.guid, clock.rig, clock.palette.len())),
             mesh: lod.key,
             lod: self.lod,
             colors: self.colors.clone(),
@@ -296,6 +306,7 @@ pub struct ObjectFrame {
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
     models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
     images: BTreeMap<Tgi, SceneImage>,
+    resident_images: BTreeMap<TextureFrame, u64>,
 }
 
 struct SceneImage {
@@ -321,8 +332,13 @@ impl ObjectFrame {
             .flat_map(|group| group.instances.iter().map(|instance| instance.id))
     }
 
-    fn image(&self, frame: TextureFrame) -> &PreparedTexture {
-        self.images[&frame.key].value.frame(frame.index)
+    fn planned_image(&self, frame: TextureFrame) -> (u64, Option<&PreparedTexture>) {
+        if let Some(&bytes) = self.resident_images.get(&frame) {
+            (bytes, None)
+        } else {
+            let image = self.images[&frame.key].value.frame(frame.index);
+            (image.srgb_upload_bytes(), Some(image))
+        }
     }
 
     pub(super) fn next_animation_frame(&self) -> Option<Duration> {
@@ -335,6 +351,7 @@ impl ObjectFrame {
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
 pub struct LotObjects {
+    clock_bindings: ClockBindings,
     placements: Vec<Placement>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     images: BTreeMap<Tgi, ImageRequest>,
@@ -343,6 +360,13 @@ pub struct LotObjects {
     /// Placement IDs of objects that hang on a wall or fill a wall opening.
     wall_objects: BTreeSet<u32>,
     hide_wall_objects: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FrameAssets<'a> {
+    server: &'a AssetServer,
+    gpu: Option<&'a LotObjectGpu>,
+    now: Instant,
 }
 
 impl LotObjects {
@@ -355,6 +379,7 @@ impl LotObjects {
         );
         let mut result = Self {
             placements: Vec::new(),
+            clock_bindings: ClockBindings::default(),
             models: BTreeMap::new(),
             images: BTreeMap::new(),
             lod_distance,
@@ -366,9 +391,22 @@ impl LotObjects {
         Ok(result)
     }
 
-    pub(super) fn apply_placement_diffuse(&mut self, materials: &BTreeMap<u32, Tgi>) {
+    pub(super) fn apply_placement_appearance(
+        &mut self,
+        materials: &BTreeMap<u32, Tgi>,
+        plants: &BTreeMap<u32, Tgi>,
+    ) {
         for placement in &mut self.placements {
             placement.diffuse = materials.get(&placement.id).copied();
+            if let Some(model) = plants.get(&placement.id) {
+                placement.key = *model;
+            }
+        }
+    }
+
+    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>) {
+        for placement in &mut self.placements {
+            placement.native_id = ids.get(&placement.id).copied();
         }
     }
 
@@ -381,6 +419,10 @@ impl LotObjects {
     /// wall-mounted objects, doors and windows with the walls they belong to.
     pub(super) fn hide_wall_objects(&mut self, hide: bool) {
         self.hide_wall_objects = hide;
+    }
+
+    pub(super) fn set_clock_poses(&mut self, poses: &[ClockPose]) {
+        self.clock_bindings.set(poses);
     }
 
     pub(super) fn set_world_heading(&mut self, heading: f32) {
@@ -420,6 +462,7 @@ impl LotObjects {
             let mut position = origin + Vec3::from_array(object.position);
             position.y += elevations[&object.level];
             Placement {
+                native_id: None,
                 id: placement_id(object.id),
                 level: object.level,
                 key: object.model.0,
@@ -455,7 +498,7 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
-        self.update_with_terrain_shadow(server, view, None, levels, now)
+        self.update_with_terrain_shadow(server, view, None, levels, now, None)
             .1
     }
 
@@ -467,28 +510,21 @@ impl LotObjects {
         frustum: Option<&ViewFrustum>,
         levels: Option<&[u32]>,
         now: Instant,
+        gpu: Option<&LotObjectGpu>,
     ) -> (Option<ObjectFrame>, ObjectFrame) {
         let eye = Vec3::from_array(view.eye());
         let direction =
             Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
+        let assets = FrameAssets { server, gpu, now };
         let shadow = frustum.map(|frustum| {
-            self.update_visible(
-                server,
-                eye,
-                Some(direction.to_array()),
-                levels,
-                now,
-                |volume| volume.visible_in(frustum),
-            )
+            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+                volume.visible_in(frustum)
+            })
         });
-        let (frame, main_images) = self.update_visible(
-            server,
-            eye,
-            Some(direction.to_array()),
-            levels,
-            now,
-            |volume| volume.visible(view),
-        );
+        let (frame, main_images) =
+            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+                volume.visible(view)
+            });
         self.images.retain(|key, _| {
             main_images.contains(key)
                 || shadow
@@ -503,13 +539,17 @@ impl LotObjects {
         &mut self,
         server: &AssetServer,
         views: &[CameraView; 6],
+        gpu: &LotObjectGpu,
     ) -> ObjectFrame {
         let (frame, active_images) = self.update_visible(
-            server,
+            FrameAssets {
+                server,
+                gpu: Some(gpu),
+                now: Instant::now(),
+            },
             Vec3::from_array(views[0].eye()),
             None,
             None,
-            Instant::now(),
             |volume| views.iter().any(|view| volume.visible(view)),
         );
         self.images.retain(|key, _| active_images.contains(key));
@@ -518,14 +558,14 @@ impl LotObjects {
 
     fn update_visible(
         &mut self,
-        server: &AssetServer,
+        assets: FrameAssets<'_>,
         eye: Vec3,
         world_direction: Option<[f32; 3]>,
         levels: Option<&[u32]>,
-        now: Instant,
         visible: impl Fn(CullVolume) -> bool,
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
         let mut frame = ObjectFrame::default();
+        let server = assets.server;
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
         for placement in self
             .placements
@@ -607,8 +647,22 @@ impl LotObjects {
                     } else {
                         placement.transform
                     };
+                    let clock = match self.clock_bindings.pose(
+                        server.vfs(),
+                        &model.lods[lod],
+                        placement.native_id,
+                    ) {
+                        Ok(pose) => pose,
+                        Err(error) => {
+                            frame
+                                .objects
+                                .insert(placement.id, ObjectStatus::Missing(error));
+                            continue;
+                        }
+                    };
                     add_to_group(
                         &mut grouped,
+                        clock,
                         model,
                         lod,
                         distance,
@@ -639,11 +693,10 @@ impl LotObjects {
         for mut group in groups {
             if resolve_colors(
                 &mut group,
-                server,
+                assets,
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
-                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             } else {
@@ -655,8 +708,22 @@ impl LotObjects {
                         .lod
                         .filter(|&previous| previous != group.lod_index)
                     {
+                        let clock = match self.clock_bindings.pose(
+                            server.vfs(),
+                            &model.lods[previous],
+                            placement.native_id,
+                        ) {
+                            Ok(pose) => pose,
+                            Err(error) => {
+                                frame
+                                    .objects
+                                    .insert(placement.id, ObjectStatus::Missing(error));
+                                continue;
+                            }
+                        };
                         add_to_group(
                             &mut fallback,
+                            clock,
                             model,
                             previous,
                             eye.distance(placement.position),
@@ -670,11 +737,10 @@ impl LotObjects {
         for mut group in fallback.into_values() {
             if resolve_colors(
                 &mut group,
-                server,
+                assets,
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
-                now,
             ) {
                 self.accept_group(&mut frame, &mut ready, group);
             }
@@ -706,8 +772,11 @@ impl LotObjects {
     }
 }
 
+type GroupKey = (Tgi, usize, Option<Tgi>, Option<u64>);
+
 fn add_to_group(
-    groups: &mut BTreeMap<(Tgi, usize, Option<Tgi>), ObjectGroup>,
+    groups: &mut BTreeMap<GroupKey, ObjectGroup>,
+    clock: Option<PosedClock>,
     model: &ObjectModel,
     lod: usize,
     distance: f32,
@@ -715,8 +784,14 @@ fn add_to_group(
     instance: ObjectInstance,
 ) {
     let group = groups
-        .entry((instance.model, lod, diffuse))
+        .entry((
+            instance.model,
+            lod,
+            diffuse,
+            clock.as_ref().map(|pose| pose.guid),
+        ))
         .or_insert_with(|| ObjectGroup {
+            clock,
             key: instance.model,
             lod: model.lods[lod].id,
             lod_index: lod,
@@ -731,11 +806,10 @@ fn add_to_group(
 
 fn resolve_colors(
     group: &mut ObjectGroup,
-    server: &AssetServer,
+    assets: FrameAssets<'_>,
     frame: &mut ObjectFrame,
     handles: &mut BTreeMap<Tgi, ImageRequest>,
     active: &mut BTreeSet<Tgi>,
-    now: Instant,
 ) -> bool {
     let mut ready = true;
     let lod = &frame.models[&group.key].lods[group.lod_index];
@@ -744,12 +818,24 @@ fn resolve_colors(
         let mut color = None;
         for key in authored.into_iter().chain(candidates.iter().copied()) {
             active.insert(key);
+            let texture = TextureFrame { key, index: 0 };
+            if let Some(bytes) = assets
+                .gpu
+                .and_then(|gpu| gpu.resident_static_image(texture))
+            {
+                if let Some(request) = handles.remove(&key) {
+                    request.handle.discard();
+                }
+                frame.resident_images.insert(texture, bytes);
+                color = Some(texture);
+                break;
+            }
             if frame.missing_textures.contains_key(&key) {
                 continue;
             }
             if let Entry::Vacant(entry) = frame.images.entry(key) {
                 let request = handles.entry(key).or_insert_with(|| ImageRequest {
-                    handle: server.load_at_distance(key, group.distance),
+                    handle: assets.server.load_at_distance(key, group.distance),
                     started: None,
                 });
                 match request.handle.state() {
@@ -765,8 +851,8 @@ fn resolve_colors(
                         let (index, next_frame) = match &*image {
                             ObjectImage::Static(_) => (0, None),
                             ObjectImage::Animated(sequence) => {
-                                let start = *request.started.get_or_insert(now);
-                                let elapsed = now.saturating_duration_since(start);
+                                let start = *request.started.get_or_insert(assets.now);
+                                let elapsed = assets.now.saturating_duration_since(start);
                                 (
                                     sequence.frame_index(elapsed),
                                     sequence.time_until_next_frame(elapsed),
@@ -801,4 +887,59 @@ fn select_lod(previous: Option<usize>, count: usize, distance: f32, first: f32) 
         lod -= 1;
     }
     lod
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_vfs::GameInstall;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires the installed EPs and OPENHOOD_SAVED_LOT_NHD for Aurora Skies"]
+    fn saved_aurora_tree_models_use_their_authored_atlases() -> Result<()> {
+        let world = PathBuf::from(
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing save world")?,
+        );
+        let root = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?,
+        );
+        let user_dir = std::env::var_os("OPENHOOD_USER_DIR").map(PathBuf::from);
+        let mut sources = GameInstall::discover_with_user_content(&root, user_dir.as_deref())?
+            .sources()
+            .to_vec();
+        sources.push(oh_vfs::Source::new(&world, 0));
+        let vfs = Vfs::new(sources)?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let lot = crate::lot_data::installed::read_lot(
+            &world,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let appearance = &lot.catalog.object_appearance;
+        let mut objects = LotObjects::new(&lot.spec, 32.)?;
+        objects.apply_placement_appearance(&appearance.diffuse, &appearance.plant_models);
+        let mut resolved = BTreeSet::new();
+        let expected = BTreeSet::from([0x989ddc, 0x989de1, 0x98a1b7, 0x98a887]);
+        for (object, placement) in lot.spec.objects.iter().zip(objects.placements) {
+            if !expected.contains(&object.model.0.instance) {
+                continue;
+            }
+            let (tree, _, lods) = load_geometry(&vfs, &catalog, placement.key)?;
+            assert_eq!(tree.type_id, types::SPT2);
+            let lod = &lods[0];
+            assert!(lod.vertical_billboard.is_some());
+            let atlas = read_texture(
+                &vfs,
+                lod.colors[0][0],
+                TextureOptions {
+                    bc: true,
+                    max_dimension: 8192,
+                },
+            )?;
+            assert!(!atlas.data.is_empty());
+            resolved.insert(object.model.0.instance);
+        }
+        assert_eq!(resolved, expected);
+        Ok(())
+    }
 }

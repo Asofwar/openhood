@@ -115,6 +115,7 @@ namespace OpenHood.Compat
         private readonly Action useFastSpeed;
         private readonly Action advanceFrame;
         private SavedProfileClock window;
+        private IDisposable frameDriver;
 
         private SavedProfileWorkload(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
             Action useFastSpeed, Action advanceFrame)
@@ -136,6 +137,15 @@ namespace OpenHood.Compat
             if (sceneReady == null || useFastSpeed == null || advanceFrame == null)
                 throw new ArgumentException("A saved simulation driver requires readiness, speed and frame callbacks.");
             installed = new SavedProfileWorkload(gameplay, savedHousehold, sceneReady, useFastSpeed, advanceFrame);
+        }
+
+        internal static void RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
+            ulong lotId, Func<bool> sceneReady)
+        {
+            var driver = new SavedProfileFrameDriver(lotId, sceneReady);
+            Register(gameplay, savedHousehold, sceneReady, SavedProfileSpeed.Bind(gameplay, simInterface),
+                driver.AdvanceFrame);
+            installed.frameDriver = driver;
         }
 
         internal static long Prepare()
@@ -173,6 +183,8 @@ namespace OpenHood.Compat
             finally
             {
                 installed = null;
+                if (workload.frameDriver != null)
+                    workload.frameDriver.Dispose();
             }
         }
     }

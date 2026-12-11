@@ -139,6 +139,10 @@ pub struct Group {
     pub vertex_count: usize,
     /// Number of topology primitives.
     pub primitive_count: usize,
+    /// Raw reference to this group's SKIN palette and inverse binds.
+    pub skin: u32,
+    /// Ordered bone hashes referenced by local blend indices.
+    pub bones: Vec<u32>,
     /// Optional scale/offset MATD reference.
     pub scale_material: u32,
 }
@@ -167,9 +171,14 @@ pub fn parse(data: &[u8]) -> Result<Vec<Group>, Error> {
             let min_vertex = row.count()?;
             let vertex_count = row.count()?;
             let primitive_count = row.count()?;
-            row.skip(28)?;
-            let bones = row.count()?;
-            row.skip_items(bones, 4)?;
+            row.skip(24)?;
+            let skin = row.word()?;
+            let count = row.count()?;
+            let bones = row
+                .take(count.checked_mul(4).ok_or(Error::Truncated("MLOD bones"))?)?
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
             let scale_material = row.word()?;
             let states = row.count()?;
             if states > row.remaining().len() / 20 {
@@ -197,6 +206,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Group>, Error> {
                 min_vertex,
                 vertex_count,
                 primitive_count,
+                skin,
+                bones,
                 scale_material,
             })
         })

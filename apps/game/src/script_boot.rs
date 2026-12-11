@@ -10,6 +10,7 @@ use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
+use crate::saved_scene::SavedSceneBinding;
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
 
@@ -67,6 +68,15 @@ pub(crate) fn run() -> Result<()> {
         "Loaded {} application images and resolved {imports} native imports",
         load.application_images
     );
+
+    let save = std::env::var_os("OPENHOOD_BOOT_SAVE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let _saved_scene = save
+        .as_deref()
+        .map(|save| SavedSceneBinding::attach(&library, &root, save))
+        .transpose()
+        .context("attach the offscreen saved-lot frame producer")?;
 
     stage("enter managed boot")?;
     if let Some(path) =

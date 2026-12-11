@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use oh_assets::AssetServer;
 use oh_dbpf::{Package, Tgi};
 use oh_render::{
@@ -22,6 +22,7 @@ use oh_render::{
 };
 use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
+use oh_world::lot_detail::Status as LotDetailStatus;
 
 use super::{
     demo, installed,
@@ -34,7 +35,10 @@ use super::{
     },
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
-    structures::{self, prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
+    structures::{
+        self, prepare_structures_with_details, BuildingView, RoofDetails, RoofVisibility,
+        StructureKind, Structures,
+    },
 };
 use crate::viewer_data::{
     decode_image, load_default_diffuse_probe, load_default_specular_probe,
@@ -270,7 +274,17 @@ impl LotCamera {
         } else {
             target
         };
-        let eye = self.eye.to_array();
+        self.view_at(self.eye, target, self.focus_distance, size)
+    }
+
+    fn view_at(
+        self,
+        eye: Vec3,
+        target: Vec3,
+        focus_distance: f32,
+        size: [u32; 2],
+    ) -> Result<CameraView> {
+        let eye = eye.to_array();
         let target = target.to_array();
         let aspect = size[0] as f32 / size[1] as f32;
         let preview_depths = [0.08, 2_000.];
@@ -282,7 +296,7 @@ impl LotCamera {
                     target,
                     aspect,
                     profile.map_or(preview_depths, |profile| {
-                        profile.clipping_planes(self.focus_distance)
+                        profile.clipping_planes(focus_distance)
                     }),
                     45_f32.to_radians(),
                 )?;
@@ -292,13 +306,13 @@ impl LotCamera {
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
                     if let Some((high_resolution, sea_surface_y)) = self.clear_noon_bloom {
-                        if self.eye.y >= sea_surface_y {
+                        if eye[1] >= sea_surface_y {
                             view = view.with_bloom(high_resolution);
                         }
                     }
                 }
                 if let Some((profile, fog)) = profile.zip(self.clear_noon_fog) {
-                    view = view.with_terrain_fog(fog.at_focus(profile, self.focus_distance)?);
+                    view = view.with_terrain_fog(fog.at_focus(profile, focus_distance)?);
                 }
                 Ok(view)
             }
@@ -341,6 +355,8 @@ pub struct LotFrameStatus {
     pub resource_loads: u64,
     pub over_budget: usize,
     pub pending_resources: usize,
+    /// Failed model or texture loads for detail objects submitted by this lot.
+    pub detail_load_failures: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
@@ -373,6 +389,7 @@ pub struct OpenLot {
     pub is_demo: bool,
     world_source: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
+    lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
@@ -387,6 +404,7 @@ pub struct OpenLot {
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
+    wall_geometry: LotDetailStatus,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -597,9 +615,7 @@ fn prepare_open_lot(
     let vfs = Vfs::new(sources)?;
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
-    let mut roof_walls = Vec::new();
-    let mut atlas_gable = None;
-    let mut roof_atlas = None;
+    let mut roof_details = RoofDetails::default();
     let mut world_heading = None;
     let mut world_origin = None;
     let mut world_color = None;
@@ -608,7 +624,8 @@ fn prepare_open_lot(
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
     let mut wall_cutaways = BTreeMap::new();
-    let mut wall_elevations = BTreeMap::new();
+    let mut wall_heights = BTreeMap::new();
+    let mut wall_geometry = LotDetailStatus::Unknown;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
@@ -631,7 +648,8 @@ fn prepare_open_lot(
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
-        wall_elevations = parts.wall_elevations;
+        wall_heights = parts.wall_heights;
+        wall_geometry = parts.wall_geometry;
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -650,28 +668,49 @@ fn prepare_open_lot(
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
             wall_cutaways = rooms.wall_cutaways;
+        } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
         }
-        let (issues, hanging) = installed::openings::apply(&mut lot, &vfs);
-        structure_issues.extend(issues);
+        let (opening_issues, hanging) = installed::openings::apply(
+            &mut lot,
+            &vfs,
+            parts.lowest_level,
+            &object_appearance.wall_locations,
+        );
+        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+        structure_issues.extend(opening_issues);
         on_wall = hanging;
         if let Some(roof) = parts.roof {
-            let (issues, gable) = roof.apply(&mut lot, &vfs);
+            let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
-            atlas_gable = gable;
+            roof_details = details;
             match roof.gable_walls(&mut lot, &parts.upper_edges) {
                 Ok(gables) => {
-                    roof_walls = gables.walls;
-                    roof_atlas = gables.atlas;
+                    roof_details.walls = gables.walls;
+                    if gables.atlas.is_some() {
+                        roof_details.atlas = gables.atlas;
+                    }
                     if gables.skipped > 0 {
+                        if wall_geometry == LotDetailStatus::Complete {
+                            wall_geometry = LotDetailStatus::Unknown;
+                        }
                         structure_issues.push(format!(
                             "Skipped {} upper wall edges without matching distance geometry",
                             gables.skipped
                         ));
                     }
                 }
-                Err(error) => structure_issues.push(format!("World lot gable walls: {error:#}")),
+                Err(error) => {
+                    wall_geometry = LotDetailStatus::Failed;
+                    structure_issues.push(format!("World lot gable walls: {error:#}"));
+                }
             }
         } else if !parts.upper_edges.is_empty() {
+            if wall_geometry == LotDetailStatus::Complete {
+                wall_geometry = LotDetailStatus::Unknown;
+            }
             structure_issues.push("Skipped upper wall edges without a roof definition".into());
         }
         scene.replace(lot.clone())?;
@@ -690,7 +729,7 @@ fn prepare_open_lot(
         )?
     };
     let load_texture = |key, options| {
-        if let Some((atlas, bytes)) = &roof_atlas {
+        if let Some((atlas, bytes)) = &roof_details.atlas {
             if key == *atlas {
                 return decode_image(bytes, options);
             }
@@ -1144,12 +1183,11 @@ fn prepare_open_lot(
     }
     let structures = prepare_structures_with_details(
         &lot,
-        &roof_walls,
+        &roof_details,
         &finishes.walls,
         &finishes.floors,
         &wall_cutaways,
-        &wall_elevations,
-        atlas_gable,
+        &wall_heights,
     )?
     .map(|structures| -> Result<_> {
         let (mesh, issues) =
@@ -1162,9 +1200,25 @@ fn prepare_open_lot(
         Ok((structures, mesh))
     })
     .transpose()?;
+    if wall_geometry == LotDetailStatus::Complete {
+        let installed_walls: BTreeSet<_> = structures
+            .iter()
+            .flat_map(|(geometry, _)| geometry.parts())
+            .filter(|part| part.kind == StructureKind::Wall)
+            .map(|part| (part.level, part.id))
+            .collect();
+        if lot
+            .walls
+            .iter()
+            .any(|wall| !installed_walls.contains(&(wall.level, wall.id)))
+        {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+    }
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
-    objects.apply_placement_diffuse(&object_appearance.diffuse);
+    objects.bind_native_ids(&object_appearance.native_ids);
+    objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
@@ -1186,7 +1240,11 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let mut objects = LotObjects::new(&lot, 32.)?;
-            objects.apply_placement_diffuse(&object_appearance.diffuse);
+            objects.bind_native_ids(&object_appearance.native_ids);
+            objects.apply_placement_appearance(
+                &object_appearance.diffuse,
+                &object_appearance.plant_models,
+            );
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
@@ -1239,6 +1297,7 @@ fn prepare_open_lot(
     Ok(OpenLot {
         world_source,
         world_origin,
+        lot_extent: [width, depth],
         terrain_elevation,
         title,
         levels,
@@ -1257,6 +1316,7 @@ fn prepare_open_lot(
         world_terrain_selection,
         world_terrain_shadow,
         structures,
+        wall_geometry,
         objects,
         assets,
         object_gpu,
@@ -1749,7 +1809,27 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+pub use super::objects::ClockPose;
+
 impl OpenLot {
+    /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
+    pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
+        self.objects.set_clock_poses(poses);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_clock_poses(poses);
+        }
+    }
+
+    /// Reports whether the selected lot's room lighting has been built.
+    pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
+        LotDetailStatus::Unknown
+    }
+
+    /// Reports whether the installed lot's wall chunks were prepared and uploaded.
+    pub fn wall_geometry_readiness(&self) -> LotDetailStatus {
+        self.wall_geometry
+    }
+
     /// Submits instances separately for comparison with the viewer's batched draws.
     pub fn set_individual_object_draws(&mut self, enabled: bool) {
         self.individual_object_draws = enabled;
@@ -2009,6 +2089,65 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_with_particles(gpu, preview, renderer, target, camera, (options, None))
+    }
+
+    /// Maps a saved world-space effect into the active lot's rendering coordinates.
+    pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
+        let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);
+        let local = self.world_vector_to_lot(relative);
+        let [width, depth] = self.lot_extent;
+        (local.is_finite()
+            && (!require_inside
+                || ((0. ..=width).contains(&local.x) && (0. ..=depth).contains(&local.z))))
+        .then_some(local.to_array())
+    }
+
+    /// Rotates a world-space velocity into lot coordinates without applying translation.
+    pub fn world_vector_to_lot(&self, world: Vec3) -> Vec3 {
+        Quat::from_rotation_y(-self.probe_yaw) * world
+    }
+
+    /// Uses the live game's eye and target, retaining this lot's projection and weather.
+    pub fn view_from_world_pose(
+        &self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        size: [u32; 2],
+    ) -> Result<CameraView> {
+        let local = |world| {
+            self.particle_position(world, false)
+                .map(Vec3::from_array)
+                .context("saved camera requires a finite world pose and a lot origin")
+        };
+        let eye = local(eye)?;
+        let target = local(target)?;
+        self.start.view_at(eye, target, eye.distance(target), size)
+    }
+
+    /// Returns the eye and unit forward direction in the saved world's coordinates.
+    pub fn camera_world_view(&self, camera: &CameraView) -> Option<([f32; 3], [f32; 3])> {
+        let origin = Vec3::from_array(self.world_origin?);
+        let rotation = Quat::from_rotation_y(self.probe_yaw);
+        let eye = Vec3::from_array(camera.eye());
+        let forward = (Vec3::from_array(camera.target()) - eye).try_normalize()?;
+        let world_eye = origin + rotation * eye;
+        let world_forward = rotation * forward;
+        world_eye
+            .is_finite()
+            .then_some((world_eye.to_array(), world_forward.to_array()))
+    }
+
+    /// Draws published particles with the active lot, ahead of scene postprocessing.
+    pub fn draw_with_particles(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
@@ -2121,7 +2260,9 @@ impl OpenLot {
         }) {
             let result = (|| -> Result<()> {
                 let views = SceneProbe::views(camera, self.probe_yaw)?;
-                let frame = probe.objects.update_probe(&self.assets, &views);
+                let frame = probe
+                    .objects
+                    .update_probe(&self.assets, &views, &self.object_gpu);
                 if frame
                     .objects
                     .values()
@@ -2222,6 +2363,7 @@ impl OpenLot {
                 shadow_frustum.as_ref(),
                 selected,
                 Instant::now(),
+                Some(&self.object_gpu),
             )
         };
         let shadow_redraw = casters.as_ref().and_then(|casters| {
@@ -2314,7 +2456,7 @@ impl OpenLot {
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
-        let timing = renderer.draw_with_prepared_terrain_shadow(
+        let timing = renderer.draw_with_particles(
             gpu,
             preview,
             target,
@@ -2328,7 +2470,7 @@ impl OpenLot {
                 surfaces: &surfaces,
                 objects: Some(instances),
             },
-            options.light,
+            (options.light, particles),
         )?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
@@ -2383,12 +2525,14 @@ impl OpenLot {
                             .issues
                             .push(format!("Object {id} is an expected demo omission. {error}"));
                     } else {
+                        status.detail_load_failures += 1;
                         status.issues.push(format!("Object {id}: {error}"));
                     }
                 }
                 ObjectStatus::Ready => {}
             }
         }
+        status.detail_load_failures += frame.missing_textures.len();
         status.issues.extend(
             frame
                 .missing_textures

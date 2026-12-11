@@ -117,8 +117,20 @@ timestamp counter. Subsequent samples use the game's 32-bit multiplicative
 generator. OpenHood supplies the configured P01 seed for reproducible
 captures, and uses the same timestamp-counter source on x86-64 for
 ordinary execution. The effect-time input comes from the active frame.
-The exact native frame scheduling and the GPU blend remain separate
-from the CPU particle data check.
+
+The saved-lot renderer reads versioned particle packets from the ScriptCore
+DLL on published frames. The validated junk-pile row uses camera-aligned
+quads with the sampled size as full width and height. Its shader multiplies
+the original DDS RGBA by vertex RGBA. The forward pass uses SRCALPHA + ONE,
+RGBA writes, LESSEQUAL depth testing, no depth writes and no alpha test.
+The particles share the lot depth attachment and run before postprocessing.
+The GPU test samples the installed atlas and checks surface occlusion and
+overlapping particles on a readback target.
+
+The frame trace reports submitted particles, unsupported rows and active
+emitters lacking a resolved parent pose. A standalone scene renderer with
+no mounted managed world reports the native visitor as unavailable. Version
+one supplies the decoded base image level.
 
 ## Metaparticles and sequences
 

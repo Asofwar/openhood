@@ -22,8 +22,8 @@ pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
     parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementFootprint,
-    PlacementPrefix, PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance,
-    SACS_COMPONENT,
+    PlacementLocation, PlacementPrefix, PlacementScript, PlacementTransform, Placements,
+    PlantGroup, PlantInstance, SACS_COMPONENT,
 };
 pub use stairs::{
     parse_modular_stairs, ModularStairPlacement, ModularStairPoint, MODULAR_STAIRS_TYPE,
@@ -103,8 +103,12 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
     if version >= 32 {
         reader.skip(8)?;
     }
-    let mut coordinate = || finite_float(&mut reader, "LDES coordinate or heading");
-    let [x, y, z, heading] = [coordinate()?, coordinate()?, coordinate()?, coordinate()?];
+    let [x, y, z, heading] = [
+        float(&mut reader)?,
+        float(&mut reader)?,
+        float(&mut reader)?,
+        float(&mut reader)?,
+    ];
     let dimensions = [reader.word()?, reader.word()?];
     if dimensions.contains(&0) {
         return Err(Error::Invalid("LDES dimensions"));
@@ -161,6 +165,10 @@ fn read_utf16(reader: &mut Reader<'_>) -> Result<String, Error> {
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| Error::Invalid("LDES text"))
+}
+
+fn float(reader: &mut Reader<'_>) -> Result<f32, Error> {
+    finite_float(reader, "LDES coordinate or heading")
 }
 
 fn finite_float(reader: &mut Reader<'_>, field: &'static str) -> Result<f32, Error> {

@@ -107,6 +107,7 @@ pub fn load_preview(
 }
 
 pub(crate) struct ColorLod {
+    pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
     pub mesh: PreparedMesh,
@@ -356,6 +357,7 @@ pub(crate) fn load_geometry(
                 Box::default()
             };
             lods.push(ColorLod {
+                source: model,
                 id: lod.id,
                 key: lod.key,
                 mesh,

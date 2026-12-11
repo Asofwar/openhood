@@ -51,6 +51,7 @@ enum Pending {
     Ready(QueueKey),
     Sleeping(QueueKey),
     Waiting,
+    External,
     Deferred(u64),
 }
 
@@ -217,6 +218,22 @@ impl Scheduler {
         Ok(())
     }
 
+    pub(crate) fn wait_for_external(&mut self, id: TaskId) -> Result<(), ScheduleError> {
+        self.check_running(id)?;
+        self.running = None;
+        self.insert_pending(id, Pending::External);
+        Ok(())
+    }
+
+    pub(crate) fn complete_external(&mut self, id: TaskId) -> Result<bool, ScheduleError> {
+        if !matches!(self.pending.get(&id), Some(Pending::External)) {
+            return Ok(false);
+        }
+        let key = self.next_key(self.now, id)?;
+        self.insert_pending(id, Pending::Ready(key));
+        Ok(true)
+    }
+
     /// Queues a sleeping or waiting task at the current tick.
     /// Returns false for absent, ready, running or deferred tasks.
     pub fn wake(&mut self, id: TaskId) -> Result<bool, ScheduleError> {
@@ -302,7 +319,7 @@ impl Scheduler {
             Pending::Deferred(sequence) => {
                 self.deferred.insert((sequence, id));
             }
-            Pending::Waiting => {}
+            Pending::Waiting | Pending::External => {}
         }
         self.pending.insert(id, pending);
     }
@@ -318,7 +335,7 @@ impl Scheduler {
             Pending::Deferred(sequence) => {
                 self.deferred.remove(&(sequence, id));
             }
-            Pending::Waiting => {}
+            Pending::Waiting | Pending::External => {}
         }
         true
     }

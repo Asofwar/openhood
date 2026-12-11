@@ -61,6 +61,23 @@ impl SavedLotSelection {
             key,
         })
     }
+
+    /// Lists the ordinary lot managers available from the active saved world.
+    ///
+    /// Save loading registers only the LDES/LOT_LOCATION pairs in this NHD.
+    /// The installed base world backs other resources, such as terrain.
+    pub fn world_lots(&self) -> Result<Vec<Tgi>> {
+        let world = Package::open(&self.world).context("open the selected NHD")?;
+        world
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+            .map(|entry| {
+                lot_key(&world, entry.tgi.instance)
+                    .with_context(|| format!("missing or ambiguous saved lot {}", entry.tgi))
+            })
+            .collect()
+    }
 }
 
 impl IndexedSaveSlot {
@@ -225,19 +242,7 @@ impl IndexedSaveSlot {
     }
 
     pub(crate) fn active_lot_key(&self, lot_id: u64) -> Option<Tgi> {
-        let entries = self.active_world().entries();
-        let mut descriptors = entries
-            .iter()
-            .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.instance == lot_id);
-        let descriptor = descriptors.next()?;
-        let mut locations = entries.iter().filter(|entry| {
-            entry.tgi.type_id == types::LOT_LOCATION && entry.tgi.instance == lot_id
-        });
-        let expected = lot::companion_key(descriptor.tgi, types::LOT_LOCATION);
-        (descriptors.next().is_none()
-            && locations.next().is_some_and(|entry| entry.tgi == expected)
-            && locations.next().is_none())
-        .then_some(descriptor.tgi)
+        lot_key(self.active_world(), lot_id)
     }
 
     #[cfg(any(native_stubs, test))]
@@ -259,6 +264,28 @@ impl IndexedSaveSlot {
     pub(crate) fn package_count(&self) -> usize {
         self.worlds.len() + self.companions.len()
     }
+}
+
+fn lot_key(world: &Package, lot_id: u64) -> Option<Tgi> {
+    if lot_id == 0 {
+        return None;
+    }
+    let entries = world.entries();
+    let mut descriptors = entries
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.instance == lot_id);
+    let descriptor = descriptors.next()?;
+    let mut locations = entries
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION && entry.tgi.instance == lot_id);
+    let expected = lot::companion_key(descriptor.tgi, types::LOT_LOCATION);
+    let location = locations.next()?;
+    (descriptors.next().is_none()
+        && location.tgi == expected
+        && locations.next().is_none()
+        && descriptor.mem_size != u32::MAX
+        && location.mem_size != u32::MAX)
+        .then_some(descriptor.tgi)
 }
 
 fn read_world_marker(path: &Path) -> Result<String> {
@@ -387,6 +414,7 @@ mod tests {
         let selected = SavedLotSelection::open(&slot_path)?;
         assert_eq!(selected.world, home);
         assert_eq!(selected.key, lot);
+        assert!(selected.world_lots().is_err());
         fs::write(slot_path.join(WORLD_MARKER), b"Travel_0x00000002")?;
         assert!(SavedLotSelection::open(&slot_path).is_err());
         Ok(())
@@ -519,10 +547,16 @@ mod tests {
         let slot = IndexedSaveSlot::open(&slot_path)?;
         assert_eq!(slot.active_lot_key(40), Some(description));
         assert_eq!(slot.active_lot_key(41), None);
+        let selection = SavedLotSelection {
+            world: world_path.clone(),
+            key: description,
+        };
+        assert_eq!(selection.world_lots()?, [description]);
         drop(slot);
 
         write_world(&[7, 9])?;
         assert_eq!(IndexedSaveSlot::open(&slot_path)?.active_lot_key(40), None);
+        assert!(selection.world_lots().is_err());
 
         write_world(&[9])?;
         assert_eq!(IndexedSaveSlot::open(&slot_path)?.active_lot_key(40), None);

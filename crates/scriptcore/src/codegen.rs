@@ -267,6 +267,27 @@ fn native_forwarder(
             ("ScriptCore.GameUtils", "GameUtils_GetWorldType") => (
                 Scalar("i32"), &[], "crate::world_name::current_type()",
             ),
+            ("ScriptCore.GameUtils", "GameUtils_SetGameTimeScaleImpl") => (
+                Void, &[Scalar("f32")], "crate::game_time::set_scale(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetGameTimeScaleImpl") => (
+                Scalar("f32"), &[], "crate::game_time::scale()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_SetGameTimeSpeedLevel") => (
+                Void, &[Scalar("i32")], "crate::game_time::set_level(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetGameTimeSpeedLevel") => (
+                Scalar("i32"), &[], "crate::game_time::level()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_PauseImpl") => (
+                Void, &[], "crate::game_time::set_paused(true)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_UnpauseImpl") => (
+                Void, &[], "crate::game_time::set_paused(false)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_IsPausedImpl") => (
+                Scalar("i8"), &[], "crate::game_time::paused()",
+            ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
                 Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
@@ -1064,6 +1085,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::clear_room_marker_seed(_arg0, _arg1);",
             ),
+            ("ScriptCore.World", "World_LotSetDetailPriority") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_lot_detail::set_priority(_arg0, _arg1);",
+            ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
                 &[AbiKind::Aggregate(16)],
@@ -1420,6 +1445,27 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn forwards_the_installed_lot_detail_priority_signature() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common",
+            "World_LotSetDetailPriority",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"lot", "kind":"u64"}, {"name":"priority", "kind":"i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_lot_detail::set_priority(_arg0, _arg1);"));
+        declaration["arguments"][1]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]
@@ -1858,6 +1904,41 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::world_name::current_type()"));
+    }
+
+    #[test]
+    fn verifies_game_time_scale_and_speed_level_abis() {
+        for (entry, result, argument, target) in [
+            (
+                "GameUtils_SetGameTimeScaleImpl",
+                "void",
+                Some("f32"),
+                "set_scale(_arg0)",
+            ),
+            ("GameUtils_GetGameTimeScaleImpl", "f32", None, "scale()"),
+            (
+                "GameUtils_SetGameTimeSpeedLevel",
+                "void",
+                Some("i32"),
+                "set_level(_arg0)",
+            ),
+            ("GameUtils_GetGameTimeSpeedLevel", "i32", None, "level()"),
+            ("GameUtils_PauseImpl", "void", None, "set_paused(true)"),
+            ("GameUtils_UnpauseImpl", "void", None, "set_paused(false)"),
+            ("GameUtils_IsPausedImpl", "i8", None, "paused()"),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.GameUtils");
+            declaration["arguments"] = json!(argument
+                .map(|kind| json!({"name": "value", "kind": kind}))
+                .into_iter()
+                .collect::<Vec<_>>());
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::game_time::{target}")));
+        }
     }
 
     #[test]

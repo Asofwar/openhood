@@ -389,13 +389,19 @@ namespace OpenHood.Compat
             try
             {
                 if (LoadGame(handle))
+                {
+                    RegisterLiveSavedProfile();
                     return new byte[0];
+                }
                 if (savedObjectReadFailure != null)
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 if (HasPreparedSave())
                 {
                     if (TryActivatePreparedSave(Volatile.Read(ref postLoadProxyScope)))
+                    {
+                        RegisterLiveSavedProfile();
                         return new byte[0];
+                    }
                     return Encoding.UTF8.GetBytes("The saved world is prepared and awaits native save completion and scene readiness.");
                 }
                 return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
@@ -405,6 +411,21 @@ namespace OpenHood.Compat
                 if (!ReleaseLoadSaveFileInfo(handle))
                     throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
             }
+        }
+
+        private static void RegisterLiveSavedProfile()
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE")))
+                return;
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                throw new InvalidOperationException("The selected save has no active restored household.");
+            var gameplay = scope.Household.GetType().Assembly;
+            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            var lotId = (ulong)ReadField(scope.Household, "mLotId");
+            SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
+                lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                    && !Volatile.Read(ref scope.Prepared) && isLive());
         }
 
         private static void VerifySavedWorldNotifications(Type world)
@@ -498,6 +519,25 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Saved world activation requested an unsupported native operation.");
         }
 
+        private static void TraceRestoredCalendar(Assembly gameplay)
+        {
+            try
+            {
+                var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                var current = (long)clock.GetProperty("CurrentTicks", flags).GetValue(null, null);
+                var start = (long)clock.GetProperty("StartTicks", flags).GetValue(null, null);
+                var advanced = (long)clock.GetProperty("TicksAdvanced", flags).GetValue(null, null);
+                Stage(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "saved calendar current={0} start={1} advanced={2} scheduler={3}",
+                    current, start, advanced, ManagedTaskBridge.Now()));
+            }
+            catch (Exception error)
+            {
+                Stage("saved calendar snapshot unavailable (" + error.GetType().Name + ")");
+            }
+        }
+
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
             ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
             ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges)
@@ -522,6 +562,8 @@ namespace OpenHood.Compat
                 }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
                 beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
+                if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") == "1")
+                    TraceRestoredCalendar(gameplay);
                 MethodInfo item;
                 int count;
                 object reader = GetSavedObjectReader(out item, out count);
@@ -748,6 +790,12 @@ namespace OpenHood.Compat
         private static int ReleaseSavedObjects(uint nativeReaderHandle)
         {
             return TryReleaseSavedObjects(nativeReaderHandle, ManagedTaskBridge.RetireParked);
+        }
+
+        internal static ulong SavedHouseholdLot()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            return scope == null || scope.Household == null ? 0 : (ulong)ReadField(scope.Household, "mLotId");
         }
 
         internal static bool HasPreparedSave()

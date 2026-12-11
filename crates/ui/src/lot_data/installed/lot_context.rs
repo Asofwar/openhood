@@ -162,6 +162,33 @@ fn read_model(
     rotation: Quat,
     translation: Vec3,
 ) -> Result<ContextModel> {
+    let OpaqueDistance {
+        mut mesh,
+        textures,
+        ao_textures,
+    } = read_opaque_distance(package, instance)?;
+    for position in &mut mesh.positions {
+        *position = (translation + rotation * Vec3::from_array(*position)).to_array();
+    }
+    for normal in &mut mesh.normals {
+        *normal = (rotation * Vec3::from_array(*normal)).to_array();
+    }
+    let mesh = prepare_mesh(&mesh)?;
+    Ok(ContextModel {
+        instance,
+        mesh,
+        textures,
+        ao_textures,
+    })
+}
+
+pub(super) struct OpaqueDistance {
+    pub mesh: rcol::Mesh,
+    pub textures: Vec<Option<Tgi>>,
+    pub ao_textures: Vec<Option<Tgi>>,
+}
+
+pub(super) fn read_opaque_distance(package: &Package, instance: u64) -> Result<OpaqueDistance> {
     let key = Tgi {
         type_id: types::MODL,
         group: OPAQUE_DISTANCE_GROUP,
@@ -174,7 +201,7 @@ fn read_model(
         .into_iter()
         .min_by_key(|lod| lod.id)
         .context("missing opaque distance LOD")?;
-    let mut source = graph.decode_lod(&lod, |target| resource(package, target).ok())?;
+    let source = graph.decode_lod(&lod, |target| resource(package, target).ok())?;
     let mut textures = Vec::with_capacity(source.parts.len());
     let mut ao_textures = Vec::with_capacity(source.parts.len());
     for (ordinal, part) in source.parts.iter().enumerate() {
@@ -208,16 +235,8 @@ fn read_model(
         "no opaque distance draw parts"
     );
 
-    for position in &mut source.positions {
-        *position = (translation + rotation * Vec3::from_array(*position)).to_array();
-    }
-    for normal in &mut source.normals {
-        *normal = (rotation * Vec3::from_array(*normal)).to_array();
-    }
-    let mesh = prepare_mesh(&source)?;
-    Ok(ContextModel {
-        instance,
-        mesh,
+    Ok(OpaqueDistance {
+        mesh: source,
         textures,
         ao_textures,
     })

@@ -223,12 +223,11 @@ impl Structures {
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     prepare_structures_with_details(
         lot,
-        &[],
+        &RoofDetails::default(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
-        None,
     )
 }
 
@@ -238,12 +237,41 @@ pub(super) enum WallSide {
     Back,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WallHeights {
+    pub bottom: [f32; 2],
+    pub top: [f32; 2],
+}
+
+impl WallHeights {
+    fn sample(self, along: f32, up: f32) -> f32 {
+        let [start, end] =
+            std::array::from_fn(|i| self.bottom[i] + (self.top[i] - self.bottom[i]) * up);
+        start + (end - start) * along
+    }
+}
+
 pub(super) type RoofWallFace = ([[f32; 3]; 3], [[f32; 2]; 3]);
 
 pub(super) struct RoofWalls {
     pub roof_id: u32,
     pub material: u32,
     pub faces: Vec<RoofWallFace>,
+}
+
+pub(super) struct RoofSurface {
+    pub id: u32,
+    pub level: u32,
+    pub material: u32,
+    pub faces: Vec<RoofWallFace>,
+}
+
+#[derive(Default)]
+pub(super) struct RoofDetails {
+    pub surfaces: Vec<RoofSurface>,
+    pub walls: Vec<RoofWalls>,
+    pub atlas_gable: Option<u32>,
+    pub atlas: Option<(Tgi, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -312,12 +340,11 @@ pub(super) fn floor_covered_terrain_cells(
 
 pub(super) fn prepare_structures_with_details(
     lot: &LotSpec,
-    roof_walls: &[RoofWalls],
+    roofs: &RoofDetails,
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     wall_cutaways: &BTreeMap<u32, WallSide>,
-    wall_elevations: &BTreeMap<u32, f32>,
-    atlas_gable: Option<u32>,
+    wall_heights: &BTreeMap<u32, WallHeights>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -369,10 +396,11 @@ pub(super) fn prepare_structures_with_details(
                 (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
             }
         };
-        let elevation = wall_elevations
-            .get(&wall.id)
-            .copied()
-            .unwrap_or(elevations[&wall.level]);
+        let elevation = elevations[&wall.level];
+        let heights = wall_heights.get(&wall.id).copied().unwrap_or(WallHeights {
+            bottom: [elevation; 2],
+            top: [elevation + wall.height; 2],
+        });
         let mut face = |material, facing, back, stub| {
             let first = mesh.indices.len();
             let top = if stub {
@@ -380,7 +408,7 @@ pub(super) fn prepare_structures_with_details(
             } else {
                 wall.height
             };
-            wall_faces(&mut mesh, wall, from, to, elevation, top, back);
+            wall_faces(&mut mesh, wall, from, to, heights, top, back);
             push_part(
                 &mut mesh,
                 &mut parts,
@@ -458,7 +486,7 @@ pub(super) fn prepare_structures_with_details(
     for roof in &lot.roofs {
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        if atlas_gable == Some(roof.id) {
+        if roofs.atlas_gable == Some(roof.id) {
             atlas_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         } else {
             horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
@@ -477,7 +505,7 @@ pub(super) fn prepare_structures_with_details(
                 stub: false,
             },
         );
-        for walls in roof_walls.iter().filter(|walls| walls.roof_id == roof.id) {
+        for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
             let first = mesh.indices.len();
             for (positions, uv) in &walls.faces {
                 push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
@@ -497,6 +525,26 @@ pub(super) fn prepare_structures_with_details(
                 },
             );
         }
+    }
+    for roof in &roofs.surfaces {
+        let first = mesh.indices.len();
+        for (positions, uv) in &roof.faces {
+            push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
+        }
+        push_part(
+            &mut mesh,
+            &mut parts,
+            first,
+            StructurePart {
+                kind: StructureKind::Roof,
+                id: roof.id,
+                level: roof.level,
+                material: roof.material,
+                cut_plane: None,
+                facing: None,
+                stub: false,
+            },
+        );
     }
     if parts.is_empty() {
         return Ok(None);
@@ -541,7 +589,7 @@ fn wall_faces(
     wall: &WallSpec,
     from: Vec2,
     to: Vec2,
-    elevation: f32,
+    heights: WallHeights,
     top: f32,
     reverse_winding: bool,
 ) {
@@ -565,15 +613,16 @@ fn wall_faces(
         for [gap_bottom, next] in gaps.chain([[wall.height, wall.height]]) {
             let face_top = gap_bottom.min(top);
             if face_top > bottom {
-                let top = face_top;
+                let bottom = bottom / wall.height;
+                let top = face_top / wall.height;
                 let mut positions = [
-                    xyz(front, elevation + bottom),
-                    xyz(back, elevation + bottom),
-                    xyz(back, elevation + top),
-                    xyz(front, elevation + top),
+                    xyz(front, heights.sample(left, bottom)),
+                    xyz(back, heights.sample(right, bottom)),
+                    xyz(back, heights.sample(right, top)),
+                    xyz(front, heights.sample(left, top)),
                 ];
-                let v_bottom = 1. - bottom / wall.height;
-                let v_top = 1. - top / wall.height;
+                let v_bottom = 1. - bottom;
+                let v_top = 1. - top;
                 let mut uv = [
                     [left, v_bottom],
                     [right, v_bottom],
@@ -873,12 +922,11 @@ mod tests {
         let materials = [lot.materials[0].id, lot.materials[1].id];
         let structures = prepare_structures_with_details(
             &lot,
-            &[],
+            &RoofDetails::default(),
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
@@ -1058,12 +1106,17 @@ mod tests {
         let (id, level) = (wall.id, wall.level);
         let structures = prepare_structures_with_details(
             &lot,
-            &[],
+            &RoofDetails::default(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &BTreeMap::from([(id, 0.75)]),
-            None,
+            &BTreeMap::from([(
+                id,
+                WallHeights {
+                    bottom: [0.75; 2],
+                    top: [0.75 + lot.walls[0].height; 2],
+                },
+            )]),
         )?
         .unwrap();
         let (ordinal, part) = structures
@@ -1095,7 +1148,7 @@ mod tests {
         ] {
             let structures = prepare_structures_with_details(
                 &lot,
-                &[],
+                &RoofDetails::default(),
                 &BTreeMap::new(),
                 &BTreeMap::from([(
                     floor.id,
@@ -1107,7 +1160,6 @@ mod tests {
                 )]),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                None,
             )?
             .unwrap();
             let floor_parts: Vec<_> = structures

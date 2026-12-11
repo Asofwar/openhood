@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod clock_frame;
 pub mod codegen;
 pub mod particle_frame;
 pub mod saved_camera;
@@ -67,6 +68,9 @@ mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
 #[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod game_time;
+#[cfg(any(native_stubs, test))]
 mod lunar_cycle;
 #[cfg(any(native_stubs, test))]
 mod name_guid_lookup;
@@ -114,6 +118,9 @@ mod saved_event_queues;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod saved_frames;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod saved_lot_detail;
 #[cfg(any(native_stubs, test))]
 mod saved_lot_groups;
 #[cfg(native_stubs)]

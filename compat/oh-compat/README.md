@@ -31,7 +31,8 @@ $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs',
-    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs',
+    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
+    'SavedProfileFrameDriver.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
@@ -54,3 +55,9 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 ```
 
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
+
+## Время сохранённой сцены
+
+Для кадра активной семьи мост читает `SimClock.CurrentTicks` после прохода планировщика. Этот getter включает стартовое время мира, счётчик симулятора и поправку календаря. В TS3W 1.67.2 обработчик `0xC6371D`–`0xC63763` берёт целый остаток от деления на 54 000 и умножает его на 1,6 для получения секунд игровых суток.
+
+Раннее ожидание кадра при загрузке использует вызов без календарного времени до появления `SimClockUtils.sSingleton`. Для кадра активного мира требуется инициализированный календарь. В оригинальной сборке `SimClockUtils.Read` читает сохранённые тики и вычитает текущее значение `Simulator.TicksElapsed()`. Обработчик завершения загрузки может создать календарь со стартовым временем игры, если сохранённый объект отсутствует. Поэтому показания часов характеризуют состояние работающей симуляции. Проверка восстановления времени из конкретного слота требует сверки с записанным в нём значением.

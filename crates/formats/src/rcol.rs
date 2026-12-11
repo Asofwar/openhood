@@ -15,9 +15,11 @@ pub mod vrtf;
 pub(crate) mod material;
 mod mesh;
 pub(crate) mod reader;
+mod skin;
 
 pub use material::MaterialVariant;
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use skin::{MeshSkin, SkinJoint};
 
 use reader::Reader;
 
