@@ -433,6 +433,22 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
                 "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitLoadImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16)],
+                "crate::resources::sim_outfit_load(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumPartsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::resources::sim_outfit_part_count(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetPartImpl") => (
+                AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32")],
+                "NativeAggregate72(crate::resources::sim_outfit_part(_arg0, _arg1))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitFreeImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::resources::sim_outfit_free(_arg0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
                 AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
                 "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",

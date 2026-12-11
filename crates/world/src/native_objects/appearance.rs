@@ -25,12 +25,17 @@ pub struct ModelDrawState {
     /// Named shader property switches and visual override effects of the scene model.
     pub shader_switches: std::collections::BTreeMap<u32, bool>,
     pub visual_overrides: std::collections::BTreeMap<u32, Vec<f32>>,
+    /// Whether the stored tan fixup uses the female (kind 10) coloration.
+    pub tan_fixup_female: bool,
     pub blend_weight: Option<f32>,
     pub revision: u64,
     /// Per-group shader inputs selected from the model's MTST.
     pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
     pub bound_geometry: Vec<oh_formats::rcol::mlod::GeometryVariant>,
 }
+
+pub const ALIEN_FIXUP: u32 = 0x0cd3_7d4a;
+pub const TAN_FIXUP: u32 = 0x2463_ae7d;
 
 #[derive(Component)]
 struct SnowSceneExcluded;
@@ -252,6 +257,36 @@ impl NativeObjects {
         visual.propagate_fade = enabled;
         if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
             draw.propagate_fade = enabled;
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Scene branches of message `0x24` that store a fixup effect on a
+    /// model: `0x6FF5D8` turns on `Renderer/AlienFixupLOD` (`0x0CD37D4A`)
+    /// without values; `0x6FF641` replaces `Renderer/TanFixupLOD`
+    /// (`0x2463AE7D`) with nine coloration values and the female flag.
+    pub fn set_visual_fixup(
+        &mut self,
+        owner: u64,
+        property: u32,
+        values: Vec<f32>,
+        female: bool,
+    ) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self.has_visual_state(owner) {
+            return false;
+        }
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            if property == TAN_FIXUP {
+                draw.tan_fixup_female = female;
+            }
+            draw.visual_overrides.insert(property, values);
             draw.revision = draw.revision.wrapping_add(1);
         }
         true

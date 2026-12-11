@@ -1484,6 +1484,32 @@ mod tests {
     }
 
     #[test]
+    fn alien_and_tan_fixups_are_stored_on_the_model() -> Result<()> {
+        use super::appearance::{Appearance, ALIEN_FIXUP, TAN_FIXUP};
+        let owner = 78;
+        let mut world = NativeObjects::from_saved([object(owner, None)])?;
+        assert!(!world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
+        world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        assert!(world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
+        assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.5; 9], true));
+        assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.25; 9], true));
+        let draw = world.model_draw_state(owner).unwrap();
+        assert!(draw.tan_fixup_female);
+        assert_eq!(
+            draw.visual_overrides.iter().collect::<Vec<_>>(),
+            [(&ALIEN_FIXUP, &vec![]), (&TAN_FIXUP, &vec![0.25; 9])]
+        );
+        assert!(world.remove_visual_override(owner, 6));
+        assert!(world.remove_visual_override(owner, 10));
+        assert!(world
+            .model_draw_state(owner)
+            .unwrap()
+            .visual_overrides
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn vehicle_visual_commands_update_the_selected_model_properties() -> Result<()> {
         use super::appearance::{Appearance, ModelDrawState};
         let owner = 77;

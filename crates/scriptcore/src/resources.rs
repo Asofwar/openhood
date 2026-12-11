@@ -244,14 +244,151 @@ pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
 }
 
 /// `CASUtils_CASPartLoadImpl` (`0x5A86A0` -> `0x5A7650`) returns the 72-byte
-/// `CASPart`. The CAS part catalog (`0x5AEDF0`) holds only CASP
-/// (`034AEECB`) keys, so the empty key is never found and the result keeps
-/// a zero key. Other keys need the catalog, which OpenHood does not build.
+/// `CASPart` of a key found in the CAS part catalog.
 pub(crate) fn cas_part_load(resource_key: [u8; 16]) -> [u8; 72] {
-    if resource_key != [0; 16] {
-        crate::saved_native_reader::record_unimplemented("CASUtils_CASPartLoadImpl");
+    cas_part(managed_key(resource_key))
+}
+
+fn managed_key(bytes: [u8; 16]) -> Tgi {
+    Tgi {
+        type_id: u32::from_le_bytes(bytes[..4].try_into().expect("resource type")),
+        group: u32::from_le_bytes(bytes[4..8].try_into().expect("resource group")),
+        instance: u64::from_le_bytes(bytes[8..].try_into().expect("resource instance")),
     }
-    [0; 72]
+}
+
+fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    if let Some(key) = key {
+        bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
+        bytes[4..8].copy_from_slice(&key.group.to_le_bytes());
+        bytes[8..].copy_from_slice(&key.instance.to_le_bytes());
+    }
+    bytes
+}
+
+/// The TS3W catalog (`0x5AEDF0`) holds the CASP resources of the mounted
+/// packages under their full keys and is searched (`0x5AEEC0`) with the group
+/// cut to its top byte, so only that key can match.
+fn cas_part(key: Tgi) -> [u8; 72] {
+    if key.type_id != types::CASP {
+        return [0; 72];
+    }
+    let catalog_key = Tgi {
+        group: key.group & 0xFF00_0000,
+        ..key
+    };
+    let casp = player_vfs().ok().and_then(|vfs| {
+        let entry = vfs.get(&catalog_key)?;
+        vfs.read(&entry).ok()
+    });
+    cas_part_record(key, casp.as_deref())
+}
+
+/// Lays out `CASPart` as `0x5A5020` fills it from a catalog entry: the
+/// requested key, then the CASP fields read by `0x5B2290`.
+fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
+    use oh_formats::casp::{self, Role};
+    let mut part = [0; 72];
+    let Some(casp) = casp.and_then(|bytes| casp::parse(bytes).ok()) else {
+        return part;
+    };
+    let link = |role| {
+        casp.links
+            .iter()
+            .find(|link| link.role == role)
+            .and_then(|link| link.target)
+    };
+    // Version 9 and later give parts without a species bit the human one.
+    let mut age_gender_species = casp.applicability;
+    if age_gender_species & 0xCF00 == 0 {
+        age_gender_species |= 0x100;
+    }
+    part[..16].copy_from_slice(&managed_key_bytes(Some(key)));
+    part[16..20].copy_from_slice(&age_gender_species.to_le_bytes());
+    part[20..24].copy_from_slice(&casp.category.0.to_le_bytes());
+    part[24..28].copy_from_slice(&casp.clothing_flags.to_le_bytes());
+    part[28..32].copy_from_slice(&casp.sort_priority.to_le_bytes());
+    part[32..48].copy_from_slice(&managed_key_bytes(link(Role::Parent)));
+    part[48..64].copy_from_slice(&managed_key_bytes(link(Role::Naked)));
+    part
+}
+
+const SIM_OUTFIT_HANDLE: u32 = 0x3500_0000;
+
+/// Loaded `SimOutfit` part keys by handle. TS3W tags these handles with
+/// `0x35` in the top byte (`0x5A88C0`); the low bits are OpenHood's own.
+static SIM_OUTFITS: Mutex<(u32, Vec<LoadedOutfit>)> = Mutex::new((0, Vec::new()));
+
+/// A handle and the CAS part key of each outfit slot, empty slots included.
+type LoadedOutfit = (u32, Vec<Option<Tgi>>);
+
+/// `CASUtils_SimOutfitLoadImpl` (`0x5A88C0`) loads a SIMO from the saved
+/// world or the mounted packages and returns 0 when none parses.
+pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
+    let key = managed_key(resource_key);
+    if key.type_id != types::SIMO {
+        return 0;
+    }
+    let parse = |bytes: &[u8]| oh_formats::sim_presets::parse_simo(bytes).map_err(Into::into);
+    let outfit = match save_resource_scope::with_resource(&key, parse) {
+        Ok(Some(outfit)) => Some(outfit),
+        Ok(None) => player_vfs().ok().and_then(|vfs| {
+            let entry = vfs.get(&key)?;
+            parse(&vfs.read(&entry).ok()?).ok()
+        }),
+        Err(_) => None,
+    };
+    outfit.map_or(0, |outfit| {
+        register_sim_outfit(outfit.parts.iter().map(|part| part.key).collect())
+    })
+}
+
+fn register_sim_outfit(parts: Vec<Option<Tgi>>) -> u32 {
+    let Ok(mut outfits) = SIM_OUTFITS.lock() else {
+        return 0;
+    };
+    let (next, loaded) = &mut *outfits;
+    *next = (*next + 1) & 0x00FF_FFFF;
+    if *next == 0 {
+        *next = 1;
+    }
+    let handle = SIM_OUTFIT_HANDLE | *next;
+    loaded.retain(|(existing, _)| *existing != handle);
+    loaded.push((handle, parts));
+    handle
+}
+
+fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&[Option<Tgi>]) -> R) -> Option<R> {
+    if handle & 0xFF00_0000 != SIM_OUTFIT_HANDLE {
+        return None;
+    }
+    let outfits = SIM_OUTFITS.lock().ok()?;
+    outfits
+        .1
+        .iter()
+        .find(|(existing, _)| *existing == handle)
+        .map(|(_, parts)| read(parts))
+}
+
+/// `CASUtils_SimOutfitGetNumPartsImpl` (`0x5A8A50`).
+pub(crate) fn sim_outfit_part_count(handle: u32) -> u32 {
+    with_sim_outfit(handle, |parts| parts.len() as u32).unwrap_or(0)
+}
+
+/// `CASUtils_SimOutfitGetPartImpl` (`0x5A8AA0`): an empty slot or an index
+/// past the end gives a zero part; otherwise the slot key goes to the catalog.
+pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
+    with_sim_outfit(handle, |parts| parts.get(index as usize).copied().flatten())
+        .flatten()
+        .map_or([0; 72], cas_part)
+}
+
+/// `CASUtils_SimOutfitFreeImpl` (`0x5A6890`).
+pub(crate) fn sim_outfit_free(handle: u32) {
+    if let Ok(mut outfits) = SIM_OUTFITS.lock() {
+        outfits.1.retain(|(existing, _)| *existing != handle);
+    }
 }
 
 /// Checks the installed VFS for the exact key in the Windows ResourceKey layout.
@@ -444,10 +581,91 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 #[cfg(test)]
 mod tests {
     use super::{cas_part_load, counted_resource, decode_xml_text, product_flags};
+    use oh_dbpf::Tgi;
+    use oh_formats::types;
 
     #[test]
     fn the_empty_cas_part_key_loads_an_empty_part() {
         assert_eq!(cas_part_load([0; 16]), [0; 72]);
+    }
+
+    fn casp(applicability: u32, keys: &[Tgi]) -> Vec<u8> {
+        let mut data = 18u32.to_le_bytes().to_vec();
+        data.extend([0; 4]);
+        data.extend(0u32.to_le_bytes()); // No presets.
+        data.push(0); // Empty name.
+        data.extend(3.5f32.to_le_bytes());
+        data.push(0);
+        for value in [5, 0x8000_0000, applicability, 0x0004_0001u32] {
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0, 1, 255, 255, 255, 255]); // Naked, parent, blends.
+        data.extend(0u32.to_le_bytes());
+        data.extend([0; 7]); // Visual, LODs and texture lists.
+        data.push(0); // Empty shoe material.
+        let offset = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&offset.to_le_bytes());
+        data.push(keys.len() as u8);
+        for key in keys {
+            data.extend(key.instance.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.type_id.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn cas_parts_carry_the_catalog_fields_in_managed_key_order() {
+        let key = Tgi {
+            type_id: types::CASP,
+            group: 0x0800_0012,
+            instance: 0x1122_3344_5566_7788,
+        };
+        let naked = Tgi {
+            instance: 0xA,
+            ..key
+        };
+        let parent = Tgi {
+            instance: 0xB,
+            ..key
+        };
+        let part = super::cas_part_record(key, Some(&casp(0x1048, &[naked, parent])));
+        assert_eq!(part[..16], super::managed_key_bytes(Some(key)));
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
+        assert_eq!(word(16), 0x1148, "the human bit fills a missing species");
+        assert_eq!(word(20), 5);
+        assert_eq!(word(24), 0x0004_0001);
+        assert_eq!(f32::from_bits(word(28)), 3.5);
+        assert_eq!(part[32..48], super::managed_key_bytes(Some(parent)));
+        assert_eq!(part[48..64], super::managed_key_bytes(Some(naked)));
+        assert_eq!(part[64..], [0; 8]);
+        let pet = super::cas_part_record(key, Some(&casp(0x0400_0248, &[naked, parent])));
+        assert_eq!(
+            u32::from_le_bytes(pet[16..20].try_into().unwrap()),
+            0x0400_0248
+        );
+        assert_eq!(super::cas_part_record(key, Some(&[1, 2, 3])), [0; 72]);
+        assert_eq!(super::cas_part_record(key, None), [0; 72]);
+    }
+
+    #[test]
+    fn sim_outfit_handles_count_and_release_their_parts() {
+        let part = Tgi {
+            type_id: 0x1234,
+            group: 0,
+            instance: 1,
+        };
+        let handle = super::register_sim_outfit(vec![Some(part), None]);
+        assert_eq!(handle >> 24, 0x35);
+        assert_eq!(super::sim_outfit_part_count(handle), 2);
+        // Neither a non-CASP key nor an empty slot is in the catalog.
+        assert_eq!(super::sim_outfit_part(handle, 0), [0; 72]);
+        assert_eq!(super::sim_outfit_part(handle, 1), [0; 72]);
+        assert_eq!(super::sim_outfit_part(handle, 2), [0; 72]);
+        assert_eq!(super::sim_outfit_part_count(handle & 0x00FF_FFFF), 0);
+        super::sim_outfit_free(handle);
+        assert_eq!(super::sim_outfit_part_count(handle), 0);
+        assert_eq!(super::sim_outfit_load([0; 16]), 0);
     }
 
     #[test]

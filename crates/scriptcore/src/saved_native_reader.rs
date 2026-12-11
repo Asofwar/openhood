@@ -2300,9 +2300,12 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
 
 /// `World_ObjectSetVisualOverride` (`0x78D180`): TS3W refuses more than nine
 /// values or an unknown object, and otherwise posts the values to the
-/// object's render instance. Only the fountain jet rate at its authored
-/// value (`ParticleJetRate`, `[1, 1]`) leaves the frame unchanged here; any
-/// other override needs render work OpenHood does not do yet.
+/// object's render instance. OpenHood records the alien fixup (kind 6, its
+/// values ignored) and the tan fixup (kinds 7 and 10 with nine values) on the
+/// model as the scene stores them; other counts leave the scene unchanged. Only the fountain
+/// jet rate at its authored value (`ParticleJetRate`, `[1, 1]`) leaves the
+/// frame unchanged here; any other override needs render work OpenHood does
+/// not do yet.
 #[cfg(native_stubs)]
 pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<Vec<f32>>>) -> i8 {
     const PARTICLE_JET_RATE: u32 = 9;
@@ -2322,6 +2325,24 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
     if values.as_ref().is_some_and(|v| v.len() > 9) || reader.world.handle_for_guid(owner).is_none()
     {
         return 0;
+    }
+    use oh_world::native_objects::appearance::{ALIEN_FIXUP, TAN_FIXUP};
+    match (kind, &values) {
+        (6, _) => {
+            reader
+                .world
+                .set_visual_fixup(owner, ALIEN_FIXUP, Vec::new(), false);
+            return 1;
+        }
+        (7 | 10, Some(values)) if values.len() == 9 => {
+            reader
+                .world
+                .set_visual_fixup(owner, TAN_FIXUP, values.clone(), kind == 10);
+            return 1;
+        }
+        // The scene (`0x6FF641`) ignores a tan fixup without nine values.
+        (7 | 10, _) => return 1,
+        _ => {}
     }
     if kind != PARTICLE_JET_RATE || values.as_deref() != Some(&[1., 1.]) {
         *reader
