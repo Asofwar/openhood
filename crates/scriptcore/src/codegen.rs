@@ -409,6 +409,14 @@ fn native_forwarder(
             ("ScriptCore.Route", "Route_DestroyRoute") => (
                 Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x25);",
             ),
+            ("ScriptCore.Route", "Route_ClearObjectToIgnoreForRoute") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_ignored_objects());",
+            ),
+            ("ScriptCore.Route", "Route_AddObjectToIgnoreForRoute") => (
+                Void, &[Scalar("u32"), Scalar("u64")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_ignored_object(_arg1));",
+            ),
             ("ScriptCore.Route", "Route_GetOption") => (
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.get_option(_arg1, _arg2 != 0)).unwrap_or(false))",

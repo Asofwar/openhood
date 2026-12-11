@@ -57,6 +57,23 @@ impl SavedRoute {
     }
 
     #[cfg(any(native_stubs, test))]
+    /// `Route_ClearObjectToIgnoreForRoute` (`0x754490`) empties the filter's
+    /// list of owners ignored along the route.
+    pub(super) fn clear_ignored_objects(&mut self) {
+        self.route.filter.leading_lists[1].clear();
+    }
+
+    #[cfg(any(native_stubs, test))]
+    /// `Route_AddObjectToIgnoreForRoute` (`0x762980`) appends an owner that
+    /// the list does not hold yet.
+    pub(super) fn add_ignored_object(&mut self, owner: u64) {
+        let ignored = &mut self.route.filter.leading_lists[1];
+        if !ignored.contains(&owner) {
+            ignored.push(owner);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
     fn allows_pedestrian_planning(&self) -> bool {
         // The primary RouteOption.DisablePlanningAsPedestrian flag also
         // applies to car routes created with BeginAsCar and EndAsCar.
@@ -209,6 +226,20 @@ mod tests {
         assert!(route.route.filter.leading_lists[0].is_empty());
         assert_eq!(route.route.filter.leading_objects[2], 0x100);
         assert_eq!(route.route.filter.leading_lists[1], [7]);
+        assert_eq!(route.route.filter.trailing_list, [23]);
+    }
+
+    #[test]
+    fn ignored_owners_are_cleared_and_added_once_in_order() {
+        let mut route = fixture(None);
+        route.route.filter.leading_lists[1] = vec![5, 6];
+        route.set_lock_keys(&[9]);
+        route.clear_ignored_objects();
+        assert!(route.route.filter.leading_lists[1].is_empty());
+        for owner in [7, 3, 7] {
+            route.add_ignored_object(owner);
+        }
+        assert_eq!(route.route.filter.leading_lists, [vec![9], vec![7, 3]]);
         assert_eq!(route.route.filter.trailing_list, [23]);
     }
 

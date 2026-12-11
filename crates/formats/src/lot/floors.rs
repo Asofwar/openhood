@@ -15,7 +15,8 @@ pub fn height_grid_key(lot_id: u64) -> Tgi {
     }
 }
 
-/// Identifies the terrain vertices used in the lot's level search.
+/// Identifies the lot's water surface grid (`LotTerrain` field `+0xC8`), which
+/// the level search samples as its level-0 boundary (`0xAEC0A0`).
 pub fn terrain_grid_key(lot_id: u64) -> Tgi {
     Tgi {
         type_id: 0x05FF_6BA4,
@@ -193,7 +194,7 @@ impl<'a> HeightGrid<'a> {
     }
 
     /// Selects a geometric level, descending from the highest floor.
-    /// The optional terrain height comes from the lot's separate terrain grid.
+    /// The optional boundary height comes from the lot's water surface grid.
     pub fn level_at(&self, [x, y, z]: [f32; 3], lowest: i32, terrain: Option<f64>) -> Option<i32> {
         if !y.is_finite() || terrain.is_some_and(|height| !height.is_finite()) {
             return None;
@@ -242,7 +243,8 @@ impl<'a> HeightGrid<'a> {
     }
 }
 
-/// Version-one terrain vertices of the lot, distinct from its floor elevations.
+/// Version-one water surface vertices of the lot, distinct from its floor
+/// elevations. Without water they lie one unit below the level-0 floor.
 #[derive(Debug)]
 pub struct TerrainGrid<'a>(HeightGrid<'a>);
 
@@ -275,7 +277,7 @@ impl<'a> TerrainGrid<'a> {
         self.0.vertex(position, 0)
     }
 
-    /// Samples the terrain using the fixed diagonal from the tile origin.
+    /// Samples the surface using the fixed diagonal from the tile origin.
     pub fn height(&self, position: [f32; 2]) -> Option<f64> {
         let (start, [dx, dz]) = self.0.tile(position, 0)?;
         let [a, b, c, d] = self.0.corners(start)?.map(f64::from);
