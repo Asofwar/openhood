@@ -127,6 +127,11 @@ impl Voice {
         });
     }
 
+    /// Drop any ramp: the voice plays at its full gain again.
+    pub(crate) fn clear_ramp(&mut self) {
+        self.ramp = None;
+    }
+
     /// A release ramp is under way.
     pub(crate) fn releasing(&self) -> bool {
         self.ramp.as_ref().is_some_and(|ramp| ramp.release)
