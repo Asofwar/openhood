@@ -36,9 +36,9 @@ Steam-версия 1.67.2.024037, через VFS, 35 126 ключей CLIP. У
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo test --locked -p oh-tools --test installed_clip -- --ignored --nocapture
-rtk proxy cargo run --locked -p oh-tools --bin viewer -- --clip a_idle_neutral_loop_1
-rtk proxy cargo run --locked -p oh-tools --bin viewer -- --clip a_female_walk
+cargo test --locked -p oh-tools --test installed_clip -- --ignored --nocapture
+cargo run --locked -p oh-tools --bin viewer -- --clip a_idle_neutral_loop_1
+cargo run --locked -p oh-tools --bin viewer -- --clip a_female_walk
 ```
 
 ## Не проверено

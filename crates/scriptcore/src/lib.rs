@@ -145,7 +145,8 @@ mod tasks;
 mod time_controller;
 #[cfg(native_stubs)]
 mod windows;
-#[cfg(native_stubs)]
+// Platform-neutral, so its tests also run on CI hosts without generated stubs.
+#[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod world_load;
 #[cfg(any(native_stubs, test))]

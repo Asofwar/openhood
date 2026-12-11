@@ -29,7 +29,7 @@
 
 ```powershell
 $env:OPENHOOD_MONO_DIR = 'C:/Program Files/Mono'
-rtk proxy cargo test --locked -p oh-scripthost --test managed
+cargo test --locked -p oh-scripthost --test managed
 ```
 
 Собери локальную [прослойку совместимости](../compat/oh-compat/README.md). Затем в том же окне PowerShell, где задан `$shimOut`, выполни проверку установки.
@@ -38,7 +38,7 @@ rtk proxy cargo test --locked -p oh-scripthost --test managed
 $env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
 $env:OPENHOOD_MONO_COMPAT = Join-Path $shimOut 'oh-compat.dll'
 $env:OPENHOOD_MONO_CECIL = Join-Path $shimOut 'Mono.Cecil.dll'
-rtk proxy cargo test --locked -p oh-scripthost --test installed -- --ignored --nocapture
+cargo test --locked -p oh-scripthost --test installed -- --ignored --nocapture
 ```
 
 На Steam 1.67.2.024037 тест прочитал 10 S3SA из трёх пакетов `Game/Bin`. Mono разрешила 35 ссылок на сборки в семи прикладных образах и семь перенаправленных ссылок на тип очереди и его члены. Статический запрос из `Sims3Metadata` вернул значение типа `bool`. Пакеты из каталога профиля не сканировались. Сборки игры не записывались на диск.
@@ -57,15 +57,15 @@ $env:OPENHOOD_MONO_COMPAT = Join-Path $shimOut 'oh-compat.dll'
 $env:OPENHOOD_MONO_CECIL = Join-Path $shimOut 'Mono.Cecil.dll'
 $nativeOut = Join-Path $shimOut 'native'
 $stubTarget = Join-Path $shimOut 'stub-target'
-rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- native-stubs $env:OPENHOOD_GAME_DIR --cecil $env:OPENHOOD_MONO_CECIL --compat $env:OPENHOOD_MONO_COMPAT --output-dir $nativeOut
+cargo run --locked -p oh-tools --bin s3inspect -- native-stubs $env:OPENHOOD_GAME_DIR --cecil $env:OPENHOOD_MONO_CECIL --compat $env:OPENHOOD_MONO_COMPAT --output-dir $nativeOut
 if ($LASTEXITCODE -ne 0) { throw 'native stub generation failed' }
 $env:OPENHOOD_NATIVE_STUBS = Join-Path $nativeOut 'native_stubs.rs'
 $env:OPENHOOD_NATIVE_ALIASES = Join-Path $nativeOut 'native_aliases.tsv'
-rtk proxy cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --lib --crate-type cdylib -- -A linker_messages
+cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --lib --crate-type cdylib -- -A linker_messages
 if ($LASTEXITCODE -ne 0) { throw 'native stub build failed' }
 $env:OPENHOOD_NATIVE_LIBRARY = (Resolve-Path -LiteralPath (Join-Path $stubTarget 'debug/oh_scriptcore.dll')).Path
 Remove-Item Env:OPENHOOD_NATIVE_STUBS
-rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
+cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
 ```
 
 При загрузке сохранения, для которого нужна сборка из локального пакета модификации, задай `OPENHOOD_SCRIPT_OVERLAY` абсолютным путём к этому `.package`. Передай то же значение при генерации нативных перенаправлений и запуске игры. VFS выбирает ресурсы S3SA из указанного пакета с приоритетом над `Game/Bin`. Без переменной используются штатные сборки. Генерируй `native_aliases.tsv` в новом временном каталоге после смены пакета. При загрузке прослойка сверяет исходные имена модулей и точек входа с выбранными токенами методов.
@@ -109,7 +109,7 @@ rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --noc
 После [сборки DLL-заглушки](#нативные-импорты-и-проверка-s04) запусти тесты в том же окне PowerShell:
 
 ```powershell
-rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
+cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
 ```
 
 Синтетический тест проверяет три управляемые задачи, порядок при равном сроке, досрочный `Wake`, прохождение `Sleep(0)`, паузу и быструю скорость. Тест установки в отдельном процессе Mono вызывает оригинальный `FinalizerTask.StaticInitialize` из Steam 1.67.2.024037. Трасса фиксирует один `AddObject` и два `Sleep(30)` на одном потоке. Планировщик запускает задачу на тике 0, оставляет в ожидании на тике 29 и возобновляет на тике 30. После повторного сна процесс проверки завершается.

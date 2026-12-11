@@ -41,7 +41,29 @@ pub struct Object {
     /// world sound ambience (such as `tree`); zero for none. The word follows
     /// the wall cutout rows, the script flag and the diagonal model index.
     pub ambience: u32,
+    /// The sole nonzero SpeedTree key in the catalog record, if present.
+    pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
+    pub wall_cutouts: Vec<WallCutout>,
+    /// Wall placement word: the fourth u32 from the end of the placement block after the
+    /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
+    pub wall_placement: u32,
+}
+
+/// Observed in every installed catalog: both bits are set on windows, paintings, mirrors,
+/// sconces, shelves and wall cabinets. Pool ladders, diving boards, base and island
+/// cabinets, easel frames and leaning boards have 0x4000 without 0x0002 and stand on the
+/// floor or a pool edge.
+pub const WALL_MOUNTED: u32 = 0x4002;
+/// Observed on every fence gate and on no door or window.
+pub const FENCE_GATE: u32 = 0x1000;
+
+/// One wall mask and the four placement coordinates stored with it.
+#[derive(Debug, Clone, Copy)]
+pub struct WallCutout {
+    pub bounds: [f32; 4],
+    pub level_offset: i32,
+    pub mask: Option<Tgi>,
 }
 
 /// Catalog-controlled opening in a building surface.
@@ -51,9 +73,10 @@ pub enum Cutout {
     Floor,
 }
 
-/// One directed wall cutout segment in catalog coordinates.
+/// One directed wall cutout segment in catalog coordinates: the same 24-byte row
+/// as [`WallCutout`], read as two endpoints, a mode word and the mask key index.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WallCutout {
+pub struct DirectedWallCutout {
     pub start: [f32; 2],
     pub end: [f32; 2],
     pub mode: u32,
@@ -64,6 +87,12 @@ impl Object {
     /// Visible entries with a Buy Mode category appear in the purchase catalog.
     pub fn in_buy_catalog(&self) -> bool {
         self.show_in_catalog && (self.function_categories != 0 || self.room_categories != 0)
+    }
+
+    /// Hangs on a wall or fills a wall opening (doors and windows), but is not a fence gate.
+    pub fn on_wall(&self) -> bool {
+        self.wall_placement & WALL_MOUNTED == WALL_MOUNTED
+            || (!self.wall_cutouts.is_empty() && self.wall_placement & FENCE_GATE == 0)
     }
 }
 
@@ -83,7 +112,7 @@ pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
 }
 
 /// Reads the directed cutout rows in their serialized order.
-pub fn wall_cutouts(data: &[u8]) -> Result<Vec<WallCutout>, Error> {
+pub fn wall_cutouts(data: &[u8]) -> Result<Vec<DirectedWallCutout>, Error> {
     let (_, records) = parse_catalog(data, false)?;
     records
         .chunks_exact(24)
@@ -95,7 +124,7 @@ pub fn wall_cutouts(data: &[u8]) -> Result<Vec<WallCutout>, Error> {
             if !start.into_iter().chain(end).all(f32::is_finite) {
                 return Err(Error::Invalid("wall cutout coordinates"));
             }
-            Ok(WallCutout {
+            Ok(DirectedWallCutout {
                 start,
                 end,
                 mode: row.word()?,
@@ -157,17 +186,42 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
     }
 
     let model_link = lookup(&keys, body.count()?)?;
-    let object_flags = body.word()?;
-    let secondary_flags = if version >= 0x1a { body.word()? } else { 0 };
-    body.skip(16)?;
+    let placement = body.take(if version >= 0x1a { 24 } else { 20 })?;
+    let object_flags = u32::from_le_bytes(std::array::from_fn(|i| placement[i]));
+    let secondary_flags = if version >= 0x1a {
+        u32::from_le_bytes(std::array::from_fn(|i| placement[4 + i]))
+    } else {
+        0
+    };
+    let wall_placement =
+        u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let cutouts = usize::from(body.byte()?);
-    let wall_cutouts = body.take(cutouts * 24)?;
+    let wall_rows = body.take(cutouts * 24)?;
+    let mut wall_cutouts = Vec::with_capacity(cutouts);
+    for row in wall_rows.chunks_exact(24) {
+        let mut row = Reader(row);
+        let mut float = || row.word().map(f32::from_bits);
+        let bounds = [float()?, float()?, float()?, float()?];
+        let level_offset = row.word()? as i32;
+        let index = row.count()?;
+        wall_cutouts.push(WallCutout {
+            bounds,
+            level_offset,
+            mask: lookup(&keys, index).ok().flatten(),
+        });
+    }
     body.skip(5)?; // Script flag and diagonal model index.
     let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     body.skip(if version >= 0x1c { 24 } else { 16 })?;
     let build_categories = body.word()?;
+    let mut plants = keys
+        .into_iter()
+        .filter(|key| key.type_id == types::SPT2 && key.instance != 0);
+    let speedtree = plants
+        .next()
+        .filter(|first| plants.all(|key| key == *first));
     Ok((
         Object {
             name_key,
@@ -188,10 +242,65 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
                 None
             },
             ambience,
+            speedtree,
             materials,
+            wall_cutouts,
+            wall_placement,
         },
-        wall_cutouts,
+        wall_rows,
     ))
+}
+
+/// Shape and fallback materials from a version-two Catalog Roof Style resource.
+#[derive(Debug, Clone, Copy)]
+pub struct RoofStyle {
+    pub kind: u32,
+    pub default_pattern: Option<Tgi>,
+    pub default_floor: Option<Tgi>,
+    pub default_slope: f32,
+    pub flags: u32,
+}
+
+/// Reads the roof-specific fields following the common catalog block.
+pub fn parse_roof_style(data: &[u8]) -> Result<RoofStyle, Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    if version != 2 {
+        return Err(Error::Invalid("roof style version"));
+    }
+    let mut fields = catalog_tail(body, 20)?;
+    let kind = fields.word()?;
+    let default_pattern = lookup(&keys, fields.count()?)?;
+    let default_floor = lookup(&keys, fields.count()?)?;
+    let default_slope = f32::from_bits(fields.word()?);
+    if !default_slope.is_finite() || default_slope < 0. {
+        return Err(Error::Invalid("roof style slope"));
+    }
+    Ok(RoofStyle {
+        kind,
+        default_pattern,
+        default_floor,
+        default_slope,
+        flags: fields.word()?,
+    })
+}
+
+/// Material proxies for the top, underside and side strips of a roof.
+pub fn parse_roof_pattern(data: &[u8]) -> Result<[Option<Tgi>; 3], Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    if version != 3 {
+        return Err(Error::Invalid("roof pattern version"));
+    }
+    let mut fields = catalog_tail(body, 12)?;
+    Ok([
+        lookup(&keys, fields.count()?)?,
+        lookup(&keys, fields.count()?)?,
+        lookup(&keys, fields.count()?)?,
+    ])
+}
+
+fn catalog_tail(body: Reader<'_>, length: usize) -> Result<Reader<'_>, Error> {
+    let start = body.0.len().checked_sub(length).ok_or(Error::Truncated)?;
+    Ok(Reader(&body.0[start..]))
 }
 
 /// Reads the modelKey property of a version 7 OBJK without executing its script.
@@ -361,14 +470,49 @@ fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {
 
 fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
     preset.skip(2)?;
-    let (mut block, keys) = key_section(preset, false)?;
+    let (block, keys) = key_section(preset, false)?;
+    parse_complate(block, &keys, false)
+}
 
+/// Reads a lot's inline Complate material using the supplied resource keys.
+///
+/// The wrapper is a little-endian u16 tag at offset 0, a u32 size at offset 2,
+/// and a u32 discriminator at offset 6. The size covers the node stream at
+/// offset 10 and its four-byte zero trailer. The keys are in the order used
+/// by the node stream's one-byte key indices.
+pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Error> {
+    let mut body = Reader(body);
+    if u16::from_le_bytes(body.array()?) != 0x42 {
+        return Err(Error::Invalid("inline Complate tag"));
+    }
+    let size = body.count()?;
+    if body.word()? != 4 {
+        return Err(Error::Invalid("inline Complate discriminator"));
+    }
+    if body.0.len() != size {
+        return Err(Error::Invalid("inline Complate size"));
+    }
+    let block = Reader(body.take(size.checked_sub(4).ok_or(Error::Truncated)?)?);
+    if body.word()? != 0 {
+        return Err(Error::Invalid("inline Complate trailer"));
+    }
+    parse_complate(block, keys, true)
+}
+
+fn parse_complate(
+    mut block: Reader<'_>,
+    keys: &[Tgi],
+    strict_keys: bool,
+) -> Result<Material, Error> {
+    let lookup_key = |index: u8| match keys.get(usize::from(index)).copied() {
+        None if strict_keys => Err(Error::Invalid("inline Complate key index")),
+        key => Ok(key),
+    };
     let mut material = Material::default();
     let mut pending = 1usize;
     while pending > 0 {
         pending -= 1;
-        let template_index = block.byte()?;
-        if let Some(template) = keys.get(usize::from(template_index)).copied() {
+        if let Some(template) = lookup_key(block.byte()?)? {
             if template.type_id == types::XML && !material.templates.contains(&template) {
                 material.templates.push(template);
             }
@@ -383,8 +527,7 @@ fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
                 }
                 2 | 4 => block.skip(4)?,
                 3 => {
-                    let index = usize::from(block.byte()?);
-                    if let Some(key) = keys.get(index).copied() {
+                    if let Some(key) = lookup_key(block.byte()?)? {
                         if matches!(key.type_id, types::DDS | types::IMAG_PNG | types::TXTC) {
                             material.textures.push(key);
                             if is_diffuse_input(variable) {
@@ -423,45 +566,6 @@ fn is_diffuse_input(name: ComplateString<'_>) -> bool {
         .any(|name| bytes.eq_ignore_ascii_case(name)),
     }
 }
-
-/// Shape and fallback materials from a version-two Catalog Roof Style resource.
-#[derive(Debug, Clone, Copy)]
-pub struct RoofStyle {
-    pub kind: u32,
-    pub default_pattern: Option<Tgi>,
-    pub default_floor: Option<Tgi>,
-    pub default_slope: f32,
-    pub flags: u32,
-}
-
-/// Reads the roof-specific fields following the common catalog block.
-pub fn parse_roof_style(data: &[u8]) -> Result<RoofStyle, Error> {
-    let (version, body, keys) = keyed(data, false)?;
-    if version != 2 {
-        return Err(Error::Invalid("roof style version"));
-    }
-    let mut fields = catalog_tail(body, 20)?;
-    let kind = fields.word()?;
-    let default_pattern = lookup(&keys, fields.count()?)?;
-    let default_floor = lookup(&keys, fields.count()?)?;
-    let default_slope = f32::from_bits(fields.word()?);
-    if !default_slope.is_finite() || default_slope < 0. {
-        return Err(Error::Invalid("roof style slope"));
-    }
-    Ok(RoofStyle {
-        kind,
-        default_pattern,
-        default_floor,
-        default_slope,
-        flags: fields.word()?,
-    })
-}
-
-fn catalog_tail(body: Reader<'_>, length: usize) -> Result<Reader<'_>, Error> {
-    let start = body.0.len().checked_sub(length).ok_or(Error::Truncated)?;
-    Ok(Reader(&body.0[start..]))
-}
-
 fn lookup(keys: &[Tgi], index: usize) -> Result<Option<Tgi>, Error> {
     if index == u32::MAX as usize || (index == 0 && keys.is_empty()) {
         return Ok(None);

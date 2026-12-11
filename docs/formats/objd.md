@@ -30,8 +30,8 @@ OBJD (`0x319E4F1D`) хранит цену, категории, ключ стро
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo test --release -p oh-tools --locked --test installed_objects -- --ignored --nocapture
-rtk proxy cargo run --release -p oh-tools --bin s3inspect -- objects --lang ru --find 'имя'
+cargo test --release -p oh-tools --locked --test installed_objects -- --ignored --nocapture
+cargo run --release -p oh-tools --bin s3inspect -- objects --lang ru --find 'имя'
 ```
 
 ## Источники

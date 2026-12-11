@@ -11,8 +11,13 @@ use eframe::{egui, egui_wgpu};
 use oh_assets::{catalog::Catalog, AssetRef, AssetServer, AssetState, Handle, LoadedAsset};
 use oh_dbpf::Tgi;
 use oh_formats::{stbl, types};
-use oh_render::preview::{wgpu, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex};
-use oh_tools::viewer_data::{catalog_items, load_preview, parse_key, ModelPreview, TextureOptions};
+use oh_render::preview::{
+    wgpu, GpuCube, GpuMesh, OrbitCamera, PreviewRenderer, RenderTarget, Vertex,
+};
+use oh_tools::viewer_data::{
+    catalog_items, load_default_specular_probe, load_preview, parse_key, ModelPreview,
+    TextureOptions,
+};
 use oh_ui::native::{ensure_viewport, paint_viewport};
 use oh_ui::viewer::{self, Details, SearchPanel, SearchRow};
 use oh_vfs::{GameInstall, Vfs};
@@ -52,9 +57,12 @@ struct Args {
     /// Play an installed animation by its embedded name on the base adult outfit.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["demo", "find", "character", "lot"])]
     clip: Option<String>,
-    /// Open demo:courtyard or an authored JSON lot.
-    #[arg(long, value_name = "PRESET", conflicts_with_all = ["game_dir", "find", "user_dir", "demo", "character"])]
+    /// Open demo:courtyard, an authored JSON lot or world:<path>#<LDES key>.
+    #[arg(long, value_name = "PRESET", conflicts_with_all = ["find", "demo", "character"])]
     lot: Option<String>,
+    /// Use the original clear-noon light direction for a supported installed world lot.
+    #[arg(long, requires = "lot", conflicts_with_all = ["trace_route", "trace_needs", "verify_character", "trace_household", "trace_social"])]
+    lot_clear_noon: bool,
     /// Supply an optional authored package or package directory for the lot.
     #[arg(long, requires = "lot", value_name = "PATH")]
     lot_assets: Vec<PathBuf>,
@@ -105,6 +113,14 @@ fn parse_character_key(value: &str) -> std::result::Result<Tgi, String> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.lot_clear_noon {
+        anyhow::ensure!(
+            args.lot
+                .as_deref()
+                .is_some_and(|source| source.trim_start().starts_with("world:")),
+            "--lot-clear-noon requires --lot world:<path>#<LDES key>"
+        );
+    }
     if args.trace_social {
         use oh_tools::lot_data::{demo::PRESET, household_demo::replay_social};
         anyhow::ensure!(
@@ -261,10 +277,11 @@ fn main() -> Result<()> {
                 (Some(preset), _) => Ok(Box::new(lot::LotApp::new(
                     cc,
                     preset.clone(),
-                    args.lot_assets,
+                    (args.lot_assets, args.game_dir, args.user_dir),
                     locale,
                     args.cache_mib,
                     args.character_demo,
+                    args.lot_clear_noon,
                 )?)),
                 (_, Some(preset)) => Ok(Box::new(character::CharacterApp::new(
                     cc,
@@ -570,7 +587,7 @@ fn open_catalog(
         let mut assets = AssetServer::new(Vfs::new(Vec::new())?, workers, budget)?;
         assets.register(move |_, key| {
             anyhow::ensure!(key == demo::KEY, "demo model {key} does not exist");
-            upload(&gpu, &renderer, demo::cube(options.bc)?)
+            upload(&gpu, &renderer, demo::cube(options.bc)?, None)
         })?;
         let rows = vec![SearchRow::new(demo::NAME.into(), demo::KEY.to_string())];
         return Ok(Bootstrap { rows, assets });
@@ -587,11 +604,20 @@ fn open_catalog(
         .map(|item| SearchRow::new(item.name, item.key.to_string()))
         .collect();
     let localization = catalog.localization();
-    let mut assets = AssetServer::new(vfs, workers, budget)?;
+    let (probe, probe_bytes) =
+        load_default_specular_probe(&vfs, options.max_dimension, budget as u64)
+            .and_then(|(cube, bytes)| {
+                Ok((
+                    Some(renderer.upload_cube(&gpu.device, &gpu.queue, &cube)?),
+                    bytes as usize,
+                ))
+            })
+            .unwrap_or((None, 0));
+    let mut assets = AssetServer::new(vfs, workers, budget - probe_bytes)?;
     assets.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
         let model = load_preview(vfs, &catalog, key, options)?;
-        upload(&gpu, &renderer, model)
+        upload(&gpu, &renderer, model, probe.as_ref())
     })?;
     Ok(Bootstrap { rows, assets })
 }
@@ -600,6 +626,7 @@ fn upload(
     gpu: &egui_wgpu::RenderState,
     renderer: &PreviewRenderer,
     model: ModelPreview,
+    probe: Option<&Arc<GpuCube>>,
 ) -> Result<LoadedAsset<Loaded>> {
     let mut bytes: usize = model.images.iter().map(|image| image.data.len()).sum();
     let materials = renderer.upload_images(&gpu.device, &gpu.queue, &model.images);
@@ -608,7 +635,10 @@ fn upload(
     for lod in model.lods {
         bytes += lod.mesh.vertices.len() * std::mem::size_of::<Vertex>()
             + (lod.mesh.triangles.len() + lod.mesh.lines.len()) * std::mem::size_of::<u32>();
-        let mesh = renderer.upload(&gpu.device, &lod.mesh, &materials, &lod.materials)?;
+        let mut mesh = renderer.upload(&gpu.device, &lod.mesh, &materials, &lod.materials)?;
+        if !lod.mirror_parts.is_empty() {
+            mesh.set_mirror_parts(&lod.mirror_parts, probe.cloned())?;
+        }
         lods.push(LodView {
             mesh,
             vertices: lod.mesh.vertices.len(),
@@ -628,4 +658,63 @@ fn upload(
             .collect(),
     };
     Ok(LoadedAsset::new(loaded, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn saved_lot_accepts_explicit_game_and_user_content_roots() {
+        let args = Args::try_parse_from([
+            "viewer",
+            "Game Install",
+            "--user-dir",
+            "User Data",
+            "--lot",
+            "world:Sample_0x12345678.nhd#D063545B:00000000:0000000000000001",
+            "--lot-assets",
+            "Sample.world",
+        ])
+        .unwrap();
+        assert_eq!(args.game_dir, Some(PathBuf::from("Game Install")));
+        assert_eq!(args.user_dir, Some(PathBuf::from("User Data")));
+        assert_eq!(args.lot_assets, [PathBuf::from("Sample.world")]);
+    }
+
+    #[test]
+    fn clear_noon_requires_visual_lot_mode() {
+        let without_lot = Args::try_parse_from(["viewer", "--lot-clear-noon"]);
+        assert!(matches!(
+            without_lot,
+            Err(error) if error.kind() == ErrorKind::MissingRequiredArgument
+        ));
+
+        let visual_lot = Args::try_parse_from([
+            "viewer",
+            "--lot",
+            "world:Sunset Valley.world#D063545B:00000000:6C11001BA64BDAF0",
+            "--lot-clear-noon",
+        ])
+        .unwrap();
+        assert!(visual_lot.lot_clear_noon);
+
+        for nonvisual in [
+            "--trace-route",
+            "--trace-needs",
+            "--verify-character",
+            "--trace-household",
+            "--trace-social",
+        ] {
+            let result = Args::try_parse_from([
+                "viewer",
+                "--lot",
+                "demo:courtyard",
+                "--lot-clear-noon",
+                nonvisual,
+            ]);
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::ArgumentConflict));
+        }
+    }
 }

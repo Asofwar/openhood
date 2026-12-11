@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use oh_formats::{clr, s3sa, s3sa::ScriptAssembly, types};
@@ -10,6 +11,11 @@ use crate::{ManagedValue, ScriptHost};
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
+const REPLACEMENTS: &str = "OpenHood.Compat.MethodReplacement";
+const MARKED_METHODS: &str = "OpenHood.Compat.MarkedMethods";
+const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
+const REPLACEMENT_REPLAY: &str = "OpenHood.Compat.ReplacementReplay";
+const REPLACEMENT_BENCH: &str = "OpenHood.Compat.ReplacementBench";
 
 /// Reads winning S3SA images from Game/Bin and an explicitly configured overlay package.
 /// Use the same OPENHOOD_SCRIPT_OVERLAY value for native stub generation and boot.
@@ -77,6 +83,47 @@ pub struct LegacyLoadReport {
     pub application_images: usize,
     pub resolved_assembly_references: usize,
     pub resolved_compatibility_references: usize,
+    /// Methods rewritten to dispatch to an oh-compat replacement.
+    pub replaced_methods: usize,
+    /// Time spent rewriting images for method replacements, cache hits included.
+    pub replacement_rewrite: Duration,
+}
+
+/// State of one installed method replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementStatus {
+    pub id: String,
+    /// `on`, `off`, `shadow` or `record`.
+    pub mode: String,
+    /// Calls that ran both bodies in shadow or record mode.
+    pub observed: u64,
+    /// Observed calls whose results differed.
+    pub mismatches: u64,
+    /// Calls written to the record log.
+    pub recorded: u64,
+}
+
+/// Assemblies to rewrite for method replacements and attributes to index.
+#[derive(Default)]
+struct ReplacementPlan {
+    assemblies: BTreeSet<String>,
+    markers: Vec<(String, String)>,
+}
+
+impl ReplacementPlan {
+    /// Appends `attribute, assembly, tokens` lines for the image that will be loaded.
+    fn index_marked_methods(&self, assembly: &str, image: &[u8], index: &mut String) -> Result<()> {
+        for (namespace, name) in &self.markers {
+            let tokens = clr::methods_with_attribute(image, namespace, name)
+                .with_context(|| format!("list marked methods in {assembly}"))?;
+            let tokens: Vec<String> = tokens.iter().map(|token| format!("{token:08x}")).collect();
+            index.push_str(&format!(
+                "{namespace}.{name}\t{assembly}\t{}\n",
+                tokens.join(",")
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Image {
@@ -110,6 +157,89 @@ impl ScriptHost {
         aliases: Vec<u8>,
     ) -> Result<LegacyLoadReport> {
         self.load_legacy(source, cecil, compatibility, Some(aliases))
+    }
+
+    /// Sets the method replacement configuration for the next legacy load, replacing the
+    /// value read from [`crate::METHOD_REPLACEMENTS_ENV`]. `None` loads images unchanged.
+    pub fn set_method_replacements(&mut self, configuration: Option<String>) {
+        self.method_replacements = configuration.filter(|config| !config.trim().is_empty());
+    }
+
+    /// Changes modes of installed replacements at run time, with the configuration syntax.
+    pub fn set_method_replacement_modes(&mut self, configuration: &str) -> Result<()> {
+        let result = self.invoke_static(
+            REPLACEMENT_GATE,
+            "SetModes",
+            &[ManagedValue::Bytes(configuration.as_bytes().to_vec())],
+        )?;
+        ensure!(
+            result == ManagedValue::Bool(true),
+            "oh-compat rejected replacement modes"
+        );
+        Ok(())
+    }
+
+    /// Reads modes and shadow counters of every installed replacement.
+    pub fn method_replacement_status(&mut self) -> Result<Vec<ReplacementStatus>> {
+        let text = self.managed_text(REPLACEMENT_GATE, "Report", &[])?;
+        text.lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                ensure!(fields.len() == 5, "malformed replacement report line");
+                Ok(ReplacementStatus {
+                    id: fields[0].to_owned(),
+                    mode: fields[1].to_owned(),
+                    observed: fields[2].parse()?,
+                    mismatches: fields[3].parse()?,
+                    recorded: fields[4].parse()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns diagnostic lines: rewrite cache hits and how the last scoring function
+    /// search found its methods (`indexed` and `enumerated` assembly counts).
+    pub fn method_replacement_diagnostics(&mut self) -> Result<String> {
+        self.managed_text(REPLACEMENT_GATE, "Diagnostics", &[])
+    }
+
+    /// Replays a record-mode log through the original bodies and the replacements.
+    /// Returns tab-separated lines `id, replayed, mismatches, skipped`.
+    pub fn replay_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_REPLAY,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    /// Times original bodies against replacements on the inputs of a record-mode log.
+    /// Returns tab-separated lines `id, calls, rounds, original ns/call, replacement ns/call, speedup`.
+    pub fn bench_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_BENCH,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    fn managed_text(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &[ManagedValue],
+    ) -> Result<String> {
+        let ManagedValue::Bytes(bytes) = self.invoke_static(type_name, method, args)? else {
+            anyhow::bail!("{type_name}.{method} must return UTF-8 bytes");
+        };
+        String::from_utf8(bytes)
+            .with_context(|| format!("{type_name}.{method} returned invalid UTF-8"))
     }
 
     fn load_legacy(
@@ -196,11 +326,37 @@ impl ScriptHost {
                 );
             }
         }
-        let report = self.load_legacy_applications(images, &order, redirect_imports);
+        let plan = match self.method_replacements.clone() {
+            Some(configuration) => Some(self.plan_method_replacements(configuration)?),
+            None => None,
+        };
+        let replace_methods = plan.is_some();
+        let mut replacement_rewrite = Duration::ZERO;
+        let report = self.load_legacy_applications(
+            images,
+            &order,
+            redirect_imports,
+            plan.as_ref(),
+            &mut replacement_rewrite,
+        );
+        let missing_replacements =
+            replace_methods.then(|| self.managed_text(REPLACEMENTS, "Clear", &[]));
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
         let (resolved_assembly_references, resolved_compatibility_references) = report?;
+        let replaced_methods = match missing_replacements {
+            Some(missing) => {
+                let missing = missing?;
+                ensure!(
+                    missing.is_empty(),
+                    "method replacement targets not found: {}",
+                    missing.trim_end().replace('\n', ", ")
+                );
+                self.method_replacement_status()?.len()
+            }
+            None => 0,
+        };
         ensure!(
             cleared? == ManagedValue::Bool(true),
             "oh-compat did not release metadata"
@@ -217,7 +373,39 @@ impl ScriptHost {
             application_images: order.len(),
             resolved_assembly_references,
             resolved_compatibility_references,
+            replaced_methods,
+            replacement_rewrite,
         })
+    }
+
+    /// Configures oh-compat and returns the assemblies that declare configured targets and
+    /// the attributes whose marked methods the configured replacements want indexed.
+    fn plan_method_replacements(&mut self, configuration: String) -> Result<ReplacementPlan> {
+        ensure!(
+            self.invoke_static(
+                REPLACEMENTS,
+                "Configure",
+                &[ManagedValue::Bytes(configuration.into_bytes())]
+            )? == ManagedValue::Bool(true),
+            "oh-compat rejected the method replacement configuration"
+        );
+        let plan = self.managed_text(REPLACEMENTS, "Plan", &[])?;
+        let mut result = ReplacementPlan::default();
+        for line in plan.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["assembly", name] => {
+                    result.assemblies.insert((*name).to_owned());
+                }
+                ["marker", namespace, name] => {
+                    result
+                        .markers
+                        .push(((*namespace).to_owned(), (*name).to_owned()));
+                }
+                _ => anyhow::bail!("malformed method replacement plan line"),
+            }
+        }
+        Ok(result)
     }
 
     fn load_legacy_applications(
@@ -225,6 +413,8 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
+        replacements: Option<&ReplacementPlan>,
+        replacement_rewrite: &mut Duration,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -235,7 +425,7 @@ impl ScriptHost {
                         && reference.class == "Sims3.Collections.PriorityQueue"
                 })
         };
-        if redirect_imports || images.values().any(needs_rewrite) {
+        if redirect_imports || replacements.is_some() || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
                     REWRITER,
@@ -250,25 +440,47 @@ impl ScriptHost {
         }
 
         let mut compatibility_count = 0;
+        let mut marked_index = String::new();
         for name in order {
             let image = images
                 .remove(name)
                 .context("legacy load plan lost an image")?;
             let rewrite_compatibility = needs_rewrite(&image);
-            let bytes = if redirect_imports {
+            let mut bytes = if redirect_imports {
                 self.rewrite_image(PINVOKE_REDIRECT, image.bytes)?
             } else {
                 image.bytes
             };
-            if rewrite_compatibility {
-                let rewritten = self.rewrite_image(REWRITER, bytes)?;
-                self.load_assembly_from_memory(&rewritten)
-                    .with_context(|| format!("load rewritten {name}"))?;
-                compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
-            } else {
-                self.load_assembly_from_memory(&bytes)
-                    .with_context(|| format!("load legacy {name}"))?;
+            if replacements.is_some_and(|plan| plan.assemblies.contains(name)) {
+                let started = Instant::now();
+                bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
+                *replacement_rewrite += started.elapsed();
             }
+            let bytes = if rewrite_compatibility {
+                self.rewrite_image(REWRITER, bytes)?
+            } else {
+                bytes
+            };
+            if let Some(plan) = replacements {
+                // Rewriting adds methods and renumbers the MethodDef table, so the index
+                // must come from the bytes that are actually loaded.
+                plan.index_marked_methods(name, &bytes, &mut marked_index)?;
+            }
+            self.load_assembly_from_memory(&bytes)
+                .with_context(|| format!("load legacy {name}"))?;
+            if rewrite_compatibility {
+                compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
+            }
+        }
+        if replacements.is_some_and(|plan| !plan.markers.is_empty()) {
+            ensure!(
+                self.invoke_static(
+                    MARKED_METHODS,
+                    "Set",
+                    &[ManagedValue::Bytes(marked_index.into_bytes())]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected the marked method index"
+            );
         }
         let mut dependency_count = 0;
         for name in order {

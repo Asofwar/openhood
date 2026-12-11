@@ -1,17 +1,19 @@
 //! Read-only world package indexing for the managed bootstrap.
 
+#[cfg(native_stubs)]
 use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::{lot, types};
 use oh_vfs::GameInstall;
 
+#[cfg(native_stubs)]
 use crate::save_slot::IndexedSaveSlot;
 
 struct IndexedWorld {
@@ -30,43 +32,61 @@ enum LoadRequest {
     SelectedSave,
 }
 
-static WORLD_LOAD: OnceLock<Result<LoadRequest>> = OnceLock::new();
+/// The outcome of the most recent world request. Each request replaces it,
+/// so a later transition (travel, returning to the menu) resolves its own world.
+static WORLD_LOAD: Mutex<Option<Result<LoadRequest>>> = Mutex::new(None);
 
-/// Accepts one original world transition and identifies its source.
+/// Resolves a world transition: the configured save slot, or an installed
+/// world whose package is indexed.
 pub(crate) fn request(name: &std::ffi::OsStr) {
-    let _ = WORLD_LOAD.get_or_init(|| {
-        if crate::save_handles::configured_slot_matches(name) {
-            return Ok(LoadRequest::SelectedSave);
+    // Clear the previous outcome first so status polling never reports a
+    // finished stale world while this request is still resolving.
+    store(None);
+    #[cfg(native_stubs)]
+    let selected_save = crate::save_handles::configured_slot_matches(name);
+    #[cfg(not(native_stubs))]
+    let selected_save = false;
+    if selected_save {
+        store(Some(Ok(LoadRequest::SelectedSave)));
+        return;
+    }
+    let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
+    match &outcome {
+        Ok(world) => {
+            let name = world.path.file_name().unwrap_or(world.path.as_os_str());
+            let _ = writeln!(
+                io::stdout().lock(),
+                "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
+                name.to_string_lossy(),
+                world.entries,
+                world.lots.lot_locations,
+                world.lots.lot_descriptions
+            );
         }
-        let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
-        match outcome {
-            Ok(world) => {
-                let name = world.path.file_name().unwrap_or(world.path.as_os_str());
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
-                    name.to_string_lossy(),
-                    world.entries,
-                    world.lots.lot_locations,
-                    world.lots.lot_descriptions
-                );
-                Ok(LoadRequest::InstalledWorld)
-            }
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "Cannot index requested world: {error:#}");
-                Err(error)
-            }
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot index requested world: {error:#}"
+            );
         }
-    });
+    }
+    store(Some(outcome.map(|_| LoadRequest::InstalledWorld)));
 }
 
-/// Returns 0 before a request, 1 for an installed world, 2 for a selected save, or -1 on failure.
+fn store(outcome: Option<Result<LoadRequest>>) {
+    // A poisoned lock only means an earlier writer panicked; the slot is
+    // overwritten wholesale, so its previous contents are irrelevant.
+    *WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
+}
+
+/// Returns 0 while no request has finished, 1 when the latest request indexed
+/// an installed world, 2 for the selected save, or -1 when it failed.
 #[no_mangle]
 pub extern "system" fn oh_world_load_status() -> i32 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_world_load_status");
-    match WORLD_LOAD.get() {
+    match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
         None => 0,
         Some(Ok(LoadRequest::InstalledWorld)) => 1,
         Some(Ok(LoadRequest::SelectedSave)) => 2,
@@ -97,6 +117,7 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
 }
 
 /// Opens the installed counterpart of a save after confirming shared lot keys.
+#[cfg(native_stubs)]
 pub(crate) fn open_saved_world_base(slot: &IndexedSaveSlot) -> Result<Package> {
     let name = slot
         .active_world_name()
@@ -204,6 +225,21 @@ fn absolute_key(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_later_request_replaces_the_previous_outcome() {
+        store(Some(Ok(LoadRequest::InstalledWorld)));
+        assert_eq!(oh_world_load_status(), 1);
+        store(Some(Ok(LoadRequest::SelectedSave)));
+        assert_eq!(oh_world_load_status(), 2);
+        // An invalid selection fails before any filesystem access.
+        request(std::ffi::OsStr::new(""));
+        assert_eq!(oh_world_load_status(), -1);
+        store(None);
+        assert_eq!(oh_world_load_status(), 0);
+    }
+
+    // The fixtures use Windows path semantics (drive letters, verbatim prefixes).
+    #[cfg(windows)]
     #[test]
     fn selects_only_one_discovered_world_without_following_requested_paths() {
         let first = Path::new(r"\\?\D:\Game\Base\Sample.world");

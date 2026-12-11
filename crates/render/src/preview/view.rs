@@ -1,26 +1,281 @@
-use anyhow::{ensure, Result};
-use glam::{Mat4, Vec3, Vec4};
+use anyhow::{ensure, Context, Result};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
+
+/// Six world-space clipping planes for a WGPU view-projection matrix.
+pub struct ViewFrustum {
+    planes: [Vec4; 6],
+}
+
+impl ViewFrustum {
+    /// Extracts normalized planes from a column-major zero-to-one clip matrix.
+    pub fn from_projection(projection: [[f32; 4]; 4]) -> Option<Self> {
+        let matrix = Mat4::from_cols_array_2d(&projection);
+        let determinant = matrix.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let rows = matrix.transpose();
+        let [x, y, z, w] = [rows.x_axis, rows.y_axis, rows.z_axis, rows.w_axis];
+        let mut planes = [w + x, w - x, w + y, w - y, z, w - z];
+        for plane in &mut planes {
+            *plane /= plane.truncate().length();
+            if !plane.is_finite() {
+                return None;
+            }
+        }
+        Some(Self { planes })
+    }
+
+    /// Tests a world-space axis-aligned box, given its minimum and maximum corners.
+    pub fn aabb_visible(&self, [min, max]: [[f32; 3]; 2]) -> bool {
+        let min = Vec3::from_array(min);
+        let max = Vec3::from_array(max);
+        self.planes.iter().all(|plane| {
+            let toward_inside = plane.truncate().cmpge(Vec3::ZERO);
+            let positive_vertex = Vec3::select(toward_inside, max, min);
+            plane.dot(positive_vertex.extend(1.0)) >= 0.0
+        })
+    }
+
+    /// Tests a world-space bounding sphere against the six clipping planes.
+    pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
+        let point = Vec3::from_array(center).extend(1.);
+        self.planes.iter().all(|plane| plane.dot(point) >= -radius)
+    }
+}
+
+/// Distance curve and horizon color for fog on the terrain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainFog {
+    parameters: [f32; 3],
+    horizon: [f32; 3],
+    underwater: [[f32; 4]; 2],
+}
+
+impl TerrainFog {
+    /// Creates fog from near and far distances, a positive curve exponent, and RGB in 0–1.
+    pub fn new([start, end, curve]: [f32; 3], horizon: [f32; 3]) -> Result<Self> {
+        ensure!(
+            [start, end, curve].into_iter().all(f32::is_finite)
+                && start >= 0.
+                && end > start
+                && curve > 0.,
+            "invalid terrain fog distances or curve"
+        );
+        ensure!(
+            horizon.iter().all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid terrain fog horizon color"
+        );
+        Ok(Self {
+            parameters: [start, end, curve],
+            horizon,
+            underwater: [[0.; 4]; 2],
+        })
+    }
+
+    /// Adds submerged-terrain fog below the given lot-local water surface height.
+    pub fn with_underwater(
+        mut self,
+        surface_y: f32,
+        depth_scale: f32,
+        murk_scale: f32,
+        tint: [f32; 3],
+    ) -> Result<Self> {
+        ensure!(
+            surface_y.is_finite()
+                && depth_scale.is_finite()
+                && murk_scale.is_finite()
+                && depth_scale >= 0.
+                && murk_scale >= 0.,
+            "invalid underwater terrain fog surface or scale"
+        );
+        ensure!(
+            tint.iter().all(|channel| (0.0..=1.0).contains(channel)),
+            "invalid underwater terrain fog tint"
+        );
+        let [r, g, b] = tint;
+        self.underwater = [[surface_y, depth_scale, murk_scale, 1.], [r, g, b, 0.]];
+        Ok(self)
+    }
+
+    /// Keeps the air fog above a known water surface when the water tint is unavailable.
+    pub fn above_water_only(mut self, surface_y: f32) -> Result<Self> {
+        ensure!(surface_y.is_finite(), "invalid terrain fog water surface");
+        self.underwater = [[surface_y, 1., 0., -1.], [0.; 4]];
+        Ok(self)
+    }
+
+    pub(super) fn uniforms(self) -> [[f32; 4]; 4] {
+        let [start, end, curve] = self.parameters;
+        let [r, g, b] = self.horizon;
+        let [water_parameters, water_color] = self.underwater;
+        [
+            [start, end, curve, 1.],
+            [r, g, b, 0.],
+            water_parameters,
+            water_color,
+        ]
+    }
+}
+
+/// Authored directional colors for the clear sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyGradient {
+    colors: [[f32; 3]; 4],
+    toward_sun: [f32; 3],
+    minimum_y: Option<f32>,
+    world_dome: Option<([f32; 3], f32)>,
+    bloom_weight: f32,
+}
+
+impl SkyGradient {
+    /// Creates a gradient in horizon dark, horizon light, sky dark, sky light order.
+    pub fn new(colors: [[f32; 3]; 4], toward_sun: [f32; 3]) -> Result<Self> {
+        ensure!(
+            colors
+                .iter()
+                .flatten()
+                .all(|value| (0.0..=1.0).contains(value)),
+            "invalid sky gradient color"
+        );
+        let toward_sun = Vec3::from_array(toward_sun)
+            .try_normalize()
+            .context("invalid sun direction for the sky gradient")?
+            .to_array();
+        Ok(Self {
+            colors,
+            toward_sun,
+            minimum_y: None,
+            world_dome: None,
+            bloom_weight: 0.0,
+        })
+    }
+
+    /// Returns the four normalized source RGB values in gradient order.
+    pub fn colors(self) -> [[f32; 3]; 4] {
+        self.colors
+    }
+
+    /// Returns the direction used to blend the dark and light colors.
+    pub fn toward_sun(self) -> [f32; 3] {
+        self.toward_sun
+    }
+
+    /// Clips the stock sky at the given scene-local height on the far plane.
+    pub fn with_minimum_y(mut self, minimum_y: f32) -> Result<Self> {
+        ensure!(minimum_y.is_finite(), "invalid sky lower clip plane");
+        self.minimum_y = Some(minimum_y);
+        Ok(self)
+    }
+
+    pub(super) fn minimum_y(self) -> Option<f32> {
+        self.minimum_y
+    }
+
+    /// Draws the world-centered sky cube in the given lot coordinate frame.
+    pub fn with_world_dome(mut self, origin: [f32; 3], heading: f32) -> Result<Self> {
+        ensure!(
+            origin.into_iter().all(f32::is_finite) && heading.is_finite(),
+            "invalid sky dome coordinate frame"
+        );
+        self.world_dome = Some((origin, heading));
+        Ok(self)
+    }
+
+    /// Returns the lot's world origin and lot-to-world yaw for the sky cube.
+    pub fn world_dome(self) -> Option<([f32; 3], f32)> {
+        self.world_dome
+    }
+
+    /// Sets the alpha written by the sky into the scene's bloom source.
+    pub fn with_bloom_weight(mut self, weight: f32) -> Result<Self> {
+        ensure!((0.0..=1.0).contains(&weight), "invalid sky bloom weight");
+        self.bloom_weight = weight;
+        Ok(self)
+    }
+
+    pub(super) fn bloom_weight(self) -> f32 {
+        self.bloom_weight
+    }
+}
+
+/// Per-channel coefficients of the installed scene's presentation transfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GammaCurve([f32; 3]);
+
+impl GammaCurve {
+    /// Creates a curve with finite, positive RGB coefficients.
+    pub fn new(channels: [f32; 3]) -> Result<Self> {
+        ensure!(
+            channels
+                .into_iter()
+                .all(|value| value.is_finite() && value >= f32::MIN_POSITIVE),
+            "invalid GammaBlit coefficients"
+        );
+        Ok(Self(channels))
+    }
+
+    /// Returns the coefficients in RGB order.
+    pub fn channels(self) -> [f32; 3] {
+        self.0
+    }
+}
 
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
 pub struct CameraView {
     eye: [f32; 3],
+    target: [f32; 3],
     pub(super) matrix: [[f32; 4]; 4],
     pub(super) direction: Vec3,
     pub(super) aspect: f32,
+    pub(super) fov_y: f32,
     pub(super) depths: [f32; 2],
-    planes: [Vec4; 6],
+    frustum: Option<ViewFrustum>,
+    terrain_fog: Option<TerrainFog>,
+    sky_gradient: Option<SkyGradient>,
+    gamma_curve: Option<GammaCurve>,
+    bloom_high_resolution: Option<bool>,
 }
 
 impl CameraView {
-    /// Builds a 45-degree perspective view using Y as the vertical world axis.
-    pub fn look_at(
+    /// Builds a perspective view with a 45-degree vertical angle and Y up.
+    pub fn look_at(eye: [f32; 3], target: [f32; 3], aspect: f32, depths: [f32; 2]) -> Result<Self> {
+        let (eye, target) = Self::validate_framing(eye, target, aspect, depths)?;
+        let [near, far] = depths;
+        Ok(Self::perspective(eye, target, aspect, near, far))
+    }
+
+    /// Builds a perspective view with the given horizontal angle in radians.
+    pub fn look_at_with_horizontal_fov(
+        eye: [f32; 3],
+        target: [f32; 3],
+        aspect: f32,
+        depths: [f32; 2],
+        horizontal_fov_radians: f32,
+    ) -> Result<Self> {
+        let (eye, target) = Self::validate_framing(eye, target, aspect, depths)?;
+        ensure!(
+            horizontal_fov_radians > 0.0 && horizontal_fov_radians < std::f32::consts::PI,
+            "invalid horizontal field of view"
+        );
+        let fov_y = 2.0 * ((horizontal_fov_radians * 0.5).tan() / aspect).atan();
+        ensure!(
+            fov_y > 0.0 && fov_y < std::f32::consts::PI,
+            "invalid vertical field of view after aspect conversion"
+        );
+        let view = Self::perspective_with_fov(eye, target, aspect, depths, fov_y);
+        ensure!(view.frustum.is_some(), "invalid camera projection");
+        Ok(view)
+    }
+
+    fn validate_framing(
         eye: [f32; 3],
         target: [f32; 3],
         aspect: f32,
         [near, far]: [f32; 2],
-    ) -> Result<Self> {
+    ) -> Result<(Vec3, Vec3)> {
         let eye = Vec3::from_array(eye);
         let target = Vec3::from_array(target);
         ensure!(
@@ -35,10 +290,20 @@ impl CameraView {
                 && far > near,
             "invalid camera framing"
         );
-        Ok(Self::perspective(eye, target, aspect, near, far))
+        Ok((eye, target))
     }
 
     pub(super) fn perspective(eye: Vec3, target: Vec3, aspect: f32, near: f32, far: f32) -> Self {
+        Self::perspective_with_fov(eye, target, aspect, [near, far], FOV_Y)
+    }
+
+    fn perspective_with_fov(
+        eye: Vec3,
+        target: Vec3,
+        aspect: f32,
+        [near, far]: [f32; 2],
+        fov_y: f32,
+    ) -> Self {
         let direction = (target - eye).normalize();
         let up = if direction.y.abs() > 0.999 {
             Vec3::Z
@@ -46,19 +311,100 @@ impl CameraView {
             Vec3::Y
         };
         let matrix =
-            Mat4::perspective_rh(FOV_Y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
-        let rows = matrix.transpose();
-        let [x, y, z, w] = [rows.x_axis, rows.y_axis, rows.z_axis, rows.w_axis];
-        let planes =
-            [w + x, w - x, w + y, w - y, z, w - z].map(|plane| plane / plane.truncate().length());
+            Mat4::perspective_rh(fov_y, aspect, near, far) * Mat4::look_at_rh(eye, target, up);
+        Self::from_projection(eye, target, direction, aspect, fov_y, [near, far], matrix)
+    }
+
+    pub(super) fn cube_faces(eye: Vec3, world_yaw: f32, [near, far]: [f32; 2]) -> [Self; 6] {
+        // Viewed from inside, WebGPU cube faces use a left-handed camera.
+        // In DDS face order, the vertical faces have their own up axes.
+        let world_to_local = Quat::from_rotation_y(-world_yaw);
+        let fov_y = std::f32::consts::FRAC_PI_2;
+        let projection = Mat4::perspective_lh(fov_y, 1.0, near, far);
+        [
+            (Vec3::X, Vec3::Y),
+            (Vec3::NEG_X, Vec3::Y),
+            (Vec3::Y, Vec3::NEG_Z),
+            (Vec3::NEG_Y, Vec3::Z),
+            (Vec3::Z, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::Y),
+        ]
+        .map(|(forward, up)| {
+            let forward = world_to_local * forward;
+            let up = world_to_local * up;
+            let matrix = projection * Mat4::look_to_lh(eye, forward, up);
+            Self::from_projection(eye, eye + forward, forward, 1.0, fov_y, [near, far], matrix)
+        })
+    }
+
+    fn from_projection(
+        eye: Vec3,
+        target: Vec3,
+        direction: Vec3,
+        aspect: f32,
+        fov_y: f32,
+        depths: [f32; 2],
+        matrix: Mat4,
+    ) -> Self {
+        let matrix = matrix.to_cols_array_2d();
         Self {
             eye: eye.to_array(),
-            matrix: matrix.to_cols_array_2d(),
+            target: target.to_array(),
+            matrix,
             direction,
             aspect,
-            depths: [near, far],
-            planes,
+            fov_y,
+            depths,
+            frustum: ViewFrustum::from_projection(matrix),
+            terrain_fog: None,
+            sky_gradient: None,
+            gamma_curve: None,
+            bloom_high_resolution: None,
         }
+    }
+
+    /// Enables terrain fog in the main color pass for this camera.
+    pub fn with_terrain_fog(mut self, fog: TerrainFog) -> Self {
+        self.terrain_fog = Some(fog);
+        self
+    }
+
+    /// Returns the fog settings carried by this camera.
+    pub fn terrain_fog(&self) -> Option<TerrainFog> {
+        self.terrain_fog
+    }
+
+    /// Enables the authored sky background for this camera.
+    pub fn with_sky_gradient(mut self, gradient: SkyGradient) -> Self {
+        self.sky_gradient = Some(gradient);
+        self
+    }
+
+    /// Returns the sky gradient carried by this camera.
+    pub fn sky_gradient(&self) -> Option<SkyGradient> {
+        self.sky_gradient
+    }
+
+    /// Uses raw scene color followed by the supplied presentation transfer.
+    pub fn with_gamma_curve(mut self, curve: GammaCurve) -> Self {
+        self.gamma_curve = Some(curve);
+        self
+    }
+
+    /// Returns the optional scene presentation transfer for this view.
+    pub fn gamma_curve(&self) -> Option<GammaCurve> {
+        self.gamma_curve
+    }
+
+    /// Runs the scene bloom before the presentation transfer for this view.
+    /// Requires a gamma curve. High resolution doubles the second scratch target.
+    pub fn with_bloom(mut self, high_resolution: bool) -> Self {
+        self.bloom_high_resolution = Some(high_resolution);
+        self
+    }
+
+    pub(super) fn bloom_high_resolution(&self) -> Option<bool> {
+        self.gamma_curve.and(self.bloom_high_resolution)
     }
 
     /// Returns the position used to measure distance and select detail.
@@ -66,10 +412,28 @@ impl CameraView {
         self.eye
     }
 
+    /// Returns the world-space focus point of the view.
+    pub fn target(&self) -> [f32; 3] {
+        self.target
+    }
+
+    /// Returns the camera's normalized world-space forward direction.
+    pub fn direction(&self) -> [f32; 3] {
+        self.direction.to_array()
+    }
+
+    /// Tests a world-space axis-aligned box, given its minimum and maximum corners.
+    pub fn aabb_visible(&self, bounds: [[f32; 3]; 2]) -> bool {
+        self.frustum
+            .as_ref()
+            .is_some_and(|frustum| frustum.aabb_visible(bounds))
+    }
+
     /// Tests a world-space bounding sphere against the six view planes.
     pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
-        let point = Vec3::from_array(center).extend(1.);
-        self.planes.iter().all(|plane| plane.dot(point) >= -radius)
+        self.frustum
+            .as_ref()
+            .is_some_and(|frustum| frustum.sphere_visible(center, radius))
     }
 }
 
@@ -77,33 +441,240 @@ impl CameraView {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
+    pub(super) transform: InstanceTransform,
+    pub(super) billboard: BillboardInstance,
+    has_billboard_frames: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct BillboardInstance {
+    primary_uv: [f32; 4],
+    secondary_uv: [f32; 4],
+    blend_and_depth: [f32; 2],
+}
+
 impl Instance {
     pub(super) const IDENTITY: Self = Self {
-        position_scale: [0., 0., 0., 1.],
-        sin_cos: [0., 1.],
+        transform: InstanceTransform {
+            position_scale: [0., 0., 0., 1.],
+            sin_cos: [0., 1.],
+        },
+        billboard: BillboardInstance {
+            primary_uv: [0., 0., 1., 1.],
+            secondary_uv: [0., 0., 1., 1.],
+            blend_and_depth: [0., 0.3],
+        },
+        has_billboard_frames: 0,
     };
 
     /// Builds a transform around the model's authored origin.
     pub fn new([x, y, z]: [f32; 3], scale: f32, yaw: f32) -> Self {
         let (sin, cos) = yaw.sin_cos();
         Self {
-            position_scale: [x, y, z, scale],
-            sin_cos: [sin, cos],
+            transform: InstanceTransform {
+                position_scale: [x, y, z, scale],
+                sin_cos: [sin, cos],
+            },
+            ..Self::IDENTITY
         }
+    }
+
+    /// Remaps a billboard's unit UVs to two rectangles of one authored atlas.
+    ///
+    /// Rectangles use [u_min, v_min, u_max, v_max]. Color uses the secondary
+    /// weight, and depth uses the primary rectangle and its alpha threshold.
+    pub fn with_billboard_frames(
+        mut self,
+        primary: [f32; 4],
+        secondary: [f32; 4],
+        secondary_weight: f32,
+        depth_alpha_threshold: f32,
+    ) -> Self {
+        self.billboard = BillboardInstance {
+            primary_uv: primary,
+            secondary_uv: secondary,
+            blend_and_depth: [secondary_weight, depth_alpha_threshold],
+        };
+        self.has_billboard_frames = 1;
+        self
+    }
+
+    /// Returns whether authored atlas coordinates were assigned to this instance.
+    pub fn uses_billboard_frames(&self) -> bool {
+        self.has_billboard_frames != 0
     }
 
     /// Applies the same transform used by the vertex shader.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
-        let [sin, cos] = self.sin_cos;
-        let [dx, dy, dz, scale] = self.position_scale;
+        let [sin, cos] = self.transform.sin_cos;
+        let [dx, dy, dz, scale] = self.transform.position_scale;
         [
             dx + scale * (cos * x + sin * z),
             dy + scale * y,
             dz + scale * (cos * z - sin * x),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_fog_requires_valid_distances_curve_and_color() -> Result<()> {
+        let parameters = [0., 200., 1.25];
+        let horizon = [0.5, 0., 1.];
+        for invalid in [
+            [-1., 200., 1.25],
+            [200., 200., 1.25],
+            [0., f32::INFINITY, 1.25],
+            [0., 200., 0.],
+        ] {
+            assert!(TerrainFog::new(invalid, horizon).is_err());
+        }
+        assert!(TerrainFog::new(parameters, [0.5, 0., 1.5]).is_err());
+        assert!(TerrainFog::new(parameters, [0.5, f32::NAN, 1.]).is_err());
+        let fog = TerrainFog::new(parameters, horizon)?;
+        let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 100.])?;
+        assert_eq!(camera.terrain_fog(), None);
+        assert_eq!(camera.with_terrain_fog(fog).terrain_fog(), Some(fog));
+        assert_eq!(
+            fog.uniforms(),
+            [[0., 200., 1.25, 1.], [0.5, 0., 1., 0.], [0.; 4], [0.; 4]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn underwater_fog_accepts_local_height_and_can_be_replaced_by_ordinary_fog() -> Result<()> {
+        let fog = TerrainFog::new([0., 200., 1.25], [0.5, 0., 1.])?;
+        let tint = [0.25, 1., 0.];
+        for [surface, depth, murk] in [
+            [f32::NAN, 0.25, 0.],
+            [-2., f32::INFINITY, 0.],
+            [-2., -0.25, 0.],
+            [-2., 0.25, -1.],
+        ] {
+            assert!(fog.with_underwater(surface, depth, murk, tint).is_err());
+        }
+        assert!(fog.with_underwater(-2., 0.25, 0., [1.1, 1., 0.]).is_err());
+        assert!(fog
+            .with_underwater(-2., 0.25, 0., [f32::NAN, 1., 0.])
+            .is_err());
+
+        let submerged = fog.with_underwater(-2., 0.25, 0., tint)?;
+        assert_eq!(
+            submerged.uniforms(),
+            [
+                [0., 200., 1.25, 1.],
+                [0.5, 0., 1., 0.],
+                [-2., 0.25, 0., 1.],
+                [0.25, 1., 0., 0.],
+            ]
+        );
+        let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 100.])?;
+        let camera = camera.with_terrain_fog(submerged);
+        assert_eq!(camera.terrain_fog(), Some(submerged));
+        assert_eq!(camera.with_terrain_fog(fog).terrain_fog(), Some(fog));
+        Ok(())
+    }
+
+    #[test]
+    fn perspective_retains_the_original_non_unit_target() -> Result<()> {
+        let eye = [2., 4., 8.];
+        let target = [7., 1., -3.];
+        let camera = CameraView::look_at(eye, target, 1., [0.1, 100.])?;
+        assert_eq!(camera.target(), target);
+        Ok(())
+    }
+
+    #[test]
+    fn horizontal_fov_preserves_side_planes_across_aspects() -> Result<()> {
+        let eye = [0.0; 3];
+        let target = [0.0, 0.0, -4.0];
+        let angle = std::f32::consts::FRAC_PI_2;
+        let square = CameraView::look_at_with_horizontal_fov(eye, target, 1.0, [1.0, 20.0], angle)?;
+        let wide = CameraView::look_at_with_horizontal_fov(eye, target, 2.0, [1.0, 20.0], angle)?;
+        assert!((square.fov_y - angle).abs() < 1e-6);
+        assert!((wide.fov_y - 2.0 * 0.5_f32.atan()).abs() < 1e-6);
+        for view in [&square, &wide] {
+            assert_eq!(view.target(), target);
+            assert!(view.sphere_visible([4.5, 0.0, -5.0], 0.1));
+            assert!(!view.sphere_visible([5.5, 0.0, -5.0], 0.1));
+        }
+        let vertically_high = [[-0.1, 2.9, -5.1], [0.1, 3.1, -4.9]];
+        assert!(square.aabb_visible(vertically_high));
+        assert!(!wide.aabb_visible(vertically_high));
+        let default = CameraView::look_at(eye, target, 2.0, [1.0, 20.0])?;
+        assert_eq!(default.fov_y, FOV_Y);
+        assert_eq!(
+            CameraView::cube_faces(Vec3::ZERO, 0.0, [1.0, 20.0])[0].fov_y,
+            angle
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_horizontal_fov() {
+        for angle in [0.0, -0.5, std::f32::consts::PI, f32::INFINITY, f32::NAN] {
+            assert!(CameraView::look_at_with_horizontal_fov(
+                [0.0; 3],
+                [0.0, 0.0, -1.0],
+                1.0,
+                [1.0, 20.0],
+                angle
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn view_accepts_inside_and_intersecting_boxes() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        assert!(camera.aabb_visible([[-0.5, -0.5, -5.0], [0.5, 0.5, -4.0]]));
+        assert!(camera.aabb_visible([[1.5, -0.5, -5.0], [2.5, 0.5, -4.0]]));
+        assert!(!camera.aabb_visible([[-0.5, -0.5, -22.0], [0.5, 0.5, -21.0]]));
+        Ok(())
+    }
+
+    #[test]
+    fn box_rejects_a_tall_tree_outside_the_side_plane() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        let bounds = [[4.0, -8.0, -5.0], [4.5, 8.0, -4.0]];
+        let [min, max] = bounds.map(Vec3::from_array);
+        let center = (min + max) * 0.5;
+        let radius = ((max - min) * 0.5).length();
+        assert!(camera.sphere_visible(center.to_array(), radius));
+        assert!(!camera.aabb_visible(bounds));
+        Ok(())
+    }
+
+    #[test]
+    fn orthographic_frustum_checks_wgpu_near_plane_and_off_camera_casters() -> Result<()> {
+        let camera = CameraView::look_at([0.0; 3], [0.0, 0.0, -1.0], 1.0, [1.0, 20.0])?;
+        let light_view =
+            Mat4::look_at_rh(Vec3::new(8.0, 0.0, 0.0), Vec3::X * 8.0 - Vec3::Z, Vec3::Y);
+        let projection = Mat4::orthographic_rh(-2.0, 2.0, -2.0, 2.0, 1.0, 20.0) * light_view;
+        let shadow = ViewFrustum::from_projection(projection.to_cols_array_2d()).unwrap();
+        let caster = [[7.5, -0.5, -5.0], [8.5, 0.5, -4.0]];
+
+        assert!(!camera.aabb_visible(caster));
+        assert!(shadow.aabb_visible(caster));
+        assert!(shadow.sphere_visible([10.125, 0.0, -5.0], 0.25));
+        assert!(!shadow.sphere_visible([10.125, 0.0, -5.0], 0.0625));
+        assert!(!shadow.aabb_visible([[7.0, -0.5, -0.875], [9.0, 0.5, -0.5]]));
+        assert!(shadow.aabb_visible([[7.0, -0.5, -1.25], [9.0, 0.5, -0.75]]));
+        assert!(!shadow.sphere_visible([8.0, 0.0, -21.0], 0.25));
+        assert!(ViewFrustum::from_projection([[0.0; 4]; 4]).is_none());
+        assert!(ViewFrustum::from_projection([[f32::NAN; 4]; 4]).is_none());
+        Ok(())
     }
 }

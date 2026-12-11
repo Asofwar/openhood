@@ -1282,7 +1282,7 @@ pub(super) fn door_rooms_on_lot(
     lot_id: u64,
     pose: DoorRoomPose,
     definition: i32,
-    cutouts: &[oh_formats::objd::WallCutout],
+    cutouts: &[oh_formats::objd::DirectedWallCutout],
 ) -> Result<Vec<u32>> {
     use lot::rooms;
 

@@ -353,8 +353,13 @@ impl Shared {
             };
             drop(cache);
 
-            let decoded = catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)));
+            let decoded = {
+                #[cfg(feature = "profiling")]
+                let _zone = tracy_client::Client::running()
+                    .map(|client| client.span(tracy_client::span_location!("Decode resource"), 0));
+                catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)))
+            };
             let mut cache = self.cache.lock().unwrap();
             cache.running -= 1;
             let current = cache

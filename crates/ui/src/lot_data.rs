@@ -17,6 +17,8 @@ pub mod character_demo;
 pub mod demo;
 /// Repeatable household session on Courtyard with optional local tuning.
 pub mod household_demo;
+/// Import of locally installed world packages.
+pub mod installed;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
 /// Playback of authored lot sounds on the native audio endpoint.
@@ -31,9 +33,8 @@ pub struct TerrainPreview<'a> {
     pub mesh: PreparedMesh,
     /// Material IDs that used their authored colors after a failed texture lookup.
     pub texture_errors: BTreeMap<u32, String>,
-    size: [u32; 2],
     base: u32,
-    layers: Vec<(u32, &'a [u8])>,
+    layers: Vec<(u32, [u32; 2], &'a [u8])>,
     images: BTreeMap<u32, PreparedTexture>,
 }
 
@@ -46,25 +47,45 @@ impl TerrainPreview<'_> {
         compositor: &Compositor,
         output_size: [u32; 2],
     ) -> Result<ComposedTexture> {
-        let layers: Vec<_> = self
-            .layers
-            .iter()
-            .map(|&(id, coverage)| PaintLayer {
-                image: &self.images[&id],
-                coverage,
-            })
-            .collect();
+        self.paint_on(
+            device,
+            queue,
+            compositor,
+            output_size,
+            &self.images[&self.base],
+        )
+    }
+
+    fn paint_on(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &Compositor,
+        output_size: [u32; 2],
+        base: &PreparedTexture,
+    ) -> Result<ComposedTexture> {
+        let layers = self.paint_layers();
         terrain::paint(
             device,
             queue,
             compositor,
             &Paint {
-                grid_size: self.size,
                 output_size,
-                base: &self.images[&self.base],
+                base,
                 layers: &layers,
             },
         )
+    }
+
+    fn paint_layers(&self) -> Vec<PaintLayer<'_>> {
+        self.layers
+            .iter()
+            .map(|&(id, size, coverage)| PaintLayer {
+                image: &self.images[&id],
+                coverage,
+                size,
+            })
+            .collect()
     }
 }
 
@@ -77,24 +98,36 @@ pub fn prepare_terrain(
     chunk_cells: u32,
     load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
 ) -> Result<TerrainPreview<'_>> {
+    prepare_terrain_with_holes(lot, chunk_cells, &[], load_texture)
+}
+
+/// Like [`prepare_terrain`], without the cells marked in `holes` (X fastest, or empty).
+pub fn prepare_terrain_with_holes<'a>(
+    lot: &'a LotSpec,
+    chunk_cells: u32,
+    holes: &[bool],
+    load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+) -> Result<TerrainPreview<'a>> {
     lot.validate()?;
-    let mesh =
-        TerrainGrid::new(lot.size, lot.cell_size, &lot.terrain.heights)?.mesh(chunk_cells)?;
+    let mesh = TerrainGrid::new(lot.size, lot.cell_size, &lot.terrain.heights)?
+        .mesh_with_holes(chunk_cells, holes)?;
     let base = lot.terrain.material;
     let layers: Vec<_> = lot
         .terrain
         .layers
         .iter()
-        .map(|layer| (layer.material, layer.coverage.as_slice()))
+        .map(|layer| {
+            let size = layer.coverage_size.unwrap_or(lot.size.map(|side| side + 1));
+            (layer.material, size, layer.coverage.as_slice())
+        })
         .collect();
     let used: BTreeSet<_> = std::iter::once(base)
-        .chain(layers.iter().map(|&(id, _)| id))
+        .chain(layers.iter().map(|&(id, _, _)| id))
         .collect();
     let (images, texture_errors) = load_lot_images(&lot.materials, &used, load_texture);
     Ok(TerrainPreview {
         mesh,
         texture_errors,
-        size: lot.size,
         base,
         layers,
         images,

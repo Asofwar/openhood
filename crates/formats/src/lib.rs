@@ -51,9 +51,14 @@ pub mod save_metadata;
 pub mod save_native;
 /// Persisted script object records and their class table.
 pub mod save_objects;
+pub mod slots;
+/// SpeedTree metadata and authored billboards.
+pub mod speedtree;
 /// Swarm visual effects and particle data.
 pub mod swarm;
 
+/// Frame tables for animated object textures.
+pub mod animated_texture;
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
 /// Native shape parameters by species and age.

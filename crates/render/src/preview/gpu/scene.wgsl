@@ -4,11 +4,34 @@ struct SceneLight {
     toward_light: vec4<f32>,
     splits: vec4<f32>,
     blend_starts: vec4<f32>,
+    camera_eye: vec4<f32>,
+    terrain_projection: mat4x4<f32>,
+    terrain_fog_parameters: vec4<f32>,
+    terrain_fog_color: vec4<f32>,
+    terrain_water_parameters: vec4<f32>,
+    terrain_water_color: vec4<f32>,
+    diffuse_probe: vec4<f32>,
+    raw_color: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
 @group(2) @binding(1) var shadow_maps: texture_depth_2d_array;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(4) var terrain_shadow_map: texture_depth_2d;
+@group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
+@group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
+@group(2) @binding(7) var exterior_diffuse_sampler: sampler;
+struct AuthoredMaterial {
+    bloom_and_tint: vec4<f32>,
+    alpha_test: vec4<f32>,
+}
+@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
+@group(1) @binding(5) var material_bloom_sampler: sampler;
+@group(1) @binding(6) var baked_lot_ao: texture_2d<f32>;
+
+fn authored_bloom_alpha(alpha: f32) -> f32 {
+    return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
+}
 
 fn sample_shadow(world: vec3<f32>, cascade: u32) -> f32 {
     let clip = (sunlight.projections[cascade] * vec4(world, 1.0)).xyz;
@@ -42,14 +65,419 @@ fn light_visibility(world: vec3<f32>) -> f32 {
     return 1.0;
 }
 
+fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
+    let baked_delta = clamp(weight, 0.0, 1.0) * (alpha - 1.0);
+    if sunlight.camera_eye.w == 0.0 {
+        return 1.0 + baked_delta;
+    }
+
+    let clip = (sunlight.terrain_projection * vec4(position, 1.0)).xyz;
+    let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5);
+    let edge = abs(uv - vec2(0.5));
+    let blend = clamp(8.0 * max(edge.x, edge.y) - 3.0, 0.0, 1.0);
+    var dynamic_visibility = 1.0;
+    if all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) && clip.z >= 0.0 && clip.z <= 1.0 {
+        // Move the constant normalized caster bias to the comparison.
+        dynamic_visibility = textureSampleCompareLevel(
+            terrain_shadow_map, terrain_shadow_sampler, uv, clip.z - 1.0e-5,
+        );
+    }
+    return min(mix(dynamic_visibility, 1.0, blend), 1.0 + blend * baked_delta);
+}
+
+fn encode_scene_lighting(color: vec3<f32>, bloom_alpha: f32) -> vec4<f32> {
+    let alpha = select(1.0, bloom_alpha, sunlight.raw_color.y != 0.0);
+    if sunlight.raw_color.x != 0.0 {
+        return vec4(color, alpha);
+    }
+    return vec4(encode_lighting(color).rgb, alpha);
+}
+
+fn shade_scene_material(
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32, handedness: f32,
+    bloom_alpha: f32,
+) -> vec4<f32> {
+    let lit = shade_material_linear(
+        input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
+    );
+    return encode_scene_lighting(lit, bloom_alpha);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade(input, front, sunlight.toward_light.xyz, light_visibility(input.world));
+    var bloom_alpha = 0.0;
+    if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
+        let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
+        bloom_alpha = authored_bloom_alpha(alpha);
+    }
+    return shade_scene_material(
+        input, sample_diffuse(input), front, light_visibility(input.world), 1.0, bloom_alpha,
+    );
+}
+
+struct FullBrightOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec3<f32>,
+}
+
+@vertex
+fn fullbright_vertex(
+    @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(8) tint: vec3<f32>,
+) -> FullBrightOutput {
+    let vertex = transform_vertex(position, vec3(0.0), position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    return FullBrightOutput(vertex.position, vertex.uv, tint);
+}
+
+@fragment
+fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(diffuse, material_bloom_sampler, input.uv);
+    let use_cutout = authored_material.alpha_test.y != 0.0;
+    let threshold = select(0.3, authored_material.alpha_test.x, use_cutout);
+    if color.a < threshold { discard; }
+    let diffuse_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
+    let lit = diffuse_rgb * input.tint * authored_material.bloom_and_tint.yzw;
+    let bloom = select(
+        authored_bloom_alpha(color.a),
+        clamp(authored_material.bloom_and_tint.x, 0.0, 1.0),
+        use_cutout,
+    );
+    return encode_scene_lighting(lit, bloom);
+}
+
+@fragment
+fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Cubemap faces use left-handed views, which reverse winding on screen.
+    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0, 0.0);
+}
+
+fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
+    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * visibility;
+    let ambient_scale = sunlight.diffuse_probe.x;
+    if ambient_scale > 0.0 {
+        let ambient = textureSampleLevel(
+            exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
+        ).rgb * ambient_scale;
+        return ambient + vec3(direct);
+    }
+    return vec3(0.42 + 0.58 * direct);
+}
+
+@fragment
+fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
+    let occlusion = textureSample(baked_lot_ao, diffuse_sampler, input.uv).a;
+    let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
+    let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    if albedo.a < 0.5 { discard; }
+    let world_normal = rotate_y(lot_normal, sunlight.diffuse_probe.yz);
+    let lit = albedo.rgb * (0.5 + 0.5 * occlusion) * exterior_lighting(lot_normal, world_normal, 1.0);
+    return encode_scene_lighting(mix(lit, sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
+}
+
+fn terrain_fog_weight(eye_distance: f32) -> f32 {
+    let fog = sunlight.terrain_fog_parameters;
+    if fog.w == 0.0 {
+        return 0.0;
+    }
+    return pow(clamp((eye_distance - fog.x) / (fog.y - fog.x), 0.0, 1.0), fog.z);
+}
+
+fn terrain_water_depth(world_y: f32) -> f32 {
+    let water = sunlight.terrain_water_parameters;
+    if water.w == 0.0 {
+        return 0.0;
+    }
+    // Retain the sign through interpolation so shorelines cross a triangle at sea level.
+    return (water.x - world_y) * water.y;
+}
+
+fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32, bloom_alpha: f32) -> vec4<f32> {
+    let horizon = sunlight.terrain_fog_color.rgb;
+    if water_depth > 0.0 {
+        if sunlight.terrain_water_parameters.w < 0.0 {
+            return encode_scene_lighting(lit, bloom_alpha);
+        }
+        let tint = mix(horizon, sunlight.terrain_water_color.rgb, clamp(water_depth, 0.0, 1.0));
+        let murk = clamp(water_depth * sunlight.terrain_water_parameters.z, 0.0, 1.0);
+        return encode_scene_lighting(mix(lit, tint, mix(weight, 1.0, murk)), bloom_alpha);
+    }
+    if weight > 0.0 {
+        return encode_scene_lighting(mix(lit, horizon, weight), bloom_alpha);
+    }
+    return encode_scene_lighting(lit, bloom_alpha);
+}
+
+@vertex
+fn terrain_fog_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+) -> VertexOutput {
+    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    output.terrain_fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, output.world));
+    output.terrain_water_depth = terrain_water_depth(output.world.y);
+    return output;
+}
+
+@fragment
+fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let lit = shade_material_linear(
+        input, sample_diffuse(input), front, sunlight.toward_light.xyz,
+        light_visibility(input.world), 1.0, vec3(0.0),
+    );
+    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth, 1.0);
+}
+
+@group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
+@group(3) @binding(1) var terrain_color_sampler: sampler;
+@group(3) @binding(2) var terrain_masks: texture_2d<f32>;
+@group(3) @binding(3) var terrain_mask_sampler: sampler;
+@group(3) @binding(4) var<uniform> terrain_params: vec4<f32>;
+
+struct WorldPaintChunk {
+    // World origin, source layer count, and first mask array layer.
+    info: vec4<u32>,
+    colors_first: vec4<u32>,
+    colors_second: vec4<u32>,
+}
+
+struct WorldPaint {
+    transform: vec4<f32>,
+    shape: vec4<f32>,
+    chunks: array<WorldPaintChunk, 4>,
+    far_layers: vec4<u32>,
+    light_layers: vec4<u32>,
+    light_params: vec4<f32>,
+    normal_layers: vec4<u32>,
+}
+
+@group(3) @binding(5) var world_paint_colors: texture_2d_array<f32>;
+@group(3) @binding(6) var world_paint_masks: texture_2d_array<f32>;
+@group(3) @binding(7) var<uniform> world_paint: WorldPaint;
+@group(3) @binding(8) var world_composite_sampler: sampler;
+@group(3) @binding(9) var world_far_colors: texture_2d_array<f32>;
+@group(3) @binding(10) var world_far_lights: texture_2d_array<f32>;
+@group(3) @binding(11) var world_far_normals: texture_2d_array<f32>;
+
+@vertex
+fn terrain_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+) -> VertexOutput {
+    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    let eye_distance = distance(sunlight.camera_eye.xyz, output.world);
+    output.far_light_weight = world_paint.light_params.x - eye_distance;
+    output.terrain_fog = terrain_fog_weight(eye_distance);
+    output.terrain_water_depth = terrain_water_depth(output.world.y);
+    return output;
+}
+
+struct WorldPaintSample {
+    color: vec3<f32>,
+    visibility_subtraction: f32,
+    // Lighting multiplier for the mapped world color, with an enable flag in W.
+    mapped_lighting: vec4<f32>,
+    far_world: bool,
+}
+
+fn far_terrain_normal(sampled: vec4<f32>) -> vec3<f32> {
+    let world_xz = 2.0 * sampled.ag - vec2(256.0 / 255.0);
+    let up = sqrt(clamp(1.0 - dot(world_xz, world_xz), 0.0, 1.0));
+    return vec3(world_xz.x, up, world_xz.y);
+}
+
+fn far_terrain_lighting(world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
+    let lot_normal = vec3(
+        dot(world_normal.xz, world_paint.transform.zw),
+        world_normal.y,
+        dot(world_normal.xz, world_paint.shape.xy),
+    );
+    return exterior_lighting(lot_normal, world_normal, visibility);
+}
+
+fn sample_far_world(
+    input: VertexOutput, index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
+    use_far_light: bool, ordinary_visibility: f32, use_far_normals: bool,
+) -> WorldPaintSample {
+    let far_layer = world_paint.far_layers[index];
+    let light_layer = world_paint.light_layers[index];
+    var world_visibility = ordinary_visibility;
+    if use_far_light && light_layer != 0xffffffffu {
+        let alpha = textureSampleGrad(
+            world_far_lights, world_composite_sampler, uv, light_layer, dx, dy,
+        ).a;
+        world_visibility = far_light_visibility(input.world, alpha, input.far_light_weight);
+    }
+    var color: vec3<f32>;
+    if far_layer != 0xffffffffu {
+        color = textureSampleGrad(
+            world_far_colors, world_composite_sampler, uv, far_layer, dx, dy,
+        ).rgb;
+    } else {
+        color = textureSampleGrad(
+            world_paint_colors, world_composite_sampler, uv, world_paint.chunks[index].colors_first.x, dx, dy,
+        ).rgb;
+    }
+    let normal_layer = world_paint.normal_layers[index];
+    var mapped_lighting = vec4(0.0);
+    if use_far_normals && normal_layer != 0xffffffffu {
+        let encoded = textureSampleGrad(
+            world_far_normals, world_composite_sampler, uv, normal_layer, dx, dy,
+        );
+        let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
+        mapped_lighting = vec4(lighting, 1.0);
+    }
+    return WorldPaintSample(color, ordinary_visibility - world_visibility, mapped_lighting, true);
+}
+
+fn min_footprint(gradient: vec2<f32>, minimum: f32) -> vec2<f32> {
+    let length = length(gradient);
+    if minimum <= 0.0 || length >= minimum {
+        return gradient;
+    }
+    if length == 0.0 {
+        return vec2(minimum, 0.0);
+    }
+    return gradient * (minimum / length);
+}
+
+fn sample_world_paint(
+    input: VertexOutput, base: vec3<f32>, use_far_light: bool, ordinary_visibility: f32,
+    use_far_normals: bool,
+) -> WorldPaintSample {
+    let lot = input.world.xz;
+    let world = world_paint.transform.xy
+        + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
+    let uv = world * 0.125;
+    // Low-detail chunks bake their color layers, so the footprint never drops below a baked texel.
+    let baked = world_paint.light_params.y * 0.125;
+    let dx = min_footprint(dpdx(uv), baked);
+    let dy = min_footprint(dpdy(uv), baked);
+    let composite_dx = dpdx(world / 256.0);
+    let composite_dy = dpdy(world / 256.0);
+    for (var index = 0u; index < u32(world_paint.shape.w); index += 1u) {
+        let chunk = world_paint.chunks[index];
+        let local = world - vec2<f32>(chunk.info.xy);
+        if all(local >= vec2<f32>(0.0)) && all(local < vec2<f32>(256.0)) {
+            let chunk_uv = local / 256.0;
+            if chunk.info.z == 0u {
+                return sample_far_world(
+                    input, index, chunk_uv, composite_dx, composite_dy, use_far_light,
+                    ordinary_visibility, use_far_normals,
+                );
+            }
+            var color = vec3<f32>(0.0);
+            for (var layer = 0u; layer < chunk.info.z; layer += 1u) {
+                let slot = layer % 4u;
+                let mask = textureSampleLevel(
+                    world_paint_masks, terrain_mask_sampler, chunk_uv, chunk.info.w + layer / 4u, 0.0,
+                )[slot];
+                if mask > -1.0 {
+                    let color_index = select(
+                        chunk.colors_first[slot], chunk.colors_second[slot], layer >= 4u,
+                    );
+                    let source = textureSampleGrad(
+                        world_paint_colors, terrain_color_sampler, uv, color_index, dx, dy,
+                    );
+                    color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
+                }
+            }
+            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0), false);
+        }
+    }
+    return WorldPaintSample(base, 0.0, vec4(0.0), false);
+}
+
+struct TerrainPaintSample {
+    color: vec4<f32>,
+    direct_subtraction: vec3<f32>,
+    mapped_light: vec3<f32>,
+    far_world: bool,
+}
+
+fn sample_terrain_paint(
+    input: VertexOutput, use_far_light: bool, ordinary_visibility: f32, use_far_normals: bool,
+) -> TerrainPaintSample {
+    if terrain_params.w != 0.0 {
+        // The authored mesh has exact tile UVs and a single atlas layer.
+        let world = sample_far_world(
+            input, 0u, input.uv, dpdx(input.uv), dpdy(input.uv), use_far_light,
+            ordinary_visibility, use_far_normals,
+        );
+        if world.mapped_lighting.w != 0.0 {
+            let mapped_light = world.color * world.mapped_lighting.rgb;
+            return TerrainPaintSample(vec4(0.0, 0.0, 0.0, 1.0), vec3(0.0), mapped_light, true);
+        }
+        return TerrainPaintSample(
+            vec4(world.color, 1.0), world.color * world.visibility_subtraction, vec3(0.0), true,
+        );
+    }
+    let meters = input.world.xz;
+    let color_uv = meters * 0.125;
+    let dx = dpdx(color_uv);
+    let dy = dpdy(color_uv);
+    var weights = vec4(0.0);
+    if terrain_params.z > 0.0 {
+        weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
+    }
+    let base = textureSample(diffuse, diffuse_sampler, input.uv);
+    let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
+    let world = sample_world_paint(
+        input, base.rgb, use_far_light, ordinary_visibility, use_far_normals && coverage < 1.0,
+    );
+    var weighted_color = vec3<f32>(0.0);
+    for (var layer = 0u; layer < u32(terrain_params.z); layer += 1u) {
+        let weight = weights[layer];
+        if weight > 0.0 {
+            let color = textureSampleGrad(
+                terrain_colors, terrain_color_sampler, color_uv, layer, dx, dy,
+            );
+            weighted_color += color.rgb * weight;
+        }
+    }
+    let world_color = world.color * (1.0 - coverage);
+    let color = vec4(min(weighted_color + world_color, vec3(1.0)), base.a);
+    // Replace cascade visibility only for the world contribution that survives the paint blend.
+    let visible_world = min(world_color, max(vec3(1.0) - weighted_color, vec3(0.0)));
+    if world.mapped_lighting.w != 0.0 {
+        // Light the mapped world contribution separately from the local paint.
+        let painted_color = vec4(color.rgb - visible_world, color.a);
+        let mapped_light = visible_world * world.mapped_lighting.rgb;
+        return TerrainPaintSample(painted_color, vec3(0.0), mapped_light, world.far_world);
+    }
+    return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0), world.far_world);
+}
+
+@fragment
+fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let visibility = light_visibility(input.world);
+    // An atlas tile still uses its baked visibility when no terrain projection was prepared.
+    let use_far_light = terrain_params.w != 0.0
+        || sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
+    let terrain = sample_terrain_paint(input, use_far_light, visibility, true);
+    let lit = shade_material_linear(
+        input, terrain.color, front, sunlight.toward_light.xyz,
+        visibility, 1.0, terrain.direct_subtraction,
+    );
+    // The terrain bloom pipeline multiplies destination alpha by this factor.
+    let bloom_alpha = select(1.0, 0.0, terrain.far_world);
+    return encode_terrain_fog(
+        lit + terrain.mapped_light, input.terrain_fog, input.terrain_water_depth, bloom_alpha,
+    );
+}
+
+@fragment
+fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade_scene_material(
+        input, sample_terrain_paint(input, false, 1.0, false).color, !front, 1.0, -1.0, 0.0,
+    );
 }
 
 @fragment
 fn shadow_caster(input: VertexOutput) {
-    if textureSample(diffuse, diffuse_sampler, input.uv).a < 0.3 {
+    if textureSample(diffuse, diffuse_sampler, input.uv).a < input.billboard.y {
         discard;
     }
 }

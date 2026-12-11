@@ -2,10 +2,12 @@ use super::fabric::samples;
 
 const SIZE: usize = 16;
 
-pub(super) struct HsvVolume(Vec<[f32; 3]>);
+/// A sampled color lookup volume for an authored HSV shift.
+pub struct HsvVolume(Vec<[f32; 3]>);
 
 impl HsvVolume {
-    pub(super) fn new(shift: [f32; 3]) -> Self {
+    /// Builds the 16×16×16 lookup table for hue, saturation and value offsets.
+    pub fn new(shift: [f32; 3]) -> Self {
         let mut colors = Vec::with_capacity(SIZE * SIZE * SIZE);
         let source = |i| (i + usize::from(i >= SIZE / 2)) as f32 / SIZE as f32;
         for blue in 0..SIZE {
@@ -18,7 +20,8 @@ impl HsvVolume {
         Self(colors)
     }
 
-    pub(super) fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
+    /// Evaluates the shift using centered trilinear interpolation.
+    pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
         let [(r0, r1, u), (g0, g1, v), (b0, b1, w)] =
             rgb.map(|channel| samples(channel, SIZE, false));
         let texel = |r, g, b| self.0[(b * SIZE + g) * SIZE + r];

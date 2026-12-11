@@ -17,12 +17,18 @@ mod mesh;
 pub(crate) mod reader;
 
 pub use material::MaterialVariant;
-pub use mesh::{Mesh, MeshPart, TextureBinding};
+pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
 
 use reader::Reader;
 
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
+
+/// MATD shader hash for the FlatMirror material.
+pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
+
+/// MATD shader hash for the FullBright material.
+pub const FULL_BRIGHT_SHADER: u32 = 0x14FA_335E;
 
 /// Failure to parse a scenegraph or resolve a mesh.
 #[derive(Debug, Error)]
@@ -137,6 +143,19 @@ pub fn parse(input: &[u8]) -> Result<Rcol<'_>, Error> {
 }
 
 impl Rcol<'_> {
+    /// Reads texture bindings from a standalone material container.
+    pub fn material_textures(&self) -> Result<Vec<mesh::TextureBinding>, Error> {
+        let mut material = material::Material::default();
+        let data = self
+            .chunks
+            .iter()
+            .find(|chunk| chunk.has_tag(b"MATD"))
+            .ok_or(Error::Invalid("MATD chunk"))?
+            .data;
+        let _ = material.read_material(self, data)?;
+        Ok(material.textures)
+    }
+
     /// Resolves a one-based public, private or external reference.
     pub fn resolve(&self, reference: u32) -> Option<Target> {
         let slot = ((reference & 0x0fff_ffff) as usize).checked_sub(1)?;

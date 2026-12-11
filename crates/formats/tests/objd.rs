@@ -64,6 +64,35 @@ fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
 }
 
 #[test]
+fn reads_the_wall_placement_word_in_both_block_sizes() {
+    for version in [0x19, 0x21] {
+        for (wall, cutouts, on_wall) in [
+            (0, 0, false),
+            (0x0002, 0, false),
+            (0xCC02, 0, true),
+            (0x4002, 0, true),
+            (0x2C002, 0, true),
+            (0x4000, 0, false),
+            (0x24000, 0, false),
+            (0x0002, 2, true),
+            (0x1002, 2, false),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            placed_catalog_fields(&mut body, version, wall, cutouts);
+            let object = objd::parse(&keyed_resource(version, body, &[OBJK])).unwrap();
+            assert_eq!(object.wall_placement, wall);
+            assert_eq!(object.wall_cutouts.len(), usize::from(cutouts));
+            assert_eq!(object.function_categories, 0x800);
+            assert_eq!(
+                object.on_wall(),
+                on_wall,
+                "{version:#x} {wall:#x} {cutouts}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bit_17_of_the_secondary_flags_marks_a_greenhouse() {
     for (version, flags, expected) in [
         (0x21, 1_u32 << 17, true),
@@ -223,6 +252,60 @@ fn distinguishes_complate_texture_inputs() {
     let object = objd::parse(&bytes).unwrap();
     assert_eq!(object.materials[0].textures, vec![diffuse, specular]);
     assert_eq!(object.materials[0].diffuse, vec![diffuse]);
+}
+
+#[test]
+fn reads_inline_complate_with_external_keys_and_exact_bounds() {
+    let template = Tgi {
+        type_id: types::XML,
+        group: 0,
+        instance: 1,
+    };
+    let texture = Tgi {
+        type_id: types::DDS,
+        instance: 2,
+        ..template
+    };
+    let mut nodes = vec![0, 0, 0]; // Root template, name and pattern.
+    nodes.extend(0u32.to_le_bytes()); // No root properties.
+    nodes.extend(1u32.to_le_bytes()); // One child.
+    nodes.extend([0, 0, 0]); // Same template, name and pattern.
+    nodes.extend(1u32.to_le_bytes());
+    nodes.extend([0x14, 3, 1]); // Multiplier, external key index 1.
+    nodes.extend(0u32.to_le_bytes()); // No grandchildren.
+
+    let keys = [template, texture];
+    let mut body = 0x42u16.to_le_bytes().to_vec();
+    body.extend(u32::try_from(nodes.len() + 4).unwrap().to_le_bytes());
+    body.extend(4u32.to_le_bytes());
+    body.extend(nodes);
+    body.extend(0u32.to_le_bytes());
+    let material = objd::parse_inline_material(&body, &keys).unwrap();
+    assert_eq!(material.templates, [template]);
+    assert_eq!(material.textures, [texture]);
+    assert_eq!(material.diffuse, [texture]);
+
+    for (keys, kind) in [(&keys[..0], "template"), (&keys[..1], "texture property")] {
+        assert_eq!(
+            objd::parse_inline_material(&body, keys).unwrap_err(),
+            objd::Error::Invalid("inline Complate key index"),
+            "{kind}"
+        );
+    }
+
+    for len in 0..body.len() {
+        assert!(objd::parse_inline_material(&body[..len], &keys).is_err());
+    }
+    for offset in [0, 2, 6, body.len() - 1] {
+        let mut invalid = body.clone();
+        invalid[offset] ^= 1;
+        assert!(objd::parse_inline_material(&invalid, &keys).is_err());
+    }
+    // A correct wrapper length still requires the node stream to end exactly.
+    body.push(0);
+    let size = u32::try_from(body.len() - 10).unwrap();
+    body[2..6].copy_from_slice(&size.to_le_bytes());
+    assert!(objd::parse_inline_material(&body, &keys).is_err());
 }
 
 #[test]
@@ -394,12 +477,23 @@ proptest! {
     #[test]
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
+        let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
     }
 }
 
 fn catalog_fields(body: &mut Vec<u8>, version: u32) -> usize {
+    placed_catalog_fields(body, version, 0, 0)
+}
+
+/// Returns the offset of the placement block, which starts with the object flags.
+fn placed_catalog_fields(
+    body: &mut Vec<u8>,
+    version: u32,
+    wall_placement: u32,
+    cutouts: u8,
+) -> usize {
     body.push(0); // InstanceName (empty).
     body.extend(0x0Fu32.to_le_bytes());
     body.extend(0x1234u64.to_le_bytes());
@@ -413,11 +507,18 @@ fn catalog_fields(body: &mut Vec<u8>, version: u32) -> usize {
     body.extend([0; 29]);
     body.extend(0u32.to_le_bytes()); // OBJK index.
     let flags_offset = body.len();
-    body.extend([0; 20]);
     if version >= 0x1A {
         body.extend([0; 4]);
     }
-    body.extend([0; 14]);
+    body.extend([0; 4]);
+    body.extend(wall_placement.to_le_bytes());
+    body.extend([0; 12]);
+    body.push(cutouts);
+    for _ in 0..cutouts {
+        body.extend([0; 20]);
+        body.extend(u32::MAX.to_le_bytes()); // No mask.
+    }
+    body.extend([0; 13]);
     body.extend(0x800u32.to_le_bytes());
     body.extend([0; 28]); // Subcategories and build category.
     flags_offset
