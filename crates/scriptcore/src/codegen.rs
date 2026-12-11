@@ -1043,6 +1043,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
             ),
+            ("ScriptCore.World", "World_RemoveObjectFromObjectManagerImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::remove_object_from_manager(_arg0);",
+            ),
             ("ScriptCore.World", "World_GetManagerIdForObject") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::object_manager_id(_arg0)",
@@ -1878,6 +1882,23 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg0.0)"));
+    }
+
+    #[test]
+    fn binds_manager_removal_to_the_saved_world() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_RemoveObjectFromObjectManagerImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([{"name": "objectId", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::remove_object_from_manager(_arg0);"));
     }
 
     #[test]

@@ -521,6 +521,16 @@ public static class BootTraceTests
         boot.GetMethod("PublishSavedPendingAdds", statics).Invoke(null,
             new object[] { scope, new ulong[] { 1UL, 2UL }, register });
         Require(promoted.Count == 1 && promoted[0] == 2, "PendingAdds skips the deleted saved proxy");
+        var published = boot.GetMethod("FindPublishedSavedProxy", statics);
+        object[] second = { scope, 2UL };
+        var before = scopeType.GetField("Promoted", instance).GetValue(scope);
+        Require(published.Invoke(null, second) != null, "PendingAdds publishes the remaining saved proxy");
+        Require((int)remove.Invoke(null, second) == 1 && (int)remove.Invoke(null, second) == 0,
+            "a published saved object is destroyed once");
+        Require(published.Invoke(null, second) == null && lookup.Invoke(null, second) == null,
+            "a destroyed published proxy leaves the registry");
+        Require(((Dictionary<ulong, object>)before).ContainsKey(2UL),
+            "removal replaces the published snapshot instead of changing it in place");
     }
 
     private static void VerifySavedWorldLifetime()

@@ -36,6 +36,8 @@ pub(crate) struct SavedWorldRouting {
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: HashSet<u64>,
+    /// Owners whose shapes left the navigation spaces with their object manager.
+    removed_owners: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: HashMap<(u64, u32), Outline>,
 }
@@ -134,6 +136,50 @@ impl SavedWorldRouting {
         self.shape_spaces
             .get(&lot)
             .is_some_and(|space| space.contradicts_placement_level(owner, level))
+    }
+
+    /// The owner still has routing shapes, portals or a stair on some lot.
+    pub(super) fn has_owner(&self, owner: u64) -> bool {
+        (!self.removed_owners.contains(&owner)
+            && self.shape_spaces.values().any(|spaces| {
+                spaces
+                    .geometry
+                    .object_shapes()
+                    .any(|shape| shape.owner == owner)
+            }))
+            || self
+                .portals
+                .values()
+                .flatten()
+                .any(|portal| portal.owner == owner)
+            || self.stairs.keys().any(|&(_, stair)| stair == owner)
+    }
+
+    /// Footprint event `0x0A` (`0x946F70` -> `0x82D280` -> `0x82B450`):
+    /// a lot manager drops the owner's shapes from every navigation space.
+    ///
+    /// Owners with portals or a stair are refused: their teardown is not
+    /// reconstructed yet.
+    pub(super) fn remove_owner_shapes(&mut self, owner: u64) -> bool {
+        if owner == 0
+            || self
+                .portals
+                .values()
+                .flatten()
+                .any(|portal| portal.owner == owner)
+            || self.stairs.keys().any(|&(_, stair)| stair == owner)
+        {
+            return false;
+        }
+        self.mark_shapes_stale(owner);
+        self.stale_shapes.remove(&owner);
+        self.removed_owners.insert(owner);
+        true
+    }
+
+    /// The owner's shapes left the navigation spaces.
+    pub(super) fn owner_removed(&self, owner: u64) -> bool {
+        self.removed_owners.contains(&owner)
     }
 
     pub(super) fn modular_stair(
@@ -292,6 +338,7 @@ impl SavedWorldRouting {
             portals,
             shape_spaces,
             stale_shapes: HashSet::new(),
+            removed_owners: HashSet::new(),
             outlines: HashMap::new(),
         })
     }

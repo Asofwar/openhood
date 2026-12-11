@@ -1402,8 +1402,15 @@ namespace OpenHood.Compat
                         return 0;
                     lock (scope.Proxies)
                     {
-                        if (scope.Promoted != null || !scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                        if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
                             return 0;
+                        // A published object leaves the registry when it is destroyed (0x938CA0).
+                        if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
+                        {
+                            var snapshot = new Dictionary<ulong, object>(scope.Promoted);
+                            snapshot.Remove(guid);
+                            scope.Promoted = snapshot;
+                        }
                     }
                     if (worker != null)
                     {

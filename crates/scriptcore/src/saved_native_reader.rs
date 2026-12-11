@@ -174,6 +174,10 @@ struct Reader {
     /// Objects whose scripts asked the simulator for a reset.
     #[cfg(native_stubs)]
     reset_requests: BTreeSet<u64>,
+    /// Objects removed from their object manager and not yet destroyed,
+    /// with whether a frame has already reported that state.
+    #[cfg(native_stubs)]
+    unmanaged: BTreeMap<u64, bool>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -414,6 +418,8 @@ impl SavedNativeReader {
             inventory_managers: HashMap::new(),
             #[cfg(native_stubs)]
             reset_requests: BTreeSet::new(),
+            #[cfg(native_stubs)]
+            unmanaged: BTreeMap::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
@@ -1687,6 +1693,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.dynamic.remove(&guid);
+    reader.unmanaged.remove(&guid);
     Some(remove_proxy)
 }
 
@@ -1727,11 +1734,17 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         return Ok(None);
     };
     ensure!(
-        !reader.pending_adds_started
-            && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
-        "saved object destruction requires an initializing world before PendingAdds"
+        reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
+        "saved object destruction requires an initializing or published world"
     );
     ensure!(!object.sacs, "saved SACS owner needs its native teardown");
+    ensure!(
+        !reader
+            .routing
+            .as_ref()
+            .is_some_and(|routing| routing.has_owner(guid)),
+        "saved routing shapes need their native teardown"
+    );
     ensure!(
         !reader.room_markers.needs_teardown(guid),
         "saved room marker needs its native teardown"
@@ -1748,6 +1761,12 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.visual_bindings.remove(&guid);
     reader.spatial_shapes.remove(&guid);
     reader.spatial_guids.retain(|candidate| *candidate != guid);
+    reader.particle_scene.remove(guid, &mut reader.sounds);
+    reader.footprints.remove(&guid);
+    reader.components.remove(&guid);
+    reader.animation_rigs.remove(&guid);
+    reader.reset_requests.remove(&guid);
+    reader.unmanaged.remove(&guid);
     Ok(Some(remove_proxy))
 }
 
@@ -2158,6 +2177,9 @@ pub(crate) fn object_manager_id(guid: u64) -> u64 {
 
 #[cfg(native_stubs)]
 fn manager_of_object(reader: &Reader, guid: u64) -> Option<u64> {
+    if reader.unmanaged.contains_key(&guid) {
+        return Some(0);
+    }
     if let Some(dynamic) = reader.dynamic.get(&guid) {
         return Some(dynamic.manager.unwrap_or(0));
     }
@@ -2319,8 +2341,67 @@ pub(crate) fn process_sound_completions() {
                 .advance(seconds, &reader.world, &mut reader.sounds, &on_lot);
             ambience::update(reader, seconds);
             reader.scene_clock = now;
+            report_unmanaged(reader);
         }
     }
+}
+
+/// `World_RemoveObjectFromObjectManagerImpl` (`0x784E30` -> `0x798D40`):
+/// the object leaves its manager and stays alive until it is destroyed.
+#[cfg(native_stubs)]
+pub(crate) fn remove_object_from_manager(guid: u64) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.world.handle_for_guid(guid).is_none() || reader.unmanaged.contains_key(&guid) {
+        return;
+    }
+    // A lot manager's removal (vtable `0x10641B0`, slot `+0x3C`) posts event
+    // `0x0A` before event `0x0C`; Footprint answers it with the shape removal.
+    let manager = manager_of_object(reader, guid);
+    if let Some(routing) = reader
+        .routing
+        .as_mut()
+        .filter(|routing| routing.has_owner(guid))
+    {
+        let on_lot = manager.is_some_and(|manager| reader.lot_ids.contains(&manager));
+        if !on_lot || !routing.remove_owner_shapes(guid) {
+            let count = reader
+                .unimplemented
+                .entry("World_RemoveObjectFromObjectManagerImpl")
+                .or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+    reader.unmanaged.insert(guid, false);
+}
+
+/// An object outside its manager at a frame boundary still lacks the
+/// manager-removal events: audio stop, scene detach and query exclusion.
+#[cfg(native_stubs)]
+fn report_unmanaged(reader: &mut Reader) {
+    let fresh = take_unreported(&mut reader.unmanaged);
+    if fresh != 0 {
+        let count = reader
+            .unimplemented
+            .entry("World_RemoveObjectFromObjectManagerImpl")
+            .or_default();
+        *count = count.saturating_add(fresh);
+    }
+}
+
+/// Marks every unreported object as reported and counts them.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+fn take_unreported(objects: &mut BTreeMap<u64, bool>) -> usize {
+    let mut fresh = 0;
+    for reported in objects.values_mut().filter(|reported| !**reported) {
+        *reported = true;
+        fresh += 1;
+    }
+    fresh
 }
 
 #[cfg(native_stubs)]
@@ -3997,6 +4078,15 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn a_frame_reports_each_unmanaged_object_once() {
+        let mut objects = BTreeMap::from([(1, false), (2, true), (3, false)]);
+        assert_eq!(take_unreported(&mut objects), 2);
+        assert_eq!(take_unreported(&mut objects), 0);
+        objects.insert(4, false);
+        assert_eq!(take_unreported(&mut objects), 1);
+    }
 
     #[cfg(native_stubs)]
     #[test]

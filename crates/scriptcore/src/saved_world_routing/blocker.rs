@@ -41,10 +41,9 @@ impl SavedWorldRouting {
             .iter()
             .copied()
             .filter(|&index| {
-                !spaces
-                    .geometry
-                    .owner(index)
-                    .is_some_and(|owner| owner != 0 && ignored.contains(&owner))
+                !spaces.geometry.owner(index).is_some_and(|owner| {
+                    owner != 0 && (ignored.contains(&owner) || self.owner_removed(owner))
+                })
             })
             .collect();
         // A changed footprint invalidates the saved contours of its owner.

@@ -343,6 +343,7 @@ mod tests {
             stairs: Default::default(),
             shape_spaces: Default::default(),
             stale_shapes: Default::default(),
+            removed_owners: Default::default(),
             outlines: Default::default(),
         }
     }
@@ -444,6 +445,28 @@ mod tests {
         assert!(!world.set_portal_cost(10, owner, 5.0));
         assert_eq!(world.portals[&10], [portal(near_match), portal(8)]);
         assert_eq!(world.portals[&11], rows);
+    }
+
+    #[test]
+    fn manager_removal_drops_shapes_only_for_owners_without_portals() {
+        use oh_formats::lot_routing::PortalCost;
+
+        let mut world = fixture(0, false);
+        let owner = 0x880F_00E0_9466_E200;
+        assert!(!world.remove_owner_shapes(0));
+        assert!(world.remove_owner_shapes(owner));
+        assert!(world.owner_removed(owner) && !world.has_owner(owner));
+
+        let gate = 0x880F_00E0_85F2_AC20;
+        world.portals.insert(
+            10,
+            vec![PortalCost {
+                owner: gate,
+                ..Default::default()
+            }],
+        );
+        assert!(!world.remove_owner_shapes(gate));
+        assert!(!world.owner_removed(gate) && world.has_owner(gate));
     }
 
     fn radial_goal() -> RouteGoal {
