@@ -1479,6 +1479,71 @@ pub fn room_takes_light(
         && (owner_flags & 4 == 0 || kind == 11)
 }
 
+/// A room's occluders as its tracer (`+0x30`) holds them.
+#[derive(Clone, Copy, Debug)]
+pub struct RoomOccluders<'a> {
+    /// Wall occluders (`+0`).
+    pub walls: &'a [WallOccluder],
+    /// Soft walls (`+0x639`).
+    pub soft: bool,
+    /// Object clusters (`+0x10`).
+    pub clusters: &'a [OccluderCluster],
+    /// The shapes cluster members index.
+    pub objects: &'a [ObjectOccluder],
+}
+
+/// `0x6A31D0` up to the light sum: for every sample of a chunk, the sum of
+/// `0x69FD60` over the room's lights (`+0xC8`) at points `lights`, with
+/// `color(light, sample)` as virtual `+0x4C`. `passes` are the two pass
+/// flags: walls, then objects. With a pass flag and at least 4 samples the
+/// occluder lists are picked per light from the chunk centre; otherwise
+/// every wall and cluster is tested.
+pub fn light_chunk(
+    samples: &[Sample],
+    lights: &[V3],
+    passes: [bool; 2],
+    room: RoomOccluders,
+    threshold: f32,
+    mut color: impl FnMut(usize, &Sample) -> V3,
+) -> Vec<V3> {
+    let all_walls: Vec<usize> = (0..room.walls.len()).collect();
+    let all_clusters: Vec<usize> = (0..room.clusters.len()).collect();
+    let mut wall_lists = vec![all_walls; lights.len()];
+    let mut cluster_lists = vec![all_clusters; lights.len()];
+    if (passes[0] || passes[1]) && samples.len() >= 4 {
+        let center = sample_centroid(samples);
+        for (i, &light) in lights.iter().enumerate() {
+            if passes[0] {
+                wall_lists[i] = chunk_walls(room.walls, center, light);
+            }
+            if passes[1] {
+                cluster_lists[i] = chunk_clusters(room.clusters, center, light);
+            }
+        }
+    }
+    samples
+        .iter()
+        .map(|sample| {
+            let p1 = sample.position;
+            let colors: Vec<V3> = (0..lights.len()).map(|i| color(i, sample)).collect();
+            sum_lights(colors, threshold, |i| {
+                let p0 = lights[i];
+                let walls = if passes[0] {
+                    trace_walls(room.walls, &wall_lists[i], p0, p1, room.soft, true)
+                } else {
+                    None
+                };
+                let objects = passes[1].then(|| {
+                    trace_objects(room.clusters, &cluster_lists[i], p0, p1, |m| {
+                        room.objects[m].transmission(p0, p1)
+                    })
+                });
+                light_visibility(walls, objects)
+            })
+        })
+        .collect()
+}
+
 /// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
 /// object passes, `None` when the light is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
@@ -2139,5 +2204,34 @@ mod tests {
         assert!(!room_takes_light(3, 3, 2, 0x20, c, 2));
         assert!(!room_takes_light(3, 3, 6, 0x20, c, 4));
         assert!(room_takes_light(3, 3, 6, 0x20, c, 11));
+    }
+    #[test]
+    fn chunks_sum_the_lights_their_walls_let_through() {
+        let walls = [wall(0, [2, 3], 4)];
+        let room = RoomOccluders {
+            walls: &walls,
+            soft: false,
+            clusters: &[],
+            objects: &[],
+        };
+        let at = |x: f32, z: f32| Sample {
+            position: [x, 0.0, z],
+            normal: [0.0, 1.0, 0.0, 0.0],
+            texel: [0, 0],
+        };
+        let near: Vec<Sample> = [3.0, 4.0, 5.0, 5.5].map(|x| at(x, 1.0)).to_vec();
+        let far: Vec<Sample> = [3.0, 4.0, 5.0, 5.5].map(|x| at(x, 5.0)).to_vec();
+        let lights = [[4.0, 1.0, 0.0]];
+        let white = |_: usize, _: &Sample| [0.5, 0.5, 0.5];
+        for passes in [[true, false], [true, true]] {
+            let lit = light_chunk(&near, &lights, passes, room, 0.0, white);
+            assert!(lit.iter().all(|&c| c == [0.5; 3]));
+            let dark = light_chunk(&far, &lights, passes, room, 0.0, white);
+            assert!(dark.iter().all(|&c| c == [0.0; 3]));
+        }
+        let open = light_chunk(&far, &lights, [false, false], room, 0.0, white);
+        assert!(open.iter().all(|&c| c == [0.5; 3]));
+        let dim = light_chunk(&near, &lights, [false, false], room, 2.0, white);
+        assert!(dim.iter().all(|&c| c == [0.0; 3]));
     }
 }
