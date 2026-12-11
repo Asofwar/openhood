@@ -539,14 +539,15 @@ pub(super) fn lot_pond_info(
     let Some(pond) = ponds.iter().find(|pond| pond.id as i16 == id as i16) else {
         return Ok(None);
     };
-    let desc = lot::parse_description(&read_lot_resource(
+    let ldes = read_lot_resource(
         package,
         Tgi {
             type_id: types::LDES,
             group: 0,
             instance: lot_id,
         },
-    )?)?;
+    )?;
+    let desc = lot::parse_description(&ldes)?;
     let (sin, cos) = desc.heading.sin_cos();
     let origin = desc.origin;
     // Corners from the far one round, the far edges pulled 0.9 m in and the
@@ -585,14 +586,15 @@ pub(super) fn lot_pond_at(
     lot_id: u64,
     [x, z]: [f32; 2],
 ) -> Result<u32> {
-    let desc = lot::parse_description(&read_lot_resource(
+    let ldes = read_lot_resource(
         package,
         Tgi {
             type_id: types::LDES,
             group: 0,
             instance: lot_id,
         },
-    )?)?;
+    )?;
+    let desc = lot::parse_description(&ldes)?;
     let footprint = SavedLotFootprint {
         frame: NativeGroupFrame {
             origin: desc.origin,
@@ -637,11 +639,12 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
     use lot::floors;
 
     let read = |key| read_lot_resource(package, key);
-    let desc = lot::parse_description(&read(Tgi {
+    let ldes = read(Tgi {
         type_id: types::LDES,
         group: 0,
         instance: lot_id,
-    })?)?;
+    })?;
+    let desc = lot::parse_description(&ldes)?;
     let [lowest, highest] = desc.level_range;
     ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
     let footprint = SavedLotFootprint {

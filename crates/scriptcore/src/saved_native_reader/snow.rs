@@ -43,7 +43,7 @@ fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
                 oh_formats::objd::catalog_marks_greenhouse(&bytes).unwrap_or(false)
             });
         let order = dynamic.map_or((0, index as u64), |dynamic| (1, dynamic.manager_order));
-        if marked && last.is_none_or(|(best, _)| order > best) {
+        if marked && !last.is_some_and(|(best, _)| order <= best) {
             last = Some((order, object.guid));
         }
     }

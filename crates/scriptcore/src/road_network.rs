@@ -175,12 +175,9 @@ fn in_piece(
     (d[0] * direction[1] - d[1] * direction[0]).abs() <= across && dot(d, direction).abs() <= along
 }
 
-/// Whether a point lies on a road intersection without the special flag:
-/// its centre square or the arm pieces of its linked arms.
-fn on_intersection(intersection: &Intersection, point: [f32; 2]) -> bool {
-    if intersection.flag {
-        return false;
-    }
+/// Whether a point lies on a road intersection: its centre square or the
+/// arm pieces of the arms linked to an existing object.
+fn on_intersection(intersection: &Intersection, objects: usize, point: [f32; 2]) -> bool {
     let (sin, cos) = intersection.angle.sin_cos();
     let reach = ROAD_INTERSECTION_RADIUS * (cos.abs() + sin.abs());
     let centre = intersection.position;
@@ -196,10 +193,12 @@ fn on_intersection(intersection: &Intersection, point: [f32; 2]) -> bool {
     }
     let arms = [u, v, [-u[0], -u[1]], [-v[0], -v[1]]];
     intersection.links.iter().any(|link| {
-        arms.get(usize::from(link.slot)).is_some_and(|&arm| {
-            let piece = [0, 1].map(|axis| centre[axis] + ARM_OFFSET * arm[axis]);
-            in_piece(point, piece, arm, 4., 1.)
-        })
+        let linked = (1..=objects).contains(&usize::from(link.object));
+        linked
+            && arms.get(usize::from(link.slot)).is_some_and(|&arm| {
+                let piece = [0, 1].map(|axis| centre[axis] + ARM_OFFSET * arm[axis]);
+                in_piece(point, piece, arm, 4., 1.)
+            })
     })
 }
 
@@ -224,16 +223,14 @@ impl Roads {
     }
 
     /// Whether the point lies on a road or a road intersection, as the snow
-    /// query asks: sidewalks do not count.
+    /// query asks: sidewalks and sidewalk intersections do not count.
     pub(crate) fn on_road(&self, point: [f32; 2]) -> bool {
         self.roads
             .iter()
             .any(|curve| curve.holds(point, ROAD_HALF_WIDTH))
-            || self
-                .network
-                .road_intersections
-                .iter()
-                .any(|intersection| on_intersection(intersection, point))
+            || self.network.road_intersections.iter().any(|intersection| {
+                on_intersection(intersection, self.network.object_count(), point)
+            })
     }
 
     /// Whether a bridge spans the point. A curve that passes near the point
@@ -347,8 +344,20 @@ mod tests {
         assert!(!roads.on_road([94.5, 100.]));
         // Beyond the intersection box nothing counts.
         assert!(!roads.on_road([106.5, 100.]));
-        let flagged = Roads::new(network(Vec::new(), vec![crossing(Vec::new(), true)]));
-        assert!(!flagged.on_road([100., 100.]));
+        // Arms count only when linked to an existing object.
+        let dangling = Roads::new(network(
+            Vec::new(),
+            vec![crossing(
+                vec![Link {
+                    slot: 0,
+                    object: 9,
+                    other_slot: 0,
+                }],
+                false,
+            )],
+        ));
+        assert!(dangling.on_road([100., 100.]));
+        assert!(!dangling.on_road([105.5, 103.]));
     }
 
     #[test]
