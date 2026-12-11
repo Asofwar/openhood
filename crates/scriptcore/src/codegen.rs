@@ -849,6 +849,27 @@ fn native_forwarder(
             ("ScriptCore.World", "World_SetAdvancedTime") => (
                 Void, &[Scalar("i64")], "crate::ambient_world::set_advanced_time(_arg0)",
             ),
+            ("ScriptCore.World", "World_ForceMoonCycleImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::force_cycle(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetMoonCycleImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::set_cycle(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetMoonCycleImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::cycle()",
+            ),
+            ("ScriptCore.World", "World_ForceMoonPhaseImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::force_phase(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetMoonPhaseImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::set_phase(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetMoonPhaseImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::phase()",
+            ),
+            ("ScriptCore.World", "World_GetNumDaysUntilFullMoonImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::days_until_full()",
+            ),
             ("ScriptCore.World", "World_GetSunriseTime") => (
                 Scalar("f32"), &[], "crate::sky_time::sunrise()",
             ),

@@ -107,6 +107,62 @@ fn preserves_directed_wall_cutout_rows_in_catalog_order() {
 }
 
 #[test]
+fn reads_the_ambient_emitter_type_after_the_wall_cutout_rows() {
+    for (version, walls) in [(0x19, 0_u8), (0x21, 1)] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags_offset = catalog_fields(&mut body, version);
+        let count = flags_offset + if version >= 0x1a { 24 } else { 20 };
+        body[count] = walls;
+        body.splice(count + 1..count + 1, vec![0; 24 * usize::from(walls)]);
+        let ambience = count + 1 + 24 * usize::from(walls) + 5;
+        body[ambience..ambience + 4].copy_from_slice(&0xC602_CD31_u32.to_le_bytes());
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::ambience(&bytes), Ok(0xC602_CD31));
+        assert_eq!(objd::parse(&bytes).unwrap().ambience, 0xC602_CD31);
+    }
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
+fn installed_trees_register_as_tree_emitters() -> Result<(), Box<dyn std::error::Error>> {
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").ok_or("missing installation")?,
+    );
+    let tree = oh_formats::audio_layers::name_hash("tree");
+    for (package, instances) in [
+        (
+            "FullBuild0",
+            &[0x46A_u64, 0x46B, 0x46C, 0x46D, 0x46E, 0x92F][..],
+        ),
+        (
+            "DeltaBuild0",
+            &[0x46A, 0x46B, 0x46C, 0x46F, 0x76A, 0x93B][..],
+        ),
+    ] {
+        let package = oh_dbpf::Package::open(
+            game.join(format!("GameData/Shared/Packages/{package}.package")),
+        )?;
+        let mut trees = 0;
+        let mut checked = 0;
+        for entry in package.entries() {
+            if entry.tgi.type_id != types::OBJD || entry.tgi.group != 0 {
+                continue;
+            }
+            let Ok(kind) = objd::ambience(&package.read(entry)?) else {
+                continue;
+            };
+            checked += 1;
+            trees += usize::from(kind == tree);
+            if instances.contains(&entry.tgi.instance) {
+                assert_eq!(kind, tree, "{:X}", entry.tgi.instance);
+            }
+        }
+        println!("{checked} OBJD read, {trees} tree emitters");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
 fn installed_library_books_have_no_architectural_cutouts() -> Result<(), Box<dyn std::error::Error>>
 {

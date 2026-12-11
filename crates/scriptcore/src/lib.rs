@@ -45,6 +45,8 @@ pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(any(native_stubs, test))]
+mod ambient_probes;
+#[cfg(any(native_stubs, test))]
 mod ambient_world;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -60,6 +62,8 @@ mod device_config;
 mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
+#[cfg(any(native_stubs, test))]
+mod lunar_cycle;
 #[cfg(any(native_stubs, test))]
 mod name_guid_lookup;
 #[cfg(native_stubs)]

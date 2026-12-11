@@ -37,6 +37,10 @@ pub struct Object {
     pub model_link: Option<Tgi>,
     /// Building surface affected when the object leaves or reaches a spatial configuration.
     pub cutout: Option<Cutout>,
+    /// Name hash of the ambient emitter type the object registers with the
+    /// world sound ambience (such as `tree`); zero for none. The word follows
+    /// the wall cutout rows, the script flag and the diagonal model index.
+    pub ambience: u32,
     pub materials: Vec<Material>,
 }
 
@@ -101,6 +105,11 @@ pub fn wall_cutouts(data: &[u8]) -> Result<Vec<WallCutout>, Error> {
         .collect()
 }
 
+/// Reads the ambient emitter type without decoding material presets.
+pub fn ambience(data: &[u8]) -> Result<u32, Error> {
+    Ok(parse_catalog(data, false)?.0.ambience)
+}
+
 /// VisualState uses bit thirteen of the secondary catalog flags when restoring snow.
 pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.0.secondary_flags & (1 << 13) != 0)
@@ -153,7 +162,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
     body.skip(16)?;
     let cutouts = usize::from(body.byte()?);
     let wall_cutouts = body.take(cutouts * 24)?;
-    body.skip(9)?; // Script flag, diagonal key and ambience.
+    body.skip(5)?; // Script flag and diagonal model index.
+    let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     body.skip(if version >= 0x1c { 24 } else { 16 })?;
@@ -177,6 +187,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<(Object, &[u8]), E
             } else {
                 None
             },
+            ambience,
             materials,
         },
         wall_cutouts,
