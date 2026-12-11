@@ -2646,6 +2646,7 @@ pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3], cost: f32) 
         Some(true) => {
             reader.portal_handles.push(CreatedPortal {
                 lot,
+                handle_live: true,
                 variations: Vec::new(),
             });
             u32::try_from(reader.portal_handles.len())
@@ -2674,8 +2675,34 @@ const PORTAL_HANDLE_INDEX: u32 = 0x00ff_ffff;
 #[cfg(native_stubs)]
 struct CreatedPortal {
     lot: u64,
+    /// The handle still resolves; destroying it leaves the portal on the lot.
+    handle_live: bool,
     /// Alternative start and end pairs with their CAS availability flags.
     variations: Vec<([oh_formats::lot_routing::PortalEndpoint; 4], u64)>,
+}
+
+#[cfg(native_stubs)]
+fn live_portal_handle(portals: &[CreatedPortal], handle: u32) -> Option<usize> {
+    if handle & !PORTAL_HANDLE_INDEX != PORTAL_HANDLE_TYPE {
+        return None;
+    }
+    (handle & PORTAL_HANDLE_INDEX)
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| portals.get(index).is_some_and(|portal| portal.handle_live))
+}
+
+/// `RouteManager_DestroyPortalHandle` (`0x74B380`): removes the handle from the
+/// handle table and releases its reference; the lot keeps the portal.
+#[cfg(native_stubs)]
+pub(crate) fn destroy_portal_handle(handle: u32) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            if let Some(index) = live_portal_handle(&reader.portal_handles, handle) {
+                reader.portal_handles[index].handle_live = false;
+            }
+        }
+    }
 }
 
 /// `RouteManager_AddPortalLocationVariation` (`0x74D3F0`): resolves a portal
@@ -2694,14 +2721,7 @@ pub(crate) fn add_portal_location_variation(
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if handle & !PORTAL_HANDLE_INDEX != PORTAL_HANDLE_TYPE {
-        return 0;
-    }
-    let Some(index) = (handle & PORTAL_HANDLE_INDEX)
-        .checked_sub(1)
-        .and_then(|index| usize::try_from(index).ok())
-        .filter(|index| *index < reader.portal_handles.len())
-    else {
+    let Some(index) = live_portal_handle(&reader.portal_handles, handle) else {
         return 0;
     };
     let Some(lot) = manager_for_position(

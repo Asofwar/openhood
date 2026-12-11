@@ -27,6 +27,22 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
     }
 }
 
+/// `World_IsObjectOnScreenImpl` (`0x78AAB0`) tests the object's bounding sphere
+/// against the active view frustum (`0x68D130`). Before
+/// `Camera.RestorePersistedState` places the camera, no view looks at the saved
+/// world, so the answer is false; afterwards the frustum is not modelled.
+pub(crate) fn object_on_screen(guid: u64) -> i8 {
+    let placed = READERS.lock().ok().and_then(|readers| {
+        let reader = readers.active.as_ref()?;
+        reader.world.handle_for_guid(guid)?;
+        Some(reader.applied_camera.is_some())
+    });
+    if placed == Some(true) {
+        super::record_unimplemented("World_IsObjectOnScreenImpl");
+    }
+    0
+}
+
 /// # Safety
 ///
 /// A non-null `out` must be writable for one `SavedCameraView`.

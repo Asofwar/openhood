@@ -539,6 +539,10 @@ fn native_forwarder(
                 &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("i32"), Scalar("u64")],
                 "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_DestroyPortalHandle") => (
+                Void, &[Scalar("u32")],
+                "crate::saved_native_reader::destroy_portal_handle(_arg0);",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_AddPortalLocationVariation") => (
                 Scalar("i8"),
                 &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u64")],
@@ -808,6 +812,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ObjectPropagateFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_IsObjectOnScreenImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::camera::object_on_screen(_arg0)",
             ),
             ("ScriptCore.World", "World_WallExistsBetweenImpl") => (
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
@@ -1512,6 +1520,13 @@ mod tests {
             ),
             (
                 "ScriptCore.RouteManager",
+                "RouteManager_DestroyPortalHandle",
+                "void",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "destroy_portal_handle(_arg0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
                 "RouteManager_AddPortalLocationVariation",
                 "i8",
                 json!([
@@ -1524,6 +1539,13 @@ mod tests {
                     {"name": "flags", "kind": "u64"}
                 ]),
                 "add_portal_location_variation(_arg1,",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsObjectOnScreenImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "camera::object_on_screen(_arg0)",
             ),
             (
                 "ScriptCore.World",
