@@ -494,6 +494,80 @@ fn saved_lot_point(
     Ok(([x, z], [width, depth, levels], lowest, level))
 }
 
+/// The fifth of the six lot wall graphs (`0xB4A93E`: group `0x2E7B1E`), the one
+/// `World_WallExistsBetweenImpl` searches.
+const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
+
+/// `World_WallExistsBetweenImpl` (`0x785A60`): whether a wall of the saved lot
+/// separates the centres of two tiles. Only walls whose first vertex lies on the
+/// first tile's level count (`0xC41FD0`).
+pub(super) fn wall_between_tiles(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    from: ([i32; 2], i32),
+    to: ([i32; 2], i32),
+) -> Result<bool> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LOT_WALL,
+            group: WALL_QUERY_GRAPH_GROUP,
+            instance: lot_id,
+        },
+    )?;
+    let graph = lot::parse_walls(&bytes)?;
+    let centre = |([x, z], _): ([i32; 2], i32)| [x as f32 + 0.5, z as f32 + 0.5];
+    let (a, b) = (centre(from), centre(to));
+    Ok(graph.edges.iter().any(|edge| {
+        let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);
+        first.floor == from.1 && segment_crosses_wall([a, b], [first.position, second.position])
+    }))
+}
+
+/// The crossing test of `0xC41FD0`: overlapping boxes, wall ends on both sides of
+/// (or on) the query line, and query ends strictly on both sides of the wall.
+fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
+    let [p, q] = query;
+    let [a, b] = wall;
+    for axis in 0..2 {
+        let (low, high) = (p[axis].min(q[axis]), p[axis].max(q[axis]));
+        if a[axis].min(b[axis]) > high || low > a[axis].max(b[axis]) {
+            return false;
+        }
+    }
+    let side = |origin: [f32; 2], direction: [f32; 2], point: [f32; 2]| {
+        let cross = (point[1] - origin[1]) * direction[0] - (point[0] - origin[0]) * direction[1];
+        if cross > 0.0 {
+            1
+        } else if cross < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
+    let line = [q[0] - p[0], q[1] - p[1]];
+    let (ends_a, ends_b) = (side(p, line, a), side(p, line, b));
+    if ends_a != 0 && ends_b != 0 && ends_a == ends_b {
+        return false;
+    }
+    let along = [b[0] - a[0], b[1] - a[1]];
+    let (from, to) = (side(a, along, p), side(a, along, q));
+    from != 0 && to != 0 && from != to
+}
+
+#[test]
+fn a_wall_separates_tile_centres_only_when_crossed() {
+    let wall = [[2.0, 0.0], [2.0, 3.0]];
+    assert!(segment_crosses_wall([[1.5, 1.5], [2.5, 1.5]], wall));
+    assert!(segment_crosses_wall([[1.5, 1.5], [2.5, 3.5]], wall));
+    assert!(!segment_crosses_wall([[1.5, 3.5], [2.5, 3.5]], wall));
+    assert!(!segment_crosses_wall([[0.5, 1.5], [1.5, 1.5]], wall));
+    // A query that ends on the wall line does not cross it.
+    assert!(!segment_crosses_wall([[1.5, 1.5], [2.0, 1.5]], wall));
+    // Touching a wall end with the query line still counts.
+    assert!(segment_crosses_wall([[1.5, 2.0], [2.5, 4.0]], wall));
+}
+
 /// Lot-local X/Z and routing level of a world position on an ordinary saved
 /// lot, as `RouteManager_AddPortal` derives a portal endpoint (`0xADD800`).
 pub(super) fn portal_endpoint_on_lot(

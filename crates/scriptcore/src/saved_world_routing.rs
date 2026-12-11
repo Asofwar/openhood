@@ -156,17 +156,10 @@ impl SavedWorldRouting {
             .filter(move |portal| portal.owner == owner)
     }
 
-    /// Whether the lot already holds a portal of the owner between the two
-    /// lot-local endpoints, in this direction (`0x82A2B0`).
-    pub(super) fn has_portal(
-        &self,
-        lot: u64,
-        owner: u64,
-        start: lot_routing::PortalEndpoint,
-        end: lot_routing::PortalEndpoint,
-    ) -> bool {
-        self.portals_for_owner(lot, owner)
-            .any(|portal| stairs::close(start, portal.start) && stairs::close(end, portal.end))
+    /// `0x757E10`: adds the owner's portal to the lot unless the owner already
+    /// has one between the same lot-local endpoints, in this direction (`0x82A2B0`).
+    pub(super) fn add_portal(&mut self, lot: u64, portal: lot_routing::PortalCost) -> bool {
+        add_new_portal(self.portals.entry(lot).or_default(), portal)
     }
 
     pub(super) fn stair_portals_unchanged(&self, lot: u64, owner: u64) -> bool {
@@ -356,6 +349,21 @@ fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
                 .map(|index| unused.swap_remove(index))
                 .is_some()
         })
+}
+
+fn add_new_portal(
+    portals: &mut Vec<lot_routing::PortalCost>,
+    portal: lot_routing::PortalCost,
+) -> bool {
+    let exists = portals.iter().any(|saved| {
+        saved.owner == portal.owner
+            && stairs::close(portal.start, saved.start)
+            && stairs::close(portal.end, saved.end)
+    });
+    if !exists {
+        portals.push(portal);
+    }
+    !exists
 }
 
 #[cfg(test)]

@@ -537,7 +537,12 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_AddPortal") => (
                 Scalar("u32"),
                 &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("i32"), Scalar("u64")],
-                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0))",
+                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPortalLocationVariation") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u64")],
+                "crate::saved_native_reader::add_portal_location_variation(_arg1, [_arg2.0, _arg3.0, _arg4.0, _arg5.0].map(crate::native::read_vector3), _arg6)",
             ),
             ("ScriptCore.World", "World_HandToolGetObjectHeld") => (
                 // Only the build and buy hand tool (game mode 4) holds objects (`0xCFE470`).
@@ -803,6 +808,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ObjectPropagateFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_WallExistsBetweenImpl") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::wall_exists_between(_arg0, _arg1.0, _arg2.0)",
             ),
             ("ScriptCore.World", "World_ObjectSetNeverFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
@@ -1500,6 +1509,32 @@ mod tests {
                 "void",
                 json!([{"name": "id", "kind": "u64"}, {"name": "enable", "kind": "i8"}]),
                 "component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_AddPortalLocationVariation",
+                "i8",
+                json!([
+                    {"name": "id", "kind": "u64"},
+                    {"name": "handle", "kind": "u32"},
+                    {"name": "start", "kind": "aggregate:12"},
+                    {"name": "end", "kind": "aggregate:12"},
+                    {"name": "variation_start", "kind": "aggregate:12"},
+                    {"name": "variation_end", "kind": "aggregate:12"},
+                    {"name": "flags", "kind": "u64"}
+                ]),
+                "add_portal_location_variation(_arg1,",
+            ),
+            (
+                "ScriptCore.World",
+                "World_WallExistsBetweenImpl",
+                "i8",
+                json!([
+                    {"name": "lot", "kind": "u64"},
+                    {"name": "from", "kind": "aggregate:12"},
+                    {"name": "to", "kind": "aggregate:12"}
+                ]),
+                "wall_exists_between(_arg0, _arg1.0, _arg2.0)",
             ),
             (
                 "ScriptCore.World",

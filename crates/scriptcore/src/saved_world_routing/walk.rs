@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn an_added_portal_matches_a_saved_one_by_direction_and_level() {
+    fn adds_a_portal_unless_a_saved_one_matches_by_direction_and_level() {
         use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
 
         let point = |x, z, level| PortalEndpoint { x, z, level };
@@ -363,12 +363,26 @@ mod tests {
             }],
         );
         let (start, end) = (point(3.004, 3.996, 0), point(2.996, 6.004, 1));
-        assert!(routing.has_portal(7, 9, start, end));
-        assert!(!routing.has_portal(7, 9, end, start));
-        assert!(!routing.has_portal(7, 8, start, end));
-        assert!(!routing.has_portal(6, 9, start, end));
-        assert!(!routing.has_portal(7, 9, point(3.006, 4.0, 0), end));
-        assert!(!routing.has_portal(7, 9, start, point(3.0, 6.0, 2)));
+        let mut add = |lot, owner, start, end| {
+            routing.add_portal(
+                lot,
+                PortalCost {
+                    owner,
+                    cost: 2.0,
+                    start,
+                    end,
+                },
+            )
+        };
+        assert!(!add(7, 9, start, end));
+        assert!(add(7, 9, end, start));
+        assert!(add(7, 8, start, end));
+        assert!(add(6, 9, start, end));
+        assert!(add(7, 9, point(3.006, 4.0, 0), end));
+        assert!(add(7, 9, start, point(3.0, 6.0, 2)));
+        // The portal created by the first new call is found again.
+        assert!(!add(7, 9, end, start));
+        assert_eq!(routing.portals[&7].len(), 5);
     }
 
     #[test]

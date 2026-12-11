@@ -144,6 +144,9 @@ struct Reader {
     /// compares candidate owners with it.
     #[cfg(native_stubs)]
     ocean_portal_owner: Option<u64>,
+    /// Portals created since the load, by handle index.
+    #[cfg(native_stubs)]
+    portal_handles: Vec<CreatedPortal>,
     #[cfg(native_stubs)]
     footprints: HashMap<u64, footprints::ObjectFootprint>,
     world: NativeObjects,
@@ -341,6 +344,8 @@ impl SavedNativeReader {
             refreshed_lots: HashMap::new(),
             #[cfg(native_stubs)]
             ocean_portal_owner: None,
+            #[cfg(native_stubs)]
+            portal_handles: Vec::new(),
             #[cfg(native_stubs)]
             footprints: HashMap::new(),
             world,
@@ -586,6 +591,41 @@ pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     };
     // The flag only marks this model; the scene applies it to attached children.
     reader.world.propagate_fade(guid, enabled);
+}
+
+/// `World_WallExistsBetweenImpl` for two managed `LotLocation`s; a lot that is
+/// not loaded has no walls (`0xC62D40`).
+#[cfg(native_stubs)]
+pub(crate) fn wall_exists_between(lot: u64, from: [u8; 12], to: [u8; 12]) -> i8 {
+    let tile = |bytes: [u8; 12]| {
+        let word = |at: usize| {
+            i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        ([word(0), word(4)], i32::from(bytes[8] as i8))
+    };
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if !reader.lot_ids.contains(&lot) {
+        return 0;
+    }
+    match package
+        .as_deref()
+        .map(|package| crate::save_handles::wall_between_tiles(package, lot, tile(from), tile(to)))
+    {
+        Some(Ok(found)) => i8::from(found),
+        _ => {
+            *reader
+                .unimplemented
+                .entry("World_WallExistsBetweenImpl")
+                .or_default() += 1;
+            0
+        }
+    }
 }
 
 /// `World_ObjectSetNeverFade`: objects without VisualState ignore the call.
@@ -2568,10 +2608,10 @@ pub(crate) fn add_stair_portals(guid: u64) -> i8 {
 
 /// `RouteManager_AddPortal` (`0x757E10`) finds the lot under the start, turns
 /// both ends into lot-local endpoints and returns no handle when the lot
-/// already holds that portal of the owner, as saved lots do on load. Creating
-/// a new portal changes the navigation data and is not modelled yet.
+/// already holds that portal of the owner, as saved lots do on load. Otherwise
+/// it adds the portal to the lot (`0x6379E0`) and returns a new non-zero handle.
 #[cfg(native_stubs)]
-pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3]) -> u32 {
+pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3], cost: f32) -> u32 {
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let Ok(mut readers) = READERS.lock() else {
         return 0;
@@ -2591,22 +2631,109 @@ pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3]) -> u32 {
     if lot == reader.global_object_group {
         return 0;
     }
-    let existing =
-        package
-            .as_deref()
-            .zip(reader.routing.as_ref())
-            .and_then(|(package, routing)| {
-                let from = crate::save_handles::portal_endpoint_on_lot(package, lot, start).ok()?;
-                let to = crate::save_handles::portal_endpoint_on_lot(package, lot, end).ok()?;
-                Some(routing.has_portal(lot, owner, from, to))
+    let added = package.as_deref().and_then(|package| {
+        let from = crate::save_handles::portal_endpoint_on_lot(package, lot, start).ok()?;
+        let to = crate::save_handles::portal_endpoint_on_lot(package, lot, end).ok()?;
+        let portal = oh_formats::lot_routing::PortalCost {
+            owner,
+            cost,
+            start: from,
+            end: to,
+        };
+        Some(reader.routing.as_mut()?.add_portal(lot, portal))
+    });
+    match added {
+        Some(true) => {
+            reader.portal_handles.push(CreatedPortal {
+                lot,
+                variations: Vec::new(),
             });
-    if existing != Some(true) {
+            u32::try_from(reader.portal_handles.len())
+                .ok()
+                .filter(|index| *index <= PORTAL_HANDLE_INDEX)
+                .map_or(0, |index| PORTAL_HANDLE_TYPE | index)
+        }
+        Some(false) => 0,
+        None => {
+            *reader
+                .unimplemented
+                .entry("RouteManager_AddPortal")
+                .or_default() += 1;
+            0
+        }
+    }
+}
+
+/// Handle type byte of route portals: `0x74D43D` rejects any other.
+#[cfg(native_stubs)]
+const PORTAL_HANDLE_TYPE: u32 = 0x2800_0000;
+#[cfg(native_stubs)]
+const PORTAL_HANDLE_INDEX: u32 = 0x00ff_ffff;
+
+/// A portal created by `RouteManager_AddPortal` during this session.
+#[cfg(native_stubs)]
+struct CreatedPortal {
+    lot: u64,
+    /// Alternative start and end pairs with their CAS availability flags.
+    variations: Vec<([oh_formats::lot_routing::PortalEndpoint; 4], u64)>,
+}
+
+/// `RouteManager_AddPortalLocationVariation` (`0x74D3F0`): resolves a portal
+/// handle, converts the four points on the lot under the first one
+/// (`0xADD800`) and adds them to the portal (`0x637C30`).
+#[cfg(native_stubs)]
+pub(crate) fn add_portal_location_variation(
+    handle: u32,
+    points: [[f32; 3]; 4],
+    availability: u64,
+) -> i8 {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if handle & !PORTAL_HANDLE_INDEX != PORTAL_HANDLE_TYPE {
+        return 0;
+    }
+    let Some(index) = (handle & PORTAL_HANDLE_INDEX)
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|index| *index < reader.portal_handles.len())
+    else {
+        return 0;
+    };
+    let Some(lot) = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        points[0],
+    ) else {
+        return 0;
+    };
+    if lot != reader.portal_handles[index].lot {
+        return 0;
+    }
+    let endpoints = package.as_deref().and_then(|package| {
+        let mut endpoints = [oh_formats::lot_routing::PortalEndpoint::default(); 4];
+        for (endpoint, point) in endpoints.iter_mut().zip(points) {
+            *endpoint = crate::save_handles::portal_endpoint_on_lot(package, lot, point).ok()?;
+        }
+        Some(endpoints)
+    });
+    let Some(endpoints) = endpoints else {
         *reader
             .unimplemented
-            .entry("RouteManager_AddPortal")
+            .entry("RouteManager_AddPortalLocationVariation")
             .or_default() += 1;
-    }
-    0
+        return 0;
+    };
+    reader.portal_handles[index]
+        .variations
+        .push((endpoints, availability));
+    1
 }
 
 #[cfg(native_stubs)]
