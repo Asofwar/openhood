@@ -1,5 +1,5 @@
 use oh_formats::audio_layers::{
-    layer_list, layer_list_names, name_hash, parse_layer, LayerKind, IS_ENABLED,
+    layer_list, layer_list_names, layer_world_name, name_hash, parse_layer, LayerKind, IS_ENABLED,
 };
 use proptest::prelude::*;
 
@@ -206,6 +206,12 @@ fn the_first_present_list_is_used() {
         Some(vec!["layer_a".to_owned(), "layer_b".to_owned()])
     );
     assert_eq!(layer_list(&record(&[]), &names).unwrap(), None);
+    assert_eq!(layer_world_name("Oasis Landing"), "OasisLanding");
+    assert_eq!(layer_world_name("Sunset Valley"), "Sunset Valley");
+    assert_eq!(
+        layer_list_names(Some("Sunset Valley"), &[])[0],
+        "layers_Sunset Valley"
+    );
 }
 
 proptest! {

@@ -185,3 +185,15 @@ fn a_distributed_layer_plays_at_nearby_emitters_of_its_type() {
     assert_eq!(stopping.stopped.len(), 3);
     assert!(ambience.voices(0).is_empty());
 }
+
+#[test]
+fn finished_sounds_free_their_layer_slots() {
+    let mut ambience = Ambience::new(vec![global(1., 3, Vec::new())], 1);
+    let mut host = Host::default();
+    for _ in 0..3 {
+        ambience.update(1., [0.; 3], &[], &mut host);
+    }
+    assert_eq!(ambience.voices(0), [1, 2, 3]);
+    ambience.release_finished(|handle| handle != 2);
+    assert_eq!(ambience.voices(0), [1, 3]);
+}

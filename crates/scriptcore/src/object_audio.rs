@@ -237,7 +237,29 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
         EventStream::Unsupported => return Ok(Source::Unsupported),
         EventStream::Present(resource) => resource,
     };
-    let Some(tuning) = inherited(vfs, descriptor.tgi())? else {
+    resolve_descriptor(vfs, descriptor.tgi(), quality)
+}
+
+/// An event named only by its catalog instance, as an ambient layer names
+/// the event it starts; there is no name for the modifier table to match.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -> Result<Source> {
+    if !vfs.instance_matches(PROPERTY_SET, instance).is_empty() {
+        return Ok(Source::Unsupported);
+    }
+    let key = Tgi {
+        instance,
+        ..audio_tuning::event_key("")
+    };
+    match catalog_record(vfs, key)? {
+        CatalogRecord::Present(resource, _) => resolve_descriptor(vfs, resource.tgi(), quality),
+        CatalogRecord::Deleted => Ok(Source::Deleted),
+        CatalogRecord::Missing => Ok(Source::Unsupported),
+    }
+}
+
+fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Result<Source> {
+    let Some(tuning) = inherited(vfs, descriptor)? else {
         return Ok(Source::Unsupported);
     };
     if let Some(required) = tuning.minimum_quality {
@@ -248,7 +270,7 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
             return Ok(Source::QualityRejected);
         }
     }
-    resident_source(vfs, descriptor.tgi(), &tuning)
+    resident_source(vfs, descriptor, &tuning)
 }
 
 /// An event's properties with absent ones taken from its parents, as the
@@ -399,11 +421,9 @@ fn polyphony(tuning: &audio_tuning::Tuning, type_limit: u32) -> oh_audio::Polyph
 }
 
 /// The ambient layers of a world, from the `ambiencemanager` record's list
-/// for the world (name without spaces) and the installed `suffixes`, such
+/// for the world (see `layer_world_name`) and the installed `suffixes`, such
 /// as `_pets` and `_seasons`. Names whose record is missing, deleted or not
 /// a layer are skipped, as the mixer creates no layer for them.
-// Wired into the world update by the host once world inputs exist.
-#[cfg_attr(native_stubs, allow(dead_code))]
 pub(crate) fn ambient_layers(
     vfs: &Vfs,
     world: Option<&str>,
@@ -891,7 +911,7 @@ mod tests {
         let file = scratch.path().join("ambience.package");
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
-        let layers = ambient_layers(&vfs, Some("Isla Paradiso"), &["_seasons"])?;
+        let layers = ambient_layers(&vfs, Some("IslaParadiso"), &["_seasons"])?;
         // The missing name and the record that is not a layer are skipped.
         assert_eq!(layers.len(), 1);
         let layer = &layers[0];
@@ -1106,8 +1126,8 @@ mod tests {
             Some("France"),
             Some("China"),
             Some("Egypt"),
-            Some("Isla Paradiso"),
-            Some("Oasis Landing"),
+            Some("IslaParadiso"),
+            Some("OasisLanding"),
         ] {
             let layers = ambient_layers(&vfs, world, &["_pets", "_seasons"])?;
             let distributed = layers

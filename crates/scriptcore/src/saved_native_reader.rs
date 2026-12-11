@@ -116,6 +116,10 @@ struct Reader {
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
     #[cfg(native_stubs)]
+    ambience: Option<oh_audio::ambience::Ambience>,
+    #[cfg(native_stubs)]
+    ambient_sources: HashMap<u64, crate::object_audio::Source>,
+    #[cfg(native_stubs)]
     sound_epoch: std::time::Instant,
     #[cfg(native_stubs)]
     sound_frame: u64,
@@ -167,6 +171,8 @@ struct Reader {
     unresolved: UnresolvedPayloads,
 }
 
+#[cfg(native_stubs)]
+pub(crate) mod ambience;
 #[cfg(native_stubs)]
 pub(crate) mod camera;
 #[cfg(native_stubs)]
@@ -291,6 +297,10 @@ impl SavedNativeReader {
             },
             #[cfg(native_stubs)]
             sound_sources: HashMap::new(),
+            #[cfg(native_stubs)]
+            ambience: None,
+            #[cfg(native_stubs)]
+            ambient_sources: HashMap::new(),
             #[cfg(native_stubs)]
             sound_epoch: std::time::Instant::now(),
             #[cfg(native_stubs)]
@@ -1879,6 +1889,7 @@ pub(crate) fn process_sound_completions() {
             reader
                 .particle_scene
                 .advance(seconds, &reader.world, &mut reader.sounds, &on_lot);
+            ambience::update(reader, seconds);
             reader.scene_clock = now;
         }
     }

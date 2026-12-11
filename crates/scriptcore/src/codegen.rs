@@ -797,6 +797,12 @@ fn native_forwarder(
                 &[],
                 "crate::saved_native_reader::global_object_manager_id()",
             ),
+            ("ScriptCore.World", "World_SetStartTime") => (
+                Void, &[Scalar("i64")], "crate::ambient_world::set_start_time(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetAdvancedTime") => (
+                Void, &[Scalar("i64")], "crate::ambient_world::set_advanced_time(_arg0)",
+            ),
             ("ScriptCore.World", "World_GetSunriseTime") => (
                 Scalar("f32"), &[], "crate::sky_time::sunrise()",
             ),

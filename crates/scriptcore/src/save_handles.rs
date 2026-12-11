@@ -1321,6 +1321,7 @@ fn stage_native_world(
         locations,
         routing,
     )?;
+    crate::saved_native_reader::ambience::start(slot.active_world_name());
     if let Ok(signatures) = signatures {
         let bindings = saved
             .objects
