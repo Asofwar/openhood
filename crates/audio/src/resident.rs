@@ -127,6 +127,19 @@ impl Voice {
         });
     }
 
+    /// A release ramp is under way.
+    pub(crate) fn releasing(&self) -> bool {
+        self.ramp.as_ref().is_some_and(|ramp| ramp.release)
+    }
+
+    /// Output frames from the current position to the end of the sample,
+    /// rounded up; a looping sample counts to the end of its current pass.
+    pub(crate) fn remaining_frames(&self) -> u64 {
+        let end = self.length as u128 * u128::from(SAMPLE_RATE);
+        let rate = u128::from(self.rate).max(1);
+        u64::try_from(end.saturating_sub(self.phase).div_ceil(rate)).unwrap_or(u64::MAX)
+    }
+
     /// Channels per frame.
     pub(crate) fn channels(&self) -> usize {
         match &self.source {
