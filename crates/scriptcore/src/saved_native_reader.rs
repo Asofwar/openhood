@@ -140,6 +140,10 @@ struct Reader {
     /// `Some(refreshed)` per saved group; `None` when the result is unknown.
     #[cfg(native_stubs)]
     refreshed_lots: HashMap<u64, Option<bool>>,
+    /// Ocean object the world route manager stores at `+0x988`; route planning
+    /// compares candidate owners with it.
+    #[cfg(native_stubs)]
+    ocean_portal_owner: Option<u64>,
     #[cfg(native_stubs)]
     footprints: HashMap<u64, footprints::ObjectFootprint>,
     world: NativeObjects,
@@ -333,6 +337,8 @@ impl SavedNativeReader {
             components: HashMap::new(),
             #[cfg(native_stubs)]
             refreshed_lots: HashMap::new(),
+            #[cfg(native_stubs)]
+            ocean_portal_owner: None,
             #[cfg(native_stubs)]
             footprints: HashMap::new(),
             world,
@@ -2630,6 +2636,18 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     0
 }
 
+/// `RouteManager_SetOceanPortalOwner` (`0x74B470`, `0x829520`): the world route
+/// manager stores the GUID without checking it and the call always succeeds.
+#[cfg(native_stubs)]
+pub(crate) fn set_ocean_portal_owner(guid: u64) -> i8 {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.ocean_portal_owner = Some(guid);
+        }
+    }
+    1
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -4136,7 +4154,14 @@ mod tests {
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
             assert_eq!(object_position(created.guid), position);
+            // The route manager keeps whatever owner it is given, even an unknown GUID.
+            assert_eq!(set_ocean_portal_owner(0xdead_beef), 1);
+            assert_eq!(set_ocean_portal_owner(guid), 1);
             let readers = READERS.lock().unwrap();
+            assert_eq!(
+                readers.active.as_ref().unwrap().ocean_portal_owner,
+                Some(guid)
+            );
             let world = &readers.active.as_ref().unwrap().world;
             let pose = world.world_pose(created.guid).unwrap();
             assert_eq!(pose.position, position);

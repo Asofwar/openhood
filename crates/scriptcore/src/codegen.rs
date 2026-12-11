@@ -547,6 +547,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::remove_portals(_arg0)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_SetOceanPortalOwner") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::set_ocean_portal_owner(_arg0)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
@@ -1466,6 +1470,13 @@ mod tests {
                 "void",
                 json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}, {"name": "clip", "kind": "aggregate:16"}]),
                 "component_queries::play_pose(_arg0, _arg1, _arg2.0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetOceanPortalOwner",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "set_ocean_portal_owner(_arg0)",
             ),
             (
                 "ScriptCore.Animation",
