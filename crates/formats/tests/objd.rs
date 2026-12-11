@@ -33,7 +33,10 @@ fn reads_the_wall_placement_word_in_both_block_sizes() {
             (0, 0, false),
             (0x0002, 0, false),
             (0xCC02, 0, true),
-            (0x4000, 0, true),
+            (0x4002, 0, true),
+            (0x2C002, 0, true),
+            (0x4000, 0, false),
+            (0x24000, 0, false),
             (0x0002, 2, true),
             (0x1002, 2, false),
         ] {

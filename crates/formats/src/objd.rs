@@ -39,9 +39,11 @@ pub struct Object {
     pub wall_placement: u32,
 }
 
-/// Observed in every installed catalog: set on windows, paintings, mirrors, sconces,
-/// shelves and wall cabinets, and also on pool ladders and diving boards.
-pub const WALL_MOUNTED: u32 = 0x4000;
+/// Observed in every installed catalog: both bits are set on windows, paintings, mirrors,
+/// sconces, shelves and wall cabinets. Pool ladders, diving boards, base and island
+/// cabinets, easel frames and leaning boards have 0x4000 without 0x0002 and stand on the
+/// floor or a pool edge.
+pub const WALL_MOUNTED: u32 = 0x4002;
 /// Observed on every fence gate and on no door or window.
 pub const FENCE_GATE: u32 = 0x1000;
 
@@ -61,7 +63,7 @@ impl Object {
 
     /// Hangs on a wall or fills a wall opening (doors and windows), but is not a fence gate.
     pub fn on_wall(&self) -> bool {
-        self.wall_placement & WALL_MOUNTED != 0
+        self.wall_placement & WALL_MOUNTED == WALL_MOUNTED
             || (!self.wall_cutouts.is_empty() && self.wall_placement & FENCE_GATE == 0)
     }
 }
