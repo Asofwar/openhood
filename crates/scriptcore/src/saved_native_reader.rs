@@ -3006,8 +3006,8 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
     if !reader.dynamic.contains_key(&guid) {
         // A saved object moved to its own position keeps its Transform within
         // the 1/65536 m tolerance (`0x959900`); its Location is only
-        // re-evaluated (`0xC8B140`), which must give the stored lot, level
-        // and room again.
+        // re-evaluated (`0xC8B140`). When the lot under the position is the
+        // stored one, `0xC8AF30` keeps the stored level and room.
         let unparented = reader
             .world
             .get(handle)
@@ -3022,8 +3022,6 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
                     0,
                     position,
                 ) == Some(placed.lot)
-                    && crate::save_handles::dynamic_floor_location(placed.lot, position)
-                        .is_some_and(|(_, again)| again == *placed)
             });
         if !unchanged {
             *reader
