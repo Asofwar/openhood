@@ -1,6 +1,6 @@
 use oh_audio::{
-    Clip, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm, ResponseCurve,
-    Spatial, GAIN_RAMP_FRAMES,
+    Clip, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams, Polyphony, ResidentPcm,
+    ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
 };
 use std::sync::Arc;
 
@@ -796,4 +796,36 @@ fn an_inaudible_voice_is_held_when_it_may_sound_out_of_range_and_cut_otherwise()
     sounds.process_completions();
     assert!(!sounds.is_active(cut));
     assert!(sounds.is_active(held));
+}
+
+#[test]
+fn gain_primitives_multiply_the_voice_gain_by_their_curves_each_update() {
+    let mut sounds = ObjectSounds::default();
+    let handle = sounds.reserve_global("zoomed");
+    let curve = |points: &[f32]| Some(ResponseCurve::new(points).unwrap());
+    assert!(sounds.set_primitives(
+        None,
+        handle,
+        vec![
+            GainPrimitive {
+                input: "zoomlevel".into(),
+                curve: curve(&[0., 0., 1., 1.]),
+            },
+            GainPrimitive {
+                input: "outside".into(),
+                curve: curve(&[0., 1., 1., 0.5]),
+            },
+        ],
+    ));
+    assert!(sounds.play_global(handle, constant_loop(), 1.));
+    // Inputs never set read zero: the zoom curve silences the voice.
+    assert_eq!(settled(&mut sounds), [0., 0.]);
+    sounds.set_input("ZoomLevel", 0.5);
+    let half = settled(&mut sounds);
+    sounds.set_input("outside", 1.);
+    let quarter = settled(&mut sounds);
+    assert!(half[0] > 0.);
+    assert!((quarter[0] - half[0] * 0.5).abs() < 1e-6);
+    // Primitives are declared on a reserved sound only.
+    assert!(!sounds.set_primitives(None, handle, Vec::new()));
 }

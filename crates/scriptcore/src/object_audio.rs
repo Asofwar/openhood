@@ -38,6 +38,8 @@ pub(crate) struct Resident {
     pub(crate) random_gain: Option<[f32; 2]>,
     /// The event plays its samples one after another until stopped.
     pub(crate) playlist: bool,
+    /// Curves of game inputs that scale the voice gain while it plays.
+    pub(crate) primitives: Vec<oh_audio::GainPrimitive>,
 }
 
 struct Samples {
@@ -109,6 +111,23 @@ fn runtime_random() -> f32 {
 }
 
 impl Resident {
+    /// Declare the event's voice limit, playlist flag and gain primitives
+    /// on a reserved sound before its play is submitted.
+    pub(crate) fn declare(
+        &self,
+        sounds: &mut oh_audio::ObjectSounds,
+        owner: Option<u64>,
+        handle: u32,
+    ) {
+        sounds.limit_voices(owner, handle, self.polyphony);
+        if self.playlist {
+            sounds.set_playlist(owner, handle);
+        }
+        if !self.primitives.is_empty() {
+            sounds.set_primitives(owner, handle, self.primitives.clone());
+        }
+    }
+
     /// Rolls a play of the event: `None` when its probability refuses the
     /// voice, otherwise the gain of the voice with the random gain factor.
     pub(crate) fn roll(&self) -> Option<f32> {
@@ -251,6 +270,27 @@ pub(crate) fn listener_curves(vfs: &Vfs) -> Result<crate::ambient_probes::Listen
         height: curve(LISTENER_HEIGHT),
         focus_shift: curve(LISTENER_FOCUS_SHIFT),
     })
+}
+
+/// The mixer's area probe record of this name (`water` or `pond`), its
+/// missing settings taken from `installed`; `None` where no package
+/// supplies a readable record.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn area_probe(
+    vfs: &Vfs,
+    name: &str,
+    installed: crate::ambient_probes::Area,
+) -> Option<crate::ambient_probes::Area> {
+    let found = catalog_search(vfs, audio_tuning::event_key(name), |bytes| {
+        oh_formats::audio_layers::parse_area_probe(bytes).ok()
+    })
+    .ok()?;
+    match found {
+        CatalogRecord::Present(_, record) => {
+            Some(crate::ambient_probes::Area::from_record(record, installed))
+        }
+        _ => None,
+    }
 }
 
 /// The original profile option is the numeric GraphicsRules setting (1-3).
@@ -405,6 +445,30 @@ fn spatial(
     }))
 }
 
+/// The event primitives that act on a voice: those with target `gain`.
+/// The other targets events carry change nothing audible: `isenabled` is
+/// read by ambient layers only, and the `atmospherichipass` value goes to a
+/// voice parameter no filter reads (the distance high-pass is its own
+/// curve). A primitive whose curve is not a valid curve is dropped.
+fn gain_primitives(tuning: &audio_tuning::Tuning) -> Vec<oh_audio::GainPrimitive> {
+    let gain = oh_formats::audio_layers::name_hash("gain");
+    tuning
+        .resolved_primitives()
+        .into_iter()
+        .filter(|primitive| primitive.target == gain)
+        .filter_map(|primitive| {
+            let curve = match primitive.curve {
+                Some(points) => Some(oh_audio::ResponseCurve::new(&points)?),
+                None => None,
+            };
+            Some(oh_audio::GainPrimitive {
+                input: primitive.input,
+                curve,
+            })
+        })
+        .collect()
+}
+
 /// The group of a sample's audio resources. TS3W keeps the sample group's
 /// top bits, which name an expansion, over the audio group `0x1407EC`
 /// (`0x8B7E71`, `0x8B7E82`): an EP6 sample in group `0x58000000` resolves in
@@ -471,6 +535,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             _ => None,
         },
         playlist: tuning.out_of_range_fallback.unwrap_or(false),
+        primitives: gain_primitives(tuning),
     }))
 }
 

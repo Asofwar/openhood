@@ -60,6 +60,10 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
     let curves = vfs
         .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
         .unwrap_or_default();
+    let water = vfs
+        .and_then(|vfs| crate::object_audio::area_probe(vfs, "water", ambient_probes::WATER_AREA));
+    let pond =
+        vfs.and_then(|vfs| crate::object_audio::area_probe(vfs, "pond", ambient_probes::POND_AREA));
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let sky =
         crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
@@ -70,7 +74,7 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
             reader.ambient_sources.clear();
             reader.ambience = Some(World {
                 ambience: Ambience::new(layers, 1),
-                probes: Probes::default(),
+                probes: Probes::new(water, pond),
                 curves,
                 package,
                 sunrise: sky.sunrise,
@@ -129,8 +133,10 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         footprints: &reader.footprints,
     };
     let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye));
+    // Event primitives of the voices read the same listener inputs.
     for (name, value) in world.probes.update(&probe, view, listeners) {
         world.ambience.set_input(name, value);
+        sounds.set_input(name, value);
     }
 
     gather_emitters(&reader.world, &mut world.kinds, &mut world.emitters);
@@ -262,6 +268,27 @@ impl ProbeWorld for Probe<'_> {
     fn sea_level(&self) -> Option<f32> {
         self.routing?.sea_level
     }
+
+    fn pond(&self, point: [f32; 3]) -> bool {
+        let [x, _, z] = point;
+        if let Some(lot) = self.lot(point) {
+            return self.package.is_some_and(|package| {
+                crate::save_handles::lot_pond_at(package, lot, [x, z]).is_ok_and(|id| id != 0)
+            });
+        }
+        let Some(routing) = self.routing else {
+            return false;
+        };
+        let water = super::ponds::SavedWater {
+            global: self.global,
+            lots: self.lots,
+            routing,
+            package: self.package,
+            objects: self.objects,
+            footprints: self.footprints,
+        };
+        crate::pond_water::pond_at(&water, [x, z], false).is_some()
+    }
 }
 
 struct Voices<'a> {
@@ -295,7 +322,7 @@ impl AmbienceHost for Voices<'_> {
                 if handle == 0 {
                     return None;
                 }
-                self.sounds.limit_voices(None, handle, voice.polyphony);
+                voice.declare(self.sounds, None, handle);
                 let clip = voice.next_clip();
                 match gain {
                     Some(gain) => {
@@ -313,7 +340,7 @@ impl AmbienceHost for Voices<'_> {
                 if handle == 0 {
                     return None;
                 }
-                self.sounds.limit_voices(None, handle, voice.polyphony);
+                voice.declare(self.sounds, None, handle);
                 let clip = voice.next_clip();
                 match gain {
                     Some(gain) => {

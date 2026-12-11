@@ -2220,12 +2220,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
             }
         }
         crate::object_audio::Source::Resident(voice) => {
-            reader
-                .sounds
-                .limit_voices(Some(owner), handle, voice.polyphony);
-            if voice.playlist {
-                reader.sounds.set_playlist(Some(owner), handle);
-            }
+            voice.declare(&mut reader.sounds, Some(owner), handle);
             let clip = voice.next_clip();
             // A play its probability refuses completes without a voice.
             let Some(gain) = voice.roll() else {
@@ -2304,10 +2299,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
             reader.sounds.submit_positioned_unavailable(handle);
         }
         crate::object_audio::Source::Resident(voice) => {
-            reader.sounds.limit_voices(None, handle, voice.polyphony);
-            if voice.playlist {
-                reader.sounds.set_playlist(None, handle);
-            }
+            voice.declare(&mut reader.sounds, None, handle);
             let clip = voice.next_clip();
             let Some(gain) = voice.roll() else {
                 reader.sounds.submit_positioned_unavailable(handle);

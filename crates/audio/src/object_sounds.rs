@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::{
     pan::{fold_to_stereo, rechannel, RampedGains},
     resident::Voice,
     spatial::{DistanceFilters, Listener},
-    Clip, OutputMode, Pan2D1, ResidentPcm, Spatial,
+    Clip, OutputMode, Pan2D1, ResidentPcm, ResponseCurve, Spatial,
 };
 
 const MIXER_HANDLES: u32 = 1000;
@@ -74,6 +74,27 @@ struct Sound {
     playlist: bool,
     /// The voice is held while inaudible.
     paused: bool,
+    /// Curves of game inputs that scale the voice's gain.
+    primitives: Vec<GainPrimitive>,
+}
+
+/// A game input mapped through a curve onto the gain of a voice (an event
+/// primitive with target `gain`). The gain primitives of a voice multiply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GainPrimitive {
+    /// Lower-case input name (see [`ObjectSounds::set_input`]).
+    pub input: String,
+    /// `None` passes the input through.
+    pub curve: Option<ResponseCurve>,
+}
+
+impl GainPrimitive {
+    fn value(&self, inputs: &HashMap<String, f32>) -> f32 {
+        let input = inputs.get(&self.input).copied().unwrap_or(0.);
+        self.curve
+            .as_ref()
+            .map_or(input, |curve| curve.evaluate(input))
+    }
 }
 
 enum State {
@@ -122,6 +143,8 @@ pub struct ObjectSounds {
     starts: u64,
     /// Playlist voices whose sample ended, in order.
     restarts: VecDeque<u32>,
+    /// Game inputs of the gain primitives; an input never set reads zero.
+    inputs: HashMap<String, f32>,
 }
 
 fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
@@ -141,6 +164,7 @@ impl Default for ObjectSounds {
             frame: vec![0.; OutputMode::Stereo.channels()],
             starts: 0,
             restarts: VecDeque::new(),
+            inputs: HashMap::new(),
         }
     }
 }
@@ -183,6 +207,7 @@ impl ObjectSounds {
             parent: None,
             playlist: false,
             paused: false,
+            primitives: Vec::new(),
         });
         handle
     }
@@ -214,6 +239,7 @@ impl ObjectSounds {
             parent: None,
             playlist: false,
             paused: false,
+            primitives: Vec::new(),
         });
         handle
     }
@@ -242,6 +268,7 @@ impl ObjectSounds {
             parent: None,
             playlist: false,
             paused: false,
+            primitives: Vec::new(),
         });
         handle
     }
@@ -321,6 +348,7 @@ impl ObjectSounds {
             parent: None,
             playlist: false,
             paused: false,
+            primitives: Vec::new(),
         });
         Some(handle)
     }
@@ -495,6 +523,31 @@ impl ObjectSounds {
         };
         sound.polyphony = Some(polyphony);
         true
+    }
+
+    /// Declare the gain primitives of a reserved sound's event before its
+    /// play is submitted.
+    pub fn set_primitives(
+        &mut self,
+        owner: Option<u64>,
+        handle: u32,
+        primitives: Vec<GainPrimitive>,
+    ) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.primitives = primitives;
+        true
+    }
+
+    /// Set a game input the gain primitives read, such as `zoomlevel`.
+    /// Voices take it at their next gain update.
+    pub fn set_input(&mut self, name: &str, value: f32) {
+        self.inputs.insert(name.to_ascii_lowercase(), value);
     }
 
     /// Mark a reserved sound's event as a playlist: when a sample ends by
@@ -992,9 +1045,16 @@ impl ObjectSounds {
         let groups = self.group_sources();
         let mut cut = Vec::new();
         let listener = self.listener;
-        let (mode, panners) = (self.mode, &self.panners);
+        let (mode, panners, inputs_of) = (self.mode, &self.panners, &self.inputs);
         let outputs = mode.channels();
         for sound in &mut self.sounds {
+            // Every instance of a group runs the same primitives on the same
+            // inputs, so the group's weighted gain scales by the same factor.
+            let shaped: f32 = sound
+                .primitives
+                .iter()
+                .map(|primitive| primitive.value(inputs_of))
+                .product();
             let inputs = match &sound.state {
                 State::Playing(voice) => voice.channels(),
                 _ => 1,
@@ -1026,7 +1086,7 @@ impl ObjectSounds {
                     for filters in &mut sound.filters[..inputs] {
                         filters.update(spatial, distance);
                     }
-                    let level = level.unwrap_or_else(|| spatial.attenuation(distance));
+                    let level = level.unwrap_or_else(|| spatial.attenuation(distance)) * shaped;
                     // An inaudible voice is held when it may sound out of
                     // range and cut otherwise.
                     let audible = level * sound.gain >= INAUDIBLE;
@@ -1040,7 +1100,7 @@ impl ObjectSounds {
                 }
                 // A voice without the panner reaches the mixer through the
                 // channel conversion of its send.
-                _ => rechannel(inputs, mode),
+                _ => rechannel(inputs, mode).map(|row| row.map(|g| g * shaped)),
             };
             debug_assert!(target
                 .iter()
