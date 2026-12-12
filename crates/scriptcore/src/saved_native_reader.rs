@@ -2835,6 +2835,22 @@ fn has_audio(reader: &Reader, owner: u64) -> bool {
 
 #[cfg(native_stubs)]
 pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'static str) -> u32 {
+    // The script modifiers run before any native lock is taken: they call
+    // back into managed code, which may call natives itself.
+    let audible = || {
+        READERS.lock().is_ok_and(|readers| {
+            readers
+                .active
+                .as_ref()
+                .is_some_and(|reader| has_audio(reader, owner))
+        })
+    };
+    let modified = if flags == 1 && !name.is_empty() && name.is_ascii() && audible() {
+        crate::sound_modifiers::apply(owner, name)
+    } else {
+        name.to_owned()
+    };
+    let name = modified.as_str();
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -2852,12 +2868,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         }
         return 0;
     }
-    if flags != 1
-        || name.is_empty()
-        || !name.is_ascii()
-        || name.starts_with("vo_")
-        || name == "base_tv"
-    {
+    if flags != 1 || name.is_empty() || !name.is_ascii() || name == "base_tv" {
         unsupported(reader);
         return 0;
     }

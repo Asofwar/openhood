@@ -396,29 +396,81 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
     Ok(tuning)
 }
 
+/// Modifier key of the sim voice modifier (`vox`).
+pub const SIM_MODIFIER: u32 = 0x2068_1CD4;
+/// Modifier key of the object quality modifier (`objectquality`).
+pub const QUALITY_MODIFIER: u32 = 0x51C4_ACEF;
+/// Entry of the modifiers table that names the skills with a modifier.
+const SKILL_NAMES: u32 = 0xC499_357C;
+
+/// The lowercase FNV-32 of an ASCII name, as the modifiers table keys
+/// event names and skill modifiers.
+pub fn name_hash(text: &str) -> u32 {
+    text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+    })
+}
+
+/// The audio `modifiers` table: for an event name or name prefix, the keys
+/// of the script modifiers that rewrite the name before the event is
+/// looked up; and the skills that have a modifier, keyed by name hash.
+#[derive(Debug, Default, PartialEq)]
+pub struct Modifiers {
+    /// Modifier keys by the hash of a full event name or of a prefix
+    /// through its first underscore.
+    pub lists: std::collections::HashMap<u32, Vec<u32>>,
+    /// Skill names, each a modifier keyed by [`name_hash`].
+    pub skills: Vec<String>,
+}
+
+impl Modifiers {
+    /// Reads the table; entries of other layouts are ignored.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut table = Self::default();
+        properties(bytes, |property| {
+            if property.key == SKILL_NAMES && matches!(property.kind, ASCII | UTF16) {
+                table.skills =
+                    crate::audio_layers::strings(property.kind, property.length, property.bytes)?;
+            } else if property.kind == UNSIGNED && property.flags == 0x009C && property.length != 0
+            {
+                let mut value = Reader(property.bytes);
+                let mut keys = Vec::with_capacity(property.length);
+                for _ in 0..property.length {
+                    keys.push(u32::from_be_bytes(value.array()?));
+                }
+                table.lists.insert(property.key, keys);
+            }
+            Ok(())
+        })?;
+        Ok(table)
+    }
+
+    /// The modifier keys for an ASCII event name: the list of the complete
+    /// name, else that of the prefix through its first underscore.
+    pub fn keys(&self, name: &str) -> Option<&[u32]> {
+        self.lists
+            .get(&name_hash(name))
+            .or_else(|| {
+                let split = name.find('_')?;
+                self.lists.get(&name_hash(&name[..=split]))
+            })
+            .map(Vec::as_slice)
+    }
+
+    /// The skill whose modifier has the key.
+    pub fn skill(&self, key: u32) -> Option<&str> {
+        self.skills
+            .iter()
+            .find(|skill| name_hash(skill) == key)
+            .map(String::as_str)
+    }
+}
+
 /// Checks whether the installed modifiers table can change the given ASCII event name.
 ///
 /// The mixer tests the complete name, then the prefix through its first underscore.
 pub fn has_modifier(bytes: &[u8], name: &str) -> Result<bool, Error> {
-    let hash = |text: &str| {
-        text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
-            hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
-        })
-    };
-    let full = hash(name);
-    let prefix = name.find('_').map(|split| hash(&name[..=split]));
-    let mut found = false;
-    properties(bytes, |property| {
-        if property.kind == UNSIGNED
-            && property.flags == 0x009C
-            && property.length != 0
-            && (property.key == full || Some(property.key) == prefix)
-        {
-            found = true;
-        }
-        Ok(())
-    })?;
-    Ok(found)
+    Ok(Modifiers::parse(bytes)?.keys(name).is_some())
 }
 
 pub(crate) struct Property<'a> {
@@ -744,5 +796,37 @@ mod tests {
         let mut child = Tuning::default();
         child.inherit(parent);
         assert_eq!(child.groups, Some(vec![0x1770_5D3E, 0x280A_A52F]));
+    }
+    #[test]
+    fn reads_modifier_lists_and_skill_names() {
+        assert_eq!(name_hash("vox"), SIM_MODIFIER);
+        assert_eq!(name_hash("objectquality"), QUALITY_MODIFIER);
+        assert_eq!(name_hash("vo_"), 0x2068_1CF3);
+        let mut bytes = 2u32.to_be_bytes().to_vec();
+        bytes.extend(name_hash("vo_").to_be_bytes());
+        bytes.extend(UNSIGNED.to_be_bytes());
+        bytes.extend(0x009Cu16.to_be_bytes());
+        bytes.extend(2u32.to_be_bytes());
+        bytes.extend(4u32.to_be_bytes());
+        bytes.extend(SIM_MODIFIER.to_be_bytes());
+        bytes.extend(name_hash("guitar").to_be_bytes());
+        bytes.extend(SKILL_NAMES.to_be_bytes());
+        bytes.extend(UTF16.to_be_bytes());
+        bytes.extend(0x009Cu16.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(16u32.to_be_bytes());
+        bytes.extend(6u32.to_be_bytes());
+        for unit in "guitar".encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        let table = Modifiers::parse(&bytes).unwrap();
+        assert_eq!(
+            table.keys("VO_Sim_Laugh"),
+            Some(&[SIM_MODIFIER, 0xC0B1_2CD3][..])
+        );
+        assert_eq!(table.keys("vox_laugh"), None);
+        assert_eq!(table.skill(0xC0B1_2CD3), Some("guitar"));
+        assert_eq!(table.skill(SIM_MODIFIER), None);
+        assert!(has_modifier(&bytes, "vo_hello").unwrap());
     }
 }

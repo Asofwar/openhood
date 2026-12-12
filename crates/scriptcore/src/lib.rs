@@ -156,6 +156,8 @@ mod sky_time;
 mod slots;
 #[cfg(any(native_stubs, test))]
 mod sound_callbacks;
+#[cfg(any(native_stubs, test))]
+mod sound_modifiers;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]
