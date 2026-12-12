@@ -8,10 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::lot_detail::Status;
+use crate::lot_lighting::marker_rect;
 use crate::lot_lighting::{
     count_junctions, diagonal_neighbour, light_pass, light_walls, room_ready, rotate,
-    target_detail, triangle_texels, FloorCell, FloorCursor, FloorPass, LightingCell, PassAmbient,
-    RoomCells, RoomLight, RoomOccluders, RoomPass, Solver, WallPart, WallTexelPool, DETAILS, V3,
+    target_detail, triangle_texels, FloorCell, FloorCursor, FloorPass, LightingCell,
+    ObjectOccluder, OccluderCluster, PassAmbient, RoomCells, RoomLight, RoomOccluders, RoomPass,
+    Solver, WallPart, WallTexelPool, DETAILS, V3,
 };
 use crate::lot_lighting::{pass_flag, wall_runs, POOL_SIZES};
 
@@ -40,6 +42,10 @@ pub struct LevelInput {
     pub origin_y: f32,
     /// Lights of each room (`+0xC8`, `0x6C7010`).
     pub lights: BTreeMap<u32, Vec<RoomLight>>,
+    /// Object occluders of the level, which [`LevelInput::clusters`] index.
+    pub occluders: Vec<ObjectOccluder>,
+    /// Object occluder clusters of each room, one per object.
+    pub clusters: BTreeMap<u32, Vec<OccluderCluster>>,
 }
 
 /// A lighting room's progress (`+0xF0`, `+0xF4`, `+0x104`).
@@ -311,13 +317,23 @@ impl LevelJob {
         }
         count_junctions(&mut walls);
         let lights = self.input.lights.get(&id).map_or(&[][..], Vec::as_slice);
+        let clusters = self.input.clusters.get(&id).map_or(&[][..], Vec::as_slice);
+        mark_near_cells(
+            &mut self.floor,
+            [w, d],
+            id,
+            corner,
+            size,
+            clusters,
+            &self.input.occluders,
+        );
         let room = RoomPass {
             lights,
             occluders: RoomOccluders {
                 walls: &walls,
                 soft: DETAILS[detail].second_flag,
-                clusters: &[],
-                objects: &[],
+                clusters,
+                objects: &self.input.occluders,
             },
             threshold: DETAILS[detail].light_threshold(),
             sunny,
@@ -374,7 +390,9 @@ impl LevelJob {
             (1, pass(9, UP, 0, 0.0, flags(0), false)),
             (2, pass(10, DOWN, 0, CEILING_LIFT, flags(1), true)),
         ];
-        if !sunny && active && !lights.is_empty() {
+        // The near-light pass runs where the room has object occluder
+        // clusters, not where it has lights.
+        if !sunny && active && !clusters.is_empty() {
             passes.push((3, pass(9, UP, 1, 0.0, flags(2), false)));
         }
         let stride = self.stride(detail, 1);
@@ -399,6 +417,56 @@ impl LevelJob {
     }
 }
 
+/// Step 0 of a room solve: clears the near-light mark of the room's cells,
+/// then marks the cells under each occluder of the room's clusters, one
+/// cell wider on every side and bounded by the room.
+fn mark_near_cells(
+    floor: &mut [Option<FloorCell>],
+    [w, d]: [u32; 2],
+    room: u32,
+    corner: [u32; 2],
+    size: [u32; 2],
+    clusters: &[OccluderCluster],
+    occluders: &[ObjectOccluder],
+) {
+    let mut mark = |x: u32, z: u32, value: bool| {
+        if x >= w || z >= d {
+            return;
+        }
+        if let Some(tile) = &mut floor[(z * w + x) as usize] {
+            if tile.cell.in_room(room) {
+                tile.near_light = value;
+            }
+        }
+    };
+    for x in 0..size[0] {
+        for z in 0..size[1] {
+            mark(corner[0] + x, corner[1] + z, false);
+        }
+    }
+    let last = [
+        (corner[0] + size[0]).saturating_sub(1),
+        (corner[1] + size[1]).saturating_sub(1),
+    ];
+    for cluster in clusters {
+        for &member in &cluster.members {
+            let [mut x0, mut z0, x1, z1] = marker_rect(&occluders[member].marker_points().0);
+            x0 = x0.saturating_sub(1);
+            z0 = z0.saturating_sub(1);
+            let x1 = x1.wrapping_add(1).min(last[0]);
+            let z1 = z1.wrapping_add(1).min(last[1]);
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    let (lx, lz) = (x.wrapping_sub(corner[0]), z.wrapping_sub(corner[1]));
+                    if lx < size[0] && lz < size[1] {
+                        mark(x, z, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +484,8 @@ mod tests {
             matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]],
             origin_y: 0.0,
             lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
         }
     }
 
@@ -437,6 +507,37 @@ mod tests {
         job.frame(Duration::MAX);
         assert_eq!(job.readiness(), Status::Complete);
         assert_eq!(job.texture(0, 0, 1).1, 16);
+    }
+
+    #[test]
+    fn object_occluders_mark_nearby_cells_of_their_room() {
+        let cell = LightingCell {
+            rooms: [3; 4],
+            masks: [0; 7],
+            height: 0.0,
+        };
+        let mut input = level(0, [3; 4]);
+        input.size = [4, 4];
+        input.cells = vec![Some(cell); 16];
+        let occluder = ObjectOccluder::rect(
+            [3.2, 1.0, 3.2],
+            [0.0, 1.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            0.0,
+            input.matrix,
+        );
+        input.occluders = vec![occluder];
+        input.clusters = BTreeMap::from([(3, vec![OccluderCluster::new(&[occluder], vec![0])])]);
+        let mut job = LevelJob::new(input, &BTreeSet::new());
+        job.solve(0, 0, true);
+        let near: Vec<bool> = job
+            .floor
+            .iter()
+            .map(|tile| tile.is_some_and(|t| t.near_light))
+            .collect();
+        let expected: Vec<bool> = (0..16).map(|i| i % 4 >= 2 && i / 4 >= 2).collect();
+        assert_eq!(near, expected);
     }
 
     #[test]
