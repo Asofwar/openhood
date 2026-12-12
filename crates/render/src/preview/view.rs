@@ -237,6 +237,7 @@ pub struct CameraView {
     sky_gradient: Option<SkyGradient>,
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
+    sun_color: Option<[f32; 3]>,
 }
 
 impl CameraView {
@@ -360,6 +361,7 @@ impl CameraView {
             sky_gradient: None,
             gamma_curve: None,
             bloom_high_resolution: None,
+            sun_color: None,
         }
     }
 
@@ -401,6 +403,17 @@ impl CameraView {
     pub fn with_bloom(mut self, high_resolution: bool) -> Self {
         self.bloom_high_resolution = Some(high_resolution);
         self
+    }
+
+    /// Sets the linear RGB of the directional light used with the exterior diffuse probe.
+    pub fn with_sun_color(mut self, color: [f32; 3]) -> Self {
+        self.sun_color = Some(color);
+        self
+    }
+
+    /// Returns the directional light color, white unless the view supplies one.
+    pub fn sun_color(&self) -> [f32; 3] {
+        self.sun_color.unwrap_or([1.; 3])
     }
 
     pub(super) fn bloom_high_resolution(&self) -> Option<bool> {
