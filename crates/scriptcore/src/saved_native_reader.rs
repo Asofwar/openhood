@@ -13,6 +13,8 @@ use std::{
 };
 #[cfg(native_stubs)]
 use std::{ffi::c_void, sync::OnceLock};
+#[cfg(native_stubs)]
+use {crate::simulator_table::SimulatorTables, std::collections::HashSet};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::lot_detail::Status as LotDetailStatus;
@@ -119,10 +121,6 @@ struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
     pending_adds_started: bool,
-    /// Position of each object in the simulator's object table (`+0x1660`)
-    /// after `PendingAdds` moved the pending objects into it.
-    #[cfg(native_stubs)]
-    published_positions: HashMap<u64, usize>,
     #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
@@ -462,8 +460,6 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             pending_adds_started: false,
             #[cfg(native_stubs)]
-            published_positions: HashMap::new(),
-            #[cfg(native_stubs)]
             sounds: {
                 let mut sounds = oh_audio::ObjectSounds::default();
                 sounds.set_output_mode(crate::object_audio::output_mode());
@@ -688,6 +684,8 @@ impl Drop for SavedNativeReader {
             let removed = readers.active.take();
             drop(readers);
             drop(removed);
+            #[cfg(native_stubs)]
+            crate::simulator_table::release(self.handle);
         }
     }
 }
@@ -1820,6 +1818,18 @@ pub(super) fn publish_object(object: StagedObject) -> bool {
         return false;
     }
     dynamic.published = true;
+    // After the loading `PendingAdds`, a new script object waits in the
+    // pending table until the next simulator step.
+    #[cfg(native_stubs)]
+    if reader.pending_adds_started
+        && crate::simulator_table::with(reader.handle, |tables| tables.add_created(object.guid))
+            .is_some_and(|added| added.is_none())
+    {
+        *reader
+            .unimplemented
+            .entry("Simulator_CreateObjectImpl")
+            .or_default() += 1;
+    }
     true
 }
 
@@ -1860,6 +1870,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     if !reader.world.remove_dynamic(handle) {
         return None;
     }
+    queue_removal(reader, guid);
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
@@ -1896,28 +1907,30 @@ pub(super) fn begin_pending_adds(handle: u32) -> bool {
 /// (`+0x1660`), which is empty until then. `moved` is that walk.
 #[cfg(native_stubs)]
 pub(super) fn set_publication_order(handle: u32, moved: &[u64]) -> bool {
-    let Ok(mut readers) = READERS.lock() else {
+    let Ok(readers) = READERS.lock() else {
         return false;
     };
-    let Some(reader) = readers
+    if !readers
         .active
-        .as_mut()
-        .filter(|reader| reader.handle == handle && reader.pending_adds_started)
+        .as_ref()
+        .is_some_and(|reader| reader.handle == handle && reader.pending_adds_started)
+        || crate::simulator_table::with(handle, |_| ()).is_some()
+    {
+        return false;
+    }
+    let Some(tables) = crate::simulator_table::SimulatorTables::after_pending_adds(handle, moved)
     else {
         return false;
     };
-    if !reader.published_positions.is_empty() {
-        return false;
-    }
-    let Some(order) = crate::simulator_table::iteration_order(moved) else {
-        return false;
-    };
-    reader.published_positions = order
-        .into_iter()
-        .enumerate()
-        .map(|(position, guid)| (guid, position))
-        .collect();
-    reader.published_positions.len() == moved.len()
+    crate::simulator_table::install(tables);
+    true
+}
+
+/// `Simulator_DestroyObjectImpl` queues a published object for removal
+/// (`0xD745A0`); the next simulator step erases it.
+#[cfg(native_stubs)]
+fn queue_removal(reader: &Reader, guid: u64) {
+    crate::simulator_table::with(reader.handle, |tables| tables.destroy(guid));
 }
 
 #[cfg(native_stubs)]
@@ -1958,6 +1971,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         reader.world.remove_saved_leaf(handle),
         "saved object has attached children"
     );
+    queue_removal(reader, guid);
     if sacs {
         release_sacs_drivers(reader, guid);
     }
@@ -4905,50 +4919,34 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
 }
 
 /// `Query_GetObjects` (`0x749630`) asks the simulator (`+0xC0`, `0xD798F0`)
-/// without a candidate list. It then walks its hash tables of published
-/// objects (`+0x1658`) and of objects waiting to be added (`+0x1678`), in
-/// bucket order. The objects `PendingAdds` published keep the order of the
-/// object table; any other object is uncertain, because OpenHood does not
-/// keep the tables of later simulator steps.
+/// without a candidate list. It walks its table of published objects
+/// (`+0x1660`) and then its table of objects created since the last
+/// `PendingAdds` (`+0x1680`), each in bucket order, skipping the objects
+/// queued for removal. Before the loading `PendingAdds`, or for an object
+/// the tables do not hold, the order is unknown.
 #[cfg(native_stubs)]
 pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
-    const ENTRY: &str = "Query_GetObjects";
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(mut candidates) = all_query_candidates() else {
-        return std::ptr::null_mut();
-    };
-    let Some(positions) = READERS.lock().ok().and_then(|readers| {
-        let reader = readers.active.as_ref()?;
-        Some(
-            candidates
-                .confirmed
-                .iter()
-                .map(|guid| reader.published_positions.get(guid).copied())
-                .collect::<Vec<_>>(),
-        )
-    }) else {
-        return std::ptr::null_mut();
-    };
-    let (mut ordered, uncertain): (Vec<_>, Vec<_>) = std::mem::take(&mut candidates.confirmed)
-        .into_iter()
-        .zip(positions)
-        .partition(|(_, position)| position.is_some());
-    ordered.sort_unstable_by_key(|(_, position)| *position);
-    candidates.confirmed = ordered.into_iter().map(|(guid, _)| guid).collect();
-    candidates.uncertain = uncertain.into_iter().map(|(guid, _)| guid).collect();
-    candidates.result(
-        type_token,
-        ENTRY,
-        QUERY_LOOKUP.get().copied(),
+    table_query_candidates(SimulatorTables::all_objects).map_or(
         std::ptr::null_mut(),
+        |candidates| {
+            candidates.result(
+                type_token,
+                "Query_GetObjects",
+                QUERY_LOOKUP.get().copied(),
+                std::ptr::null_mut(),
+            )
+        },
     )
 }
 
-/// Saved objects with a managed record and the published dynamic objects.
+/// Orders the saved objects with a managed record and the published dynamic
+/// objects by the simulator tables. `walk` lists the table entries; an
+/// expected object missing from the tables stays uncertain.
 #[cfg(native_stubs)]
-fn all_query_candidates() -> Option<QueryCandidates> {
+fn table_query_candidates(walk: fn(&SimulatorTables) -> Vec<u64>) -> Option<QueryCandidates> {
     QueryCandidates::from_reader(|reader, candidates| {
         let saved = reader
             .world
@@ -4962,21 +4960,41 @@ fn all_query_candidates() -> Option<QueryCandidates> {
             .iter()
             .filter(|(_, dynamic)| dynamic.published)
             .map(|(&guid, _)| guid);
-        candidates.confirmed = saved.chain(added).collect();
+        let expected: HashSet<u64> = saved.chain(added).collect();
+        let Some((listed, held)) = crate::simulator_table::with(reader.handle, |tables| {
+            let held: HashSet<u64> = expected
+                .iter()
+                .copied()
+                .filter(|&guid| tables.contains(guid))
+                .collect();
+            (walk(tables), held)
+        }) else {
+            candidates.uncertain = expected.into_iter().collect();
+            candidates.uncertain.sort_unstable();
+            return;
+        };
+        candidates.confirmed = listed
+            .into_iter()
+            .filter(|guid| expected.contains(guid))
+            .collect();
+        candidates.uncertain = expected
+            .into_iter()
+            .filter(|guid| !held.contains(guid))
+            .collect();
+        candidates.uncertain.sort_unstable();
     })
 }
 
 /// `Query_CountObjects` (`0x749610` → `0xD74C00`) counts the objects of the
-/// type in the simulator's table of published objects (`+0x1658`), skipping
-/// those queued for removal (`+0xBFC`). The order of the table does not
-/// matter for a count; the type and publication checks are those of the
-/// array query.
+/// type in the simulator's table of published objects (`+0x1660`), skipping
+/// those queued for removal (`+0xBFC`). Objects created since the last
+/// `PendingAdds` wait in the other table and are not counted.
 #[cfg(native_stubs)]
 pub(crate) fn count_all(type_token: *mut c_void) -> u32 {
     if type_token.is_null() {
         return 0;
     }
-    all_query_candidates().map_or(0, |candidates| {
+    table_query_candidates(SimulatorTables::published_objects).map_or(0, |candidates| {
         candidates.result(
             type_token,
             "Query_CountObjects",
