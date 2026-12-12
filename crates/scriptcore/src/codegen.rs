@@ -1294,6 +1294,11 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
             "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
         ),
+        ("ScriptCore.GameUtils", "GameUtils_InitSceneWindowImpl") => (
+            Void,
+            &[],
+            "crate::windows::init_scene_window();",
+        ),
         ("ScriptCore.UIManager", "UIManager_SetRectFloatPropertyImpl") => (
             Void,
             &[Scalar("u32"), Scalar("u32"), Pointer],
@@ -2434,6 +2439,12 @@ mod tests {
                 "GameUtils_ResetProfilerScopeAverages",
                 json!([]),
                 "{}",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_InitSceneWindowImpl",
+                json!([]),
+                "crate::windows::init_scene_window();",
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");

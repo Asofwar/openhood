@@ -1548,6 +1548,116 @@ pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: 
 
 /// `UIManager_GetWindowByExportIDImpl` (`0x77F500`): the object the
 /// layout exported under the id.
+/// The scene window's id and custom control id (`0x7EC0F0` stores the
+/// latter at `+0x254`).
+const SCENE_WINDOW_ID: u32 = 0x034b_248b;
+const SCENE_CUSTOM_CONTROL: u32 = 0x0423_6c67;
+
+/// `0x5150B0` (slot `0xF0`): moves a child to the end of its parent's
+/// list, or a leading child (flag `0x40`) before the first other child.
+fn bring_to_front(registry: &mut WindowRegistry, parent: u32, child: u32) {
+    let leading = registry
+        .windows
+        .get(&child)
+        .is_some_and(|window| window.flags & LEADING_CHILD != 0);
+    let Some(siblings) = registry.windows.get(&parent).map(|w| w.children.clone()) else {
+        return;
+    };
+    let Some(from) = siblings.iter().position(|&sibling| sibling == child) else {
+        return;
+    };
+    let mut order = siblings;
+    order.remove(from);
+    let to = if leading {
+        order
+            .iter()
+            .position(|sibling| {
+                registry
+                    .windows
+                    .get(sibling)
+                    .map_or(true, |window| window.flags & LEADING_CHILD == 0)
+            })
+            .unwrap_or(order.len())
+    } else {
+        order.len()
+    };
+    order.insert(to, child);
+    if let Some(window) = registry.windows.get_mut(&parent) {
+        window.children = order;
+    }
+}
+
+/// `GameUtils_InitSceneWindowImpl` (`0xEC1600`) with the display mode's
+/// size. Returns the scene window, or None when a step is not modelled.
+fn init_scene_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    width: i32,
+    height: i32,
+) -> Option<u32> {
+    // `0x7EC0F0`: a `SceneWindow`, whose class answers the custom window
+    // proxy (`0x3AA4128`).
+    let scene = {
+        let mut registry = lock(windows);
+        let (scene, _) = registry.create(CUSTOM_PROXY_CLASSES[0])?;
+        registry.windows.get_mut(&scene)?.custom = SCENE_CUSTOM_CONTROL;
+        scene
+    };
+    // Slot `0xDC` (`0x514FA0`) and slot `0xF0` of the main window.
+    add_child(windows, events, MAIN_WINDOW, scene);
+    bring_to_front(&mut lock(windows), MAIN_WINDOW, scene);
+    #[allow(clippy::cast_precision_loss)]
+    let area = [0.0, 0.0, width as f32, height as f32];
+    if !set_rect_float_with(windows, events, scene, AREA_PROPERTY, area) {
+        return None;
+    }
+    // Slot `0x54` (`0x513680`) stores the id without a message.
+    lock(windows).windows.get_mut(&scene)?.id = SCENE_WINDOW_ID;
+    Some(scene)
+}
+
+/// `GameUtils_InitSceneWindowImpl`. The display mode (`0x60E6A0`, set by
+/// `0x60E550`) comes from `resolution` in `Options.ini`.
+pub(crate) fn init_scene_window() {
+    let size = std::env::var_os("OPENHOOD_USER_DIR")
+        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
+        .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)));
+    let created =
+        size.and_then(|(width, height)| init_scene_with(&WINDOWS, &send_to_script, width, height));
+    if created.is_none() {
+        crate::saved_native_reader::record_unimplemented("GameUtils_InitSceneWindowImpl");
+    }
+}
+
+/// The width and height of the single `resolution = W H R` entry in the
+/// `[options]` section.
+fn display_size(profile: &str) -> Option<(i32, i32)> {
+    let profile = profile.strip_prefix('\u{feff}').unwrap_or(profile);
+    let mut in_options = false;
+    let mut found = None;
+    for line in profile.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_options = line.eq_ignore_ascii_case("[options]");
+            continue;
+        }
+        let Some((key, text)) = line.split_once('=') else {
+            continue;
+        };
+        if !in_options || !key.trim().eq_ignore_ascii_case("resolution") {
+            continue;
+        }
+        let mut parts = text.split_whitespace().map(str::parse::<i32>);
+        let (Some(Ok(width)), Some(Ok(height))) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        if found.replace((width, height)).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
 /// `UIManager_DestroyLayoutImpl` (`0x77A570`); TS3W ignores a handle
 /// without a layout.
 pub(crate) fn destroy_layout(layout: u32) {
@@ -2069,6 +2179,53 @@ mod tests {
         assert!(set(SCROLLBAR_TARGET, 30));
         assert!(set(SCROLLBAR_ARROW, 0));
         assert!(!set(SCROLLBAR_TARGET, 31));
+    }
+
+    #[test]
+    fn the_scene_window_fills_the_display_as_ts3w_does() {
+        let registry = hierarchy();
+        let top = registry.windows[&MAIN_WINDOW].children[0];
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let scene = init_scene_with(&windows, &events, 1024, 768).unwrap();
+        assert_eq!(*posted.borrow(), [load_event(LOAD_EVENT, scene)]);
+        let registry = lock(&windows);
+        assert_eq!(registry.windows[&MAIN_WINDOW].children, [top, scene]);
+        let window = &registry.windows[&scene];
+        assert_eq!(window.id, SCENE_WINDOW_ID);
+        assert_eq!(window.custom, SCENE_CUSTOM_CONTROL);
+        assert_eq!(window.class, 0x03aa_4128);
+        assert!(window.attached);
+        assert_eq!(
+            window.properties[&AREA_PROPERTY],
+            PropertyValue::Rect([0.0, 0.0, 1024.0, 768.0])
+        );
+        assert_eq!(
+            registry.child(MAIN_WINDOW, SCENE_WINDOW_ID, false),
+            Some(scene)
+        );
+        assert_eq!(
+            display_size("[Options]\r\nresolution = 1024 768 0\r\nfullscreen = 0\r\n"),
+            Some((1024, 768))
+        );
+        assert_eq!(display_size("[Options]\nresolution = 1024\n"), None);
+        assert_eq!(display_size("[other]\nresolution = 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn bring_to_front_keeps_leading_children_first() {
+        let mut registry = WindowRegistry::new();
+        let lead = registry.add_native(0, 0x10, true).unwrap();
+        let first = registry.add_native(0, 0x11, false).unwrap();
+        let second = registry.add_native(0, 0x12, false).unwrap();
+        let order = |registry: &WindowRegistry| registry.windows[&MAIN_WINDOW].children.clone();
+        let before = order(&registry);
+        bring_to_front(&mut registry, MAIN_WINDOW, first);
+        assert_eq!(*order(&registry).last().unwrap(), first);
+        bring_to_front(&mut registry, MAIN_WINDOW, lead);
+        assert_eq!(order(&registry)[0], lead);
+        assert!(before.contains(&second));
     }
 
     #[test]
