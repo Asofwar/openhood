@@ -338,15 +338,20 @@ mod bridge {
     /// The index record of a saved object's model box, as built when the
     /// object joins its group on load: the box centre and bounding radius.
     /// `None` when the object has no such record or OpenHood cannot build
-    /// it. A Sim, an object without a Model component and an object in a
-    /// parent's slot (whose record may be built in another way) give `None`,
-    /// as do models without readable bounds.
+    /// it. A Sim, an object without a Model component and models without
+    /// readable bounds give `None`.
+    ///
+    /// The loader restores slot attachments within a manager before any
+    /// object joins it, so a child's record stands at the parent's world
+    /// pose times the slot's static frame times the child's local pose,
+    /// which `world_pose` composes. An attachment to a parent in another
+    /// group may be skipped on load, so such a child gives `None`.
     pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         if object.spatial.sim
             || !object.spatial.model
-            || object.transform?.parent.is_some()
             || reader.spatial_shapes.contains_key(&guid)
+            || !attached_within_group(reader, guid)?
         {
             return None;
         }
@@ -361,6 +366,25 @@ mod bridge {
         };
         let item = body(source, state(reader, guid)?)?;
         Some((item.center, item.bound_squared.sqrt()))
+    }
+
+    /// Whether every ancestor of a saved object lies in the object's own
+    /// group; `None` for an unknown object or a chain longer than the world.
+    fn attached_within_group(reader: &Reader, guid: u64) -> Option<bool> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let group = object.group;
+        let mut parent = object.transform?.parent.map(|parent| parent.guid);
+        for _ in 0..reader.world.len() {
+            let Some(current) = parent else {
+                return Some(true);
+            };
+            let ancestor = reader.world.get(reader.world.handle_for_guid(current)?)?;
+            if ancestor.group != group {
+                return Some(false);
+            }
+            parent = ancestor.transform.and_then(|t| t.parent).map(|p| p.guid);
+        }
+        None
     }
 
     /// `World_CanSeeObjectImpl` (`0x78F090`).
