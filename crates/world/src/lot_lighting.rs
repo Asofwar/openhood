@@ -856,6 +856,115 @@ impl WallPart {
     }
 }
 
+/// `0x6AB1B0`: the edge key of a wall of `kind` between room-local cells
+/// `a` and `b`. Both sides of one wall get the same key: kind 1 moves the
+/// edge one cell along `z`, kind 2 along `x`. Bytes from low: least `x`,
+/// least `z`, greatest `x`, greatest `z`.
+pub fn wall_edge_key(kind: u32, a: [i32; 2], b: [i32; 2]) -> u32 {
+    let (mut x0, mut x1) = (a[0].min(b[0]) as u32, a[0].max(b[0]) as u32);
+    let (mut z0, mut z1) = (a[1].min(b[1]) as u32, a[1].max(b[1]) as u32);
+    match kind {
+        1 => (z0, z1) = (z0.wrapping_add(1), z1.wrapping_add(1)),
+        2 => (x0, x1) = (x0.wrapping_add(1), x1.wrapping_add(1)),
+        _ => {}
+    }
+    (z1 & 0xFF) << 24 | (x1 & 0xFF) << 16 | (z0 & 0xFF) << 8 | (x0 & 0xFF)
+}
+
+/// Strip sizes of `Lighting/WallTexelPool` by detail (`0xFF36DC`, `0xFF36E8`).
+const POOL_SIZES: [[u32; 2]; 3] = [[256, 128], [512, 256], [1024, 512]];
+
+/// `Lighting/WallTexelPool` (`0x6A90E0`, `0x6AC4F0`): wall texels of one
+/// detail, shared by every room of the level, in strips one wall high
+/// (`3t + 1`, `t` from `0xFF36AC`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WallTexelPool {
+    width: u32,
+    strip: u32,
+    free: Vec<u32>,
+}
+
+impl WallTexelPool {
+    /// An empty pool for `detail` (`0x6AC350`).
+    pub fn new(detail: usize) -> Self {
+        let [width, height] = POOL_SIZES[detail];
+        let strip = 3 * DETAILS[detail].texels_per_cell + 1;
+        Self {
+            width,
+            strip,
+            free: vec![width; (height / strip) as usize],
+        }
+    }
+
+    fn try_place(&mut self, width: u32) -> Option<[u32; 4]> {
+        let i = self.free.iter().position(|&free| free >= width)?;
+        let x = self.width - self.free[i];
+        let y = self.strip * i as u32;
+        self.free[i] -= width;
+        Some([
+            x,
+            y,
+            x.wrapping_add(width).wrapping_sub(1),
+            y + self.strip - 1,
+        ])
+    }
+
+    /// `0x6AC480` (`0x6AC3E0`): the first strip with `width` texels left;
+    /// when none has, the pool starts over and tries once more, and a
+    /// wall wider than a strip gets the empty rectangle. Returns the first
+    /// and last texel, `x` then `y`.
+    pub fn place(&mut self, width: u32) -> [u32; 4] {
+        if let Some(rect) = self.try_place(width) {
+            return rect;
+        }
+        self.free.fill(self.width);
+        self.try_place(width).unwrap_or([0; 4])
+    }
+}
+
+impl WallPart {
+    /// `0x6AC000` with `0x6A94A0`: the part takes pool texels when layer 2
+    /// is set in a room with flag `+0x18`, layer 1 otherwise.
+    pub fn takes_texels(&self, room_flag: bool) -> bool {
+        self.layers[if room_flag { 2 } else { 1 }]
+    }
+
+    /// `0x6AB0E0`: places each detail in its pool (`0x69E660`).
+    pub fn place(&mut self, pools: &mut [WallTexelPool; 3]) {
+        for (detail, pool) in self.details.iter_mut().zip(pools) {
+            let [x, y, ..] = pool.place(detail.size[0]);
+            detail.origin = [x as u16, y as u16];
+        }
+    }
+
+    /// `0x6ABF10`: whether the occluder of this part may be skipped
+    /// (`+0xEC & 1`). The edge key goes into `seen`, which a room solve
+    /// clears (`0x6A1DE0`); a key already there means the wall's other side
+    /// came first. Otherwise the part is skippable when both ends lie off
+    /// the room's inner cells `1..size − 1`. `corner` is the room corner
+    /// `+0x1C`, `+0x24`, `size` its `+0xC0`, `+0xC4`.
+    pub fn skippable(
+        &self,
+        seen: &mut std::collections::HashSet<u32>,
+        corner: [u32; 2],
+        size: [u32; 2],
+    ) -> bool {
+        let (dx, dz) = PART_STEPS[self.kind as usize];
+        let n = self.rows as i32;
+        let a = [
+            self.cell[0].wrapping_sub(corner[0]) as i32,
+            self.cell[1].wrapping_sub(corner[1]) as i32,
+        ];
+        let b = [a[0] + dx * n, a[1] + dz * n];
+        if !seen.insert(wall_edge_key(self.kind, a, b)) {
+            return true;
+        }
+        let [w, h] = size.map(|s| s as i32 - 1);
+        let off = |[x, z]: [i32; 2]| !(x >= 1 && z >= 1 && x <= w && z <= h);
+        off(a) && off(b)
+    }
+}
+
 /// A cell of the solver grid (`+0x260`) as room walls read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightingCell {
@@ -2661,6 +2770,54 @@ mod tests {
         assert_eq!(wide.chunk_samples(5, 0).len(), 6);
         assert_eq!(wide.chunk_samples(4, 0)[0].texel, [102, 202]);
         assert_eq!(wide.chunk_samples(4, 0)[1].texel, [103, 202]);
+    }
+
+    #[test]
+    fn wall_texel_pools_fill_strips_and_start_over() {
+        let mut pool = WallTexelPool::new(0);
+        assert_eq!(pool.free.len(), 32);
+        assert_eq!(pool.place(200), [0, 0, 199, 3]);
+        assert_eq!(pool.place(100), [0, 4, 99, 7]);
+        assert_eq!(pool.place(56), [200, 0, 255, 3]);
+        assert_eq!(pool.place(300), [0; 4]);
+        assert_eq!(WallTexelPool::new(1).free.len(), 36);
+        assert_eq!(WallTexelPool::new(2).free.len(), 39);
+        let mut full = WallTexelPool::new(2);
+        full.free.fill(0);
+        assert_eq!(full.place(10), [0, 0, 9, 12]);
+
+        let mut part = WallPart::new(0, [3, 5], 2, 0.0, [false; 7], [1, 2, 4], identity());
+        let mut pools = [0, 1, 2].map(WallTexelPool::new);
+        pools[1].place(20);
+        part.place(&mut pools);
+        assert_eq!(part.details.map(|d| d.origin), [[0, 0], [20, 0], [0, 0]]);
+        assert!(!part.takes_texels(false));
+        part.layers[2] = true;
+        assert!(part.takes_texels(true));
+    }
+
+    #[test]
+    fn both_sides_of_a_wall_share_one_edge_key() {
+        assert_eq!(wall_edge_key(0, [2, 4], [5, 4]), 0x0405_0402);
+        assert_eq!(
+            wall_edge_key(1, [2, 3], [5, 3]),
+            wall_edge_key(0, [2, 4], [5, 4])
+        );
+        assert_eq!(
+            wall_edge_key(2, [1, 2], [1, 4]),
+            wall_edge_key(3, [2, 2], [2, 4])
+        );
+        assert_eq!(wall_edge_key(4, [1, 3], [3, 1]), 0x0303_0101);
+
+        let layers = [false; 7];
+        let m = identity();
+        let inner = WallPart::new(0, [12, 14], 2, 0.0, layers, [1, 1, 1], m);
+        let other = WallPart::new(1, [12, 13], 2, 0.0, layers, [1, 1, 1], m);
+        let border = WallPart::new(0, [10, 10], 4, 0.0, layers, [1, 1, 1], m);
+        let mut seen = std::collections::HashSet::new();
+        assert!(!inner.skippable(&mut seen, [10, 10], [5, 6]));
+        assert!(other.skippable(&mut seen, [10, 10], [5, 6]));
+        assert!(border.skippable(&mut seen, [10, 10], [5, 6]));
     }
 
     #[test]
