@@ -434,6 +434,18 @@ fn native_forwarder(
                 AbiKind::Aggregate(72), &[Scalar("u32")],
                 "NativeAggregate72(crate::saved_native_reader::replan_route(_arg0))",
             ),
+            ("ScriptCore.Route", "Route_ReplanFromPosition") => (
+                AbiKind::Aggregate(72), &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "NativeAggregate72(crate::saved_native_reader::replan_route_from_position(_arg0, crate::native::read_vector3(_arg1.0)))",
+            ),
+            ("ScriptCore.Route", "Route_GetDestPoint") => (
+                Scalar("i8"), &[Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_dest_point(_arg0, _arg1) }",
+            ),
+            ("ScriptCore.Route", "Route_StopFollowingRoute") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("i32")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.stop_following(_arg1)).unwrap_or(false))",
+            ),
             ("ScriptCore.Random", "Random_NextDoubleImpl") => (
                 Scalar("f64"), &[], "crate::random::next_double()",
             ),
@@ -1786,6 +1798,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     0 | 1
                                 )
                                 | ("ScriptCore.Objects", "Objects_SetPosition", 1)
+                                | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
                                     "ScriptCore.World",
@@ -2966,6 +2979,41 @@ mod tests {
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_replan_from_position_dest_point_and_stop_of_saved_routes() {
+        for (entry, ret, arguments, call) in [
+            (
+                "Route_ReplanFromPosition",
+                "aggregate:72",
+                json!([{"name": "route", "kind": "u32"}, {"name": "position", "kind": "aggregate:12"}]),
+                "replan_route_from_position(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            (
+                "Route_GetDestPoint",
+                "i8",
+                json!([{"name": "route", "kind": "u32"}, {"name": "position", "kind": "ptr"}]),
+                "crate::native::write_route_dest_point(_arg0, _arg1)",
+            ),
+            (
+                "Route_StopFollowingRoute",
+                "i8",
+                json!([{"name": "route", "kind": "u32"}, {"name": "mode", "kind": "i32"}]),
+                "route.stop_following(_arg1)).unwrap_or(false)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_unimplemented"),
+                "{entry}"
+            );
         }
     }
 
