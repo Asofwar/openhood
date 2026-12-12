@@ -279,6 +279,7 @@ namespace OpenHood.Compat
 
             Assembly scriptCore = Assembly.Load("ScriptCore");
             Construct(scriptCore, "ScriptCore.Simulator");
+            Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");

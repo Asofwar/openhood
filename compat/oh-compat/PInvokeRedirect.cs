@@ -283,8 +283,8 @@ namespace OpenHood.Compat
             }
         }
 
-        // The locale and logo suffix also come back through the variant
-        // marshaler, whose managed side always yields null.
+        // Localized strings, the locale and logo suffixes also come back
+        // through the variant marshaler, whose managed side always yields null.
         private static void AdjustLocalizedStringReturns(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
@@ -297,13 +297,15 @@ namespace OpenHood.Compat
             {
                 var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
                 if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name)
-                    || (import.EntryPoint != "LocalizedStringService_GetLocale"
+                    || (import.EntryPoint != "LocalizedStringService_GetLocalizedStringByUInt64"
+                        && import.EntryPoint != "LocalizedStringService_GetLocalizedStringByString"
+                        && import.EntryPoint != "LocalizedStringService_GetLocale"
                         && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffix"
                         && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffixEP"))
                     continue;
                 var result = method.MethodReturnType;
                 var variant = result.MarshalInfo as CustomMarshalInfo;
-                if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count != 0
+                if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count > 1
                     || variant == null || variant.ManagedType == null
                     || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");

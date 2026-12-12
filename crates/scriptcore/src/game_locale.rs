@@ -137,9 +137,205 @@ pub(crate) fn localized_logo_suffix(expansion: bool) -> *mut std::ffi::c_void {
     managed(&suffix.encode_utf16().collect::<Vec<_>>())
 }
 
+/// Locales in the order of the service's table (`0x1152D30`); a string
+/// key's high byte is the index of its locale.
+const LOCALES: [&str; 23] = [
+    "en-us", "zh-cn", "zh-tw", "cs-cz", "da-dk", "nl-nl", "fi-fi", "fr-fr", "de-de", "el-gr",
+    "hu-hu", "it-it", "ja-jp", "ko-kr", "no-no", "pl-pl", "pt-pt", "pt-br", "ru-ru", "es-es",
+    "es-mx", "sv-se", "th-th",
+];
+
+/// `0x59ABA0`: the table index of a locale, 0 when it is not listed.
+fn locale_index(locale: &str) -> u8 {
+    LOCALES
+        .iter()
+        .position(|&listed| listed == locale)
+        .map_or(0, |index| index as u8)
+}
+
+/// `0x59AC00`: the locale whose tables follow the service locale's own.
+fn fallback_locale(locale: &str) -> &str {
+    match locale {
+        "es-mx" => "es-es",
+        "zh-cn" | "zh-tw" | "ja-jp" | "ko-kr" => "en-us",
+        other => other,
+    }
+}
+
+/// The string tables of the service locale, merged in lookup order.
+pub(crate) struct LocalizedStrings {
+    /// The first nonempty string of each key and whether the first table
+    /// held it.
+    strings: std::collections::HashMap<u64, (bool, String)>,
+    japanese: bool,
+}
+
+impl LocalizedStrings {
+    /// Merges tables in the order `0x59BDE0` lists them: the locale's own,
+    /// then those of its fallback.
+    pub(crate) fn new<'a>(
+        locale: &str,
+        tables: impl IntoIterator<Item = &'a oh_formats::stbl::StringTable>,
+    ) -> Self {
+        let mut strings = std::collections::HashMap::new();
+        for (index, table) in tables.into_iter().enumerate() {
+            for (key, text) in table.iter().filter(|(_, text)| !text.is_empty()) {
+                strings
+                    .entry(key)
+                    .or_insert_with(|| (index == 0, text.to_owned()));
+            }
+        }
+        Self {
+            strings,
+            japanese: locale == "ja-jp",
+        }
+    }
+
+    /// `0x59C5B0`: the string of a key, or an empty string. A string from
+    /// any table but the first spells the copyright sign `(C)` outside
+    /// Japanese.
+    pub(crate) fn text(&self, key: u64) -> String {
+        match self.strings.get(&key) {
+            Some((true, text)) => text.clone(),
+            Some((false, text)) if self.japanese => text.clone(),
+            Some((false, text)) => text.replace('\u{a9}', "(C)"),
+            None => String::new(),
+        }
+    }
+}
+
+/// `0x7CFE40`: FNV-1 64 over the UTF-16 units of a name, each lowered by
+/// CRT `towlower`, which in the C locale changes only `A`-`Z`.
+pub(crate) fn string_key(name: &[u16]) -> u64 {
+    name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &unit| {
+        let lowered = u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_lowercase()));
+        hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(lowered)
+    })
+}
+
+fn load_strings() -> Option<LocalizedStrings> {
+    let locale = String::from_utf16_lossy(&service_locale(&configured()));
+    let vfs = crate::resources::player_vfs().ok()?;
+    let ordered = vfs.type_by_precedence(oh_formats::types::STBL);
+    let own = locale_index(&locale);
+    let fallback = locale_index(fallback_locale(&locale));
+    let mut ids = vec![own];
+    if fallback != own {
+        ids.push(fallback);
+    }
+    let mut tables = Vec::new();
+    for id in ids {
+        for entry in ordered
+            .iter()
+            .filter(|entry| (entry.tgi().instance >> 56) as u8 == id)
+        {
+            // A table that cannot be read keeps its place and holds nothing.
+            let table = vfs
+                .read(entry)
+                .ok()
+                .and_then(|bytes| oh_formats::stbl::parse(&bytes).ok())
+                .unwrap_or_else(|| oh_formats::stbl::parse(&EMPTY_TABLE).expect("empty STBL"));
+            tables.push(table);
+        }
+    }
+    Some(LocalizedStrings::new(&locale, &tables))
+}
+
+const EMPTY_TABLE: [u8; 17] = [
+    b'S', b'T', b'B', b'L', 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+fn strings() -> Option<&'static LocalizedStrings> {
+    static STRINGS: std::sync::OnceLock<Option<LocalizedStrings>> = std::sync::OnceLock::new();
+    STRINGS.get_or_init(load_strings).as_ref()
+}
+
+/// `LocalizedStringService_GetLocalizedStringByUInt64` (`0x743790`).
+pub(crate) fn localized_string(key: u64) -> *mut std::ffi::c_void {
+    let Some(strings) = strings() else {
+        crate::saved_native_reader::record_initialization_stub(
+            "LocalizedStringService_GetLocalizedStringByUInt64",
+        );
+        return std::ptr::null_mut();
+    };
+    managed(&strings.text(key).encode_utf16().collect::<Vec<_>>())
+}
+
+/// `LocalizedStringService_GetLocalizedStringByString` (`0x7437E0`).
+pub(crate) fn localized_string_by_name(name: &[u16]) -> *mut std::ffi::c_void {
+    let Some(strings) = strings() else {
+        crate::saved_native_reader::record_initialization_stub(
+            "LocalizedStringService_GetLocalizedStringByString",
+        );
+        return std::ptr::null_mut();
+    };
+    managed(
+        &strings
+            .text(string_key(name))
+            .encode_utf16()
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{fallback_locale, locale_index, string_key, LocalizedStrings};
     use super::{logo_suffix, service_locale};
+
+    fn table(entries: &[(u64, &str)]) -> oh_formats::stbl::StringTable {
+        let mut bytes = vec![b'S', b'T', b'B', b'L', 2, 0, 0];
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0; 6]);
+        for (key, text) in entries {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            bytes.extend_from_slice(&key.to_le_bytes());
+            bytes.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for unit in units {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        oh_formats::stbl::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn the_first_nonempty_string_answers_and_later_tables_spell_the_copyright() {
+        let tables = [
+            table(&[(1, "один ©"), (2, "")]),
+            table(&[(2, "два ©"), (1, "иное"), (3, "три")]),
+        ];
+        let strings = LocalizedStrings::new("ru-ru", &tables);
+        assert_eq!(strings.text(1), "один ©");
+        assert_eq!(strings.text(2), "два (C)");
+        assert_eq!(strings.text(3), "три");
+        assert_eq!(strings.text(4), "");
+        let japanese = LocalizedStrings::new("ja-jp", &tables);
+        assert_eq!(japanese.text(2), "два ©");
+    }
+
+    #[test]
+    fn locales_take_their_table_index_and_fallback() {
+        assert_eq!(locale_index("ru-ru"), 0x12);
+        assert_eq!(locale_index("es-mx"), 0x14);
+        assert_eq!(locale_index("tr-tr"), 0);
+        assert_eq!(fallback_locale("es-mx"), "es-es");
+        assert_eq!(fallback_locale("ko-kr"), "en-us");
+        assert_eq!(fallback_locale("ru-ru"), "ru-ru");
+    }
+
+    #[test]
+    fn string_keys_hash_lowered_units_with_fnv1() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(string_key(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(
+            string_key(&units("A")),
+            0xcbf2_9ce4_8422_2325_u64.wrapping_mul(0x0100_0000_01b3) ^ 0x61
+        );
+        assert_eq!(
+            string_key(&units("Gameplay/X")),
+            string_key(&units("gameplay/x"))
+        );
+        assert_ne!(string_key(&units("Ж")), string_key(&units("ж")));
+    }
 
     #[test]
     fn the_service_keeps_five_lowered_units_of_the_locale() {

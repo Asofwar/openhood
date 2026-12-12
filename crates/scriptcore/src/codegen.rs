@@ -937,6 +937,14 @@ fn native_forwarder(
                 &[Scalar("f32")],
                 "crate::travel_settings::set_minimum_boat_distance(_arg0);",
             ),
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByUInt64") => {
+            (Pointer, &[Scalar("u64")], "crate::game_locale::localized_string(_arg0)")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByString") => (
+            Pointer,
+            &[AbiKind::WideString],
+            "unsafe { crate::native::localized_string_by_name(_arg0) }",
+        ),
         ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocale") => {
             (Pointer, &[], "crate::game_locale::locale()")
         }
@@ -2521,24 +2529,37 @@ mod tests {
 
     #[test]
     fn binds_the_locale_and_logo_suffixes() {
-        for (entry, call) in [
+        for (entry, call, arguments) in [
+            (
+                "LocalizedStringService_GetLocalizedStringByUInt64",
+                "crate::game_locale::localized_string(_arg0)",
+                json!([{"name": "key", "kind": "u64"}]),
+            ),
+            (
+                "LocalizedStringService_GetLocalizedStringByString",
+                "unsafe { crate::native::localized_string_by_name(_arg0) }",
+                json!([{"name": "key", "kind": "wstr"}]),
+            ),
             (
                 "LocalizedStringService_GetLocale",
                 "crate::game_locale::locale()",
+                json!([]),
             ),
             (
                 "LocalizedStringService_GetLocalizedLogoSuffix",
                 "crate::game_locale::localized_logo_suffix(false)",
+                json!([]),
             ),
             (
                 "LocalizedStringService_GetLocalizedLogoSuffixEP",
                 "crate::game_locale::localized_logo_suffix(true)",
+                json!([]),
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
             declaration["assembly"] = json!("ScriptCore");
             declaration["class"] = json!("ScriptCore.LocalizedStringService");
-            declaration["arguments"] = json!([]);
+            declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
         }

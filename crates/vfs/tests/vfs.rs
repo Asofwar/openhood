@@ -238,3 +238,49 @@ fn instance_matches_follow_package_priority_across_groups() {
     );
     assert!(vfs.instance_matches(OTHER.type_id, 9).is_empty());
 }
+
+#[test]
+fn type_by_precedence_meets_higher_packages_first_in_index_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("base.package");
+    let addon = temp.path().join("addon.package");
+    let low = Tgi { instance: 1, ..KEY };
+    let shared = Tgi { instance: 2, ..KEY };
+    let late = Tgi { instance: 9, ..KEY };
+    let early = Tgi { instance: 3, ..KEY };
+    package(
+        &base,
+        &[
+            (low, b"low", false),
+            (shared, b"old", false),
+            (OTHER, b"x", false),
+        ],
+    );
+    package(
+        &addon,
+        &[
+            (late, b"late", false),
+            (shared, b"new", false),
+            (early, b"early", false),
+        ],
+    );
+    let vfs = Vfs::with_cache(
+        vec![Source::new(base, 0), Source::new(addon, 10)],
+        &temp.path().join("index"),
+    )
+    .unwrap();
+    let order: Vec<_> = vfs
+        .type_by_precedence(KEY.type_id)
+        .iter()
+        .map(|entry| (entry.tgi(), vfs.read(entry).unwrap().into_owned()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (late, b"late".to_vec()),
+            (shared, b"new".to_vec()),
+            (early, b"early".to_vec()),
+            (low, b"low".to_vec()),
+        ]
+    );
+}

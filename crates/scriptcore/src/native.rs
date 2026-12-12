@@ -117,6 +117,16 @@ pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
     (units.len() < 32_767).then(|| OsString::from_wide(&units))
 }
 
+/// `LocalizedStringService_GetLocalizedStringByString`; a null name hashes
+/// as an empty one.
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+#[cfg(native_stubs)]
+pub(super) unsafe fn localized_string_by_name(pointer: *const u16) -> *mut std::ffi::c_void {
+    let name = unsafe { read_string(pointer, usize::MAX) }.unwrap_or_default();
+    crate::game_locale::localized_string_by_name(&name)
+}
+
 /// `UIManager_SetStringPropertyImpl`; TS3W ignores a null string (`0x77BB03`).
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.

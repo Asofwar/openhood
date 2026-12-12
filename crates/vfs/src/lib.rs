@@ -244,6 +244,15 @@ impl Vfs {
         matches
     }
 
+    /// Winning resources of a type in the order a search through the
+    /// mounted packages meets their keys: from the highest-priority package
+    /// down, and in index order within a package.
+    pub fn type_by_precedence(&self, type_id: u32) -> Vec<ResourceRef> {
+        let mut matches: Vec<_> = self.iter_type(type_id).collect();
+        matches.sort_unstable_by_key(|row| (Reverse(row.package), row.entry));
+        matches
+    }
+
     /// Visits every mounted copy of a resource type, including shadowed keys.
     ///
     /// The visitor receives the source priority, the exact key and bytes or a
