@@ -4873,6 +4873,20 @@ pub(crate) fn query_in_range(
                 });
             (guid, range, query_visible, node)
         }));
+        // An object created after load enters the index when it joins a
+        // group and moves with its transform setters, which the reader does
+        // not track. One that may be in range leaves the answer unsupported.
+        let mut joined: Vec<u64> = reader
+            .dynamic
+            .iter()
+            .filter(|(guid, dynamic)| {
+                dynamic.manager.is_some() && !reader.spatial_guids.contains(guid)
+            })
+            .map(|(&guid, _)| guid)
+            .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
+            .collect();
+        joined.sort_unstable();
+        candidates.uncertain.extend(joined);
     })
     .map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
