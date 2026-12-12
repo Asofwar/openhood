@@ -958,6 +958,17 @@ fn native_forwarder(
         ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffixEP") => {
             (Pointer, &[], "crate::game_locale::localized_logo_suffix(true)")
         }
+        ("ScriptCore.EAText", "EAText_GetMoneyString") => {
+            (Pointer, &[Scalar("i64")], "crate::ea_text::money_string(_arg0)")
+        }
+        ("ScriptCore.EAText", "EAText_GetNumberString") => {
+            (Pointer, &[Scalar("f64")], "crate::ea_text::number_string(_arg0)")
+        }
+        ("ScriptCore.EAText", "EAText_GetTimeString") => (
+            Pointer,
+            &[Scalar("i32"), Scalar("i32"), Scalar("i32"), Scalar("i8")],
+            "crate::ea_text::time_string(_arg0, _arg1, _arg2, _arg3 != 0)",
+        ),
         ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
             Pointer,
             &[AbiKind::WideString],
@@ -2563,6 +2574,39 @@ mod tests {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
             declaration["assembly"] = json!("ScriptCore");
             declaration["class"] = json!("ScriptCore.LocalizedStringService");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_text_formatting_natives() {
+        for (entry, call, arguments) in [
+            (
+                "EAText_GetMoneyString",
+                "crate::ea_text::money_string(_arg0)",
+                json!([{"name": "amount", "kind": "i64"}]),
+            ),
+            (
+                "EAText_GetNumberString",
+                "crate::ea_text::number_string(_arg0)",
+                json!([{"name": "number", "kind": "f64"}]),
+            ),
+            (
+                "EAText_GetTimeString",
+                "crate::ea_text::time_string(_arg0, _arg1, _arg2, _arg3 != 0)",
+                json!([
+                    {"name": "hour", "kind": "i32"},
+                    {"name": "minute", "kind": "i32"},
+                    {"name": "second", "kind": "i32"},
+                    {"name": "useTwelveHourClock", "kind": "i8"}
+                ]),
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.EAText");
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
