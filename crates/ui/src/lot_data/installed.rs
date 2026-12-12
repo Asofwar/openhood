@@ -305,9 +305,10 @@ pub(super) fn read_lot_with_ground_context(
         Ok(mut rooms) => {
             let frame = room_lights::world_to_lot(descriptor.origin, descriptor.heading);
             let lit = std::mem::take(&mut object_recipes.lit);
+            let nodes = std::mem::take(&mut object_recipes.pose_nodes);
             rooms
                 .lighting
-                .set_lights(room_lights::read(&package, lit, frame));
+                .set_lights(room_lights::read(&package, lit, nodes, frame));
             Some(rooms)
         }
         Err(error) => {
@@ -767,6 +768,8 @@ pub(super) struct ObjectAppearance {
     pub recipes: BTreeMap<Tgi, Recipe>,
     /// Objects with a Lighting component, in stream order.
     lit: Vec<room_lights::LitPlacement>,
+    /// Saved poses of all placed objects, by native id.
+    pose_nodes: BTreeMap<u64, room_lights::PoseNode>,
 }
 
 fn read_objects(
@@ -864,8 +867,24 @@ fn read_objects(
                 dimmer: placement.lighting_dimmer.unwrap_or(1.0),
                 color: placement.lighting_color,
                 visible: !matches!(placement.visual_state_flags, Some(f) if f & 1 == 0),
-                attached: transform.parent.is_some(),
+                native_id: placement.prefix.id,
+                parent: transform.parent,
             });
+        }
+        if let Some(transform) = placement.transform.as_ref() {
+            recipes.pose_nodes.insert(
+                placement.prefix.id,
+                room_lights::PoseNode {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    parent: transform.parent,
+                    slots: placement
+                        .slots_ref
+                        .and_then(|ordinal| keys.keys.get(&ordinal))
+                        .copied()
+                        .filter(|key| key.type_id == types::RSLT),
+                },
+            );
         }
         let Some(model) = keys
             .keys
