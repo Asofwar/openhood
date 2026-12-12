@@ -4657,29 +4657,103 @@ pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
         .map_or(std::ptr::null_mut(), |lookup| lookup(guid, pre_init))
 }
 
+/// The body a Sim's Physics component builds when it joins its group.
 #[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SavedSpatialShape {
+    /// The human capsule, whatever the age.
     Human,
-    LittleDog([f32; 3]),
+    /// The species box of a non-human Sim.
+    Species(oh_formats::species_definitions::SpeciesBox),
 }
 
-/// Associates the original managed Sim species with its staged spatial components.
+/// CAS age and species flags of each saved Sim, from the outfit its Sim
+/// component names; `None` when that outfit cannot be read. The game loads
+/// the outfit before the Sim's body is built and picks the body from it.
+#[cfg(native_stubs)]
+static SAVED_SIM_FLAGS: Mutex<Option<HashMap<u64, Option<u32>>>> = Mutex::new(None);
+
+/// Records the CAS flags of the saved Sims of the world being loaded.
+#[cfg(native_stubs)]
+pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
+    if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
+        *saved = Some(flags);
+    }
+}
+
+/// The CAS flags (age, gender and species) a SIMO outfit names.
+#[cfg(native_stubs)]
+pub(crate) fn outfit_flags(bytes: &[u8]) -> Option<u32> {
+    let outfit = oh_formats::sim_presets::parse_simo(bytes).ok()?;
+    let appearance = outfit.appearance;
+    Some(appearance.age | appearance.gender | appearance.species.unwrap_or(0))
+}
+
+/// The body of a Sim with these flags: the capsule for a missing outfit or
+/// a human, the species box otherwise; `None` when the box cannot be read.
+#[cfg(native_stubs)]
+fn shape_for_flags(flags: Option<u32>) -> Option<SavedSpatialShape> {
+    use oh_formats::species_definitions::{is_human, species_box, RESOURCE_KEY};
+    let Some(flags) = flags.filter(|&flags| !is_human(flags)) else {
+        return Some(SavedSpatialShape::Human);
+    };
+    static DEFINITIONS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = DEFINITIONS
+        .get_or_init(|| {
+            crate::resources::read_installed_resource(RESOURCE_KEY)
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        })
+        .as_deref()?;
+    species_box(bytes, flags)
+        .ok()
+        .flatten()
+        .map(SavedSpatialShape::Species)
+}
+
+/// The body of a saved Sim chosen from its outfit, when the world staged it.
+#[cfg(native_stubs)]
+fn saved_sim_shape(guid: u64) -> Option<Option<SavedSpatialShape>> {
+    let saved = SAVED_SIM_FLAGS.lock().ok()?;
+    let flags = *saved.as_ref()?.get(&guid)?;
+    Some(shape_for_flags(flags))
+}
+
+/// The Sim body of `guid` in the index, if it is a Sim: the shape the
+/// managed side restored, or the one its saved outfit selects.
+#[cfg(native_stubs)]
+fn sim_shape(reader: &Reader, guid: u64) -> Option<SavedSpatialShape> {
+    if let Some(shape) = reader.spatial_shapes.get(&guid) {
+        return Some(*shape);
+    }
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    if !object.spatial.sim {
+        return None;
+    }
+    saved_sim_shape(guid).flatten()
+}
+
+/// Associates the original managed Sim species with its staged spatial
+/// components. A saved Sim keeps the body its outfit selects.
 #[cfg(native_stubs)]
 pub(super) fn set_human_spatial(guid: u64) -> i32 {
-    set_spatial_shape(guid, SavedSpatialShape::Human)
+    match saved_sim_shape(guid) {
+        Some(Some(shape)) => set_spatial_shape(guid, shape),
+        Some(None) => 0,
+        None => set_spatial_shape(guid, SavedSpatialShape::Human),
+    }
 }
 
 #[cfg(native_stubs)]
 pub(super) fn set_little_dog_spatial(guid: u64, flags: u32) -> i32 {
-    use oh_formats::species_definitions::{little_dog_box_center, RESOURCE_KEY};
-
-    let Some(center) = crate::resources::read_installed_resource(RESOURCE_KEY)
-        .ok()
-        .and_then(|bytes| little_dog_box_center(&bytes, flags).ok().flatten())
-    else {
-        return 0;
+    let shape = match saved_sim_shape(guid) {
+        Some(shape) => shape,
+        None => shape_for_flags(Some(flags)),
     };
-    set_spatial_shape(guid, SavedSpatialShape::LittleDog(center))
+    match shape {
+        Some(shape) => set_spatial_shape(guid, shape),
+        None => 0,
+    }
 }
 
 #[cfg(native_stubs)]
@@ -4739,44 +4813,51 @@ impl QueryCandidates {
     /// depth-first order of the tree. A node lists its records from the most
     /// recent insert or move, and saved records never move here (the reader
     /// refuses to move a saved object), so a later record comes first.
-    /// Matches whose node is unknown leave the whole set uncertain.
+    /// Matches without a proven place follow as uncertain.
     fn add_range_matches(&mut self, matches: impl IntoIterator<Item = RangeMatch>) {
         let mut inside = Vec::new();
+        let mut open = false;
         for (guid, range, query_visible, node) in matches {
             match range {
                 Some(true) if query_visible => inside.push((guid, node)),
                 Some(_) => (),
-                None => self.uncertain.push(guid),
+                None => {
+                    open = true;
+                    self.uncertain.push(guid);
+                }
             }
         }
-        // Records come in load order within a group, and a node lists its most
-        // recently inserted record first, so a later record precedes an earlier
-        // one there. The order in which groups load is not proven, so records
-        // of different groups sharing a node stay uncertain.
-        let ordered = inside
-            .iter()
-            .enumerate()
-            .map(|(order, (guid, node))| {
-                let (node, group) = node.clone()?;
-                Some((node, std::cmp::Reverse(order), group, *guid))
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(|mut ordered| {
-                ordered.sort();
-                ordered
-            })
-            .filter(|ordered| {
-                ordered
-                    .windows(2)
-                    .all(|pair| pair[0].0 != pair[1].0 || pair[0].2 == pair[1].2)
-            });
-        if let Some(ordered) = ordered {
-            self.confirmed
-                .extend(ordered.into_iter().map(|(_, _, _, guid)| guid));
-        } else {
-            self.uncertain
-                .extend(inside.into_iter().map(|(guid, _)| guid));
+        // Every record that passes is in the answer; the index walk only
+        // decides the order. Records come in load order within a group, and
+        // a node lists its most recently inserted record first, so a later
+        // record precedes an earlier one there. The order in which groups
+        // load is not proven, so records of a node holding several groups,
+        // and records whose node is unknown, have no known place: they
+        // follow as uncertain. The others keep their relative order.
+        let mut groups: HashMap<&IndexNode, HashSet<u64>> = HashMap::new();
+        for (_, node) in &inside {
+            if let Some((node, group)) = node {
+                groups.entry(node).or_default().insert(*group);
+            }
         }
+        let mut ordered = Vec::new();
+        let mut unplaced = Vec::new();
+        for (order, (guid, node)) in inside.iter().enumerate() {
+            match node {
+                Some((node, group)) if groups[node].len() == 1 => {
+                    ordered.push((node.clone(), std::cmp::Reverse(order), *group, *guid));
+                }
+                _ => unplaced.push(*guid),
+            }
+        }
+        ordered.sort();
+        // A lone member has its place whatever the walk.
+        if !open && ordered.is_empty() && unplaced.len() == 1 {
+            self.confirmed.append(&mut unplaced);
+        }
+        self.confirmed
+            .extend(ordered.into_iter().map(|(_, _, _, guid)| guid));
+        self.uncertain.extend(unplaced);
     }
 
     fn result<T>(
@@ -4853,7 +4934,7 @@ fn lot_candidates_reference(
         } else if object.group == reader.global_object_group && object.location.is_some() {
             // `0x749ADA` keeps the object when `(room == Location.room) as i32`
             // equals the requested room, so only rooms -1, 0 and 1 can match.
-            match reader.locations.get(&object.guid) {
+            match placed_location(reader, object) {
                 _ if !(-1..=1).contains(&room) => (),
                 Some(placed) if placed.lot != lot => (),
                 Some(_) if room == -1 => candidates.confirmed.push(object.guid),
@@ -4906,6 +4987,38 @@ fn lot_candidates_cached(reader: &Reader, lot: u64, room: i32, candidates: &mut 
             }
         }
     });
+}
+
+/// The placed Location a lot query reads for a global object. An object
+/// in a slot copies the lot, level and room of the root of its parent
+/// chain whenever it or its root moves, and the end of the world load sends
+/// every object that update after its root, so a slot child answers as its
+/// root does. Other objects read their own.
+#[cfg(native_stubs)]
+fn placed_location<'r>(
+    reader: &'r Reader,
+    object: &NativeObjectState,
+) -> Option<&'r SavedPlacedLocation> {
+    let mut parent = object.transform.and_then(|t| t.parent).map(|p| p.guid);
+    if parent.is_none() {
+        return reader.locations.get(&object.guid);
+    }
+    let mut root = object.guid;
+    for _ in 0..reader.world.len() {
+        let Some(current) = parent else {
+            return reader.locations.get(&root);
+        };
+        root = current;
+        parent = reader
+            .world
+            .handle_for_guid(current)
+            .and_then(|handle| reader.world.get(handle))
+            .and_then(|ancestor| ancestor.transform)
+            .and_then(|t| t.parent)
+            .map(|p| p.guid);
+    }
+    // A chain longer than the world is a cycle: no root to copy from.
+    None
 }
 
 /// The lot field of a Location (`+0x8`) is not loaded and starts at 0. TS3W
@@ -5218,7 +5331,7 @@ pub(crate) fn query_in_range(
 }
 
 /// The range query over every spatial record, kept as the reference for
-/// the cached path.
+/// the cached path: each record is built afresh and measured.
 #[cfg(native_stubs)]
 fn range_candidates_reference(
     reader: &Reader,
@@ -5232,65 +5345,7 @@ fn range_candidates_reference(
             .handle_for_guid(guid)
             .and_then(|handle| reader.world.get(handle))
             .is_some_and(|object| object.spatial.query_visible);
-        let shaped = reader
-            .spatial_shapes
-            .get(&guid)
-            .zip(reader.world.world_pose(guid));
-        if shaped.is_none() {
-            // A model box enters the index when its object joins the
-            // group on load, in the same order as a Sim capsule.
-            if let Some((box_center, bound)) = sight::model_box_record(reader, guid) {
-                let Some(node) = index_node(box_center, bound) else {
-                    return (guid, Some(false), query_visible, None);
-                };
-                let group = reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|handle| reader.world.get(handle))
-                    .map(|object| object.group);
-                let range = centre_in_range(box_center, center, radius);
-                return (guid, range, query_visible, group.map(|group| (node, group)));
-            }
-            let range = sight::unshaped_in_range(reader, guid, center, radius);
-            return (guid, range, query_visible, None);
-        }
-        let outside_index = shaped.is_some_and(|(shape, pose)| {
-            let center = human_shape_center(pose.position, pose.up);
-            matches!(shape, SavedSpatialShape::Human)
-                && center.into_iter().all(f32::is_finite)
-                && index_node(center, HUMAN_BOUNDING_RADIUS).is_none()
-        });
-        if outside_index {
-            // The index never holds a shape outside its cube, so no query finds it.
-            return (guid, Some(false), query_visible, None);
-        }
-        let range = shaped.and_then(|(shape, pose)| {
-            let capsule = human_in_range(pose.position, pose.up, center, radius);
-            match shape {
-                SavedSpatialShape::Human => capsule,
-                // An unbound native Sim link can still choose the default capsule.
-                SavedSpatialShape::LittleDog(local) => {
-                    let body = box_in_range(pose.transform_point(*local), center, radius);
-                    (body == capsule).then_some(body).flatten()
-                }
-            }
-        });
-        let node = reader
-            .spatial_shapes
-            .get(&guid)
-            .filter(|shape| matches!(shape, SavedSpatialShape::Human))
-            .zip(reader.world.world_pose(guid))
-            .and_then(|(_, pose)| {
-                let center = human_shape_center(pose.position, pose.up);
-                index_node(center, HUMAN_BOUNDING_RADIUS)
-            })
-            .zip(
-                reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|handle| reader.world.get(handle))
-                    .map(|object| object.group),
-            );
+        let (range, node) = RangeRecord::new(reader, guid).answer(center, radius);
         (guid, range, query_visible, node)
     }));
     // An object created after load enters the index when it joins a
@@ -5416,97 +5471,88 @@ impl QueryCache {
 enum RangeRecord {
     /// Never in range: no index record, or one the index cannot hold.
     Never,
-    /// A model box record entered on load.
-    ModelBox {
+    /// A record measured from its centre and, for a capsule, also from the
+    /// centre lowered by `drop`.
+    Measured {
         centre: [f32; 3],
-        node: IndexNode,
-        group: Option<u64>,
-    },
-    /// No restored shape and no model box.
-    Unshaped(sight::UnshapedReach),
-    /// A restored Sim capsule.
-    Human {
-        position: [f32; 3],
-        up: [f32; 3],
+        drop: f32,
+        /// Distance around the radius left open to rounding; zero when the
+        /// centre is built exactly as the game builds it.
+        margin: f32,
+        /// The index node and group, when known; they fix the order only.
         node: Option<(IndexNode, u64)>,
     },
-    /// A restored little dog: its body box centre and the default capsule.
-    LittleDog {
-        position: [f32; 3],
-        up: [f32; 3],
-        body: [f32; 3],
-    },
+    /// No record OpenHood can build: only a reach bound.
+    Unshaped(sight::UnshapedReach),
 }
 
 #[cfg(native_stubs)]
 impl RangeRecord {
-    /// Builds the record the reference range query measures for `guid`.
+    /// Builds the record the index holds for `guid`, choosing its shape as
+    /// the body is built on joining a group: Sim, then Model, then the
+    /// effect cube, then Tree, otherwise none.
     fn new(reader: &Reader, guid: u64) -> Self {
         let group = reader
             .world
             .handle_for_guid(guid)
             .and_then(|handle| reader.world.get(handle))
             .map(|object| object.group);
-        let shaped = reader
-            .spatial_shapes
-            .get(&guid)
-            .zip(reader.world.world_pose(guid));
-        let Some((shape, pose)) = shaped else {
-            if let Some((centre, bound)) = sight::model_box_record(reader, guid) {
-                return match index_node(centre, bound) {
-                    Some(node) => Self::ModelBox {
-                        centre,
-                        node,
-                        group,
-                    },
-                    None => Self::Never,
-                };
-            }
-            return Self::Unshaped(sight::unshaped_reach(reader, guid));
-        };
-        match shape {
-            SavedSpatialShape::Human => {
-                let centre = human_shape_center(pose.position, pose.up);
-                let node = index_node(centre, HUMAN_BOUNDING_RADIUS);
-                if centre.into_iter().all(f32::is_finite) && node.is_none() {
+        let measured = |centre: [f32; 3], bound: Option<f32>, drop: f32, exact: bool| {
+            let node = match bound {
+                Some(bound) => match index_node(centre, bound) {
+                    Some(node) => group.map(|group| (node, group)),
                     // The index never holds a shape outside its cube.
-                    return Self::Never;
-                }
-                Self::Human {
-                    position: pose.position,
-                    up: pose.up,
-                    node: node.zip(group),
-                }
+                    None if centre.into_iter().all(f32::is_finite) => return Self::Never,
+                    None => None,
+                },
+                None => None,
+            };
+            Self::Measured {
+                centre,
+                drop,
+                margin: if exact { 0.0 } else { rounding_margin(centre) },
+                node,
             }
-            SavedSpatialShape::LittleDog(local) => Self::LittleDog {
-                position: pose.position,
-                up: pose.up,
-                body: pose.transform_point(*local),
-            },
+        };
+        if let Some(shape) = sim_shape(reader, guid) {
+            let Some((item, exact)) = sight::sim_record(reader, guid, shape) else {
+                return Self::Unshaped(sight::UnshapedReach::Unknown);
+            };
+            let drop = match shape {
+                SavedSpatialShape::Human => -HUMAN_HALF_HEIGHT,
+                SavedSpatialShape::Species(_) => 0.0,
+            };
+            let bound = match shape {
+                SavedSpatialShape::Human => HUMAN_BOUNDING_RADIUS,
+                SavedSpatialShape::Species(_) => item.bound_squared.sqrt(),
+            };
+            return measured(item.center, Some(bound), drop, exact);
         }
+        if let Some((centre, bound, exact)) = sight::model_box_record(reader, guid) {
+            return measured(centre, Some(bound), 0.0, exact);
+        }
+        if let Some((centre, exact)) = sight::tree_record(reader, guid) {
+            // The tree record's bounding radius comes from a plant resource
+            // field OpenHood does not read, so its node and order are open.
+            return measured(centre, None, 0.0, exact);
+        }
+        Self::Unshaped(sight::unshaped_reach(reader, guid))
     }
 
-    /// The answer for one query, as the reference computes it.
+    /// The answer for one query.
     fn answer(&self, center: [f32; 3], radius: f32) -> (Option<bool>, Option<(IndexNode, u64)>) {
         match self {
             Self::Never => (Some(false), None),
-            Self::ModelBox {
+            Self::Measured {
                 centre,
+                drop,
+                margin,
                 node,
-                group,
             } => (
-                centre_in_range(*centre, center, radius),
-                group.map(|group| (node.clone(), group)),
+                record_in_range(*centre, *drop, center, radius, *margin),
+                node.clone(),
             ),
             Self::Unshaped(reach) => (reach.in_range(center, radius), None),
-            Self::Human { position, up, node } => {
-                (human_in_range(*position, *up, center, radius), node.clone())
-            }
-            Self::LittleDog { position, up, body } => {
-                let capsule = human_in_range(*position, *up, center, radius);
-                let body = box_in_range(*body, center, radius);
-                ((body == capsule).then_some(body).flatten(), None)
-            }
         }
     }
 
@@ -5515,16 +5561,22 @@ impl RangeRecord {
         use query_index::Reach;
         match self {
             Self::Never => Reach::Never,
-            Self::ModelBox { centre, .. } => Reach::Sphere {
-                centre: *centre,
-                extra: 0.0,
-            },
+            Self::Measured {
+                centre,
+                drop,
+                margin,
+                ..
+            } => {
+                if centre.iter().all(|value| value.is_finite()) {
+                    Reach::Sphere {
+                        centre: *centre,
+                        extra: drop.abs() + margin,
+                    }
+                } else {
+                    Reach::Always
+                }
+            }
             Self::Unshaped(reach) => reach.reach(),
-            Self::Human { position, up, .. } => Reach::Sphere {
-                centre: human_shape_center(*position, *up),
-                extra: HUMAN_HALF_HEIGHT,
-            },
-            Self::LittleDog { .. } => Reach::Always,
         }
     }
 }
@@ -5612,10 +5664,8 @@ impl LotCache {
                 cache.entries.push((object.guid, LotEntry::Member));
                 cache.by_group.entry(object.group).or_default().push(index);
             } else if object.location.is_some() {
-                let placed = reader
-                    .locations
-                    .get(&object.guid)
-                    .map(|placed| (placed.lot, placed.room));
+                let placed =
+                    placed_location(reader, object).map(|placed| (placed.lot, placed.room));
                 let exclusion = if placed.is_none() {
                     lot_exclusion(reader, object)
                 } else {
@@ -5631,29 +5681,47 @@ impl LotCache {
     }
 }
 
-/// Whether a record centre lies within the radius, left open where float
-/// rounding at the edge could decide it.
-fn centre_in_range(point: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
-    let distance = (0..3)
-        .map(|axis| (f64::from(point[axis]) - f64::from(query[axis])).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    if !distance.is_finite() || !radius.is_finite() {
+/// Whether a record lies within `radius` of `query` as the index tests it
+/// (`Query_GetObjectsInRange` with the record radius off): the squared
+/// distance from the centre, summed as `(dz² + dy²) + dx²` in single
+/// precision, and the same with `dy` moved by `drop` for a capsule; the
+/// record is in range unless both exceed `radius²`, so a NaN counts as in
+/// range. With a nonzero `margin` the answer stays open when the nearer
+/// distance lies within `margin` of the radius, or is not finite.
+fn record_in_range(
+    centre: [f32; 3],
+    drop: f32,
+    query: [f32; 3],
+    radius: f32,
+    margin: f32,
+) -> Option<bool> {
+    let dx = centre[0] - query[0];
+    let dy = centre[1] - query[1];
+    let dz = centre[2] - query[2];
+    let squared = |dy: f32| (dz * dz + dy * dy) + dx * dx;
+    let (upper, lower) = (squared(dy), squared(dy + drop));
+    let limit = radius * radius;
+    let inside = !(upper > limit && lower > limit);
+    if margin == 0.0 {
+        return Some(inside);
+    }
+    let nearest = f64::from(upper.min(lower)).sqrt();
+    if !nearest.is_finite() || !radius.is_finite() {
         return None;
     }
-    let radius = f64::from(radius);
-    if distance > radius + sight::RANGE_MARGIN {
-        Some(false)
-    } else if distance < radius - sight::RANGE_MARGIN {
-        Some(true)
-    } else {
-        None
-    }
+    ((nearest - f64::from(radius)).abs() > f64::from(margin)).then_some(inside)
 }
 
-fn box_in_range(position: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
-    let [dx, dy, dz]: [f32; 3] = std::array::from_fn(|axis| position[axis] - query[axis]);
-    compare_range(dx * dx + dy * dy + dz * dz, radius)
+/// Rounding room for a record centre OpenHood composes differently from the
+/// game (slot children): four units in the last place of its largest
+/// coordinate.
+fn rounding_margin(centre: [f32; 3]) -> f32 {
+    let largest = centre.into_iter().map(f32::abs).fold(0.0, f32::max);
+    if !largest.is_finite() {
+        return f32::INFINITY;
+    }
+    let ulp = f32::from_bits(largest.to_bits() + 1) - largest;
+    4.0 * ulp
 }
 
 const HUMAN_HALF_HEIGHT: f32 = 0.9;
@@ -5665,14 +5733,10 @@ const HUMAN_BOUNDING_RADIUS: f32 = HUMAN_HALF_HEIGHT + HUMAN_CAPSULE_RADIUS;
 const INDEX_SIZE: f32 = 4096.0;
 const INDEX_DEPTHS: i16 = 11;
 
-fn human_shape_center(position: [f32; 3], up: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|axis| position[axis] + HUMAN_HALF_HEIGHT * up[axis])
-}
-
 /// The node of the TS3W loose quadtree (`0x6811D0`) that holds a shape,
 /// as the child quadrants from the root. Child `k` is `2 * (z > cz) + (x > cx)`;
 /// a query visits a node's own list before its children in that order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct IndexNode(Vec<u8>);
 
 /// Follows `0x6818F0`: a shape outside the index area or larger than it is
@@ -5710,28 +5774,6 @@ fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
     Some(IndexNode(path))
 }
 
-fn human_in_range(position: [f32; 3], up: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
-    let center = human_shape_center(position, up);
-    let dx = center[0] - query[0];
-    let dz = center[2] - query[2];
-    let dy = center[1] - query[1];
-    // The capsule's offset method (`0x6827D0`) returns minus the half height.
-    let shifted_dy = center[1] - HUMAN_HALF_HEIGHT - query[1];
-    if !dy.is_finite() || !shifted_dy.is_finite() {
-        return None;
-    }
-    compare_range(
-        dx * dx + dz * dz + (dy * dy).min(shifted_dy * shifted_dy),
-        radius,
-    )
-}
-
-fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
-    let radius_squared = radius * radius;
-    (distance_squared.is_finite() && radius_squared.is_finite())
-        .then_some(distance_squared <= radius_squared)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5747,13 +5789,50 @@ mod tests {
     }
 
     #[test]
-    fn record_centres_on_the_radius_edge_stay_open() {
-        use super::centre_in_range;
-        let query = [10., 0., 10.];
-        assert_eq!(centre_in_range([12.9, 0., 10.], query, 3.), Some(true));
-        assert_eq!(centre_in_range([13.1, 0., 10.], query, 3.), Some(false));
-        assert_eq!(centre_in_range([13., 0., 10.], query, 3.), None);
-        assert_eq!(centre_in_range([f32::NAN, 0., 10.], query, 3.), None);
+    fn records_measure_in_single_precision_and_children_keep_a_margin() {
+        use super::{record_in_range, rounding_margin};
+        // A counter whose box centre lies just past a one-metre query.
+        let centre = [969.414_6, 12.697_051, 1_705.765_4];
+        let query = [970.414_4, 12.722_595, 1_705.750_4];
+        assert_eq!(record_in_range(centre, 0.0, query, 1.0, 0.0), Some(false));
+        let query = [10.0, 0.0, 10.0];
+        assert_eq!(
+            record_in_range([13.0, 0.0, 10.0], 0.0, query, 3.0, 0.0),
+            Some(true)
+        );
+        assert_eq!(
+            record_in_range([13.1, 0.0, 10.0], 0.0, query, 3.0, 0.0),
+            Some(false)
+        );
+        // A capsule also measures from its centre lowered by the half height.
+        assert_eq!(
+            record_in_range([10.0, 3.5, 10.0], -0.9, query, 3.0, 0.0),
+            Some(true)
+        );
+        assert_eq!(
+            record_in_range([10.0, 3.5, 10.0], 0.0, query, 3.0, 0.0),
+            Some(false)
+        );
+        // NaN counts as in range for an exact record.
+        assert_eq!(
+            record_in_range([f32::NAN, 0.0, 10.0], 0.0, query, 3.0, 0.0),
+            Some(true)
+        );
+        // A composed centre leaves the edge open.
+        let margin = rounding_margin([13.0, 0.0, 10.0]);
+        assert!(margin > 0.0 && margin < 1e-5);
+        assert_eq!(
+            record_in_range([13.0, 0.0, 10.0], 0.0, query, 3.0, margin),
+            None
+        );
+        assert_eq!(
+            record_in_range([13.1, 0.0, 10.0], 0.0, query, 3.0, margin),
+            Some(false)
+        );
+        assert_eq!(
+            record_in_range([f32::NAN, 0.0, 10.0], 0.0, query, 3.0, margin),
+            None
+        );
     }
 
     #[test]
@@ -5894,21 +5973,22 @@ mod tests {
             ]),
             (vec![4, 2, 1, 3], vec![])
         );
-        // Records of two groups in one node have no proven order.
+        // Records of two groups in one node are members without a proven
+        // order; other nodes keep theirs.
         assert_eq!(
             sort(vec![
                 (1, Some(true), true, node(&[2])),
                 (2, Some(true), true, Some((IndexNode(vec![2]), 8))),
                 (3, Some(true), true, Some((IndexNode(vec![3]), 8))),
             ]),
-            (vec![], vec![1, 2, 3])
+            (vec![3], vec![1, 2])
         );
         assert_eq!(
             sort(vec![
                 (1, Some(true), true, None),
                 (2, Some(true), true, node(&[2]))
             ]),
-            (vec![], vec![1, 2])
+            (vec![2], vec![1])
         );
         assert_eq!(
             sort(vec![
@@ -5994,50 +6074,36 @@ mod tests {
     #[test]
     fn box_query_uses_only_the_shape_center_and_includes_the_boundary() {
         assert_eq!(
-            box_in_range([1.0, 1.0, 1.0], [2.0, 1.0, 1.0], 1.0),
+            record_in_range([1.0, 1.0, 1.0], 0.0, [2.0, 1.0, 1.0], 1.0, 0.0),
             Some(true)
         );
         assert_eq!(
-            box_in_range([1.0, 1.0, 1.0], [2.0, 1.25, 1.0], 1.0),
+            record_in_range([1.0, 1.0, 1.0], 0.0, [2.0, 1.25, 1.0], 1.0, 0.0),
             Some(false)
         );
-    }
-
-    #[test]
-    fn overflow_does_not_exclude_an_unresolved_shape() {
-        assert_eq!(box_in_range([f32::MAX, 0.0, 0.0], [0.0; 3], 5.0), None);
-        assert_eq!(
-            human_in_range([0.0, f32::MAX, 0.0], [0.0, f32::MAX, 0.0], [0.0; 3], 5.0),
-            None
-        );
-        assert_eq!(box_in_range([0.0; 3], [0.0; 3], f32::MAX), None);
     }
 
     #[test]
     fn human_query_uses_the_shape_center_and_lower_point() {
-        let upright = [0.0, 1.0, 0.0];
-        let base = [25.0, 0.0, 16.0];
+        // Capsule centre 0.9 above the feet at (25, 0, 16).
+        let centre = [25.0, 0.9, 16.0];
+        let drop = -HUMAN_HALF_HEIGHT;
         assert_eq!(
-            human_in_range(base, upright, [26.0, 0.9, 16.0], 1.0),
+            record_in_range(centre, drop, [26.0, 0.9, 16.0], 1.0, 0.0),
             Some(true)
         );
         assert_eq!(
-            human_in_range(base, upright, [26.01, 0.9, 16.0], 1.0),
+            record_in_range(centre, drop, [26.01, 0.9, 16.0], 1.0, 0.0),
             Some(false)
         );
         // The lower point lies a half height below the centre, at the feet.
         assert_eq!(
-            human_in_range(base, upright, [25.0, -0.01, 16.0], 0.02),
+            record_in_range(centre, drop, [25.0, -0.01, 16.0], 0.02, 0.0),
             Some(true)
         );
         assert_eq!(
-            human_in_range(base, upright, [25.0, 0.45, 16.0], 0.4),
+            record_in_range(centre, drop, [25.0, 0.45, 16.0], 0.4, 0.0),
             Some(false)
-        );
-        let tilted = [-1.0, 0.0, 0.0];
-        assert_eq!(
-            human_in_range(base, tilted, [24.1, 0.0, 16.0], 0.001),
-            Some(true)
         );
     }
 
@@ -6805,10 +6871,18 @@ mod query_cache_tests {
                 rng.float(0.0, 20.0),
                 rng.float(origin, origin + span),
             ];
+            // Some kind-6 objects sit in a slot of an earlier object.
+            let parent = (kind == 6 && index > 0 && rng.next() % 2 == 0).then(|| {
+                oh_world::native_objects::NativeParent {
+                    guid: 0x1000 + u64::from(rng.next()) % index as u64,
+                    slot_hash: 1,
+                    flags: [0, 0],
+                }
+            });
             let transform = (kind != 7).then_some(NativeTransform {
                 position,
                 rotation: [0.0, 0.0, 0.0, 1.0],
-                parent: None,
+                parent,
             });
             let sim = kind == 1 || kind == 2;
             let location = (rng.next() % 3 != 0).then_some(NativeLocation {
@@ -6817,7 +6891,7 @@ mod query_cache_tests {
                 z: 1.0,
                 level: 0,
             });
-            if group == GLOBAL && location.is_some() && rng.next() % 2 == 0 {
+            if group == GLOBAL && location.is_some() && parent.is_none() && rng.next() % 2 == 0 {
                 locations.insert(
                     guid,
                     SavedPlacedLocation {
@@ -6832,12 +6906,15 @@ mod query_cache_tests {
                 group,
                 group_origin: [0.0; 3],
                 group_heading: 0.0,
-                destination_frame: None,
+                // Most objects are placed; the rest have no known pose.
+                destination_frame: (rng.next() % 8 != 0)
+                    .then(oh_world::native_objects::NativeGroupFrame::default),
                 spatial: NativeSpatialComponents {
                     physics_visible_for_los: (rng.next() % 10 != 0).then_some(true),
                     sim,
                     model: kind == 3 || kind == 4,
                     steering: kind == 4,
+                    tree: kind == 5 || (kind == 3 && rng.next() % 4 == 0),
                     query_visible: rng.next() % 5 != 0,
                     ..Default::default()
                 },
@@ -6959,6 +7036,150 @@ mod query_cache_tests {
         }
     }
 
+    /// A global object with the given components, position and parent.
+    fn placed(
+        guid: u64,
+        position: [f32; 3],
+        spatial: NativeSpatialComponents,
+        parent: Option<u64>,
+    ) -> NativeObjectState {
+        NativeObjectState {
+            guid,
+            group: GLOBAL,
+            group_origin: [0.0; 3],
+            group_heading: 0.0,
+            destination_frame: Some(oh_world::native_objects::NativeGroupFrame::default()),
+            spatial,
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: Some(guid as u32),
+            transform: Some(NativeTransform {
+                position,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: parent.map(|guid| oh_world::native_objects::NativeParent {
+                    guid,
+                    slot_hash: 1,
+                    flags: [0, 0],
+                }),
+            }),
+            location: Some(NativeLocation {
+                flags: 0,
+                x: 1.0,
+                z: 1.0,
+                level: 0,
+            }),
+        }
+    }
+
+    fn ranged(center: [f32; 3], radius: f32) -> (QueryCandidates, QueryCandidates) {
+        let reference = QueryCandidates::from_reader(|reader, candidates| {
+            range_candidates_reference(reader, center, radius, candidates)
+        })
+        .expect("reader");
+        let cached = QueryCandidates::from_reader(|reader, candidates| {
+            range_candidates_cached(reader, center, radius, candidates)
+        })
+        .expect("reader");
+        assert_eq!(cached.confirmed, reference.confirmed);
+        assert_eq!(cached.uncertain, reference.uncertain);
+        (reference, cached)
+    }
+
+    #[test]
+    fn plants_are_points_and_bare_objects_have_no_record() {
+        // Both have a physics component, so both are spatial objects.
+        let shown = NativeSpatialComponents {
+            physics_visible_for_los: Some(true),
+            query_visible: true,
+            ..Default::default()
+        };
+        let tree = NativeSpatialComponents {
+            tree: true,
+            ..shown
+        };
+        let world = NativeObjects::from_saved([
+            placed(0x10, [710.0, 2.0, 720.0], tree, None),
+            placed(0x11, [710.5, 2.0, 720.0], shown, None),
+        ])
+        .expect("world");
+        let _reader = mount(world, HashMap::new());
+        // The plant is measured at its position, exactly.
+        let (inside, _) = ranged([711.0, 2.0, 720.0], 1.0);
+        assert_eq!((inside.confirmed, inside.uncertain), (vec![0x10], vec![]));
+        let (outside, _) = ranged([711.0, 2.0, 720.0], 0.999);
+        assert!(outside.confirmed.is_empty() && outside.uncertain.is_empty());
+        // An object with none of the shaped components is never found.
+        let (bare, _) = ranged([710.5, 2.0, 720.0], 0.25);
+        assert!(bare.confirmed.is_empty() && bare.uncertain.is_empty());
+    }
+
+    #[test]
+    fn slot_children_answer_lot_queries_as_their_root() {
+        let shown = NativeSpatialComponents::default();
+        let world = NativeObjects::from_saved([
+            placed(0x20, [710.0, 0.0, 710.0], shown, None),
+            placed(0x21, [710.0, 1.0, 710.0], shown, Some(0x20)),
+            placed(0x22, [710.0, 2.0, 710.0], shown, Some(0x21)),
+            placed(0x23, [740.0, 0.0, 740.0], shown, None),
+        ])
+        .expect("world");
+        let locations = HashMap::from([
+            (
+                0x20,
+                SavedPlacedLocation {
+                    lot: LOTS[0],
+                    level: 0,
+                    room: Some(1),
+                },
+            ),
+            (
+                0x23,
+                SavedPlacedLocation {
+                    lot: LOTS[1],
+                    level: 0,
+                    room: Some(0),
+                },
+            ),
+        ]);
+        let _reader = mount(world, locations);
+        let lot = |lot, room| {
+            let reference = QueryCandidates::from_reader(|reader, candidates| {
+                lot_candidates_reference(reader, lot, room, candidates)
+            })
+            .expect("reader");
+            let cached = QueryCandidates::from_reader(|reader, candidates| {
+                lot_candidates_cached(reader, lot, room, candidates)
+            })
+            .expect("reader");
+            assert_eq!(cached.confirmed, reference.confirmed);
+            assert_eq!(cached.uncertain, reference.uncertain);
+            (reference.confirmed, reference.uncertain)
+        };
+        assert_eq!(lot(LOTS[0], -1), (vec![0x20, 0x21, 0x22], vec![]));
+        assert_eq!(lot(LOTS[0], 1), (vec![0x20, 0x21, 0x22], vec![]));
+        // Room 0 keeps objects whose room is not 0, as for the root.
+        assert_eq!(lot(LOTS[0], 0), (vec![0x20, 0x21, 0x22], vec![]));
+        assert_eq!(lot(LOTS[1], -1), (vec![0x23], vec![]));
+        assert_eq!(lot(LOTS[1], 1), (vec![], vec![]));
+    }
+
+    #[test]
+    fn humans_and_unknown_outfits_take_the_capsule() {
+        assert_eq!(shape_for_flags(None), Some(SavedSpatialShape::Human));
+        // Age 0x20 with no species, and with the human species.
+        assert_eq!(shape_for_flags(Some(0x20)), Some(SavedSpatialShape::Human));
+        assert_eq!(shape_for_flags(Some(0x120)), Some(SavedSpatialShape::Human));
+        assert_eq!(
+            shape_for_flags(Some(0x1120)),
+            Some(SavedSpatialShape::Human)
+        );
+    }
+
     #[test]
     fn cached_queries_answer_like_the_full_walk_before_and_after_changes() {
         let mut rng = Lcg(11);
@@ -6969,7 +7190,13 @@ mod query_cache_tests {
             set_human_spatial(guid);
         }
         for &guid in &fixture.dogs {
-            set_spatial_shape(guid, SavedSpatialShape::LittleDog([0.0, 0.3, 0.25]));
+            set_spatial_shape(
+                guid,
+                SavedSpatialShape::Species(oh_formats::species_definitions::SpeciesBox {
+                    centre: [0.0, 0.25, -0.0375],
+                    half: [0.1, 0.25, 0.2625],
+                }),
+            );
         }
         compare(&mut rng, span, 300);
         // The cache is kept between queries while nothing changes.

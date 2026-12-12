@@ -197,6 +197,60 @@ mod bridge {
         })
     }
 
+    /// The body state a query record is built from, and whether it is the
+    /// game's own: a root object's saved world transform is, while a slot
+    /// child's pose is composed through its parents and may round
+    /// differently.
+    fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let root = object
+            .transform
+            .is_some_and(|transform| transform.parent.is_none());
+        if root {
+            if let Some(transform) = object.world_transform() {
+                let state = BodyState {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    shown: object.spatial.query_visible,
+                    visible_for_los: reader.world.visible_for_los(guid),
+                };
+                return Some((state, true));
+            }
+        }
+        state(reader, guid).map(|state| (state, false))
+    }
+
+    /// The index record of a Sim's body and whether its centre is exact.
+    pub(crate) fn sim_record(
+        reader: &Reader,
+        guid: u64,
+        shape: SavedSpatialShape,
+    ) -> Option<(IndexItem, bool)> {
+        let source = match shape {
+            SavedSpatialShape::Human => BodySource::Human,
+            SavedSpatialShape::Species(species) => BodySource::Species {
+                centre: species.centre,
+                half: species.half,
+            },
+        };
+        let (state, exact) = query_state(reader, guid)?;
+        Some((body(source, state)?, exact))
+    }
+
+    /// The index record of a plant (Tree component, no Sim or Model): its
+    /// centre is the object's world position, and whether that is exact.
+    /// Objects with an effect component build an effect body first and are
+    /// left to [`unshaped_reach`].
+    pub(crate) fn tree_record(reader: &Reader, guid: u64) -> Option<([f32; 3], bool)> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let spatial = &object.spatial;
+        if !spatial.tree || spatial.sim || spatial.model || spatial.effect {
+            return None;
+        }
+        let (state, exact) = query_state(reader, guid)?;
+        Some((state.position, exact))
+    }
+
     /// VPXY bounds by model key; `None` when the proxy cannot be read.
     ///
     /// Saved keys name group 0 while the installed proxies sit in group 1,
@@ -268,7 +322,7 @@ mod bridge {
                         items.push(item);
                     }
                 }
-                Some(SavedSpatialShape::LittleDog(_)) => {
+                Some(SavedSpatialShape::Species(_)) => {
                     if near(state.position, UNSHAPED_REACH) {
                         return Err(Unsupported);
                     }
@@ -356,10 +410,19 @@ mod bridge {
         else {
             return UnshapedReach::Unknown;
         };
+        let sim = object.spatial.sim || reader.spatial_shapes.contains_key(&guid);
+        let spatial = &object.spatial;
+        if !sim && !spatial.model && !spatial.effect && !spatial.tree {
+            // An object with no Sim, Model, effect or Tree component gets no
+            // record, wherever it stands.
+            return UnshapedReach::Absent;
+        }
         let Some(state) = state(reader, guid) else {
             return UnshapedReach::Unknown;
         };
-        if object.spatial.sim || reader.spatial_shapes.contains_key(&guid) {
+        if sim || (!spatial.model && !spatial.effect) {
+            // A Sim without a restored shape, or a plant [`tree_record`]
+            // could not place.
             return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         }
         let Some(bounds) = reader
@@ -391,7 +454,7 @@ mod bridge {
     /// pose times the slot's static frame times the child's local pose,
     /// which `world_pose` composes. An attachment to a parent in another
     /// group may be skipped on load, so such a child gives `None`.
-    pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32)> {
+    pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         if object.spatial.sim
             || !object.spatial.model
@@ -409,8 +472,9 @@ mod bridge {
             bounds,
             steering: object.spatial.steering,
         };
-        let item = body(source, state(reader, guid)?)?;
-        Some((item.center, item.bound_squared.sqrt()))
+        let (state, exact) = query_state(reader, guid)?;
+        let item = body(source, state)?;
+        Some((item.center, item.bound_squared.sqrt(), exact))
     }
 
     /// Whether every ancestor of a saved object lies in the object's own
@@ -461,7 +525,9 @@ mod bridge {
 }
 
 #[cfg(native_stubs)]
-pub(crate) use bridge::{can_see_object, model_box_record, unshaped_in_range, unshaped_reach};
+pub(crate) use bridge::{
+    can_see_object, model_box_record, sim_record, tree_record, unshaped_in_range, unshaped_reach,
+};
 
 #[cfg(test)]
 mod tests {

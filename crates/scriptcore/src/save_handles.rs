@@ -3021,21 +3021,31 @@ fn stage_native_world(
             .collect(),
     )?;
     // Each Sim component requests its outfit model as the world loads (`0x9509D0`).
-    crate::sim_models::start(
-        handles.handle(),
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sim_component)
-            .map(|object| crate::sim_models::SavedSim {
-                guid: object.guid,
-                outfit: object.sim_outfit,
-                bytes: object
-                    .sim_outfit
-                    .and_then(crate::resources::saved_outfit_bytes),
+    let sims: Vec<_> = saved
+        .objects
+        .iter()
+        .filter(|object| object.sim_component)
+        .map(|object| crate::sim_models::SavedSim {
+            guid: object.guid,
+            outfit: object.sim_outfit,
+            bytes: object
+                .sim_outfit
+                .and_then(crate::resources::saved_outfit_bytes),
+        })
+        .collect();
+    // The outfit's age, gender and species pick each Sim's query body.
+    crate::saved_native_reader::set_saved_sim_flags(
+        sims.iter()
+            .map(|sim| {
+                let flags = sim
+                    .bytes
+                    .as_deref()
+                    .and_then(crate::saved_native_reader::outfit_flags);
+                (sim.guid, flags)
             })
             .collect(),
     );
+    crate::sim_models::start(handles.handle(), sims);
     handles.set_footprints(
         saved
             .objects

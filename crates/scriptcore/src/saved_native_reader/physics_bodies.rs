@@ -24,6 +24,9 @@ pub(super) enum BodySource {
         bounds: [[f32; 3]; 2],
         steering: bool,
     },
+    /// Sim component of a non-human species: the species box from the CAS
+    /// Species Definitions, as its local centre and half extents.
+    Species { centre: [f32; 3], half: [f32; 3] },
 }
 
 /// World transform and flags of the object that owns the body.
@@ -137,6 +140,9 @@ pub(super) fn body(source: BodySource, state: BodyState) -> Option<IndexItem> {
                 },
             )
         }
+        BodySource::Species { centre, half } => {
+            (Shape::Box { half }, centre, squared_length(half), SIM_KIND)
+        }
     };
     let turned = rotate(state.rotation, offset);
     let flags = kind
@@ -181,6 +187,24 @@ mod tests {
             Shape::Capsule {
                 radius: 0.35,
                 half_height: 0.9
+            }
+        );
+    }
+
+    #[test]
+    fn species_boxes_turn_their_local_centre_with_the_sim() {
+        let source = BodySource::Species {
+            centre: [0.0, 0.25, -0.0375],
+            half: [0.1, 0.25, 0.2625],
+        };
+        // Half a turn about Y moves the centre to the other side.
+        let item = body(source, state([0.0, 1.0, 0.0, 0.0])).unwrap();
+        assert_eq!(item.center, [10.0, 2.25, 20.0 + 0.0375]);
+        assert_eq!(item.flags & 0xFF, 0x40);
+        assert_eq!(
+            item.shape,
+            Shape::Box {
+                half: [0.1, 0.25, 0.2625]
             }
         );
     }
