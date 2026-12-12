@@ -20,8 +20,9 @@ use super::{
     point::RoutePoint,
     radial::{CandidateCheck, LotProbe, RadialWorld},
     world_lot::LotView,
+    world_lot_goals,
     world_portals::{LotPortalWorld, LotPortals},
-    FilteredGoals, SearchWorld,
+    world_space, FilteredGoals, SearchWorld,
 };
 use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest, Unsupported};
 
@@ -118,6 +119,23 @@ impl<'a> SavedSearchWorld<'a> {
             path_type,
             failed: &self.failed,
         })
+    }
+
+    /// [`world_space::point_class`] on a lot's tables; unsupported for a
+    /// lot without readable tables.
+    pub(crate) fn point_class(
+        &self,
+        lot: u64,
+        x: f32,
+        z: f32,
+        level: i32,
+    ) -> Result<Option<i8>, Unsupported> {
+        let (_, portals) = self
+            .portals
+            .iter()
+            .find(|(id, _)| *id == lot)
+            .ok_or(Unsupported)?;
+        world_space::point_class(portals, x, z, level)
     }
 
     fn fail<T>(&self, value: T) -> T {
@@ -313,11 +331,22 @@ impl SearchWorld for SavedSearchWorld<'_> {
 
     /// `0xC62D40` finds no lot for an unknown id; for a saved lot the goal
     /// points need the lot's portal regions (`0x63D880`), which are not ported.
-    fn lot_goal_points(&self, lot: u64, _: bool) -> Result<Option<LotGoalPoints>, Unsupported> {
-        match self.lot(lot) {
-            Some(_) => Err(Unsupported),
-            None => Ok(None),
-        }
+    /// `0x63D880`: a lot without a routing record has no points; a lot
+    /// whose LOT_LOCATION OpenHood cannot read is unsupported.
+    fn lot_goal_points(
+        &self,
+        lot: u64,
+        on_land: bool,
+    ) -> Result<Option<LotGoalPoints>, Unsupported> {
+        let Some(view) = self.lot(lot) else {
+            return Ok(None);
+        };
+        let (_, portals) = self
+            .portals
+            .iter()
+            .find(|(id, _)| *id == lot)
+            .ok_or(Unsupported)?;
+        world_lot_goals::goal_points(portals, view.special, on_land)
     }
 
     /// `0x935770(0x11E9114)`: an object with a slot table has the component;

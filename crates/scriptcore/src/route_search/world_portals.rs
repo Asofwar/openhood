@@ -43,6 +43,8 @@ pub(crate) struct LotPortals {
     current: bool,
     /// `LotRouting+0x14`: index of the main entrance portal, `-1` for none.
     pub(crate) main_entrance: i32,
+    /// `LotRouting+0xE0..+0x110`: lot-to-world rows.
+    pub(crate) local_to_world: [f32; 16],
     /// `LotRouting+0x16C`: the lot's own area, 4 (5 on a special lot).
     pub(crate) lot_area: u16,
     portals: HashMap<u32, PortalObject>,
@@ -203,7 +205,12 @@ impl LotPortals {
         reader.skip(8 + 4)?; // +0x18, +0x1C, +0x40
         let current = reader.u8()? != 0;
         let reset = reader.u8()? != 0;
-        reader.skip(1 + 128 + 4)?; // +0x8E, the two matrices, the shape kind
+        reader.skip(1 + 64)?; // +0x8E, the world-to-lot matrix
+        let mut local_to_world = [0.0; 16];
+        for value in &mut local_to_world {
+            *value = reader.f32()?;
+        }
+        reader.skip(4)?; // the shape kind
         reader.shape()?;
         if version >= 11 && reader.u32()? != 0 {
             reader.shape()?;
@@ -227,6 +234,7 @@ impl LotPortals {
         (reader.at == reader.bytes.len()).then_some(Self {
             current: current && !reset,
             main_entrance,
+            local_to_world,
             lot_area: if special { 5 } else { 4 },
             portals,
             areas,

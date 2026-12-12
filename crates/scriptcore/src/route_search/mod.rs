@@ -33,7 +33,9 @@ pub(crate) mod radial;
 pub(crate) mod scoring;
 pub(crate) mod world;
 pub(crate) mod world_lot;
+pub(crate) mod world_lot_goals;
 pub(crate) mod world_portals;
+pub(crate) mod world_space;
 
 use oh_formats::save_native::route::DestinationShape;
 
