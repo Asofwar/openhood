@@ -50,7 +50,7 @@ pub(crate) fn generate<W: SearchWorld>(
         .enumerate()
         .map(|(index, &[x, z])| {
             Ok(RoutePoint {
-                position: [x, world.ground_height(x, z)?, z, 0.0],
+                position: [x, world.terrain_height(x, z, 0)?, z, 0.0],
                 weight: if goals.entrance == Some(index) {
                     ENTRANCE_WEIGHT
                 } else {

@@ -1,11 +1,16 @@
 use oh_formats::save_native::route::{Destination, DestinationShape, Filter, RouteGoal};
 
-use super::radial::{CandidateCheck, LotProbe};
+use super::candidate::CandidateWorld;
+use super::radial::{LotProbe, RadialWorld};
 use super::*;
 use crate::route_plan::PlanStart;
 
-/// A flat world at height 2 that rejects candidates with `x > reject_beyond`
-/// and passes the generated goals through the filter unchanged.
+/// `RouteOption.DoLineOfSightCheckUserOverride`.
+const LINE_OF_SIGHT: u64 = 0x1_0000;
+
+/// A flat world at height 2 without lots or routing host. With the line of
+/// sight option a blocking footprint lies between the center and every
+/// candidate with `x > reject_beyond`.
 struct World {
     reject_beyond: f32,
 }
@@ -35,31 +40,44 @@ impl RadialWorld for World {
     fn water_height(&self) -> f32 {
         -100.0
     }
-    fn check_candidate(
+}
+
+impl CandidateWorld for World {
+    fn bridge_layer(&self) -> Result<bool, Unsupported> {
+        Ok(false)
+    }
+    fn routing_host_present(&self) -> Result<bool, Unsupported> {
+        Ok(false)
+    }
+    fn footprints_between(
         &self,
-        candidate: &RoutePoint,
-        _: bool,
-    ) -> Result<CandidateCheck, Unsupported> {
-        Ok(CandidateCheck {
-            rejected: candidate.position[0] > self.reject_beyond,
-            score: 1.0,
-        })
+        _: &RoutePoint,
+        to: &RoutePoint,
+        _: u32,
+    ) -> Result<Option<Vec<u64>>, Unsupported> {
+        Ok(Some(if to.position[0] > self.reject_beyond {
+            vec![1]
+        } else {
+            Vec::new()
+        }))
+    }
+    fn footprint_id(&self, _: u64) -> Result<u64, Unsupported> {
+        Ok(99)
+    }
+    fn footprint_kind(&self, _: u64) -> Result<u32, Unsupported> {
+        Ok(2)
+    }
+}
+
+impl FilterWorld for World {
+    fn start_routable(&self, _: &SearchRequest<'_>, _: &RoutePoint) -> Result<bool, Unsupported> {
+        Ok(true)
     }
 }
 
 impl SearchWorld for World {
     fn follower_level(&self, _: u64) -> Result<i32, Unsupported> {
         Err(Unsupported)
-    }
-    fn filter_goals(
-        &self,
-        _: &SearchRequest<'_>,
-        candidates: &[RoutePoint],
-    ) -> Result<FilteredGoals, Unsupported> {
-        Ok(FilteredGoals {
-            accepted: candidates.to_vec(),
-            rejected: Vec::new(),
-        })
     }
     fn plan(&self, _: &SearchRequest<'_>, _: &[GoalCandidate]) -> Result<PathPlan, Unsupported> {
         Err(Unsupported)
@@ -97,6 +115,14 @@ fn goal(destinations: Vec<Destination>) -> RouteGoal {
 }
 
 fn find(goal: &RouteGoal, world: &World) -> Result<GoalSearch, Unsupported> {
+    find_with(goal, world, [LINE_OF_SIGHT, 0])
+}
+
+fn find_with(
+    goal: &RouteGoal,
+    world: &World,
+    options: [u64; 2],
+) -> Result<GoalSearch, Unsupported> {
     let filter = Filter {
         leading_objects: [0; 3],
         leading_lists: [Vec::new(), Vec::new()],
@@ -115,7 +141,7 @@ fn find(goal: &RouteGoal, world: &World) -> Result<GoalSearch, Unsupported> {
         starts: &starts,
         goal,
         path_type: 0,
-        options: [0, 0],
+        options,
         blocked_by_people: false,
         filter: &filter,
         forbidden_portals: &[],
@@ -277,4 +303,27 @@ fn failure_details_follow_the_path_status() {
     }];
     let failure = plan_failure(8, 1, &unowned, height);
     assert_eq!((failure.blocker, failure.blocker_type), (0, 6));
+}
+
+#[test]
+fn dynamic_adjustments_with_a_target_are_unsupported() {
+    let world = World {
+        reject_beyond: f32::INFINITY,
+    };
+    let mut targeted = radial(1.0, 1.0);
+    if let DestinationShape::Radial { target_id, .. } = &mut targeted.shape {
+        *target_id = 5;
+    }
+    let adjust = [
+        LINE_OF_SIGHT | options::primary::MAKE_DYNAMIC_OBJECT_ADJUSTMENTS,
+        0,
+    ];
+    assert_eq!(
+        find_with(&goal(vec![targeted]), &world, adjust),
+        Err(Unsupported)
+    );
+    assert!(matches!(
+        find_with(&goal(vec![radial(1.0, 1.0)]), &world, adjust),
+        Ok(GoalSearch::Found { .. })
+    ));
 }

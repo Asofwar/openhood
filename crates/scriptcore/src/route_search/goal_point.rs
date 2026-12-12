@@ -69,10 +69,12 @@ pub(crate) mod test_world {
     use std::cell::RefCell;
 
     use super::super::{
+        candidate::CandidateWorld,
+        filter::FilterWorld,
         goal_lot::LotGoalPoints,
         goal_slot::{SlotGoalCheck, SlotGoalVerdict},
-        radial::{CandidateCheck, LotProbe, RadialWorld},
-        FilteredGoals, SearchWorld,
+        radial::{LotProbe, RadialWorld},
+        SearchWorld,
     };
     use super::*;
     use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest};
@@ -122,24 +124,19 @@ pub(crate) mod test_world {
         fn water_height(&self) -> f32 {
             -1.5
         }
-        fn check_candidate(&self, _: &RoutePoint, _: bool) -> Result<CandidateCheck, Unsupported> {
-            Err(Unsupported)
+    }
+
+    impl CandidateWorld for GoalWorld {
+        fn terrain_height(&self, x: f32, z: f32, _: i32) -> Result<f32, Unsupported> {
+            Ok(x + z)
         }
     }
+
+    impl FilterWorld for GoalWorld {}
 
     impl SearchWorld for GoalWorld {
         fn follower_level(&self, _: u64) -> Result<i32, Unsupported> {
             Err(Unsupported)
-        }
-        fn filter_goals(
-            &self,
-            _: &SearchRequest<'_>,
-            candidates: &[RoutePoint],
-        ) -> Result<FilteredGoals, Unsupported> {
-            Ok(FilteredGoals {
-                accepted: candidates.to_vec(),
-                rejected: Vec::new(),
-            })
         }
         fn plan(
             &self,
@@ -153,9 +150,6 @@ pub(crate) mod test_world {
         }
         fn lot_is_special(&self, _: u64) -> Result<bool, Unsupported> {
             Ok(self.special)
-        }
-        fn ground_height(&self, x: f32, z: f32) -> Result<f32, Unsupported> {
-            Ok(x + z)
         }
         fn lot_goal_points(&self, lot: u64, _: bool) -> Result<Option<LotGoalPoints>, Unsupported> {
             Ok(self.lot_points.clone().filter(|_| lot == 7))
@@ -230,7 +224,7 @@ mod tests {
         use oh_formats::save_native::route::{Destination, DestinationShape, Filter, RouteGoal};
 
         use super::super::{goal_lot::LotGoalPoints, scoring::NativeRandom, TsRouteSearch};
-        use crate::route_plan::{GoalSearch, PlanStart, RouteSearch, SearchRequest};
+        use crate::route_plan::{PlanStart, SearchRequest};
 
         let find = |world: &GoalWorld, shapes: Vec<DestinationShape>| {
             let goal = RouteGoal {
@@ -275,7 +269,7 @@ mod tests {
                 world,
                 random: NativeRandom::new(1),
             }
-            .find_goals(&request)
+            .generate(&request)
         };
         let identity = [
             [1.0, 0.0, 0.0, 0.0],
@@ -307,21 +301,17 @@ mod tests {
             flag: false,
             slots: vec![(1, 1.0)],
         };
-        let Ok(GoalSearch::Found {
-            generated,
-            accepted,
-            alternate_start,
-            ..
-        }) = find(&world, vec![point, lot, slot()])
-        else {
+        let Ok((generated, recorded)) = find(&world, vec![point, lot, slot()]) else {
             panic!("point, lot and slot goals are supported");
         };
-        // The blocked slot goes to the rejected list, which the accepted
-        // point and lot candidates keep out of the search.
-        assert_eq!((generated, alternate_start), (2, false));
-        assert_eq!(accepted[0].position, [1.0, 2.0, 2.0]);
-        assert_eq!(accepted[0].tag, 2);
-        assert_eq!(accepted[1].position, [1.0, 2.0, 1.0]);
+        // The blocked slot goes to the rejected list; the point and lot
+        // candidates are accepted in goal order.
+        assert_eq!(recorded, 0);
+        assert_eq!(generated.accepted.len(), 2);
+        assert_eq!(generated.rejected.len(), 1);
+        assert_eq!(generated.accepted[0].position, [1.0, 2.0, 2.0, 0.0]);
+        assert_eq!(generated.accepted[0].tag, 2);
+        assert_eq!(generated.accepted[1].position, [1.0, 2.0, 1.0, 0.0]);
         // A blocked slot goal alone reports its blocker, which the frame
         // cannot carry.
         assert_eq!(find(&world, vec![slot()]), Err(Unsupported));

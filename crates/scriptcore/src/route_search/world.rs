@@ -17,11 +17,10 @@ use oh_world::native_objects::{NativeGroupFrame, NativeObjects};
 
 use super::{
     goal_lot::LotGoalPoints,
-    point::RoutePoint,
-    radial::{CandidateCheck, LotProbe, RadialWorld},
+    radial::{LotProbe, RadialWorld},
     world_lot::LotView,
     world_portals::{LotPortalWorld, LotPortals},
-    FilteredGoals, SearchWorld,
+    SearchWorld,
 };
 use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest, Unsupported};
 
@@ -261,12 +260,13 @@ impl RadialWorld for SavedSearchWorld<'_> {
     fn water_height(&self) -> f32 {
         self.sea_level.unwrap_or(NO_WATER_HEIGHT)
     }
-
-    /// `0x759B20` belongs to the candidate filter port.
-    fn check_candidate(&self, _: &RoutePoint, _: bool) -> Result<CandidateCheck, Unsupported> {
-        Err(Unsupported)
-    }
 }
+
+/// The candidate test queries are not answered over the saved world yet.
+impl super::candidate::CandidateWorld for SavedSearchWorld<'_> {}
+
+/// The goal filter queries are not answered over the saved world yet.
+impl super::filter::FilterWorld for SavedSearchWorld<'_> {}
 
 impl SearchWorld for SavedSearchWorld<'_> {
     /// `0x74BFB0`: a missing follower answers 0 like a null object.
@@ -275,14 +275,6 @@ impl SearchWorld for SavedSearchWorld<'_> {
             return Ok(0);
         }
         self.level_of_object(follower)
-    }
-
-    fn filter_goals(
-        &self,
-        _: &SearchRequest<'_>,
-        _: &[RoutePoint],
-    ) -> Result<FilteredGoals, Unsupported> {
-        Err(Unsupported)
     }
 
     fn plan(&self, _: &SearchRequest<'_>, _: &[GoalCandidate]) -> Result<PathPlan, Unsupported> {
@@ -305,10 +297,6 @@ impl SearchWorld for SavedSearchWorld<'_> {
 
     fn lot_is_special(&self, lot: u64) -> Result<bool, Unsupported> {
         Ok(self.lot(lot).ok_or(Unsupported)?.special)
-    }
-
-    fn ground_height(&self, x: f32, z: f32) -> Result<f32, Unsupported> {
-        (self.ground)(x, z).ok_or(Unsupported)
     }
 
     /// `0xC62D40` finds no lot for an unknown id; for a saved lot the goal
