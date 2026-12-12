@@ -753,7 +753,23 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
         dimensions: desc.dimensions,
         level_range: desc.level_range,
     };
-    let local = footprint.local_position([x, 0., z]);
+    // `0xAB8EE0` moves a point outside the lot 0.01 inwards on each axis
+    // and answers -100 for one that is still outside.
+    const NUDGE: f32 = 0.01;
+    let [width, depth] = desc.dimensions.map(|value| value as f32);
+    let inward = |value: f32, size: f32| {
+        let value = if value < 0.0 { value + NUDGE } else { value };
+        if value > size {
+            value - NUDGE
+        } else {
+            value
+        }
+    };
+    let [local_x, local_z] = footprint.local_position([x, 0., z]);
+    let local = [inward(local_x, width), inward(local_z, depth)];
+    if !(0.0..=width).contains(&local[0]) || !(0.0..=depth).contains(&local[1]) {
+        return Ok(OUTSIDE_LOT_FLOOR);
+    }
     let heights_bytes = read(floors::height_grid_key(lot_id))?;
     let heights = floors::HeightGrid::parse(&heights_bytes)?;
     let floor = heights
@@ -761,6 +777,9 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
         .context("missing floor height at position")? as f32;
     Ok(floor + desc.origin[1])
 }
+
+/// What `0xAB8EE0` answers for a point outside the lot.
+const OUTSIDE_LOT_FLOOR: f32 = -100.0;
 
 /// Terrain height of a world point on an ordinary saved lot, as `0xC6A250`
 /// measures it there: the level-0 floor (`0xAB8EE0`), lifted by `0.1875` at a
@@ -2950,6 +2969,20 @@ mod tests {
             height(&plain, [0.5, 0.25]) + 0.1875
         );
         assert_eq!(height(&fountain, [1.5, 1.5]), height(&plain, [1.5, 1.5]));
+    }
+
+    #[test]
+    fn lot_floor_moves_edge_points_inwards_and_answers_minus_100_outside() {
+        let lot = terrain_lot(-0.5, None, 0, 0);
+        let height = |point| lot_terrain_height(&lot, 0x77, point, &mut foundation_kinds).unwrap();
+        // Each axis moves 0.01 inwards: -0.005 is read at 0.005 and 2.005 at 1.995.
+        assert_eq!(height([-0.005, 1.0]), height([0.005, 1.0]));
+        assert_eq!(height([1.0, 2.005]), height([1.0, 1.995]));
+        assert_eq!(height([-0.005, 2.005]), height([0.005, 1.995]));
+        assert_eq!(height([1.0, 1.0]), 4.5);
+        for outside in [[-0.02, 1.0], [1.0, 2.02], [3.0, 3.0]] {
+            assert_eq!(height(outside), OUTSIDE_LOT_FLOOR, "{outside:?}");
+        }
     }
 
     #[test]
