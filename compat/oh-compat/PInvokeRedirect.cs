@@ -283,29 +283,41 @@ namespace OpenHood.Compat
             }
         }
 
-        // Localized strings, the locale and logo suffixes also come back
-        // through the variant marshaler, whose managed side always yields null.
+        // Localized strings, the locale and logo suffixes and the EAText money,
+        // number and time strings also come back through the variant
+        // marshaler, whose managed side always yields null.
         private static void AdjustLocalizedStringReturns(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return;
-            var service = module.GetType("ScriptCore.LocalizedStringService");
-            if (service == null)
+            AdjustStringReturns(module, "ScriptCore.LocalizedStringService", 1,
+                "LocalizedStringService_GetLocalizedStringByUInt64",
+                "LocalizedStringService_GetLocalizedStringByString",
+                "LocalizedStringService_GetLocale",
+                "LocalizedStringService_GetLocalizedLogoSuffix",
+                "LocalizedStringService_GetLocalizedLogoSuffixEP");
+            AdjustStringReturns(module, "ScriptCore.EAText", 4,
+                "EAText_GetMoneyString",
+                "EAText_GetNumberString",
+                "EAText_GetTimeString");
+        }
+
+        private static void AdjustStringReturns(ModuleDefinition module, string typeName, int maxParameters,
+            params string[] entryPoints)
+        {
+            var type = module.GetType(typeName);
+            if (type == null)
                 return;
 
-            foreach (var method in service.Methods)
+            foreach (var method in type.Methods)
             {
                 var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
                 if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name)
-                    || (import.EntryPoint != "LocalizedStringService_GetLocalizedStringByUInt64"
-                        && import.EntryPoint != "LocalizedStringService_GetLocalizedStringByString"
-                        && import.EntryPoint != "LocalizedStringService_GetLocale"
-                        && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffix"
-                        && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffixEP"))
+                    || Array.IndexOf(entryPoints, import.EntryPoint) < 0)
                     continue;
                 var result = method.MethodReturnType;
                 var variant = result.MarshalInfo as CustomMarshalInfo;
-                if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count > 1
+                if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count > maxParameters
                     || variant == null || variant.ManagedType == null
                     || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");

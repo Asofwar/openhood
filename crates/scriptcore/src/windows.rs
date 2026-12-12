@@ -48,6 +48,8 @@ const CAPTION_PROPERTY: u32 = 0xeec1_b00a;
 /// The argument of message 0xE after a caption change (`0x515810`).
 const CAPTION_CHANGE: i32 = 2;
 const BUTTON_CLASS: u32 = 0xeeef_e2c3;
+/// `Sims3IconButton` in layouts.
+const ICON_BUTTON_CLASS: u32 = 0x0625_69a8;
 const TEXT_CLASS: u32 = 0x6f15_f51b;
 const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 const GRID_CLASS: u32 = 0x6f1f_1aa6;
@@ -285,10 +287,17 @@ enum LayoutProc {
     /// `0x8F2B630B` (`0x516800`), which `UIManager_EffectListGenericImpl`
     /// counts: all of these but `StaticRotate` (`0x53D0E0`). `handle` is
     /// the script handle once `UIManager_EffectListGenericImpl` gave it.
+    ///
+    /// `class` is the layout `clsid`: each effect's class id (slot `0x14`
+    /// of its interface at `+4`, for example `0x522590` for `Fade`) returns
+    /// it. `time` is `Time` (`0x4F2B0000`, field `+0x18` of the base effect
+    /// table `0xFBADD0`), which the base constructor (`0x5179E0`) sets to 0.
     Effect {
         moves: bool,
         listed: bool,
         handle: Option<u32>,
+        class: u32,
+        time: f32,
     },
     /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
     /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
@@ -308,6 +317,8 @@ enum LayoutProc {
 const LAYOUT_VALUE_PROPERTY: u32 = 0x0f3d_0000;
 /// `HudLayout`'s `Dimensions`.
 const LAYOUT_DIMENSIONS_PROPERTY: u32 = 0x0f3d_0001;
+/// An effect's `Time`, which `EffectBase.Duration` reads.
+const EFFECT_TIME_PROPERTY: u32 = 0x4f2b_0000;
 
 impl LayoutProc {
     fn new(class: Option<u32>) -> Self {
@@ -319,22 +330,24 @@ impl LayoutProc {
                 dimensions: [1024.0, 768.0],
             },
             Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
-            Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect {
-                moves: false,
-                listed: true,
-                handle: None,
-            },
-            Some(0x037d_7402) => Self::Effect {
-                moves: true,
-                listed: false,
-                handle: None,
-            },
-            Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02) => Self::Effect {
-                moves: true,
-                listed: true,
-                handle: None,
-            },
+            Some(class @ (0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d)) => {
+                Self::effect(false, true, class)
+            }
+            Some(class @ 0x037d_7402) => Self::effect(true, false, class),
+            Some(class @ (0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02)) => {
+                Self::effect(true, true, class)
+            }
             _ => Self::Other,
+        }
+    }
+
+    fn effect(moves: bool, listed: bool, class: u32) -> Self {
+        Self::Effect {
+            moves,
+            listed,
+            handle: None,
+            class,
+            time: 0.0,
         }
     }
 
@@ -343,6 +356,22 @@ impl LayoutProc {
     fn with_property(self, property: u32, text: &str) -> Self {
         let text = text.trim();
         match (self, property) {
+            (
+                Self::Effect {
+                    moves,
+                    listed,
+                    handle,
+                    class,
+                    ..
+                },
+                EFFECT_TIME_PROPERTY,
+            ) => text.parse().map_or(Self::Other, |time| Self::Effect {
+                moves,
+                listed,
+                handle,
+                class,
+                time,
+            }),
             (Self::Simple(_), LAYOUT_VALUE_PROPERTY) => {
                 text.parse().map_or(Self::Other, Self::Simple)
             }
@@ -606,6 +635,9 @@ struct WindowRegistry {
     /// hook is active.
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
+    /// Effects that `UIManager_EffectListGenericImpl` registered in the
+    /// handle table: class id and `Time`.
+    effects: BTreeMap<u32, (u32, f32)>,
 }
 
 impl WindowRegistry {
@@ -621,6 +653,7 @@ impl WindowRegistry {
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
+            effects: BTreeMap::new(),
         }
     }
 
@@ -999,10 +1032,18 @@ impl WindowRegistry {
 
     /// The layout reader (`0x54BA10`) creates the object for its class id:
     /// a factory window when the script registered one for it.
+    /// `Sims3IconButton` (`0x062569A8`, factory `0x101C040`, constructor
+    /// `0x7E4CB0`) is a button: it runs the button constructor (`0x51A310`)
+    /// and keeps the button's class id (`0x518040`) and setter slots; it
+    /// overrides only drawing (slot `0x24`).
     fn create(&mut self, class: u32) -> Option<(u32, bool)> {
         let handle = self.allocate()?;
-        let mut window = Window::new(class);
-        window.factory = self.factories.contains(&class);
+        let factory = self.factories.contains(&class);
+        let mut window = Window::new(match class {
+            ICON_BUTTON_CLASS if !factory => BUTTON_CLASS,
+            class => class,
+        });
+        window.factory = factory;
         if window.factory {
             // `0x7E2900`: a factory window's custom control id is its class.
             window.custom = class;
@@ -1736,12 +1777,17 @@ pub(crate) fn main_window() -> u32 {
 }
 
 /// `UIManager_GetClassIDImpl` (`0x77A5C0`): the class of the window, which
-/// for a factory window is its custom control id (`0x7E2900`).
+/// for a factory window is its custom control id (`0x7E2900`), or of an
+/// effect that `UIManager_EffectListGenericImpl` handed out.
 pub(crate) fn class_id(handle: u32) -> u32 {
-    lock(&WINDOWS)
-        .windows
-        .get(&handle)
-        .map_or(0, |window| window.class)
+    class_id_with(&lock(&WINDOWS), handle)
+}
+
+fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
+    registry.windows.get(&handle).map_or_else(
+        || registry.effects.get(&handle).map_or(0, |&(class, _)| class),
+        |window| window.class,
+    )
 }
 
 /// `UIManager_GetCustomControlIDImpl` (`0x77A660`): the id of a factory
@@ -2454,11 +2500,16 @@ fn effect_list_with(
     else {
         return Some(0);
     };
-    if let LayoutProc::Effect {
-        handle: Some(known),
+    let LayoutProc::Effect {
+        handle: known,
+        class,
+        time,
         ..
     } = window.layouts[position]
-    {
+    else {
+        return Some(0);
+    };
+    if let Some(known) = known {
         return Some(known as i32);
     }
     let effect = registry.allocate()?;
@@ -2467,6 +2518,7 @@ fn effect_list_with(
     {
         *handle = Some(effect);
     }
+    registry.effects.insert(effect, (class, time));
     Some(effect as i32)
 }
 
@@ -2803,10 +2855,17 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
 }
 
 /// `UIManager_GetFloatPropertyImpl` (`0x77B5B0`): a float field that the
-/// layout gave.
+/// layout gave, or an effect's `Time`.
 pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
-    let windows = lock(&WINDOWS);
-    match windows.windows.get(&handle)?.properties.get(&property)? {
+    float_property_with(&lock(&WINDOWS), handle, property)
+}
+
+fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) -> Option<f32> {
+    let Some(window) = registry.windows.get(&handle) else {
+        let &(_, time) = registry.effects.get(&handle)?;
+        return (property == EFFECT_TIME_PROPERTY).then_some(time);
+    };
+    match window.properties.get(&property)? {
         PropertyValue::Float(value) => Some(*value),
         _ => None,
     }
@@ -3508,7 +3567,9 @@ mod tests {
           <value>1</value>
         </prop>
       </object>
-      <object cls="Fade" clsid="0x6f2b6d2c" />
+      <object cls="Fade" clsid="0x6f2b6d2c">
+        <prop name="Time" propid="0x4f2b0000" type="float" value="0.2" />
+      </object>
       <object cls="Glide" clsid="0xcf2b2ad4" />
     </prop>
   </object>
@@ -3535,12 +3596,16 @@ mod tests {
                 LayoutProc::Effect {
                     moves: false,
                     listed: true,
-                    handle: None
+                    handle: None,
+                    class: 0x6f2b_6d2c,
+                    time: 0.2,
                 },
                 LayoutProc::Effect {
                     moves: true,
                     listed: true,
-                    handle: None
+                    handle: None,
+                    class: 0xcf2b_2ad4,
+                    time: 0.0,
                 },
             ],
         }));
@@ -3585,6 +3650,8 @@ mod tests {
                     moves: true,
                     listed: true,
                     handle: None,
+                    class: 0x4f3d_af02,
+                    time: 0.0,
                 },
                 [3.0, 4.0, 1.0, 2.0],
             ),
@@ -4073,6 +4140,8 @@ mod tests {
             moves: true,
             listed,
             handle: None,
+            class: 0x4f3d_af02,
+            time: 0.0,
         };
         registry.windows.get_mut(&window).unwrap().layouts = vec![
             LayoutProc::Simple(5),
@@ -4098,6 +4167,51 @@ mod tests {
             .layouts
             .push(LayoutProc::Other);
         assert_eq!(effect_list_with(&mut registry, window, 5, 0), None);
+    }
+
+    #[test]
+    fn handed_out_effects_answer_their_class_and_time() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let fade = LayoutProc::new(Some(0x6f2b_6d2c));
+        let inflate = LayoutProc::new(Some(0x4f3d_af02)).with_property(EFFECT_TIME_PROPERTY, "0.2");
+        assert_eq!(
+            LayoutProc::new(Some(0x4f3d_af02)).with_property(EFFECT_TIME_PROPERTY, "x"),
+            LayoutProc::Other
+        );
+        registry.windows.get_mut(&window).unwrap().layouts = vec![fade, inflate];
+        let first = effect_list_with(&mut registry, window, 3, 0).unwrap() as u32;
+        let second = effect_list_with(&mut registry, window, 3, 1).unwrap() as u32;
+        assert_eq!(class_id_with(&registry, first), 0x6f2b_6d2c);
+        assert_eq!(class_id_with(&registry, second), 0x4f3d_af02);
+        assert_eq!(
+            float_property_with(&registry, first, EFFECT_TIME_PROPERTY),
+            Some(0.0)
+        );
+        assert_eq!(
+            float_property_with(&registry, second, EFFECT_TIME_PROPERTY),
+            Some(0.2)
+        );
+        assert_eq!(float_property_with(&registry, second, 0x4f2b_0008), None);
+        assert_eq!(class_id_with(&registry, 0x3000_9999), 0);
+        assert_eq!(class_id_with(&registry, window), WINDOW_CLASS);
+    }
+
+    #[test]
+    fn an_icon_button_is_a_button() {
+        let mut registry = WindowRegistry::new();
+        let (icon, factory) = registry.create(ICON_BUTTON_CLASS).unwrap();
+        assert!(!factory);
+        let window = &registry.windows[&icon];
+        assert_eq!(class_id_with(&registry, icon), BUTTON_CLASS);
+        assert!(matches!(family(window), Family::Button));
+        assert!(window.loaded_state);
+        assert_eq!(window.flags, NEW_WINDOW_FLAGS | BUTTON_STATE_FLAG);
+        // A factory the script registered for the id takes precedence.
+        registry.factories.insert(ICON_BUTTON_CLASS);
+        let (custom, factory) = registry.create(ICON_BUTTON_CLASS).unwrap();
+        assert!(factory);
+        assert_eq!(class_id_with(&registry, custom), ICON_BUTTON_CLASS);
     }
 
     #[test]
@@ -4250,6 +4364,8 @@ mod tests {
                     moves,
                     listed: true,
                     handle: None,
+                    class: 0x4f3d_af02,
+                    time: 0.0,
                 },
             ];
             assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]).is_some(), known);
