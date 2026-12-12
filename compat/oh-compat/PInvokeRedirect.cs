@@ -145,7 +145,7 @@ namespace OpenHood.Compat
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
-                        AdjustSlotNamesReturn(method, import);
+                        AdjustSlotArrayReturn(method, import);
                         AdjustDoorRoomsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
@@ -186,27 +186,30 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
-        private static void AdjustSlotNamesReturn(MethodDefinition method, PInvokeInfo import)
+        private static void AdjustSlotArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
+            bool children = import.EntryPoint == "Slots_GetChildrenImpl";
             if (module.Assembly.Name.Name != "ScriptCore"
                 || method.DeclaringType.FullName != "ScriptCore.Slots"
-                || (import.EntryPoint != "Slots_GetRoutingSlotNamesImpl"
+                || (!children && import.EntryPoint != "Slots_GetRoutingSlotNamesImpl"
                     && import.EntryPoint != "Slots_GetContainmentSlotNamesImpl")
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != "System.UInt32[]" || method.Parameters.Count != 1
+            if (method.ReturnType.FullName != (children ? "System.UInt64[]" : "System.UInt32[]")
+                || method.Parameters.Count != (children ? 2 : 1)
                 || method.Parameters[0].ParameterType.FullName != "System.UInt64"
-                || array == null || array.ElementType != VariantType.UI4)
+                || (children && method.Parameters[1].ParameterType.FullName != "System.UInt32")
+                || array == null || array.ElementType != (children ? VariantType.UI8 : VariantType.UI4))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
             result.MarshalInfo = new CustomMarshalInfo
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = string.Empty
+                Cookie = children ? "slot-children" : string.Empty
             };
             result.HasFieldMarshal = true;
         }

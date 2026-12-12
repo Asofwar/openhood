@@ -176,7 +176,9 @@ impl ValidatedImport {
                     | ("ScriptCore.World", "World_GetDoorRoomsImpl")
                     | (
                         "ScriptCore.Slots",
-                        "Slots_GetRoutingSlotNamesImpl" | "Slots_GetContainmentSlotNamesImpl"
+                        "Slots_GetRoutingSlotNamesImpl"
+                            | "Slots_GetContainmentSlotNamesImpl"
+                            | "Slots_GetChildrenImpl"
                     )
             )
     }
@@ -404,6 +406,10 @@ fn native_forwarder(
             ("ScriptCore.Objects", "Objects_SetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
+            ),
+            ("ScriptCore.Objects", "Objects_SetForward") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::set_object_forward(_arg0, crate::native::read_vector3(_arg1.0));",
             ),
             ("ScriptCore.Objects", "Objects_SetRotation") => (
                 Void, &[Scalar("u64"), Scalar("f32")],
@@ -860,6 +866,10 @@ fn native_forwarder(
             ("ScriptCore.Slots", "Slots_DetachFromParentImpl") => (
                 Scalar("u8"), &[Scalar("u64")],
                 "crate::saved_native_reader::detach_from_parent(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetChildrenImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::slot_links::children(_arg0, _arg1)",
             ),
             ("ScriptCore.Slots", "Slots_GetRoutingSlotNamesImpl") => (
                 Pointer,
@@ -2221,7 +2231,11 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     "Camera_EnableObjectFollow",
                                     1
                                 )
-                                | ("ScriptCore.Objects", "Objects_SetPosition", 1)
+                                | (
+                                    "ScriptCore.Objects",
+                                    "Objects_SetPosition" | "Objects_SetForward",
+                                    1
+                                )
                                 | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
@@ -2312,6 +2326,25 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn forwards_and_traces_object_direction_as_a_vector() {
+        let mut declaration = import(0x0600_0001, "Sims3Common", "Objects_SetForward", "void");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Objects");
+        declaration["arguments"] = json!([
+            {"name":"guid", "kind":"u64"}, {"name":"forward", "kind":"aggregate:12"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("set_object_forward(_arg0, crate::native::read_vector3(_arg1.0))"));
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg1.0)"));
+        declaration["arguments"][1]["kind"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]
@@ -4546,6 +4579,33 @@ mod tests {
             assert!(!original.contains("crate::slots::slot_names("));
             assert!(alias.contains("crate::slots::slot_names("));
         }
+    }
+
+    #[test]
+    fn slot_children_use_a_managed_array_alias_with_a_slot_name() {
+        let entry = "Slots_GetChildrenImpl";
+        let mut declaration = import(0x0600_0800, "Sims3Common.dll", entry, "ptr");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([
+            { "name": "guid", "kind": "u64" },
+            { "name": "name", "kind": "u32" }
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        let call = "crate::saved_native_reader::slot_links::children(_arg0, _arg1)";
+        assert!(original.contains("core::ptr::null_mut()"));
+        assert!(!original.contains(call));
+        assert!(alias.contains(call));
+        declaration["arguments"][1]["kind"] = json!("u64");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

@@ -81,6 +81,7 @@ internal static class PInvokeRedirectTests
         CheckWindowStringResult();
         CheckCameraFollowEvent();
         CheckSlotNamesResult();
+        CheckSlotChildrenResult();
         CheckRoomIdsResult();
         CheckFloatArrayArgument();
         CheckRouteGoalArguments();
@@ -189,6 +190,21 @@ internal static class PInvokeRedirectTests
         var names = (uint[])marshaler.MarshalNativeToManaged(buffer);
         Require(names.Length == 3 && names[0] == uint.MaxValue && names[1] == 0 && names[2] == 14,
             "slot result preserves order and unsigned values");
+    }
+
+    private static void CheckSlotChildrenResult()
+    {
+        var marshaler = SlotNamesMarshaler.GetInstance("slot-children");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "empty slot children");
+        IntPtr buffer = Marshal.AllocCoTaskMem(5 * sizeof(int));
+        Marshal.Copy(new[] { 4, 3, int.MinValue, -1, 42 }, 0, buffer, 5);
+        var children = (ulong[])marshaler.MarshalNativeToManaged(buffer);
+        Require(children.Length == 2 && children[0] == 0x8000000000000003UL
+            && children[1] == 0x0000002AFFFFFFFFUL, "both halves of each slot child survive in order");
+        IntPtr odd = Marshal.AllocCoTaskMem(sizeof(int));
+        Marshal.WriteInt32(odd, 1);
+        Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(odd)),
+            "a partial slot child is rejected");
     }
 
     private static void CheckRoomIdsResult()

@@ -278,6 +278,10 @@ pub(crate) mod lot_focus;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod lot_queries;
 #[cfg(any(native_stubs, test))]
+mod motion;
+#[cfg(native_stubs)]
+pub(crate) use motion::set_object_forward;
+#[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
 mod plant_bounds;
@@ -313,6 +317,8 @@ mod road_places;
 pub(crate) mod route_candidates;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
+#[cfg(any(native_stubs, test))]
+pub(crate) mod slot_links;
 #[cfg(native_stubs)]
 pub(crate) mod snow;
 #[cfg(native_stubs)]
@@ -3736,7 +3742,7 @@ pub(crate) fn parent_id(guid: u64) -> u64 {
     .unwrap_or(0)
 }
 
-/// Handles the stock failure when a native object has no parent to detach from.
+/// Detaches a slot child while preserving its world transform.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn detach_from_parent(guid: u64) -> u8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -3745,20 +3751,14 @@ pub(crate) fn detach_from_parent(guid: u64) -> u8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let has_parent = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-        .and_then(|object| object.transform)
-        .is_some_and(|transform| transform.parent.is_some());
-    if has_parent {
-        // The positive path must also remove slot occupancy and dispatch the native detach event.
-        let count = reader
-            .unimplemented
-            .entry("Slots_DetachFromParentImpl")
-            .or_default();
-        *count = count.saturating_add(1);
+    if let Some(changed) = slot_links::detach(reader, guid) {
+        return u8::from(changed);
     }
+    let count = reader
+        .unimplemented
+        .entry("Slots_DetachFromParentImpl")
+        .or_default();
+    *count = count.saturating_add(1);
     0
 }
 
@@ -4161,8 +4161,9 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
 }
 
 fn unplaced_location(location: NativeLocation) -> bool {
-    // The stock Location loader sets bit 1 for both serialized variants.
-    matches!(location.flags, 0 | 2)
+    // The loader may set bit 1. Setting a direction adds bit 4 without
+    // assigning a lot, floor or room.
+    matches!(location.flags & !0x10, 0 | 2)
         && location.x == 0.0
         && location.z == 0.0
         && location.level == i32::MAX
@@ -4356,40 +4357,13 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
     let Some(handle) = reader.world.handle_for_guid(guid) else {
         return;
     };
-    let previous = reader.world.world_pose(guid).map(|pose| pose.position);
     if !reader.dynamic.contains_key(&guid) {
-        // A saved object moved to its own position keeps its Transform within
-        // the 1/65536 m tolerance (`0x959900`); its Location is only
-        // re-evaluated (`0xC8B140`). When the lot under the position is the
-        // stored one, `0xC8AF30` keeps the stored level and room.
-        let unparented = reader
-            .world
-            .get(handle)
-            .is_some_and(|object| object.transform.is_some_and(|t| t.parent.is_none()));
-        let unchanged = previous == Some(position)
-            && unparented
-            && reader.locations.get(&guid).is_some_and(|placed| {
-                manager_for_position(
-                    reader.global_object_group,
-                    &reader.lot_ids,
-                    reader.routing.as_ref(),
-                    0,
-                    position,
-                ) == Some(placed.lot)
-            });
-        let unchanged = unchanged
-            || (previous == Some(position)
-                && position == DETACHED_POSITION
-                && unparented
-                && detach_in_world_group(reader, guid));
-        if !unchanged {
-            *reader
-                .unimplemented
-                .entry("Objects_SetPosition")
-                .or_default() += 1;
+        if motion::saved_position(reader, guid, handle, position).is_none() {
+            record_unimplemented_in(reader, "Objects_SetPosition");
         }
         return;
     }
+    let previous = reader.world.world_pose(guid).map(|pose| pose.position);
     if let Some(placed) = move_onto_lot(reader, guid, handle, previous, position) {
         if !placed {
             record_unimplemented_in(reader, "Objects_SetPosition");
@@ -5089,8 +5063,8 @@ impl QueryCandidates {
     /// in the order the records entered the index. A shape out of range or
     /// hidden from queries is skipped. Matches in distinct nodes follow the
     /// depth-first order of the tree. A node lists its records from the most
-    /// recent insert or move, and saved records never move here (the reader
-    /// refuses to move a saved object), so a later record comes first.
+    /// recent insert or move. The reader moves a changed body to the end
+    /// of the input sequence, so a later record comes first.
     /// Matches without a proven place follow as uncertain.
     fn add_range_matches(&mut self, matches: impl IntoIterator<Item = RangeMatch>) {
         let mut inside = Vec::new();
@@ -7061,6 +7035,7 @@ mod tests {
         assert!(can_post_load(replacement_handle));
         assert_eq!(detach_from_parent(guid + 1), 0);
         assert!(can_post_load(replacement_handle));
+        // This fixture has no resolved Transform on the parent. Keep the child attached.
         assert_eq!(detach_from_parent(guid + 2), 0);
         assert_eq!(parent_id(guid + 2), guid);
         assert_eq!(

@@ -82,6 +82,12 @@ impl NativeObjects {
         };
         child_state.transform = Some(offset);
         let changed = previous.parent != offset.parent;
+        if changed {
+            if let Some(old) = previous.parent {
+                self.links.remove(guid, old);
+            }
+            self.links.attach(guid, parent);
+        }
         self.world.entity_mut(entity).insert(slot);
         changed
     }

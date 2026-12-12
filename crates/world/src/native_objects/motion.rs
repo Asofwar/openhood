@@ -1,8 +1,8 @@
 //! Live changes to the world poses of saved objects.
 
 use super::{
-    affine, compose, finite_matrix, Affine, NativeGroupFrame, NativeObjectState, NativeObjects,
-    NativeTransform, SavedPose, ROTATION_TOLERANCE_SQUARED,
+    affine, compose, finite_matrix, Affine, NativeGroupFrame, NativeLocation, NativeObjectState,
+    NativeObjects, NativeTransform, SavedPose, ROTATION_TOLERANCE_SQUARED,
 };
 
 pub(super) fn translated(current: [f32; 3], position: [f32; 3]) -> bool {
@@ -10,6 +10,18 @@ pub(super) fn translated(current: [f32; 3], position: [f32; 3]) -> bool {
         .into_iter()
         .zip(position)
         .any(|(old, new)| (new - old).abs() > 1. / 65536.)
+}
+
+impl NativeTransform {
+    /// Position the detached setter would retain, for selecting the same
+    /// lot before committing the translation.
+    pub fn translated_position(self, requested: [f32; 3]) -> [f32; 3] {
+        if translated(self.position, requested) {
+            requested
+        } else {
+            self.position
+        }
+    }
 }
 
 pub(super) fn turned(current: [f32; 4], rotation: [f32; 4]) -> bool {
@@ -29,12 +41,14 @@ pub(super) fn turned(current: [f32; 4], rotation: [f32; 4]) -> bool {
 
 impl SavedPose {
     pub(super) fn child(&self, slot: &Affine, local: NativeTransform) -> Self {
+        let transform = self
+            .transform
+            .compose_child(NativeTransform::from_slot(slot))
+            .compose_child(local);
         Self {
             matrix: compose(&compose(&self.matrix, slot), &affine(local)),
-            transform: self
-                .transform
-                .compose_child(NativeTransform::from_slot(slot))
-                .compose_child(local),
+            transform,
+            indexed: transform,
         }
     }
 
@@ -70,6 +84,26 @@ impl NativeObjects {
             })
     }
 
+    /// The body's last insertion pose. A parent update alone never moves
+    /// a child's body, and sub-centimetre translations accumulate.
+    pub fn saved_spatial_transform(&self, guid: u64) -> Option<NativeTransform> {
+        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
+        self.world_poses.get(index)?.map(|pose| pose.indexed)
+    }
+
+    /// Apply a Location update without transferring the entity to another manager.
+    pub fn set_saved_location(&mut self, guid: u64, location: NativeLocation) -> Option<()> {
+        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
+        let entity = *self.by_handle.get(index)?;
+        if !location.x.is_finite() || !location.z.is_finite() {
+            return None;
+        }
+        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
+        *state.location.as_mut()? = location;
+        self.bump_revision();
+        Some(())
+    }
+
     /// Write a detached root and update both spatial representations of every
     /// resolved descendant. A former child can already have left its slot.
     pub(super) fn replace_saved_transform(
@@ -86,6 +120,7 @@ impl NativeObjects {
         let pose = SavedPose {
             matrix: affine(world),
             transform: world,
+            indexed: world,
         };
         let mut changes = vec![(handle, guid, pose)];
         let mut next = 0;
@@ -103,8 +138,22 @@ impl NativeObjects {
         state.group_heading = 0.;
         state.destination_frame = Some(NativeGroupFrame::default());
         state.transform = Some(local);
-        for (handle, _, pose) in changes {
-            self.world_poses[(handle - self.first_handle) as usize] = Some(pose);
+        for (handle, owner, mut pose) in changes {
+            let index = (handle - self.first_handle) as usize;
+            if let Some(old) = self.world_poses[index] {
+                if owner != guid
+                    || (old.indexed.rotation == world.rotation
+                        && old
+                            .indexed
+                            .position
+                            .into_iter()
+                            .zip(world.position)
+                            .all(|(previous, next)| (next - previous).abs() <= 0.01))
+                {
+                    pose.indexed = old.indexed;
+                }
+            }
+            self.world_poses[index] = Some(pose);
         }
         self.bump_revision();
         Some(())
