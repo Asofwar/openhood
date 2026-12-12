@@ -166,6 +166,9 @@ pub struct ObjectSounds {
     free: VecDeque<u32>,
     next_effect: u32,
     completions: VecDeque<u32>,
+    /// Sounds that completed since the last [`ObjectSounds::take_finished`],
+    /// with their owners, in order: the script finished callbacks.
+    finished: Vec<(u32, Option<u64>)>,
     sounds: Vec<Sound>,
     listener: Option<Listener>,
     mode: OutputMode,
@@ -192,6 +195,7 @@ impl Default for ObjectSounds {
             free: (1..=MIXER_HANDLES).collect(),
             next_effect: MIXER_HANDLES + 1,
             completions: VecDeque::new(),
+            finished: Vec::new(),
             sounds: Vec::new(),
             listener: None,
             mode: OutputMode::Stereo,
@@ -1003,6 +1007,7 @@ impl ObjectSounds {
             return false;
         };
         self.completions.retain(|&pending| pending != handle);
+        self.finished.push((handle, self.sounds[index].owner));
         if !self.sounds[index].finish() && self.sounds.remove(index).pooled() {
             self.free.push_back(handle);
         }
@@ -1139,6 +1144,13 @@ impl ObjectSounds {
         while let Some(handle) = self.completions.pop_front() {
             self.complete(handle);
         }
+    }
+
+    /// The sounds that completed since the last call, with their owners,
+    /// in the order they completed. A playlist moving to its next sample
+    /// does not complete.
+    pub fn take_finished(&mut self) -> Vec<(u32, Option<u64>)> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Advance the same 48 kHz clock as render without opening an audio device.
@@ -1357,6 +1369,7 @@ impl ObjectSounds {
         });
         let mut ended = Vec::new();
         let restarts = &mut self.restarts;
+        let finished = &mut self.finished;
         self.sounds.retain_mut(|s| {
             if let State::Waiting { waited, .. } = &mut s.state {
                 *waited += 1;
@@ -1387,6 +1400,7 @@ impl ObjectSounds {
                 return true;
             }
             ended.push(s.handle);
+            finished.push((s.handle, s.owner));
             if s.finish() {
                 return true;
             }

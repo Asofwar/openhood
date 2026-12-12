@@ -1020,3 +1020,21 @@ fn a_fading_group_voice_passes_on_at_full_level_when_its_fade_ends() {
     sounds.render(&mut frames);
     assert_dry(&frames, &[0.25, 0.25]);
 }
+
+#[test]
+fn completed_sounds_are_reported_once_with_their_owner() {
+    let shot = ResidentPcm::new(Arc::from([0.5; 64]), 48_000, None).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let global = sounds.reserve_global("ui_click");
+    assert!(sounds.play_global(global, shot, 1.));
+    let owned = sounds.reserve(7, "loop");
+    assert!(sounds.play_resident(7, owned, constant_loop(), 1.));
+    let mut frames = vec![[0f32; 2]; 128];
+    sounds.render(&mut frames);
+    // The one-shot ended on its own; the loop still plays.
+    assert_eq!(sounds.take_finished(), vec![(global, None)]);
+    assert!(sounds.stop(7, owned));
+    sounds.process_completions();
+    assert_eq!(sounds.take_finished(), vec![(owned, Some(7))]);
+    assert!(sounds.take_finished().is_empty());
+}

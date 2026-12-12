@@ -109,6 +109,7 @@ namespace OpenHood.Compat
                 bool footprintRedirected = FootprintBridge.Redirect(module);
                 bool puddlesRedirected = PuddleBridge.Redirect(module);
                 bool pondsRedirected = PondBridge.Redirect(module);
+                bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
                 bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
                     "WaitForFrameEvaluation");
                 bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
@@ -120,7 +121,7 @@ namespace OpenHood.Compat
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected
+                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !soundCallbacksRedirected
                     && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected)
                     return image;
 

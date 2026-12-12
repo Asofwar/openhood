@@ -1042,6 +1042,13 @@ fn native_forwarder(
                 Scalar("u32"), &[AbiKind::WideString, AbiKind::Aggregate(12)],
                 "unsafe { crate::native::start_sound_at_position(_arg0, crate::native::read_vector3(_arg1.0)) }",
             ),
+            ("ScriptCore.Audio", "Audio_StartSoundImpl") => (
+                Scalar("u32"), &[AbiKind::WideString],
+                "unsafe { crate::native::start_sound(_arg0) }",
+            ),
+            ("ScriptCore.Audio", "Audio_StopSoundImpl") => (
+                Scalar("i8"), &[Scalar("u32")], "crate::saved_native_reader::stop_sound(_arg0)",
+            ),
             ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
                 Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
             ),
@@ -2085,6 +2092,20 @@ mod tests {
                 "void",
                 json!([]),
                 "ambience::shutdown_world()",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StartSoundImpl",
+                "u32",
+                json!([{"name": "name", "kind": "wstr"}]),
+                "native::start_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopSoundImpl",
+                "i8",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "stop_sound(_arg0)",
             ),
             (
                 "ScriptCore.Queries",

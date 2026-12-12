@@ -193,6 +193,15 @@ pub(crate) unsafe fn contour_vertices(
     )
 }
 
+/// `Audio_StartSoundImpl`: a sound with no owner or position, played as a
+/// 2D voice. The name is read like the positioned start's.
+#[cfg(native_stubs)]
+pub(crate) unsafe fn start_sound(name: *const u16) -> u32 {
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_sound(&name)
+}
+
 pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
     // `0x863F38` copies the name into a 128-byte descriptor.
     let units = unsafe { read_string(name, 127) }.unwrap_or_default();
