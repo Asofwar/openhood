@@ -242,6 +242,8 @@ mod sight;
 #[cfg(native_stubs)]
 pub(crate) use sight::can_see_object;
 #[cfg(native_stubs)]
+mod bridge_deck;
+#[cfg(native_stubs)]
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
 pub(crate) mod puddles;
@@ -2259,19 +2261,28 @@ pub(crate) fn terrain_type(x: f32, z: f32, level: i32) -> i32 {
     })
 }
 
-/// `World_GetTerrainHeightImpl` (`0x786200` → `0xC6A250`) for level 0 with
-/// lots: the floor of the lot under the point, else the world heightmap, and
-/// -100 outside the world. The `include_objects` branch (`0xB793F0`) is not
-/// modelled.
+/// `World_GetTerrainHeightImpl` for level 0 with lots: the floor of the lot
+/// under the point, else the world heightmap, and -100 outside the world.
+/// With objects included, a point without a lot floor may take the deck
+/// height of a road bridge. OpenHood does not model the decks, so it answers
+/// only where no bridge can hold the point, whether or not the bridges have
+/// been set up yet; there the answer is the plain ground height.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     let measure = || -> Option<f32> {
-        if include_objects {
-            return None;
-        }
         let package = crate::save_resource_scope::active_package().ok()?;
         let readers = READERS.lock().ok()?;
-        ground_height(readers.active.as_ref()?, package.as_deref()?, x, z)
+        let reader = readers.active.as_ref()?;
+        let package = package.as_deref()?;
+        if include_objects {
+            if let Some(floor) = lot_floor_height(reader, package, x, z)? {
+                return Some(floor);
+            }
+            if bridge_deck::may_hold(reader, [x, z]) {
+                return None;
+            }
+        }
+        ground_height(reader, package, x, z)
     };
     measure().unwrap_or_else(|| {
         record_unimplemented("World_GetTerrainHeightImpl");
@@ -2312,11 +2323,15 @@ pub(crate) fn place_on_road(
     })
 }
 
-/// `0xC6A250` on level 0 with lots and without objects: the floor of the lot
-/// under the point, else the world heightmap. `None` where OpenHood cannot
-/// reproduce the lot floor.
+/// The floor of the lot under the point on level 0: `Some(None)` off lots
+/// or where the lot has no floor there.
 #[cfg(native_stubs)]
-fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
+fn lot_floor_height(
+    reader: &Reader,
+    package: &oh_dbpf::Package,
+    x: f32,
+    z: f32,
+) -> Option<Option<f32>> {
     let routing = reader.routing.as_ref()?;
     let lot = manager_for_position(
         reader.global_object_group,
@@ -2325,15 +2340,24 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
         0,
         [x, 0., z],
     )?;
-    if lot != reader.global_object_group {
-        let height =
-            crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind)
-                .ok()?;
-        // `0xC6A3C5`: a floor at the outside-world height counts as no floor.
-        if (height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0 {
-            return Some(height);
-        }
+    if lot == reader.global_object_group {
+        return Some(None);
     }
+    let height =
+        crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind).ok()?;
+    // A floor at the outside-world height counts as no floor.
+    Some(((height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0).then_some(height))
+}
+
+/// `0xC6A250` on level 0 with lots and without objects: the floor of the lot
+/// under the point, else the world heightmap. `None` where OpenHood cannot
+/// reproduce the lot floor.
+#[cfg(native_stubs)]
+fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
+    if let Some(floor) = lot_floor_height(reader, package, x, z)? {
+        return Some(floor);
+    }
+    let routing = reader.routing.as_ref()?;
     Some(
         routing
             .heightmap

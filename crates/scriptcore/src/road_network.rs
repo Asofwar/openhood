@@ -262,6 +262,47 @@ impl Roads {
     }
 }
 
+/// The bridge search test on a curve: its box holds the point and the
+/// nearest curve point lies past an end, or within a road width.
+fn curve_may_hold(curve: &Curve, point: [f32; 2]) -> bool {
+    if !curve.in_box(point) {
+        return false;
+    }
+    let t = curve.nearest(point);
+    !(0. ..=1.).contains(&t) || curve.distance_squared(t, point) <= ROAD_WIDTH * ROAD_WIDTH
+}
+
+/// Slack that keeps a straight bridge line's test on the safe side of
+/// rounding, since its control points are not known.
+const LINE_SLACK: f32 = 0.01;
+
+/// The bridge search test on the straight line between `ends`, widened by
+/// a little so that rounding never rules a point out.
+fn line_may_hold([start, end]: [[f32; 2]; 2], point: [f32; 2]) -> bool {
+    let margin = SPLINE_MARGIN + LINE_SLACK;
+    let inside = (0..2).all(|axis| {
+        start[axis].min(end[axis]) - margin <= point[axis]
+            && point[axis] <= start[axis].max(end[axis]) + margin
+    });
+    if !inside {
+        return false;
+    }
+    let along = sub(end, start);
+    let offset = sub(point, start);
+    let length = dot(along, along);
+    if length <= 0. {
+        return true;
+    }
+    let t = dot(along, offset) / length;
+    if !(LINE_SLACK..=1. - LINE_SLACK).contains(&t) {
+        return true;
+    }
+    let near = [0, 1].map(|axis| start[axis] + t * along[axis]);
+    let gap = sub(near, point);
+    let reach = ROAD_WIDTH + LINE_SLACK;
+    dot(gap, gap) <= reach * reach
+}
+
 /// Road width (`0x1184464`) and sidewalk width (`0x1184468`) of the road
 /// placement offsets.
 const ROAD_WIDTH: f32 = 6.;
@@ -706,15 +747,44 @@ impl Roads {
     /// place needs the bridge deck height, which OpenHood does not model.
     pub(crate) fn near_bridge(&self, point: [f32; 2]) -> bool {
         self.network.bridges.iter().any(|bridge| {
-            let Some(spline) = self.network.spline(bridge.spline) else {
-                return false;
+            self.network
+                .spline(bridge.spline)
+                .is_some_and(|spline| curve_may_hold(&Curve::new(spline), point))
+        })
+    }
+
+    /// Whether the deck of some bridge may give the height at `point`, set
+    /// up or not. A bridge's search uses its spline, which the bridge's
+    /// setup replaces by the straight line between the bridge object's
+    /// first and last routing slots unless the spline keeps its shape
+    /// (`flag_b`). `rebuilt` gives that line for a bridge object: `Ok(None)`
+    /// when the object cannot be set up (it never holds a point then) and
+    /// `Err(())` when OpenHood cannot tell. A bridge without a known spline
+    /// may hold any point.
+    pub(crate) fn may_reach_bridge_deck(
+        &self,
+        point: [f32; 2],
+        mut rebuilt: impl FnMut(u64) -> Result<Option<[[f32; 2]; 2]>, ()>,
+    ) -> bool {
+        self.network.bridges.iter().any(|bridge| {
+            let Some(spline) = self
+                .network
+                .spline(bridge.spline)
+                .or(bridge.embedded.as_ref())
+            else {
+                return true;
             };
-            let curve = Curve::new(spline);
-            if !curve.in_box(point) {
+            if curve_may_hold(&Curve::new(spline), point) {
+                return true;
+            }
+            if spline.flag_b {
                 return false;
             }
-            let t = curve.nearest(point);
-            !(0. ..=1.).contains(&t) || curve.distance_squared(t, point) <= ROAD_WIDTH * ROAD_WIDTH
+            match rebuilt(bridge.object) {
+                Err(()) => true,
+                Ok(None) => false,
+                Ok(Some(ends)) => line_may_hold(ends, point),
+            }
         })
     }
 
@@ -1005,10 +1075,40 @@ mod tests {
     }
 
     #[test]
+    fn bridge_decks_are_ruled_out_only_away_from_both_lines() {
+        let mut net = network(vec![straight([0., 0.], [30., 0.])], Vec::new());
+        net.bridges.push(Bridge {
+            spline: 1,
+            embedded: None,
+            object: 5,
+            flag: false,
+        });
+        let roads = Roads::new(net);
+        let line = |_| Ok(Some([[0., 20.], [30., 20.]]));
+        // Near the file curve, or past its end inside the box.
+        assert!(roads.may_reach_bridge_deck([15., 5.], |_| Ok(None)));
+        assert!(roads.may_reach_bridge_deck([-2., 0.], |_| Ok(None)));
+        // Between the curve and the rebuilt line, near neither.
+        assert!(!roads.may_reach_bridge_deck([15., 10.], line));
+        assert!(roads.may_reach_bridge_deck([15., 18.], line));
+        assert!(roads.may_reach_bridge_deck([15., 10.], |_| Err(())));
+        // A bridge with no known spline may hold anything.
+        let mut unknown = network(Vec::new(), Vec::new());
+        unknown.bridges.push(Bridge {
+            spline: 9,
+            embedded: None,
+            object: 1,
+            flag: false,
+        });
+        assert!(Roads::new(unknown).may_reach_bridge_deck([500., 500.], |_| Ok(None)));
+    }
+
+    #[test]
     fn bridges_cover_six_metres_and_ask_their_footprint_past_the_ends() {
         let mut net = network(vec![straight([0., 0.], [30., 0.])], Vec::new());
         net.bridges.push(Bridge {
             spline: 1,
+            embedded: None,
             object: 77,
             flag: false,
         });
@@ -1030,6 +1130,7 @@ mod tests {
         let mut broken = network(Vec::new(), Vec::new());
         broken.bridges.push(Bridge {
             spline: 0,
+            embedded: None,
             object: 1,
             flag: false,
         });
