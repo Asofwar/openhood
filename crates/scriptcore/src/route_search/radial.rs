@@ -3,8 +3,10 @@
 //! The destination emits rings of points between its minimum and maximum
 //! radius (`0x75B610`) and, when the start already lies inside its range,
 //! the start itself as a zero-length candidate (`0x75AFA0`). Every world
-//! query goes through [`RadialWorld`]; the arithmetic below follows the
-//! native operation order, with x87 chains evaluated in `f64`.
+//! query goes through [`RadialWorld`] and every candidate through the
+//! caller's candidate test (`0x759B20`, see `candidate`); the arithmetic
+//! below follows the native operation order, with x87 chains evaluated in
+//! `f64`.
 //!
 //! APPROXIMATE: x87 chains assume the 53-bit precision control MSVC sets;
 //! `fsin`/`fcos` and the CRT `atan2`/`acos` are taken from Rust `f64`
@@ -15,6 +17,7 @@
 use crate::route_plan::Unsupported;
 
 use super::{
+    candidate::CandidateCheck,
     options::{primary, secondary, RouteOptions},
     point::RoutePoint,
     scoring::{NativeRandom, RadialScore, RadialScoreInput, TWO_PI},
@@ -71,15 +74,6 @@ pub(crate) struct LotProbe {
     pub(crate) special_kind: bool,
 }
 
-/// Outcome of the shared candidate test `0x759B20`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CandidateCheck {
-    /// The candidate goes to the rejected list.
-    pub(crate) rejected: bool,
-    /// Score factor written through the last argument (starts at one).
-    pub(crate) score: f32,
-}
-
 /// World queries the radial generator makes.
 pub(crate) trait RadialWorld {
     /// `0x935770(0x11E9158)`, `0x958EE0`: rotation quaternion (`x, y, z, w`)
@@ -99,13 +93,13 @@ pub(crate) trait RadialWorld {
     fn routing_height(&self, x: f32, z: f32, level: i32, flag_a: bool, flag_b: bool) -> f32;
     /// `0xC61670`: the world water height, `-100` without water.
     fn water_height(&self) -> f32;
-    /// `0x759B20`: the shared candidate test (not yet ported).
-    fn check_candidate(
-        &self,
-        candidate: &RoutePoint,
-        degenerate: bool,
-    ) -> Result<CandidateCheck, Unsupported>;
 }
+
+/// The candidate test `0x759B20` as the generator calls it: the reference
+/// point (the destination center with the destination level and weight
+/// one) and the candidate.
+pub(crate) type CandidateTest<'a> =
+    dyn FnMut(&RoutePoint, &RoutePoint) -> Result<CandidateCheck, Unsupported> + 'a;
 
 /// Candidates of one destination.
 #[derive(Debug, Default, PartialEq)]
@@ -168,8 +162,9 @@ fn unsigned(value: u32) -> f64 {
     f64::from(value)
 }
 
-struct Generator<'a, W: RadialWorld> {
+struct Generator<'a, 'b, W: RadialWorld> {
     destination: &'a RadialDestination,
+    check: &'a mut CandidateTest<'b>,
     options: RouteOptions,
     world: &'a W,
     random: &'a mut NativeRandom,
@@ -185,6 +180,7 @@ pub(crate) fn generate<W: RadialWorld>(
     start: &RoutePoint,
     world: &W,
     random: &mut NativeRandom,
+    check: &mut CandidateTest<'_>,
 ) -> Result<Candidates, Unsupported> {
     let mut center = destination.center;
     let mut cone = destination.cone_vector;
@@ -212,6 +208,7 @@ pub(crate) fn generate<W: RadialWorld>(
     );
     let mut generator = Generator {
         destination,
+        check,
         options,
         world,
         random,
@@ -254,7 +251,7 @@ pub(crate) fn generate<W: RadialWorld>(
     Ok(generator.out)
 }
 
-impl<W: RadialWorld> Generator<'_, W> {
+impl<W: RadialWorld> Generator<'_, '_, W> {
     /// `0x75B610`: the points of one ring arc.
     fn ring(
         &mut self,
@@ -293,7 +290,7 @@ impl<W: RadialWorld> Generator<'_, W> {
                 level: point_level,
                 ..RoutePoint::default()
             };
-            self.finish(candidate, false)?;
+            self.finish(candidate, center, level, false)?;
         }
         Ok(())
     }
@@ -344,8 +341,20 @@ impl<W: RadialWorld> Generator<'_, W> {
     }
 
     /// The shared tail: candidate test, weight and list (`0x75BD53`).
-    fn finish(&mut self, mut candidate: RoutePoint, degenerate: bool) -> Result<(), Unsupported> {
-        let check = self.world.check_candidate(&candidate, degenerate)?;
+    fn finish(
+        &mut self,
+        mut candidate: RoutePoint,
+        center: [f32; 4],
+        level: i32,
+        degenerate: bool,
+    ) -> Result<(), Unsupported> {
+        let reference = RoutePoint {
+            position: center,
+            weight: 1.0,
+            level,
+            ..RoutePoint::default()
+        };
+        let check = (self.check)(&reference, &candidate)?;
         if check.rejected {
             self.out.rejected.push(candidate);
             return Ok(());
@@ -422,7 +431,7 @@ impl<W: RadialWorld> Generator<'_, W> {
             tag: start.tag,
             reason: start.reason,
         };
-        self.finish(candidate, true)
+        self.finish(candidate, center, level, true)
     }
 }
 
@@ -490,18 +499,6 @@ mod tests {
         fn water_height(&self) -> f32 {
             -100.0
         }
-        fn check_candidate(
-            &self,
-            candidate: &RoutePoint,
-            _: bool,
-        ) -> Result<CandidateCheck, Unsupported> {
-            Ok(CandidateCheck {
-                rejected: self
-                    .reject_beyond
-                    .is_some_and(|limit| candidate.position[0] > limit),
-                score: 1.0,
-            })
-        }
     }
 
     fn circle(min_radius: f32, max_radius: f32, spacing: f32) -> RadialDestination {
@@ -521,12 +518,24 @@ mod tests {
     }
 
     fn run(destination: &RadialDestination, start: [f32; 3], world: &Flat) -> Candidates {
+        let mut check = |reference: &RoutePoint, candidate: &RoutePoint| {
+            // The reference is the center with the destination level.
+            assert_eq!(reference.position, destination.center);
+            assert_eq!((reference.weight, reference.level), (1.0, 0));
+            Ok(CandidateCheck {
+                rejected: world
+                    .reject_beyond
+                    .is_some_and(|limit| candidate.position[0] > limit),
+                score: 1.0,
+            })
+        };
         generate(
             destination,
             RouteOptions::default(),
             &RoutePoint::at(start, 0),
             world,
             &mut NativeRandom::new(1),
+            &mut check,
         )
         .unwrap()
     }
@@ -623,6 +632,12 @@ mod tests {
                 reject_beyond: None,
             },
             &mut NativeRandom::new(1),
+            &mut |_, _| {
+                Ok(CandidateCheck {
+                    rejected: false,
+                    score: 1.0,
+                })
+            },
         )
         .unwrap();
         assert!(out.accepted.iter().all(|point| point.weight == 1.0));
