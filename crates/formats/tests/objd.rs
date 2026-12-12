@@ -37,6 +37,11 @@ fn reads_model_link_without_decoding_the_material_preset() {
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     assert!(objd::parse(&bytes).is_err());
     assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
+    assert_eq!(
+        objd::model_link_and_routing(&bytes),
+        Ok((Some(OBJK), objd::Routing::default()))
+    );
+    assert_eq!(objd::routing(&bytes), Ok(objd::Routing::default()));
     assert_eq!(objd::thumbnail_instance(&bytes), Ok(None));
     assert_eq!(objd::routing(&bytes), Ok(objd::Routing::default()));
 }
@@ -63,6 +68,11 @@ fn reads_route_flags_in_both_placement_layouts() {
         body[categories..categories + 4].copy_from_slice(&expected.build_categories.to_le_bytes());
         let bytes = keyed_resource(version, body, &[OBJK]);
         assert_eq!(objd::routing(&bytes), Ok(expected));
+        assert_eq!(objd::parse(&bytes).unwrap().routing(), expected);
+        assert_eq!(
+            objd::model_link_and_routing(&bytes),
+            Ok((Some(OBJK), expected))
+        );
     }
 }
 

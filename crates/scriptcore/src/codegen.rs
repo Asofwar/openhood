@@ -306,7 +306,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_ProductGenericImpl") => (
                 Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer],
-                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg3, _arg4, _arg5, _arg6) }",
+                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6) }",
             ),
             ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
                 Scalar("u64"), &[Scalar("u64")],
@@ -2798,6 +2798,21 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_ProductGenericImpl",
+                "ptr",
+                json!([
+                    {"name": "product", "kind": "u32"},
+                    {"name": "operation", "kind": "u32"},
+                    {"name": "word", "kind": "ptr"},
+                    {"name": "instance", "kind": "ptr"},
+                    {"name": "group", "kind": "ptr"},
+                    {"name": "type_id", "kind": "ptr"},
+                    {"name": "value", "kind": "ptr"},
+                ]),
+                "catalog_products::generic(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6)",
             ),
             (
                 "ScriptCore.UserToolUtils",
