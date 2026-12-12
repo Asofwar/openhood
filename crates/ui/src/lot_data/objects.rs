@@ -372,6 +372,15 @@ impl LotObjects {
         }
     }
 
+    /// Lights the given placements as objects inside rooms, by placement ID.
+    pub(super) fn apply_interior_light(&mut self, lights: &BTreeMap<u32, [f32; 3]>) {
+        for placement in &mut self.placements {
+            if let Some(&light) = lights.get(&placement.id) {
+                placement.transform = placement.transform.with_interior_light(light);
+            }
+        }
+    }
+
     /// Marks placements hidden with lowered walls.
     pub(super) fn set_wall_objects(&mut self, ids: BTreeSet<u32>) {
         self.wall_objects = ids;

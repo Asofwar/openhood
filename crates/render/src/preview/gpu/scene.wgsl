@@ -152,7 +152,14 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         return encode_scene_lighting(shade_wall_top(input, color), bloom_alpha);
     }
     var lit: vec3<f32>;
-    if lighting != 0.0 {
+    if input.interior_light.w != 0.0 {
+        // An object inside a room on the minimum shader level (Phong with OPT_INTERIOR):
+        // the vertex light is the room's directional term plus its ambient, without the sun
+        // or the exterior probe, and the pixel shader doubles the clamped half-scaled light.
+        // Only the ambient term exists until the room light solver supplies the lamps.
+        if color.a < 0.3 { discard; }
+        lit = color.rgb * min(input.interior_light.rgb, vec3(2.0));
+    } else if lighting != 0.0 {
         // Room floors and wall sides without a light map (see `shaded_interior`) keep the
         // probe-free model instead of exterior light.
         lit = shade_material_linear(

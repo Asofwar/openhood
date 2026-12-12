@@ -1200,6 +1200,13 @@ fn prepare_open_lot(
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.apply_placement_diffuse(&object_appearance.diffuse);
+    // The room light solver is not wired in yet: objects inside rooms get the room ambient.
+    objects.apply_interior_light(&interior_lightmaps::object_room_light(
+        &lot.objects,
+        lot.cell_size,
+        &room_surfaces,
+        &interior_lightmaps::AmbientOnly,
+    ));
     objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
