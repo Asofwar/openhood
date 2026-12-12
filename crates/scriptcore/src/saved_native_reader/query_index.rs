@@ -117,6 +117,7 @@ impl SpatialGrid {
     }
 
     /// Number of records indexed, including those never evaluated.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }

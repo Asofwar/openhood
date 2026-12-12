@@ -41,6 +41,28 @@ pub(crate) struct SavedSim {
     pub(crate) bytes: Option<Vec<u8>>,
 }
 
+/// Pairs each Sim with its outfit bytes from the save's Sim service stream,
+/// falling back to a SIMO resource in the world or the player's packages.
+/// Needs no mounted world: staging runs before the mount.
+pub(crate) fn saved_sims(
+    world: &oh_dbpf::Package,
+    sims: impl IntoIterator<Item = (u64, Option<Tgi>)>,
+) -> Vec<SavedSim> {
+    let outfits = crate::save_resource_scope::saved_outfits_or_none(world);
+    sims.into_iter()
+        .map(|(guid, outfit)| SavedSim {
+            guid,
+            outfit,
+            bytes: outfit.and_then(|key| {
+                outfits.get(&key).map(|bytes| bytes.to_vec()).or_else(|| {
+                    let entry = world.entries().iter().find(|entry| entry.tgi == key)?;
+                    world.read(entry).ok().map(std::borrow::Cow::into_owned)
+                })
+            }),
+        })
+        .collect()
+}
+
 /// Counts of a finished assembly pass, for the boot log.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Summary {
@@ -353,6 +375,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn staging_reads_outfits_without_a_mounted_world() -> Result<()> {
+        let world = crate::save_resource_scope::tests::sim_service_world()?;
+        let outfit = key(types::SIMO, 0x579A_1760_AF38_8E0A);
+        let sims = saved_sims(
+            &world,
+            [(1, Some(outfit)), (2, Some(key(types::SIMO, 9))), (3, None)],
+        );
+        assert_eq!(sims.len(), 3);
+        let bytes = sims[0].bytes.as_deref().context("outfit bytes")?;
+        assert_eq!(&bytes[..4], &21u32.to_le_bytes());
+        assert!(sims[1].bytes.is_none());
+        assert!(sims[2].bytes.is_none());
+        Ok(())
+    }
+
     fn outfit(parts: Vec<Tgi>) -> Outfit {
         Outfit {
             version: 21,
@@ -379,6 +417,7 @@ mod tests {
                 .collect(),
             face_blends: Vec::new(),
             xml: Vec::new(),
+            binary_presets: Vec::new(),
             dependencies: Vec::new(),
         }
     }

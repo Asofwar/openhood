@@ -140,18 +140,6 @@ pub(crate) fn open_player_vfs() -> Result<Vfs> {
     mount_player_vfs(&game, None, &cache)
 }
 
-/// Reads a saved outfit from the mounted world, or from the player's packages.
-pub(crate) fn saved_outfit_bytes(key: Tgi) -> Option<Vec<u8>> {
-    match save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec())) {
-        Ok(Some(bytes)) => Some(bytes),
-        Ok(None) => player_vfs().ok().and_then(|vfs| {
-            let entry = vfs.get(&key)?;
-            vfs.read(&entry).ok().map(Cow::into_owned)
-        }),
-        Err(_) => None,
-    }
-}
-
 fn mount_player_vfs(
     game: &std::path::Path,
     user: Option<&std::path::Path>,

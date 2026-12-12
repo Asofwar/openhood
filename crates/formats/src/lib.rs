@@ -65,6 +65,8 @@ pub mod swarm;
 
 /// Frame tables for animated object textures.
 pub mod animated_texture;
+/// Outfits kept in a saved world's Sim service stream.
+pub mod saved_outfits;
 /// Read-only dependency tables for character definitions and outfits.
 pub mod sim_presets;
 /// Native shape parameters by species and age.
