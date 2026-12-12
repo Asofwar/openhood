@@ -74,6 +74,73 @@ fn shared_exits_keep_waypoint_order_and_reject_a_closed_end() {
 }
 
 #[test]
+fn a_closed_nearest_member_can_leave_an_open_exit_unreachable() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let obstacle = f.shape(6, 21, 10, 1.0, 0);
+    f.leaf(0, &[(floor, u64::MAX), (obstacle, 1 << 10)]);
+    let mut lot = f.lot();
+    let path = &mut lot.connectivity;
+    path.lot_id = 0x77;
+    path.shared_area = 3;
+    path.tunnels_built = true;
+    path.resize_areas(5);
+    let area = &mut path.areas[3];
+    area.connected = true;
+    area.components = vec![0, 2];
+    let link = |portal| {
+        vec![PortalLink {
+            portal,
+            weight: 1.0,
+        }]
+    };
+    area.links = vec![link(1), link(0), vec![]];
+    // The second component leads to an absent floor, without a locked door.
+    let at = |x, z| NodePoint { x, z, level: -1 };
+    for (id, p) in [(1, at(0.1, 0.5)), (2, at(1.1, 0.5)), (3, at(0.5, 2.5))] {
+        let exit = id != 3;
+        let portal = Arc::new(PortalObject {
+            id,
+            owner: 120 + id,
+            flags: if exit { 2 } else { 0 },
+            sides: [3, if exit { u16::MAX } else { 4 }],
+            ends: [p, NodePoint { level: 0, ..p }],
+            permissions: u64::MAX,
+            ..PortalObject::default()
+        });
+        area.portals.push(Some(Arc::clone(&portal)));
+        path.portal_list.push(portal);
+    }
+    let upstairs = &mut path.areas[4];
+    upstairs.connected = true;
+    upstairs.components.push(0);
+    upstairs
+        .portals
+        .push(Some(Arc::clone(&path.portal_list[2])));
+    upstairs.links.push(vec![]);
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    let params = job::PlanParams::default();
+    assert_eq!(map.exit_root(0), Ok(0));
+    assert_eq!(map.exit_root(1), Ok(u16::MAX));
+    assert_eq!(map.exit_root(2), Ok(u16::MAX));
+    // The points share a cell. Only their nearest member of root 0 differs.
+    let point = |x| PlanPoint {
+        x,
+        z: 0.5,
+        level: -1,
+    };
+    for strict in [false, true] {
+        assert_eq!(map.reached_exits(&params, point(0.3), strict), Ok(vec![0]));
+        assert_eq!(map.reached_exits(&params, point(0.9), strict), Ok(vec![2]));
+    }
+}
+
+#[test]
 fn rechecks_stale_components_without_changing_the_saved_table() {
     let objs = NativeObjects::from_saved([]).unwrap();
     let package = lot_package(0.0, [0, 0]);
