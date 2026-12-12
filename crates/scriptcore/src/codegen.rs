@@ -1061,6 +1061,26 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("i32")],
                 "crate::saved_native_reader::stop_sound_group(_arg0, _arg1 != 0)",
             ),
+            ("ScriptCore.Audio", "Audio_CreateSoundImpl") => (
+                Scalar("u32"), &[AbiKind::WideString],
+                "unsafe { crate::native::create_sound(_arg0) }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartSoundByIdImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::saved_native_reader::start_sound_by_id(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_MuteAllObjectSoundsImpl") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::mute_all_object_sounds(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.Audio", "Audio_StopSoundArrayImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::saved_native_reader::sound_arrays::stop(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_SetSoundArrayGainImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::sound_arrays::set_gain(_arg0, _arg1)",
+            ),
             ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
                 Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
             ),
@@ -2165,6 +2185,41 @@ mod tests {
                 "void",
                 json!([{"name": "group", "kind": "u32"}, {"name": "hard", "kind": "i32"}]),
                 "stop_sound_group(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_CreateSoundImpl",
+                "u32",
+                json!([{"name": "name", "kind": "wstr"}]),
+                "native::create_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StartSoundByIdImpl",
+                "i8",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "start_sound_by_id(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_MuteAllObjectSoundsImpl",
+                "void",
+                json!([{"name": "object", "kind": "u64"}, {"name": "mute", "kind": "i32"}]),
+                "mute_all_object_sounds(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopSoundArrayImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}]),
+                "sound_arrays::stop(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_SetSoundArrayGainImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}, {"name": "gain", "kind": "f32"}]),
+                "sound_arrays::set_gain(_arg0, _arg1)",
             ),
             (
                 "ScriptCore.Queries",

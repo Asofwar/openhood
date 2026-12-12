@@ -202,6 +202,14 @@ pub(crate) unsafe fn start_sound(name: *const u16) -> u32 {
     crate::saved_native_reader::start_sound(&name)
 }
 
+/// `Audio_CreateSoundImpl`: the name is read like [`start_sound`]'s.
+#[cfg(native_stubs)]
+pub(crate) unsafe fn create_sound(name: *const u16) -> u32 {
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::create_sound(&name)
+}
+
 pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
     // `0x863F38` copies the name into a 128-byte descriptor.
     let units = unsafe { read_string(name, 127) }.unwrap_or_default();

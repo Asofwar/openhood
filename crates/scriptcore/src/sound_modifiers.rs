@@ -33,10 +33,30 @@ pub(crate) enum Kind {
     Quality = 3,
 }
 
+/// What the sim modifier reports about the sim's voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SimVoice {
+    /// Age class (people 0-6, animals 0-2).
+    pub(crate) age: f32,
+    /// The sim's voice pitch modifier.
+    pub(crate) pitch: f32,
+    /// Creature flags: [`MUMMY`], [`FRANKENSTEIN`], [`GHOST`], [`ALIEN`],
+    /// [`ROBOT`].
+    pub(crate) flags: u32,
+}
+
+pub(crate) const MUMMY: u32 = 1;
+pub(crate) const FRANKENSTEIN: u32 = 2;
+pub(crate) const GHOST: u32 = 4;
+pub(crate) const ALIEN: u32 = 8;
+pub(crate) const ROBOT: u32 = 16;
+
 /// The managed sink: modifier kind, owner, name buffer of
-/// [`NAME_BUFFER`] bytes rewritten in place, and for a skill the
-/// NUL-terminated ASCII skill name (null otherwise).
-type ModifierSink = extern "system" fn(u32, u64, *mut u8, *const u8) -> i32;
+/// [`NAME_BUFFER`] bytes rewritten in place, for a skill the NUL-terminated
+/// ASCII skill name (null otherwise), and the sim modifier's age, voice
+/// pitch and flags.
+type ModifierSink =
+    extern "system" fn(u32, u64, *mut u8, *const u8, *mut f32, *mut f32, *mut u32) -> i32;
 
 static SINK: OnceLock<ModifierSink> = OnceLock::new();
 static TABLE: OnceLock<Option<Modifiers>> = OnceLock::new();
@@ -48,20 +68,25 @@ pub extern "system" fn oh_audio_enable_modifiers(sink: Option<ModifierSink>) -> 
     i32::from(sink.is_some_and(|sink| SINK.set(sink).is_ok()))
 }
 
-/// The object sound's name after the modifiers of its table entry.
+/// The object sound's name after the modifiers of its table entry, and
+/// what the sim modifier reported when it ran.
 #[cfg(native_stubs)]
-pub(crate) fn apply(owner: u64, name: &str) -> String {
+pub(crate) fn apply(owner: u64, name: &str) -> (String, Option<SimVoice>) {
     let table = TABLE.get_or_init(|| {
         crate::resources::player_vfs()
             .ok()
             .and_then(|vfs| crate::object_audio::modifiers_table(vfs).ok().flatten())
     });
-    match (table, SINK.get()) {
+    let mut voice = None;
+    let name = match (table, SINK.get()) {
         (Some(table), Some(sink)) => rewrite(table, name, |kind, skill, buffer| {
-            call(*sink, kind, owner, skill, buffer)
+            if let Some(reported) = call(*sink, kind, owner, skill, buffer) {
+                voice = Some(reported);
+            }
         }),
         _ => name.to_owned(),
-    }
+    };
+    (name, voice)
 }
 
 /// Applies each modifier key of the name's entry, in order, to one buffer.
@@ -99,7 +124,7 @@ fn call(
     owner: u64,
     skill: Option<&str>,
     buffer: &mut [u8; NAME_BUFFER],
-) {
+) -> Option<SimVoice> {
     let skill = skill.map(|skill| {
         let mut bytes = skill.as_bytes().to_vec();
         bytes.push(0);
@@ -108,7 +133,57 @@ fn call(
     let skill = skill
         .as_ref()
         .map_or(std::ptr::null(), |bytes| bytes.as_ptr());
-    sink(kind as u32, owner, buffer.as_mut_ptr(), skill);
+    let mut voice = SimVoice::default();
+    let ran = sink(
+        kind as u32,
+        owner,
+        buffer.as_mut_ptr(),
+        skill,
+        &mut voice.age,
+        &mut voice.pitch,
+        &mut voice.flags,
+    );
+    (ran != 0 && kind == Kind::Sim).then_some(voice)
+}
+
+/// The effects the sim's creature flags give a voice, applied in the
+/// original's order so a later flag wins. The ring modulator and the delay
+/// exist only in the voice template of `vox` events.
+pub(crate) fn creature_effects(
+    flags: u32,
+    vox: bool,
+    mummy_lowpass: Option<f32>,
+) -> oh_audio::VoiceEffects {
+    let mut effects = oh_audio::VoiceEffects::default();
+    if flags & MUMMY != 0 {
+        effects.lowpass = mummy_lowpass;
+    }
+    if !vox {
+        if flags & GHOST != 0 {
+            effects.wet = 0.8;
+            effects.send = 0.42;
+        }
+        return effects;
+    }
+    if flags & FRANKENSTEIN != 0 {
+        effects.ring_frequency = 200.;
+    }
+    if flags & ALIEN != 0 {
+        effects.delay = 0.03;
+        effects.feedback = 0.5;
+        effects.wet = 0.4;
+        effects.send = 0.42;
+    }
+    if flags & ROBOT != 0 {
+        effects.ring_frequency = 75.;
+    }
+    if flags & GHOST != 0 {
+        effects.delay = 0.2;
+        effects.feedback = 0.2;
+        effects.wet = 0.8;
+        effects.send = 0.42;
+    }
+    effects
 }
 
 #[cfg(test)]
@@ -152,6 +227,27 @@ mod tests {
         assert_eq!(
             seen,
             vec![(Kind::Sim, None), (Kind::Skill, Some("guitar".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn creature_flags_pick_the_voice_effects() {
+        let robot = creature_effects(ROBOT | FRANKENSTEIN, true, Some(1500.));
+        assert_eq!(robot.ring_frequency, 75.);
+        assert_eq!(robot.lowpass, None);
+        let ghost = creature_effects(GHOST | MUMMY, true, Some(1500.));
+        assert_eq!((ghost.delay, ghost.feedback), (0.2, 0.2));
+        assert_eq!((ghost.wet, ghost.send), (0.8, 0.42));
+        assert_eq!(ghost.lowpass, Some(1500.));
+        let alien = creature_effects(ALIEN, true, None);
+        assert_eq!((alien.delay, alien.feedback, alien.wet), (0.03, 0.5, 0.4));
+        // Without the vox template only the sends and the cutoff apply.
+        let plain = creature_effects(GHOST | ROBOT, false, None);
+        assert_eq!((plain.ring_frequency, plain.delay), (0., 0.));
+        assert_eq!(plain.send, 0.42);
+        assert_eq!(
+            creature_effects(0, true, None),
+            oh_audio::VoiceEffects::default()
         );
     }
 

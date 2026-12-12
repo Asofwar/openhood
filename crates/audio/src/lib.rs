@@ -6,6 +6,7 @@
 pub mod ambience;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod device;
+mod effects;
 mod mixer;
 mod object_sounds;
 mod pan;
@@ -16,6 +17,7 @@ mod synth;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub use device::{DeviceError, Output};
+pub use effects::VoiceEffects;
 pub use mixer::{Bank, Command, Listener, MixError, Mixer, MixerStats, Sound};
 pub use object_sounds::{
     property, EarlyFade, Envelope, GainPrimitive, ObjectSounds, Polyphony, MIX_FADE,
