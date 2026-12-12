@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 pub(crate) mod map;
 pub(super) mod transition;
 mod visibility;
+pub(crate) use visibility::distant_clip_planes;
 pub(super) use visibility::Visibility;
 
 type FollowSink = extern "system" fn(u64, u32);

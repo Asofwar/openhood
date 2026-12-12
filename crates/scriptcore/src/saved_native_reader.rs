@@ -4628,7 +4628,9 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
 /// `Ok(None)` is an absent object or one without Transform, for which the
 /// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
 #[cfg(native_stubs)]
-fn queried_pose(guid: u64) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+pub(crate) fn queried_pose(
+    guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let Ok(readers) = READERS.lock() else {
         return Ok(None);
     };

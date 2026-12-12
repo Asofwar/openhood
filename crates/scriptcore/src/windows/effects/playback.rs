@@ -387,4 +387,5 @@ pub(super) fn advance_with(
 
 pub(crate) fn advance_ui_frame() {
     advance_with(&WINDOWS, &send_to_script, Instant::now());
+    crate::windows::map_tags::advance_render();
 }

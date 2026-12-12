@@ -234,6 +234,19 @@ fn flagged_locations_use_their_lot_frame_only_for_steering() -> anyhow::Result<(
 }
 
 #[test]
+fn tag_camera_uses_ordinary_distant_planes_before_a_pose_and_in_map_mode() -> anyhow::Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let mounted = mount([])?;
+    assert_eq!(camera::distant_clip_planes(), Some([2., 900.]));
+    set_position_and_target(CAMERA.eye, CAMERA.target);
+    READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
+    assert_eq!(camera::distant_clip_planes(), Some([2., 900.]));
+    drop(mounted);
+    assert_eq!(camera::distant_clip_planes(), None);
+    Ok(())
+}
+
+#[test]
 fn missing_projection_is_unsupported_only_when_a_real_view_is_needed() -> anyhow::Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
     assert!(

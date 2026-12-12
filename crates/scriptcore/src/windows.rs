@@ -6,6 +6,7 @@ mod grid;
 mod hud;
 mod image_frame;
 mod images;
+pub(crate) mod map_tags;
 mod text;
 mod thumbnails;
 
@@ -651,6 +652,8 @@ struct WindowRegistry {
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
     effects: Effects,
+    map_tags: Option<map_tags::Manager>,
+    anchors: BTreeMap<u32, map_tags::Anchors>,
     /// Drawables that `UIManager_GetDrawablePropertyImpl` registered in the
     /// handle table, with the object that holds each.
     drawables: BTreeMap<u32, DrawableHandle>,
@@ -672,6 +675,8 @@ impl WindowRegistry {
             next_hook: 1,
             hooks: BTreeMap::new(),
             effects: Effects::default(),
+            map_tags: None,
+            anchors: BTreeMap::new(),
             drawables: BTreeMap::new(),
             images: BTreeMap::new(),
         }
@@ -1080,6 +1085,7 @@ impl WindowRegistry {
                 continue;
             }
             if let Some(mut window) = self.windows.remove(&handle) {
+                self.release_anchor(handle);
                 self.release_window_effects(handle, &window);
                 self.release_window_drawables(&mut window);
                 self.hooks.retain(|_, (owner, _)| *owner != handle);

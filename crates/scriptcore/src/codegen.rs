@@ -1447,6 +1447,54 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_InitUIHierarchyImpl") => {
             (Void, &[], "crate::windows::init_ui_hierarchy();")
         }
+        ("ScriptCore.UIManager", "UIManager_InitMapTagSystemImpl") => (
+            Void,
+            &[
+                AbiKind::Aggregate(8),
+                Scalar("f32"), Scalar("f32"), Scalar("f32"),
+                Scalar("f32"), Scalar("f32"), Scalar("f32"),
+                Scalar("f32"), Scalar("f32"), Scalar("f32"),
+                AbiKind::Aggregate(16), Scalar("f32"), Scalar("f32"), Scalar("u32"),
+            ],
+            "crate::windows::map_tags::init(_arg0.0, [_arg1, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9], _arg10.0, [_arg11, _arg12], _arg13);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_UpdateMapTagCameraImpl") => {
+            (Void, &[], "crate::windows::map_tags::update_camera();")
+        }
+        ("ScriptCore.UIManager", "UIManager_UpdateMapTagsImpl") => {
+            (Void, &[], "crate::windows::map_tags::update_tags();")
+        }
+        ("ScriptCore.UIManager", "UIManager_CullMapTagByPositionImpl") => (
+            Scalar("i8"), &[AbiKind::Aggregate(12)],
+            "crate::windows::map_tags::visible(crate::native::read_vector3(_arg0.0))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ShutdownMapTagSystemImpl") => {
+            (Void, &[], "crate::windows::map_tags::shutdown();")
+        }
+        ("ScriptCore.World", "World_WinAttachToObjImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(8),
+                Scalar("i8"), Scalar("i8"), Scalar("i8")],
+            "crate::windows::map_tags::attach_object(_arg0, _arg1, _arg2.0, _arg3.0, _arg4 != 0, _arg5 != 0, _arg6 != 0);",
+        ),
+        ("ScriptCore.World", "World_WinAttachToWorldPositionImpl") => (
+            Void,
+            &[Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(8),
+                Scalar("i8"), Scalar("i8"), Scalar("i8"), Scalar("i8")],
+            "crate::windows::map_tags::attach_point(_arg0, _arg1.0, _arg2.0, _arg3 != 0, _arg4 != 0, _arg5 != 0, _arg6 != 0);",
+        ),
+        ("ScriptCore.World", "World_WinDetachFromWorldPositionImpl" | "World_WinDetachFromObjImpl") => (
+            Void, &[Scalar("u32"), Scalar("i8"), Scalar("i8")],
+            "crate::windows::map_tags::detach(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.World", "World_SetMapTagStickToScreenBoundsImpl") => (
+            Void, &[Scalar("u32"), Scalar("i8")],
+            "crate::windows::map_tags::set_sticky(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.World", "World_ForceMaptagTickImpl") => (
+            Void, &[Scalar("u32")],
+            "crate::windows::map_tags::force_tick(_arg0);",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetUInt32PropertyImpl") => (
             Scalar("u32"),
             &[Scalar("u32"), Scalar("u32")],
@@ -2987,6 +3035,71 @@ mod tests {
             declaration["arguments"] = json!([{"name": "objectId", "kind": "u64"}]);
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_map_tag_setup_and_the_two_frame_updates() {
+        let mut setup = vec!["aggregate:8"];
+        setup.extend(["f32"; 9]);
+        setup.extend(["aggregate:16", "f32", "f32", "u32"]);
+        for (entry, kinds, call) in [
+            (
+                "UIManager_InitMapTagSystemImpl",
+                setup,
+                "map_tags::init(_arg0.0, [_arg1, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9], _arg10.0, [_arg11, _arg12], _arg13)",
+            ),
+            ("UIManager_UpdateMapTagCameraImpl", vec![], "map_tags::update_camera()"),
+            ("UIManager_UpdateMapTagsImpl", vec![], "map_tags::update_tags()"),
+        ] {
+            let mut row = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            row["assembly"] = json!("ScriptCore");
+            row["class"] = json!("ScriptCore.UIManager");
+            row["arguments"] = Value::Array(kinds.into_iter().enumerate()
+                .map(|(i, kind)| json!({"name": format!("arg{i}"), "kind": kind}))
+                .collect());
+            let source = generate_stubs(&json!([row]).to_string()).unwrap().rust_source;
+            assert!(source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_map_tag_camera_queries_and_both_sides_of_world_attachments() {
+        let attach = [
+            "u32",
+            "u64",
+            "aggregate:12",
+            "aggregate:8",
+            "i8",
+            "i8",
+            "i8",
+        ];
+        let point = ["u32", "aggregate:12", "aggregate:8", "i8", "i8", "i8", "i8"];
+        let detach = ["u32", "i8", "i8"];
+        for (entry, result, kinds, call) in [
+            ("World_WinAttachToObjImpl", "void", &attach[..],
+             "map_tags::attach_object(_arg0, _arg1, _arg2.0, _arg3.0, _arg4 != 0, _arg5 != 0, _arg6 != 0)"),
+            ("World_WinAttachToWorldPositionImpl", "void", &point[..],
+             "map_tags::attach_point(_arg0, _arg1.0, _arg2.0, _arg3 != 0, _arg4 != 0, _arg5 != 0, _arg6 != 0)"),
+            ("World_WinDetachFromWorldPositionImpl", "void", &detach[..], "map_tags::detach(_arg0, _arg1 != 0)"),
+            ("World_WinDetachFromObjImpl", "void", &detach[..], "map_tags::detach(_arg0, _arg1 != 0)"),
+            ("World_SetMapTagStickToScreenBoundsImpl", "void", &["u32", "i8"][..], "map_tags::set_sticky(_arg0, _arg1 != 0)"),
+            ("World_ForceMaptagTickImpl", "void", &["u32"][..], "map_tags::force_tick(_arg0)"),
+            ("UIManager_CullMapTagByPositionImpl", "i8", &["aggregate:12"][..], "map_tags::visible(crate::native::read_vector3(_arg0.0))"),
+            ("UIManager_ShutdownMapTagSystemImpl", "void", &[][..], "map_tags::shutdown()"),
+        ] {
+            let mut row = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            row["assembly"] = json!("ScriptCore");
+            row["class"] = json!(if entry.starts_with("World_") {
+                "ScriptCore.World"
+            } else {
+                "ScriptCore.UIManager"
+            });
+            row["arguments"] = Value::Array(kinds.iter().enumerate()
+                .map(|(i, kind)| json!({"name": format!("arg{i}"), "kind": kind}))
+                .collect());
+            let source = generate_stubs(&json!([row]).to_string()).unwrap().rust_source;
+            assert!(source.contains(call), "{entry}");
         }
     }
 

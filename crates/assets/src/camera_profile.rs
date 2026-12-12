@@ -117,6 +117,12 @@ impl InstalledCameraProfile {
         self.map
     }
 
+    /// The auxiliary map-tag camera uses the distant pair of ordinary
+    /// clip distances independently of the active camera's zoom or mode.
+    pub fn distant_clipping_planes(self) -> [f32; 2] {
+        [self.distances[1], self.distances[3]]
+    }
+
     /// Returns the start, end and curve of the authored fog at this camera zoom.
     pub fn fog_parameters(self, authored: [f32; 3], focus_distance: f32) -> Option<[f32; 3]> {
         let fog = self.fog?;
@@ -341,6 +347,7 @@ end
             let rules = RULES.replace("NaN", input);
             let profile = InstalledCameraProfile::parse(&rules, DrawDistance::Low)?;
             assert_eq!(profile.map_clipping_planes(), expected);
+            assert_eq!(profile.distant_clipping_planes(), [0.5, 500.]);
             assert_eq!(profile.clipping_planes(12.0), [0.25, 150.0]);
             assert!(profile.fog.is_some());
         }

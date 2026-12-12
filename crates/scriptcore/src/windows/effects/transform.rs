@@ -87,18 +87,26 @@ impl WindowRegistry {
     /// Maps the top-left-based drawing space into the parent's coordinate system.
     pub(in crate::windows) fn local_transform(
         &self,
+        handle: u32,
         window: &Window,
         [left, top, right, bottom]: [f32; 4],
+        parent: Option<Transform>,
     ) -> Transform {
-        let mut transform = self.transform(window);
+        let mut transform = self.transform(handle, window);
         let origin = [(left - right) * 0.5, (top - bottom) * 0.5, 0.0];
         transform.offset = transform.point(origin);
         transform.offset[0] += (right + left) * 0.5;
         transform.offset[1] += (bottom + top) * 0.5;
+        // A renderer attachment supplies a fresh absolute screen point. Its
+        // parent may itself have moved since the simulation pass.
+        if let Some([x, y]) = self.anchors.get(&handle).and_then(|anchors| anchors.origin) {
+            let point = [x, y, 0.];
+            transform.offset = parent.map_or(point, |world| world.inverse().point(point));
+        }
         transform
     }
 
-    fn transform(&self, window: &Window) -> Transform {
+    fn transform(&self, handle: u32, window: &Window) -> Transform {
         let mut transform = Transform::identity();
         for id in window.effect_ids() {
             let effect = &self.effects.objects[&id];
@@ -119,6 +127,10 @@ impl WindowRegistry {
                 _ => {}
             }
         }
+        if let Some(anchor) = self.anchors.get(&handle) {
+            transform.offset[0] += anchor.shift[0];
+            transform.offset[1] += anchor.shift[1];
+        }
         transform
     }
 
@@ -134,7 +146,7 @@ impl WindowRegistry {
             let [left, top, right, bottom] = window.actual?;
             point[0] -= (right - left) * 0.5;
             point[1] -= (bottom - top) * 0.5;
-            point = self.transform(window).point(point);
+            point = self.transform(handle, window).point(point);
             point[0] += (right + left) * 0.5;
             point[1] += (bottom + top) * 0.5;
             current = window.parent;
@@ -151,18 +163,18 @@ impl WindowRegistry {
         let mut current = Some(handle);
         while let Some(handle) = current {
             let window = self.windows.get(&handle)?;
-            path.push(window);
+            path.push((handle, window));
             current = window.parent;
         }
         // Compose the inverse along the chain before applying the screen
         // point. Per-window subtractions would round it once per ancestor.
         let mut inverse = Transform::identity();
-        for window in path.into_iter().rev() {
+        for (handle, window) in path.into_iter().rev() {
             let [left, top, right, bottom] = window.actual?;
             inverse.offset[0] -= (right + left) * 0.5;
             inverse.offset[1] -= (bottom + top) * 0.5;
-            if window.procedures {
-                inverse.append(self.transform(window).inverse());
+            if window.procedures || self.anchors.contains_key(&handle) {
+                inverse.append(self.transform(handle, window).inverse());
             }
             inverse.offset[0] += (right - left) * 0.5;
             inverse.offset[1] += (bottom - top) * 0.5;
