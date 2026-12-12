@@ -209,6 +209,14 @@ struct Window {
     scroll_target: i32,
 }
 
+impl Window {
+    /// Whether an effect may change the window's transform (`+0xB0`)
+    /// through message 0x14, which OpenHood does not model.
+    fn moving(&self) -> bool {
+        self.layouts.contains(&LayoutProc::Effect { moves: true })
+    }
+}
+
 /// A window procedure from a layout's `WinProcs` list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LayoutProc {
@@ -222,6 +230,12 @@ enum LayoutProc {
     /// and `Dimensions`, the parent size the area was made for. The
     /// constructor (`0x7E9A40`) sets 5 and 1024 by 768.
     Hud { anchor: u8, dimensions: [f32; 2] },
+    /// An effect whose message dispatch (`0x5172E0` or `0x5049B0`) ignores
+    /// message 0xF. `moves` is set when its transform hook (slot `0xA0`, or
+    /// `0x53D240` for `StaticRotate`) changes the window's transform:
+    /// `Glide`, `Rotate`, `Inflate` and `StaticRotate`. `Fade`,
+    /// `GlowModulate` and `Modulate` have an empty hook (`0x861C50`).
+    Effect { moves: bool },
     /// Any other procedure.
     Other,
 }
@@ -240,6 +254,10 @@ impl LayoutProc {
                 anchor: 5,
                 dimensions: [1024.0, 768.0],
             },
+            Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect { moves: false },
+            Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02 | 0x037d_7402) => {
+                Self::Effect { moves: true }
+            }
             _ => Self::Other,
         }
     }
@@ -283,6 +301,9 @@ impl LayoutProc {
             Self::Simple(anchor) => simple_layout(anchor, parent, area),
             Self::Center(spacing) => center_layout(spacing, parent, area),
             Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent, area),
+            // Message 0xF does not reach a layout handler, so nothing is
+            // clamped either.
+            Self::Effect { .. } => return Some(()),
             Self::Other => return None,
         }
         if area[0] > area[2] {
@@ -607,6 +628,9 @@ impl WindowRegistry {
         let mut current = Some(handle);
         while let Some(handle) = current {
             let window = self.windows.get(&handle)?;
+            if window.moving() {
+                return None;
+            }
             let [left, top, right, bottom] = window.actual?;
             let centre = [(right + left) * 0.5, (bottom + top) * 0.5];
             let local = [
@@ -643,6 +667,9 @@ impl WindowRegistry {
         let mut current = Some(handle);
         while let Some(handle) = current {
             let window = self.windows.get(&handle)?;
+            if window.moving() {
+                return None;
+            }
             areas.push(window.actual?);
             current = window.parent;
         }
@@ -2352,7 +2379,7 @@ mod tests {
     const PROCEDURE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
 <graph class="Layout" type="Layout">
   <object cls="Window" clsid="0x4ec1b8d8" id="0x00000001">
-    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="6">
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="8">
       <object cls="SimpleLayout" clsid="0x2f418d72">
         <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="9" />
       </object>
@@ -2366,6 +2393,8 @@ mod tests {
         <prop name="Dimensions" propid="0x0f3d0001" type="pointf" value="800, 600" />
       </object>
       <object cls="ProportionalLayout" clsid="0xaf3df411" />
+      <object cls="Fade" clsid="0x6f2b6d2c" />
+      <object cls="Glide" clsid="0xcf2b2ad4" />
     </prop>
   </object>
 </graph>"#;
@@ -2388,6 +2417,8 @@ mod tests {
                     dimensions: [800.0, 600.0]
                 },
                 LayoutProc::Other,
+                LayoutProc::Effect { moves: false },
+                LayoutProc::Effect { moves: true },
             ],
         }));
         Ok(())
@@ -2415,6 +2446,11 @@ mod tests {
         assert_eq!(
             moved(hud(5), [1.0, 2.0, 3.0, 4.0]),
             Some([1.0, 2.0, 3.0, 4.0])
+        );
+        // Effects ignore message 0xF, so even an inverted area stays.
+        assert_eq!(
+            moved(LayoutProc::Effect { moves: true }, [3.0, 4.0, 1.0, 2.0]),
+            Some([3.0, 4.0, 1.0, 2.0])
         );
         let mut area = [1.0, 2.0, 3.0, 4.0];
         assert_eq!(hud(15).apply([5.0, 0.0, 5.0, 9.0], &mut area), Some(()));
@@ -2548,6 +2584,14 @@ mod tests {
             Some((true, [1.0, 2.0]))
         );
         assert_eq!(registry.screen_to_window(hud, [1.0, 2.0]), None);
+        // A moving effect leaves the transform unknown, a fading one not.
+        for (moves, known) in [(false, true), (true, false)] {
+            registry.windows.get_mut(&icon).unwrap().layouts =
+                vec![LayoutProc::Simple(9), LayoutProc::Effect { moves }];
+            assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]).is_some(), known);
+            assert_eq!(registry.screen_to_window(icon, [1.0, 2.0]).is_some(), known);
+        }
+        registry.windows.get_mut(&icon).unwrap().layouts = vec![LayoutProc::Simple(9)];
         // A resize places the children with flag 0x800 again and leaves
         // the others unknown.
         registry.windows.get_mut(&centred).unwrap().flags |= 0x800;
