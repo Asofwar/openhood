@@ -405,6 +405,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
             ),
+            ("ScriptCore.Objects", "Objects_SetRotation") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::set_object_rotation(_arg0, _arg1);",
+            ),
             ("ScriptCore.Objects", "Objects_GetLocation") => (
                 Void,
                 &[Scalar("u64"), Pointer, Pointer, Pointer],
