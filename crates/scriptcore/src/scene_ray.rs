@@ -194,6 +194,107 @@ pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
     nearest
 }
 
+/// Thickness of the solid box a wall fills, centred on its segment.
+pub(crate) const WALL_THICKNESS: f32 = 0.15;
+
+/// A wall of a lot in the lot frame: a solid box along the segment from `a`
+/// to `b` (`x`, `z`), from `bottom` to `top`, [`WALL_THICKNESS`] across.
+/// It ends exactly at the segment ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WallBox {
+    pub(crate) a: [f32; 2],
+    pub(crate) b: [f32; 2],
+    pub(crate) bottom: f32,
+    pub(crate) top: f32,
+    /// The level the wall stands on; levels above the lot's shown one are
+    /// switched off.
+    pub(crate) level: i32,
+}
+
+/// The walls of one lot and where the lot lies in the world.
+pub(crate) struct WallLot<'a> {
+    pub(crate) frame: ([f32; 3], f32),
+    pub(crate) walls: &'a [WallBox],
+    /// The lot's shown level; `None` leaves every level on.
+    pub(crate) top: Option<i32>,
+}
+
+/// Where the segment from `start` to `end` first enters a wall of any lot,
+/// as a fraction of the segment in `[0, 1)`. A segment starting inside a
+/// wall hits at once.
+pub(crate) fn wall_hit<'a>(
+    start: [f32; 3],
+    end: [f32; 3],
+    lots: impl IntoIterator<Item = &'a WallLot<'a>>,
+) -> Option<f32> {
+    let mut nearest: Option<f32> = None;
+    for lot in lots {
+        let (origin, heading) = lot.frame;
+        let (sin, cos) = heading.sin_cos();
+        let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
+        let from = to_local(std::array::from_fn(|i| start[i] - origin[i]));
+        let to = to_local(std::array::from_fn(|i| end[i] - origin[i]));
+        for wall in lot.walls {
+            if lot.top.is_some_and(|top| wall.level > top) {
+                continue;
+            }
+            if let Some(t) = box_hit(from, to, wall) {
+                if nearest.is_none_or_greater(t) {
+                    nearest = Some(t);
+                }
+            }
+        }
+    }
+    nearest
+}
+
+/// Slab test of the segment against the wall's box, in the box's own axes.
+fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f32> {
+    let along = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
+    let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    if !(length > 0. && wall.top > wall.bottom) {
+        return None;
+    }
+    let (u, w) = (
+        [along[0] / length, along[1] / length],
+        [-along[1] / length, along[0] / length],
+    );
+    let centre = [
+        (wall.a[0] + wall.b[0]) / 2.,
+        (wall.bottom + wall.top) / 2.,
+        (wall.a[1] + wall.b[1]) / 2.,
+    ];
+    let half = [
+        length / 2.,
+        (wall.top - wall.bottom) / 2.,
+        WALL_THICKNESS / 2.,
+    ];
+    let axes = |p: [f32; 3]| [p[0] * u[0] + p[2] * u[1], p[1], p[0] * w[0] + p[2] * w[1]];
+    let origin = axes(std::array::from_fn(|i| from[i] - centre[i]));
+    let direction = axes(std::array::from_fn(|i| to[i] - from[i]));
+    let (mut near, mut far) = (1e-10f32, 1e10f32);
+    for axis in 0..3 {
+        if direction[axis] == 0. {
+            if origin[axis].abs() > half[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inverse = 1. / direction[axis];
+        let mut t0 = (-half[axis] - origin[axis]) * inverse;
+        let mut t1 = (half[axis] - origin[axis]) * inverse;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        near = near.max(t0);
+        far = far.min(t1);
+        if near > far {
+            return None;
+        }
+    }
+    (near < 1.).then_some(near)
+}
+
 /// Two-sided ray–triangle intersection: the distance along the ray, when
 /// the hit lies within its length.
 fn triangle_hit(ray: Ray, [a, b, c]: [[f32; 3]; 3]) -> Option<f32> {
@@ -428,6 +529,57 @@ mod tests {
         assert_eq!(cast(down_at(10.5, 10.8), Some(&flat), [&lot]), Some(47.));
         assert_eq!(cast(down_at(20., 20.), Some(&flat), [&lot]), Some(50.));
         assert_eq!(cast(down_at(20., 20.), None::<&Slope>, [&lot]), None);
+    }
+
+    #[test]
+    fn a_segment_enters_a_wall_box_at_its_face() {
+        let wall = WallBox {
+            a: [0., -1.],
+            b: [0., 1.],
+            bottom: 0.,
+            top: 3.,
+            level: 0,
+        };
+        let lot = WallLot {
+            frame: ([0.; 3], 0.),
+            walls: &[wall],
+            top: None,
+        };
+        let t = wall_hit([-1., 1., 0.], [1., 1., 0.], [&lot]).unwrap();
+        assert!((t - (1. - 0.075) / 2.).abs() < 1e-6);
+        // Over the top, past the end, or stopping short misses.
+        assert_eq!(wall_hit([-1., 3.5, 0.], [1., 3.5, 0.], [&lot]), None);
+        assert_eq!(wall_hit([-1., 1., 1.2], [1., 1., 1.2], [&lot]), None);
+        assert_eq!(wall_hit([-1., 1., 0.], [-0.5, 1., 0.], [&lot]), None);
+        // Starting inside the box hits at once.
+        let inside = wall_hit([0., 1., 0.], [1., 1., 0.], [&lot]).unwrap();
+        assert!(inside < 1e-6);
+    }
+
+    #[test]
+    fn walls_above_the_shown_level_and_lot_frames_apply() {
+        let wall = WallBox {
+            a: [0., -1.],
+            b: [0., 1.],
+            bottom: 0.,
+            top: 3.,
+            level: 1,
+        };
+        let hidden = WallLot {
+            frame: ([0.; 3], 0.),
+            walls: &[wall],
+            top: Some(0),
+        };
+        assert_eq!(wall_hit([-1., 1., 0.], [1., 1., 0.], [&hidden]), None);
+        // A lot turned a quarter: the wall along local z lies along world x,
+        // from 9 to 11.
+        let turned = WallLot {
+            frame: ([10., 0., 0.], std::f32::consts::FRAC_PI_2),
+            walls: &[wall],
+            top: None,
+        };
+        assert!(wall_hit([10.5, 1., -1.], [10.5, 1., 1.], [&turned]).is_some());
+        assert!(wall_hit([12., 1., -1.], [12., 1., 1.], [&turned]).is_none());
     }
 
     #[test]
