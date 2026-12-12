@@ -106,7 +106,7 @@ pub struct GpuMesh {
     is_terrain: bool,
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
-    interior_parts: Vec<Option<BindGroup>>,
+    lighting_parts: Vec<Option<BindGroup>>,
     center: Vec3,
     radius: f32,
 }
@@ -886,28 +886,32 @@ impl PreviewRenderer {
         Ok(())
     }
 
-    /// Marks draw ordinals whose surfaces belong to a room of the building.
+    /// Selects the lighting model of each draw ordinal of a lot structure mesh.
     ///
-    /// The scene pass keeps the probe-free model for these surfaces, so open interiors
-    /// are not lit by the exterior diffuse probe. Parts with no diffuse image are skipped.
-    pub fn set_mesh_interior_parts(
+    /// The scene pass keeps the probe-free model for [`PartLighting::Interior`] surfaces,
+    /// so open interiors are not lit by the exterior diffuse probe, and lights
+    /// [`PartLighting::WallTop`] surfaces from above without shadows. Parts with no
+    /// diffuse image keep the default material.
+    pub fn set_mesh_part_lighting(
         &self,
         device: &Device,
         mesh: &mut GpuMesh,
-        interior: &[bool],
+        lighting: &[PartLighting],
     ) -> Result<()> {
         ensure!(
-            interior.len() == mesh.draws.len(),
-            "interior flags do not match the mesh draws"
+            lighting.len() == mesh.draws.len(),
+            "part lighting does not match the mesh draws"
         );
-        let params = interior
-            .contains(&true)
-            .then(|| interior_material_uniform(device));
-        mesh.interior_parts = interior
+        let mut params: BTreeMap<PartLighting, Buffer> = BTreeMap::new();
+        mesh.lighting_parts = lighting
             .iter()
             .zip(&mesh.part_images)
-            .map(|(&interior, &image)| {
-                let (params, image) = params.as_ref().filter(|_| interior).zip(image)?;
+            .map(|(&lighting, &image)| {
+                let flag = lighting.flag()?;
+                let image = image?;
+                let params = params
+                    .entry(lighting)
+                    .or_insert_with(|| part_lighting_uniform(device, flag));
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -1219,7 +1223,7 @@ impl PreviewRenderer {
             is_terrain: false,
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
-            interior_parts: Vec::new(),
+            lighting_parts: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -1468,7 +1472,7 @@ impl PreviewRenderer {
             } else {
                 None
             }
-            .or_else(|| mesh.interior_parts.get(part).and_then(Option::as_ref))
+            .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
             .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
             .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
@@ -1802,13 +1806,37 @@ fn material_uniform(
     })
 }
 
-/// Builds the default material parameters with the room-surface flag set in `alpha_test.z`.
-fn interior_material_uniform(device: &Device) -> Buffer {
+/// Builds the default material parameters with a [`PartLighting`] flag in `alpha_test.z`.
+fn part_lighting_uniform(device: &Device, flag: f32) -> Buffer {
     device.create_buffer_init(&util::BufferInitDescriptor {
-        label: Some("Preview interior material"),
-        contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 1., 0.]]),
+        label: Some("Preview part lighting material"),
+        contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., flag, 0.]]),
         usage: BufferUsages::UNIFORM,
     })
+}
+
+/// Lighting model of a lot structure surface in the scene pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartLighting {
+    /// Exterior probe ambient plus shadowed sunlight along the surface normal.
+    #[default]
+    Exterior,
+    /// A room floor or a wall side facing a room: the probe-free model.
+    Interior,
+    /// The top cap of a wall: the exterior light of an upward-facing surface,
+    /// without shadows, blended with the horizon colour by fog.
+    WallTop,
+}
+
+impl PartLighting {
+    /// Value of the `alpha_test.z` flag read by `shaded_scene`; `None` for the default.
+    fn flag(self) -> Option<f32> {
+        match self {
+            Self::Exterior => None,
+            Self::Interior => Some(1.),
+            Self::WallTop => Some(2.),
+        }
+    }
 }
 
 fn material_binding(
