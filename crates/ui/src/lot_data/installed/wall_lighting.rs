@@ -436,6 +436,8 @@ mod tests {
             matrix: [[0.0; 3]; 4],
             origin_y: 0.0,
             lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
         }];
         let edge = |key, level| GraphEdge {
             ends: [[1, 1], [2, 1]],
