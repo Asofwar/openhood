@@ -176,6 +176,7 @@ pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<Prepa
 
 struct Placement {
     native_id: Option<u64>,
+    allow_hiding: bool,
     id: u32,
     level: u32,
     in_room: bool,
@@ -364,6 +365,7 @@ pub struct LotObjects {
     /// Placement IDs of objects hidden with lowered walls.
     wall_objects: BTreeSet<u32>,
     hide_wall_objects: bool,
+    focus_visible: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -390,6 +392,7 @@ impl LotObjects {
             world_heading: 0.,
             wall_objects: BTreeSet::new(),
             hide_wall_objects: false,
+            focus_visible: true,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -408,10 +411,15 @@ impl LotObjects {
         }
     }
 
-    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>) {
+    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
         for placement in &mut self.placements {
             placement.native_id = ids.get(&placement.id).copied();
+            placement.allow_hiding = hideable.contains(&placement.id);
         }
+    }
+
+    pub(super) fn set_focus_visibility(&mut self, visible: bool) {
+        self.focus_visible = visible;
     }
 
     /// The bounds centre becomes available when the model finishes loading. Keep
@@ -512,6 +520,7 @@ impl LotObjects {
             position.y += elevations[&object.level];
             Placement {
                 native_id: None,
+                allow_hiding: false,
                 id: placement_id(object.id),
                 level: object.level,
                 in_room: object.room.is_some(),
@@ -652,6 +661,7 @@ impl LotObjects {
         for (placement_index, placement) in self.placements.iter().enumerate() {
             if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
+                || (!self.focus_visible && placement.allow_hiding)
             {
                 frame.objects.insert(placement.id, ObjectStatus::Hidden);
                 continue;
@@ -945,6 +955,59 @@ mod tests {
     use super::*;
     use oh_vfs::GameInstall;
     use std::path::PathBuf;
+
+    #[test]
+    fn focus_visibility_only_hides_eligible_instances_and_preserves_wall_filtering() -> Result<()> {
+        use crate::lot_data::demo;
+        let server = demo::open_assets(
+            Vfs::new(Vec::new())?,
+            1,
+            8 * 1024 * 1024,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 64,
+            },
+        )?;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let id = lot.objects[0].id;
+        let mut other = lot.objects[0].clone();
+        other.id = u32::MAX;
+        lot.objects.push(other);
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        objects.bind_native_ids(&BTreeMap::new(), &BTreeSet::from([id]));
+        let frame = |objects: &mut LotObjects| {
+            objects
+                .update_visible(
+                    FrameAssets {
+                        server: &server,
+                        gpu: None,
+                        now: Instant::now(),
+                    },
+                    Vec3::ZERO,
+                    None,
+                    None,
+                    |_| true,
+                )
+                .0
+        };
+        assert!(!matches!(
+            frame(&mut objects).objects[&id],
+            ObjectStatus::Hidden
+        ));
+        objects.set_focus_visibility(false);
+        let hidden = frame(&mut objects);
+        assert!(matches!(hidden.objects[&id], ObjectStatus::Hidden));
+        assert!(!matches!(hidden.objects[&u32::MAX], ObjectStatus::Hidden));
+        objects.set_wall_objects(BTreeSet::from([u32::MAX]));
+        objects.hide_wall_objects(true);
+        objects.set_focus_visibility(true);
+        let restored = frame(&mut objects);
+        assert!(!matches!(restored.objects[&id], ObjectStatus::Hidden));
+        assert!(matches!(restored.objects[&u32::MAX], ObjectStatus::Hidden));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the installed EPs and OPENHOOD_SAVED_LOT_NHD for Aurora Skies"]

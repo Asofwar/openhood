@@ -226,14 +226,11 @@ impl<'a> SavedSearchWorld<'a> {
     /// The world of a mounted reader: its objects, its routing lots and sea
     /// level, and the reader's ground height.
     #[cfg(native_stubs)]
-    pub(crate) fn from_routing(
+    pub(crate) fn for_lot_queries(
         reader: &'a crate::saved_native_reader::Reader,
         package: &'a Package,
         cache: &SearchCache,
         ground: GroundHeight<'a>,
-        sources: super::world_candidate::WorldSources<'a>,
-        filter: RouteFilter,
-        calls: Option<&'a super::world_callbacks::PortalCalls>,
     ) -> Option<Self> {
         let routing = reader.routing.as_ref()?;
         let data = cache
@@ -243,6 +240,22 @@ impl<'a> SavedSearchWorld<'a> {
         let mut world = Self::from_lots(&reader.world, package, data, routing.sea_level, ground);
         world.reader = Some(reader);
         world.routing = Some(routing);
+        Some(world)
+    }
+
+    /// Route searches additionally need the live portal state and callbacks.
+    #[cfg(native_stubs)]
+    pub(crate) fn from_routing(
+        reader: &'a crate::saved_native_reader::Reader,
+        package: &'a Package,
+        cache: &SearchCache,
+        ground: GroundHeight<'a>,
+        sources: super::world_candidate::WorldSources<'a>,
+        filter: RouteFilter,
+        calls: Option<&'a super::world_callbacks::PortalCalls>,
+    ) -> Option<Self> {
+        let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
+        let routing = world.routing?;
         world.candidate.sources = sources;
         world.filter = filter;
         world.callbacks = calls;
@@ -307,12 +320,12 @@ impl<'a> SavedSearchWorld<'a> {
         result.unwrap_or_else(|Unsupported| self.fail(value))
     }
 
-    pub(super) fn lot(&self, id: u64) -> Option<&LotView> {
+    pub(crate) fn lot(&self, id: u64) -> Option<&LotView> {
         self.lots.iter().find(|lot| lot.id == id)
     }
 
     /// First lot in hierarchy order whose closed bounds contain the point.
-    pub(super) fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
+    pub(crate) fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
         Ok(self
             .lots_near(x, z)
             .find(|lot| lot.contains(lot.local([x, 0., z]))))

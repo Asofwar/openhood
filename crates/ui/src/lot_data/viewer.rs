@@ -396,12 +396,15 @@ pub struct LotFrameStatus {
 /// One fully prepared lot, its worker caches and the GPU payloads used by the viewer.
 pub struct OpenLot {
     pub title: String,
+    /// A houseboat can keep its objects visible alongside a second focused lot.
+    pub houseboat: bool,
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
     /// Installed world for lighting and surroundings; a saved lot's base world.
     context_world: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
+    wall_cutaway_focus: Option<[f32; 3]>,
     lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
@@ -637,6 +640,7 @@ fn prepare_open_lot(
     let mut structure_issues = Vec::new();
     let mut roof_details = RoofDetails::default();
     let mut world_heading = None;
+    let mut houseboat = false;
     let mut world_origin = None;
     let mut world_color = None;
     let mut world_ground = None;
@@ -671,6 +675,7 @@ fn prepare_open_lot(
     if let Some(parts) = installed_parts {
         installed_lot_instance = Some(parts.instance);
         world_heading = Some(parts.heading);
+        houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
         finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
@@ -1284,7 +1289,7 @@ fn prepare_open_lot(
     }
     let mut objects = LotObjects::new(&lot, 32.)?;
     objects.set_world_heading(world_heading.unwrap_or_default());
-    objects.bind_native_ids(&object_appearance.native_ids);
+    objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
@@ -1307,7 +1312,7 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let mut objects = LotObjects::new(&lot, 32.)?;
-            objects.bind_native_ids(&object_appearance.native_ids);
+            objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
             objects.apply_placement_appearance(
                 &object_appearance.diffuse,
                 &object_appearance.plant_models,
@@ -1364,6 +1369,7 @@ fn prepare_open_lot(
     Ok(OpenLot {
         context_world,
         world_origin,
+        wall_cutaway_focus: None,
         lot_extent: [width, depth],
         terrain_elevation,
         title,
@@ -1395,6 +1401,7 @@ fn prepare_open_lot(
         object_gpu,
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
+        houseboat,
         exterior_probe,
         structure_issues,
         expected_missing,
@@ -1922,6 +1929,14 @@ impl OpenLot {
         source.object_light(level_id, room, center, owner)
     }
 
+    /// Updates the lot node shared by the main view and exterior lighting probe.
+    pub fn set_focus_visibility(&mut self, visible: bool) {
+        self.objects.set_focus_visibility(visible);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_focus_visibility(visible);
+        }
+    }
+
     /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
     pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
         self.objects.set_clock_poses(poses);
@@ -2314,6 +2329,12 @@ impl OpenLot {
         Quat::from_rotation_y(-self.probe_yaw) * world
     }
 
+    /// Applies the active floor's world-space cutaway point in the same
+    /// lot frame as the camera. Clearing it restores the ordinary cut planes.
+    pub fn set_wall_cutaway_focus(&mut self, point: Option<[f32; 3]>) {
+        self.wall_cutaway_focus = point.and_then(|world| self.particle_position(world, false));
+    }
+
     /// Uses the live game's eye and target, retaining this lot's projection and weather.
     pub fn view_from_world_pose(
         &self,
@@ -2416,10 +2437,11 @@ impl OpenLot {
                 parts: None,
             });
         } else if let Some((structures, mesh)) = &self.structures {
-            structures.visible_parts(
+            structures.visible_parts_with_focus(
                 camera.eye(),
                 options.view,
                 options.roofs,
+                self.wall_cutaway_focus,
                 &mut self.visible_parts,
             )?;
             surfaces.push(StaticBatch {

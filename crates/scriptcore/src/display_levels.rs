@@ -116,11 +116,16 @@ pub(crate) fn with_lot<T>(
 /// `World_SetActiveLotImpl`.
 pub(crate) fn set_active(lot: u64) {
     if let Ok(mut state) = STATE.lock() {
-        state.get_or_insert_with(State::default).active = (lot != 0).then_some(lot);
+        state.get_or_insert_with(State::default).active = Some(lot);
     }
 }
 
 pub(crate) fn active() -> Option<u64> {
+    active_notification().filter(|&id| id != 0)
+}
+
+/// The scene distinguishes an explicit clear from a world with no messages yet.
+pub(crate) fn active_notification() -> Option<u64> {
     STATE.lock().ok()?.as_ref()?.active
 }
 

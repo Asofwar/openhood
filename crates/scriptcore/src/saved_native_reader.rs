@@ -157,6 +157,9 @@ pub(crate) struct Reader {
     camera_visibility: camera::Visibility,
     #[cfg(native_stubs)]
     camera_follow: Option<camera::ObjectFollow>,
+    /// Last distinct world point sent to the cutaway controller.
+    #[cfg(native_stubs)]
+    wall_focus: Option<crate::saved_camera::WallCutawayFocus>,
     /// Current map-view state of the scene camera, independent of its saved pose.
     #[cfg(native_stubs)]
     camera_map: bool,
@@ -190,6 +193,8 @@ pub(crate) struct Reader {
     pub(crate) routing: Option<SavedWorldRouting>,
     #[cfg(native_stubs)]
     routes: routes::State,
+    #[cfg(native_stubs)]
+    lot_focus: lot_focus::Focus,
     global_object_group: u64,
     pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
     #[cfg(native_stubs)]
@@ -266,6 +271,10 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
+#[cfg(native_stubs)]
+pub(crate) mod lot_focus;
+#[cfg(any(native_stubs, test))]
+pub(crate) mod lot_queries;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
@@ -543,6 +552,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             camera_follow: None,
             #[cfg(native_stubs)]
+            wall_focus: None,
+            #[cfg(native_stubs)]
             camera_map: false,
             #[cfg(native_stubs)]
             camera_transition: camera::transition::Transition::default(),
@@ -569,6 +580,8 @@ impl SavedNativeReader {
             routing,
             #[cfg(native_stubs)]
             routes: routes::State::new(),
+            #[cfg(native_stubs)]
+            lot_focus: lot_focus::Focus::new(),
             global_object_group,
             locations,
             #[cfg(native_stubs)]

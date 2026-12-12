@@ -427,6 +427,14 @@ impl LotView {
         Ok(patterned && sectors != 0)
     }
 
+    /// Test a point in the closed lot bounds on the specified foundation level.
+    pub(crate) fn is_deck(&self, [x, z]: [f32; 2], level: i32) -> Result<bool, Unsupported> {
+        if !self.contains(LotPoint { x, y: 0., z }) || self.layer(level).is_none() {
+            return Ok(false);
+        }
+        self.deck.is_deck([x, z], level)
+    }
+
     /// The catalog product kind shared by every sector at the foundation level.
     pub(crate) fn foundation_kind(
         &self,

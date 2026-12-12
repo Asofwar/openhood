@@ -798,7 +798,7 @@ mod tests {
         ids.insert(control.id, other);
         lot.spec.objects.push(control);
         let mut objects = LotObjects::new(&lot.spec, 32.)?;
-        objects.bind_native_ids(&ids);
+        objects.bind_native_ids(&ids, &Default::default());
         let center = objects.placements[0].position;
         let camera = CameraView::look_at(
             (center + Vec3::Z * 2.).to_array(),

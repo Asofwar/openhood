@@ -765,6 +765,18 @@ fn native_forwarder(
                 Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i8")],
                 "crate::saved_native_reader::terrain_height(_arg0, _arg1, _arg2 != 0)",
             ),
+            ("ScriptCore.World", "World_SetWallCutawayFocusPosImpl") => (
+                Void, &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::lot_queries::set_wall_focus(crate::native::read_vector3(_arg0.0));",
+            ),
+            ("ScriptCore.World", "World_LotGetPtInsideImpl") => (
+                AbiKind::Aggregate(12), &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::lot_queries::point_inside(_arg0)))",
+            ),
+            ("ScriptCore.World", "World_IsDeckFoundationAtLotLocImpl") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("i32")],
+                "i8::from(crate::saved_native_reader::lot_queries::is_deck(_arg0, [_arg1, _arg2], _arg3))",
+            ),
             ("ScriptCore.World", "World_LotGetCornersImpl") => (
                 AbiKind::Aggregate(48), &[Scalar("u64")],
                 "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
@@ -1092,14 +1104,15 @@ fn native_forwarder(
                 &[],
                 "crate::boot_events::transition_to_not_in_world();",
             ),
-            // TS3W binds both load event markers to the bare `ret` at `0xC0FD60`.
+            // The retail build returns immediately for both load markers.
             ("ScriptCore.GameUtils", "GameUtils_BeginLoadEvent") => {
                 (Void, &[AbiKind::WideString], "let _ = _arg0;")
             }
             ("ScriptCore.GameUtils", "GameUtils_EndLoadEvent") => (Void, &[], "{}"),
-            // TS3W binds both to the bare `ret` at `0xC0FD60`.
+            // These three entries share the same immediate return in the retail build.
             ("ScriptCore.GameUtils", "GameUtils_ResetProfilerScopeAverages") => (Void, &[], "{}"),
-            ("ScriptCore.RouteManager", "RouteManager_SetCarSpeedGlobalMultiplier") => {
+            ("ScriptCore.GameUtils", "GameUtils_UpdateLocalAutonomyRadiusDisplay")
+            | ("ScriptCore.RouteManager", "RouteManager_SetCarSpeedGlobalMultiplier") => {
                 (Void, &[Scalar("f32")], "let _ = _arg0;")
             }
             ("ScriptCore.GameUtils", "GameUtils_ToggleDebugInfo") => (
@@ -1398,6 +1411,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_SetActiveLotImpl") => (
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::display_level::set_active_lot(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetFocusLotImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::lot_focus::set_focus_lot(_arg0)",
             ),
             ("ScriptCore.World", "World_GetNumPonds") => (
                 Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::ponds::pond_count(_arg0)",
@@ -2543,6 +2560,27 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "LotText::AddressKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_SetWallCutawayFocusPosImpl",
+                "void",
+                json!([{"name":"point","kind":"aggregate:12"}]),
+                "lot_queries::set_wall_focus(crate::native::read_vector3(_arg0.0));",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotGetPtInsideImpl",
+                "aggregate:12",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::lot_queries::point_inside(_arg0)))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsDeckFoundationAtLotLocImpl",
+                "i8",
+                json!([{"name":"lot","kind":"u64"},{"name":"x","kind":"f32"},{"name":"z","kind":"f32"},{"name":"level","kind":"i32"}]),
+                "lot_queries::is_deck(_arg0, [_arg1, _arg2], _arg3)",
             ),
             (
                 "ScriptCore.World",
@@ -3940,6 +3978,35 @@ mod tests {
                 !generated.rust_source.contains("record_unimplemented"),
                 "{entry}"
             );
+        }
+    }
+
+    #[test]
+    fn binds_focus_lot_and_the_retail_autonomy_display_entry() {
+        for (class, entry, kind, call) in [
+            (
+                "ScriptCore.World",
+                "World_SetFocusLotImpl",
+                "u64",
+                "crate::saved_native_reader::lot_focus::set_focus_lot(_arg0)",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_UpdateLocalAutonomyRadiusDisplay",
+                "f32",
+                "let _ = _arg0;",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = json!([{"name":"value", "kind":kind}]);
+            let source = generate_stubs(&json!([declaration]).to_string())
+                .unwrap()
+                .rust_source;
+            assert!(source.contains(call), "{entry}");
+            assert!(!source.contains("record_initialization_stub"), "{entry}");
+            assert!(source.contains("record_native_call"), "{entry}");
         }
     }
 
