@@ -660,6 +660,138 @@ pub fn sum_lights(
     sum
 }
 
+/// The kind-specific part of a room light, which picks its evaluate
+/// method (virtual `+0x4C`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightShape {
+    /// `BareBulb`.
+    BareBulb,
+    /// `Spot`.
+    Spot(SpotCone),
+    /// `ShadedLamp`.
+    ShadedLamp(LampShade),
+    /// `Tube`.
+    Tube(TubeAxis),
+    /// Area light.
+    Area(AreaShape),
+    /// `RectWindow` or `CircleWindow`, with its virtual `+0x1C(1)`.
+    Window(Window, bool),
+}
+
+/// A light of a room's list `+0xC8`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomLight {
+    /// Common fields.
+    pub light: Light,
+    /// Kind-specific fields.
+    pub shape: LightShape,
+}
+
+impl RoomLight {
+    /// Virtual `+0x24` (`0x9691E0`): the position `+0x120` rays start from.
+    pub fn origin(&self) -> V3 {
+        match self.shape {
+            LightShape::Window(window, _) => window.position,
+            _ => self.light.position,
+        }
+    }
+
+    /// Virtual `+0x4C`: the light's colour at a sample.
+    pub fn color(&self, s: &Sample) -> V3 {
+        let p = s.position;
+        let n = [s.normal[0], s.normal[1], s.normal[2]];
+        let wrap = s.normal[3];
+        let l = self.light;
+        match self.shape {
+            LightShape::BareBulb => l.bare_bulb(p, n, wrap),
+            LightShape::Spot(cone) => l.spot(p, n, wrap, cone),
+            LightShape::ShadedLamp(shade) => l.shaded_lamp(p, n, wrap, shade),
+            LightShape::Tube(tube) => l.tube(p, n, wrap, tube),
+            LightShape::Area(area) => l.area(p, area),
+            LightShape::Window(window, open) => window.evaluate(p, n, wrap, open),
+        }
+    }
+}
+
+/// `0x6A31D0` after the sums: each sample's texel, shaded and packed, is
+/// stored at `atlas[v·stride + u]` (`+0x20`, `+0x22`). `ambient` is the
+/// call's last flag, which adds the pass colour.
+#[allow(clippy::too_many_arguments)]
+pub fn write_chunk(
+    atlas: &mut [u32],
+    stride: usize,
+    samples: &[Sample],
+    sums: &[V3],
+    sunny: bool,
+    room_scale: f32,
+    pass: PassAmbient,
+    ambient: bool,
+) {
+    let pass = PassAmbient {
+        color: pass.color.filter(|_| ambient),
+        ..pass
+    };
+    for (s, &sum) in samples.iter().zip(sums) {
+        let texel = usize::from(s.texel[1]) * stride + usize::from(s.texel[0]);
+        if let Some(slot) = atlas.get_mut(texel) {
+            *slot = pack_argb(shade_texel(sum, s.position[1], sunny, room_scale, pass));
+        }
+    }
+}
+
+/// A room as its lighting passes read it.
+#[derive(Clone, Copy, Debug)]
+pub struct RoomPass<'a> {
+    /// Lights `+0xC8`.
+    pub lights: &'a [RoomLight],
+    /// Occluders of the tracer `+0x30`.
+    pub occluders: RoomOccluders<'a>,
+    /// Light threshold `+0x63C`.
+    pub threshold: f32,
+    /// Flag `+0x18`.
+    pub sunny: bool,
+    /// Brightness scale `+0x160`.
+    pub scale: f32,
+    /// Detail being solved, `+0xF4`.
+    pub detail: usize,
+}
+
+/// Step 2 (`0x6A3A30`): every chunk of every part (`+0xD8`) in order,
+/// pass flags `0x6A8CE0(3)` and `0x6A8D00(3)`, shaded with the wall
+/// pass `+0x640` and no ambient; then the smoothing `0x69F650` over the
+/// parts' blocks.
+pub fn light_walls(
+    parts: &[WallPart],
+    room: RoomPass,
+    pass: PassAmbient,
+    atlas: &mut [u32],
+    stride: usize,
+) {
+    let d = room.detail;
+    let passes = [pass_flag(d, 3, false), pass_flag(d, 3, true)];
+    let origins: Vec<V3> = room.lights.iter().map(RoomLight::origin).collect();
+    for part in parts {
+        for chunk in 0..part.chunks() {
+            let samples = part.chunk_samples(chunk, d);
+            let sums = light_chunk(
+                &samples,
+                &origins,
+                passes,
+                room.occluders,
+                room.threshold,
+                |i, s| room.lights[i].color(s),
+            );
+            write_chunk(
+                atlas, stride, &samples, &sums, room.sunny, room.scale, pass, false,
+            );
+        }
+    }
+    if d == 2 {
+        let regions: Vec<[u32; 4]> = parts.iter().map(|p| p.details[d].rect).collect();
+        smooth_lightmap(atlas, stride, &regions);
+    }
+}
+
 /// One wall detail descriptor at `+0x28 + 16·d` and its atlas block origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WallDetail {
@@ -669,6 +801,9 @@ pub struct WallDetail {
     pub chunk: [u32; 2],
     /// Atlas block origin, the 16-bit fields `+0` and `+4` of `+0x58 + 32·d`.
     pub origin: [u16; 2],
+    /// The whole block `[x0, y0, x1, y1]` (`+0x58 + 32·d`), empty until
+    /// the part is placed.
+    pub rect: [u32; 4],
 }
 
 /// A lighting wall (`Lighting/LightingWall`) as step 2 walks it.
@@ -825,6 +960,7 @@ impl WallPart {
                 size: [n * along + 1, 3 * t + 1],
                 chunk: [t, along],
                 origin: [0, 0],
+                rect: [0; 4],
             }
         });
         WallPart {
@@ -932,8 +1068,8 @@ impl WallPart {
     /// `0x6AB0E0`: places each detail in its pool (`0x69E660`).
     pub fn place(&mut self, pools: &mut [WallTexelPool; 3]) {
         for (detail, pool) in self.details.iter_mut().zip(pools) {
-            let [x, y, ..] = pool.place(detail.size[0]);
-            detail.origin = [x as u16, y as u16];
+            detail.rect = pool.place(detail.size[0]);
+            detail.origin = [detail.rect[0] as u16, detail.rect[1] as u16];
         }
     }
 
@@ -2385,6 +2521,7 @@ mod tests {
             size: [12, 8],
             chunk: [4, 4],
             origin: [100, 200],
+            rect: [0; 4],
         };
         let wall = WallPart {
             start: [0.0, 0.0, 0.0],
@@ -2764,12 +2901,65 @@ mod tests {
             size: [5, 4],
             chunk: [1, 2],
             origin: [100, 200],
+            rect: [0; 4],
         };
         assert_eq!(wide.chunk_samples(0, 0).len(), 2);
         assert_eq!(wide.chunk_samples(2, 0).len(), 4);
         assert_eq!(wide.chunk_samples(5, 0).len(), 6);
         assert_eq!(wide.chunk_samples(4, 0)[0].texel, [102, 202]);
         assert_eq!(wide.chunk_samples(4, 0)[1].texel, [103, 202]);
+    }
+
+    #[test]
+    fn the_walls_pass_writes_every_texel_of_each_placed_part() {
+        let mut part = WallPart::new(0, [3, 5], 2, 0.0, [false; 7], [1, 2, 4], identity());
+        let mut pools = [0, 1, 2].map(WallTexelPool::new);
+        pools[0].place(4);
+        part.place(&mut pools);
+        assert_eq!(part.details[0].rect, [4, 0, 6, 3]);
+        let lights = [RoomLight {
+            light: Light {
+                position: [4.0, 1.5, 6.0],
+                intensity: 1.0,
+                gain: 1.0,
+                color: [1.0, 0.5, 0.25],
+            },
+            shape: LightShape::BareBulb,
+        }];
+        let room = RoomPass {
+            lights: &lights,
+            occluders: RoomOccluders {
+                walls: &[],
+                soft: false,
+                clusters: &[],
+                objects: &[],
+            },
+            threshold: 0.0,
+            sunny: true,
+            scale: 1.0,
+            detail: 0,
+        };
+        let pass = PassAmbient {
+            height: 0.0,
+            color: Some([1.0; 3]),
+        };
+        let stride = 16;
+        let mut atlas = vec![0xDEAD_BEEF; stride * 8];
+        light_walls(&[part], room, pass, &mut atlas, stride);
+        for y in 0..8 {
+            for x in 0..stride {
+                let inside = (4..=6).contains(&x) && y <= 3;
+                assert_eq!(atlas[y * stride + x] != 0xDEAD_BEEF, inside, "{x} {y}");
+            }
+        }
+        let sample = part.chunk_samples(0, 0)[0];
+        let c = lights[0].color(&sample);
+        let texel = usize::from(sample.texel[1]) * stride + usize::from(sample.texel[0]);
+        assert_eq!(
+            atlas[texel],
+            pack_argb([c[0].min(1.0), c[1].min(1.0), c[2].min(1.0), 0.0])
+        );
+        assert_eq!(lights[0].origin(), [4.0, 1.5, 6.0]);
     }
 
     #[test]
