@@ -245,6 +245,8 @@ pub(crate) use sight::can_see_object;
 pub(crate) mod ponds;
 #[cfg(native_stubs)]
 pub(crate) mod puddles;
+#[cfg(native_stubs)]
+mod road_places;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
 #[cfg(native_stubs)]

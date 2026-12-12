@@ -507,42 +507,316 @@ impl Roads {
         }
         let r = rsqrt(length, 2);
         let direction = tangent.map(|value| value * r);
-        let side = [offset * direction[1], offset * (0. - direction[0])];
-        let left = [side[0] + centre[0], side[1] + centre[1]];
-        let right = [centre[0] - side[0], centre[1] - side[1]];
-        let distance = |point: [f32; 2]| {
-            let d = sub(query, point);
-            d[1] * d[1] + d[0] * d[0]
-        };
-        let (place, ahead) = if distance(right) <= distance(left) {
-            let ahead = [right[0] - direction[0], right[1] - direction[1]];
-            (right, ahead)
+        place_beside(centre, direction, query, offset, &mut ground).map(Some)
+    }
+}
+
+/// The place `offset` beside the road axis point `centre`, on the side
+/// nearer `query`, at the ground height and facing along `direction`.
+/// `Err(())` means a ground height OpenHood cannot give.
+fn place_beside(
+    centre: [f32; 2],
+    direction: [f32; 2],
+    query: [f32; 2],
+    offset: f32,
+    ground: &mut impl FnMut(f32, f32) -> Option<f32>,
+) -> Result<RoadPlace, ()> {
+    let side = [offset * direction[1], offset * (0. - direction[0])];
+    let left = [side[0] + centre[0], side[1] + centre[1]];
+    let right = [centre[0] - side[0], centre[1] - side[1]];
+    let distance = |point: [f32; 2]| {
+        let d = sub(query, point);
+        d[1] * d[1] + d[0] * d[0]
+    };
+    let (place, ahead) = if distance(right) <= distance(left) {
+        let ahead = [right[0] - direction[0], right[1] - direction[1]];
+        (right, ahead)
+    } else {
+        let ahead = [left[0] + direction[0], left[1] + direction[1]];
+        (left, ahead)
+    };
+    let height = ground(place[0], place[1]).ok_or(())?;
+    let ahead_height = ground(ahead[0], ahead[1]).ok_or(())?;
+    let back = normalized([
+        0. - (ahead[0] - place[0]),
+        0. - (ahead_height - height),
+        0. - (ahead[1] - place[1]),
+    ]);
+    let up = [0., 1., 0.];
+    let right_axis = normalized([
+        up[1] * back[2] - up[2] * back[1],
+        up[2] * back[0] - up[0] * back[2],
+        up[0] * back[1] - up[1] * back[0],
+    ]);
+    let up_axis = [
+        right_axis[2] * back[1] - right_axis[1] * back[2],
+        right_axis[0] * back[2] - right_axis[2] * back[0],
+        right_axis[1] * back[0] - right_axis[0] * back[1],
+    ];
+    Ok(RoadPlace {
+        position: [place[0], height, place[1]],
+        rotation: basis_quaternion(right_axis, up_axis, back),
+    })
+}
+
+/// Size of a range that the road and place sorts finish by insertion.
+const QUICK_SORT_LIMIT: usize = 28;
+/// Smallest parameter step that counts as moving along a road.
+const PARAMETER_STEP: f32 = 1e-4;
+/// Steps along one road before the search gives up as unsupported.
+const MAX_ROAD_STEPS: usize = 1 << 16;
+
+/// Median of three keys as the introsort picks its pivot.
+fn median(a: f32, b: f32, c: f32) -> f32 {
+    if a < b {
+        if b < c {
+            b
+        } else if a < c {
+            c
         } else {
-            let ahead = [left[0] + direction[0], left[1] + direction[1]];
-            (left, ahead)
+            a
+        }
+    } else if a < c {
+        a
+    } else if b < c {
+        c
+    } else {
+        b
+    }
+}
+
+/// Hoare partition around a pivot value; the start of the upper part.
+fn partition(items: &mut [usize], pivot: f32, key: &[f32]) -> usize {
+    let (mut first, mut last) = (0, items.len());
+    loop {
+        while key[items[first]] < pivot {
+            first += 1;
+        }
+        last -= 1;
+        while pivot < key[items[last]] {
+            last -= 1;
+        }
+        if first >= last {
+            return first;
+        }
+        items.swap(first, last);
+        first += 1;
+    }
+}
+
+fn quick_sort_range(items: &mut [usize], mut limit: u32, key: &[f32]) {
+    let mut last = items.len();
+    while last > QUICK_SORT_LIMIT && limit > 0 {
+        let pivot = median(key[items[0]], key[items[last / 2]], key[items[last - 1]]);
+        let position = partition(&mut items[..last], pivot, key);
+        limit -= 1;
+        quick_sort_range(&mut items[position..last], limit, key);
+        last = position;
+    }
+    if limit == 0 {
+        let range = &mut items[..last];
+        partial_sort(range, range.len(), key);
+    }
+}
+
+/// The game's introsort by ascending key: median-of-three partitions down
+/// to ranges of 28, a heap sort past a depth of twice the binary logarithm,
+/// then one insertion pass. Equal keys keep the order the partitions leave.
+/// Keys must be finite.
+fn quick_sort(items: &mut [usize], key: &[f32]) {
+    let count = items.len();
+    if count > 1 {
+        quick_sort_range(items, 2 * count.ilog2(), key);
+    }
+    for next in 1..count {
+        let value = items[next];
+        let mut hole = next;
+        while hole > 0 && key[items[hole - 1]] > key[value] {
+            items[hole] = items[hole - 1];
+            hole -= 1;
+        }
+        items[hole] = value;
+    }
+}
+
+impl Roads {
+    /// The object linked at an end of a road, as its index from 1.
+    fn neighbour(&self, road: usize, end: u8) -> Option<usize> {
+        let objects = self.network.object_count();
+        self.network.roads[road]
+            .links
+            .iter()
+            .rev()
+            .find(|link| link.slot == end)
+            .map(|link| usize::from(link.object))
+            .filter(|object| (1..=objects).contains(object))
+    }
+
+    /// Whether an object index names a street intersection, the type the
+    /// end offsets treat as an open end.
+    fn is_street_intersection(&self, object: usize) -> bool {
+        let first = 1 + self.network.stickers.len();
+        (first..first + self.network.road_intersections.len()).contains(&object)
+    }
+
+    /// A road end moved into the road by `spacing`, or by half of it when
+    /// the end has no neighbour or meets a street intersection.
+    fn inset_end(&self, road: usize, end: u8, spacing: f32) -> Option<[f32; 2]> {
+        let curve = &self.roads[road];
+        let t = f32::from(end);
+        let tangent = curve.derivatives(t).0;
+        let length = (tangent[1] * tangent[1] + tangent[0] * tangent[0]).sqrt();
+        let direction = tangent.map(|value| value / length);
+        let full = self
+            .neighbour(road, end)
+            .is_some_and(|object| !self.is_street_intersection(object));
+        let step = if full { spacing } else { spacing * 0.5 };
+        let sign = if end == 0 { 1. } else { -1. };
+        let point = curve.polynomial(t);
+        let inset = [0, 1].map(|axis| point[axis] + sign * (step * direction[axis]));
+        inset.iter().all(|value| value.is_finite()).then_some(inset)
+    }
+
+    /// Whether a bridge may hold the point: its curve's box holds it and the
+    /// nearest curve point lies past an end, or within a road width. Such a
+    /// place needs the bridge deck height, which OpenHood does not model.
+    pub(crate) fn near_bridge(&self, point: [f32; 2]) -> bool {
+        self.network.bridges.iter().any(|bridge| {
+            let Some(spline) = self.network.spline(bridge.spline) else {
+                return false;
+            };
+            let curve = Curve::new(spline);
+            if !curve.in_box(point) {
+                return false;
+            }
+            let t = curve.nearest(point);
+            !(0. ..=1.).contains(&t) || curve.distance_squared(t, point) <= ROAD_WIDTH * ROAD_WIDTH
+        })
+    }
+
+    /// `World_FindPlacesOnRoad` for more than one place: places every
+    /// `spacing` metres along the roads nearest `position`, kept where
+    /// `valid` allows, nearest first. The second value is whether at least
+    /// `count` were found; at most `count` places are returned. `Err(())`
+    /// means a ground height or a validity OpenHood cannot give.
+    pub(crate) fn places_on_road(
+        &self,
+        position: [f32; 3],
+        kind: u32,
+        count: u32,
+        spacing: f32,
+        mut ground: impl FnMut(f32, f32) -> Option<f32>,
+        mut valid: impl FnMut([f32; 3]) -> Result<bool, ()>,
+    ) -> Result<(Vec<RoadPlace>, bool), ()> {
+        if !spacing.is_finite() || spacing <= 0. || !position.iter().all(|v| v.is_finite()) {
+            return Err(());
+        }
+        let query = [position[0], position[2]];
+        let offset = if kind == 5 {
+            ROAD_WIDTH
+        } else {
+            Self::lane_offset(kind)
         };
-        let height = ground(place[0], place[1]).ok_or(())?;
-        let ahead_height = ground(ahead[0], ahead[1]).ok_or(())?;
-        let back = normalized([
-            0. - (ahead[0] - place[0]),
-            0. - (ahead_height - height),
-            0. - (ahead[1] - place[1]),
-        ]);
-        let up = [0., 1., 0.];
-        let right_axis = normalized([
-            up[1] * back[2] - up[2] * back[1],
-            up[2] * back[0] - up[0] * back[2],
-            up[0] * back[1] - up[1] * back[0],
-        ]);
-        let up_axis = [
-            right_axis[2] * back[1] - right_axis[1] * back[2],
-            right_axis[0] * back[2] - right_axis[2] * back[0],
-            right_axis[1] * back[0] - right_axis[0] * back[1],
-        ];
-        Ok(Some(RoadPlace {
-            position: [place[0], height, place[1]],
-            rotation: basis_quaternion(right_axis, up_axis, back),
-        }))
+        let gaps: Vec<f32> = self
+            .roads
+            .iter()
+            .map(|curve| box_gap(curve, query))
+            .collect();
+        if !gaps.iter().all(|gap| gap.is_finite()) {
+            return Err(());
+        }
+        let mut order: Vec<usize> = (0..self.roads.len()).collect();
+        quick_sort(&mut order, &gaps);
+        let mut found: Vec<(f32, RoadPlace)> = Vec::new();
+        let wanted = count as usize;
+        for (index, &road) in order.iter().enumerate() {
+            // The road list holds no sidewalks, so every kind may use it.
+            if self.neighbour(road, 0).is_some() || self.neighbour(road, 1).is_some() {
+                self.places_along(
+                    road,
+                    query,
+                    position,
+                    offset,
+                    spacing,
+                    &mut ground,
+                    &mut valid,
+                    &mut found,
+                )?;
+            }
+            if found.len() >= wanted && index > 3 {
+                break;
+            }
+        }
+        let keys: Vec<f32> = found.iter().map(|(distance, _)| *distance).collect();
+        if !keys.iter().all(|key| key.is_finite()) {
+            return Err(());
+        }
+        let mut sorted: Vec<usize> = (0..found.len()).collect();
+        quick_sort(&mut sorted, &keys);
+        let enough = found.len() >= wanted;
+        let places = sorted
+            .into_iter()
+            .take(wanted)
+            .map(|entry| found[entry].1)
+            .collect();
+        Ok((places, enough))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn places_along(
+        &self,
+        road: usize,
+        query: [f32; 2],
+        position: [f32; 3],
+        offset: f32,
+        spacing: f32,
+        ground: &mut impl FnMut(f32, f32) -> Option<f32>,
+        valid: &mut impl FnMut([f32; 3]) -> Result<bool, ()>,
+        found: &mut Vec<(f32, RoadPlace)>,
+    ) -> Result<(), ()> {
+        let curve = &self.roads[road];
+        let (Some(start), Some(end)) = (
+            self.inset_end(road, 0, spacing),
+            self.inset_end(road, 1, spacing),
+        ) else {
+            return Err(());
+        };
+        let nearest = |point: [f32; 2]| curve.within(point, f32::MAX).map(|(t, _)| t).ok_or(());
+        let t_end = nearest(end)?;
+        let mut t = nearest(start)?;
+        let mut point = curve.polynomial(t);
+        let mut steps = 0;
+        while t_end > t {
+            steps += 1;
+            if steps > MAX_ROAD_STEPS {
+                return Err(());
+            }
+            let tangent = curve.derivatives(t).0;
+            let length = (tangent[1] * tangent[1] + tangent[0] * tangent[0]).sqrt();
+            let direction = tangent.map(|value| value / length);
+            if !direction.iter().all(|value| value.is_finite()) {
+                return Err(());
+            }
+            let place = place_beside(point, direction, query, offset, ground)?;
+            let d = [0, 1, 2].map(|axis| position[axis] - place.position[axis]);
+            let distance = (d[2] * d[2] + d[1] * d[1]) + d[0] * d[0];
+            if valid(place.position)? {
+                found.push((distance, place));
+            }
+            let ahead = [0, 1].map(|axis| direction[axis] * spacing + point[axis]);
+            let next = nearest(ahead)?;
+            point = curve.polynomial(next);
+            let moved = next - t;
+            if moved < -PARAMETER_STEP {
+                break;
+            }
+            t = if moved < PARAMETER_STEP {
+                spacing / length + next
+            } else {
+                next
+            };
+        }
+        Ok(())
     }
 }
 
@@ -815,5 +1089,121 @@ mod tests {
         );
         assert!(pond_count > 0 && roads > 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod places_tests {
+    use super::*;
+    use oh_formats::world_roads::Link;
+
+    fn road(from: [f32; 2], to: [f32; 2], links: Vec<Link>) -> Spline {
+        let lerp = |k: f32| [0, 1].map(|axis| from[axis] + k * (to[axis] - from[axis]));
+        Spline {
+            points: [from, lerp(1. / 3.), lerp(2. / 3.), to],
+            texture_set: 0,
+            flag: false,
+            flag_b: false,
+            flag_c: false,
+            links,
+        }
+    }
+
+    fn link(slot: u8, object: u16) -> Link {
+        Link {
+            slot,
+            object,
+            other_slot: 0,
+        }
+    }
+
+    #[test]
+    fn the_introsort_orders_keys_and_keeps_small_ties_in_order() {
+        let key = [3., 1., 3., 0., 1.];
+        let mut order: Vec<usize> = (0..key.len()).collect();
+        quick_sort(&mut order, &key);
+        assert_eq!(order, [3, 1, 4, 0, 2]);
+        let key: Vec<f32> = (0..200).map(|i| ((i * 37) % 101) as f32).collect();
+        let mut order: Vec<usize> = (0..key.len()).collect();
+        quick_sort(&mut order, &key);
+        assert!(order.windows(2).all(|pair| key[pair[0]] <= key[pair[1]]));
+        let mut seen = order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn places_step_along_the_road_nearest_first() {
+        // End 1 links the road itself (a spline, not a street intersection),
+        // so it is inset by the full spacing; the open end 0 by half.
+        let roads = Roads::new(WorldRoads {
+            version: 13,
+            roads: vec![road([0., 0.], [30., 0.], vec![link(1, 1)])],
+            ..WorldRoads::default()
+        });
+        let (places, enough) = roads
+            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Some(1.), |_| Ok(true))
+            .unwrap();
+        assert!(enough);
+        let xs: Vec<f32> = places.iter().map(|place| place.position[0]).collect();
+        let expected = [12.5, 17.5, 7.5];
+        assert!(
+            xs.iter().zip(expected).all(|(x, e)| (x - e).abs() < 1e-3),
+            "{xs:?}"
+        );
+        assert!(places
+            .iter()
+            .all(|place| (place.position[2] - 5.5).abs() < 1e-4 && place.position[1] == 1.));
+
+        // Rejected places are left out, and too few places is not enough.
+        let (places, enough) = roads
+            .places_on_road(
+                [15., 0., 3.],
+                4,
+                3,
+                5.,
+                |_, _| Some(1.),
+                |position| Ok(position[0] < 10.),
+            )
+            .unwrap();
+        assert!(!enough);
+        assert_eq!(places.len(), 2);
+        assert!(roads
+            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Some(1.), |_| Err(()))
+            .is_err());
+        assert!(roads
+            .places_on_road([15., 0., 3.], 4, 3, 0., |_, _| Some(1.), |_| Ok(true))
+            .is_err());
+    }
+
+    #[test]
+    fn a_street_intersection_or_an_open_end_insets_by_half_the_spacing() {
+        let roads = Roads::new(WorldRoads {
+            version: 13,
+            road_intersections: vec![oh_formats::world_roads::Intersection {
+                position: [100., 100.],
+                angle: 0.,
+                texture_set: 0,
+                flag: false,
+                flag_b: false,
+                links: Vec::new(),
+            }],
+            roads: vec![road([0., 0.], [30., 0.], vec![link(0, 1), link(1, 2)])],
+            ..WorldRoads::default()
+        });
+        let start = roads.inset_end(0, 0, 4.).unwrap();
+        let end = roads.inset_end(0, 1, 4.).unwrap();
+        assert!((start[0] - 2.).abs() < 1e-5, "{start:?}");
+        assert!((end[0] - 26.).abs() < 1e-5, "{end:?}");
+        // A road with no neighbour at either end gives no places.
+        let alone = Roads::new(WorldRoads {
+            version: 13,
+            roads: vec![road([0., 0.], [30., 0.], Vec::new())],
+            ..WorldRoads::default()
+        });
+        let (places, enough) = alone
+            .places_on_road([15., 0., 3.], 4, 2, 5., |_, _| Some(0.), |_| Ok(true))
+            .unwrap();
+        assert!(places.is_empty() && !enough);
     }
 }
