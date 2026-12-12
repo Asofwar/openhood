@@ -285,6 +285,8 @@ pub struct ObjectSounds {
     /// Sounds that completed since the last [`ObjectSounds::take_finished`],
     /// with their owners, in order: the script finished callbacks.
     finished: Vec<(u32, Option<u64>)>,
+    /// Objects whose sounds the script muted (`Audio_MuteAllObjectSoundsImpl`).
+    muted_owners: std::collections::HashSet<u64>,
     sounds: Vec<Sound>,
     listener: Option<Listener>,
     mode: OutputMode,
@@ -313,6 +315,7 @@ impl Default for ObjectSounds {
             completions: VecDeque::new(),
             groups: HashMap::new(),
             finished: Vec::new(),
+            muted_owners: Default::default(),
             sounds: Vec::new(),
             listener: None,
             mode: OutputMode::Stereo,
@@ -1219,8 +1222,40 @@ impl ObjectSounds {
         }
     }
 
+    /// `Audio_MuteAllObjectSoundsImpl`: mute or unmute every sound of the
+    /// object, fading over [`MIX_FADE`], and remember the choice for the
+    /// object's later script sounds (see [`Self::start_muted`]).
+    pub fn mute_owner(&mut self, owner: u64, mute: bool) {
+        for sound in self.sounds.iter_mut().filter(|s| s.owner == Some(owner)) {
+            sound.mix.mute.open(!mute);
+        }
+        if mute {
+            self.muted_owners.insert(owner);
+        } else {
+            self.muted_owners.remove(&owner);
+        }
+    }
+
+    /// Silence a reserved object sound from its start when the script has
+    /// muted its owner. Answers whether it did.
+    pub fn start_muted(&mut self, owner: u64, handle: u32) -> bool {
+        if !self.muted_owners.contains(&owner) {
+            return false;
+        }
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == Some(owner) && s.handle == handle)
+        else {
+            return false;
+        };
+        sound.mix.mute.shut();
+        true
+    }
+
     /// Destroy an Audio component and return every ID still owned by it.
     pub fn remove_owner(&mut self, owner: u64) {
+        self.muted_owners.remove(&owner);
         for index in 0..self.sounds.len() {
             if self.sounds[index].owner == Some(owner)
                 && matches!(self.sounds[index].state, State::Playing(_))

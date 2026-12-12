@@ -127,6 +127,10 @@ struct Reader {
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
+    /// Sounds made by `Audio_CreateSoundImpl` that wait for
+    /// `Audio_StartSoundByIdImpl`, with their events.
+    #[cfg(native_stubs)]
+    created_sounds: HashMap<u32, crate::object_audio::Resident>,
     #[cfg(native_stubs)]
     ambience: Option<ambience::World>,
     #[cfg(native_stubs)]
@@ -452,6 +456,8 @@ impl SavedNativeReader {
             },
             #[cfg(native_stubs)]
             sound_sources: HashMap::new(),
+            #[cfg(native_stubs)]
+            created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             ambience: None,
             #[cfg(native_stubs)]
@@ -2877,6 +2883,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
     if handle == 0 {
         return 0;
     }
+    reader.sounds.start_muted(owner, handle);
     let source = if let Some(source) = reader.sound_sources.get(name) {
         source.clone()
     } else {
@@ -2952,7 +2959,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
             *reader.unimplemented.entry(ENTRY).or_default() += 1;
         }
     };
-    if name.is_empty() || !name.is_ascii() || name.starts_with("vo_") {
+    if name.is_empty() || !name.is_ascii() {
         unsupported(reader);
         return 0;
     }
@@ -3007,7 +3014,46 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
 /// or rejects completes at once. Zero when the pool is exhausted.
 #[cfg(native_stubs)]
 pub(crate) fn start_sound(name: &str) -> u32 {
-    const ENTRY: &str = "Audio_StartSoundImpl";
+    start_global(name, "Audio_StartSoundImpl", false)
+}
+
+/// `Audio_CreateSoundImpl`: a sound like [`start_sound`]'s that is made
+/// but not started; `Audio_StartSoundByIdImpl` starts it. It keeps its ID
+/// until it is stopped.
+#[cfg(native_stubs)]
+pub(crate) fn create_sound(name: &str) -> u32 {
+    start_global(name, "Audio_CreateSoundImpl", true)
+}
+
+/// `Audio_StartSoundByIdImpl`: start a sound made by [`create_sound`],
+/// rolling its probability and random gain now. Any other ID, or a second
+/// start, does nothing. The answer is always true.
+#[cfg(native_stubs)]
+pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 1;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 1;
+    };
+    let Some(voice) = reader.created_sounds.remove(&handle) else {
+        return 1;
+    };
+    advance_sound_clock(reader);
+    let clip = voice.next_clip();
+    match voice.roll() {
+        Some(gain) => {
+            reader.sounds.play_global(handle, clip, gain);
+        }
+        None => {
+            reader.sounds.submit_positioned_unavailable(handle);
+        }
+    }
+    1
+}
+
+#[cfg(native_stubs)]
+fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -3016,10 +3062,10 @@ pub(crate) fn start_sound(name: &str) -> u32 {
     };
     let unsupported = |reader: &mut Reader| {
         if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
-            *reader.unimplemented.entry(ENTRY).or_default() += 1;
+            *reader.unimplemented.entry(entry).or_default() += 1;
         }
     };
-    if name.is_empty() || !name.is_ascii() || name.starts_with("vo_") {
+    if name.is_empty() || !name.is_ascii() {
         unsupported(reader);
         return 0;
     }
@@ -3044,6 +3090,10 @@ pub(crate) fn start_sound(name: &str) -> u32 {
         }
         crate::object_audio::Source::Resident(voice) => {
             voice.declare(&mut reader.sounds, None, handle);
+            if create {
+                reader.created_sounds.insert(handle, voice);
+                return handle;
+            }
             let clip = voice.next_clip();
             let Some(gain) = voice.roll() else {
                 reader.sounds.submit_positioned_unavailable(handle);
@@ -3068,10 +3118,18 @@ pub(crate) fn stop_sound(handle: u32) -> i8 {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
+            reader.created_sounds.remove(&handle);
             reader.sounds.stop_handle(handle);
         }
     }
     1
+}
+
+/// `Audio_MuteAllObjectSoundsImpl`: mute or unmute the object's sounds,
+/// and its later object sounds while muted.
+#[cfg(native_stubs)]
+pub(crate) fn mute_all_object_sounds(owner: u64, mute: bool) {
+    with_sounds(|sounds| sounds.mute_owner(owner, mute));
 }
 
 /// Run a change on the active mixer with its clock brought up to date.
