@@ -243,11 +243,26 @@ pub(crate) unsafe fn start_object_sound(
 /// Reads the count-prefixed buffer OpenHood's compat layer builds from a
 /// managed `float[]`. Null stays `Some(None)`; a negative count is `None`.
 pub(crate) unsafe fn float_array(buffer: *const core::ffi::c_void) -> Option<Option<Vec<f32>>> {
+    unsafe { counted_array(buffer) }
+}
+
+/// Reads room identifiers from the signed integer array passed by RouteRoomMarshaler.
+pub(crate) unsafe fn route_rooms(buffer: *const core::ffi::c_void) -> Option<Option<Vec<i32>>> {
+    unsafe { counted_array(buffer) }
+}
+
+/// A missing hash list, like an invalid count, cannot define a slot goal.
+pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
+    unsafe { counted_array(buffer) }.flatten()
+}
+
+/// The matching managed marshaler allocates one i32 count followed by that many T values.
+unsafe fn counted_array<T: Copy>(buffer: *const core::ffi::c_void) -> Option<Option<Vec<T>>> {
     if buffer.is_null() {
         return Some(None);
     }
     let count = usize::try_from(unsafe { buffer.cast::<i32>().read_unaligned() }).ok()?;
-    let data = unsafe { buffer.cast::<u8>().add(4).cast::<f32>() };
+    let data = unsafe { buffer.cast::<u8>().add(4).cast::<T>() };
     Some(Some(
         (0..count)
             .map(|i| unsafe { data.add(i).read_unaligned() })
@@ -572,6 +587,42 @@ pub(super) fn check_mounted_route_samples(handle: u32, alias: u32) {
 mod tests {
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn route_slot_hashes_keep_the_high_bit_and_the_input_order() {
+        let values = [3_u32, u32::MAX, 0, 0x8000_0020];
+        // SAFETY: each buffer contains the advertised number of elements.
+        unsafe {
+            assert_eq!(
+                super::route_slot_hashes(values.as_ptr().cast()),
+                Some(values[1..].to_vec())
+            );
+            assert_eq!(
+                super::route_slot_hashes([0_i32].as_ptr().cast()),
+                Some(vec![])
+            );
+            assert_eq!(super::route_slot_hashes(std::ptr::null()), None);
+            assert_eq!(super::route_slot_hashes([-1_i32].as_ptr().cast()), None);
+        }
+    }
+
+    #[test]
+    fn room_arrays_keep_signed_ids_and_distinguish_empty_null_and_bad_counts() {
+        let values = [3_i32, -1, 0, 105];
+        // SAFETY: all non-null buffers contain an i32 count and its full payload.
+        unsafe {
+            assert_eq!(
+                super::route_rooms(values.as_ptr().cast()),
+                Some(Some(vec![-1, 0, 105]))
+            );
+            assert_eq!(
+                super::route_rooms([0_i32].as_ptr().cast()),
+                Some(Some(vec![]))
+            );
+            assert_eq!(super::route_rooms(std::ptr::null()), Some(None));
+            assert_eq!(super::route_rooms([-1_i32].as_ptr().cast()), None);
+        }
+    }
 
     #[test]
     fn missing_route_writes_zero_for_paths_and_keeps_the_segment_output() {

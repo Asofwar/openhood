@@ -7,14 +7,17 @@ use crate::route_plan::{self, PlanState};
 use crate::route_plan::{FollowerPose, ReplanRoute, RouteSearch, Unsupported};
 
 #[cfg(native_stubs)]
+mod create;
+mod follower;
+#[cfg(native_stubs)]
 pub(crate) mod paths;
 #[cfg(native_stubs)]
 pub(crate) mod progress;
 #[cfg(native_stubs)]
 pub(crate) mod selection;
 
-/// A route registered from a saved world. Its destination retains the same goal
-/// after the native save reader drops its reference.
+/// A route registered by the loader or created by scripts. Its destination
+/// retains the same goal after the native save reader drops its reference.
 pub(crate) struct SavedRoute {
     route: Route,
     goal: Option<Arc<RouteGoal>>,
@@ -22,6 +25,8 @@ pub(crate) struct SavedRoute {
     /// serializer (`0x81C9F0`) does not write it, so a loaded route starts
     /// with it empty.
     forbidden_portals: Vec<u64>,
+    /// Last result supplied by the route action. It is separate from the plan status.
+    action_result: u32,
     /// `+0x1F0`, zero from every route constructor and not saved.
     meta_type: u32,
     /// Subpaths, path type, active flag and replan counter of the frame.
@@ -50,6 +55,7 @@ impl SavedRoute {
             route,
             goal,
             forbidden_portals: Vec::new(),
+            action_result: 0,
             meta_type: 0,
             plan: PlanState::default(),
             #[cfg(native_stubs)]
@@ -251,6 +257,16 @@ impl SavedRoute {
         }
     }
 
+    /// Plan from the follower without counting a replan.
+    #[cfg(native_stubs)]
+    pub(crate) fn plan(
+        &mut self,
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; 72], Unsupported> {
+        self.replan_route().plan(follower, search)
+    }
+
     #[cfg(native_stubs)]
     /// `Route_Replan` (`0x765490`).
     pub(crate) fn replan(
@@ -294,6 +310,26 @@ impl SavedRoute {
         self.plan.active
     }
 
+    /// Counts subpaths regardless of which one a controller is following.
+    pub(crate) fn num_paths(&self) -> u32 {
+        self.plan.subpaths.len() as u32
+    }
+
+    pub(crate) fn is_loop(&self) -> bool {
+        self.plan.loop_start.is_some()
+    }
+
+    pub(crate) fn set_loop_start(&mut self, start: i32) {
+        self.plan.loop_start = usize::try_from(start)
+            .ok()
+            .filter(|&i| i < self.plan.subpaths.len());
+    }
+
+    /// Record the managed action result on this route.
+    pub(crate) fn set_action_result(&mut self, result: u32) {
+        self.action_result = result;
+    }
+
     /// The animation argument is recorded even when there is no path to start.
     #[cfg(native_stubs)]
     pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
@@ -320,13 +356,12 @@ pub(crate) fn replan_unavailable() -> [u8; 72] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    #[cfg(native_stubs)]
     use crate::route_search::planner::path::RoutingPath;
     use oh_formats::save_native::route::Filter;
 
     #[cfg(native_stubs)]
     pub(crate) fn assign_follower(route: &mut SavedRoute, guid: u64) {
-        route.route.object_fields[0] = guid;
+        route.set_follower(guid);
     }
 
     pub(crate) fn fixture(goal: Option<Arc<RouteGoal>>) -> SavedRoute {
@@ -401,6 +436,40 @@ pub(crate) mod tests {
         assert_eq!(route.route.filter.leading_lists[1], [7]);
         route.clear_forbidden_portals();
         assert!(route.forbidden_portals.is_empty());
+    }
+
+    #[test]
+    fn loop_indices_count_all_subpaths_independently_of_following() {
+        let mut route = fixture(None);
+        assert_eq!(route.num_paths(), 0);
+        route.set_loop_start(0);
+        assert!(!route.is_loop());
+        route.plan.subpaths = Arc::from([
+            RoutingPath::from_points(&[[1.0; 3]]),
+            RoutingPath::default(),
+            RoutingPath::from_points(&[[2.0; 3]]),
+        ]);
+        route.plan.following = Some(2);
+        route.plan.active = true;
+        assert_eq!(route.num_paths(), 3);
+        for start in [-1, 0, 1, 2, 3, i32::MAX, i32::MIN] {
+            route.set_loop_start(start);
+            assert_eq!(route.is_loop(), (0..3).contains(&start));
+            assert_eq!(route.plan.following, Some(2));
+        }
+    }
+
+    #[test]
+    fn action_result_is_per_route_and_retains_all_bits() {
+        let mut route = fixture(None);
+        assert_eq!(route.action_result, 0);
+        route.set_meta_type(31);
+        route.set_action_result(u32::MAX);
+        assert_eq!(route.action_result, u32::MAX);
+        assert_eq!(fixture(None).action_result, 0);
+        route.set_action_result(0);
+        assert_eq!(route.action_result, 0);
+        assert_eq!(route.meta_type(), 31);
     }
 
     #[test]

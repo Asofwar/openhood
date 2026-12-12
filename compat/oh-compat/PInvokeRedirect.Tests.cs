@@ -83,6 +83,7 @@ internal static class PInvokeRedirectTests
         CheckSlotNamesResult();
         CheckRoomIdsResult();
         CheckFloatArrayArgument();
+        CheckRouteGoalArguments();
         CheckFloatArrayResult();
         CheckPuddleBuffer();
         CheckPondIdBuffer();
@@ -199,6 +200,95 @@ internal static class PInvokeRedirectTests
         var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
         Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
             "door results preserve direction and signed IDs");
+    }
+
+    private static void CheckRouteGoalArguments()
+    {
+        var roomsMarshal = RouteRoomMarshaler.GetInstance(string.Empty);
+        Require(roomsMarshal.MarshalManagedToNative(null) == IntPtr.Zero, "null room list");
+        foreach (var list in new[] { new int[0], new[] { -1, 0, int.MaxValue, -1 } })
+        {
+            IntPtr data = roomsMarshal.MarshalManagedToNative(list);
+            try
+            {
+                Require(Marshal.ReadInt32(data) == list.Length, "route room count");
+                for (int i = 0; i < list.Length; ++i)
+                    Require(Marshal.ReadInt32(data, (i + 1) * sizeof(int)) == list[i], "signed route room");
+            }
+            finally { roomsMarshal.CleanUpNativeData(data); }
+        }
+        var slotsMarshal = SlotNamesMarshaler.GetInstance("slot-input");
+        Require(slotsMarshal.MarshalManagedToNative(null) == IntPtr.Zero, "null slot names");
+        foreach (var list in new[] { new uint[0], new uint[] { uint.MaxValue, 0, 0x80000000, uint.MaxValue } })
+        {
+            IntPtr data = slotsMarshal.MarshalManagedToNative(list);
+            try
+            {
+                Require(Marshal.ReadInt32(data) == list.Length, "route slot count");
+                for (int i = 0; i < list.Length; ++i)
+                    Require(unchecked((uint)Marshal.ReadInt32(data, (i + 1) * sizeof(uint))) == list[i], "unsigned route slot");
+            }
+            finally { slotsMarshal.CleanUpNativeData(data); }
+        }
+        string[] names = {
+            "Route_AddPointDestination", "Route_AddLotDestination",
+            "Route_AddRadialRangeDestination", "Route_SetValidRooms", "Route_AddSlotArrayDestination"
+        };
+        int[] counts = { 6, 5, 14, 4, 9 };
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var route = new TypeDefinition("ScriptCore", "Route", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(route);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            for (int i = 0; i < names.Length; ++i)
+            {
+                bool rooms = i == 3;
+                var method = new MethodDefinition(names[i], Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, rooms ? module.TypeSystem.Void : module.TypeSystem.Boolean);
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, names[i], native);
+                for (int j = 0; j < counts[i]; ++j)
+                {
+                    bool hashes = i == 4 && j == 7;
+                    if (i == 4 ? j != 5 && !hashes && j != 8 : j != (rooms ? 2 : 3))
+                    {
+                        method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+                        continue;
+                    }
+                    var element = hashes ? module.TypeSystem.UInt32 : rooms ? module.TypeSystem.Int32 : module.TypeSystem.Single;
+                    var array = new ParameterDefinition(new ArrayType(element));
+                    array.MarshalInfo = new SafeArrayMarshalInfo {
+                        ElementType = hashes ? VariantType.UI4 : rooms ? VariantType.I4 : VariantType.R4
+                    };
+                    array.HasFieldMarshal = true;
+                    method.Parameters.Add(array);
+                }
+                route.Methods.Add(method);
+            }
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + route.Methods[0].MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_point\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "route alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = output.MainModule.GetType("ScriptCore.Route").Methods;
+                for (int i = 0; i < methods.Count; i++)
+                {
+                    foreach (int index in i == 4 ? new[] { 5, 7, 8 } : new[] { i == 3 ? 2 : 3 })
+                    {
+                        var marshal = methods[i].Parameters[index].MarshalInfo as CustomMarshalInfo;
+                        string expected = index == 7 ? "SlotNamesMarshaler" :
+                            i == 3 ? "RouteRoomMarshaler" : "FloatArrayMarshaler";
+                        Require(marshal != null && marshal.ManagedType.Name == expected
+                            && (index != 7 || marshal.Cookie == "slot-input"), names[i] + " counted array " + index);
+                    }
+                }
+            }
+        }
     }
 
     private static void CheckFloatArrayArgument()

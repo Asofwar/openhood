@@ -59,7 +59,7 @@ pub struct Filter {
 }
 
 /// A persisted route goal list and its destination records.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RouteGoal {
     pub destination_version: u32,
     pub destinations: Vec<Destination>,
@@ -69,7 +69,7 @@ pub struct RouteGoal {
 }
 
 /// Fields common to all persisted destination variants.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Destination {
     pub tag: u32,
     pub weight: f32,
@@ -78,7 +78,7 @@ pub struct Destination {
 }
 
 /// Type-specific destination fields in their serialized order.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DestinationShape {
     Point {
         position: [f32; 3],

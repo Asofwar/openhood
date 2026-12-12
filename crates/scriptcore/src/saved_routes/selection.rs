@@ -8,16 +8,6 @@ use std::sync::Arc;
 mod tests;
 
 impl SavedRoute {
-    pub(crate) fn is_loop(&self) -> bool {
-        self.plan.loop_start.is_some()
-    }
-
-    pub(crate) fn set_loop_start(&mut self, start: i32) {
-        self.plan.loop_start = usize::try_from(start)
-            .ok()
-            .filter(|&i| i < self.plan.subpaths.len());
-    }
-
     pub(crate) fn reset_current_path(&mut self) {
         self.plan.following = (!self.plan.subpaths.is_empty()).then_some(0);
     }
