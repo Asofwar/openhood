@@ -49,6 +49,9 @@ impl ResidentPcm {
     }
 }
 
+/// Most source frames the resampler reads per output frame.
+const MAX_RATIO: f64 = 4.;
+
 enum Source {
     Resident(ResidentPcm),
     Pcm16(Clip),
@@ -124,14 +127,18 @@ impl Voice {
     }
 
     /// Play at `pitch` times the source rate (a frequency ratio). The rate
-    /// changes at once; values outside `0..=10` are ignored.
+    /// changes at once; values outside `0..=10` are ignored, and the source
+    /// never runs faster than [`MAX_RATIO`] frames per output frame.
     pub(crate) fn set_pitch(&mut self, pitch: f32) {
         if !(0. ..=10.).contains(&pitch) {
             return;
         }
         self.pitch = pitch;
-        self.step =
-            (f64::from(self.rate) * f64::from(pitch) * f64::from(self.shift)).round() as u128;
+        // The resampler moves at most four source frames per output frame.
+        let ratio = (f64::from(self.rate) * f64::from(pitch) * f64::from(self.shift)
+            / f64::from(SAMPLE_RATE))
+        .min(MAX_RATIO);
+        self.step = (ratio * f64::from(SAMPLE_RATE)).round() as u128;
     }
 
     /// Shift the voice's pitch by `shift` (`0.5..=2`) at its own length:
@@ -323,5 +330,26 @@ impl Voice {
             return Some(release_end.map_or(natural_end, |t| t.min(natural_end)));
         }
         release_end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_resampler_reads_at_most_four_source_frames_per_output_frame() {
+        let clip = ResidentPcm::new(Arc::from([0.5f32; 4_800]), SAMPLE_RATE, None).unwrap();
+        let mut voice = Voice::resident(clip.clone(), 1.);
+        voice.set_pitch(3.);
+        assert_eq!(voice.remaining_frames(), 1_600);
+        voice.set_pitch(8.);
+        assert_eq!(voice.remaining_frames(), 1_200);
+        let mut slow = Voice::resident(
+            ResidentPcm::new(Arc::from([0.5f32; 2_400]), SAMPLE_RATE / 2, None).unwrap(),
+            1.,
+        );
+        slow.set_pitch(8.);
+        assert_eq!(slow.remaining_frames(), 600);
     }
 }
