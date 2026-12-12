@@ -19,6 +19,8 @@ pub mod demo;
 pub mod household_demo;
 /// Import of locally installed world packages.
 pub mod installed;
+/// Light maps of room floors and wall sides on the minimum shader level.
+mod interior_lightmaps;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
 /// Playback of authored lot sounds on the native audio endpoint.

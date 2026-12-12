@@ -5,9 +5,9 @@ use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    fullbright_vertex_layouts, vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh,
-    Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer, RenderTarget, COLOR,
-    DEPTH,
+    fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts, CameraView,
+    GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer,
+    RenderTarget, SpecialPipelines, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
@@ -489,7 +489,9 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
-                    gamma.as_ref().map(|_| &self.resources.fullbright),
+                    gamma
+                        .as_ref()
+                        .map(|_| (&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
             draw_batches(
@@ -649,7 +651,8 @@ enum BatchPass<'a> {
     Material(
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
-        Option<&'a RenderPipeline>,
+        // FullBright and room light-map pipelines of the main color pass.
+        Option<(&'a RenderPipeline, &'a RenderPipeline)>,
     ),
     Mirror {
         probe: Option<&'a GpuCube>,
@@ -681,7 +684,7 @@ fn draw_batches_with_casters(
 ) {
     let draw =
         |pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts, instances, regular| match batch_pass {
-            BatchPass::Material(pipelines, bloom, fullbright) => {
+            BatchPass::Material(pipelines, bloom, special) => {
                 if pipelines.depth_only && !casts_shadow(mesh) {
                     return;
                 }
@@ -691,7 +694,13 @@ fn draw_batches_with_casters(
                     parts,
                     instances,
                     bloom.is_some(),
-                    fullbright.zip(regular),
+                    special
+                        .zip(regular)
+                        .map(|((fullbright, interior), regular)| SpecialPipelines {
+                            fullbright,
+                            interior,
+                            regular,
+                        }),
                 );
             }
             BatchPass::Mirror {
