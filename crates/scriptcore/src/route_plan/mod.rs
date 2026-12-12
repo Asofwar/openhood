@@ -188,8 +188,6 @@ pub(crate) struct PlanState {
     pub(crate) subpaths: Arc<[RoutingPath]>,
     /// `+0xF4`/`+0xEC`: subpath being followed. Planning alone never sets it.
     pub(crate) following: Option<usize>,
-    /// The strongest explicit stop requested of the current follower.
-    pub(crate) pending_stop: Option<i32>,
     /// Path type (`+0x3C`). Construction sets it to zero and loading leaves it
     /// unchanged.
     pub(crate) path_type: u32,
@@ -199,6 +197,12 @@ pub(crate) struct PlanState {
     pub(crate) replan_count: u32,
     /// `+0x100..+0x141`.
     pub(crate) end: Option<RouteEnd>,
+}
+
+/// A pending stop belongs to the follower even if the caller has replanned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StopRequest {
+    pub(crate) mode: Option<i32>,
 }
 
 impl PlanState {
@@ -217,12 +221,13 @@ impl PlanState {
     /// `Route_StopFollowingRoute` succeeds only while the follower's routing
     /// component follows a route. Movement handles the request later. Lower
     /// signed values take priority over the initial soft mode (2).
-    pub(crate) fn stop_following(&mut self, stop_mode: i32) -> bool {
-        if self
-            .following
-            .is_some_and(|index| index < self.subpaths.len())
-        {
-            self.pending_stop = Some(self.pending_stop.unwrap_or(2).min(stop_mode));
+    pub(crate) fn stop_following(
+        &mut self,
+        request: Option<&mut StopRequest>,
+        stop_mode: i32,
+    ) -> bool {
+        if let Some(request) = request {
+            request.mode = Some(request.mode.unwrap_or(2).min(stop_mode));
             return true;
         }
         self.active = false;
@@ -319,7 +324,6 @@ impl ReplanRoute<'_> {
     ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         self.state.subpaths = Arc::default();
         self.state.following = None;
-        self.state.pending_stop = None;
         self.state.end = None;
         self.route_words[1] = 0;
         self.route_words[2] = 0;

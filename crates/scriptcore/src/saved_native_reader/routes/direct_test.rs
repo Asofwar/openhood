@@ -94,7 +94,7 @@ fn plan(reader: &Reader, package: &Package, route: &mut SavedRoute) -> Attempt {
 
 /// Runs under the mounted-reader test's lock. Neither route entry may attempt
 /// to acquire it again while resolving terrain, filters or a path.
-pub(super) fn check(reader: &mut Reader) {
+pub(super) fn check(reader: &mut Reader, handle: u32, target: u64) {
     let (package, heightmap) = flat_ground();
     let routing = reader.routing.as_mut().unwrap();
     routing.terrain = Terrain::read(&package, &package, &heightmap).unwrap();
@@ -148,5 +148,6 @@ pub(super) fn check(reader: &mut Reader) {
     assert_eq!(f32::from_le_bytes(bytes[28..32].try_into().unwrap()), 2.);
     assert_eq!(route.path_start(0), [2., 1., 1.]);
     assert_eq!(route.dest_point(), Some([4., 1., 1.]));
-    assert!(!route.stop_following(2));
+    assert!(!route.stop_following(None, 2));
+    super::follow::tests::mounted(reader, handle, target, route);
 }

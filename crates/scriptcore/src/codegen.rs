@@ -444,7 +444,15 @@ fn native_forwarder(
             ),
             ("ScriptCore.Route", "Route_StopFollowingRoute") => (
                 Scalar("i8"), &[Scalar("u32"), Scalar("i32")],
-                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.stop_following(_arg1)).unwrap_or(false))",
+                "i8::from(crate::saved_native_reader::stop_route(_arg0, _arg1))",
+            ),
+            ("ScriptCore.Route", "Route_BeginFollowingRouteAnimationSpec") => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("u32")],
+                "i8::from(crate::saved_native_reader::start_route(_arg0, _arg1.0, _arg2))",
+            ),
+            ("ScriptCore.Route", "Route_IsActive") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.is_active()).unwrap_or(false))",
             ),
             ("ScriptCore.Random", "Random_NextDoubleImpl") => (
                 Scalar("f64"), &[], "crate::random::next_double()",
@@ -507,6 +515,10 @@ fn native_forwarder(
             ("ScriptCore.Animation", "Animation_EnableDisableForceDiscontinuousOnParenting") => (
                 Void, &[Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.Animation", "Animation_EnableDisableScubaDivingMode") => (
+                Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")],
+                "crate::saved_native_reader::component_queries::scuba_diving(_arg0, _arg1 != 0);",
             ),
             ("ScriptCore.CASUtils", "CASUtils_CreateKeySearchImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
@@ -1026,6 +1038,10 @@ fn native_forwarder(
             Void,
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
             "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
+        ),
+        ("ScriptCore.CameraController", "Camera_IsMapViewModeEnabled") => (
+            Scalar("i8"), &[],
+            "crate::saved_native_reader::camera::is_map_view_mode_enabled()",
         ),
         ("ScriptCore.CameraController", "Camera_GetObjectFollowId") => (
             Scalar("u64"), &[],
@@ -2155,6 +2171,13 @@ mod tests {
                 "component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0)",
             ),
             (
+                "ScriptCore.Animation",
+                "Animation_EnableDisableScubaDivingMode",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "enable", "kind": "i8"}, {"name": "extra", "kind": "i8"}]),
+                "component_queries::scuba_diving(_arg0, _arg1 != 0)",
+            ),
+            (
                 "ScriptCore.RouteManager",
                 "RouteManager_DestroyPortalHandle",
                 "void",
@@ -2733,6 +2756,13 @@ mod tests {
                 "void",
                 json!([]),
                 "crate::user_tools::shutdown_manager()",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_IsMapViewModeEnabled",
+                "i8",
+                json!([]),
+                "crate::saved_native_reader::camera::is_map_view_mode_enabled()",
             ),
             (
                 "ScriptCore.CameraController",
@@ -3413,7 +3443,19 @@ mod tests {
                 "Route_StopFollowingRoute",
                 "i8",
                 json!([{"name": "route", "kind": "u32"}, {"name": "mode", "kind": "i32"}]),
-                "route.stop_following(_arg1)).unwrap_or(false)",
+                "crate::saved_native_reader::stop_route(_arg0, _arg1)",
+            ),
+            (
+                "Route_BeginFollowingRouteAnimationSpec",
+                "i8",
+                json!([{"name": "route", "kind": "u32"}, {"name": "spec", "kind": "aggregate:16"}, {"name": "flags", "kind": "u32"}]),
+                "crate::saved_native_reader::start_route(_arg0, _arg1.0, _arg2)",
+            ),
+            (
+                "Route_IsActive",
+                "i8",
+                json!([{"name":"route", "kind":"u32"}]),
+                "route.is_active()).unwrap_or(false)",
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);

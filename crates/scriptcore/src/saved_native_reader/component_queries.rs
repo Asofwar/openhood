@@ -14,16 +14,31 @@ use super::{record_unimplemented, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
 use crate::sim_frame::SimSampleV1;
 
+const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
+const SCUBA: u32 = 1 << 19;
+const SCUBA_ROUTE: u32 = 1 << 20;
+const SCUBA_NON_SIMPLE_BODY: u32 = 1 << 21;
+
 /// Track state of a native Animation component.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AnimationTracks {
     /// A non-null controller need not itself contribute a CLIP.
     occupied: BTreeSet<u32>,
     samples: Arc<[SimSampleV1]>,
     held: bool,
-    /// Flag `0x20000` of the component word `+0x2C`, clear after construction
-    /// and not saved: forced discontinuity on parenting is switched off.
-    discontinuous_parenting_off: bool,
+    /// Live flags initialized when the Animation component is constructed.
+    flags: u32,
+}
+
+impl Default for AnimationTracks {
+    fn default() -> Self {
+        Self {
+            occupied: BTreeSet::new(),
+            samples: Arc::default(),
+            held: false,
+            flags: 8,
+        }
+    }
 }
 
 impl AnimationTracks {
@@ -48,8 +63,16 @@ impl AnimationTracks {
         self.samples = samples.into();
     }
 
+    fn set_flag(&mut self, flag: u32, enabled: bool) {
+        if enabled {
+            self.flags |= flag;
+        } else {
+            self.flags &= !flag;
+        }
+    }
+
     fn force_discontinuous_on_parenting(&mut self, enabled: bool) {
-        self.discontinuous_parenting_off = !enabled;
+        self.set_flag(DISCONTINUOUS_PARENTING_OFF, !enabled);
     }
 }
 
@@ -89,6 +112,28 @@ impl SavedComponents {
 
     pub(crate) fn has_pose(&self) -> bool {
         self.animation.as_ref().is_some_and(|tracks| tracks.held)
+    }
+
+    fn set_scuba(&mut self, enabled: bool) {
+        if let Some(tracks) = self.animation.as_mut() {
+            tracks.set_flag(SCUBA, enabled);
+        }
+    }
+
+    pub(super) fn set_route_body(&mut self, simple: bool) {
+        if let Some(tracks) = self
+            .animation
+            .as_mut()
+            .filter(|tracks| tracks.flags & SCUBA != 0)
+        {
+            tracks.flags |= SCUBA_ROUTE;
+            tracks.set_flag(SCUBA_NON_SIMPLE_BODY, !simple);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn animation_flags(&self) -> Option<u32> {
+        self.animation.as_ref().map(|tracks| tracks.flags)
     }
 
     pub(super) fn samples(&self) -> Option<Arc<[SimSampleV1]>> {
@@ -182,6 +227,14 @@ pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
     });
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
+    }
+}
+
+/// Only the first boolean supplied to this method changes the component.
+pub(crate) fn scuba_diving(guid: u64, enabled: bool) {
+    let known = with_components(guid, |components| components.set_scuba(enabled));
+    if matches!(known, Known::Unmodelled) {
+        record_unimplemented("Animation_EnableDisableScubaDivingMode");
     }
 }
 
@@ -767,13 +820,40 @@ mod tests {
     }
 
     #[test]
+    fn scuba_body_choice_only_updates_the_two_conditional_bits() {
+        let mut object = SavedComponents::default();
+        object.set_scuba(true);
+        object.set_route_body(false);
+        assert_eq!(object.animation_flags(), None);
+        let mut tracks = AnimationTracks::default();
+        tracks.force_discontinuous_on_parenting(false);
+        tracks.hold(5, key_from_bytes([7; 16]));
+        let initial = 8 | (1 << 17);
+        object.animation = Some(tracks);
+        object.set_route_body(false);
+        assert_eq!(object.animation_flags(), Some(initial));
+        object.set_scuba(true);
+        assert_eq!(object.animation_flags(), Some(initial | (1 << 19)));
+        object.set_route_body(false);
+        assert_eq!(object.animation_flags(), Some(initial | (7 << 19)));
+        object.set_scuba(false);
+        object.set_route_body(true);
+        assert_eq!(object.animation_flags(), Some(initial | (6 << 19)));
+        object.set_scuba(true);
+        object.set_route_body(true);
+        assert_eq!(object.animation_flags(), Some(initial | (3 << 19)));
+        assert!(object.has_pose());
+        assert!(object.animation.unwrap().has(5));
+    }
+
+    #[test]
     fn disabling_forced_discontinuity_sets_the_component_flag() {
         let mut tracks = AnimationTracks::default();
-        assert!(!tracks.discontinuous_parenting_off);
+        assert_eq!(tracks.flags, 8);
         tracks.force_discontinuous_on_parenting(false);
-        assert!(tracks.discontinuous_parenting_off);
+        assert_eq!(tracks.flags, 8 | (1 << 17));
         tracks.force_discontinuous_on_parenting(true);
-        assert!(!tracks.discontinuous_parenting_off);
+        assert_eq!(tracks.flags, 8);
     }
 
     #[test]

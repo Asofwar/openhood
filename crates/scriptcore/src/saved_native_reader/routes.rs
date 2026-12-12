@@ -24,6 +24,8 @@ use crate::{
 
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
+pub(super) mod follow;
+
 /// Tracing must never wait for a reader while recording a native call.
 /// With route tracing enabled include the live animation graph identities.
 pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::Value {
@@ -85,6 +87,7 @@ pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::V
 
 pub(super) struct State {
     pub(super) cache: SearchCache,
+    pub(super) followers: BTreeMap<u64, follow::Follower>,
     random: RefCell<NativeRandom>,
     goal_locations: RefCell<BTreeMap<usize, GoalLocation>>,
     completed: u64,
@@ -96,6 +99,7 @@ impl State {
         let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
         Self {
             cache: SearchCache::default(),
+            followers: BTreeMap::new(),
             random: RefCell::new(NativeRandom::new(seed)),
             goal_locations: RefCell::default(),
             completed: 0,
@@ -501,7 +505,7 @@ pub(super) mod tests {
         check(Some(&calls), &original);
         check(None, &moved);
         reader.routes.goal_locations.get_mut().remove(&17);
-        super::direct_test::check(reader);
+        super::direct_test::check(reader, handle, target);
         reader.routing = None;
         reader.payloads[slot] = previous;
     }

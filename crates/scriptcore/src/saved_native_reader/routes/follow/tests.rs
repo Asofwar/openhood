@@ -1,0 +1,174 @@
+use super::*;
+use crate::route_search::planner::path::PathNode;
+use crate::saved_routes::{self, SavedRoute};
+use oh_world::native_objects::NativeObjects;
+
+fn active(reader: &Reader, slot: usize) -> bool {
+    let Some(SavedPayload::Route(route)) = &reader.payloads[slot] else {
+        panic!("route slot")
+    };
+    route.borrow().is_active()
+}
+
+/// Continue the end-to-end mounted plan with a bicycle on the same path.
+/// The reader guard is already held. The two handles share one payload.
+pub(in crate::saved_native_reader::routes) fn mounted(
+    reader: &mut Reader,
+    handle: u32,
+    guid: u64,
+    mut route: SavedRoute,
+) {
+    let object = reader.world.handle_for_guid(guid).unwrap();
+    let mut bike = reader.world.get(object).unwrap().clone();
+    let slot = reader.object_handles[&handle];
+    let alias = *reader
+        .object_handles
+        .iter()
+        .find(|&(&h, &s)| h != handle && s == slot)
+        .unwrap()
+        .0;
+    saved_routes::tests::assign_follower(&mut route, guid);
+    let previous_route = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
+    let mut spec = [0; 16];
+    spec[0] = 3;
+    assert_eq!(start(reader, u32::MAX, spec, 0), Ok(false));
+    assert_eq!(start(reader, handle, spec, 0), Ok(false));
+    assert!(!active(reader, slot));
+    assert!(!stop(reader, handle, 2));
+
+    bike.spatial.steering = true;
+    bike.spatial.steering_kind = 3;
+    let previous_world = std::mem::replace(
+        &mut reader.world,
+        NativeObjects::from_saved([bike]).unwrap(),
+    );
+    assert_eq!(start(reader, handle, spec, 4), Ok(true));
+    assert!(active(reader, slot));
+    assert!(stop(reader, alias, 2));
+    assert!(stop(reader, handle, 0));
+    assert!(stop(reader, alias, 1));
+    let follower = &reader.routes.followers[&guid];
+    assert_eq!(follower.body, Body::Bicycle);
+    let settings = reader.world.vehicle_route_settings(guid).unwrap();
+    assert_eq!(follower.animation.speed, settings.speed);
+    assert_eq!(follower.animation.acceleration, settings.acceleration);
+    assert_eq!(follower.flags, 4);
+    assert_eq!(follower.stop.mode, Some(0));
+    assert_eq!(follower.index, 0);
+    assert_eq!(
+        follower.paths[follower.index].end_point(),
+        Some([4., 1., 1.])
+    );
+    assert!(active(reader, slot));
+
+    // A new start consumes no pending stop from the replaced body.
+    assert_eq!(start(reader, alias, [0; 16], 0), Ok(true));
+    assert_eq!(reader.routes.followers[&guid].stop.mode, None);
+    assert_eq!(reader.routes.followers[&guid].flags, 0);
+    // Replanning can clear the caller's points while Steering still owns
+    // its path. A stop still reaches that body through the follower GUID.
+    let Some(SavedPayload::Route(current)) = &mut reader.payloads[slot] else {
+        unreachable!()
+    };
+    let (plan, _) = current.get_mut().prepare_start(spec);
+    plan.subpaths = Arc::default();
+    plan.following = None;
+    plan.end = None;
+    assert_eq!(start(reader, alias, spec, 0), Ok(false));
+    assert!(stop(reader, handle, -1));
+    assert_eq!(reader.routes.followers[&guid].stop.mode, Some(-1));
+    reader.world = previous_world;
+    assert!(!stop(reader, alias, 2));
+    assert!(!active(reader, slot));
+    assert!(!reader.routes.followers.contains_key(&guid));
+    reader.payloads[slot] = previous_route;
+}
+
+fn segment() -> RoutingPath {
+    RoutingPath {
+        nodes: vec![
+            PathNode {
+                point: [0., 0., -1., 0.],
+                direction: [0., 0., 1., 0.],
+                length: 1.,
+                ..PathNode::default()
+            },
+            PathNode {
+                point: [0.; 4],
+                direction: [1., 0., 0., 1.],
+                length: 1.,
+                start_distance: 1.,
+                ..PathNode::default()
+            },
+        ],
+        length: 2.,
+        ..RoutingPath::default()
+    }
+}
+
+#[test]
+fn aligns_the_terminal_segment_and_leaves_a_coincident_endpoint_untouched() {
+    let end = RouteEnd {
+        position: [0., 3., 4.],
+        forward: Some([0., 0., 1.]),
+    };
+    let mut path = segment();
+    align_end(&mut path, end, |_| unreachable!()).unwrap();
+    assert!((path.length - 6.).abs() < EPSILON);
+    assert_eq!(path.nodes[1].start_distance, 1.);
+    assert_eq!(path.rotation, [0., 0., 0., 1.]);
+    assert!(close(path.end_point().unwrap(), end.position));
+    let mut preserved = path.clone();
+    preserved.rotation = [0.; 4];
+    for position in [[0.; 3], [0., 3., 4. + EPSILON / 2.]] {
+        align_end(
+            &mut path,
+            RouteEnd {
+                position,
+                forward: None,
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(path, preserved);
+    }
+}
+
+#[test]
+fn surface_paths_recover_the_floor_or_propagate_a_missing_surface() {
+    let mut path = segment();
+    path.hash = 0xE99B_65D5;
+    let end = RouteEnd {
+        position: [0., -1., 4.],
+        forward: None,
+    };
+    let prior = path.clone();
+    assert_eq!(
+        align_end(&mut path, end, |_| Err(Unsupported)),
+        Err(Unsupported)
+    );
+    assert_eq!(path, prior);
+    align_end(&mut path, end, |xz| {
+        assert_eq!(xz, [0., 4.]);
+        Ok(3.)
+    })
+    .unwrap();
+    assert!((path.length - 6.).abs() < EPSILON);
+    assert!(close(path.end_point().unwrap(), [0., 3., 4.]));
+}
+
+#[test]
+fn camera_visibility_only_changes_the_sim_body() {
+    assert_eq!(Body::select(1, false), Body::Simple);
+    assert_eq!(Body::select(1, true), Body::Animated);
+    for (kind, expected) in [
+        (0, Body::Simple),
+        (2, Body::Car),
+        (3, Body::Bicycle),
+        (4, Body::Paddleboat),
+        (5, Body::Rail),
+    ] {
+        assert_eq!(Body::select(kind, true), expected);
+        assert_eq!(Body::select(kind, false), expected);
+    }
+}

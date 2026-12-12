@@ -155,6 +155,9 @@ pub(crate) struct Reader {
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
     #[cfg(native_stubs)]
     camera_follow: Option<camera::ObjectFollow>,
+    /// Current map-view state of the scene camera, independent of its saved pose.
+    #[cfg(native_stubs)]
+    camera_map: bool,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
     #[cfg(native_stubs)]
     camera_tuning: BTreeMap<u32, camera::CameraTuning>,
@@ -260,9 +263,14 @@ mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
 #[cfg(native_stubs)]
+mod route_animation;
+#[cfg(native_stubs)]
 mod routes;
 #[cfg(native_stubs)]
-pub(crate) use routes::route_start_argument;
+pub(crate) use routes::{
+    follow::{start_route, stop_route},
+    route_start_argument,
+};
 #[cfg(any(native_stubs, test))]
 mod sight;
 #[cfg(native_stubs)]
@@ -518,6 +526,8 @@ impl SavedNativeReader {
             applied_camera: None,
             #[cfg(native_stubs)]
             camera_follow: None,
+            #[cfg(native_stubs)]
+            camera_map: false,
             #[cfg(native_stubs)]
             camera_tuning: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2049,6 +2059,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
         return None;
     }
     queue_removal(reader, guid);
+    reader.routes.followers.remove(&guid);
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
@@ -2154,6 +2165,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     if sacs {
         release_sacs_drivers(reader, guid);
     }
+    reader.routes.followers.remove(&guid);
     reader.sounds.remove_owner(guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
@@ -6379,7 +6391,10 @@ mod tests {
                 target: [0.0; 3],
             };
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 0);
+            assert_eq!(camera::is_map_view_mode_enabled(), 0);
+            READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
             set_position_and_target(eye, target);
+            assert_eq!(camera::is_map_view_mode_enabled(), 1);
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
             assert_eq!(pose, SavedCameraView { eye, target });
             set_position_and_target(target, target);
@@ -6574,6 +6589,7 @@ mod tests {
                 unsafe { camera::openhood_get_saved_camera_v1(&mut camera_view) },
                 0
             );
+            assert_eq!(camera::is_map_view_mode_enabled(), 0);
         }
         assert_eq!(global_object_manager_id(), 0);
         assert_eq!(object_is_valid(guid), 0);
