@@ -230,6 +230,9 @@ struct GridState {
     first: [i32; 2],
     /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
     offset: [f32; 2],
+    /// The background colours: plain, selected, highlighted and disabled
+    /// (`+0x3B8`, `+0x3D0`, `+0x3C8`, `+0x3C0`): 0.
+    colors: [u32; 4],
 }
 
 impl Default for GridState {
@@ -238,6 +241,7 @@ impl Default for GridState {
             selection: [1, i32::MAX],
             first: [0; 2],
             offset: [0.0; 2],
+            colors: [0; 4],
         }
     }
 }
@@ -636,11 +640,61 @@ impl WindowRegistry {
         Some((old, event))
     }
 
-    /// The end of `0x514950` after its message: a changed size places
-    /// again the children with window flag `0x800`; whether other children
-    /// follow depends on fields (`+0x1F8`, `+0x1F9`) that OpenHood does not
-    /// keep, and a move without a size change depends on `+0x1F5` as well,
-    /// so their areas become unknown. Returns the children to place again.
+    /// Bit 4 of `+0x1F9`: an ancestor has window flag `0x400`. `0x513DC0`
+    /// passes it down when a child is added (`0x514FA0`) and when flags
+    /// change (`0x514340`).
+    fn ancestor_follows(&self, handle: u32) -> bool {
+        let mut current = self.windows.get(&handle).and_then(|window| window.parent);
+        while let Some(parent) = current {
+            let Some(window) = self.windows.get(&parent) else {
+                return false;
+            };
+            if window.flags & 0x400 != 0 {
+                return true;
+            }
+            current = window.parent;
+        }
+        false
+    }
+
+    /// Whether a child is placed again when its parent changes size
+    /// (`0x514A5D`): window flag `0x800`, bit 4 of `+0x1F9`, or bit `0x80`
+    /// of `+0x1F8`, which `0x5152A0` sets when a procedure's flags (slot
+    /// `0x14`) have `0x100`. The layouts answer `0x108` (`0x9D7660`), the
+    /// effects other than `Grow` do not have the bit, and the script
+    /// procedure answers 0 (`0x68EC50`). `None` when an unknown procedure
+    /// decides it.
+    fn follows_resize(&self, child: u32) -> Option<bool> {
+        let window = self.windows.get(&child)?;
+        if window.flags & 0x800 != 0 || self.ancestor_follows(child) {
+            return Some(true);
+        }
+        if !window.procedures {
+            return Some(false);
+        }
+        let layout = window.layouts.iter().any(|layout| {
+            matches!(
+                layout,
+                LayoutProc::Simple(_)
+                    | LayoutProc::Center(_)
+                    | LayoutProc::Hud { .. }
+                    | LayoutProc::Proportional(_)
+            )
+        });
+        if layout {
+            Some(true)
+        } else if window.layouts.contains(&LayoutProc::Other) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// The end of `0x514950` after its message. A changed size places
+    /// again the children that follow a resize; the others keep their
+    /// areas, which are in the parent's coordinates. Without a size change
+    /// the children are placed again only when bit 4 of `+0x1F9` is set
+    /// and the position changed. Returns the children to place again.
     /// Without the window manager (`+0x30`) `0x514950` only copies the
     /// area.
     fn children_after_move(&mut self, handle: u32, old: Option<[f32; 4]>) -> Vec<u32> {
@@ -658,19 +712,20 @@ impl WindowRegistry {
             }
             _ => true,
         };
-        if !resized && old.map(|o| o[..2] == new.unwrap_or_default()[..2]) == Some(true) {
-            return Vec::new();
+        if !resized {
+            let moved = old.map(|o| o[..2] != new.unwrap_or_default()[..2]) == Some(true);
+            return if moved && self.ancestor_follows(handle) {
+                children
+            } else {
+                Vec::new()
+            };
         }
         let mut again = Vec::new();
         for child in children {
-            let follows = self
-                .windows
-                .get(&child)
-                .is_some_and(|window| window.flags & 0x800 != 0);
-            if resized && follows {
-                again.push(child);
-            } else {
-                self.forget(child);
+            match self.follows_resize(child) {
+                Some(true) => again.push(child),
+                Some(false) => {}
+                None => self.forget(child),
             }
         }
         again
@@ -1717,6 +1772,10 @@ const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
 const GRID_SCROLL_TO_CELL: u32 = 7;
 const GRID_SET_SELECTION_RULE: u32 = 8;
 const GRID_CLEAR_ALL_CELLS: u32 = 13;
+const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
+/// Set and get of the plain, selected, highlighted and disabled
+/// background colours, in pairs from 34 to 41.
+const GRID_COLORS: std::ops::RangeInclusive<u32> = 34..=41;
 const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
 
 /// `cvttss2si`: the integer part, or `0x80000000` when it does not fit.
@@ -1805,6 +1864,23 @@ fn grid_generic_with(
         // `0x5253C0`: an empty cell table (`0x527D80` finds no cell)
         // leaves the grid as it is.
         GRID_CLEAR_ALL_CELLS => Some(true),
+        // `0x523E70`.
+        GRID_GET_FIRST_VISIBLE_CELL => {
+            [*first, *second] = window.grid.first;
+            Some(true)
+        }
+        // Slots `0x80`/`0x7C` (`+0x168`), `0x88`/`0x84` (`+0x180`),
+        // `0x90`/`0x8C` (`+0x178`) and `0x98`/`0x94` (`+0x170`): the
+        // colour is `c`.
+        operation if GRID_COLORS.contains(&operation) => {
+            let color = &mut window.grid.colors[(operation - 34) as usize / 2];
+            if operation % 2 == 0 {
+                *color = *third;
+            } else {
+                *third = *color;
+            }
+            Some(true)
+        }
         // `0x523AD0`: the column (`0x524F50`), then the row (`0x524FE0`).
         // TS3W returns the low byte of whatever the last call left in
         // `eax` (a pointer or window flags); the bridge returns true.
@@ -2906,6 +2982,13 @@ mod tests {
         assert_eq!((state.first, state.offset), ([0, 2], [0.0; 2]));
         call(&mut registry, grid, 7, -4, -4);
         assert_eq!(registry.windows[&grid].grid.first, [-4, 0]);
+        assert_eq!(call(&mut registry, grid, 28, 9, 9), (Some(true), -4, 0, 7));
+        // Background colours start at zero; each has its own field.
+        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 0));
+        assert_eq!(call(&mut registry, grid, 38, 0, 0), (Some(true), 0, 0, 7));
+        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 7));
+        assert_eq!(call(&mut registry, grid, 41, 0, 0), (Some(true), 0, 0, 0));
+        assert_eq!(registry.windows[&grid].grid.colors, [0, 0, 7, 0]);
         assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
         assert_eq!(truncate_to_i32(-2.9), -2);
         assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
@@ -3108,8 +3191,9 @@ mod tests {
             assert_eq!(registry.screen_to_window(icon, [1.0, 2.0]).is_some(), known);
         }
         registry.windows.get_mut(&icon).unwrap().layouts = vec![LayoutProc::Simple(9)];
-        // A resize places the children with flag 0x800 again and leaves
-        // the others unknown.
+        // A resize places again the children with flag 0x800 or a layout.
+        // A child with an unknown procedure becomes unknown, the others
+        // keep their areas.
         registry.windows.get_mut(&centred).unwrap().flags |= 0x800;
         registry.windows.get_mut(&panel).unwrap().properties.insert(
             AREA_PROPERTY,
@@ -3119,9 +3203,11 @@ mod tests {
         move_window(&windows, &|_| {}, panel);
         let mut registry = lock(&windows);
         assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
-        assert_eq!(actual(&registry, icon), None);
-        assert_eq!(actual(&registry, plain), None);
-        // A move without a resize leaves every child unknown.
+        assert_eq!(actual(&registry, icon), Some([272.0, 11.0, 300.0, 39.0]));
+        assert_eq!(actual(&registry, hud), None);
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
+        // A move without a resize leaves the children as they are.
+        registry.windows.get_mut(&centred).unwrap().actual = Some([1.0; 4]);
         registry
             .windows
             .get_mut(&panel)
@@ -3130,9 +3216,22 @@ mod tests {
             .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 296.0, 50.0]));
         drop(registry);
         move_window(&windows, &|_| {}, panel);
-        let registry = lock(&windows);
+        let mut registry = lock(&windows);
         assert_eq!(actual(&registry, panel), Some([0.0, 0.0, 296.0, 50.0]));
-        assert_eq!(actual(&registry, centred), None);
+        assert_eq!(actual(&registry, centred), Some([1.0; 4]));
+        // Below an ancestor with window flag 0x400 it places them again.
+        registry.windows.get_mut(&layer).unwrap().flags |= 0x400;
+        registry
+            .windows
+            .get_mut(&panel)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([5.0, 5.0, 301.0, 55.0]));
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let registry = lock(&windows);
+        assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
         drop(registry);
         assert_eq!(
             window_screen_transform(u32::MAX, [0.0; 2], true),
