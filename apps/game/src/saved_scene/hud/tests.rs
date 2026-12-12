@@ -1,0 +1,436 @@
+//! Only this synthetic visitor supplies fixture windows. The runtime reads the DLL.
+
+use std::{cell::Cell, ptr};
+
+use eframe::egui::{self, epaint::Shape, Color32, TextureId};
+use oh_scriptcore::{
+    ui_frame::UiFrameSinkV1,
+    ui_image_frame::{UiImageBytesSinkV1, UiImageSinkV1},
+};
+
+use super::*;
+
+#[cfg(windows)]
+mod native;
+
+thread_local! {
+    static READS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn fixture(handle: u32) -> UiWindowV1 {
+    UiWindowV1 {
+        handle,
+        class: 1,
+        id: 2,
+        flags: 1,
+        state: 0,
+        corners: [[20., 10.], [100., 10.], [100., 40.], [20., 40.]],
+        clip: [25., 10., 90., 40.],
+        root_size: [160., 90.],
+        size: [80., 30.],
+        color: 0x80ff_ffff,
+        text: ptr::null(),
+        text_len: 0,
+        font_id: 1,
+        font_pixels: 0.,
+        line_spacing: 0.,
+        bold: 0,
+        italic: 0,
+        text_color: u32::MAX,
+        text_border: [0.; 4],
+        horizontal_align: 1,
+        vertical_align: 1,
+        word_wrap: 0,
+        overflow: 1,
+        font_family: ptr::null(),
+        font_family_len: 0,
+        fill_color: 0,
+        local_clip: [5., 0., 70., 30.],
+    }
+}
+
+const KEY: Key = Key {
+    type_id: 0x2f7d_0006,
+    group: 3,
+    instance: 0xabcd_1234_6789_ffff,
+};
+
+extern "system" fn windows(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+    let Some(sink) = sink else { return -1 };
+    let mut first = fixture(10);
+    first.fill_color = 0xffff_0000;
+    sink(ctx, &first);
+    let mut hidden = fixture(11);
+    hidden.color = 0;
+    sink(ctx, &hidden);
+    sink(ctx, &fixture(12));
+    3
+}
+
+extern "system" fn images(handle: u32, sink: Option<UiImageSinkV1>, ctx: *mut c_void) -> i32 {
+    let Some(sink) = sink else { return -1 };
+    if handle == 11 {
+        return -1;
+    }
+    let mut layer = UiImageV1 {
+        class_id: 0xcf3c_4eae,
+        color: u32::MAX,
+        key: KEY,
+        uv: [0., 0., 1., 1.],
+        scale: [1., 1.],
+        ..Default::default()
+    };
+    if handle == 12 {
+        layer.thumbnail_state = 3;
+        layer.key = Key::default();
+        layer.placeholder = KEY;
+        layer.color = 0xff00_ff00;
+    }
+    sink(ctx, &layer);
+    1
+}
+
+extern "system" fn bytes(
+    t: u32,
+    g: u32,
+    i: u64,
+    sink: Option<UiImageBytesSinkV1>,
+    ctx: *mut c_void,
+) -> i32 {
+    let Some(sink) = sink else { return -1 };
+    if (t, g, i) != (KEY.type_id, KEY.group, KEY.instance) {
+        return -1;
+    }
+    READS.set(READS.get() + 1);
+    let mut tga = [0u8; 22];
+    tga[2] = 2;
+    tga[12] = 1;
+    tga[14] = 1;
+    tga[16] = 32;
+    tga[17] = 40;
+    tga[18..].copy_from_slice(&[255, 255, 255, 160]);
+    sink(ctx, tga.as_ptr(), tga.len());
+    1
+}
+
+fn paint(ctx: &egui::Context, layer: &mut Layer) -> Result<egui::FullOutput> {
+    let rect = geometry::rect([0., 0., 320., 180.]);
+    let input = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| result = Some(layer.paint(ui, rect)));
+    output.textures_delta.clear();
+    result.unwrap()?;
+    Ok(output)
+}
+
+#[test]
+fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
+    READS.set(0);
+    let mut layer = Layer::new(Source {
+        windows,
+        images,
+        bytes,
+        _library: None,
+    });
+    let ctx = egui::Context::default();
+    for _ in 0..2 {
+        let output = paint(&ctx, &mut layer)?;
+        let mut meshes = Vec::new();
+        for shape in &output.shapes {
+            if let Shape::Mesh(mesh) = &shape.shape {
+                assert_eq!(shape.clip_rect, geometry::rect([50., 20., 180., 80.]));
+                meshes.push(mesh);
+            }
+        }
+        assert_eq!(meshes.len(), 3);
+        assert_eq!(meshes[0].texture_id, TextureId::default());
+        assert_eq!(
+            meshes[0].vertices[0].color,
+            Color32::from_rgba_unmultiplied(255, 0, 0, 128)
+        );
+        assert_eq!(meshes[1].vertices[0].pos, egui::pos2(50., 20.));
+        assert_eq!(meshes[1].vertices[0].uv.x, 5. / 80.);
+        assert_eq!(
+            meshes[2].vertices[0].color,
+            Color32::from_rgba_unmultiplied(0, 255, 0, 128)
+        );
+        assert_eq!(meshes[1].texture_id, meshes[2].texture_id);
+        assert_ne!(meshes[1].texture_id, TextureId::default());
+        assert_eq!(layer.last.unwrap().images, 2);
+        assert_eq!(layer.last.unwrap().pending, 0);
+        assert_eq!(layer.last.unwrap().needs_render, 1);
+        assert_eq!(READS.get(), 1);
+    }
+    layer.source = Source::empty_fixture();
+    let _ = paint(&ctx, &mut layer)?;
+    assert!(layer.textures.is_empty());
+    assert_eq!(layer.last.unwrap().windows, 0);
+    Ok(())
+}
+
+#[test]
+fn missing_masks_and_unbuilt_thumbnails_do_not_draw_unmasked_or_stale_images() -> Result<()> {
+    extern "system" fn layers(handle: u32, sink: Option<UiImageSinkV1>, ctx: *mut c_void) -> i32 {
+        let Some(sink) = sink else { return -1 };
+        let mut layer = UiImageV1 {
+            key: KEY,
+            color: u32::MAX,
+            ..Default::default()
+        };
+        if handle == 10 {
+            layer.mask = Key { instance: 3, ..KEY };
+            sink(ctx, &layer);
+            1
+        } else {
+            for state in [1, 3, 4] {
+                layer.thumbnail_state = state;
+                sink(ctx, &layer);
+            }
+            3
+        }
+    }
+    extern "system" fn missing_mask(
+        t: u32,
+        g: u32,
+        i: u64,
+        sink: Option<UiImageBytesSinkV1>,
+        ctx: *mut c_void,
+    ) -> i32 {
+        if i == 3 {
+            0
+        } else {
+            bytes(t, g, i, sink, ctx)
+        }
+    }
+    READS.set(0);
+    let mut layer = Layer::new(Source {
+        windows,
+        images: layers,
+        bytes: missing_mask,
+        _library: None,
+    });
+    let ctx = egui::Context::default();
+    for _ in 0..2 {
+        let _ = paint(&ctx, &mut layer)?;
+        let counts = layer.last.unwrap();
+        assert_eq!((counts.images, counts.absent), (0, 1));
+        assert_eq!(
+            (counts.pending, counts.needs_render, counts.failed),
+            (1, 1, 1)
+        );
+    }
+    assert_eq!(READS.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn corrupted_window_and_image_snapshots_do_not_reuse_previous_content() {
+    extern "system" fn incomplete(_: Option<UiFrameSinkV1>, _: *mut c_void) -> i32 {
+        1
+    }
+    let mut layer = Layer::new(Source::empty_fixture());
+    layer.source.windows = incomplete;
+    let ctx = egui::Context::default();
+    assert!(paint(&ctx, &mut layer).is_err());
+    layer.source.windows = windows;
+    assert!(paint(&ctx, &mut layer).is_err());
+    layer.source.images = images;
+    assert!(paint(&ctx, &mut layer).is_err());
+}
+
+#[test]
+fn text_uses_the_published_metrics_and_is_transformed_with_the_window() -> Result<()> {
+    extern "system" fn labels(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+        let Some(sink) = sink else { return -1 };
+        let mut label = fixture(21);
+        let text = "Abc";
+        label.text = text.as_ptr();
+        label.text_len = text.len();
+        label.font_pixels = 12.;
+        label.line_spacing = 14.;
+        sink(ctx, &label);
+        label.font_pixels = 0.;
+        sink(ctx, &label);
+        2
+    }
+    extern "system" fn empty(_: u32, _: Option<UiImageSinkV1>, _: *mut c_void) -> i32 {
+        0
+    }
+    let mut layer = Layer::new(Source {
+        windows: labels,
+        images: empty,
+        ..Source::empty_fixture()
+    });
+    let ctx = egui::Context::default();
+    let mut output = paint(&ctx, &mut layer)?;
+    let bounds = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.mesh_bounds),
+            _ => None,
+        })
+        .unwrap();
+    assert!(bounds.is_positive());
+    assert!((bounds.center().x - 120.).abs() < 4.);
+    assert!((bounds.center().y - 50.).abs() < 8.);
+    assert_eq!(layer.last.unwrap().text, 1);
+    assert_eq!(layer.last.unwrap().unresolved_text, 1);
+    assert!(!ctx
+        .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point)
+        .is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires the Arial family installed on Windows"]
+fn renders_the_requested_system_face_after_registration() -> Result<()> {
+    extern "system" fn labels(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+        let Some(sink) = sink else { return -1 };
+        let mut label = fixture(21);
+        let text = "Текст";
+        let name = "Arial";
+        label.text = text.as_ptr();
+        label.text_len = text.len();
+        label.font_family = name.as_ptr();
+        label.font_family_len = name.len();
+        label.font_pixels = 12.;
+        label.line_spacing = 14.;
+        label.bold = 1;
+        label.italic = 1;
+        sink(ctx, &label);
+        1
+    }
+    extern "system" fn empty(_: u32, _: Option<UiImageSinkV1>, _: *mut c_void) -> i32 {
+        0
+    }
+    let mut layer = Layer::new(Source {
+        windows: labels,
+        images: empty,
+        ..Source::empty_fixture()
+    });
+    let ctx = egui::Context::default();
+    let _ = paint(&ctx, &mut layer)?;
+    let output = paint(&ctx, &mut layer)?;
+    let galley = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some(&text.galley),
+            _ => None,
+        })
+        .context("missing text geometry")?;
+    assert_eq!(
+        galley.job.sections[0].format.font_id.family,
+        egui::FontFamily::Name("HUD Arial true true".into())
+    );
+    assert!(galley.mesh_bounds.is_positive());
+    assert!(!ctx
+        .tessellate(output.shapes, output.pixels_per_point)
+        .is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter, renders only synthetic controls into an offscreen texture"]
+fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
+    use eframe::egui_wgpu::{Renderer, ScreenDescriptor};
+    use oh_render::preview::{wgpu, RenderTarget};
+
+    let scene = super::super::SavedSceneRenderer::open()?;
+    let (device, queue) = (&scene.device, &scene.queue);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut renderer = Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+    let target = RenderTarget::new(device, [320, 180]);
+    let screen = ScreenDescriptor {
+        size_in_pixels: target.size,
+        pixels_per_point: 1.,
+    };
+    let mut layer = Layer::new(Source {
+        windows,
+        images,
+        bytes,
+        _library: None,
+    });
+    let ctx = egui::Context::default();
+    let rect = geometry::rect([0., 0., 320., 180.]);
+    let input = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| layer.paint(ui, rect).unwrap());
+    let meshes = ctx.tessellate(output.shapes, 1.);
+    for (id, deltas) in output.textures_delta.set.drain() {
+        for delta in deltas {
+            renderer.update_texture(device, queue, id, &delta);
+        }
+    }
+    output.textures_delta.clear();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let commands = renderer.update_buffers(device, queue, &mut encoder, &meshes, &screen);
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.render(&mut pass.forget_lifetime(), &meshes, &screen);
+    }
+    // Copy just one scanline. No application frames are read back by the live path.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("HUD test scanline"),
+        size: 320 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut source = target.color.texture().as_image_copy();
+    source.origin.y = 40;
+    encoder.copy_texture_to_buffer(
+        source,
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d {
+            width: 320,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(commands.into_iter().chain([encoder.finish()]));
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    super::super::finish_gpu_work(device, validation)?;
+    rx.recv_timeout(std::time::Duration::from_secs(3))??;
+    let pixels = buffer.slice(..).get_mapped_range()?;
+    let (pixels, _) = pixels.as_chunks::<4>();
+    assert_eq!(pixels[49], [0, 0, 255, 255]);
+    assert_eq!(pixels[180], [0, 0, 255, 255]);
+    for x in [50, 100, 179] {
+        let expected = [115u8, 135, 115, 255];
+        let pixel = pixels[x];
+        assert!(
+            pixel
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 3),
+            "{x}: {pixel:?}"
+        );
+    }
+    Ok(())
+}

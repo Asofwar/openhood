@@ -112,40 +112,50 @@ namespace OpenHood.Compat
         private readonly Assembly gameplay;
         private readonly object savedHousehold;
         private readonly Func<bool> sceneReady;
-        private readonly Action useFastSpeed;
+        private readonly Action startSpeed;
         private readonly Action advanceFrame;
+        private Action<int> changeSpeed;
+        private Func<long> readSelection;
         private SavedProfileClock window;
-        private IDisposable frameDriver;
+        private SavedProfileFrameDriver frameDriver;
+        private long nextProgress;
 
         private SavedProfileWorkload(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
-            Action useFastSpeed, Action advanceFrame)
+            Action startSpeed, Action advanceFrame)
         {
             this.gameplay = gameplay;
             this.savedHousehold = savedHousehold;
             this.sceneReady = sceneReady;
-            this.useFastSpeed = useFastSpeed;
+            this.startSpeed = startSpeed;
             this.advanceFrame = advanceFrame;
         }
 
         // Called on the Mono host thread by the normal saved-world lifecycle.
         // The advance callback must drive a complete frame using the active game's clock.
         internal static void Register(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
-            Action useFastSpeed, Action advanceFrame)
+            Action startSpeed, Action advanceFrame)
         {
             if (installed != null)
                 throw new InvalidOperationException("A saved simulation driver is already registered.");
-            if (sceneReady == null || useFastSpeed == null || advanceFrame == null)
+            if (sceneReady == null || startSpeed == null || advanceFrame == null)
                 throw new ArgumentException("A saved simulation driver requires readiness, speed and frame callbacks.");
-            installed = new SavedProfileWorkload(gameplay, savedHousehold, sceneReady, useFastSpeed, advanceFrame);
+            installed = new SavedProfileWorkload(gameplay, savedHousehold, sceneReady, startSpeed, advanceFrame);
         }
 
-        internal static void RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
-            ulong lotId, Func<bool> sceneReady)
+        internal static SavedProfileFrameDriver RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
+            ulong lotId, Func<bool> sceneReady, Action checkFrame, bool profile)
         {
             var driver = new SavedProfileFrameDriver(lotId, sceneReady);
-            Register(gameplay, savedHousehold, sceneReady, SavedProfileSpeed.Bind(gameplay, simInterface),
-                driver.AdvanceFrame);
+            var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
+            Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface) : new Action(() => controls(1));
+            Register(gameplay, savedHousehold, sceneReady, start, () =>
+            {
+                driver.AdvanceFrame();
+                checkFrame();
+            });
+            installed.changeSpeed = controls;
             installed.frameDriver = driver;
+            return driver;
         }
 
         internal static long Prepare()
@@ -157,9 +167,68 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The saved profiling window is already prepared.");
             var window = SavedProfileClock.Begin(workload.gameplay, workload.savedHousehold,
                 workload.sceneReady);
-            workload.useFastSpeed();
+            workload.startSpeed();
             workload.window = window;
             return window.TargetTicks;
+        }
+
+        // The interactive host reads the selection on the Mono driver thread.
+        // Cache only metadata, never the Sim or its ID across frames.
+        internal static long SelectedActorGuid()
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Actor focus requires a live interactive window.");
+            if (workload.readSelection == null)
+                workload.readSelection = BindSelection(workload.gameplay);
+            return workload.readSelection();
+        }
+
+        private static Func<long> BindSelection(Assembly gameplay)
+        {
+            var marker = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
+            var selected = marker.GetProperty("SelectedActor", BindingFlags.Public | BindingFlags.Static);
+            if (selected == null || selected.GetGetMethod() == null)
+                throw new MissingMemberException(marker.FullName, "SelectedActor");
+            var id = selected.PropertyType.GetProperty("ObjectId", BindingFlags.Public | BindingFlags.Instance);
+            if (id == null || id.GetGetMethod() == null || id.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid")
+                throw new MissingMemberException(selected.PropertyType.FullName, "ObjectId");
+            var value = id.PropertyType.GetField("mValue", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (value == null || value.FieldType != typeof(ulong))
+                throw new MissingFieldException(id.PropertyType.FullName, "mValue");
+            return () =>
+            {
+                object actor = selected.GetValue(null, null);
+                // The host's signed 64-bit transport preserves every GUID bit.
+                return actor == null ? 0L : unchecked((long)(ulong)value.GetValue(id.GetValue(actor, null)));
+            };
+        }
+
+        internal static long Advance(int speed)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null)
+                throw new InvalidOperationException("The saved profiling window has not been prepared.");
+            if (speed != -1)
+            {
+                if (workload.changeSpeed == null)
+                    throw new InvalidOperationException("Cannot change speed during the saved profile.");
+                workload.changeSpeed(speed);
+            }
+            workload.advanceFrame();
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            long elapsed = workload.window.ObserveElapsedTicks();
+            var driver = workload.frameDriver;
+            if (driver != null && elapsed >= workload.nextProgress)
+            {
+                BootTrace.Stage("Live simulation " + elapsed + " ticks, " + driver.Frames
+                    + " frames, " + driver.Dispatches + " managed dispatches");
+                // Report the first frame, the first clock advance and each game hour.
+                long hour = Math.Max(1, workload.window.TargetTicks / 50);
+                workload.nextProgress = elapsed == 0 ? 1 : checked((elapsed / hour + 1) * hour);
+            }
+            return elapsed;
         }
 
         internal static long Run()
@@ -167,25 +236,25 @@ namespace OpenHood.Compat
             var workload = installed;
             if (workload == null || workload.window == null)
                 throw new InvalidOperationException("The saved profiling window has not been prepared.");
-
             try
             {
                 long elapsed = workload.window.ObserveElapsedTicks();
                 while (elapsed < workload.window.TargetTicks)
-                {
-                    workload.advanceFrame();
-                    ManagedTaskBridge.CheckFailures();
-                    ResourceBridge.CheckFailures();
-                    elapsed = workload.window.ObserveElapsedTicks();
-                }
+                    elapsed = Advance(-1);
                 return elapsed;
             }
             finally
             {
-                installed = null;
-                if (workload.frameDriver != null)
-                    workload.frameDriver.Dispose();
+                Finish();
             }
+        }
+
+        internal static void Finish()
+        {
+            var workload = installed;
+            installed = null;
+            if (workload != null && workload.frameDriver != null)
+                workload.frameDriver.Dispose();
         }
     }
 }

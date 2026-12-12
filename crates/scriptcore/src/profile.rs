@@ -12,6 +12,7 @@ static WORKLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "tracy")]
 thread_local! {
     static WORKLOAD: std::cell::RefCell<Option<Span>> = const { std::cell::RefCell::new(None) };
+    static SUBMISSION: std::cell::RefCell<Option<Span>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Starts profiling for this process. The isolated host exits with its workers.
@@ -47,6 +48,23 @@ pub extern "system" fn oh_profile_workload(active: u8) {
         } else if span.is_none() {
             *span = native_call("oh-scriptcore::profile_workload");
             WORKLOAD_ACTIVE.store(span.is_some(), Ordering::Release);
+        }
+    });
+    #[cfg(not(feature = "tracy"))]
+    let _ = active;
+}
+
+/// Measures CPU submission on the application's render thread using the same
+/// Tracy client and clock as the managed frame markers and the native calls.
+#[no_mangle]
+pub extern "system" fn oh_profile_saved_lot_submission(active: u8) {
+    #[cfg(feature = "tracy")]
+    SUBMISSION.with(|slot| {
+        let mut span = slot.borrow_mut();
+        if active == 0 {
+            drop(span.take());
+        } else if span.is_none() && WORKLOAD_ACTIVE.load(Ordering::Acquire) {
+            *span = native_call("oh-scriptcore::saved_lot_submission");
         }
     });
     #[cfg(not(feature = "tracy"))]

@@ -14,14 +14,18 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_scriptcore::TraceEvent;
 
+mod tracy;
+
 const FIRST_CALLS: usize = 200;
 const TOP_FUNCTIONS: usize = 50;
 const DIAGNOSTIC_BYTES: u64 = 8192;
 
 pub(crate) struct Capture {
     pub(crate) tracy: bool,
+    pub(crate) tracy_tools: Option<PathBuf>,
     pub(crate) mono: bool,
     pub(crate) saved: bool,
+    pub(crate) live: bool,
     pub(crate) seed: Option<u32>,
 }
 
@@ -51,7 +55,11 @@ pub(crate) fn run(
     let scratch = tempfile::Builder::new()
         .prefix("openhood-script-boot-scratch-")
         .tempdir()?;
-    let mut stdout = tempfile::tempfile_in(scratch.path())?;
+    let mut stdout = if capture.saved || capture.live {
+        File::create_new(directory.join("live-stages.log"))?
+    } else {
+        tempfile::tempfile_in(scratch.path())?
+    };
     let mut stderr = tempfile::tempfile_in(scratch.path())?;
     let mut command = Command::new(env::current_exe().context("locate OpenHood executable")?);
     command
@@ -93,6 +101,17 @@ pub(crate) fn run(
     } else {
         command.env_remove("OPENHOOD_BOOT_PROFILE");
     }
+    command.env_remove("OPENHOOD_BOOT_TRACY_READY");
+    let mut recorder = capture
+        .tracy_tools
+        .as_deref()
+        .map(|tools| tracy::Recorder::configure(tools, &directory, scratch.path(), &mut command))
+        .transpose()?;
+    if capture.live {
+        command.env("OPENHOOD_BOOT_LIVE", "1");
+    } else {
+        command.env_remove("OPENHOOD_BOOT_LIVE");
+    }
     let saved_profile_path = directory.join("saved-profile.json");
     if capture.saved {
         command.env("OPENHOOD_BOOT_SAVED_PROFILE", &saved_profile_path);
@@ -106,7 +125,7 @@ pub(crate) fn run(
         command.env_remove("OPENHOOD_BOOT_MONO_PROFILE");
     }
     let memory_path = directory.join("process-memory.json");
-    let memory_profile = cfg!(windows) && !trace_enabled;
+    let memory_profile = cfg!(windows) && !trace_enabled && !capture.live && !capture.saved;
     if memory_profile {
         command.env("OPENHOOD_BOOT_MEMORY_PROFILE", &memory_path);
     } else {
@@ -119,11 +138,18 @@ pub(crate) fn run(
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().context("start script boot child")?;
-    let stopped = wait_for_child(&mut child, timeout);
+    let stopped = wait_for_child(&mut child, timeout, recorder.as_mut());
     if stopped.is_err() && child.kill().is_ok() {
         let _ = child.wait();
     }
     let stop = stopped?;
+    let recording = if matches!(stop, Stop::Exited(status) if status.success()) {
+        recorder
+            .map(|mut recorder| recorder.finish(&saved_profile_path))
+            .transpose()
+    } else {
+        Ok(None)
+    };
 
     let stage = last_stage(&mut stdout)?;
     let diagnostic = diagnostic_tail(&mut stderr)?;
@@ -136,12 +162,22 @@ pub(crate) fn run(
     };
     let title = if capture.saved {
         "Saved game profile"
+    } else if capture.live {
+        "Live saved game"
     } else {
         "Script boot trace"
     };
     writeln!(report, "# {title}\n\n{outcome}.")?;
     if capture.saved && !saved_profile_path.is_file() {
         writeln!(report, "\nNo completed 50-hour profiling window.")?;
+    }
+    match &recording {
+        Ok(Some(())) => writeln!(
+            report,
+            "\nTracy capture and exports verified (profile.tracy, cpu.csv, cpu-timeline.csv)."
+        )?,
+        Ok(None) => (),
+        Err(error) => writeln!(report, "\nTracy capture failed\n\n    {error:#}")?,
     }
     if let Some(seed) = seed {
         writeln!(report, "\nSimulatorRandomSeed: {seed}")?;
@@ -178,15 +214,17 @@ pub(crate) fn run(
         println!("Native trace: {}", trace_path.display());
     }
     summary?;
+    recording.with_context(|| format!("verify Tracy recording, see {}", report_path.display()))?;
+    if (capture.saved || capture.live) && !matches!(stop, Stop::Exited(status) if status.success())
+    {
+        let detail = diagnostic
+            .lines()
+            .find(|line| line.starts_with("Could not restore the selected save: "))
+            .or_else(|| diagnostic.lines().find(|line| line.starts_with("Error: ")))
+            .unwrap_or(&outcome);
+        anyhow::bail!("{detail}\nReport: {}", report_path.display());
+    }
     if capture.saved {
-        if !matches!(stop, Stop::Exited(status) if status.success()) {
-            let detail = diagnostic
-                .lines()
-                .find(|line| line.starts_with("Could not restore the selected save: "))
-                .or_else(|| diagnostic.lines().find(|line| line.starts_with("Error: ")))
-                .unwrap_or(&outcome);
-            anyhow::bail!("{detail}\nReport: {}", report_path.display());
-        }
         ensure!(
             saved_profile_path.is_file(),
             "50-hour saved profile was not written. See {}",
@@ -243,11 +281,18 @@ enum Stop {
     TimedOut,
 }
 
-fn wait_for_child(child: &mut Child, timeout: Duration) -> Result<Stop> {
+fn wait_for_child(
+    child: &mut Child,
+    timeout: Duration,
+    mut recorder: Option<&mut tracy::Recorder>,
+) -> Result<Stop> {
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait().context("poll script boot child")? {
             return Ok(Stop::Exited(status));
+        }
+        if let Some(recorder) = recorder.as_mut() {
+            recorder.start_if_ready()?;
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {

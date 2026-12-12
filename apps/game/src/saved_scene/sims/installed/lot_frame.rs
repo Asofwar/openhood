@@ -191,7 +191,7 @@ fn repeated_lot_frames() -> Result<()> {
         let mut frames = 0;
         loop {
             let validation = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
-            scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview)?;
+            scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview, None)?;
             let (status, _) = lot.draw(
                 gpu,
                 &render.preview,
@@ -239,7 +239,7 @@ fn repeated_lot_frames() -> Result<()> {
             std::fs::create_dir_all(&path)?;
             full.save(path.join(format!("{name}.png")))?;
         }
-        scene.prepare(None, id, &mut lot, gpu, &render.preview)?;
+        scene.prepare(None, id, &mut lot, gpu, &render.preview, None)?;
         let (hidden, _) = lot.draw(
             gpu,
             &render.preview,
@@ -250,7 +250,7 @@ fn repeated_lot_frames() -> Result<()> {
         )?;
         assert_eq!(hidden.actors_drawn, 0);
         let empty = read_rgb(gpu, &target)?;
-        scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview)?;
+        scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview, None)?;
         let (again, _) = lot.draw(
             gpu,
             &render.preview,
@@ -279,7 +279,7 @@ fn repeated_lot_frames() -> Result<()> {
         assert_eq!(frame.uploads, 2, "unchanged models must stay resident");
         frame.actors.clear();
     });
-    scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview)?;
+    scene.prepare(Some(visit), id, &mut lot, gpu, &render.preview, None)?;
     assert!(scene.actors.is_empty());
     assert!(lot.actor_mesh_mut(1).is_none() && lot.actor_mesh_mut(2).is_none());
     SNAPSHOT.set(None);

@@ -75,7 +75,25 @@ public static class SavedProfileClockTests
         ready = false;
         Rejects(() => observe.Invoke(window, null));
         VerifyWorkload(saved);
+        VerifySelection();
         return 0;
+    }
+
+    private static void VerifySelection()
+    {
+        var workload = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true);
+        var bind = workload.GetMethod("BindSelection", BindingFlags.Static | BindingFlags.NonPublic);
+        var read = (Func<long>)bind.Invoke(null, new object[] { typeof(SavedProfileClockTests).Assembly });
+        Require(read() == 0, "there is no default actor to focus");
+        const ulong first = 0xf000000000000021;
+        var selected = new Sims3.Gameplay.Actors.Sim(first);
+        Sims3.Gameplay.Core.PlumbBob.SelectedActor = selected;
+        Require(unchecked((ulong)read()) == first && ReferenceEquals(selected, Sims3.Gameplay.Core.PlumbBob.SelectedActor),
+            "read the full object ID without replacing the selection");
+        Sims3.Gameplay.Core.PlumbBob.SelectedActor = new Sims3.Gameplay.Actors.Sim(0x21);
+        Require(read() == 0x21, "follow a new selection even when low bits coincide");
+        Sims3.Gameplay.Core.PlumbBob.SelectedActor = null;
+        Require(read() == 0, "forget a vanished selection");
     }
 
     private static void VerifyWorkload(Household saved)
@@ -90,7 +108,10 @@ public static class SavedProfileClockTests
         var register = workloadType.GetMethod("Register", PrivateStatic);
         var prepare = workloadType.GetMethod("Prepare", PrivateStatic);
         var run = workloadType.GetMethod("Run", PrivateStatic);
+        var advance = workloadType.GetMethod("Advance", PrivateStatic);
+        var finish = workloadType.GetMethod("Finish", PrivateStatic);
         Rejects(() => prepare.Invoke(null, null));
+        Rejects(() => advance.Invoke(null, new object[] { -1 }));
 
         bool ready = false;
         int frames = 0;
@@ -124,9 +145,31 @@ public static class SavedProfileClockTests
             "do not start the workload when the original game rejects the speed request");
         Sims3.Gameplay.Gameflow.Locked = false;
         Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
+        Rejects(() => typeof(BootTrace).GetMethod("SelectedActorGuid").Invoke(null, null));
+        Rejects(() => advance.Invoke(null, new object[] { 1 }));
+        Require(frames == 0, "keyboard changes cannot alter a measured run");
+        Require(BootTrace.AdvanceSavedFrame(-1) == 28126 && frames == 1, "window advances one real frame");
         Require((long)run.Invoke(null, null) == 112504 && frames == 4,
             "finish only after completed frames reach the clock target");
         Rejects(() => run.Invoke(null, null));
+        var bindControls = adapter.GetMethod("BindSpeed", PrivateStatic);
+        var controls = (Action<int>)bindControls.Invoke(null, new object[] { fixture, fixture, "User" });
+        foreach (int level in new[] { 1, 0, 2, 3 })
+        {
+            controls(level);
+            Require((int)Sims3.Gameplay.Gameflow.CurrentGameSpeed == level, "use the requested game speed");
+        }
+        Require(Sims3.Gameplay.Gameflow.UserRequests == 4, "preserve the user speed context");
+
+        register.Invoke(null, new object[]
+        {
+            fixture, saved, new Func<bool>(() => ready), new Action(() => controls(1)),
+            new Action(() => { throw new InvalidOperationException("unsupported live operation"); })
+        });
+        prepare.Invoke(null, null);
+        Rejects(() => advance.Invoke(null, new object[] { -1 }));
+        finish.Invoke(null, null);
+        Rejects(() => advance.Invoke(null, new object[] { -1 }));
     }
 
     private static long Read(MethodInfo observe, object window)
@@ -158,14 +201,42 @@ public static class SavedProfileClockTests
 
 namespace Sims3.SimIFace
 {
+    public struct ObjectGuid
+    {
+        public ulong mValue;
+    }
+
     public class Gameflow
     {
         public enum GameSpeed
         {
+            Pause = 0,
             Normal = 1,
+            Double = 2,
             Triple = 3,
             Skip = 4
         }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public static class PlumbBob
+    {
+        public static Actors.Sim SelectedActor { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Actors
+{
+    public class ScriptObject
+    {
+        public SimIFace.ObjectGuid ObjectId { get; protected set; }
+    }
+
+    public sealed class Sim : ScriptObject
+    {
+        public Sim(ulong id) { ObjectId = new SimIFace.ObjectGuid { mValue = id }; }
     }
 }
 
@@ -181,10 +252,17 @@ namespace Sims3.Gameplay
 
         public static bool Locked { get; set; }
         public static int Requests { get; private set; }
+        public static int UserRequests { get; private set; }
         public static SimIFace.Gameflow.GameSpeed CurrentGameSpeed { get; private set; }
 
         public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, SetGameSpeedContext context)
         {
+            if (context == SetGameSpeedContext.User)
+            {
+                ++UserRequests;
+                CurrentGameSpeed = speed;
+                return;
+            }
             if (context != SetGameSpeedContext.Automation || speed != SimIFace.Gameflow.GameSpeed.Triple)
                 throw new InvalidOperationException("Expected a sustained profile speed in Automation context.");
             ++Requests;

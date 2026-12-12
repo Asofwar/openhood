@@ -10,7 +10,7 @@ use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
-use crate::saved_scene::SavedSceneBinding;
+use crate::saved_scene::{SavedSceneBinding, WindowDriver};
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
 
@@ -24,6 +24,8 @@ struct StartupMemory {
 struct SavedProfileWindow {
     target_ticks: i64,
     elapsed_ticks: i64,
+    frames: i64,
+    task_dispatches: i64,
     elapsed_wall_ns: u128,
     before_workload: Option<ProcessMemory>,
     after_workload: Option<ProcessMemory>,
@@ -72,20 +74,34 @@ pub(crate) fn run() -> Result<()> {
     let save = std::env::var_os("OPENHOOD_BOOT_SAVE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let _saved_scene = save
+    let saved_scene = save
         .as_deref()
         .map(|save| SavedSceneBinding::attach(&library, &root, save))
         .transpose()
-        .context("attach the offscreen saved-lot frame producer")?;
+        .context("attach the saved-lot frame producer")?;
 
     stage("enter managed boot")?;
-    if let Some(path) =
-        std::env::var_os("OPENHOOD_BOOT_SAVED_PROFILE").filter(|value| !value.is_empty())
-    {
-        let mono_path =
-            profile_path.context("saved profiling requires a Mono profile destination")?;
-        let _save = configured_path("OPENHOOD_BOOT_SAVE")?;
-        return run_saved_profile(&mut host, &library, &PathBuf::from(path), &mono_path);
+    let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");
+    let saved_profile = std::env::var_os("OPENHOOD_BOOT_SAVED_PROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if live || saved_profile.is_some() {
+        ensure!(
+            saved_profile.is_none() || profile_path.is_some(),
+            "saved profiling requires a Mono profile destination"
+        );
+        let scene = saved_scene
+            .as_ref()
+            .context("live simulation requires OPENHOOD_BOOT_SAVE")?;
+        boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
+        return run_saved_session(
+            &mut host,
+            &library,
+            scene,
+            live,
+            saved_profile.as_deref(),
+            profile_path.as_deref(),
+        );
     }
     if profile_path.is_some() {
         if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
@@ -124,13 +140,14 @@ pub(crate) fn run() -> Result<()> {
     boot_result(result?)
 }
 
-fn run_saved_profile(
+fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
-    output: &Path,
-    mono: &Path,
+    scene: &SavedSceneBinding,
+    live: bool,
+    output: Option<&Path>,
+    mono: Option<&Path>,
 ) -> Result<()> {
-    boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
     stage("verify the selected save is active and ready for live simulation")?;
     let ManagedValue::I64(target_ticks) = host
         .invoke_static(BOOT_TRACE, "PrepareSavedProfile", &[])
@@ -142,36 +159,93 @@ fn run_saved_profile(
         target_ticks > 0,
         "saved world returned an invalid profiling target"
     );
-    if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
+    let window = live.then(|| scene.live_window()).transpose()?;
+    if mono.is_some() && std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1")
+    {
         host.attach_managed_profile_bridge(library)?;
     }
     let before_workload = cfg!(windows).then(ProcessMemory::sample).transpose()?;
-    stage("measure 50 game hours after save activation")?;
-    host.start_profile()?;
+    if output.is_some() {
+        stage("measure 50 game hours after save activation")?;
+    } else {
+        stage("open the live window for the restored household")?;
+    }
+    if mono.is_some() {
+        host.start_profile()?;
+    }
+    host.invoke_static(BOOT_TRACE, "BeginSavedFrames", &[])?;
     let started = Instant::now();
-    let workload = host.invoke_static(BOOT_TRACE, "RunSavedProfile", &[]);
+    let workload = if let Some(window) = window {
+        window.run(output.map(|_| target_ticks), host)
+    } else {
+        driver_count(host, "RunSavedProfile", &[])
+    };
     let elapsed_wall_ns = started.elapsed().as_nanos();
     let after_workload = cfg!(windows).then(ProcessMemory::sample).transpose();
-    let profile = host.finish_profile();
-    let finish = host.invoke_static(BOOT_TRACE, "FinishSavedProfile", &[]);
-    let ManagedValue::I64(elapsed_ticks) = workload? else {
-        anyhow::bail!("expected elapsed simulation ticks from the active save");
-    };
-    finish?;
-    ensure!(
-        elapsed_ticks >= target_ticks,
-        "saved simulation ended before 50 game hours"
-    );
+    let frames = driver_count(host, "SavedFrameCount", &[]);
+    let finish = driver_count(host, "FinishSavedProfile", &[]);
+    let profile = mono.map(|_| host.finish_profile()).transpose();
+    let elapsed_ticks = workload?;
     let window = SavedProfileWindow {
         target_ticks,
         elapsed_ticks,
+        frames: frames?,
+        task_dispatches: finish?,
         elapsed_wall_ns,
         before_workload,
         after_workload: after_workload?,
     };
-    write_profile(mono, &profile?)?;
-    write_profile(output, &window)?;
+    stage(&format!(
+        "completed {} live frames, {} task dispatches, {} elapsed game ticks",
+        window.frames, window.task_dispatches, elapsed_ticks
+    ))?;
+    window.validate(output.is_some())?;
+    if let (Some(path), Some(profile)) = (mono, profile?) {
+        write_profile(path, &profile)?;
+    }
+    if let Some(path) = output {
+        write_profile(path, &window)?;
+    }
     Ok(())
+}
+
+impl WindowDriver for ScriptHost {
+    fn advance(&mut self, speed: i32) -> Result<i64> {
+        driver_count(self, "AdvanceSavedFrame", &[ManagedValue::I32(speed)])
+    }
+
+    fn selected_actor(&mut self) -> Result<Option<u64>> {
+        let ManagedValue::I64(bits) = self.invoke_static(BOOT_TRACE, "SelectedActorGuid", &[])?
+        else {
+            anyhow::bail!("expected a 64-bit object GUID for the selected Sim");
+        };
+        Ok((bits != 0).then_some(u64::from_ne_bytes(bits.to_ne_bytes())))
+    }
+}
+
+fn driver_count(host: &mut ScriptHost, method: &str, args: &[ManagedValue]) -> Result<i64> {
+    let ManagedValue::I64(count) = host.invoke_static(BOOT_TRACE, method, args)? else {
+        anyhow::bail!("expected a 64-bit count from {method}");
+    };
+    ensure!(count >= 0, "{method} returned a negative count");
+    Ok(count)
+}
+
+impl SavedProfileWindow {
+    fn validate(&self, profile: bool) -> Result<()> {
+        ensure!(self.frames > 0, "no completed live frames");
+        if profile {
+            ensure!(
+                self.elapsed_ticks >= self.target_ticks,
+                "saved simulation ended before 50 game hours"
+            );
+            ensure!(
+                self.task_dispatches > 0,
+                "no managed tasks ran during the saved profile"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn boot_result(result: ManagedValue) -> Result<()> {
@@ -205,4 +279,30 @@ fn configured_path(name: &str) -> Result<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .with_context(|| format!("set {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_needs_the_complete_interval_and_live_work() {
+        let mut run = SavedProfileWindow {
+            target_ticks: 112_500,
+            elapsed_ticks: 112_499,
+            frames: 1,
+            task_dispatches: 1,
+            elapsed_wall_ns: 45_000_000,
+            before_workload: None,
+            after_workload: None,
+        };
+        assert!(run.validate(false).is_ok());
+        assert!(run.validate(true).is_err());
+        run.elapsed_ticks += 1;
+        assert!(run.validate(true).is_ok());
+        run.task_dispatches = 0;
+        assert!(run.validate(true).is_err());
+        run.frames = 0;
+        assert!(run.validate(false).is_err());
+    }
 }

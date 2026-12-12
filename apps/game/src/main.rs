@@ -1,4 +1,4 @@
-//! Native game executable for the authored Courtyard household.
+//! Native game executable and isolated host for installed game assemblies.
 
 mod app;
 mod city;
@@ -20,7 +20,7 @@ use oh_vfs::{GameInstall, Vfs};
 const MORNING_MINUTE: u64 = 7 * 60 + 30;
 
 #[derive(Parser)]
-#[command(about = "Play the Courtyard Studio household")]
+#[command(about = "Run OpenHood or inspect a managed game session")]
 struct Args {
     /// Resume a saved household instead of starting a new game.
     #[arg(long, value_name = "FILE", conflicts_with = "tuning_install")]
@@ -37,13 +37,13 @@ struct Args {
     /// Enable local Tracy capture of CPU scene submission.
     #[arg(long, conflicts_with_all = ["script_boot_trace", "script_boot_child"])]
     render_profile: bool,
-    /// Run the local managed boot trace without opening a game window.
+    /// Start the isolated managed host and record its boot report.
     #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
     script_boot_trace: bool,
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
-    /// Maximum run time in seconds (default: 30 for startup, 3600 for a saved profile).
+    /// Maximum run time in seconds (default: 30 for startup, 3600 for live or saved profiles).
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
@@ -69,13 +69,19 @@ struct Args {
     /// Profile 50 game hours after the selected save reaches live simulation.
     #[arg(long, requires = "script_boot_save")]
     script_boot_saved_profile: bool,
+    /// Show the active household lot after the selected save reaches live simulation.
+    #[arg(long, requires = "script_boot_save")]
+    script_boot_live: bool,
+    /// Run local tracy-capture and tracy-csvexport for the entire saved profile.
+    #[arg(long, requires = "script_boot_saved_profile", value_name = "DIRECTORY")]
+    script_boot_tracy_tools: Option<PathBuf>,
     #[arg(long, hide = true)]
     script_boot_child: bool,
 }
 
 impl Args {
     fn boot_timeout(&self) -> Duration {
-        let default = if self.script_boot_saved_profile {
+        let default = if self.script_boot_saved_profile || self.script_boot_live {
             3600
         } else {
             30
@@ -100,9 +106,11 @@ fn main() -> Result<()> {
             args.script_boot_world.as_deref(),
             args.script_boot_save.as_deref(),
             script_boot_report::Capture {
-                tracy: args.script_boot_profile,
+                tracy: args.script_boot_profile || args.script_boot_tracy_tools.is_some(),
+                tracy_tools: args.script_boot_tracy_tools,
                 mono: args.script_boot_mono_profile,
                 saved: args.script_boot_saved_profile,
+                live: args.script_boot_live,
                 seed: args.script_boot_seed,
             },
         );
@@ -180,5 +188,23 @@ mod tests {
         assert_eq!(parse(&args), 3600);
         args.extend(["--script-boot-seconds", "7200"]);
         assert_eq!(parse(&args), 7200);
+    }
+
+    #[test]
+    fn live_window_requires_a_saved_session_and_can_present_the_profile() {
+        let mut args = vec!["openhood", "--script-boot-trace", "--script-boot-live"];
+        assert!(Args::try_parse_from(&args).is_err());
+        args.extend(["--script-boot-save", "Aurora.sims3"]);
+        let live = Args::try_parse_from(&args).unwrap();
+        assert!(live.script_boot_live && !live.script_boot_saved_profile);
+        assert_eq!(live.boot_timeout().as_secs(), 3600);
+        args.extend([
+            "--script-boot-saved-profile",
+            "--script-boot-seconds",
+            "7200",
+        ]);
+        let profile = Args::try_parse_from(&args).unwrap();
+        assert!(profile.script_boot_live && profile.script_boot_saved_profile);
+        assert_eq!(profile.boot_timeout().as_secs(), 7200);
     }
 }
