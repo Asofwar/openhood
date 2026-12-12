@@ -1284,6 +1284,239 @@ impl CatalogWall {
     }
 }
 
+/// Layer flag bits of a catalog wall; a wall with none of them leaves the
+/// cells it borders untouched.
+pub const WALL_LAYER_FLAGS: u32 = 0x400 | 0x2000 | 0x4000 | 0x8000;
+/// Catalog wall flag that puts a wall graph edge in the lighting queue.
+pub const WALL_LIGHTING_QUEUE: u32 = 0x800;
+
+impl CatalogWall {
+    /// The edge enters the lighting wall queue.
+    pub fn queued(self) -> bool {
+        self.flags & WALL_LIGHTING_QUEUE != 0
+    }
+
+    /// Writing the wall changes cell masks at all: with no layer flag set
+    /// the cells keep whatever earlier walls wrote.
+    pub fn writes_cells(self) -> bool {
+        self.flags & WALL_LAYER_FLAGS != 0
+    }
+}
+
+/// A wall graph edge that reached the lighting queue, with the catalog
+/// wall its key resolved to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LitWallEdge {
+    /// Lot corners `(x, z)` of the first and second vertex.
+    pub ends: [[i32; 2]; 2],
+    /// Levels of the first and second vertex; the first picks the solver.
+    pub levels: [i32; 2],
+    /// Catalog wall fields.
+    pub wall: CatalogWall,
+}
+
+/// Writes one queued edge into the cells of its level (`cells[x + z·w]`,
+/// `size = [w, d]`): both cell sides get the wall's layers, replacing
+/// whatever an earlier edge wrote there. Sides off the grid are dropped.
+/// Returns whether the wall wrote anything (it does not when it has no
+/// layer flag).
+pub fn write_wall_edge(
+    cells: &mut [Option<LightingCell>],
+    size: [u32; 2],
+    edge: &LitWallEdge,
+    outside: bool,
+) -> bool {
+    if !edge.wall.writes_cells() {
+        return false;
+    }
+    let layers = edge.wall.layers(outside);
+    let [a, b] = edge.ends;
+    for side in wall_sides(a, b, edge.levels[0] as i8) {
+        // Negative coordinates wrap to large values and fail the bound.
+        let [x, z] = side.cell.map(|c| i32::from(c) as u32);
+        if x >= size[0] || z >= size[1] {
+            continue;
+        }
+        let index = z as usize * size[0] as usize + x as usize;
+        if let Some(Some(cell)) = cells.get_mut(index) {
+            cell.set_wall(wall_kind(side.side), layers);
+        }
+    }
+    true
+}
+
+/// A roof as the `Attic` wall check reads it: its two corner points, the
+/// level of the first, and its roof style type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightingRoof {
+    /// Roof style type; `u32::MAX` when the style could not be read.
+    pub kind: u32,
+    /// First corner `(x, z)`.
+    pub start: [f32; 2],
+    /// Second corner `(x, z)`.
+    pub end: [f32; 2],
+    /// Level of the first corner.
+    pub level: i32,
+}
+
+/// Whether a roof type has a diagonal outline; `None` for types that have
+/// no outline class (14, 15) or are unknown.
+pub fn roof_is_diagonal(kind: u32) -> Option<bool> {
+    match kind {
+        0..=7 | 17..=21 => Some(false),
+        8..=13 | 16 | 22..=25 => Some(true),
+        _ => None,
+    }
+}
+
+impl LightingRoof {
+    fn bounds(&self) -> ([f32; 2], [f32; 2]) {
+        let [ax, az] = self.start;
+        let [bx, bz] = self.end;
+        ([ax.min(bx), az.min(bz)], [ax.max(bx), az.max(bz)])
+    }
+
+    /// The ridge runs along `x`: the roof is longer in `x` than in `z`.
+    /// `None` when both spans agree within a millimetre: the game then
+    /// reads a lot setting that is not known yet.
+    pub fn ridge_along_x(&self) -> Option<bool> {
+        let dx = (self.end[0] - self.start[0]).abs();
+        let dz = (self.end[1] - self.start[1]).abs();
+        if (dx - dz).abs() < 0.001 {
+            None
+        } else {
+            Some(dx > dz)
+        }
+    }
+
+    /// The second corner is not before the first in `x`.
+    pub fn runs_up_x(&self) -> bool {
+        self.end[0] - self.start[0] >= 0.0
+    }
+
+    /// The second corner is not before the first in `z`.
+    pub fn runs_up_z(&self) -> bool {
+        self.end[1] - self.start[1] >= 0.0
+    }
+
+    /// Bounding test of the rectangular roof types 0–5 and 17–20; `None`
+    /// for the types whose outline test is not known (circles, the
+    /// octagon, diagonal outlines and 14, 15).
+    ///
+    /// The game also bounds the half-cell offsets from the minimum corner
+    /// by a roof grid size; for any grid covering the roof that bound is
+    /// implied by the box, so it is not checked separately.
+    pub fn coarse(&self, point: [f32; 2]) -> Option<bool> {
+        if !matches!(self.kind, 0..=5 | 17..=20) {
+            return None;
+        }
+        let (min, max) = self.bounds();
+        Some((min[0]..=max[0]).contains(&point[0]) && (min[1]..=max[1]).contains(&point[1]))
+    }
+
+    /// Exact test of a wall end against a roof edge, with exact float
+    /// comparison. `None` where the roof type or its ridge direction is
+    /// not known.
+    pub fn exact(&self, point: [f32; 2]) -> Option<bool> {
+        if !self.coarse(point)? {
+            return Some(false);
+        }
+        let (min, max) = self.bounds();
+        let [x, z] = point;
+        let z_edge = |up: bool| if up { z == max[1] } else { z == min[1] };
+        let gabled = matches!(self.kind, 3 | 20);
+        if !matches!(self.kind, 1 | 2 | 3 | 18 | 19 | 20) {
+            return Some(false);
+        }
+        if self.ridge_along_x()? {
+            if x == min[0] || x == max[0] {
+                return Some(true);
+            }
+            Some(gabled && z_edge(self.runs_up_z()))
+        } else {
+            if z == min[1] || z == max[1].floor() {
+                return Some(true);
+            }
+            if !gabled {
+                return Some(false);
+            }
+            Some(if self.runs_up_x() {
+                x == max[0]
+            } else {
+                x == min[0]
+            })
+        }
+    }
+}
+
+/// Whether a wall end at `point` on `level` lies on a roof of that level.
+/// `None` when no supported roof of the level covers it but a roof whose
+/// tests are not known could.
+pub fn roof_covers(roofs: &[LightingRoof], point: [f32; 2], level: i32) -> Option<bool> {
+    if level < 0 {
+        return Some(false);
+    }
+    let mut unknown = false;
+    for roof in roofs.iter().filter(|roof| roof.level == level) {
+        match roof.exact(point) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// The `outside` input of an `Attic` wall's layers: the first end is not
+/// covered, or it is and the second is not.
+pub fn attic_outside(roofs: &[LightingRoof], edge: &LitWallEdge) -> Option<bool> {
+    let point = |i: usize| edge.ends[i].map(|c| c as f32);
+    if !roof_covers(roofs, point(0), edge.levels[0])? {
+        return Some(true);
+    }
+    Some(!roof_covers(roofs, point(1), edge.levels[1])?)
+}
+
+/// Orders the corners of a diagonal roof along its main axis (`z` when it
+/// spans further in `z`, else `x`): the corner with the smaller main
+/// coordinate comes first; on a tie the second corner does.
+pub fn roof_order(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    let axis = usize::from((a[1] - b[1]).abs() > (a[0] - b[0]).abs());
+    if b[axis] > a[axis] {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// One of the four diagonal edge lines of a diagonal roof between ordered
+/// corners `p` and `q`, tested against `point` with exact float equality.
+/// Lines 0 and 3 rise with `x` (`z = c + x`), lines 1 and 2 fall
+/// (`z = c − x`); lines 1 and 2 pass through `q` and `p`, lines 0 and 3
+/// through one of them depending on whether the roof is steeper in `z`.
+pub fn roof_diagonal(p: [f32; 2], q: [f32; 2], point: [f32; 2], line: u8) -> bool {
+    let floor = |v: f32| v.floor() as i64;
+    let [px, pz, qx, qz] = [floor(p[0]), floor(p[1]), floor(q[0]), floor(q[1])];
+    let steep = (qx - px).abs() < (qz - pz).abs();
+    let (c, rising) = match line {
+        0 => (if steep { qz - qx } else { pz - px }, true),
+        3 => (if steep { pz - px } else { qz - qx }, true),
+        1 => (qz + qx, false),
+        2 => (pz + px, false),
+        _ => return false,
+    };
+    let c = c as f32;
+    if rising {
+        point[1] == c + point[0]
+    } else {
+        point[1] == c - point[0]
+    }
+}
+
 /// `0xADB2E0`: triangle rooms of a cell from its four room-grid labels,
 /// sign-extended as `0x6A86F0` receives them.
 pub fn cell_rooms(labels: [u16; 4]) -> [u32; 4] {
@@ -3527,5 +3760,190 @@ mod tests {
         cell.set_wall(5, [false, false, true, false, false, false, false]);
         assert_eq!(cell.masks[0], 0);
         assert_eq!(cell.masks[2], 1 << 5);
+    }
+
+    fn grid(size: [u32; 2]) -> Vec<Option<LightingCell>> {
+        let cell = LightingCell {
+            rooms: [0; 4],
+            masks: [0; 7],
+            height: 0.0,
+        };
+        vec![Some(cell); (size[0] * size[1]) as usize]
+    }
+
+    const NORMAL: CatalogWall = CatalogWall {
+        kind: 1,
+        flags: 0x1_FFDF,
+        shape: 1,
+        platform: false,
+        pool_or_fountain: false,
+    };
+
+    #[test]
+    fn walls_without_layer_flags_leave_cells_alone() {
+        let mut cells = grid([4, 4]);
+        let edge = LitWallEdge {
+            ends: [[1, 1], [2, 1]],
+            levels: [0, 0],
+            wall: NORMAL,
+        };
+        assert!(write_wall_edge(&mut cells, [4, 4], &edge, false));
+        let before = cells.clone();
+        assert_ne!(before[5].unwrap().masks[0], 0);
+        let bare = LitWallEdge {
+            wall: CatalogWall {
+                flags: 0x800 | 0x10,
+                ..NORMAL
+            },
+            ..edge
+        };
+        assert!(bare.wall.queued() && !bare.wall.writes_cells());
+        assert!(!write_wall_edge(&mut cells, [4, 4], &bare, false));
+        assert_eq!(cells, before);
+    }
+
+    #[test]
+    fn a_later_platform_edge_wins_the_shared_side() {
+        let size = [4, 4];
+        let mut cells = grid(size);
+        let main = LitWallEdge {
+            ends: [[1, 1], [2, 1]],
+            levels: [0, 0],
+            wall: NORMAL,
+        };
+        let platform = LitWallEdge {
+            ends: [[2, 1], [1, 1]],
+            wall: CatalogWall {
+                kind: 9,
+                flags: 0xE849,
+                shape: 6,
+                platform: true,
+                pool_or_fountain: false,
+            },
+            ..main
+        };
+        for edge in [main, platform] {
+            write_wall_edge(&mut cells, size, &edge, false);
+        }
+        // Cell (1, 1) holds the wall on its kind 0 side, cell (1, 0) on kind 1.
+        let bit = |index: usize, kind: u32| {
+            cells[index]
+                .unwrap()
+                .masks
+                .map(|mask| mask & (1 << kind) != 0)
+        };
+        let expected = [false, true, true, true, false, false, false];
+        assert_eq!(bit(5, 0), expected);
+        assert_eq!(bit(1, 1), expected);
+        // The other order keeps the main wall's layers.
+        let mut cells = grid(size);
+        for edge in [platform, main] {
+            write_wall_edge(&mut cells, size, &edge, false);
+        }
+        assert_eq!(cells[5].unwrap().masks[0] & 1, 1);
+        // Sides off the grid are dropped, negatives included.
+        let mut cells = grid(size);
+        let edge = LitWallEdge {
+            ends: [[0, 0], [0, 1]],
+            ..main
+        };
+        write_wall_edge(&mut cells, size, &edge, false);
+        assert_eq!(cells[0].unwrap().masks[0], 1 << 3);
+    }
+
+    fn roof(kind: u32, start: [f32; 2], end: [f32; 2]) -> LightingRoof {
+        LightingRoof {
+            kind,
+            start,
+            end,
+            level: 1,
+        }
+    }
+
+    #[test]
+    fn rectangular_roofs_cover_wall_ends_on_their_edges() {
+        // Ridge along x: both short ends count.
+        let long = roof(1, [2.0, 3.0], [8.0, 6.0]);
+        assert_eq!(long.ridge_along_x(), Some(true));
+        assert_eq!(long.exact([2.0, 4.0]), Some(true));
+        assert_eq!(long.exact([8.0, 5.0]), Some(true));
+        assert_eq!(long.exact([4.0, 3.0]), Some(false));
+        assert_eq!(long.exact([9.0, 4.0]), Some(false));
+        // Gabled types also take the far `z` edge in the run direction.
+        let gable = LightingRoof { kind: 3, ..long };
+        assert_eq!(gable.exact([4.0, 6.0]), Some(true));
+        assert_eq!(gable.exact([4.0, 3.0]), Some(false));
+        let back = roof(3, [8.0, 6.0], [2.0, 3.0]);
+        assert_eq!(back.exact([4.0, 3.0]), Some(true));
+        // Ridge along z: the near `z` edge and the floored far one.
+        let deep = roof(2, [2.0, 3.0], [4.0, 7.5]);
+        assert_eq!(deep.ridge_along_x(), Some(false));
+        assert_eq!(deep.exact([3.0, 3.0]), Some(true));
+        assert_eq!(deep.exact([3.0, 7.0]), Some(true));
+        assert_eq!(deep.exact([2.0, 5.0]), Some(false));
+        // The floored edge lies outside the box when it rounds below it.
+        let sliver = roof(2, [2.0, 7.25], [3.0, 9.5]);
+        assert_eq!(sliver.exact([2.0, 9.0]), Some(true));
+        let deep_gable = LightingRoof { kind: 20, ..deep };
+        assert_eq!(deep_gable.exact([4.0, 5.0]), Some(true));
+        assert_eq!(deep_gable.exact([2.0, 5.0]), Some(false));
+        // Flat-ish types never match exactly; square roofs and unproven
+        // outlines stay unknown.
+        assert_eq!(
+            roof(0, [0.0, 0.0], [4.0, 2.0]).exact([0.0, 1.0]),
+            Some(false)
+        );
+        assert_eq!(roof(1, [0.0, 0.0], [4.0, 4.0]).exact([0.0, 1.0]), None);
+        assert_eq!(
+            roof(1, [0.0, 0.0], [4.0, 4.0]).exact([5.0, 1.0]),
+            Some(false)
+        );
+        assert_eq!(roof(6, [0.0, 0.0], [4.0, 2.0]).exact([0.0, 1.0]), None);
+        assert_eq!(roof(10, [0.0, 0.0], [4.0, 2.0]).exact([0.0, 1.0]), None);
+    }
+
+    #[test]
+    fn attic_walls_are_outside_unless_both_ends_are_covered() {
+        let roofs = [roof(1, [2.0, 3.0], [8.0, 6.0])];
+        let edge = |a: [i32; 2], b: [i32; 2], level: i32| LitWallEdge {
+            ends: [a, b],
+            levels: [level; 2],
+            wall: NORMAL,
+        };
+        assert_eq!(attic_outside(&roofs, &edge([2, 3], [2, 6], 1)), Some(false));
+        assert_eq!(attic_outside(&roofs, &edge([2, 3], [5, 3], 1)), Some(true));
+        assert_eq!(attic_outside(&roofs, &edge([5, 3], [2, 3], 1)), Some(true));
+        assert_eq!(attic_outside(&roofs, &edge([2, 3], [2, 6], 2)), Some(true));
+        assert_eq!(roof_covers(&roofs, [2.0, 3.0], -1), Some(false));
+        // A covering supported roof decides even next to an unknown one.
+        let mixed = [roofs[0], roof(6, [0.0, 0.0], [9.0, 9.0])];
+        assert_eq!(roof_covers(&mixed, [2.0, 4.0], 1), Some(true));
+        assert_eq!(roof_covers(&mixed, [4.0, 4.0], 1), None);
+    }
+
+    #[test]
+    fn diagonal_roof_helpers() {
+        assert_eq!(roof_is_diagonal(3), Some(false));
+        assert_eq!(roof_is_diagonal(12), Some(true));
+        assert_eq!(roof_is_diagonal(14), None);
+        // Main axis x: smaller x first; main axis z: smaller z first.
+        assert_eq!(roof_order([5.0, 1.0], [1.0, 2.0]), ([1.0, 2.0], [5.0, 1.0]));
+        assert_eq!(roof_order([1.0, 1.0], [2.0, 6.0]), ([1.0, 1.0], [2.0, 6.0]));
+        // A tie puts the second corner first.
+        assert_eq!(roof_order([3.0, 3.0], [3.0, 3.0]), ([3.0, 3.0], [3.0, 3.0]));
+        assert_eq!(roof_order([4.0, 0.0], [0.0, 4.0]), ([0.0, 4.0], [4.0, 0.0]));
+        // Shallow roof from (0, 2) to (6, 4): rising lines through p and q.
+        let (p, q) = ([0.0, 2.0], [6.0, 4.0]);
+        assert!(roof_diagonal(p, q, [1.0, 3.0], 0));
+        assert!(!roof_diagonal(p, q, [1.0, 3.0], 3));
+        assert!(roof_diagonal(p, q, [5.0, 3.0], 3));
+        // Falling lines: 1 through q, 2 through p.
+        assert!(roof_diagonal(p, q, [7.0, 3.0], 1));
+        assert!(roof_diagonal(p, q, [1.0, 1.0], 2));
+        assert!(!roof_diagonal(p, q, [1.0, 1.0], 4));
+        // Steep roof swaps the rising lines; corners are floored.
+        let (p, q) = ([0.5, 0.0], [2.0, 6.0]);
+        assert!(roof_diagonal(p, q, [0.0, 4.0], 0));
+        assert!(roof_diagonal(p, q, [1.0, 1.0], 3));
     }
 }

@@ -129,6 +129,22 @@ impl RoofResources {
         (issues, details)
     }
 
+    /// The roofs as the `Attic` wall lighting check reads them: corners,
+    /// the level of the first corner and the roof style type (`u32::MAX`
+    /// when the style cannot be read, which the check treats as unknown).
+    pub(crate) fn lighting_roofs(&self, vfs: &Vfs) -> Vec<oh_world::lot_lighting::LightingRoof> {
+        self.roof
+            .pieces
+            .iter()
+            .map(|piece| oh_world::lot_lighting::LightingRoof {
+                kind: self.style(vfs, piece).map_or(u32::MAX, |style| style.kind),
+                start: piece.start,
+                end: piece.end,
+                level: piece.floors[0],
+            })
+            .collect()
+    }
+
     fn is_saved_world(&self) -> bool {
         self.world
             .extension()
