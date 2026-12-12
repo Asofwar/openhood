@@ -29,6 +29,43 @@ pub struct Billboard {
 
 /// Reads the XYZ minimum and maximum of the selected SPT2 TREE chunk.
 pub fn bounds(spt2: &[u8], key: Tgi) -> Result<[[f32; 3]; 2], Error> {
+    let (mut reader, _) = tree(spt2, key)?;
+    read_bounds(&mut reader)
+}
+
+/// Dimensions used to insert a group of plants into the spatial index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Collision {
+    /// Half of the vertical extent, before per-instance scaling.
+    pub half_height: f32,
+    /// Horizontal extent of the physical shape, independent of the foliage.
+    pub radius: f32,
+    /// Shape selector, widened from a byte in the older version.
+    pub kind: u32,
+}
+
+/// Reads the shape parameters that follow the bounds in an SPT2 TREE chunk.
+pub fn collision(spt2: &[u8], key: Tgi) -> Result<Collision, Error> {
+    let (mut reader, version) = tree(spt2, key)?;
+    let [min, max] = read_bounds(&mut reader)?;
+    reader.skip(3 * 4)?;
+    let radius = f32::from_bits(reader.word()?);
+    if !radius.is_finite() || radius < 0. {
+        return Err(Error::Invalid("SPT2 TREE radius"));
+    }
+    let kind = if version == 0x0201 {
+        u32::from(reader.array::<1>()?[0])
+    } else {
+        reader.word()?
+    };
+    Ok(Collision {
+        half_height: (max[1] - min[1]) * 0.5,
+        radius,
+        kind,
+    })
+}
+
+fn tree(spt2: &[u8], key: Tgi) -> Result<(Reader<'_>, u32), Error> {
     let graph = rcol::parse(spt2)?;
     let chunk = graph
         .chunks
@@ -40,6 +77,10 @@ pub fn bounds(spt2: &[u8], key: Tgi) -> Result<[[f32; 3]; 2], Error> {
     if !matches!(version, 0x0201 | 0x0202) {
         return Err(Error::Invalid("SPT2 TREE version"));
     }
+    Ok((reader, version))
+}
+
+fn read_bounds(reader: &mut Reader<'_>) -> Result<[[f32; 3]; 2], Error> {
     let mut bounds = [[0.; 3]; 2];
     for coordinate in bounds.iter_mut().flatten() {
         *coordinate = f32::from_bits(reader.word()?);
@@ -290,6 +331,48 @@ mod tests {
         assert!(bounds(&rcol, key).is_err());
     }
 
+    fn tree_sample(version: u32, kind: u32, radius: f32) -> (Vec<u8>, Tgi) {
+        let key = Tgi {
+            type_id: types::SPT2,
+            group: 7,
+            instance: 42,
+        };
+        let size = if version == 0x0201 { 49 } else { 52 };
+        let mut bytes = Vec::new();
+        for word in [3u32, 1, 0, 0, 1, 42, 0, key.type_id, key.group, 44, size] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(b"TREE");
+        bytes.extend(version.to_le_bytes());
+        for value in [-2.0f32, -0.5, -4., 2., 3.5, 4., 8., 3., 1., radius] {
+            bytes.extend(value.to_le_bytes());
+        }
+        if version == 0x0201 {
+            bytes.push(kind as u8);
+        } else {
+            bytes.extend(kind.to_le_bytes());
+        }
+        (bytes, key)
+    }
+
+    #[test]
+    fn reads_the_collision_dimensions_of_both_tree_versions() {
+        for version in [0x0201, 0x0202] {
+            let (bytes, key) = tree_sample(version, 2, 0.25);
+            let shape = collision(&bytes, key).unwrap();
+            assert_eq!((shape.half_height, shape.radius, shape.kind), (2., 0.25, 2));
+            for end in 0..bytes.len() {
+                assert!(collision(&bytes[..end], key).is_err());
+            }
+            for radius in [f32::NAN, f32::INFINITY, -0.1] {
+                let (bytes, key) = tree_sample(version, 1, radius);
+                assert!(collision(&bytes, key).is_err());
+            }
+        }
+        let (bytes, key) = tree_sample(0x0202, 0x103, 0.75);
+        assert_eq!(collision(&bytes, key).unwrap().kind, 0x103);
+    }
+
     proptest! {
         #[test]
         fn handles_untrusted_inputs(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
@@ -298,7 +381,9 @@ mod tests {
             spt.extend(ATLAS_SECTION);
             spt.extend(&bytes);
             let _ = billboard(&spt, 0);
-            let _ = bounds(&bytes, Tgi { type_id: types::SPT2, group: 0, instance: 0 });
+            let key = Tgi { type_id: types::SPT2, group: 0, instance: 0 };
+            let _ = bounds(&bytes, key);
+            let _ = collision(&bytes, key);
         }
     }
 }

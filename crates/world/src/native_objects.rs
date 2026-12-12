@@ -12,6 +12,8 @@ use oh_dbpf::Tgi;
 pub mod appearance;
 pub mod attachment;
 pub mod effect;
+mod rigid;
+pub use rigid::{rotate_vector, slot_rotation};
 pub mod vehicle;
 
 /// The failure result of a native object lookup.
@@ -349,6 +351,12 @@ impl NativeWorldPose {
 
 type Affine = [[f32; 4]; 3];
 
+#[derive(Clone, Copy)]
+struct SavedPose {
+    matrix: Affine,
+    transform: NativeTransform,
+}
+
 struct DynamicObject {
     entity: Entity,
     pose: Option<NativeWorldPose>,
@@ -360,7 +368,7 @@ pub struct NativeObjects {
     by_guid: HashMap<u64, u32>,
     first_handle: u32,
     by_handle: Vec<Entity>,
-    world_poses: Vec<Option<NativeWorldPose>>,
+    world_poses: Vec<Option<SavedPose>>,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
@@ -1069,12 +1077,19 @@ impl NativeObjects {
         Some(true)
     }
 
+    /// Rigid transform at insertion, before converting to an affine basis.
+    /// Available on saved placements with a fully resolved static slot chain.
+    pub fn saved_world_transform(&self, guid: u64) -> Option<NativeTransform> {
+        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
+        self.world_poses.get(index)?.map(|pose| pose.transform)
+    }
+
     /// Returns the resolved original world pose, if the placement chain is supported.
     pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
         let handle = self.handle_for_guid(guid)?;
         let index = (handle - self.first_handle) as usize;
         match self.world_poses.get(index) {
-            Some(pose) => *pose,
+            Some(pose) => pose.map(|p| NativeWorldPose::from_affine(p.matrix)),
             None => {
                 let object = self.dynamic.get(&handle)?;
                 if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
@@ -1136,7 +1151,7 @@ fn resolve_world_poses(
     first: u32,
     parent_order: Vec<u64>,
     slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
-) -> Vec<Option<NativeWorldPose>> {
+) -> Vec<Option<SavedPose>> {
     let mut by_slot = HashMap::new();
     for (key, matrix) in slots {
         by_slot
@@ -1146,32 +1161,38 @@ fn resolve_world_poses(
     }
 
     let index_for = |guid: u64| (by_guid[&guid] - first) as usize;
-    let mut matrices = vec![None; entities.len()];
+    let mut poses: Vec<Option<SavedPose>> = vec![None; entities.len()];
     for guid in parent_order {
         let index = index_for(guid);
         let object: &NativeObjectState = world.get(entities[index]).expect("native object entity");
-        matrices[index] = object
+        poses[index] = object
             .transform
             .and_then(|local| {
                 let Some(parent) = local.parent else {
-                    return object.world_transform().map(affine);
+                    let transform = object.world_transform()?;
+                    return Some(SavedPose {
+                        matrix: affine(transform),
+                        transform,
+                    });
                 };
                 // The second saved byte asks for a slot on a rig bone; the
                 // first only registers the child as the slot's holder.
                 if parent.flags[1] != 0 {
                     return None;
                 }
-                let parent_matrix = matrices[index_for(parent.guid)].as_ref()?;
+                let holder = poses[index_for(parent.guid)].as_ref()?;
                 let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
-                Some(compose(&compose(parent_matrix, slot), &affine(local)))
+                Some(SavedPose {
+                    matrix: compose(&compose(&holder.matrix, slot), &affine(local)),
+                    transform: holder
+                        .transform
+                        .compose_child(NativeTransform::from_slot(slot))
+                        .compose_child(local),
+                })
             })
-            .filter(finite_matrix);
+            .filter(|pose| finite_matrix(&pose.matrix));
     }
-
-    matrices
-        .into_iter()
-        .map(|matrix| matrix.map(NativeWorldPose::from_affine))
-        .collect()
+    poses
 }
 
 fn finite_matrix(matrix: &Affine) -> bool {
@@ -2279,6 +2300,14 @@ mod tests {
             }
         };
         let child = world.world_pose(2).context("child pose")?;
+        let rigid = world.saved_world_transform(2).context("child transform")?;
+        assert_vector(rigid.position, [2., 4., 1.]);
+        assert_vector(rotate_vector(rigid.rotation, [0., 1., 0.]), [1., 0., 0.]);
+        assert!(rigid.parent.is_none());
+        let nested = world.saved_world_transform(3).context("nested transform")?;
+        assert_vector(nested.position, [3., 4., 0.]);
+        assert_eq!(nested.rotation, rigid.rotation);
+        assert!(world.saved_world_transform(4).is_none());
         assert_vector(child.position, [2.0, 4.0, 1.0]);
         assert_vector(child.up, [1.0, 0.0, 0.0]);
         assert_vector(child.transform_point([0.0, 1.0, 1.0]), [3.0, 4.0, 0.0]);
@@ -2297,6 +2326,7 @@ mod tests {
             [((1, 4), slot), ((1, 4), slot), ((2, 4), offset)],
         )?;
         assert!(ambiguous.world_pose(2).is_none());
+        assert!(ambiguous.saved_world_transform(2).is_none());
         assert!(ambiguous.world_pose(3).is_none());
 
         let mut invalid = slot;

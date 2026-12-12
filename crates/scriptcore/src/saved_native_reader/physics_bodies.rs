@@ -40,60 +40,11 @@ pub(super) struct BodyState {
     pub(super) visible_for_los: bool,
 }
 
-/// Rotates a local vector by a unit quaternion as `0x94DBA0` does.
-fn rotate(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
-    let axis = [rotation[0], rotation[1], rotation[2]];
-    let cross = |a: [f32; 3], b: [f32; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let first = cross(axis, vector);
-    let twisted: [f32; 3] = std::array::from_fn(|i| first[i] + rotation[3] * vector[i]);
-    let second = cross(axis, twisted);
-    std::array::from_fn(|i| second[i] * 2.0 + vector[i])
-}
+use oh_world::native_objects::{rotate_vector as rotate, slot_rotation};
 
 /// Unit quaternion `x, y, z, w` of a rotation given by its world axes.
 pub(super) fn rotation_from_axes(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {
-    // Columns of the rotation are the local axes in world space.
-    let (m00, m11, m22) = (x[0], y[1], z[2]);
-    let trace = m00 + m11 + m22;
-    let quaternion = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        [
-            (y[2] - z[1]) / s,
-            (z[0] - x[2]) / s,
-            (x[1] - y[0]) / s,
-            s / 4.0,
-        ]
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        [
-            s / 4.0,
-            (y[0] + x[1]) / s,
-            (z[0] + x[2]) / s,
-            (y[2] - z[1]) / s,
-        ]
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        [
-            (y[0] + x[1]) / s,
-            s / 4.0,
-            (z[1] + y[2]) / s,
-            (z[0] - x[2]) / s,
-        ]
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        [
-            (z[0] + x[2]) / s,
-            (z[1] + y[2]) / s,
-            s / 4.0,
-            (x[1] - y[0]) / s,
-        ]
-    };
+    let quaternion = slot_rotation(x, y, z);
     let length = quaternion
         .iter()
         .map(|value| value * value)

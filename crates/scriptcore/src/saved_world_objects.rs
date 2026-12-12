@@ -58,6 +58,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) signatures: resource_substitutions::SavedSignatures,
     #[cfg(native_stubs)]
     pub(crate) slots: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) plants: Option<lot::PlantGroup>,
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
     pub(crate) spatial: NativeSpatialComponents,
@@ -345,6 +347,8 @@ fn join_placement(
             .transpose()
             .context("saved slot table reference")?
             .flatten(),
+        #[cfg(native_stubs)]
+        plants: placement.plants,
         transform: placement.transform,
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,

@@ -197,25 +197,18 @@ mod bridge {
         })
     }
 
-    /// The body state a query record is built from, and whether it is the
-    /// game's own: a root object's saved world transform is, while a slot
-    /// child's pose is composed through its parents and may round
-    /// differently.
+    /// Static slot chains compose the parent, slot and child as rigid
+    /// transforms. The fallback basis lacks the original rounding.
     fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let root = object
-            .transform
-            .is_some_and(|transform| transform.parent.is_none());
-        if root {
-            if let Some(transform) = object.world_transform() {
-                let state = BodyState {
-                    position: transform.position,
-                    rotation: transform.rotation,
-                    shown: object.spatial.query_visible,
-                    visible_for_los: reader.world.visible_for_los(guid),
-                };
-                return Some((state, true));
-            }
+        if let Some(transform) = reader.world.saved_world_transform(guid) {
+            let state = BodyState {
+                position: transform.position,
+                rotation: transform.rotation,
+                shown: object.spatial.query_visible,
+                visible_for_los: reader.world.visible_for_los(guid),
+            };
+            return Some((state, true));
         }
         state(reader, guid).map(|state| (state, false))
     }
@@ -452,7 +445,7 @@ mod bridge {
     /// The loader restores slot attachments within a manager before any
     /// object joins it, so a child's record stands at the parent's world
     /// pose times the slot's static frame times the child's local pose,
-    /// which `world_pose` composes. An attachment to a parent in another
+    /// which `saved_world_transform` composes. A parent in another
     /// group may be skipped on load, so such a child gives `None`.
     pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;

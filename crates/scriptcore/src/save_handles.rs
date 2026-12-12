@@ -3006,21 +3006,8 @@ fn stage_native_world(
             .map(|object| (object.guid, object.sacs_drivers.clone()))
             .collect(),
     )?;
-    handles.set_components(
-        saved
-            .objects
-            .iter()
-            .map(|object| {
-                (
-                    object.guid,
-                    crate::saved_native_reader::component_queries::SavedComponents::from_saved(
-                        object,
-                    ),
-                )
-            })
-            .collect(),
-    )?;
-    // Each Sim component requests its outfit model as the world loads (`0x9509D0`).
+    handles.set_components(&saved.objects)?;
+    // Each Sim component requests its outfit model as the world loads.
     // Staging runs before the world is mounted, so the outfits come from the
     // slot's package directly.
     let sims = crate::sim_models::saved_sims(

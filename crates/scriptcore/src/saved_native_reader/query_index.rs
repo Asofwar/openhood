@@ -41,8 +41,12 @@ pub(crate) struct SpatialGrid {
 fn cell_span(low: f64, high: f64) -> Option<(i64, i64)> {
     let first = (low / CELL).floor();
     let last = (high / CELL).floor();
-    (first.is_finite() && last.is_finite() && first >= i64::MIN as f64 && last <= i64::MAX as f64)
-        .then_some((first as i64, last as i64))
+    // Reject a span wider than the entire budget before subtracting i64
+    // endpoints. A finite f32 radius can overflow their difference.
+    (first >= i64::MIN as f64
+        && last < i64::MAX as f64
+        && (0.0..MAX_QUERY_CELLS as f64).contains(&(last - first)))
+    .then_some((first as i64, last as i64))
 }
 
 impl SpatialGrid {
@@ -54,11 +58,13 @@ impl SpatialGrid {
             let index = index as u32;
             let (centre, extra) = match reach {
                 Reach::Never => continue,
-                Reach::Always => {
+                Reach::Sphere { centre, extra } if centre[1].is_finite() => (centre, extra),
+                // A NaN height makes the full distance test inconclusive,
+                // even for records far away in the horizontal plane.
+                Reach::Always | Reach::Sphere { .. } => {
                     grid.always.push(index);
                     continue;
                 }
-                Reach::Sphere { centre, extra } => (centre, extra),
             };
             let reach = f64::from(extra) + SLACK;
             let spans = cell_span(f64::from(centre[0]) - reach, f64::from(centre[0]) + reach)
@@ -154,7 +160,7 @@ mod tests {
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            (self.0 >> 33) as u32
+            (self.0 >> 32) as u32
         }
 
         fn float(&mut self, low: f32, high: f32) -> f32 {
@@ -246,6 +252,27 @@ mod tests {
         }]);
         assert_eq!(grid.candidates([0.0; 3], 1e9), None);
         assert_eq!(grid.candidates([f32::NAN, 0.0, 0.0], 1.0), None);
+    }
+
+    #[test]
+    fn an_extreme_finite_span_falls_back_without_wrapping() {
+        let large = 2.0_f32.powi(66);
+        let grid = SpatialGrid::new([Reach::Always]);
+        assert_eq!(grid.candidates([0.0; 3], large), None);
+        let unbounded = SpatialGrid::new([Reach::Sphere {
+            centre: [0.0; 3],
+            extra: large,
+        }]);
+        assert_eq!(unbounded.candidates([0.0; 3], 0.0), Some(vec![0]));
+    }
+
+    #[test]
+    fn a_non_finite_height_cannot_be_pruned_by_horizontal_distance() {
+        let grid = SpatialGrid::new([Reach::Sphere {
+            centre: [800.0, f32::NAN, 800.0],
+            extra: 0.0,
+        }]);
+        assert_eq!(grid.candidates([0.0; 3], 1.0), Some(vec![0]));
     }
 
     #[test]

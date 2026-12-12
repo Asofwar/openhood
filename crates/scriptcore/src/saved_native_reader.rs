@@ -37,6 +37,11 @@ const READER_TAG: u32 = 0x4100_0000;
 const READER_SLOT_MASK: u32 = 0x00ff_ffff;
 const SACS_ENTER_STATE: &str = "SACS_EnterStateImpl";
 
+// A fixture can unmount and replace the process-wide reader. Hold this
+// throughout the test, including gaps between successive mounts.
+#[cfg(test)]
+static TEST_WORLD: Mutex<()> = Mutex::new(());
+
 static READERS: Mutex<Readers> = Mutex::new(Readers {
     last_slot: 0,
     last_object_slot: 0,
@@ -209,6 +214,8 @@ struct Reader {
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
+    tree_bounds: HashMap<u64, f32>,
+    #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     payloads: Vec<Option<SavedPayload>>,
     object_handles: HashMap<u32, usize>,
@@ -242,6 +249,8 @@ pub(crate) mod footprints;
 mod line_of_sight;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
+#[cfg(any(native_stubs, test))]
+mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
 #[cfg(any(native_stubs, test))]
@@ -541,6 +550,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
+            tree_bounds: HashMap::new(),
+            #[cfg(native_stubs)]
             spatial_guids,
             payloads,
             object_handles: HashMap::new(),
@@ -665,21 +676,33 @@ impl SavedNativeReader {
         Ok(())
     }
 
-    /// Installs the saved component state read by the first-Sim queries.
+    /// Installs component state and resolves the spatial bounds once per load.
     #[cfg(native_stubs)]
     pub(crate) fn set_components(
         &self,
-        components: HashMap<u64, component_queries::SavedComponents>,
+        objects: &[crate::saved_world_objects::SavedWorldObject],
     ) -> Result<()> {
+        let components = objects
+            .iter()
+            .map(|object| {
+                (
+                    object.guid,
+                    component_queries::SavedComponents::from_saved(object),
+                )
+            })
+            .collect();
+        let tree_bounds = plant_bounds::from_saved(objects);
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?;
-        readers
+        let reader = readers
             .active
             .as_mut()
             .filter(|reader| reader.handle == self.handle)
-            .context("saved native reader was unmounted")?
-            .components = components;
+            .context("saved native reader was unmounted")?;
+        reader.components = components;
+        reader.tree_bounds = tree_bounds;
+        reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
     }
 }
@@ -2051,6 +2074,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.visual_bindings.remove(&guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.spatial_shapes.remove(&guid);
+    reader.tree_bounds.remove(&guid);
     reader.spatial_guids.retain(|candidate| *candidate != guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
@@ -4782,9 +4806,9 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     1
 }
 
-/// `(guid, in range, VisualState bit 0, index node and group)`.
+/// `(guid, in range, VisualState bit 0, index node)`.
 #[cfg(native_stubs)]
-type RangeMatch = (u64, Option<bool>, bool, Option<(IndexNode, u64)>);
+type RangeMatch = (u64, Option<bool>, bool, Option<IndexNode>);
 
 #[cfg(native_stubs)]
 #[derive(Clone)]
@@ -4827,36 +4851,24 @@ impl QueryCandidates {
                 }
             }
         }
-        // Every record that passes is in the answer; the index walk only
-        // decides the order. Records come in load order within a group, and
-        // a node lists its most recently inserted record first, so a later
-        // record precedes an earlier one there. The order in which groups
-        // load is not proven, so records of a node holding several groups,
-        // and records whose node is unknown, have no known place: they
-        // follow as uncertain. The others keep their relative order.
-        let mut groups: HashMap<&IndexNode, HashSet<u64>> = HashMap::new();
-        for (_, node) in &inside {
-            if let Some((node, group)) = node {
-                groups.entry(node).or_default().insert(*group);
-            }
-        }
+        // The manager pass loads children before their parent layer and
+        // the global layer last. Both scans keep that same input order.
+        // Every insert goes to the head, even across manager boundaries.
         let mut ordered = Vec::new();
         let mut unplaced = Vec::new();
-        for (order, (guid, node)) in inside.iter().enumerate() {
+        for (order, (guid, node)) in inside.into_iter().enumerate() {
             match node {
-                Some((node, group)) if groups[node].len() == 1 => {
-                    ordered.push((node.clone(), std::cmp::Reverse(order), *group, *guid));
-                }
-                _ => unplaced.push(*guid),
+                Some(node) => ordered.push((node, std::cmp::Reverse(order), guid)),
+                None => unplaced.push(guid),
             }
         }
-        ordered.sort();
+        ordered.sort_unstable();
         // A lone member has its place whatever the walk.
         if !open && ordered.is_empty() && unplaced.len() == 1 {
             self.confirmed.append(&mut unplaced);
         }
         self.confirmed
-            .extend(ordered.into_iter().map(|(_, _, _, guid)| guid));
+            .extend(ordered.into_iter().map(|(_, _, guid)| guid));
         self.uncertain.extend(unplaced);
     }
 
@@ -4932,7 +4944,7 @@ fn lot_candidates_reference(
                 candidates.uncertain.push(object.guid);
             }
         } else if object.group == reader.global_object_group && object.location.is_some() {
-            // `0x749ADA` keeps the object when `(room == Location.room) as i32`
+            // The global pass keeps the object when `(room == Location.room) as i32`
             // equals the requested room, so only rooms -1, 0 and 1 can match.
             match placed_location(reader, object) {
                 _ if !(-1..=1).contains(&room) => (),
@@ -5107,7 +5119,7 @@ fn lot_exclusion(reader: &Reader, object: &NativeObjectState) -> LotExclusion {
         })
 }
 
-/// The room filter of the global manager pass (`0x749ADA`).
+/// The room filter of the global manager pass.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 fn global_room_matches(saved: i32, room: i32) -> bool {
     room == -1 || i32::from(saved == room) == room
@@ -5479,8 +5491,8 @@ enum RangeRecord {
         /// Distance around the radius left open to rounding; zero when the
         /// centre is built exactly as the game builds it.
         margin: f32,
-        /// The index node and group, when known; they fix the order only.
-        node: Option<(IndexNode, u64)>,
+        /// The node fixes the traversal order, when known.
+        node: Option<IndexNode>,
     },
     /// No record OpenHood can build: only a reach bound.
     Unshaped(sight::UnshapedReach),
@@ -5492,15 +5504,10 @@ impl RangeRecord {
     /// the body is built on joining a group: Sim, then Model, then the
     /// effect cube, then Tree, otherwise none.
     fn new(reader: &Reader, guid: u64) -> Self {
-        let group = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle))
-            .map(|object| object.group);
         let measured = |centre: [f32; 3], bound: Option<f32>, drop: f32, exact: bool| {
             let node = match bound {
                 Some(bound) => match index_node(centre, bound) {
-                    Some(node) => group.map(|group| (node, group)),
+                    Some(node) => Some(node),
                     // The index never holds a shape outside its cube.
                     None if centre.into_iter().all(f32::is_finite) => return Self::Never,
                     None => None,
@@ -5532,15 +5539,13 @@ impl RangeRecord {
             return measured(centre, Some(bound), 0.0, exact);
         }
         if let Some((centre, exact)) = sight::tree_record(reader, guid) {
-            // The tree record's bounding radius comes from a plant resource
-            // field OpenHood does not read, so its node and order are open.
-            return measured(centre, None, 0.0, exact);
+            return measured(centre, reader.tree_bounds.get(&guid).copied(), 0.0, exact);
         }
         Self::Unshaped(sight::unshaped_reach(reader, guid))
     }
 
     /// The answer for one query.
-    fn answer(&self, center: [f32; 3], radius: f32) -> (Option<bool>, Option<(IndexNode, u64)>) {
+    fn answer(&self, center: [f32; 3], radius: f32) -> (Option<bool>, Option<IndexNode>) {
         match self {
             Self::Never => (Some(false), None),
             Self::Measured {
@@ -5945,7 +5950,7 @@ mod tests {
             candidates.add_range_matches(matches);
             (candidates.confirmed, candidates.uncertain)
         };
-        let node = |path: &[u8]| Some((IndexNode(path.to_vec()), 7));
+        let node = |path: &[u8]| Some(IndexNode(path.to_vec()));
         assert_eq!(
             sort(vec![
                 (1, Some(false), true, node(&[0])),
@@ -5973,15 +5978,15 @@ mod tests {
             ]),
             (vec![4, 2, 1, 3], vec![])
         );
-        // Records of two groups in one node are members without a proven
-        // order; other nodes keep theirs.
+        // Groups load in manager traversal order, so a later group is
+        // already ahead of an earlier group in their shared node.
         assert_eq!(
             sort(vec![
                 (1, Some(true), true, node(&[2])),
-                (2, Some(true), true, Some((IndexNode(vec![2]), 8))),
-                (3, Some(true), true, Some((IndexNode(vec![3]), 8))),
+                (2, Some(true), true, node(&[2])),
+                (3, Some(true), true, node(&[3])),
             ]),
-            (vec![3], vec![1, 2])
+            (vec![2, 1, 3], vec![])
         );
         assert_eq!(
             sort(vec![
@@ -6109,6 +6114,9 @@ mod tests {
 
     #[test]
     fn exposes_placed_objects_but_rejects_unrestored_native_payloads() -> Result<()> {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let guid = 0x1234_5678_8765_4321;
         let unplaced = NativeLocation {
             flags: 0,
@@ -6830,7 +6838,7 @@ mod query_cache_tests {
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            (self.0 >> 33) as u32
+            (self.0 >> 32) as u32
         }
 
         fn float(&mut self, low: f32, high: f32) -> f32 {
@@ -6958,30 +6966,8 @@ mod query_cache_tests {
                 reserved: 0,
             })
             .collect::<Vec<_>>();
-        let mut world = Some(world);
-        let mut locations = Some(locations);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            // Other tests mount the one reader slot too; wait for it.
-            let busy = READERS.lock().is_ok_and(|readers| readers.active.is_some());
-            if !busy {
-                return SavedNativeReader::mount(
-                    world.take().unwrap(),
-                    [],
-                    Vec::new(),
-                    GLOBAL,
-                    lots,
-                    locations.take().unwrap(),
-                    None,
-                )
-                .expect("mount synthetic world");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "reader slot stayed busy"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        SavedNativeReader::mount(world, [], Vec::new(), GLOBAL, lots, locations, None)
+            .expect("mount synthetic world")
     }
 
     fn compare(rng: &mut Lcg, span: f32, queries: usize) {
@@ -7092,6 +7078,9 @@ mod query_cache_tests {
 
     #[test]
     fn plants_are_points_and_bare_objects_have_no_record() {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Both have a physics component, so both are spatial objects.
         let shown = NativeSpatialComponents {
             physics_visible_for_los: Some(true),
@@ -7120,6 +7109,9 @@ mod query_cache_tests {
 
     #[test]
     fn slot_children_answer_lot_queries_as_their_root() {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let shown = NativeSpatialComponents::default();
         let world = NativeObjects::from_saved([
             placed(0x20, [710.0, 0.0, 710.0], shown, None),
@@ -7182,6 +7174,9 @@ mod query_cache_tests {
 
     #[test]
     fn cached_queries_answer_like_the_full_walk_before_and_after_changes() {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rng = Lcg(11);
         let span = 300.0;
         let (world, fixture, locations) = world(&mut rng, 1500, span);
@@ -7241,6 +7236,9 @@ mod query_cache_tests {
     #[test]
     #[ignore = "timing only"]
     fn cached_range_queries_are_faster() {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rng = Lcg(5);
         let span = 1500.0;
         let (world, fixture, locations) = world(&mut rng, 14_000, span);
