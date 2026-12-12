@@ -695,10 +695,19 @@ fn prepare_open_lot(
             object_appearance.recipes,
         )?
     };
-    let load_texture = |key, options| {
-        if let Some((atlas, bytes)) = &roof_atlas {
+    let load_texture = |key, options: TextureOptions| {
+        if let Some((atlas, image)) = &roof_atlas {
             if key == *atlas {
-                return decode_image(bytes, options);
+                anyhow::ensure!(
+                    image.size.iter().all(|&side| side <= options.max_dimension),
+                    "texture exceeds the GPU limit"
+                );
+                return Ok(PreparedTexture {
+                    size: image.size,
+                    row_pitch: image.row_pitch,
+                    layout: image.layout,
+                    data: image.data.clone(),
+                });
             }
         }
         match finishes.recipes.get(&key) {
