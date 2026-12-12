@@ -884,6 +884,26 @@ fn native_forwarder(
                 (Void, &[AbiKind::WideString], "let _ = _arg0;")
             }
             ("ScriptCore.GameUtils", "GameUtils_EndLoadEvent") => (Void, &[], "{}"),
+            // TS3W binds both to the bare `ret` at `0xC0FD60`.
+            ("ScriptCore.GameUtils", "GameUtils_ResetProfilerScopeAverages") => (Void, &[], "{}"),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarSpeedGlobalMultiplier") => {
+                (Void, &[Scalar("f32")], "let _ = _arg0;")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_ToggleDebugInfo") => (
+                Void,
+                &[Scalar("i32")],
+                "crate::travel_settings::toggle_debug_info(_arg0 != 0);",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetMinimumDistanceForCarTravel") => (
+                Void,
+                &[Scalar("f32")],
+                "crate::travel_settings::set_minimum_car_distance(_arg0);",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetMinimumDistanceForBoatTravel") => (
+                Void,
+                &[Scalar("f32")],
+                "crate::travel_settings::set_minimum_boat_distance(_arg0);",
+            ),
         ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
             Pointer,
             &[AbiKind::WideString],
@@ -2289,6 +2309,54 @@ mod tests {
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_start_up_route_and_debug_settings() {
+        for (class, entry, arguments, call) in [
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_ToggleDebugInfo",
+                // A platform-invoke `bool` is a four-byte Win32 BOOL.
+                json!([{"name": "on", "kind": "i32"}]),
+                "crate::travel_settings::toggle_debug_info(_arg0 != 0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetMinimumDistanceForCarTravel",
+                json!([{"name": "d", "kind": "f32"}]),
+                "crate::travel_settings::set_minimum_car_distance(_arg0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetMinimumDistanceForBoatTravel",
+                json!([{"name": "d", "kind": "f32"}]),
+                "crate::travel_settings::set_minimum_boat_distance(_arg0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetCarSpeedGlobalMultiplier",
+                json!([{"name": "m", "kind": "f32"}]),
+                "let _ = _arg0;",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_ResetProfilerScopeAverages",
+                json!([]),
+                "{}",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
         }
     }
 
