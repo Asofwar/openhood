@@ -451,7 +451,7 @@ fn configured_path(variable: &str) -> Result<PathBuf> {
 
 /// Resolves an installed key and returns the managed parser's opaque handle.
 ///
-/// TS3W (`0x76D610` through `0x76D500`) looks the full key up without
+/// TS3W (`0x76D330` through `0x76CB60`) looks the full key up without
 /// checking its type: dream trees (`0x0604ABDA`) are XML documents too.
 pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
     let Some(resources) = XML_RESOURCES.get() else {
