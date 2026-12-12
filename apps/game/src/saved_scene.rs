@@ -11,10 +11,14 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+use eframe::egui_wgpu::WgpuSetupExisting;
 use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
-use oh_scriptcore::SavedLotSelection;
+use oh_scriptcore::{
+    saved_camera::{GetSavedCameraV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1},
+    SavedLotSelection,
+};
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
@@ -25,14 +29,54 @@ const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
+mod hud;
 mod particles;
 mod sims;
+mod window;
+
+pub(super) use window::{LiveWindow, WindowDriver};
+
+type SubmissionMarker = extern "system" fn(u8);
+
+struct Submission(SubmissionMarker);
+
+impl Submission {
+    fn begin(mark: SubmissionMarker) -> Self {
+        mark(1);
+        Self(mark)
+    }
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        (self.0)(0);
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> {
+    // SAFETY: the synthetic test uses the same trusted DLL mapped by ScriptHost.
+    let library = unsafe { libloading::Library::new(library) }?;
+    let marker = LiveSceneSources::load(&library)?
+        .submission
+        .context("missing submission marker")?;
+    thread::spawn(move || {
+        for _ in 0..count {
+            let _submission = Submission::begin(marker);
+            thread::yield_now();
+        }
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("synthetic render thread panicked"))
+}
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     particles: particles::Source,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
+    camera: GetSavedCameraV1,
+    submission: Option<SubmissionMarker>,
 }
 
 impl LiveSceneSources {
@@ -45,11 +89,39 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraView.
+        let camera = *unsafe { library.get::<GetSavedCameraV1>(GET_SAVED_CAMERA_SYMBOL_V1) }
+            .context("find the active world camera")?;
+        let submission = if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|v| v == "1") {
+            // SAFETY: the local native bridge brackets submissions with 1 and 0.
+            Some(
+                *unsafe { library.get::<SubmissionMarker>(b"oh_profile_saved_lot_submission") }
+                    .context("find the saved frame profiling export")?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             sims: sims::load(library)?,
             particles,
             clocks,
+            camera,
+            submission,
         })
+    }
+
+    fn applied_camera(self) -> Result<Option<SavedCameraView>> {
+        let mut pose = SavedCameraView {
+            eye: [0.; 3],
+            target: [0.; 3],
+        };
+        // SAFETY: the output lives through this synchronous call and the worker
+        // is joined before the library containing the export can be released.
+        match unsafe { (self.camera)(&mut pose) } {
+            0 => Ok(None),
+            1 => Ok(Some(pose)),
+            status => anyhow::bail!("cannot read the saved camera (status {status})"),
+        }
     }
 }
 
@@ -69,10 +141,27 @@ pub(super) struct SavedSceneBinding {
     detail_priority_setter: SetLotDetailCallback,
     _worker: SavedSceneWorker,
     // Join the worker before releasing its native function pointers.
-    _library: libloading::Library,
+    library: Arc<libloading::Library>,
 }
 
 impl SavedSceneBinding {
+    pub(super) fn live_window(&self) -> Result<LiveWindow> {
+        let (reply, received) = mpsc::channel();
+        self._worker
+            .requests
+            .as_ref()
+            .context("saved scene stopped")?
+            .sender
+            .send(SceneRequest::Window(
+                hud::Source::load(Arc::clone(&self.library))?,
+                reply,
+            ))
+            .context("request the saved renderer's GPU for the live window")?;
+        received
+            .recv()
+            .context("receive the saved renderer's GPU")?
+    }
+
     pub(super) fn attach(library: &Path, game: &Path, save: &Path) -> Result<Self> {
         // SAFETY: `library` is the trusted OpenHood DLL already selected for Mono.
         let library = unsafe { libloading::Library::new(library) }
@@ -122,7 +211,7 @@ impl SavedSceneBinding {
             setter,
             detail_status_setter,
             detail_priority_setter,
-            _library: library,
+            library: Arc::new(library),
             _worker: worker,
         })
     }
@@ -228,6 +317,7 @@ struct FrameRequest {
 
 enum SceneRequest {
     Frame(FrameRequest),
+    Window(hud::Source, Sender<Result<LiveWindow>>),
     Detail(DetailRequest),
     Evict(u64),
 }
@@ -290,6 +380,16 @@ impl SavedSceneWorker {
                 let mut renderer = None;
                 for message in incoming {
                     match message {
+                        SceneRequest::Window(source, reply) => {
+                            let result = saved_renderer(&mut renderer).and_then(|renderer| {
+                                ensure!(renderer.window.is_none(), "live window already attached");
+                                let window = window::Surface::new(active_lot);
+                                let live = LiveWindow::new(renderer, &window, source);
+                                renderer.window = Some(window);
+                                Ok(live)
+                            });
+                            let _ = reply.send(result);
+                        }
                         SceneRequest::Frame(request) => {
                             let mut detail_request = None;
                             let result = (|| {
@@ -440,12 +540,7 @@ fn draw_lot(
     live: Option<(LiveSceneSources, Option<f32>)>,
 ) -> Result<CompletedSavedFrame> {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        match renderer
-            .get_or_insert_with(|| SavedSceneRenderer::open().map_err(|error| format!("{error:#}")))
-        {
-            Ok(renderer) => renderer.draw(game, selection, revision, live),
-            Err(error) => Err(anyhow::anyhow!("{error}")),
-        }
+        saved_renderer(renderer)?.draw(game, selection, revision, live)
     }));
     match result {
         Ok(result) => result,
@@ -456,7 +551,19 @@ fn draw_lot(
     }
 }
 
+fn saved_renderer(
+    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
+) -> Result<&mut SavedSceneRenderer> {
+    renderer
+        .get_or_insert_with(|| SavedSceneRenderer::open().map_err(|error| format!("{error:#}")))
+        .as_mut()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 struct SavedSceneRenderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    window: Option<window::Surface>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     preview: PreviewRenderer,
@@ -485,6 +592,9 @@ impl SavedSceneRenderer {
         let target = RenderTarget::new(&device, FRAME_SIZE);
         finish_gpu_work(&device, validation)?;
         Ok(Self {
+            instance,
+            adapter,
+            window: None,
             device,
             queue,
             preview,
@@ -539,15 +649,36 @@ impl SavedSceneRenderer {
             _ => Vec::new(),
         };
         lot.set_clock_poses(&poses);
-        let camera = lot.start.view(self.target.size)?;
+        let pose = match live {
+            Some((sources, Some(_))) => sources.applied_camera()?,
+            _ => None,
+        };
+        let mut viewport = self
+            .window
+            .as_ref()
+            .filter(|window| window.lot == lot_id && matches!(live, Some((_, Some(_)))))
+            .map(window::Surface::lock)
+            .transpose()?;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        sims.prepare(
+        let focus = sims.prepare(
             live.map(|(sources, _)| sources.sims),
             lot_id,
             lot,
             (&self.device, &self.queue),
             &self.preview,
+            viewport
+                .as_deref()
+                .and_then(window::Viewport::selected_actor),
         )?;
+        let (target, camera, view) = if let Some(viewport) = &mut viewport {
+            viewport.prepare(lot, pose, focus)?
+        } else {
+            let camera = match pose {
+                Some(pose) => lot.view_from_world_pose(pose.eye, pose.target, self.target.size)?,
+                None => lot.start.view(self.target.size)?,
+            };
+            (&self.target, camera, BuildingView::Exterior)
+        };
         let particle_pass = match live {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
@@ -558,21 +689,25 @@ impl SavedSceneRenderer {
             )?,
             None => None,
         };
+        let submission = live
+            .and_then(|(sources, _)| sources.submission)
+            .map(Submission::begin);
         let frame = lot.draw_with_particles(
             (&self.device, &self.queue),
             &self.preview,
             &self.renderer,
-            &self.target,
+            target,
             &camera,
             (
                 &LotFrameOptions {
-                    view: BuildingView::Exterior,
+                    view,
                     roofs: RoofVisibility::ExteriorOnly,
                     light: SceneLight::default(),
                 },
                 particle_pass,
             ),
         );
+        drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
         if live.is_some() {
@@ -583,13 +718,17 @@ impl SavedSceneRenderer {
                 .checked_add(1)
                 .context("saved frame counter overflowed")?;
         }
-        Ok(CompletedSavedFrame {
+        let frame = CompletedSavedFrame {
             number: self.frames,
             lot_id,
             status,
             wall_geometry: lot.wall_geometry_readiness(),
             room_lighting: lot.lot_lighting_readiness(),
-        })
+        };
+        if let Some(viewport) = &mut viewport {
+            viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
+        }
+        Ok(frame)
     }
 }
 
@@ -615,6 +754,20 @@ mod tests {
 
     extern "system" fn spatial_ready(_: u64) -> i32 {
         Status::Complete as i32
+    }
+
+    #[test]
+    fn tracy_submission_ends_on_a_failed_frame() {
+        static MARKS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        extern "system" fn mark(state: u8) {
+            MARKS.lock().unwrap().push(state);
+        }
+        let submit = || -> Result<()> {
+            let _submission = Submission::begin(mark);
+            anyhow::bail!("failed frame");
+        };
+        assert!(submit().is_err());
+        assert_eq!(*MARKS.lock().unwrap(), [1, 0]);
     }
 
     #[test]

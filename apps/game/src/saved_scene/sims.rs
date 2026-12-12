@@ -196,6 +196,12 @@ struct Actor {
 
 type Gpu<'a> = (&'a wgpu::Device, &'a wgpu::Queue);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Focus {
+    pub(super) center: Vec3,
+    pub(super) level: u32,
+}
+
 impl Scene {
     pub(super) fn prepare(
         &mut self,
@@ -204,13 +210,15 @@ impl Scene {
         lot: &mut OpenLot,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
-    ) -> Result<()> {
+        selected: Option<u64>,
+    ) -> Result<Option<Focus>> {
         let Some(source) = source else {
             for &id in self.actors.keys() {
                 lot.set_actor_visible(id, false);
             }
-            return Ok(());
+            return Ok(None);
         };
+        let mut focus = None;
         let (inputs, mut stats) = read_frame(source, lot_id, lot.asset_vfs(), &self.actors)?;
         self.tick = self
             .tick
@@ -300,6 +308,12 @@ impl Scene {
                 actor.last = Some(signature);
             }
             let center = placement.transform_point3(actor.center).to_array();
+            if selected == Some(input.guid) {
+                focus = Some(Focus {
+                    center: Vec3::from_array(center),
+                    level,
+                });
+            }
             let light = lot
                 .interior_object_light_at(level, center, None)
                 .map(|light| [light.ambient, light.direct, light.direction])
@@ -313,7 +327,7 @@ impl Scene {
             lot.set_actor_visible(id, true);
         }
         self.current = stats;
-        Ok(())
+        Ok(focus)
     }
 
     pub(super) fn report_completed(&mut self, lot: u64, drawn: usize) {

@@ -1,0 +1,386 @@
+//! Draw only the live UI windows and resources published by the active script DLL.
+
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    io::Write,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
+};
+
+use anyhow::{ensure, Context, Result};
+use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
+use oh_scriptcore::{
+    ui_frame::{UiWindowV1, VisitUiFrameV1, UI_FRAME_SYMBOL_V1},
+    ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
+};
+
+mod bitmap;
+mod drawable;
+mod geometry;
+#[cfg(test)]
+mod tests;
+mod text;
+
+use bitmap::Bitmap;
+use geometry::{tint, Plane};
+
+pub(super) struct Source {
+    windows: VisitUiFrameV1,
+    images: VisitUiImageV1,
+    bytes: VisitUiImageBytesV1,
+    _library: Option<Arc<libloading::Library>>,
+}
+
+impl Source {
+    pub(super) fn load(library: Arc<libloading::Library>) -> Result<Self> {
+        // SAFETY: pin this DLL for the lifetime of all three function pointers.
+        // Each versioned callback ABI is shared with oh-scriptcore.
+        unsafe {
+            Ok(Self {
+                windows: *library
+                    .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
+                    .context("find the live UI window visitor")?,
+                images: *library
+                    .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
+                    .context("find the live drawable visitor")?,
+                bytes: *library
+                    .get::<VisitUiImageBytesV1>(b"oh_visit_ui_image_bytes_v1")
+                    .context("find the live UI resource visitor")?,
+                _library: Some(library),
+            })
+        }
+    }
+
+    fn decode(&self, key: Key, limit: u32) -> Result<Option<Bitmap>> {
+        struct Request {
+            kind: u32,
+            limit: u32,
+            response: Option<Result<Option<Bitmap>>>,
+        }
+        extern "system" fn receive(context: *mut c_void, pointer: *const u8, size: usize) {
+            // SAFETY: the bridge lends one resource for the callback. The context
+            // is unique for this call and points to the slot below.
+            let request = unsafe { &mut *context.cast::<Request>() };
+            request.response = Some(
+                catch_unwind(AssertUnwindSafe(|| {
+                    ensure!(request.response.is_none(), "duplicate HUD image payload");
+                    ensure!(
+                        !pointer.is_null() && size > 0 && size <= isize::MAX as usize,
+                        "invalid HUD image buffer"
+                    );
+                    let bytes = unsafe { std::slice::from_raw_parts(pointer, size) };
+                    Bitmap::decode(request.kind, bytes, request.limit)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("HUD image decoder panicked"))),
+            );
+        }
+        let mut request = Request {
+            kind: key.type_id,
+            limit,
+            response: None,
+        };
+        match (self.bytes)(
+            key.type_id,
+            key.group,
+            key.instance,
+            Some(receive),
+            (&mut request as *mut Request).cast(),
+        ) {
+            1 => request.response.context("HUD resource has no payload")?,
+            0 if request.response.is_none() => Ok(None),
+            _ => anyhow::bail!("cannot read HUD resource {key:?}"),
+        }
+    }
+
+    fn texture(
+        &self,
+        painter: &Painter,
+        key: Key,
+        mask: Key,
+        limit: u32,
+    ) -> Result<Option<TextureHandle>> {
+        let Some(mut bitmap) = self.decode(key, limit)? else {
+            return Ok(None);
+        };
+        if mask != Key::default() {
+            let Some(mask) = self.decode(mask, limit)? else {
+                return Ok(None);
+            };
+            bitmap.apply_mask(&mask)?;
+        }
+        Ok(Some(painter.ctx().load_texture(
+            format!(
+                "hud-{:08x}-{:08x}-{:016x}",
+                key.type_id, key.group, key.instance
+            ),
+            bitmap.image(),
+            TextureOptions::LINEAR,
+        )))
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty_fixture() -> Self {
+        use oh_scriptcore::{
+            ui_frame::UiFrameSinkV1,
+            ui_image_frame::{UiImageBytesSinkV1, UiImageSinkV1},
+        };
+        extern "system" fn windows(_: Option<UiFrameSinkV1>, _: *mut c_void) -> i32 {
+            0
+        }
+        extern "system" fn images(_: u32, _: Option<UiImageSinkV1>, _: *mut c_void) -> i32 {
+            -1
+        }
+        extern "system" fn bytes(
+            _: u32,
+            _: u32,
+            _: u64,
+            _: Option<UiImageBytesSinkV1>,
+            _: *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        Self {
+            windows,
+            images,
+            bytes,
+            _library: None,
+        }
+    }
+}
+
+struct Texture {
+    handle: Option<TextureHandle>,
+    used: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    windows: usize,
+    fills: usize,
+    images: usize,
+    text: usize,
+    unresolved_text: usize,
+    absent: usize,
+    pending: usize,
+    needs_render: usize,
+    failed: usize,
+}
+
+pub(super) struct Layer {
+    source: Source,
+    textures: HashMap<(Key, Key), Texture>,
+    images: Vec<UiImageV1>,
+    fonts: text::Fonts,
+    last: Option<Counts>,
+}
+
+impl Layer {
+    pub(super) fn new(source: Source) -> Self {
+        Self {
+            source,
+            textures: HashMap::new(),
+            images: Vec::new(),
+            fonts: Default::default(),
+            last: None,
+        }
+    }
+
+    pub(super) fn paint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
+        let visit = self.source.windows;
+        let mut frame = Frame {
+            layer: self,
+            painter: ui.painter(),
+            viewport,
+            limit: ui
+                .input(|i| i.max_texture_side.try_into())
+                .context("invalid HUD texture limit")?,
+            counts: Counts::default(),
+            result: Ok(()),
+        };
+        let count = visit(Some(window), (&mut frame as *mut Frame<'_>).cast());
+        frame.result?;
+        let counts = frame.counts;
+        ensure!(
+            count >= 0,
+            "UIManager cannot publish a HUD frame, check the active display area"
+        );
+        ensure!(
+            usize::try_from(count).ok() == Some(counts.windows),
+            "incomplete live HUD frame"
+        );
+        // Old handles drop when a window disappears or changes its image.
+        self.textures
+            .retain(|_, texture| std::mem::take(&mut texture.used));
+        if self.last.replace(counts) != Some(counts) {
+            writeln!(std::io::stdout().lock(),
+                "BOOT_STAGE\tHUD frame ({} windows, {} fills, {} images, {} texts, {} unresolved texts, {} absent, {} pending, {} need rendering, {} failed)",
+                counts.windows, counts.fills, counts.images, counts.text, counts.unresolved_text, counts.absent, counts.pending, counts.needs_render, counts.failed)?;
+        }
+        Ok(())
+    }
+}
+
+struct Frame<'a> {
+    layer: &'a mut Layer,
+    painter: &'a Painter,
+    viewport: Rect,
+    limit: u32,
+    counts: Counts,
+    result: Result<()>,
+}
+
+extern "system" fn window(context: *mut c_void, pointer: *const UiWindowV1) {
+    // SAFETY: the synchronous DLL visitor releases its registry lock before
+    // lending one window and its strings, all valid only inside this call.
+    let frame = unsafe { &mut *context.cast::<Frame<'_>>() };
+    if frame.result.is_ok() {
+        frame.result = catch_unwind(AssertUnwindSafe(|| {
+            let window = unsafe { pointer.as_ref() }.context("missing HUD window")?;
+            frame
+                .draw(window)
+                .with_context(|| format!("paint UI window {:08X}", window.handle))
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("live HUD painter panicked")));
+    }
+}
+
+extern "system" fn image(context: *mut c_void, pointer: *const UiImageV1) {
+    // SAFETY: Frame::draw supplies the vector, owned by the window thread.
+    // An omitted record is detected by the count check after the visit.
+    if let Some(image) = unsafe { pointer.as_ref() } {
+        unsafe { (*context.cast::<Vec<UiImageV1>>()).push(*image) };
+    }
+}
+
+impl Frame<'_> {
+    fn draw(&mut self, window: &UiWindowV1) -> Result<()> {
+        self.counts.windows += 1;
+        let Some(mut plane) = Plane::new(
+            self.viewport,
+            window.root_size,
+            window.corners,
+            window.size,
+            window.clip,
+            window.local_clip,
+        )?
+        else {
+            return Ok(());
+        };
+        if window.color >> 24 == 0 {
+            return Ok(());
+        }
+        if window.flags & 0x400 == 0
+            && window.clip == [0., 0., window.root_size[0], window.root_size[1]]
+            && window.local_clip == [0., 0., window.size[0], window.size[1]]
+        {
+            // An unclipped control can have a glow larger than the control itself.
+            plane.local_clip = Rect::EVERYTHING;
+        }
+        let painter = self.painter.with_clip_rect(plane.clip);
+        let fill = tint(window.fill_color, window.color);
+        if fill.a() > 0 {
+            plane.fill(&painter, fill);
+            self.counts.fills += 1;
+        }
+        self.layer.images.clear();
+        let count = (self.layer.source.images)(
+            window.handle,
+            Some(image),
+            (&mut self.layer.images as *mut Vec<_>).cast(),
+        );
+        ensure!(
+            usize::try_from(count).ok() == Some(self.layer.images.len()),
+            "incomplete drawable layer list"
+        );
+        for index in 0..self.layer.images.len() {
+            let layer = self.layer.images[index];
+            let key = match layer.thumbnail_state {
+                0 | 2 => layer.key,
+                1 => {
+                    self.counts.pending += 1;
+                    layer.placeholder
+                }
+                3 => {
+                    self.counts.needs_render += 1;
+                    layer.placeholder
+                }
+                4 => {
+                    self.counts.failed += 1;
+                    layer.placeholder
+                }
+                other => anyhow::bail!("unknown thumbnail state {other}"),
+            };
+            if key != Key::default() {
+                self.draw_image(&painter, &plane, window.color, &layer, key, false)?;
+            } else if layer.class_id == drawable::DIALOG && layer.index == 0 {
+                let color = tint(layer.background_color, window.color);
+                if color.a() != 0 {
+                    plane.fill_area(&painter, drawable::area(&plane, &layer), color);
+                    self.counts.fills += 1;
+                }
+            }
+            if layer.glow_mask != Key::default() {
+                self.draw_image(
+                    &painter,
+                    &plane,
+                    window.color,
+                    &layer,
+                    layer.glow_mask,
+                    true,
+                )?;
+            }
+        }
+        if window.text_len > 0 {
+            if window.font_pixels <= 0. {
+                self.counts.unresolved_text += 1;
+            } else if self.layer.fonts.draw(&painter, &plane, window)? {
+                self.counts.text += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_image(
+        &mut self,
+        painter: &Painter,
+        plane: &Plane,
+        shade: u32,
+        layer: &UiImageV1,
+        key: Key,
+        glow: bool,
+    ) -> Result<()> {
+        let color = tint(if glow { layer.glow_color } else { layer.color }, shade);
+        if color.a() == 0 {
+            return Ok(());
+        }
+        let mask = if glow { Key::default() } else { layer.mask };
+        let source = &self.layer.source;
+        let entry = match self.layer.textures.entry((key, mask)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let handle = source
+                    .texture(painter, key, mask, self.limit)
+                    .with_context(|| format!("decode HUD image {key:?} with mask {mask:?}"))?;
+                entry.insert(Texture { handle, used: true })
+            }
+        };
+        entry.used = true;
+        if let Some(handle) = &entry.handle {
+            let mut paint = drawable::Paint {
+                plane,
+                color,
+                mesh: Mesh::with_texture(handle.id()),
+                texture_size: handle.resolution_vec2(),
+            };
+            paint.draw(layer, glow)?;
+            if !paint.mesh.is_empty() {
+                painter.add(paint.mesh);
+                self.counts.images += 1;
+            }
+        } else {
+            self.counts.absent += 1;
+        }
+        Ok(())
+    }
+}

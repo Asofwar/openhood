@@ -9,6 +9,12 @@ namespace OpenHood.Compat
         // callback after verifying scene readiness and the selected household.
         internal static Action Bind(Assembly gameplay, Assembly simInterface)
         {
+            var request = BindSpeed(gameplay, simInterface, "Automation");
+            return () => request(3);
+        }
+
+        internal static Action<int> BindSpeed(Assembly gameplay, Assembly simInterface, string requestContext)
+        {
             const BindingFlags publicStatic = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
             var gameflow = gameplay.GetType("Sims3.Gameplay.Gameflow", true);
             var speed = simInterface.GetType("Sims3.SimIFace.Gameflow+GameSpeed", true);
@@ -23,13 +29,20 @@ namespace OpenHood.Compat
             if (current == null || current.GetGetMethod() == null)
                 throw new MissingMemberException(gameflow.FullName, "CurrentGameSpeed");
 
-            object triple = Enum.Parse(speed, "Triple");
-            var arguments = new[] { triple, Enum.Parse(context, "Automation") };
-            return () =>
+            var source = Enum.Parse(context, requestContext);
+            var speeds = new[]
             {
-                set.Invoke(null, arguments);
-                if (!Equals(current.GetValue(null, null), triple))
-                    throw new InvalidOperationException("The original Gameflow did not enter Triple speed.");
+                Enum.Parse(speed, "Pause"), Enum.Parse(speed, "Normal"),
+                Enum.Parse(speed, "Double"), Enum.Parse(speed, "Triple")
+            };
+            return level =>
+            {
+                if (level < 0 || level >= speeds.Length)
+                    throw new ArgumentOutOfRangeException("level");
+                object requested = speeds[level];
+                set.Invoke(null, new[] { requested, source });
+                if (!Equals(current.GetValue(null, null), requested))
+                    throw new InvalidOperationException("The original Gameflow did not enter " + requested + " speed.");
             };
         }
     }

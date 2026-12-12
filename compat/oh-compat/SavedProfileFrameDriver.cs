@@ -11,6 +11,8 @@ namespace OpenHood.Compat
         private readonly ulong lotId;
         private readonly Func<bool> sceneReady;
         private bool clockRunning;
+        internal long Frames { get; private set; }
+        internal long Dispatches { get; private set; }
 
         internal SavedProfileFrameDriver(ulong lotId, Func<bool> sceneReady)
         {
@@ -43,10 +45,12 @@ namespace OpenHood.Compat
             ulong horizon = NextFrame();
             if (horizon > long.MaxValue)
                 throw new InvalidOperationException("Unable to advance the saved-world game clock.");
-            ManagedTaskBridge.AdvanceTo((long)horizon);
+            int dispatched = ManagedTaskBridge.AdvanceTo((long)horizon);
             ManagedTaskBridge.VerifySimClock();
             if (!sceneReady() || Render(lotId, ManagedTaskBridge.WorldSecondsOfDay()) == 0)
                 throw new InvalidOperationException("No completed rendered frame for the active saved lot.");
+            Frames = checked(Frames + 1);
+            Dispatches = checked(Dispatches + dispatched);
         }
 
         public void Dispose()

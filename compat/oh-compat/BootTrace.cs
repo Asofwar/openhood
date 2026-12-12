@@ -194,8 +194,7 @@ namespace OpenHood.Compat
         {
             try
             {
-                bool profile = UsesTracy() && string.IsNullOrEmpty(
-                    Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE"));
+                bool profile = UsesTracy() && !SavedProfileRequested() && !LiveWindowRequested();
                 if (!profile)
                     return RunStartup();
 
@@ -226,37 +225,103 @@ namespace OpenHood.Compat
             }
         }
 
+        private static SavedProfileFrameDriver liveDriver;
+
         /// <summary>Verifies the live save and returns the profiling target in game ticks.</summary>
         public static long PrepareSavedProfile()
         {
-            var target = SavedProfileWorkload.Prepare();
+            try
+            {
+                var target = SavedProfileWorkload.Prepare();
+                if (UsesTracy())
+                    WaitForProfile();
+                return target;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.GetBaseException());
+                throw;
+            }
+        }
+
+        /// <summary>Opens one trace interval on the same Mono driver thread for both presentation modes.</summary>
+        public static void BeginSavedFrames()
+        {
             if (UsesTracy())
-                WaitForProfile();
-            return target;
+                ProfileWorkload(1);
+        }
+
+        /// <summary>Reads the current selection for the window without changing the game camera.</summary>
+        public static long SelectedActorGuid()
+        {
+            return SavedProfileWorkload.SelectedActorGuid();
+        }
+
+        /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
+        public static long AdvanceSavedFrame(int speed)
+        {
+            try { return SavedProfileWorkload.Advance(speed); }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.GetBaseException());
+                throw;
+            }
         }
 
         /// <summary>Measures ordinary live frames and returns the observed game tick delta.</summary>
         public static long RunSavedProfile()
         {
-            bool tracy = UsesTracy();
-            if (tracy)
-                ProfileWorkload(1);
-            try
+            try { return SavedProfileWorkload.Run(); }
+            catch (Exception error)
             {
-                return SavedProfileWorkload.Run();
-            }
-            finally
-            {
-                if (tracy)
-                    ProfileWorkload(0);
+                Console.Error.WriteLine(error.GetBaseException());
+                throw;
             }
         }
 
-        /// <summary>Allows the optional Tracy collector to finish its capture.</summary>
-        public static void FinishSavedProfile()
+        /// <summary>Counts the completed live frames, excluding startup and detail renders.</summary>
+        public static long SavedFrameCount()
+        {
+            return liveDriver.Frames;
+        }
+
+        /// <summary>Stops the driver and reports the number of live scheduler dispatches.</summary>
+        public static long FinishSavedProfile()
+        {
+            SavedProfileWorkload.Finish();
+            long dispatches = liveDriver.Dispatches;
+            liveDriver = null;
+            FinishSavedTrace();
+            return dispatches;
+        }
+
+        private static void FinishSavedTrace()
         {
             if (UsesTracy())
-                FinishProfile();
+            {
+                ProfileWorkload(0);
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_TRACY_READY")))
+                    FinishProfile();
+                else
+                {
+                    // The isolated process owns detached Mono workers, so manual profiler
+                    // shutdown is unsafe. Let the Tracy socket worker send the final zone.
+                    // The parent verifies the completed window and all frame counts.
+                    Thread.Sleep(500);
+                    if (ProfileConnected() != 1)
+                        throw new InvalidOperationException("Tracy disconnected before the live workload finished.");
+                }
+            }
+        }
+
+        private static bool SavedProfileRequested()
+        {
+            return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE"));
+        }
+
+        private static bool LiveWindowRequested()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_LIVE") == "1";
         }
 
         private static bool UsesTracy()
@@ -431,7 +496,8 @@ namespace OpenHood.Compat
 
         private static void RegisterLiveSavedProfile()
         {
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE")))
+            bool profile = SavedProfileRequested();
+            if (!profile && !LiveWindowRequested())
                 return;
             var scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
@@ -439,9 +505,15 @@ namespace OpenHood.Compat
             var gameplay = scope.Household.GetType().Assembly;
             var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
             var lotId = (ulong)ReadField(scope.Household, "mLotId");
-            SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
+            liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
                 lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
-                    && !Volatile.Read(ref scope.Prepared) && isLive());
+                    && !Volatile.Read(ref scope.Prepared) && isLive(),
+                () =>
+                {
+                    CheckSavedLookupFailure(scope);
+                    if (CanPostLoad(scope.Reader) != 1)
+                        throw new InvalidOperationException("The live saved world requested an unsupported native operation.");
+                }, profile);
         }
 
         private static void VerifySavedWorldNotifications(Type world)
@@ -1854,6 +1926,10 @@ namespace OpenHood.Compat
             {
                 if (StartProfile() != 1)
                     throw new InvalidOperationException("Rebuild the generated native DLL with -p oh-scriptcore --features tracy.");
+
+                string ready = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_TRACY_READY");
+                if (!string.IsNullOrEmpty(ready))
+                    System.IO.File.Open(ready, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write).Dispose();
 
                 Stopwatch timeout = Stopwatch.StartNew();
                 while (timeout.ElapsedMilliseconds < 10000)

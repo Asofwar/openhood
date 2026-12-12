@@ -48,22 +48,47 @@ rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace -
 
 По умолчанию на загрузку и замер вместе отводится час реального времени.
 Лимит можно изменить через `--script-boot-seconds`.
-Для захвата Tracy в том же окне добавь `--script-boot-profile` и подключи
-локальный сборщик. Замер начинается после успешной загрузки и регистрации
+Параметр [`--script-boot-live`](../scriptcore/LiveSession.md) открывает окно участка.
+Без него тот же драйвер рисует кадры во внеэкранную текстуру.
+Замер начинается после успешной загрузки и регистрации
 цикла живой сцены. До регистрации движок должен дождаться завершения
 `SceneReadyTask` и проверить, что штатный `Household.ActiveHousehold`
 ссылается на семью выбранного сохранения. Ускорение запрашивается у этого
 же цикла, а его завершённые кадры дают отсчёты `SimClock.CurrentTicks`.
-После достижения 50 часов хост сохраняет `saved-profile.json` с длительностью
-и показателями памяти, а также `mono-profile.json` с результатом Mono.
+После достижения 50 часов хост сохраняет `saved-profile.json` с длительностью,
+показателями памяти, числом завершённых кадров `frames` и числом запусков задач
+`task_dispatches`, а также `mono-profile.json` с результатом Mono.
+В `live-stages.log` видны этапы загрузки и продвижение игрового времени.
 
-Для сводки передай результаты Mono и Tracy из этого же прогона. Переменные
-`$csv` и `$timeline` указывают на агрегат и интервалы
-[экспорта Tracy](native-profiling.md#управляемые-кадры-нативное-время-и-ожидания-на-одной-шкале).
+Для совместного замера Mono и Tracy используй
+[DLL с функцией tracy](native-profiling.md#сборка-и-запуск)
+и каталог с `tracy-capture.exe` и `tracy-csvexport.exe` из
+[Tracy 0.15.0](https://github.com/wolfpld/tracy/releases/tag/v0.15.0).
+Обе выгрузки и профиль Mono должны относиться к одному запуску.
 
 ```powershell
-rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- profile-summary --mono (Join-Path $out 'mono-profile.json') --tracy $csv --tracy-timeline $timeline --saved-window (Join-Path $out 'saved-profile.json')
+$tracy = 'D:/Tools/tracy-0.15.0'
+$slot = 'D:/OpenHood/P01-Saves/Family.sims3'
+$out = Join-Path $PWD ('p01-profile-' + [guid]::NewGuid().ToString('N'))
+rtk proxy cargo run --locked -p openhood --bin openhood -- --script-boot-trace --script-boot-save $slot --script-boot-saved-profile --script-boot-seed 1 --script-boot-tracy-tools $tracy --script-boot-output $out
+if ($LASTEXITCODE -ne 0) { throw "Проверь $out/report.md и $out/tracy.log" }
+$csv = Join-Path $out 'cpu.csv'
+$timeline = Join-Path $out 'cpu-timeline.csv'
+rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- profile-summary --mono (Join-Path $out 'mono-profile.json') --tracy $csv --tracy-timeline $timeline --saved-window (Join-Path $out 'saved-profile.json') | Set-Content -LiteralPath (Join-Path $out 'profile-summary.md') -Encoding UTF8
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось построить сводку' }
 ```
+
+Хост выбирает локальный порт и запускает сборщик, когда клиент Tracy готов
+после активации сохранения. Только подключение сборщика разрешает начало замера.
+Параметр [`-s` сборщика](https://github.com/wolfpld/tracy/blob/v0.15.0/capture/src/capture.cpp)
+не задаётся. Сборщик сохраняет `profile.tracy` при выходе дочернего процесса.
+Хост запускает экспорт и проверяет в агрегате одну завершённую зону
+`oh-scriptcore::profile_workload` и как минимум одну отправку
+`oh-scriptcore::saved_lot_submission` на каждый завершённый кадр.
+Зона отправки охватывает работу CPU до ожидания GPU на потоке рендера.
+Она использует тот же клиент и часы Tracy, что и нативные вызовы и границы
+управляемых кадров. Если сборщик или экспорт завершился с ошибкой, запуск
+возвращает ненулевой код.
 
 Сводка проверяет, что отсчитан весь заданный интервал, и показывает
 изменение памяти между началом и концом живого замера. Доли первых
@@ -71,8 +96,8 @@ rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- profile-summary --mo
 суммированного по потокам. При потерях событий сводка предупреждает,
 что рейтинг может измениться.
 
-Текущий загрузчик останавливается перед завершением активации сохранения.
-Команда возвращает ошибку загрузки и сохраняет `report.md` с диагностикой.
-Артефакты 50-часового замера появляются после завершения живого окна.
+При ошибке активации команда сохраняет диагностику в `report.md` и завершает
+работу без профиля. Для полного замера требуются весь интервал игровых часов,
+завершённые кадры и хотя бы одно исполнение задачи в живой сцене.
 
 [Проверка пользовательских сохранений и границы текущего прогона](baseline.md#доступность-сохранения).

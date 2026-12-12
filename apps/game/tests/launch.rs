@@ -162,6 +162,45 @@ fn script_boot_save_returns_child_failure_and_keeps_the_report() -> anyhow::Resu
 }
 
 #[test]
+fn live_window_cannot_bypass_failed_save_activation() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let slot = temp.path().join("Family.sims3");
+    fs::create_dir(&slot)?;
+    for profile in [false, true] {
+        let directory = temp.path().join(if profile { "profile" } else { "live" });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_openhood"));
+        if profile {
+            cmd.arg("--script-boot-saved-profile");
+        }
+        let output = cmd
+            .args([
+                "--script-boot-live",
+                "--script-boot-trace",
+                "--script-boot-save",
+            ])
+            .arg(&slot)
+            .arg("--script-boot-output")
+            .arg(&directory)
+            .env_remove("OPENHOOD_GAME_DIR")
+            .output()?;
+        assert!(!output.status.success());
+        let report = fs::read_to_string(directory.join("report.md"))?;
+        assert!(report.contains("set OPENHOOD_GAME_DIR"));
+        let stages = fs::read_to_string(directory.join("live-stages.log"))?;
+        assert!(stages.contains("read host configuration"));
+        assert!(!stages.contains("Live simulation"));
+        assert!(!report.contains("live frame"));
+        assert_eq!(
+            report.contains("No completed 50-hour profiling window."),
+            profile
+        );
+        assert!(!directory.join("saved-profile.json").exists());
+        assert!(!directory.join("mono-profile.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn saved_profile_keeps_the_load_error_and_writes_no_capture() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("profile");
