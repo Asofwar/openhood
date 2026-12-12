@@ -1,0 +1,278 @@
+//! Sim-specific creation data is applied before the managed constructor runs.
+
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{sim_presets, types};
+use oh_world::native_objects::NativeSpatialComponents;
+
+use super::{component_queries::SavedComponents, shape_for_flags, Reader, StagedObject, READERS};
+use crate::{resources, sim_models};
+
+/// Only components present on the catalog entry receive these properties.
+pub(crate) struct CreatedSim {
+    pub(crate) rig: Option<Tgi>,
+    pub(crate) outfit: Option<Tgi>,
+    pub(crate) animation: bool,
+    pub(crate) steering: Option<u32>,
+    pub(crate) model: bool,
+    pub(crate) sacs: bool,
+    pub(crate) physics: bool,
+}
+
+pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
+    let outfit = sim.outfit.context("Sim component has no outfit")?;
+    let (bytes, flags) = resources::with_outfit(outfit, |bytes| {
+        let outfit = sim_presets::parse_simo(bytes)?;
+        Ok((bytes.to_vec(), outfit.appearance.age_gender_species()))
+    })?;
+    let rig = if sim.animation {
+        let key = sim
+            .rig
+            .filter(|key| key.type_id != 0 || key.group != 0 || key.instance != 0)
+            .or_else(|| resources::outfit_rig(flags))
+            .context("no rig for the created Sim")?;
+        ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
+        Some(key)
+    } else {
+        None
+    };
+    let shape = if sim.physics {
+        Some(shape_for_flags(Some(flags)).context("no spatial body for the created Sim")?)
+    } else {
+        None
+    };
+
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+        .context("the Sim's world has changed")?;
+    let guid = object.guid;
+    ensure!(
+        reader
+            .dynamic
+            .get(&guid)
+            .is_some_and(|dynamic| !dynamic.published)
+            && reader.world.handle_for_guid(guid) == Some(object.handle)
+            && !reader.components.contains_key(&guid),
+        "the Sim is not a new reservation"
+    );
+    let components = NativeSpatialComponents {
+        sim: true,
+        model: sim.model,
+        steering: sim.steering.is_some(),
+        steering_kind: sim.steering.unwrap_or_default(),
+        physics_visible_for_los: sim.physics.then_some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    ensure!(
+        reader
+            .world
+            .configure_dynamic_sim(object.handle, components, sim.sacs),
+        "cannot bind Sim components"
+    );
+    if sim.model {
+        sim_models::add(
+            reader.handle,
+            sim_models::SavedSim {
+                guid,
+                outfit: Some(outfit),
+                bytes: Some(bytes),
+            },
+        )?;
+    }
+    reader
+        .components
+        .insert(guid, SavedComponents::created_sim(outfit, sim.animation));
+    if let Some(rig) = rig {
+        reader.animation_rigs.insert(guid, (rig, false));
+    }
+    if let Some(shape) = shape {
+        reader.spatial_shapes.insert(guid, shape);
+    }
+    Ok(())
+}
+
+/// The reservation may have acquired tracks or drivers during managed construction.
+pub(super) fn remove(reader: &mut Reader, guid: u64) {
+    if reader.components.remove(&guid).is_none() {
+        return;
+    }
+    reader.animation_rigs.remove(&guid);
+    reader.spatial_shapes.remove(&guid);
+    reader.spatial_guids.retain(|&candidate| candidate != guid);
+    reader.reset_requests.remove(&guid);
+    reader.scene_entries.remove(&guid);
+    super::release_sacs_drivers(reader, guid);
+    sim_models::forget(guid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader as reader;
+    use oh_assets::{character_assembly, AssetServer};
+    use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+    use std::sync::{Arc, PoisonError};
+
+    const OUTFIT: Tgi = Tgi {
+        type_id: types::SIMO,
+        group: 24,
+        instance: 340,
+    };
+    const RIG: Tgi = Tgi {
+        type_id: types::RIG,
+        group: 81,
+        instance: 97,
+    };
+
+    fn request() -> CreatedSim {
+        CreatedSim {
+            rig: Some(RIG),
+            outfit: Some(OUTFIT),
+            animation: true,
+            steering: Some(1),
+            model: true,
+            sacs: true,
+            physics: true,
+        }
+    }
+
+    fn reserve() -> Result<StagedObject> {
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 33,
+        };
+        reader::stage_object(
+            catalog,
+            None,
+            None,
+            true,
+            Appearance::from_catalog(true, false),
+        )
+    }
+
+    #[test]
+    fn created_outfit_reaches_the_frame_and_is_removed_on_rollback_or_destroy() -> Result<()> {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _models = sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fixture = sim_models::tests::outfit_package(OUTFIT)?;
+        let root = tempfile::tempdir()?;
+        let package = root.path().join("parts.package");
+        std::fs::write(&package, &fixture)?;
+        let data = Arc::new(oh_dbpf::Package::from_bytes(fixture)?);
+        let _mount = crate::save_resource_scope::mount_saved_world(data, None, None)?;
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let owner = world.handle();
+        let jobs = sim_models::begin(owner, [18]);
+        let guids = || sim_models::snapshot(owner, |guid, _| Some(guid));
+
+        let failed = reserve()?;
+        let wrong = CreatedSim {
+            rig: Some(OUTFIT),
+            ..request()
+        };
+        assert!(stage_sim(failed, wrong).is_err());
+        assert!(jobs.try_recv().is_err());
+        reader::rollback_object(failed);
+        let cancelled = reserve()?;
+        stage_sim(cancelled, request())?;
+        assert_eq!(reader::static_slot_rig(cancelled.guid), Some(RIG));
+        assert_eq!(guids(), [18, cancelled.guid]);
+        reader::rollback_object(cancelled);
+        assert_eq!(guids(), [18]);
+        assert_eq!(reader::static_slot_rig(cancelled.guid), None);
+
+        let actor = reserve()?;
+        let guid = actor.guid;
+        stage_sim(actor, request())?;
+        assert_eq!(
+            resources::managed_key(reader::component_queries::outfit(guid)),
+            OUTFIT
+        );
+        assert_eq!(reader::set_human_spatial(guid), 1);
+        assert_eq!(reader::component_queries::has_animation(guid, 2), 0);
+        assert!(reader::publish_object(actor));
+        assert!(stage_sim(actor, request()).is_err());
+        assert_eq!(guids(), [18, guid]);
+        assert!(reader::sim_frame(23).unwrap().is_empty());
+        let vfs = oh_vfs::Vfs::with_cache(
+            vec![oh_vfs::Source::new(package, 0)],
+            &root.path().join("idx"),
+        )?;
+        let mut server = AssetServer::new(vfs, 1, 1 << 20)?;
+        character_assembly::register(&mut server)?;
+        // Deliver even the cancelled work to check that a late completion is harmless.
+        let queued = [jobs.try_recv()?, jobs.try_recv()?];
+        assert!(queued.iter().all(|job| job.bytes.is_some()));
+        assert_eq!(sim_models::assemble(&server, owner, &queued).built, 2);
+        assert_eq!(guids(), [18, guid]);
+        let position = [3., 4., 5.];
+        assert_eq!(
+            reader::add_object_to_managers(guid, 77, position, [0., 0., 1.]),
+            1
+        );
+        reader::world_object_set_position(guid, reader::DETACHED_POSITION, 0);
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            assert!(!reader.spatial_guids.contains(&guid));
+            assert!(reader.spatial_shapes.contains_key(&guid));
+        }
+        assert_eq!(
+            reader::add_object_to_managers(guid, 77, position, [0., 0., 1.]),
+            1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            assert!(reader.spatial_guids.contains(&guid));
+            reader.locations.insert(
+                guid,
+                reader::SavedPlacedLocation {
+                    lot: 23,
+                    level: 2,
+                    room: Some(1),
+                },
+            );
+        }
+        reader::set_dynamic_hidden(guid, 1);
+        assert!(reader::sim_frame(23).unwrap().is_empty());
+        reader::set_dynamic_hidden(guid, 0);
+        let nodes = reader::sim_frame(23).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].rig, Some(RIG));
+        assert_eq!(nodes[0].level, 2);
+        assert_eq!(nodes[0].world.unwrap()[3], position);
+        assert!(matches!(nodes[0].state, sim_models::State::Built(_)));
+        assert_eq!(reader::destroy_dynamic(guid), Some(true));
+        assert_eq!(guids(), [18]);
+        assert!(reader::sim_frame(23).unwrap().is_empty());
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        for id in [guid, cancelled.guid] {
+            assert!(!reader.components.contains_key(&id));
+            assert!(!reader.animation_rigs.contains_key(&id));
+            assert!(!reader.spatial_shapes.contains_key(&id));
+            assert!(!reader.spatial_guids.contains(&id));
+        }
+        Ok(())
+    }
+}

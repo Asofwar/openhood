@@ -1,4 +1,4 @@
-//! Version 7 Species Definitions collision dimensions used by the CAS service.
+//! Version 7 Species Definitions rigs and collision dimensions used by the CAS service.
 
 use std::collections::BTreeMap;
 
@@ -58,7 +58,7 @@ pub fn species_box(bytes: &[u8], flags: u32) -> Result<Option<SpeciesBox>, Error
     }
     let priorities = lookup_keys(flags);
     let mut best = None;
-    read_rows(bytes, |row_key, fields| {
+    read_rows(bytes, |row_key, _, fields| {
         if let Some(rank) = priorities.iter().position(|&key| key == row_key) {
             if best.map_or(true, |(best_rank, _)| rank <= best_rank) {
                 best = Some((rank, fields));
@@ -132,7 +132,10 @@ fn lookup_keys(flags: u32) -> [u32; 5] {
     ]
 }
 
-fn read_rows<'a>(bytes: &'a [u8], mut visit: impl FnMut(u32, &'a [u8])) -> Result<(), Error> {
+fn read_rows<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(u32, &'a [u8], &'a [u8]),
+) -> Result<(), Error> {
     let mut reader = Reader::new(bytes, "Species Definitions");
     let version = reader.word()?;
     if version != 7 {
@@ -142,10 +145,10 @@ fn read_rows<'a>(bytes: &'a [u8], mut visit: impl FnMut(u32, &'a [u8])) -> Resul
     for _ in 0..row_count {
         let row_key = reader.word()?;
         let [rig_length] = reader.array()?;
-        reader.skip(usize::from(rig_length))?;
+        let rig = reader.take(usize::from(rig_length))?;
         let [pose_length] = reader.array()?;
         reader.skip(usize::from(pose_length))?;
-        visit(row_key, reader.take(ROW_FIELDS_SIZE)?);
+        visit(row_key, rig, reader.take(ROW_FIELDS_SIZE)?);
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Trailing);
@@ -153,12 +156,68 @@ fn read_rows<'a>(bytes: &'a [u8], mut visit: impl FnMut(u32, &'a [u8])) -> Resul
     Ok(())
 }
 
-/// CAS dimensions for routing. A conflict in one group leaves the other usable.
-pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, RouteDimensions>);
+/// CAS rigs and dimensions. A conflict in one field leaves the others usable.
+pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, SpeciesRow>);
 
-struct RouteDimensions {
+struct SpeciesRow {
+    rig: Option<Tgi>,
     rect: Option<[f32; 4]>,
     steering: Option<[f32; 3]>,
+}
+
+/// A named resource can end in an explicit hexadecimal hash after the last underscore.
+fn explicit_hash(name: &str, wide: bool) -> Option<u64> {
+    let suffix = name.rsplit('_').next()?;
+    let hex = match suffix
+        .strip_prefix("0x")
+        .or_else(|| suffix.strip_prefix("0X"))
+    {
+        Some(hex) => hex,
+        None if suffix.as_bytes().first()?.is_ascii_digit() => suffix,
+        None => return None,
+    };
+    if hex.len() != 8 && !(wide && hex.len() == 16) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// The table uses ASCII resource names, optionally qualified as group!instance.ext.
+fn rig_key(bytes: &[u8]) -> Option<Tgi> {
+    if bytes.is_empty() || !bytes.is_ascii() {
+        return None;
+    }
+    let name = std::str::from_utf8(bytes).ok()?.split('.').next()?;
+    let (group, name) = match name.split_once('!') {
+        Some((group, name)) => {
+            let group = if group.is_empty() {
+                u32::MAX
+            } else if let Some(value) = explicit_hash(group, false) {
+                value as u32
+            } else {
+                let hash = group.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+                    hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+                });
+                (hash & 0x00ff_ffff) ^ (hash >> 24)
+            };
+            (group, name)
+        }
+        None => (0, name),
+    };
+    let instance = if name.is_empty() {
+        u64::MAX
+    } else {
+        explicit_hash(name, true).unwrap_or_else(|| {
+            name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
+            })
+        })
+    };
+    Some(Tgi {
+        type_id: crate::types::RIG,
+        group,
+        instance,
+    })
 }
 
 fn merge<const N: usize>(current: &mut Option<[f32; N]>, incoming: [f32; N]) {
@@ -173,22 +232,29 @@ impl DynamicAvoidanceDefinitions {
         let mut definitions = BTreeMap::new();
         for bytes in resources {
             let mut rows = BTreeMap::new();
-            read_rows(bytes, |key, fields| {
+            read_rows(bytes, |key, name, fields| {
                 let number = |offset: usize| {
                     f32::from_le_bytes(fields[offset..offset + 4].try_into().unwrap())
                 };
                 let [forward, backward, width] = [40, 44, 48].map(number);
                 let steering = [24, 0, 20].map(number);
-                rows.insert(key, ([width, forward, width, -backward], steering));
+                rows.insert(
+                    key,
+                    (rig_key(name), [width, forward, width, -backward], steering),
+                );
             })?;
-            for (key, (rect, steering)) in rows {
+            for (key, (rig, rect, steering)) in rows {
                 definitions
                     .entry(key)
-                    .and_modify(|previous: &mut RouteDimensions| {
+                    .and_modify(|previous: &mut SpeciesRow| {
+                        if previous.rig != rig {
+                            previous.rig = None;
+                        }
                         merge(&mut previous.rect, rect);
                         merge(&mut previous.steering, steering);
                     })
-                    .or_insert(RouteDimensions {
+                    .or_insert(SpeciesRow {
+                        rig,
                         rect: Some(rect),
                         steering: Some(steering),
                     });
@@ -197,8 +263,21 @@ impl DynamicAvoidanceDefinitions {
         Ok(Self(definitions))
     }
 
-    fn selected(&self, flags: u32) -> Option<&RouteDimensions> {
+    fn selected(&self, flags: u32) -> Option<&SpeciesRow> {
         lookup_keys(flags).iter().find_map(|key| self.0.get(key))
+    }
+
+    /// Resolves a rig from the selected row, without guessing an age or species family.
+    pub fn rig(&self, flags: u32) -> Option<Tgi> {
+        self.selected(flags)?.rig
+    }
+
+    /// Reading a SIMO sets the rig on the age read and again on the species read.
+    /// A miss on the latter leaves the previously selected rig in the outfit.
+    pub fn outfit_rig(&self, flags: u32) -> Option<Tgi> {
+        self.selected(flags)
+            .or_else(|| self.selected(flags & AGE_MASK))?
+            .rig
     }
 
     /// Returns the two consecutive Vector2 values in the native Rect layout.
@@ -238,6 +317,45 @@ mod tests {
             bytes.extend([0; 12 * 4]);
         }
         bytes
+    }
+
+    #[test]
+    fn resolves_rigs_from_the_same_age_and_species_rows_as_the_body() {
+        let mut table = fixture(&[(0x120, [0.; 5]), (0x17f, [1.; 5]), (0x110, [2.; 5])]);
+        let stride = 4 + b"\x03rig\x04pose".len() + ROW_FIELDS_SIZE;
+        let second = 13 + stride;
+        table[second..second + 3].copy_from_slice(b"AGE");
+        let third = second + stride;
+        table[third..third + 3].copy_from_slice(b"RiG");
+        let all = DynamicAvoidanceDefinitions::read([table.as_slice()]).unwrap();
+        let rig = Tgi {
+            type_id: crate::types::RIG,
+            group: 0,
+            instance: 0xd8a2_cd18_6b7e_3a1d,
+        };
+        assert_eq!(all.rig(0x2110), Some(rig));
+        assert_eq!(all.rig(0), Some(rig));
+        assert_eq!(all.rig(0x1004), rig_key(b"AGE"));
+        assert_ne!(all.rig(0x1004), Some(rig));
+        assert_eq!(all.rig(0x420), None);
+        assert_eq!(all.outfit_rig(0x420), Some(rig));
+        let mut conflict = table.clone();
+        conflict[third..third + 3].copy_from_slice(b"BAD");
+        let both = DynamicAvoidanceDefinitions::read([table.as_slice(), &conflict]).unwrap();
+        assert_eq!(both.rig(0x2110), None);
+        assert_eq!(both.outfit_rig(0x2110), None);
+        assert_eq!(both.rig(0), Some(rig));
+        assert_eq!(both.rect(0x2110), all.rect(0x2110));
+    }
+
+    #[test]
+    fn rig_names_can_specify_group_instance_and_extension() {
+        let key = rig_key(b"0x89abcdef!rig_0x0123456789ABCDEF.rig").unwrap();
+        assert_eq!(key.group, 0x89ab_cdef);
+        assert_eq!(key.instance, 0x0123_4567_89ab_cdef);
+        assert_eq!(rig_key(b"01234567").unwrap().instance, 0x0123_4567);
+        assert_eq!(rig_key(b"RIG.rig"), rig_key(b"rig"));
+        assert_eq!(rig_key(b""), None);
     }
 
     #[test]

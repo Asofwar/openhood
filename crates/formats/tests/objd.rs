@@ -569,6 +569,29 @@ fn objk_text(body: &mut Vec<u8>, key: &str, value: &str) {
 }
 
 #[test]
+fn reads_only_one_typed_steering_instance_from_an_object_key() {
+    let fixture = |tag: u8, count: u8, value: &str| {
+        let mut body = vec![0, count];
+        for _ in 0..count {
+            let offset = body.len() + 4 + "steeringInstance".len();
+            objk_text(&mut body, "steeringInstance", value);
+            body[offset] = tag;
+        }
+        body.push(0);
+        keyed_resource(7, body, &[])
+    };
+    let read = |tag, count, value| {
+        objd::parse_objk_steering_instance(&fixture(tag, count, value))
+            .map(|name| name.map(str::to_owned))
+    };
+    assert_eq!(read(3, 1, "Sim").unwrap().as_deref(), Some("Sim"));
+    assert_eq!(read(3, 0, "Sim").unwrap(), None);
+    assert!(read(3, 2, "Sim").is_err());
+    assert!(read(0, 1, "Sim").is_err());
+    assert!(read(3, 1, "S\0im").is_err());
+}
+
+#[test]
 fn visual_proxy_resolves_model_entries_and_skips_other_keys() {
     let model = Tgi {
         type_id: types::MODL,
@@ -604,6 +627,7 @@ proptest! {
         let _ = objd::parse_vpxy(&data);
         let _ = objd::parse_vpxy_bounds(&data);
         let _ = objd::parse_objk_visibility(&data);
+        let _ = objd::parse_objk_steering_instance(&data);
     }
 }
 
