@@ -57,6 +57,8 @@ fn portal_endpoint(record: &[u8], offset: usize) -> Result<PortalEndpoint, Error
 pub struct LotPlacement {
     id: u64,
     main_entrance: i32,
+    base_level: i32,
+    terrain_levels: u32,
     world_to_local: [f32; 16],
     local_to_world: [f32; 16],
     local_bounds: [f32; 4],
@@ -72,6 +74,12 @@ impl LotPlacement {
     /// The portal's owner GUID is `index << 16 | 0x1205`.
     pub fn main_entrance(&self) -> i32 {
         self.main_entrance
+    }
+
+    /// Whether terrain material footprints have already been built for this floor.
+    /// The mask is relative to the lowest saved level and is absent before version 10.
+    pub fn terrain_footprints_ready(&self, level: i32) -> bool {
+        self.terrain_levels & 1u32.wrapping_shl(level.wrapping_sub(self.base_level) as u32) != 0
     }
 
     /// The stored, padded lot bounds in the order min X, min Z, max X, max Z.
@@ -247,6 +255,9 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     let main_entrance = field(placement, 24)
         .map(i32::from_le_bytes)
         .ok_or(Error::Placement)?;
+    let base_level = field(placement, 36)
+        .map(i32::from_le_bytes)
+        .ok_or(Error::Placement)?;
     let world_to_local = read_affine(placement, 43).ok_or(Error::Placement)?;
     let local_to_world = read_affine(placement, 107).ok_or(Error::Placement)?;
     let local_bounds: [f32; 4] = floats(placement.get(bounds_offset..).ok_or(Error::Placement)?, 0)
@@ -254,6 +265,14 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     if local_bounds[0] > local_bounds[2] || local_bounds[1] > local_bounds[3] {
         return Err(Error::Placement);
     }
+    // The last of three optional placement words follows the variable area
+    // and edge tables. A bounds-only record has no such trailer.
+    let terrain_levels = match word(bytes, 8) {
+        Some(10 | 11) if placement.len() - bounds_offset >= 16 + 12 => {
+            u32::from_le_bytes(*placement.last_chunk().ok_or(Error::Placement)?)
+        }
+        _ => 0,
+    };
 
     // The geometry length includes its own version. The following trailer
     // starts with its version before the count validated above.
@@ -265,6 +284,8 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
         placement: LotPlacement {
             id,
             main_entrance,
+            base_level,
+            terrain_levels,
             world_to_local,
             local_to_world,
             local_bounds,

@@ -45,6 +45,8 @@ fn mounted<'a>(
 ) -> SavedSearchWorld<'a> {
     let world = SavedSearchWorld::new(objects, package, [0x77], sea, &|_, _| None).unwrap();
     world.lots[0].deck.products.lock().unwrap().extend([
+        (9, Some(1)),
+        (10, Some(1)),
         (11, Some(3)),
         (12, Some(3)),
         (15, Some(5)),
@@ -52,6 +54,52 @@ fn mounted<'a>(
         (17, None),
     ]);
     world
+}
+
+#[test]
+fn deck_points_require_compatible_sectors_even_at_tile_centres() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    for (cell, expected) in [
+        ([9, 10, 9, 10], true),
+        ([9, 10, 9, -1], false),
+        ([9, 11, 9, 10], false),
+        ([11; 4], false),
+        ([15; 4], false),
+        ([16; 4], false),
+        ([17; 4], true),
+        ([-1; 4], false),
+    ] {
+        let package = package(cell, 0, 0.);
+        let world = mounted(&objects, &package, None);
+        let lot = &world.lots[0];
+        assert_eq!(lot.is_deck([0.5, 0.5], 0), Ok(expected), "{cell:?}");
+        assert_eq!(lot.is_deck([0.5, 0.5], 1), Ok(false));
+    }
+}
+
+#[test]
+fn deck_points_check_both_sides_of_edges_and_all_corners_of_a_vertex() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = package([-1, 9, 10, -1], 1, 0.);
+    let world = mounted(&objects, &package, None);
+    let lot = &world.lots[0];
+    for point in [[1., 1.], [1., 0.25], [0.5, 1.], [0.75, 0.5], [0.5, 0.75]] {
+        assert_eq!(lot.is_deck(point, 1), Ok(true), "{point:?}");
+    }
+    for point in [
+        [0., 0.],
+        [1., 0.],
+        [0., 1.],
+        [0.1, 0.5],
+        [0.5, 0.5],
+        [f32::NAN, 0.],
+        [0., f32::INFINITY],
+        [-255., -255.],
+        [257., 257.],
+    ] {
+        assert_eq!(lot.is_deck(point, 1), Ok(false), "{point:?}");
+    }
+    assert_eq!(lot.is_deck([1., 1.], 257), Ok(false));
 }
 
 #[test]

@@ -49,6 +49,28 @@ fn fixture() -> Vec<u8> {
 }
 
 #[test]
+fn terrain_footprint_mask_counts_from_the_saved_basement() {
+    let mut bytes = fixture();
+    assert!(!lot_routing::parse(&bytes)
+        .unwrap()
+        .placement()
+        .terrain_footprints_ready(0));
+    bytes[16 + 36..16 + 40].copy_from_slice(&(-1i32).to_le_bytes());
+    bytes.splice(
+        16 + 223..16 + 223,
+        [0u32, 0, 2].into_iter().flat_map(u32::to_le_bytes),
+    );
+    bytes[12..16].copy_from_slice(&235u32.to_le_bytes());
+    for version in [9u32, 10, 11] {
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        let lot = lot_routing::parse(&bytes).unwrap().placement();
+        assert!(!lot.terrain_footprints_ready(-1));
+        assert_eq!(lot.terrain_footprints_ready(0), version >= 10);
+        assert!(!lot.terrain_footprints_ready(1));
+    }
+}
+
+#[test]
 fn transforms_with_saved_row_vector_affines_and_reads_boundary_portal_pair() {
     let bytes = fixture();
     let lot = lot_routing::parse(&bytes).unwrap();

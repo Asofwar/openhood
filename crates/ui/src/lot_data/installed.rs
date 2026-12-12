@@ -105,6 +105,7 @@ pub(super) struct CatalogParts {
     pub display_level: i32,
     pub instance: u64,
     pub heading: f32,
+    pub houseboat: bool,
     pub origin: [f32; 3],
     pub rooms: Option<rooms::RoomMembership>,
     pub roof: Option<roofs::RoofResources>,
@@ -342,6 +343,7 @@ pub(super) fn read_lot_with_ground_context(
             display_level: descriptor.display_level,
             instance: key.instance,
             heading: descriptor.heading,
+            houseboat: descriptor.houseboat,
             origin: descriptor.origin,
             rooms,
             roof,
@@ -776,6 +778,7 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
     pub native_ids: BTreeMap<u32, u64>,
+    pub hideable: BTreeSet<u32>,
     pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
     placements: usize,
     textures: BTreeSet<Tgi>,
@@ -922,6 +925,17 @@ fn read_objects(
             .copied()
             .filter(|key| key.type_id == types::RSLT);
         recipes.native_ids.insert(index, placement.prefix.id);
+        // The visual state already carries the inherited location bit and
+        // the inverse of the model's allowObjectHiding property.
+        if placement
+            .visual_state_flags
+            .is_some_and(|flags| flags & 0x1004 == 4)
+            && placement
+                .location
+                .is_none_or(|l| (-4..=5).contains(&l.level))
+        {
+            recipes.hideable.insert(index);
+        }
         if let Some(location) = placement.location {
             recipes.wall_locations.insert(index, location);
         }

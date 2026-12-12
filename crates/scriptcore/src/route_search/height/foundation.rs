@@ -105,6 +105,30 @@ impl Deck {
         .map_err(|_| Unsupported)
     }
 
+    /// A deck excludes pool and fountain products. A missing catalog record
+    /// for a present product cannot identify any of the excluded kinds.
+    pub(in crate::route_search) fn is_deck(
+        &self,
+        point: [f32; 2],
+        level: i32,
+    ) -> Result<bool, Unsupported> {
+        let Some(layer) = self.layer()? else {
+            return Ok(false);
+        };
+        visit(point, level, |cell, _| {
+            // A tile centre needs all four sectors, unlike a fountain probe.
+            let product = cell_product(&layer, self.levels, cell, false, &mut |p| self.kind(p))
+                .map_err(|_| Unsupported)?;
+            match product {
+                None => Ok(false),
+                Some(product) => Ok(!matches!(
+                    self.kind(product).map_err(|_| Unsupported)?,
+                    Some(3 | 5 | 6)
+                )),
+            }
+        })
+    }
+
     /// Fountain foundation on the sectors covered by the point.
     pub(crate) fn fountain(&self, point: [f32; 2], level: i32) -> Result<bool, Unsupported> {
         let Some(layer) = self.layer()? else {
@@ -263,15 +287,28 @@ fn edge_side([x0, z0]: [i8; 2], [x1, z1]: [i8; 2], level: i8) -> FoundationCell 
     }
 }
 
+fn cell_kind(
+    layer: &DeckFoundationLayer<'_>,
+    levels: [i32; 2],
+    cell: FoundationCell,
+    any: bool,
+    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
+) -> Result<Option<u32>> {
+    match cell_product(layer, levels, cell, any, kind)? {
+        Some(product) => kind(product),
+        None => Ok(None),
+    }
+}
+
 /// In "any" mode a conflict keeps the product found so far. Otherwise an
 /// empty or incompatible sector disqualifies the whole cell.
-fn cell_kind(
+fn cell_product(
     layer: &lot::floors::DeckFoundationLayer<'_>,
     [lowest, highest]: [i32; 2],
     cell: FoundationCell,
     any: bool,
     kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
-) -> Result<Option<u32>> {
+) -> Result<Option<i32>> {
     let level = i32::from(cell.level);
     if !(lowest..=highest).contains(&level) {
         return Ok(None);
@@ -305,9 +342,5 @@ fn cell_kind(
         }
         found = product;
     }
-    if found == -1 {
-        Ok(None)
-    } else {
-        kind(found)
-    }
+    Ok((found != -1).then_some(found))
 }

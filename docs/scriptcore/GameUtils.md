@@ -161,6 +161,17 @@ OpenHood один раз читает имена всех установленн
 Значения читает только отрисовка. OpenHood повторяет это поведение в
 `travel_settings.rs`.
 
+### Радиус локальной автономии
+
+`Sims3.Gameplay.Autonomy.Autonomy` передаёт в
+`GameUtils_UpdateLocalAutonomyRadiusDisplay(float32)` максимальную дистанцию
+локальной автономии при включённом `kShowLocalAutonomyRadius` и ноль при
+выключенном. В розничной версии 1.67.2 нативный обработчик сразу возвращает
+управление для любого аргумента. Эта же реализация обслуживает
+`GameUtils_ResetProfilerScopeAverages` и
+`RouteManager_SetCarSpeedGlobalMultiplier`. Вызов регистрируется в трассе.
+Он не меняет дистанцию самой автономии и не рисует окружность.
+
 ## Окно сцены
 
 `GameUtils_InitSceneWindowImpl` создаёт окно сцены и присоединяет его

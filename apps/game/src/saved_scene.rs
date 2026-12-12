@@ -16,7 +16,11 @@ use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
 use oh_scriptcore::{
-    saved_camera::{GetSavedCameraV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1},
+    lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
+    saved_camera::{
+        GetSavedCameraV1, GetWallCutawayFocusV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1,
+        GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+    },
     SavedLotSelection,
 };
 use oh_ui::lot_data::{
@@ -74,14 +78,19 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 struct LiveSceneSources {
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     particles: particles::Source,
+    focus: GetLotFocusV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     camera: GetSavedCameraV1,
+    wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
 }
 
 impl LiveSceneSources {
     fn load(library: &libloading::Library) -> Result<Self> {
         let particles = particles::Source::load(library)?;
+        // SAFETY: the versioned getter writes one LotFocusV1 synchronously.
+        let focus = *unsafe { library.get::<GetLotFocusV1>(GET_LOT_FOCUS_SYMBOL_V1) }
+            .context("find the active and focused lot getter")?;
         // SAFETY: ScriptCore exports the versioned clock visitor with this ABI.
         let clocks = *unsafe {
             library.get::<oh_scriptcore::clock_frame::VisitClockFrameV1>(
@@ -92,6 +101,10 @@ impl LiveSceneSources {
         // SAFETY: the DLL's versioned camera export writes one SavedCameraView.
         let camera = *unsafe { library.get::<GetSavedCameraV1>(GET_SAVED_CAMERA_SYMBOL_V1) }
             .context("find the active world camera")?;
+        // SAFETY: ScriptCore returns a snapshot by value for this versioned export.
+        let wall_focus =
+            *unsafe { library.get::<GetWallCutawayFocusV1>(GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1) }
+                .context("find the wall cutaway focus")?;
         let submission = if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|v| v == "1") {
             // SAFETY: the local native bridge brackets submissions with 1 and 0.
             Some(
@@ -104,10 +117,22 @@ impl LiveSceneSources {
         Ok(Self {
             sims: sims::load(library)?,
             particles,
+            focus,
             clocks,
             camera,
+            wall_focus,
             submission,
         })
+    }
+
+    fn lot_focus(self) -> Result<Option<LotFocusV1>> {
+        let mut state = LotFocusV1::default();
+        // SAFETY: this worker keeps the DLL loaded throughout the call.
+        match unsafe { (self.focus)(&mut state) } {
+            0 => Ok(None),
+            1 => Ok(Some(state)),
+            status => anyhow::bail!("cannot read the live lot selection (status {status})"),
+        }
     }
 
     fn applied_camera(self) -> Result<Option<SavedCameraView>> {
@@ -123,6 +148,20 @@ impl LiveSceneSources {
             status => anyhow::bail!("cannot read the saved camera (status {status})"),
         }
     }
+}
+
+fn cutaway_point(
+    view: BuildingView,
+    lot: u64,
+    rendered_level: impl FnOnce(i32) -> Option<u32>,
+    read: GetWallCutawayFocusV1,
+) -> Option<[f32; 3]> {
+    let BuildingView::Cutaway(level) = view else {
+        return None;
+    };
+    let focus = read();
+    (focus.lot != 0 && focus.lot == lot && rendered_level(focus.level) == Some(level))
+        .then_some(focus.world)
 }
 
 #[cfg(test)]
@@ -646,6 +685,13 @@ impl SavedSceneRenderer {
                 ),
             );
         }
+        let focus = match live {
+            Some((sources, _)) => sources.lot_focus()?,
+            None => None,
+        };
+        let focused_houseboat = focus
+            .and_then(|state| self.lots.get(&state.focus))
+            .map(|(_, lot, _)| lot.houseboat);
         let (_, lot, sims) = self
             .lots
             .get_mut(&lot_id)
@@ -655,6 +701,9 @@ impl SavedSceneRenderer {
             _ => Vec::new(),
         };
         lot.set_clock_poses(&poses);
+        lot.set_focus_visibility(focus.map_or(true, |state| {
+            state.visible(lot_id, lot.houseboat, focused_houseboat)
+        }));
         let pose = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,
@@ -685,6 +734,15 @@ impl SavedSceneRenderer {
             };
             (&self.target, camera, BuildingView::Exterior)
         };
+        let wall_focus = live.and_then(|(sources, _)| {
+            cutaway_point(
+                view,
+                lot_id,
+                |level| lot.level_id(level),
+                sources.wall_focus,
+            )
+        });
+        lot.set_wall_cutaway_focus(wall_focus);
         let particle_pass = match live {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
@@ -757,6 +815,25 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_focus_requires_the_same_lot_and_rendered_floor() {
+        extern "C" fn focus() -> oh_scriptcore::saved_camera::WallCutawayFocus {
+            oh_scriptcore::saved_camera::WallCutawayFocus {
+                lot: 85,
+                level: -1,
+                local: [2., 3.],
+                world: [17., 8., 14.],
+            }
+        }
+        let at = |view, lot| cutaway_point(view, lot, |n| (n == -1).then_some(2), focus);
+        assert_eq!(at(BuildingView::Cutaway(2), 85), Some(focus().world));
+        assert_eq!(at(BuildingView::Cutaway(2), 86), None);
+        assert_eq!(at(BuildingView::Cutaway(1), 85), None);
+        assert_eq!(at(BuildingView::WallsDown(2), 85), None);
+        assert_eq!(at(BuildingView::Exterior, 85), None);
+        assert_eq!(at(BuildingView::SavedExterior, 85), None);
+    }
 
     extern "system" fn spatial_ready(_: u64) -> i32 {
         Status::Complete as i32

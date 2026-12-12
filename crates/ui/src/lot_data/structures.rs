@@ -9,6 +9,7 @@ use oh_render::preview::{
 };
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
+mod cutaway;
 mod gables;
 mod walls;
 
@@ -102,6 +103,7 @@ pub struct Structures {
     materials: Vec<MaterialSpec>,
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
+    cutaway: cutaway::WallGrid,
     elevations: BTreeMap<u32, f32>,
     /// Lowest terrain height of the lot; a level below it is a basement.
     ground: f32,
@@ -236,6 +238,17 @@ impl Structures {
         roofs: RoofVisibility,
         visible: &mut Vec<usize>,
     ) -> Result<()> {
+        self.visible_parts_with_focus(eye, view, roofs, None, visible)
+    }
+
+    pub(super) fn visible_parts_with_focus(
+        &self,
+        eye: [f32; 3],
+        view: BuildingView,
+        roofs: RoofVisibility,
+        focus: Option<[f32; 3]>,
+        visible: &mut Vec<usize>,
+    ) -> Result<()> {
         let selected = match view {
             BuildingView::Exterior => None,
             BuildingView::SavedExterior => {
@@ -251,6 +264,10 @@ impl Structures {
             )),
         };
         let walls_down = matches!(view, BuildingView::WallsDown(_));
+        let cut = match (view, focus) {
+            (BuildingView::Cutaway(level), Some(point)) => self.cutaway.hidden(level, point, eye),
+            _ => BTreeSet::new(),
+        };
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
@@ -301,6 +318,9 @@ impl Structures {
             }
             if let Some((level, elevation)) = selected {
                 if part.level == level {
+                    if part.kind == StructureKind::Wall && cut.contains(&part.id) {
+                        return None;
+                    }
                     if !walls_down
                         && part
                             .cut_plane
@@ -865,6 +885,7 @@ pub(super) fn prepare_structures_with_details(
         materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
+        cutaway: cutaway::WallGrid::new(lot),
         elevations,
         ground: lot
             .terrain
@@ -1541,6 +1562,57 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn wall_focus_hides_incident_edges_only_in_the_open_cutaway() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(3);
+        let level = lot.walls[0].level;
+        let segments = [[[3, 4], [3, 3]], [[3, 4], [4, 4]], [[4, 4], [5, 4]]];
+        for (wall, [from, to]) in lot.walls.iter_mut().zip(segments) {
+            wall.level = level;
+            wall.room = None;
+            wall.from = from;
+            wall.to = to;
+            wall.openings.clear();
+        }
+        let mut structures = prepare_structures(&lot)?.unwrap();
+        // Isolate the focus pass from the camera-facing cut planes.
+        for part in &mut structures.parts {
+            part.cut_plane = None;
+        }
+        let ids = |view, focus| -> Result<BTreeSet<u32>> {
+            let mut visible = Vec::new();
+            structures.visible_parts_with_focus(
+                [6., 1., 3.25],
+                view,
+                RoofVisibility::Hidden,
+                focus,
+                &mut visible,
+            )?;
+            Ok(visible
+                .into_iter()
+                .map(|i| &structures.parts[i])
+                .filter(|p| p.kind == StructureKind::Wall)
+                .map(|p| p.id)
+                .collect())
+        };
+        let all = lot.walls.iter().map(|w| w.id).collect::<BTreeSet<_>>();
+        let point = Some([2.5, 1., 3.25]);
+        assert_eq!(ids(BuildingView::Cutaway(level), None)?, all);
+        assert_eq!(
+            ids(BuildingView::Cutaway(level), point)?,
+            BTreeSet::from([lot.walls[2].id])
+        );
+        for view in [
+            BuildingView::Exterior,
+            BuildingView::SavedExterior,
+            BuildingView::WallsDown(level),
+        ] {
+            assert_eq!(ids(view, point)?, ids(view, None)?);
+        }
+        Ok(())
     }
 
     #[test]

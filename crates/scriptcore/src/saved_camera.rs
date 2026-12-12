@@ -25,3 +25,18 @@ pub struct ScreenCameraPlanes {
 pub type SetManualCameraV1 = unsafe extern "C" fn(*const ScreenCameraPlanes) -> i32;
 
 pub const SET_MANUAL_CAMERA_SYMBOL_V1: &[u8] = b"openhood_set_manual_camera_v1\0";
+
+/// Last cutaway point and the lot and signed floor that received it.
+/// A zero lot means that no building is in focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct WallCutawayFocus {
+    pub lot: u64,
+    pub world: [f32; 3],
+    pub local: [f32; 2],
+    pub level: i32,
+}
+
+pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
+
+pub const GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_wall_cutaway_focus_v1\0";
