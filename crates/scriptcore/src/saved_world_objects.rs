@@ -21,6 +21,8 @@ const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;
 const FOOTPRINT: u32 = 0xc807_312a;
 const MODEL: u32 = 0x2954_e734;
+/// Native VisualState component.
+const VISUAL_STATE: u32 = 0x50b3_d17c;
 const EFFECT: u32 = 0x80d9_1e9e;
 const TREE: u32 = 0xc602_cd31;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
@@ -358,9 +360,12 @@ fn join_placement(
             model: prefix.components.contains(&MODEL),
             effect: prefix.components.contains(&EFFECT),
             tree: prefix.components.contains(&TREE),
-            query_visible: placement
-                .visual_state_flags
-                .is_some_and(|flags| flags & 1 != 0),
+            // A new index record admits queries; a VisualState component
+            // then sets that from its bit 0.
+            query_visible: match placement.visual_state_flags {
+                Some(flags) => flags & 1 != 0,
+                None => !prefix.components.contains(&VISUAL_STATE),
+            },
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
         #[cfg(native_stubs)]
@@ -666,7 +671,11 @@ mod tests {
                 object.visual_state,
                 (components.contains(&visual) || components.contains(&shown)).then_some((3, 4))
             );
-            assert_eq!(object.spatial.query_visible, components.contains(&shown));
+            let has_visual_state = components.iter().any(|part| part.0 == visual.0);
+            assert_eq!(
+                object.spatial.query_visible,
+                components.contains(&shown) || !has_visual_state
+            );
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
             assert_eq!(
                 object.lighting_dimmer,

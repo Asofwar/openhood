@@ -335,6 +335,34 @@ mod bridge {
         }
     }
 
+    /// The index record of a saved object's model box, as built when the
+    /// object joins its group on load: the box centre and bounding radius.
+    /// `None` when the object has no such record or OpenHood cannot build
+    /// it. A Sim, an object without a Model component and an object in a
+    /// parent's slot (whose record may be built in another way) give `None`,
+    /// as do models without readable bounds.
+    pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32)> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        if object.spatial.sim
+            || !object.spatial.model
+            || object.transform?.parent.is_some()
+            || reader.spatial_shapes.contains_key(&guid)
+        {
+            return None;
+        }
+        let bounds = reader
+            .world
+            .model_bounds_source(guid)
+            .or(object.visual)
+            .and_then(model_bounds)?;
+        let source = BodySource::Model {
+            bounds,
+            steering: object.spatial.steering,
+        };
+        let item = body(source, state(reader, guid)?)?;
+        Some((item.center, item.bound_squared.sqrt()))
+    }
+
     /// `World_CanSeeObjectImpl` (`0x78F090`).
     pub(crate) fn can_see_object(eye: [f32; 3], target: u64, pass_through: bool) -> i8 {
         let answer = {
@@ -364,7 +392,7 @@ mod bridge {
 }
 
 #[cfg(native_stubs)]
-pub(crate) use bridge::{can_see_object, unshaped_in_range};
+pub(crate) use bridge::{can_see_object, model_box_record, unshaped_in_range};
 
 #[cfg(test)]
 mod tests {
