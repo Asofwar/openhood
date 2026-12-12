@@ -18,6 +18,7 @@ internal static class Tests
             FrameWaitReportsMissingProducer();
             RegisteredFrameDeliversItsTaskResult();
             DetailedLotWaitRunsOnWorldPasses();
+            SceneReadinessWaitRegistersOnTheNextPass();
             return;
         }
         OrdersValuesAndKeepsEqualPrioritiesStable();
@@ -157,6 +158,24 @@ internal static class Tests
         });
         Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 1, "world query starts in a new pass");
         Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 2, "world manager absence reported");
+    }
+
+    private static void SceneReadinessWaitRegistersOnTheNextPass()
+    {
+        int callbacks = 0;
+        ManagedTaskBridge.Start(196, delegate
+        {
+            Action<ulong, object, int, bool> ready = (id, value, type, reset) =>
+            {
+                Check(id == 196 && value is bool && (bool)value && type == 4 && !reset,
+                    "scene readiness delivers boxed true to its task");
+                callbacks++;
+            };
+            ManagedTaskBridge.WaitForSceneReadiness(0x00200000, ready);
+        });
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 0, "scene wait registers on the next message pass");
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 0, "renderer polls the registered scene wait");
+        Check(ManagedTaskBridge.AdvanceTo(0) == 1 && callbacks == 1, "scene without building Sims is ready");
     }
 
     [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_set_frame_producer", ExactSpelling = true)]

@@ -811,6 +811,11 @@ fn native_forwarder(
                 &[],
                 "crate::boot_events::transition_to_not_in_world();",
             ),
+            // TS3W binds both load event markers to the bare `ret` at `0xC0FD60`.
+            ("ScriptCore.GameUtils", "GameUtils_BeginLoadEvent") => {
+                (Void, &[AbiKind::WideString], "let _ = _arg0;")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_EndLoadEvent") => (Void, &[], "{}"),
         ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
             Pointer,
             &[AbiKind::WideString],

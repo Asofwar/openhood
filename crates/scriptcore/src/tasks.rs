@@ -401,6 +401,32 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
     }
 }
 
+/// `0x6EEC60` gives a scene readiness waiter 60 seconds of wall time.
+const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `GameUtils_WaitForSceneReadiness` (`0xEC1C10`): the waiter registers on
+/// the next message pass (`0xB577AA16`, `0xEC1860`); the renderer then polls
+/// it (`0x6F3E90`) until no matching scene node is building (`0x6F3DC0`) or
+/// its deadline passes. Either way the task receives `true` (`0xEC1940`).
+#[no_mangle]
+pub extern "system" fn oh_task_wait_scene_readiness(pending_nodes: u32) -> i8 {
+    crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_scene_readiness", || {
+        vec![pending_nodes.into()]
+    });
+    if suspend(RunningTask::yield_until_next_pass) != 1 {
+        return -1;
+    }
+    let deadline = std::time::Instant::now() + SCENE_READINESS_TIMEOUT;
+    loop {
+        if suspend(RunningTask::yield_until_next_pass) != 1 {
+            return -1;
+        }
+        if pending_nodes == 0 || std::time::Instant::now() >= deadline {
+            return 1;
+        }
+    }
+}
+
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;

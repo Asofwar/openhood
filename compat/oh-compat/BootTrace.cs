@@ -792,6 +792,22 @@ namespace OpenHood.Compat
             return TryReleaseSavedObjects(nativeReaderHandle, ManagedTaskBridge.RetireParked);
         }
 
+        /// <summary>Counts the restored Sim objects; OpenHood builds no Sim scene models yet.</summary>
+        internal static uint SavedSimObjects()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return 0;
+            uint count = 0;
+            foreach (var entry in scope.Proxies)
+            {
+                object target = scope.Target.GetValue(entry.Value, null);
+                if (target != null && target.GetType().FullName == "Sims3.Gameplay.Actors.Sim")
+                    ++count;
+            }
+            return count;
+        }
+
         internal static ulong SavedHouseholdLot()
         {
             var scope = Volatile.Read(ref postLoadProxyScope);

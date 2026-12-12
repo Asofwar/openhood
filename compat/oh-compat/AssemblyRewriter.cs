@@ -113,13 +113,15 @@ namespace OpenHood.Compat
                     "WaitForFrameEvaluation");
                 bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
                     "WaitForDetailedLots");
+                bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
+                    "WaitForSceneReadiness");
                 bool enumHashRedirected = EnumSimpleHash.Redirect(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected
-                    && !frameWaitAdapted && !detailWaitAdapted && !enumHashRedirected && !continuationRedirected)
+                    && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
