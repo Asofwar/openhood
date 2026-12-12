@@ -59,6 +59,7 @@ struct SavedEffect;
 
 impl NativeObjects {
     pub fn mark_saved_effect(&mut self, guid: u64) {
+        self.bump_revision();
         if let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -80,6 +81,7 @@ impl NativeObjects {
         forward: [f32; 3],
         up: [f32; 3],
     ) -> bool {
+        self.bump_revision();
         let Some(handle) = self.handle_for_guid(guid) else {
             return false;
         };
@@ -108,6 +110,7 @@ impl NativeObjects {
         true
     }
     pub fn insert_effect(&mut self, guid: u64, effect: Effect) -> bool {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -126,12 +129,14 @@ impl NativeObjects {
     /// `Swarm_SetEffectColorScale` (`0x7771E0` -> `0x776ED0`) sends parameter
     /// 6 to the effect component; `None` when the object has no such component.
     pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
+        self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
         Some(())
     }
 
     pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {
+        self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         Some(self.world.get_mut::<Effect>(entity)?.transition(command))
     }

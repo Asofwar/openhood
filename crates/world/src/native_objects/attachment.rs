@@ -21,6 +21,7 @@ pub struct NativeSlotFrame {
 impl NativeObjects {
     /// Stops using the rest pose for slots whose parent has started animation.
     pub fn invalidate_resting_attachment_bones(&mut self, parent: u64) {
+        self.bump_revision();
         for child in self.dynamic.values() {
             let follows_parent = self
                 .world
@@ -44,6 +45,7 @@ impl NativeObjects {
         offset: NativeTransform,
         slot: NativeSlotFrame,
     ) -> bool {
+        self.bump_revision();
         let Some(parent) = offset.parent else {
             return false;
         };

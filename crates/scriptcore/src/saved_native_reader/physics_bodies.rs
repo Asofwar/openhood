@@ -24,6 +24,9 @@ pub(super) enum BodySource {
         bounds: [[f32; 3]; 2],
         steering: bool,
     },
+    /// Sim component of a non-human species: the species box from the CAS
+    /// Species Definitions, as its local centre and half extents.
+    Species { centre: [f32; 3], half: [f32; 3] },
 }
 
 /// World transform and flags of the object that owns the body.
@@ -37,60 +40,11 @@ pub(super) struct BodyState {
     pub(super) visible_for_los: bool,
 }
 
-/// Rotates a local vector by a unit quaternion as `0x94DBA0` does.
-fn rotate(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
-    let axis = [rotation[0], rotation[1], rotation[2]];
-    let cross = |a: [f32; 3], b: [f32; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let first = cross(axis, vector);
-    let twisted: [f32; 3] = std::array::from_fn(|i| first[i] + rotation[3] * vector[i]);
-    let second = cross(axis, twisted);
-    std::array::from_fn(|i| second[i] * 2.0 + vector[i])
-}
+use oh_world::native_objects::{rotate_vector as rotate, slot_rotation};
 
 /// Unit quaternion `x, y, z, w` of a rotation given by its world axes.
 pub(super) fn rotation_from_axes(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {
-    // Columns of the rotation are the local axes in world space.
-    let (m00, m11, m22) = (x[0], y[1], z[2]);
-    let trace = m00 + m11 + m22;
-    let quaternion = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        [
-            (y[2] - z[1]) / s,
-            (z[0] - x[2]) / s,
-            (x[1] - y[0]) / s,
-            s / 4.0,
-        ]
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        [
-            s / 4.0,
-            (y[0] + x[1]) / s,
-            (z[0] + x[2]) / s,
-            (y[2] - z[1]) / s,
-        ]
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        [
-            (y[0] + x[1]) / s,
-            s / 4.0,
-            (z[1] + y[2]) / s,
-            (z[0] - x[2]) / s,
-        ]
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        [
-            (z[0] + x[2]) / s,
-            (z[1] + y[2]) / s,
-            s / 4.0,
-            (x[1] - y[0]) / s,
-        ]
-    };
+    let quaternion = slot_rotation(x, y, z);
     let length = quaternion
         .iter()
         .map(|value| value * value)
@@ -137,6 +91,9 @@ pub(super) fn body(source: BodySource, state: BodyState) -> Option<IndexItem> {
                 },
             )
         }
+        BodySource::Species { centre, half } => {
+            (Shape::Box { half }, centre, squared_length(half), SIM_KIND)
+        }
     };
     let turned = rotate(state.rotation, offset);
     let flags = kind
@@ -181,6 +138,24 @@ mod tests {
             Shape::Capsule {
                 radius: 0.35,
                 half_height: 0.9
+            }
+        );
+    }
+
+    #[test]
+    fn species_boxes_turn_their_local_centre_with_the_sim() {
+        let source = BodySource::Species {
+            centre: [0.0, 0.25, -0.0375],
+            half: [0.1, 0.25, 0.2625],
+        };
+        // Half a turn about Y moves the centre to the other side.
+        let item = body(source, state([0.0, 1.0, 0.0, 0.0])).unwrap();
+        assert_eq!(item.center, [10.0, 2.25, 20.0 + 0.0375]);
+        assert_eq!(item.flags & 0xFF, 0x40);
+        assert_eq!(
+            item.shape,
+            Shape::Box {
+                half: [0.1, 0.25, 0.2625]
             }
         );
     }

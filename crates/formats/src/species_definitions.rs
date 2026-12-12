@@ -17,7 +17,6 @@ const AGE_MASK: u32 = 0x7F;
 const SPECIES_MASK: u32 = 0xCF00;
 const ADULT: u32 = 0x20;
 const HUMAN: u32 = 0x100;
-const LITTLE_DOG: u32 = 0x500;
 const ROW_FIELDS_SIZE: usize = 108;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,15 +27,33 @@ pub enum Error {
     Input(#[from] crate::rcol::Error),
     #[error("unexpected bytes after the Species Definitions rows")]
     Trailing,
-    #[error("invalid LittleDog collision box")]
+    #[error("invalid species collision box")]
     Shape,
 }
 
-/// Resolves the LittleDog collision box center in the Sim's local XYZ space.
+/// The collision box a Sim of a non-human species gets in the spatial index,
+/// in the Sim's local space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeciesBox {
+    /// Box centre relative to the Sim's position.
+    pub centre: [f32; 3],
+    /// Half extents.
+    pub half: [f32; 3],
+}
+
+/// Whether `flags` (CAS age, gender and species bits) name a species that
+/// gets the human capsule rather than a species box.
+pub fn is_human(flags: u32) -> bool {
+    matches!(flags & SPECIES_MASK, 0 | HUMAN)
+}
+
+/// Resolves the collision box of a non-human species.
 ///
-/// Returns `None` for a different species or a missing definition.
-pub fn little_dog_box_center(bytes: &[u8], flags: u32) -> Result<Option<[f32; 3]>, Error> {
-    if flags & SPECIES_MASK != LITTLE_DOG {
+/// Returns `None` for humans (species bits 0 or human). A species without a
+/// matching row gets the defaults the CAS service falls back to: 0.25 on
+/// each side and a height of 1.
+pub fn species_box(bytes: &[u8], flags: u32) -> Result<Option<SpeciesBox>, Error> {
+    if is_human(flags) {
         return Ok(None);
     }
     let priorities = lookup_keys(flags);
@@ -48,7 +65,58 @@ pub fn little_dog_box_center(bytes: &[u8], flags: u32) -> Result<Option<[f32; 3]
             }
         }
     })?;
-    best.map(|(_, fields)| box_center(fields)).transpose()
+    let dimensions = match best {
+        Some((_, fields)) => dimensions(fields)?,
+        None => Dimensions {
+            sides: [DEFAULT_SIDE; 4],
+            height: DEFAULT_HEIGHT,
+        },
+    };
+    dimensions.shape().map(Some)
+}
+
+/// Sides used when no row matches.
+const DEFAULT_SIDE: f32 = 0.25;
+/// Height used when no row matches.
+const DEFAULT_HEIGHT: f32 = 1.0;
+
+/// Row floats 1..=4 (+x, +z, -x, -z extents) and float 14 (height).
+struct Dimensions {
+    sides: [f32; 4],
+    height: f32,
+}
+
+impl Dimensions {
+    fn shape(&self) -> Result<SpeciesBox, Error> {
+        let [plus_x, plus_z, minus_x, minus_z] = self.sides;
+        let max = [plus_x, self.height, plus_z];
+        let min = [0.0 - minus_x, 0.0, 0.0 - minus_z];
+        let centre: [f32; 3] = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
+        let half: [f32; 3] = std::array::from_fn(|axis| (max[axis] - min[axis]) * 0.5);
+        if centre
+            .into_iter()
+            .chain(half)
+            .any(|value| !value.is_finite())
+        {
+            return Err(Error::Shape);
+        }
+        Ok(SpeciesBox { centre, half })
+    }
+}
+
+fn dimensions(fields: &[u8]) -> Result<Dimensions, Error> {
+    let float = |index: usize| -> Result<f32, Error> {
+        let start = index * std::mem::size_of::<f32>();
+        fields
+            .get(start..start + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(f32::from_le_bytes)
+            .ok_or(Error::Shape)
+    };
+    Ok(Dimensions {
+        sides: [float(1)?, float(2)?, float(3)?, float(4)?],
+        height: float(14)?,
+    })
 }
 
 fn lookup_keys(flags: u32) -> [u32; 5] {
@@ -126,48 +194,26 @@ impl DynamicAvoidanceDefinitions {
     }
 }
 
-fn box_center(fields: &[u8]) -> Result<[f32; 3], Error> {
-    let mut reader = Reader::new(fields, "Species Definitions collision dimensions");
-    let max_x = f32::from_le_bytes(reader.array()?);
-    let max_z = f32::from_le_bytes(reader.array()?);
-    let negative_min_x = f32::from_le_bytes(reader.array()?);
-    let negative_min_z = f32::from_le_bytes(reader.array()?);
-    reader.skip(9 * std::mem::size_of::<f32>())?;
-    let height = f32::from_le_bytes(reader.array()?);
-    let center = [
-        (max_x - negative_min_x) * 0.5,
-        height * 0.5,
-        (max_z - negative_min_z) * 0.5,
-    ];
-    let widths = [max_x + negative_min_x, height, max_z + negative_min_z];
-    if center.into_iter().any(|value| !value.is_finite())
-        || widths
-            .into_iter()
-            .any(|width| !width.is_finite() || width < 0.0)
-        || widths.into_iter().all(|width| width <= f32::EPSILON)
-    {
-        return Err(Error::Shape);
-    }
-    Ok(center)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Rows with floats 1..=4 set to the four sides and float 14 to the
+    /// height; float 0 is filled with a marker that must not be read.
     fn fixture(rows: &[(u32, [f32; 5])]) -> Vec<u8> {
         let mut bytes = 7_u32.to_le_bytes().to_vec();
         bytes.extend((rows.len() as u32).to_le_bytes());
-        for &(key, [max_x, max_z, negative_min_x, negative_min_z, height]) in rows {
+        for &(key, [plus_x, plus_z, minus_x, minus_z, height]) in rows {
             bytes.extend(key.to_le_bytes());
             bytes.extend(b"\x03rig\x04pose");
-            for number in [max_x, max_z, negative_min_x, negative_min_z] {
+            bytes.extend(99.0_f32.to_le_bytes());
+            for number in [plus_x, plus_z, minus_x, minus_z] {
                 bytes.extend(number.to_le_bytes());
             }
             bytes.extend([0; 9 * 4]);
             bytes.extend(height.to_le_bytes());
-            bytes.extend([0; 13 * 4]);
+            bytes.extend([0; 12 * 4]);
         }
         bytes
     }
@@ -178,19 +224,34 @@ mod tests {
             (0, [2.0, 2.0, 2.0, 2.0, 2.0]),
             (0x520, [2.0, 4.0, 6.0, 8.0, 10.0]),
         ]);
+        let centre = |flags| species_box(&bytes, flags).unwrap().map(|b| b.centre);
+        assert_eq!(centre(0x0001_0520), Some([-2.0, 5.0, -2.0]));
+        assert_eq!(centre(0x500), Some([-2.0, 5.0, -2.0]));
+        assert_eq!(centre(0x540), Some([0.0, 1.0, 0.0]));
+        assert_eq!(centre(0x420), Some([0.0, 1.0, 0.0]));
+        assert_eq!(centre(0x120), None);
+        assert_eq!(centre(0x20), None);
+    }
+
+    #[test]
+    fn little_dog_rows_give_the_game_box() {
+        let bytes = fixture(&[(0x520, [0.1, 0.225, 0.1, 0.3, 0.5])]);
+        let shape = species_box(&bytes, 0x520).unwrap().unwrap();
+        assert_eq!(shape.centre, [0.0, 0.25, (-0.3_f32 + 0.225) * 0.5]);
         assert_eq!(
-            little_dog_box_center(&bytes, 0x0001_0520).unwrap(),
-            Some([-2.0, 5.0, -2.0])
+            shape.half,
+            [(0.1_f32 + 0.1) * 0.5, 0.25, (0.225_f32 + 0.3) * 0.5]
         );
-        assert_eq!(
-            little_dog_box_center(&bytes, 0x500).unwrap(),
-            Some([-2.0, 5.0, -2.0])
-        );
-        assert_eq!(
-            little_dog_box_center(&bytes, 0x540).unwrap(),
-            Some([0.0, 1.0, 0.0])
-        );
-        assert_eq!(little_dog_box_center(&bytes, 0x420).unwrap(), None);
+        assert!((shape.centre[2] + 0.0375).abs() < 1e-6);
+        assert!((shape.half[2] - 0.2625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn species_without_a_row_take_the_defaults() {
+        let bytes = fixture(&[(0x110, [0.25, 0.25, 0.25, 0.25, 1.8])]);
+        let shape = species_box(&bytes, 0x520).unwrap().unwrap();
+        assert_eq!(shape.centre, [0.0, 0.5, 0.0]);
+        assert_eq!(shape.half, [0.25, 0.5, 0.25]);
     }
 
     #[test]
@@ -248,14 +309,14 @@ mod tests {
     #[test]
     fn rejects_truncated_rows_and_nonfinite_center() {
         let bytes = fixture(&[(0x520, [f32::NAN, 4.0, 6.0, 8.0, 10.0])]);
-        assert!(little_dog_box_center(&bytes[..bytes.len() - 1], 0x520).is_err());
-        assert!(little_dog_box_center(&bytes, 0x520).is_err());
+        assert!(species_box(&bytes[..bytes.len() - 1], 0x520).is_err());
+        assert!(species_box(&bytes, 0x520).is_err());
     }
 
     proptest! {
         #[test]
         fn incomplete_or_unrecognized_resources_do_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
-            let _ = little_dog_box_center(&bytes, 0x520);
+            let _ = species_box(&bytes, 0x520);
         }
     }
 }

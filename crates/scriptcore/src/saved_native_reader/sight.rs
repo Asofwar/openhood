@@ -33,6 +33,39 @@ pub(super) fn clears_range(point: [f32; 3], query: [f32; 3], radius: f32, extra:
     distance > limit * limit
 }
 
+/// What `Query_GetObjectsInRange` can answer for an object without a
+/// restored Sim shape and without a model box record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UnshapedReach {
+    /// The object or its pose is unknown: the answer stays open.
+    Unknown,
+    /// The object has no body: never in range.
+    Absent,
+    /// Out of range whenever the query clears `extra` past the point.
+    Point([f32; 3], f32),
+}
+
+impl UnshapedReach {
+    /// `Some(false)` when out of range, `None` when it may be in range.
+    pub(crate) fn in_range(self, query: [f32; 3], radius: f32) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::Absent => Some(false),
+            Self::Point(point, extra) => clears_range(point, query, radius, extra).then_some(false),
+        }
+    }
+
+    /// The reach sphere the query index files the object under.
+    pub(crate) fn reach(self) -> super::query_index::Reach {
+        use super::query_index::Reach;
+        match self {
+            Self::Unknown => Reach::Always,
+            Self::Absent => Reach::Never,
+            Self::Point(centre, extra) => Reach::Sphere { centre, extra },
+        }
+    }
+}
+
 /// Squared distance from a point to the segment.
 pub(super) fn segment_distance_squared(segment: [[f32; 3]; 2], point: [f32; 3]) -> f32 {
     let [start, end] = segment;
@@ -164,6 +197,53 @@ mod bridge {
         })
     }
 
+    /// Static slot chains compose the parent, slot and child as rigid
+    /// transforms. The fallback basis lacks the original rounding.
+    fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        if let Some(transform) = reader.world.saved_world_transform(guid) {
+            let state = BodyState {
+                position: transform.position,
+                rotation: transform.rotation,
+                shown: object.spatial.query_visible,
+                visible_for_los: reader.world.visible_for_los(guid),
+            };
+            return Some((state, true));
+        }
+        state(reader, guid).map(|state| (state, false))
+    }
+
+    /// The index record of a Sim's body and whether its centre is exact.
+    pub(crate) fn sim_record(
+        reader: &Reader,
+        guid: u64,
+        shape: SavedSpatialShape,
+    ) -> Option<(IndexItem, bool)> {
+        let source = match shape {
+            SavedSpatialShape::Human => BodySource::Human,
+            SavedSpatialShape::Species(species) => BodySource::Species {
+                centre: species.centre,
+                half: species.half,
+            },
+        };
+        let (state, exact) = query_state(reader, guid)?;
+        Some((body(source, state)?, exact))
+    }
+
+    /// The index record of a plant (Tree component, no Sim or Model): its
+    /// centre is the object's world position, and whether that is exact.
+    /// Objects with an effect component build an effect body first and are
+    /// left to [`unshaped_reach`].
+    pub(crate) fn tree_record(reader: &Reader, guid: u64) -> Option<([f32; 3], bool)> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let spatial = &object.spatial;
+        if !spatial.tree || spatial.sim || spatial.model || spatial.effect {
+            return None;
+        }
+        let (state, exact) = query_state(reader, guid)?;
+        Some((state.position, exact))
+    }
+
     /// VPXY bounds by model key; `None` when the proxy cannot be read.
     ///
     /// Saved keys name group 0 while the installed proxies sit in group 1,
@@ -235,7 +315,7 @@ mod bridge {
                         items.push(item);
                     }
                 }
-                Some(SavedSpatialShape::LittleDog(_)) => {
+                Some(SavedSpatialShape::Species(_)) => {
                     if near(state.position, UNSHAPED_REACH) {
                         return Err(Unsupported);
                     }
@@ -311,11 +391,32 @@ mod bridge {
         query: [f32; 3],
         radius: f32,
     ) -> Option<bool> {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let state = state(reader, guid)?;
-        let reach = |point: [f32; 3], extra: f32| clears_range(point, query, radius, extra);
-        if object.spatial.sim || reader.spatial_shapes.contains_key(&guid) {
-            return reach(state.position, UNSHAPED_REACH).then_some(false);
+        unshaped_reach(reader, guid).in_range(query, radius)
+    }
+
+    /// The body [`unshaped_in_range`] measures, independent of the query.
+    pub(crate) fn unshaped_reach(reader: &Reader, guid: u64) -> UnshapedReach {
+        let Some(object) = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+        else {
+            return UnshapedReach::Unknown;
+        };
+        let sim = object.spatial.sim || reader.spatial_shapes.contains_key(&guid);
+        let spatial = &object.spatial;
+        if !sim && !spatial.model && !spatial.effect && !spatial.tree {
+            // An object with no Sim, Model, effect or Tree component gets no
+            // record, wherever it stands.
+            return UnshapedReach::Absent;
+        }
+        let Some(state) = state(reader, guid) else {
+            return UnshapedReach::Unknown;
+        };
+        if sim || (!spatial.model && !spatial.effect) {
+            // A Sim without a restored shape, or a plant [`tree_record`]
+            // could not place.
+            return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         }
         let Some(bounds) = reader
             .world
@@ -323,15 +424,15 @@ mod bridge {
             .or(object.visual)
             .and_then(model_bounds)
         else {
-            return reach(state.position, UNSHAPED_REACH).then_some(false);
+            return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         };
         let source = BodySource::Model {
             bounds,
             steering: false,
         };
         match body(source, state) {
-            Some(item) => reach(item.center, 0.0).then_some(false),
-            None => Some(false),
+            Some(item) => UnshapedReach::Point(item.center, 0.0),
+            None => UnshapedReach::Absent,
         }
     }
 
@@ -344,9 +445,9 @@ mod bridge {
     /// The loader restores slot attachments within a manager before any
     /// object joins it, so a child's record stands at the parent's world
     /// pose times the slot's static frame times the child's local pose,
-    /// which `world_pose` composes. An attachment to a parent in another
+    /// which `saved_world_transform` composes. A parent in another
     /// group may be skipped on load, so such a child gives `None`.
-    pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32)> {
+    pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         if object.spatial.sim
             || !object.spatial.model
@@ -364,8 +465,9 @@ mod bridge {
             bounds,
             steering: object.spatial.steering,
         };
-        let item = body(source, state(reader, guid)?)?;
-        Some((item.center, item.bound_squared.sqrt()))
+        let (state, exact) = query_state(reader, guid)?;
+        let item = body(source, state)?;
+        Some((item.center, item.bound_squared.sqrt(), exact))
     }
 
     /// Whether every ancestor of a saved object lies in the object's own
@@ -416,7 +518,9 @@ mod bridge {
 }
 
 #[cfg(native_stubs)]
-pub(crate) use bridge::{can_see_object, model_box_record, unshaped_in_range};
+pub(crate) use bridge::{
+    can_see_object, model_box_record, sim_record, tree_record, unshaped_in_range, unshaped_reach,
+};
 
 #[cfg(test)]
 mod tests {

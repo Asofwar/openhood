@@ -51,6 +51,7 @@ pub enum VehicleRouteUpdate {
 impl NativeObjects {
     /// Updates settings on an existing Steering component.
     pub fn update_vehicle_route(&mut self, guid: u64, update: VehicleRouteUpdate) {
+        self.bump_revision();
         let Some(handle) = self.handle_for_guid(guid) else {
             return;
         };
