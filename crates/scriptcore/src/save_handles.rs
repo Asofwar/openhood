@@ -3021,20 +3021,18 @@ fn stage_native_world(
             .collect(),
     )?;
     // Each Sim component requests its outfit model as the world loads (`0x9509D0`).
+    // Staging runs before the world is mounted, so the outfits come from the
+    // slot's package directly.
     crate::sim_models::start(
         handles.handle(),
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sim_component)
-            .map(|object| crate::sim_models::SavedSim {
-                guid: object.guid,
-                outfit: object.sim_outfit,
-                bytes: object
-                    .sim_outfit
-                    .and_then(crate::resources::saved_outfit_bytes),
-            })
-            .collect(),
+        crate::sim_models::saved_sims(
+            slot.active_world(),
+            saved
+                .objects
+                .iter()
+                .filter(|object| object.sim_component)
+                .map(|object| (object.guid, object.sim_outfit)),
+        ),
     );
     handles.set_footprints(
         saved
@@ -3545,6 +3543,35 @@ mod tests {
             "Bookshelf placements: {}, total static matrices: {}, containment matrices: {containment_matrices}",
             shelf_guids.len(), matrices.len()
         );
+        Ok(())
+    }
+
+    /// The staging path of the boot: Sim outfits are read before the world is mounted.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn staged_sims_find_their_outfits_before_the_mount() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        assert!(save_resource_scope::active_package()?.is_none());
+        let sims = crate::sim_models::saved_sims(
+            slot.active_world(),
+            saved
+                .objects
+                .iter()
+                .filter(|object| object.sim_component)
+                .map(|object| (object.guid, object.sim_outfit)),
+        );
+        assert_eq!(sims.len(), 54);
+        for sim in &sims {
+            let bytes = sim
+                .bytes
+                .as_deref()
+                .with_context(|| format!("{:016X}", sim.guid))?;
+            oh_formats::sim_presets::parse_simo(bytes)?;
+        }
         Ok(())
     }
 

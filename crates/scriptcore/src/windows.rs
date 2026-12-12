@@ -1,5 +1,16 @@
 //! Window identity for the headless managed bootstrap.
 
+mod grid;
+mod images;
+
+pub(crate) use images::{image_property, set_image_property};
+use images::{parse_image_key, DrawableObject, ImageSlot};
+
+use grid::{
+    grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,
+    GRID_GUTTERS_PROPERTY,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
@@ -219,35 +230,11 @@ struct Window {
     /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
     /// (`0x538BD0`).
     scroll_target: i32,
+    /// The draw state (`+0x78`) of a window without the button's state
+    /// property: 0 from the window constructor.
+    draw_state: u32,
     /// The grid's scroll and selection state (`0x52B2D0`).
     grid: GridState,
-}
-
-/// Grid fields that only `UIManager_GridGenericImpl` reaches, as the grid
-/// constructor (`0x52B2D0`) sets them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GridState {
-    /// The selection rule and the most cells selected (`+0x30C`, `+0x310`):
-    /// 1 and `0x7FFFFFFF`.
-    selection: [i32; 2],
-    /// The first visible column and row (`+0x2A8`, `+0x2B0`): 0.
-    first: [i32; 2],
-    /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
-    offset: [f32; 2],
-    /// The background colours: plain, selected, highlighted and disabled
-    /// (`+0x3B8`, `+0x3D0`, `+0x3C8`, `+0x3C0`): 0.
-    colors: [u32; 4],
-}
-
-impl Default for GridState {
-    fn default() -> Self {
-        Self {
-            selection: [1, i32::MAX],
-            first: [0; 2],
-            offset: [0.0; 2],
-            colors: [0; 4],
-        }
-    }
 }
 
 impl Window {
@@ -541,9 +528,8 @@ enum PropertyValue {
     Text(String),
     /// A string array field such as the `ValueList` of a combo box.
     TextList(Vec<String>),
-    /// The window's drawable object (`+0x204`), with its handle once a
-    /// script asked for it.
-    Drawable(Option<u32>),
+    /// The window's drawable object (`+0x204`) from the layout.
+    Drawable(Box<DrawableObject>),
 }
 
 impl PropertyValue {
@@ -608,6 +594,7 @@ impl Window {
             native: false,
             loaded_state: dirty,
             scroll_target: 0,
+            draw_state: 0,
             grid: GridState::default(),
         }
     }
@@ -638,6 +625,11 @@ struct WindowRegistry {
     /// Effects that `UIManager_EffectListGenericImpl` registered in the
     /// handle table: class id and `Time`.
     effects: BTreeMap<u32, (u32, f32)>,
+    /// Drawables that `UIManager_GetDrawablePropertyImpl` registered in the
+    /// handle table, with the window that holds each.
+    drawables: BTreeMap<u32, u32>,
+    /// Image and hit mask objects registered in the handle table.
+    images: BTreeSet<u32>,
 }
 
 impl WindowRegistry {
@@ -654,6 +646,8 @@ impl WindowRegistry {
             next_hook: 1,
             hooks: BTreeMap::new(),
             effects: BTreeMap::new(),
+            drawables: BTreeMap::new(),
+            images: BTreeSet::new(),
         }
     }
 
@@ -1049,7 +1043,11 @@ impl WindowRegistry {
             window.custom = class;
         }
         let factory = window.factory;
+        let grid = window.class == GRID_CLASS && !factory;
         self.windows.insert(handle, window);
+        if grid {
+            self.add_grid_cell_window(handle)?;
+        }
         Some((handle, factory))
     }
 
@@ -1350,6 +1348,14 @@ enum Frame {
     ProcedureValue(String),
     /// The window drawable field, waiting for its object.
     DrawableField(usize),
+    /// The drawable object of the layout step with this index.
+    Drawable(usize),
+    /// An image array of a drawable object and the elements read so far.
+    DrawableImages {
+        step: usize,
+        property: u32,
+        slots: Vec<ImageSlot>,
+    },
     /// A window string array field and the values read so far.
     FieldValues {
         node: usize,
@@ -1435,11 +1441,42 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         Frame::Skip
                     }
                     Some(Frame::DrawableField(node)) if object => {
+                        let class = attribute(tag, b"clsid")?
+                            .as_deref()
+                            .and_then(number)
+                            .unwrap_or_default();
                         graph.steps.push(LayoutStep::Field {
                             node: *node,
                             property: DRAWABLE_PROPERTY,
-                            value: PropertyValue::Drawable(None),
+                            value: PropertyValue::Drawable(Box::new(DrawableObject::new(class))),
                         });
+                        Frame::Drawable(graph.steps.len() - 1)
+                    }
+                    Some(Frame::Drawable(step)) if tag.name().as_ref() == b"prop" => {
+                        let step = *step;
+                        let property = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        let image =
+                            attribute(tag, b"type")?.as_deref() == Some(b"image".as_slice());
+                        let key = attribute(tag, b"key")?;
+                        match (property, image, key) {
+                            (Some(property), true, Some(key)) => {
+                                let slot = parse_image_key(&String::from_utf8_lossy(&key));
+                                drawable_images(&mut graph, step, property, vec![slot]);
+                                Frame::Skip
+                            }
+                            (Some(property), true, None) if open => Frame::DrawableImages {
+                                step,
+                                property,
+                                slots: Vec::new(),
+                            },
+                            _ => Frame::Skip,
+                        }
+                    }
+                    Some(Frame::DrawableImages { slots, .. })
+                        if tag.name().as_ref() == b"value" =>
+                    {
+                        let key = attribute(tag, b"key")?.unwrap_or_default();
+                        slots.push(parse_image_key(&String::from_utf8_lossy(&key)));
                         Frame::Skip
                     }
                     Some(Frame::Procedures { procs, .. }) if object => {
@@ -1526,6 +1563,11 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
                 }
+                Some(Frame::DrawableImages {
+                    step,
+                    property,
+                    slots,
+                }) => drawable_images(&mut graph, step, property, slots),
                 Some(Frame::Procedures { node, procs }) => {
                     graph.steps.push(LayoutStep::Procedures { node, procs });
                 }
@@ -1548,6 +1590,17 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
             }
             _ => {}
         }
+    }
+}
+
+/// Stores an image field in the drawable object of a layout step.
+fn drawable_images(graph: &mut LayoutGraph, step: usize, property: u32, slots: Vec<ImageSlot>) {
+    if let Some(LayoutStep::Field {
+        value: PropertyValue::Drawable(object),
+        ..
+    }) = graph.steps.get_mut(step)
+    {
+        object.images.insert(property, slots);
     }
 }
 
@@ -1777,13 +1830,25 @@ pub(crate) fn main_window() -> u32 {
 }
 
 /// `UIManager_GetClassIDImpl` (`0x77A5C0`): the class of the window, which
-/// for a factory window is its custom control id (`0x7E2900`), or of an
-/// effect that `UIManager_EffectListGenericImpl` handed out.
+/// for a factory window is its custom control id (`0x7E2900`), of an
+/// effect that `UIManager_EffectListGenericImpl` handed out, or of a
+/// drawable that `UIManager_GetDrawablePropertyImpl` handed out (slot
+/// `0x14` of interface `0xEEC58382`, the layout's class id, for example
+/// `0x531AF0` for `ImageDrawable` `0xCF3C4EAE`).
 pub(crate) fn class_id(handle: u32) -> u32 {
     class_id_with(&lock(&WINDOWS), handle)
 }
 
 fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
+    if let Some(&owner) = registry.drawables.get(&handle) {
+        if let Some(PropertyValue::Drawable(object)) = registry
+            .windows
+            .get(&owner)
+            .and_then(|window| window.properties.get(&DRAWABLE_PROPERTY))
+        {
+            return object.class;
+        }
+    }
     registry.windows.get(&handle).map_or_else(
         || registry.effects.get(&handle).map_or(0, |&(class, _)| class),
         |window| window.class,
@@ -1901,22 +1966,6 @@ pub(crate) unsafe fn window_screen_transform_into(
     known
 }
 
-const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
-const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
-const GRID_DEFAULT_COLUMN_WIDTH_PROPERTY: u32 = 0xeec2_b00c;
-const GRID_COLUMN_COUNT_PROPERTY: u32 = 0xeec2_b00e;
-const GRID_ROW_COUNT_PROPERTY: u32 = 0xeec2_b00f;
-/// `GridFlags` from the grid constructor (`0x52B2D0`, `+0x254`).
-const GRID_DEFAULT_FLAGS: u32 = 0x0801_9be6;
-const GRID_DRAW_PAST_LAST_COLUMN: u32 = 0x8000;
-const GRID_DRAW_PAST_LAST_ROW: u32 = 0x1_0000;
-const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
-
-/// The operations of `UIManager_GridGenericImpl` (`0x77C030`, jump table
-/// `0x77C950` indexed by the operation minus one) that OpenHood models.
-const GRID_SCROLL_TO_CELL: u32 = 7;
-const GRID_SET_SELECTION_RULE: u32 = 8;
-const GRID_CLEAR_ALL_CELLS: u32 = 13;
 /// `ComboBox` (`0x51CC00`); interface `0x2F5528D9` at `+0x250`.
 const COMBO_BOX_CLASS: u32 = 0xaf55_2c4b;
 /// `ValueList`, the strings at `+0x294` (entry `0x114E768`).
@@ -1926,163 +1975,6 @@ const COMBO_ADD: u32 = 0;
 /// orientation 1 and of any other orientation.
 const SCROLLBAR_IDS: [u32; 2] = [0x8ef2_4284, 0x8ef2_4283];
 const COMBO_COUNT: u32 = 6;
-const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
-/// Set and get of the plain, selected, highlighted and disabled
-/// background colours, in pairs from 34 to 41.
-const GRID_COLORS: std::ops::RangeInclusive<u32> = 34..=41;
-const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
-
-/// `cvttss2si`: the integer part, or `0x80000000` when it does not fit.
-fn truncate_to_i32(value: f32) -> i32 {
-    if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
-        i32::MIN
-    } else {
-        value as i32
-    }
-}
-
-/// `fistp qword` with truncation, of which the low half is kept.
-fn truncate_to_low_u32(value: f32) -> u32 {
-    if value.is_nan() || value >= 9.223_372e18 || value < -9.223_372e18 {
-        0
-    } else {
-        value as i64 as u32
-    }
-}
-
-/// `0x524F50` (column) and `0x524FE0` (row): the smooth offset goes to
-/// zero, and a new first cell is clamped below the count when the grid
-/// draws past its last cell, and otherwise below the last cell plus one
-/// (`0x527D80`). The cell table is empty, because placing cells is not
-/// modelled, so that bound is 1. The row is also kept from going below
-/// zero.
-fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, past: bool) {
-    grid.offset[axis] = 0.0;
-    if cell == grid.first[axis] {
-        return;
-    }
-    let limit = if past {
-        (count > 0 && count != -1).then_some(count)
-    } else {
-        Some(1)
-    };
-    if let Some(limit) = limit {
-        if cell >= limit {
-            cell = limit - 1;
-        }
-    }
-    if axis == 1 && cell <= 0 {
-        cell = 0;
-    }
-    grid.first[axis] = cell;
-}
-
-/// `UIManager_GridGenericImpl` (`0x77C030`): the grid interface
-/// (`0xAF1EE902`, at `+0x250`) of the window runs the operation and the
-/// call returns its result. A handle without a grid or an operation out of
-/// range returns false, as in TS3W. `None` means the operation or state is
-/// not modelled. Window redraws (slot `0x90`, `0x513C20`) only mark the
-/// window dirty and send nothing.
-fn grid_generic_with(
-    registry: &mut WindowRegistry,
-    handle: u32,
-    operation: u32,
-    first: &mut i32,
-    second: &mut i32,
-    third: &mut u32,
-) -> Option<bool> {
-    let Some(window) = registry.windows.get_mut(&handle) else {
-        return Some(false);
-    };
-    if window.class != GRID_CLASS || window.factory {
-        return Some(false);
-    }
-    if !(1..=50).contains(&operation) {
-        return Some(false);
-    }
-    let word = |window: &Window, property, default| {
-        window
-            .properties
-            .get(&property)
-            .and_then(PropertyValue::word)
-            .unwrap_or(default)
-    };
-    let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
-    match operation {
-        // `0x523B20`: stores both, then clears the selection (`0x527D30`),
-        // which is empty because selecting is not modelled.
-        GRID_SET_SELECTION_RULE => {
-            window.grid.selection = [*first, *second];
-            Some(true)
-        }
-        // `0x5253C0`: an empty cell table (`0x527D80` finds no cell)
-        // leaves the grid as it is.
-        GRID_CLEAR_ALL_CELLS => Some(true),
-        // `0x523E70`.
-        GRID_GET_FIRST_VISIBLE_CELL => {
-            [*first, *second] = window.grid.first;
-            Some(true)
-        }
-        // Slots `0x80`/`0x7C` (`+0x168`), `0x88`/`0x84` (`+0x180`),
-        // `0x90`/`0x8C` (`+0x178`) and `0x98`/`0x94` (`+0x170`): the
-        // colour is `c`.
-        operation if GRID_COLORS.contains(&operation) => {
-            let color = &mut window.grid.colors[(operation - 34) as usize / 2];
-            if operation % 2 == 0 {
-                *color = *third;
-            } else {
-                *third = *color;
-            }
-            Some(true)
-        }
-        // `0x523AD0`: the column (`0x524F50`), then the row (`0x524FE0`).
-        // TS3W returns the low byte of whatever the last call left in
-        // `eax` (a pointer or window flags); the bridge returns true.
-        GRID_SCROLL_TO_CELL => {
-            let columns = word(window, GRID_COLUMN_COUNT_PROPERTY, u32::MAX) as i32;
-            let rows = word(window, GRID_ROW_COUNT_PROPERTY, u32::MAX) as i32;
-            grid_scroll_to(
-                &mut window.grid,
-                0,
-                *first,
-                columns,
-                flags & GRID_DRAW_PAST_LAST_COLUMN != 0,
-            );
-            grid_scroll_to(
-                &mut window.grid,
-                1,
-                *second,
-                rows,
-                flags & GRID_DRAW_PAST_LAST_ROW != 0,
-            );
-            Some(true)
-        }
-        // `0x530D50` with true, smooth scrolling: the cell area width
-        // (slot `0x1C`, `0x5243C0`: the area in use less the gutters), the
-        // width of the columns up to the last cell (none) and the width of
-        // the first visible column (`0x52DFD0`: no width of its own, so
-        // `DefaultColumnWidth`).
-        GRID_VERTICAL_SCROLL_METRICS if flags & GRID_SMOOTH_SCROLLING != 0 => {
-            let area = window.actual?;
-            let gutters = match window.properties.get(&GRID_GUTTERS_PROPERTY) {
-                Some(PropertyValue::Rect(rect)) => *rect,
-                Some(_) => return None,
-                None => [5.0; 4],
-            };
-            let width = match window.properties.get(&GRID_DEFAULT_COLUMN_WIDTH_PROPERTY) {
-                Some(PropertyValue::Float(width)) => *width,
-                Some(_) => return None,
-                None => 100.0,
-            };
-            let visible = ((area[2] - area[0]) - gutters[2]) - gutters[0];
-            *first = truncate_to_i32(visible);
-            *second = truncate_to_i32(0.0);
-            *third = truncate_to_low_u32(width);
-            Some(true)
-        }
-        _ => None,
-    }
-}
 
 /// `UIManager_ComboBoxGenericImpl` (`0x77CA20`) for the operations of
 /// `ComboBox.ValueList` that OpenHood models. A window without the combo
@@ -2432,7 +2324,7 @@ fn drawable_property_with(
     }
     let window = registry.windows.get(&handle)?;
     let known = match window.properties.get(&property) {
-        Some(PropertyValue::Drawable(known)) => *known,
+        Some(PropertyValue::Drawable(object)) => object.handle,
         Some(_) => return None,
         None if window.class == WINDOW_CLASS => return Some(0),
         None => return None,
@@ -2444,11 +2336,15 @@ fn drawable_property_with(
         return Some(known);
     }
     let drawable = registry.allocate()?;
-    registry
+    if let Some(PropertyValue::Drawable(object)) = registry
         .windows
         .get_mut(&handle)?
         .properties
-        .insert(property, PropertyValue::Drawable(Some(drawable)));
+        .get_mut(&property)
+    {
+        object.handle = Some(drawable);
+    }
+    registry.drawables.insert(drawable, handle);
     Some(drawable)
 }
 
@@ -2629,6 +2525,9 @@ pub(crate) fn combo_box_generic(handle: u32, operation: u32, text: Option<String
     combo_box_generic_with(&mut lock(&WINDOWS), handle, operation, text)
 }
 
+/// `UIManager_GridGenericImpl` (`0x77C030`) with the arguments `a`, `b`,
+/// `c` and `f` passed by reference.
+///
 /// # Safety
 ///
 /// Each pointer must be null or valid for one value of its type.
@@ -2639,26 +2538,35 @@ pub(crate) unsafe fn grid_generic_from(
     first: *mut core::ffi::c_void,
     second: *mut core::ffi::c_void,
     third: *mut core::ffi::c_void,
+    fourth: *mut core::ffi::c_void,
 ) -> Option<i8> {
     let read = |pointer: *mut core::ffi::c_void| {
         if pointer.is_null() {
             0
         } else {
-            unsafe { pointer.cast::<i32>().read_unaligned() }
+            unsafe { pointer.cast::<u32>().read_unaligned() }
         }
     };
-    let (mut a, mut b, mut c) = (read(first), read(second), read(third) as u32);
-    let result = grid_generic_with(
-        &mut lock(&WINDOWS),
+    let (mut a, mut b, mut c) = (read(first) as i32, read(second) as i32, read(third));
+    let mut f = f32::from_bits(read(fourth));
+    let result = grid_generic_events(
+        &WINDOWS,
+        &send_to_script,
         handle,
         operation,
         &mut a,
         &mut b,
         &mut c,
+        &mut f,
     )?;
-    for (pointer, value) in [(first, a), (second, b), (third, c as i32)] {
+    for (pointer, value) in [
+        (first, a as u32),
+        (second, b as u32),
+        (third, c),
+        (fourth, f.to_bits()),
+    ] {
         if !pointer.is_null() {
-            unsafe { pointer.cast::<i32>().write_unaligned(value) };
+            unsafe { pointer.cast::<u32>().write_unaligned(value) };
         }
     }
     Some(i8::from(result))
@@ -2710,7 +2618,10 @@ fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if !crate::resources::installed_resource_exists(&key)? {
         return Some(0);
     }
-    lock(&WINDOWS).allocate()
+    let mut registry = lock(&WINDOWS);
+    let image = registry.allocate()?;
+    registry.images.insert(image);
+    Some(image)
 }
 
 /// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
@@ -3199,9 +3110,56 @@ fn set_rect_float_with(
     property: u32,
     rect: [f32; 4],
 ) -> bool {
-    if handle == MAIN_WINDOW || property != AREA_PROPERTY {
+    if handle == MAIN_WINDOW {
         return false;
     }
+    if property != AREA_PROPERTY {
+        return set_grid_rect(windows, events, handle, property, rect);
+    }
+    store_area(windows, events, handle, rect)
+}
+
+/// `CellGutter`, `Gutter` and `ClipGutter` of a grid go through the generic
+/// setter (`0x511950`) and the grid's change hook, as the plain grid fields.
+fn set_grid_rect(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    rect: [f32; 4],
+) -> bool {
+    if !matches!(
+        property,
+        GRID_GUTTERS_PROPERTY | GRID_CELL_GUTTER_PROPERTY | GRID_CLIP_GUTTER_PROPERTY
+    ) {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry
+        .windows
+        .get_mut(&handle)
+        .filter(|window| family(window) == Family::Grid)
+    else {
+        return false;
+    };
+    window
+        .properties
+        .insert(property, PropertyValue::Rect(rect));
+    let mut sent = Vec::new();
+    field_changed(window, handle, Owner::Grid, &mut sent);
+    deliver(registry, events, handle, sent);
+    true
+}
+
+/// `0x513A90` (slot `0x64`): a changed area is stored, then `0x514950`
+/// moves the window. False when the window's class or a procedure the move
+/// reaches is not modelled.
+fn store_area(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    rect: [f32; 4],
+) -> bool {
     let mut registry = lock(windows);
     let Some(window) = registry.windows.get(&handle) else {
         return false;
@@ -3697,20 +3655,37 @@ mod tests {
             br#"<graph class="Layout" type="Layout">
   <object clsid="0x8ed27e7a" id="0x1">
     <prop name="FillDrawable" propid="0xeec1b007" type="object">
-      <object cls="StdDrawable" clsid="0xb03c196f" />
+      <object cls="StdDrawable" clsid="0xb03c196f">
+        <prop name="Image" propid="0x0f3ac75e" type="image" count="2">
+          <value type="image" key="2f7d0004:00000000:0000000000000007" />
+          <value type="image" key="" />
+        </prop>
+        <prop name="GlowMask" propid="0x0f3c0011" type="image" key="2f7d0004:00000001:0000000000000008" />
+        <prop name="Scale" propid="0x0f3c0012" type="float" value="1" />
+      </object>
     </prop>
   </object>
 </graph>"#,
         )
         .unwrap();
-        assert!(graph.steps.iter().any(|step| matches!(
-            step,
-            LayoutStep::Field {
+        let mut object = DrawableObject::new(0xb03c_196f);
+        let image = |group, instance| {
+            ImageSlot::Key(oh_dbpf::Tgi {
+                type_id: 0x2f7d_0004,
+                group,
+                instance,
+            })
+        };
+        object.images = BTreeMap::from([
+            (0x0f3a_c75e, vec![image(0, 7), ImageSlot::Null]),
+            (0x0f3c_0011, vec![image(1, 8)]),
+        ]);
+        assert!(graph.steps.iter().any(|step| *step
+            == LayoutStep::Field {
+                node: 0,
                 property: DRAWABLE_PROPERTY,
-                value: PropertyValue::Drawable(None),
-                ..
-            }
-        )));
+                value: PropertyValue::Drawable(Box::new(object.clone())),
+            }));
         let mut registry = WindowRegistry::new();
         let (button, _) = registry.create(BUTTON_CLASS).unwrap();
         let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
@@ -3723,7 +3698,10 @@ mod tests {
             .get_mut(&button)
             .unwrap()
             .properties
-            .insert(DRAWABLE_PROPERTY, PropertyValue::Drawable(None));
+            .insert(
+                DRAWABLE_PROPERTY,
+                PropertyValue::Drawable(Box::new(DrawableObject::new(0xcf3c_4eae))),
+            );
         let first = drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0).unwrap();
         assert_eq!(first, plain + 1);
         assert_eq!(
@@ -3743,6 +3721,9 @@ mod tests {
             None
         );
         assert_eq!(registry.allocate(), Some(first + 1));
+        // The drawable answers its layout class, which `ImageDrawable`'s
+        // wrapper (`DrawableWrapperFromHandle`) needs.
+        assert_eq!(class_id_with(&registry, first), 0xcf3c_4eae);
     }
 
     #[test]
@@ -3979,66 +3960,6 @@ mod tests {
             uint32_field(&registry, plain, CUSTOM_CONTROL_ID_PROPERTY),
             None
         );
-    }
-
-    #[test]
-    fn grids_answer_the_item_grid_operations_as_ts3w_does() {
-        let mut registry = WindowRegistry::new();
-        let (grid, _) = registry.create(GRID_CLASS).unwrap();
-        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
-        let call = |registry: &mut WindowRegistry, handle, operation, a: i32, b: i32| {
-            let (mut a, mut b, mut c) = (a, b, 7);
-            let result = grid_generic_with(registry, handle, operation, &mut a, &mut b, &mut c);
-            (result, a, b, c)
-        };
-        // Not a grid, or an operation out of range: false.
-        assert_eq!(call(&mut registry, plain, 8, 0, 1), (Some(false), 0, 1, 7));
-        assert_eq!(call(&mut registry, grid, 0, 0, 1), (Some(false), 0, 1, 7));
-        assert_eq!(call(&mut registry, grid, 51, 0, 1), (Some(false), 0, 1, 7));
-        assert_eq!(call(&mut registry, grid, 8, 2, 1), (Some(true), 2, 1, 7));
-        assert_eq!(registry.windows[&grid].grid.selection, [2, 1]);
-        assert_eq!(call(&mut registry, grid, 13, 0, 0), (Some(true), 0, 0, 7));
-        // The constructor's flags have no smooth scrolling.
-        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
-        // An item grid: smooth scrolling, gutters 2 and columns 250 wide.
-        let window = registry.windows.get_mut(&grid).unwrap();
-        window
-            .properties
-            .insert(GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(0x0201_1980));
-        window
-            .properties
-            .insert(GRID_GUTTERS_PROPERTY, PropertyValue::Rect([2.0; 4]));
-        window.properties.insert(
-            GRID_DEFAULT_COLUMN_WIDTH_PROPERTY,
-            PropertyValue::Float(250.5),
-        );
-        window
-            .properties
-            .insert(GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(3));
-        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
-        registry.windows.get_mut(&grid).unwrap().actual = Some([10.0, 0.0, 514.7, 150.0]);
-        assert_eq!(
-            call(&mut registry, grid, 50, 9, 9),
-            (Some(true), 500, 0, 250)
-        );
-        // Columns stop below the last cell plus one; rows below the count
-        // when the grid draws past its last row.
-        registry.windows.get_mut(&grid).unwrap().grid.offset = [3.0, 4.0];
-        assert_eq!(call(&mut registry, grid, 7, 5, 5), (Some(true), 5, 5, 7));
-        let state = registry.windows[&grid].grid;
-        assert_eq!((state.first, state.offset), ([0, 2], [0.0; 2]));
-        call(&mut registry, grid, 7, -4, -4);
-        assert_eq!(registry.windows[&grid].grid.first, [-4, 0]);
-        assert_eq!(call(&mut registry, grid, 28, 9, 9), (Some(true), -4, 0, 7));
-        // Background colours start at zero; each has its own field.
-        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 0));
-        assert_eq!(call(&mut registry, grid, 38, 0, 0), (Some(true), 0, 0, 7));
-        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 7));
-        assert_eq!(call(&mut registry, grid, 41, 0, 0), (Some(true), 0, 0, 0));
-        assert_eq!(registry.windows[&grid].grid.colors, [0, 0, 7, 0]);
-        assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
-        assert_eq!(truncate_to_i32(-2.9), -2);
-        assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
     }
 
     #[test]
@@ -4646,7 +4567,7 @@ mod tests {
                 LayoutStep::Field {
                     node: 1,
                     property: DRAWABLE_PROPERTY,
-                    value: PropertyValue::Drawable(None)
+                    value: PropertyValue::Drawable(Box::new(DrawableObject::new(0xb03c_196f)))
                 },
                 LayoutStep::Create {
                     node: 2,
