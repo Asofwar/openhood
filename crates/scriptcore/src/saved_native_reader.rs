@@ -4898,6 +4898,20 @@ pub(crate) fn query_in_range(
                 .get(&guid)
                 .zip(reader.world.world_pose(guid));
             if shaped.is_none() {
+                // A model box enters the index when its object joins the
+                // group on load, in the same order as a Sim capsule.
+                if let Some((box_center, bound)) = sight::model_box_record(reader, guid) {
+                    let Some(node) = index_node(box_center, bound) else {
+                        return (guid, Some(false), query_visible, None);
+                    };
+                    let group = reader
+                        .world
+                        .handle_for_guid(guid)
+                        .and_then(|handle| reader.world.get(handle))
+                        .map(|object| object.group);
+                    let range = centre_in_range(box_center, center, radius);
+                    return (guid, range, query_visible, group.map(|group| (node, group)));
+                }
                 let range = sight::unshaped_in_range(reader, guid, center, radius);
                 return (guid, range, query_visible, None);
             }
@@ -4963,6 +4977,26 @@ pub(crate) fn query_in_range(
             std::ptr::null_mut(),
         )
     })
+}
+
+/// Whether a record centre lies within the radius, left open where float
+/// rounding at the edge could decide it.
+fn centre_in_range(point: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
+    let distance = (0..3)
+        .map(|axis| (f64::from(point[axis]) - f64::from(query[axis])).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if !distance.is_finite() || !radius.is_finite() {
+        return None;
+    }
+    let radius = f64::from(radius);
+    if distance > radius + sight::RANGE_MARGIN {
+        Some(false)
+    } else if distance < radius - sight::RANGE_MARGIN {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn box_in_range(position: [f32; 3], query: [f32; 3], radius: f32) -> Option<bool> {
@@ -5048,6 +5082,16 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn record_centres_on_the_radius_edge_stay_open() {
+        use super::centre_in_range;
+        let query = [10., 0., 10.];
+        assert_eq!(centre_in_range([12.9, 0., 10.], query, 3.), Some(true));
+        assert_eq!(centre_in_range([13.1, 0., 10.], query, 3.), Some(false));
+        assert_eq!(centre_in_range([13., 0., 10.], query, 3.), None);
+        assert_eq!(centre_in_range([f32::NAN, 0., 10.], query, 3.), None);
+    }
+
     #[test]
     fn only_a_managed_saved_object_without_scene_components_ignores_scene_entry() {
         use super::scene_entry_is_inert;
