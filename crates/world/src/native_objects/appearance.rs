@@ -78,6 +78,10 @@ pub struct CatalogMaterials {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Appearance {
     pub model_source: Option<oh_dbpf::Tgi>,
+    /// The VPXY whose bounds the Model component last loaded into `+0x60`
+    /// when `World_ObjectSetModel` changed its key (`0x94A7E0`). `None`
+    /// keeps the bounds of the object's own visual proxy.
+    pub bounds_source: Option<oh_dbpf::Tgi>,
     pub material: Option<u32>,
     pub visual: Option<VisualState>,
 }
@@ -144,6 +148,7 @@ impl Appearance {
     pub fn from_saved(material: Option<u32>, visual: Option<(u32, u32)>) -> Self {
         Self {
             model_source: None,
+            bounds_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
                 propagate_fade: false,
@@ -598,7 +603,12 @@ impl NativeObjects {
     /// The Model component's key at `+8`, as `World_ObjectSetModel` compares
     /// it (`0x78C8C7`). `None` when the object has no Model component,
     /// `Some(false)` when the key is already the current one.
-    pub fn set_model_source(&mut self, owner: u64, key: oh_dbpf::Tgi) -> Option<bool> {
+    pub fn set_model_source(
+        &mut self,
+        owner: u64,
+        key: oh_dbpf::Tgi,
+        bounds: Option<oh_dbpf::Tgi>,
+    ) -> Option<bool> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         let mut appearance = self.world.get_mut::<Appearance>(entity)?;
         appearance.material?;
@@ -611,7 +621,21 @@ impl NativeObjects {
             return Some(false);
         }
         appearance.model_source = Some(key);
+        // Bounds that cannot be read leave the previous ones in place.
+        if bounds.is_some() {
+            appearance.bounds_source = bounds;
+        }
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.revision = draw.revision.wrapping_add(1);
+        }
         Some(true)
+    }
+
+    /// The VPXY a model change took the Model component's bounds from.
+    pub fn model_bounds_source(&self, owner: u64) -> Option<oh_dbpf::Tgi> {
+        self.world
+            .get::<Appearance>(self.entity_for_handle(self.handle_for_guid(owner)?)?)?
+            .bounds_source
     }
 
     pub fn model_draw_state(&self, owner: u64) -> Option<&ModelDrawState> {

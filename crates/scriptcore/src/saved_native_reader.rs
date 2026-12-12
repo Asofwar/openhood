@@ -1035,19 +1035,30 @@ pub(crate) fn object_set_model(guid: u64, hash: Option<u32>, group: u32) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    let changed = hash.and_then(|hash| {
-        let key = model_key(hash, group, |key| {
-            crate::resources::resource_exists_by_key(key)
-        });
-        reader.world.set_model_source(guid, key)
-    });
-    // A new key reloads the model and clears the keys at `+0x18` and `+0x28`
-    // (`0x94C6F0`, `0x94AD20`); the scene does not follow that yet.
-    if hash.is_none() || changed == Some(true) {
+    let Some(hash) = hash else {
         *reader
             .unimplemented
             .entry("World_ObjectSetModel")
             .or_default() += 1;
+        return;
+    };
+    let key = model_key(hash, group, |key| {
+        crate::resources::resource_exists_by_key(key)
+    });
+    // The reload (`0x94A7E0`) reads the bounds of the proxy that shares the
+    // model's group and instance.
+    let proxy = Tgi {
+        type_id: oh_formats::types::VPXY,
+        ..key
+    };
+    let bounds = crate::resources::resource_exists_by_key(&proxy).then_some(proxy);
+    if reader.world.set_model_source(guid, key, bounds) == Some(true) {
+        // The scene rebinds the materials of the new model.
+        if let Ok(bindings) =
+            crate::object_factory::read_model_bindings(key, crate::object_factory::saved_or_catalog)
+        {
+            reader.world.bind_catalog_materials(guid, bindings);
+        }
     }
 }
 

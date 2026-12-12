@@ -162,8 +162,11 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         || objd::objk_has_component(&object_key, 0x80D9_1E9E)?
         || objd::objk_has_component(&object_key, 0x2317_7498)?
         || objd::objk_has_component(&object_key, 0x50B3_D17C)?;
-    let appearance =
-        oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual);
+    // The Model component takes its key from the OBJK `modelKey` (`0x94AC4F`).
+    let appearance = oh_world::native_objects::appearance::Appearance {
+        model_source: visual.filter(|_| has_model),
+        ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
+    };
     // The Footprint component reads its resources from OBJK properties (`0x945E90`).
     let footprint = objd::objk_has_component(&object_key, 0xC807_312A)?
         .then(|| objd::parse_objk_footprint_keys(&object_key))

@@ -1300,15 +1300,32 @@ mod tests {
             1,
             Appearance {
                 model_source: Some(key(5)),
+                bounds_source: None,
                 ..Appearance::from_catalog(true, true)
             },
         );
         world.restore_appearance(2, Appearance::from_catalog(false, true));
-        assert_eq!(world.set_model_source(1, key(5)), Some(false));
-        assert_eq!(world.set_model_source(1, key(6)), Some(true));
+        let proxy = |instance| Tgi {
+            type_id: 0x7368_84f1,
+            ..key(instance)
+        };
+        assert_eq!(
+            world.set_model_source(1, key(5), Some(proxy(5))),
+            Some(false)
+        );
+        assert_eq!(world.model_bounds_source(1), None);
+        assert_eq!(
+            world.set_model_source(1, key(6), Some(proxy(6))),
+            Some(true)
+        );
         assert_eq!(world.saved_model_source(1), Some(key(6)));
-        assert_eq!(world.set_model_source(2, key(6)), None);
-        assert_eq!(world.set_model_source(3, key(6)), None);
+        assert_eq!(world.model_bounds_source(1), Some(proxy(6)));
+        // Unreadable bounds keep the previous ones.
+        assert_eq!(world.set_model_source(1, key(7), None), Some(true));
+        assert_eq!(world.saved_model_source(1), Some(key(7)));
+        assert_eq!(world.model_bounds_source(1), Some(proxy(6)));
+        assert_eq!(world.set_model_source(2, key(6), None), None);
+        assert_eq!(world.set_model_source(3, key(6), None), None);
         Ok(())
     }
 

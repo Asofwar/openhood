@@ -246,7 +246,11 @@ mod bridge {
                     }
                 }
                 None => {
-                    let bounds = object.visual.and_then(model_bounds);
+                    let bounds = reader
+                        .world
+                        .model_bounds_source(guid)
+                        .or(object.visual)
+                        .and_then(model_bounds);
                     let Some(bounds) = bounds else {
                         if near(state.position, UNSHAPED_REACH) {
                             return Err(Unsupported);
@@ -313,7 +317,12 @@ mod bridge {
         if object.spatial.sim || reader.spatial_shapes.contains_key(&guid) {
             return reach(state.position, UNSHAPED_REACH).then_some(false);
         }
-        let Some(bounds) = object.visual.and_then(model_bounds) else {
+        let Some(bounds) = reader
+            .world
+            .model_bounds_source(guid)
+            .or(object.visual)
+            .and_then(model_bounds)
+        else {
             return reach(state.position, UNSHAPED_REACH).then_some(false);
         };
         let source = BodySource::Model {
