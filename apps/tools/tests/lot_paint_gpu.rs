@@ -1147,7 +1147,7 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
     )?;
     probe.prepare_diffuse_fallback(gpu)?;
     let light = [-1., 0., 0.];
-    let [[unprobed_far, unprobed_paint], unprobed_near] = render(Some(flat), light, None)?;
+    let [[unprobed_far, unprobed_paint], _] = render(Some(flat), light, None)?;
     let [[probed_far, probed_paint], probed_near] = render(Some(flat), light, Some(&probe))?;
     assert!(
         probed_far[0] > unprobed_far[0].saturating_add(35)
@@ -1156,18 +1156,29 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
             && probed_far[3] == 255,
         "mapped far terrain should pick up red diffuse probe light, got {probed_far:?}"
     );
+    // The main pass lights local paint and near terrain with the exterior probe along the
+    // geometric normal, so the normal map still reaches only the unpainted far terrain.
+    let [[_, tilted_paint], tilted_near] = render(Some([32, 128, 217, 230]), light, Some(&probe))?;
     assert_eq!(
-        probed_paint, unprobed_paint,
-        "local paint should ignore the probe"
+        (probed_paint, probed_near),
+        (tilted_paint, tilted_near),
+        "local paint and near terrain must ignore the normal map under the probe"
     );
+    assert_eq!(probed_paint, probed_near[1]);
+    for pixel in [probed_paint, probed_near[0]] {
+        assert!(
+            pixel[0] > unprobed_paint[0].saturating_add(35)
+                && pixel[1] < 24
+                && pixel[2] < 24
+                && pixel[3] == 255,
+            "geometric-normal terrain should pick up red diffuse probe light, got {pixel:?}"
+        );
+    }
+    let [[unmapped_far, unmapped_paint], unmapped_near] = render(None, light, Some(&probe))?;
     assert_eq!(
-        probed_near, unprobed_near,
-        "near terrain should ignore the probe"
-    );
-    assert_eq!(
-        render(None, light, Some(&probe))?,
-        render(None, light, None)?,
-        "terrain without a mapped normal should ignore the probe"
+        (unmapped_far, unmapped_paint, unmapped_near),
+        (probed_near[0], probed_paint, probed_near),
+        "terrain without a mapped normal should take the probe along its geometric normal"
     );
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("far world normal map and exterior probe GPU validation: {error}");
