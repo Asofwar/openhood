@@ -1,6 +1,6 @@
-//! Route replanning and the search interface for TS3W 1.67.2.
+//! Route planning and the search interface for TS3W 1.67.2.
 //!
-//! `Route_Replan` and `Route_ReplanFromPosition` share the route reset, start
+//! `Route_Plan` and both replan entries share the route reset, start
 //! record, option translation and `RoutePlanResult` assembly. [`RouteSearch`]
 //! supplies candidate generation and filtering, path planning and failure
 //! details.
@@ -201,8 +201,8 @@ pub(crate) struct PlanState {
     pub(crate) following: Option<usize>,
     pub(crate) loop_start: Option<usize>,
     pub(crate) progress: Vec<PathProgress>,
-    /// Path type (`+0x3C`). Construction sets it to zero and loading leaves it
-    /// unchanged.
+    /// Loading leaves the path type zero. `Route_CreateRoute` supplies age,
+    /// gender and species flags.
     pub(crate) path_type: u32,
     /// `+0x60`, `Route_IsActive`.
     pub(crate) active: bool,
@@ -321,14 +321,22 @@ impl ReplanRoute<'_> {
         self.core(&[start], follower, search)
     }
 
-    /// `Route_Replan` starts at the follower's position. A missing follower
-    /// gives status 5.
+    /// A replan counts the request even if the follower is missing.
     pub(crate) fn replan(
-        mut self,
+        self,
         follower: Result<Option<FollowerPose>, Unsupported>,
         search: &mut dyn RouteSearch,
     ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         self.state.replan_count = self.state.replan_count.wrapping_add(1);
+        self.plan(follower, search)
+    }
+
+    /// `Route_Plan` starts at the follower's position and leaves the counter alone.
+    pub(crate) fn plan(
+        mut self,
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         let Some(pose) = follower? else {
             return Ok(result_with_status(status::START_OBJECT_NOT_FOUND));
         };

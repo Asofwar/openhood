@@ -3,25 +3,31 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Copies a count-prefixed array of native 32-bit elements.</summary>
+    /// <summary>Exchanges slot names and reads room IDs in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(false);
-        private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(true);
-        private readonly bool signed;
+        private enum Element { Name, RoomId, Input }
+        private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.Input);
+        private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
+        private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
+        private readonly Element element;
 
-        private SlotNamesMarshaler(bool signed)
+        private SlotNamesMarshaler(Element element)
         {
-            this.signed = signed;
+            this.element = element;
         }
 
         public static ICustomMarshaler GetInstance(string cookie)
         {
+            if (cookie == "slot-input")
+                return input;
             return cookie == "room-ids" ? roomIds : instance;
         }
 
         public object MarshalNativeToManaged(IntPtr buffer)
         {
+            if (element == Element.Input)
+                throw new NotSupportedException("Routing slot arguments are input only.");
             if (buffer == IntPtr.Zero)
                 return null;
             try
@@ -29,7 +35,7 @@ namespace OpenHood.Compat
                 int count = Marshal.ReadInt32(buffer);
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
-                if (signed)
+                if (element == Element.RoomId)
                 {
                     var rooms = new int[count];
                     Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), rooms, 0, count);
@@ -48,11 +54,24 @@ namespace OpenHood.Compat
 
         public IntPtr MarshalManagedToNative(object value)
         {
-            throw new NotSupportedException("Slot name marshaling supports native results only.");
+            if (element != Element.Input)
+                throw new NotSupportedException("Result arrays cannot be passed as slot arguments.");
+            if (value == null)
+                return IntPtr.Zero;
+            var names = value as uint[];
+            if (names == null)
+                throw new MarshalDirectiveException("Expected routing slot hashes.");
+            IntPtr buffer = Marshal.AllocCoTaskMem(checked((names.Length + 1) * sizeof(uint)));
+            Marshal.WriteInt32(buffer, names.Length);
+            for (int index = 0; index < names.Length; ++index)
+                Marshal.WriteInt32(buffer, (index + 1) * sizeof(uint), unchecked((int)names[index]));
+            return buffer;
         }
 
         public void CleanUpNativeData(IntPtr buffer)
         {
+            if (element == Element.Input && buffer != IntPtr.Zero)
+                Marshal.FreeCoTaskMem(buffer);
         }
 
         public void CleanUpManagedData(object value)

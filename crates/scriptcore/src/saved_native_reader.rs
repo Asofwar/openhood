@@ -235,6 +235,8 @@ pub(crate) struct Reader {
     tree_bounds: HashMap<u64, f32>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
+    // Only the initial segment has native save ordinals. Later slots belong to scripts.
+    saved_payload_count: usize,
     payloads: Vec<Option<SavedPayload>>,
     object_handles: HashMap<u32, usize>,
     #[cfg(any(native_stubs, test))]
@@ -287,6 +289,7 @@ mod route_animation;
 mod routes;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
+    create as create_routes,
     follow::{
         advance_routes, create_segment_before_route_end, route_sample, route_segment_before,
         set_travel_interval, start_route, stop_route,
@@ -610,6 +613,7 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
+            saved_payload_count: payloads.len(),
             payloads,
             object_handles: HashMap::new(),
             #[cfg(any(native_stubs, test))]
@@ -1318,7 +1322,10 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
     let Some(reader) = active.as_mut().filter(|reader| reader.handle == handle) else {
         return INVALID_NATIVE_OBJECT;
     };
-    let Some(payload) = reader.payloads.get(ordinal).and_then(Option::as_ref) else {
+    let Some(payload) = reader.payloads[..reader.saved_payload_count]
+        .get(ordinal)
+        .and_then(Option::as_ref)
+    else {
         reader.unresolved.missing = reader.unresolved.missing.saturating_add(1);
         return INVALID_NATIVE_OBJECT;
     };
@@ -1372,13 +1379,6 @@ pub(super) fn update_vehicle_route(
     }
 }
 
-/// A missing handle may be an unrestored object. Report it just like a
-/// search that could not reproduce the native result.
-#[cfg(native_stubs)]
-fn replan_saved_route(handle: u32, position: Option<[f32; 3]>) -> [u8; 72] {
-    routes::registered(handle, position)
-}
-
 /// Follower position and forward axis (`0x939560`, `0x959000`, `0x959060`):
 /// `None` when no object has the GUID, unsupported when its world pose is
 /// not available.
@@ -1401,16 +1401,22 @@ fn follower_pose(
     }))
 }
 
+/// `Route_Plan` uses the active world and the follower of this handle.
+#[cfg(native_stubs)]
+pub(super) fn plan_route(handle: u32) -> [u8; 72] {
+    routes::registered(handle, routes::Request::Plan)
+}
+
 /// `Route_Replan` (`0x765490`).
 #[cfg(native_stubs)]
 pub(super) fn replan_route(handle: u32) -> [u8; 72] {
-    replan_saved_route(handle, None)
+    routes::registered(handle, routes::Request::Replan)
 }
 
 /// `Route_ReplanFromPosition` (`0x765550`).
 #[cfg(native_stubs)]
 pub(super) fn replan_route_from_position(handle: u32, position: [f32; 3]) -> [u8; 72] {
-    replan_saved_route(handle, Some(position))
+    routes::registered(handle, routes::Request::ReplanFromPosition(position))
 }
 
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
@@ -1623,7 +1629,13 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
                 reader.runtime_driver_hosts.remove(&handle);
                 return;
             }
-            reader.object_handles.remove(&handle);
+            if let Some(slot) = reader.object_handles.remove(&handle) {
+                if slot >= reader.saved_payload_count {
+                    reader.payloads[slot] = None;
+                    #[cfg(native_stubs)]
+                    create_routes::recycle(reader, slot);
+                }
+            }
         }
     }
 }

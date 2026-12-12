@@ -60,10 +60,6 @@ impl SavedRoute {
         self.plan.subpaths.get(self.plan.current_index()?)
     }
 
-    pub(crate) fn num_paths(&self) -> u32 {
-        self.plan.subpaths.len() as u32
-    }
-
     pub(crate) fn route_length(&self) -> f32 {
         route_length(&self.plan.subpaths)
     }

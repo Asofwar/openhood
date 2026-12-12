@@ -122,6 +122,15 @@ namespace OpenHood.Compat
                 AdjustLocalizedStringReturns(module);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
+                AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddLotDestination", 5, 3);
+                AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddPointDestination", 6, 3);
+                AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddRadialRangeDestination", 14, 3);
+                AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 5);
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 7,
+                    "System.UInt32[]", VariantType.UI4, typeof(SlotNamesMarshaler), "slot-input");
+                AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 8);
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_SetValidRooms", 4, 2,
+                    "System.Int32[]", VariantType.I4, typeof(RouteRoomMarshaler));
                 AdjustWeatherSettings(module);
                 foreach (var entry in aliases)
                 {
@@ -333,6 +342,14 @@ namespace OpenHood.Compat
         private static void AdjustFloatArrayParameter(ModuleDefinition module, string typeName, string entryPoint,
             int parameterCount, int index)
         {
+            AdjustArrayParameter(module, typeName, entryPoint, parameterCount, index,
+                "System.Single[]", VariantType.R4, typeof(FloatArrayMarshaler));
+        }
+
+        private static void AdjustArrayParameter(ModuleDefinition module, string typeName, string entryPoint,
+            int parameterCount, int index, string arrayType, VariantType elementType, Type marshaler,
+            string cookie = "")
+        {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return;
             var type = module.GetType(typeName);
@@ -347,15 +364,16 @@ namespace OpenHood.Compat
                     continue;
                 var values = method.Parameters.Count == parameterCount ? method.Parameters[index] : null;
                 var array = values == null ? null : values.MarshalInfo as SafeArrayMarshalInfo;
-                if (values == null || values.ParameterType.FullName != "System.Single[]"
-                    || array == null || (array.ElementType != VariantType.R4 && array.ElementType != VariantType.None))
+                if (values == null || values.ParameterType.FullName != arrayType || array == null
+                    || (array.ElementType != elementType
+                        && !(elementType == VariantType.R4 && array.ElementType == VariantType.None)))
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
                 values.MarshalInfo = new CustomMarshalInfo
                 {
                     UnmanagedType = string.Empty,
-                    ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
-                    Cookie = string.Empty
+                    ManagedType = module.ImportReference(marshaler),
+                    Cookie = cookie
                 };
                 values.HasFieldMarshal = true;
             }

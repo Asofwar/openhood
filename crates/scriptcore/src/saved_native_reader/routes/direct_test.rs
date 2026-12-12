@@ -1,10 +1,10 @@
-//! Exercise the replan frame and its saved-world adapters on dry ground.
+//! Exercise the planning frame and its saved-world adapters on dry ground.
 
 use super::*;
 use crate::{
     route_plan::status,
     route_search::{height::terrain::Terrain, planner::world_grid::WorldGrid},
-    saved_routes::tests::fixture,
+    saved_routes::tests::{assign_follower, fixture},
 };
 use oh_dbpf::{PackageWriter, Tgi};
 use oh_formats::{
@@ -13,6 +13,7 @@ use oh_formats::{
     types,
     world_heightmap::WorldHeightmap,
 };
+use oh_world::native_objects::{NativeObjects, NativeTransform};
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -149,6 +150,46 @@ pub(super) fn check(reader: &mut Reader, handle: u32, target: u64) {
     assert_eq!(route.path_start(0), [2., 1., 1.]);
     assert_eq!(route.dest_point(), Some([4., 1., 1.]));
     assert!(!route.stop_following(None, 2));
+
+    // Plan from the same start through the registered route and its actual follower.
+    let object = reader.world.handle_for_guid(target).unwrap();
+    let mut follower = reader.world.get(object).unwrap().clone();
+    follower.destination_frame = Some(Default::default());
+    follower.transform = Some(NativeTransform {
+        position: [2., 1., 1.],
+        rotation: [0., 0., 0., 1.],
+        parent: None,
+    });
+    follower.location.as_mut().unwrap().level = 0;
+    let world = std::mem::replace(
+        &mut reader.world,
+        NativeObjects::from_saved([follower]).unwrap(),
+    );
+    assert_eq!(
+        reader.world.world_pose(target).unwrap().position,
+        [2., 1., 1.]
+    );
+    assign_follower(&mut route, target);
+    route.set_loop_start(0);
+    assert!(route.is_loop());
+    let slot = reader.object_handles[&handle];
+    let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
+    let result = run_plan(
+        reader,
+        Some(&package),
+        handle,
+        Request::Plan,
+        &PortalCalls::new(5),
+    );
+    assert_eq!(result, Ok(bytes));
+    let Some(SavedPayload::Route(route)) = std::mem::replace(&mut reader.payloads[slot], previous)
+    else {
+        unreachable!()
+    };
+    reader.world = world;
+    let route = *route.into_inner();
+    assert_eq!(route.num_paths(), 1);
+    assert!(!route.is_loop());
     super::obstruction::tests::mounted(reader, handle, target, &route, package);
     super::follow::tests::mounted(reader, handle, target, route);
 }

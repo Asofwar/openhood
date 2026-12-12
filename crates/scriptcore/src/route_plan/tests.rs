@@ -522,6 +522,45 @@ fn a_planner_without_a_path_cannot_publish_success() {
 }
 
 #[test]
+fn planning_from_the_follower_keeps_the_replan_count_and_replaces_a_loop() {
+    let mut route = Route::new(Some(goal(1)), filter(0, FOLLOWER_ORIENTATION));
+    route.state.replan_count = 7;
+    route.state.loop_start = Some(0);
+    let old_state = route.state.clone();
+    let mut search = Fake {
+        level: 3,
+        goals: Some(found(
+            vec![candidate([2.0; 3]), candidate([4.0; 3])],
+            vec![],
+        )),
+        plan: Some(plan(true, vec![vec![[3.0; 3], [4.0; 3]]])),
+        ..Fake::default()
+    };
+    let result = route.frame().plan(Ok(None), &mut search).unwrap();
+    assert_eq!(result, result_with_status(status::START_OBJECT_NOT_FOUND));
+    assert_eq!(route.state, old_state);
+
+    let pose = FollowerPose {
+        position: [3.0; 3],
+        forward: [0.0, 0.0, 1.0],
+    };
+    let result = route.frame().plan(Ok(Some(pose)), &mut search).unwrap();
+    assert_eq!(field(&result, 0), status::SUCCEEDED);
+    assert_eq!(search.seen_level_follower, [Some(0xF0)]);
+    assert_eq!(
+        search.seen_starts,
+        [PlanStart::point(pose.position, pose.forward, 3)]
+    );
+    assert_eq!(route.state.replan_count, 7);
+    assert_eq!(route.state.loop_start, None);
+    assert_eq!(route.state.dest_point(), Some([4.0; 3]));
+    // The follower projects onto the first node. The full length remains.
+    let length = field(&result, 28);
+    assert_eq!(length, 7.5_f32.to_bits());
+    assert_eq!(route.words, [5, length, length]);
+}
+
+#[test]
 fn replan_starts_at_the_follower_or_answers_five_without_it() {
     let mut route = Route::new(Some(goal(1)), filter(0, OPPOSITE_FOLLOWER_ORIENTATION));
     let result = route

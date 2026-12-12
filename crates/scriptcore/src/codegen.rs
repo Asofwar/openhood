@@ -430,6 +430,14 @@ fn native_forwarder(
             ("ScriptCore.EventQueue", "EventQueue_ReleaseEventQueueImpl") => (
                 Void, &[Scalar("u32")], "crate::saved_event_queues::release(_arg0);",
             ),
+            ("ScriptCore.Route", "Route_Plan") => (
+                AbiKind::Aggregate(72), &[Scalar("u32")],
+                "NativeAggregate72(crate::saved_native_reader::plan_route(_arg0))",
+            ),
+            ("ScriptCore.Route", "Route_SetRouteActionResult") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_action_result(_arg1));",
+            ),
             ("ScriptCore.Route", "Route_Replan") => (
                 AbiKind::Aggregate(72), &[Scalar("u32")],
                 "NativeAggregate72(crate::saved_native_reader::replan_route(_arg0))",
@@ -592,6 +600,34 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("u64")],
                 "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_ignored_object(_arg1));",
             ),
+            ("ScriptCore.Route", "Route_CreateRoute") => (
+                Scalar("u32"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::create_routes::create(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Route", "Route_ClearDestinationList") => (
+                Void, &[Scalar("u32")],
+                "crate::saved_native_reader::create_routes::clear(_arg0);",
+            ),
+            ("ScriptCore.Route", "Route_AddLotDestination") => (
+                Scalar("i32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Pointer, Scalar("u64")],
+                "i32::from(crate::saved_native_reader::create_routes::add(_arg0, _arg1, _arg2, unsafe { crate::native::float_array(_arg3) }, oh_formats::save_native::route::DestinationShape::Lot { lot_id: _arg4 }))",
+            ),
+            ("ScriptCore.Route", "Route_AddPointDestination") => (
+                Scalar("i32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Pointer, AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+                "i32::from(crate::saved_native_reader::create_routes::add(_arg0, _arg1, _arg2, unsafe { crate::native::float_array(_arg3) }, oh_formats::save_native::route::DestinationShape::Point { position: crate::native::read_vector3(_arg4.0), direction: crate::native::read_vector3(_arg5.0) }))",
+            ),
+            ("ScriptCore.Route", "Route_AddRadialRangeDestination") => (
+                Scalar("i32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Pointer, Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "i32::from(crate::saved_native_reader::create_routes::add(_arg0, _arg1, _arg2, unsafe { crate::native::float_array(_arg3) }, oh_formats::save_native::route::DestinationShape::Radial { target_id: _arg4, center_point: crate::native::read_vector3(_arg5.0), cone_vector: crate::native::read_vector3(_arg6.0), facing_preference: _arg7, cone_angle_radians: _arg8, preferred_spacing: _arg9, min_radius: _arg10, max_radius: _arg11, preferred_radius: _arg12, vertical_raycast_offset: _arg13 }))",
+            ),
+            ("ScriptCore.Route", "Route_AddSlotArrayDestination") => (
+                Scalar("i32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Scalar("u32"), Scalar("i8"), Pointer, Scalar("u64"), Pointer, Pointer],
+                "i32::from(crate::saved_native_reader::create_routes::add_slots(_arg0, _arg1, _arg2, unsafe { crate::native::float_array(_arg5) }, crate::saved_native_reader::create_routes::SlotArray { slot_type: _arg3, snap: _arg4 != 0, target: _arg6, hashes: unsafe { crate::native::route_slot_hashes(_arg7) }, weights: unsafe { crate::native::float_array(_arg8) } }))",
+            ),
+            ("ScriptCore.Route", "Route_SetValidRooms") => (
+                Void, &[Scalar("u32"), Scalar("u64"), Pointer, Scalar("i32")],
+                "crate::saved_native_reader::create_routes::set_rooms(_arg0, _arg1, unsafe { crate::native::route_rooms(_arg2) }, _arg3);",
+            ),
             ("ScriptCore.Route", "Route_ClearForbiddenPortalList") => (
                 Void, &[Scalar("u32")],
                 "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_forbidden_portals());",
@@ -599,6 +635,10 @@ fn native_forwarder(
             ("ScriptCore.Route", "Route_AddObjectToForbiddenPortalList") => (
                 Void, &[Scalar("u32"), Scalar("u64")],
                 "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.forbid_portal(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_SetFollower") => (
+                Void, &[Scalar("u32"), Scalar("u64")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_follower(_arg1));",
             ),
             ("ScriptCore.Route", "Route_GetRouteMetaType") => (
                 Scalar("u32"), &[Scalar("u32")],
@@ -3727,8 +3767,91 @@ mod tests {
     }
 
     #[test]
-    fn binds_the_forbidden_portals_and_meta_type_of_saved_routes() {
+    fn binds_new_route_goals_with_counted_arrays_and_value_vectors() {
+        for (entry, ret, kinds, call) in [
+            (
+                "Route_CreateRoute",
+                "u32",
+                "u64 u32",
+                "create_routes::create(_arg0, _arg1)",
+            ),
+            (
+                "Route_ClearDestinationList",
+                "void",
+                "u32",
+                "create_routes::clear(_arg0)",
+            ),
+            (
+                "Route_AddLotDestination",
+                "i32",
+                "u32 u32 f32 ptr u64",
+                "Lot { lot_id: _arg4 }",
+            ),
+            (
+                "Route_AddPointDestination",
+                "i32",
+                "u32 u32 f32 ptr aggregate:12 aggregate:12",
+                "direction: crate::native::read_vector3(_arg5.0)",
+            ),
+            (
+                "Route_AddRadialRangeDestination",
+                "i32",
+                "u32 u32 f32 ptr u64 aggregate:12 aggregate:12 u32 f32 f32 f32 f32 f32 f32",
+                "preferred_spacing: _arg9",
+            ),
+            (
+                "Route_AddSlotArrayDestination",
+                "i32",
+                "u32 u32 f32 u32 i8 ptr u64 ptr ptr",
+                "create_routes::add_slots(_arg0, _arg1, _arg2",
+            ),
+            (
+                "Route_SetValidRooms",
+                "void",
+                "u32 u64 ptr i32",
+                "crate::native::route_rooms(_arg2)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            declaration["arguments"] = kinds
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, kind)| json!({"name": format!("arg{i}"), "kind": kind}))
+                .collect();
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_unimplemented"),
+                "{entry}"
+            );
+            if entry == "Route_AddSlotArrayDestination" {
+                for input in [
+                    "float_array(_arg5)",
+                    "route_slot_hashes(_arg7)",
+                    "float_array(_arg8)",
+                    "slot_type: _arg3, snap: _arg4 != 0, target: _arg6",
+                ] {
+                    assert!(generated.rust_source.contains(input), "{entry}: {input}");
+                }
+            } else if entry.starts_with("Route_Add") {
+                assert!(generated
+                    .rust_source
+                    .contains("crate::native::float_array(_arg3)"));
+            }
+        }
+    }
+
+    #[test]
+    fn binds_the_follower_forbidden_portals_and_meta_type_of_saved_routes() {
         for (entry, ret, arguments, call) in [
+            (
+                "Route_SetFollower",
+                "void",
+                json!([{"name": "route", "kind": "u32"}, {"name": "follower", "kind": "u64"}]),
+                "with_route(_arg0, |route| route.set_follower(_arg1))",
+            ),
             (
                 "Route_ClearForbiddenPortalList",
                 "void",
@@ -3782,6 +3905,39 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("route_start_argument(_arg0, _arg1.0)"));
+    }
+
+    #[test]
+    fn binds_route_planning_and_action_results() {
+        for (entry, ret, argument, call) in [
+            (
+                "Route_Plan",
+                "aggregate:72",
+                None,
+                "NativeAggregate72(crate::saved_native_reader::plan_route(_arg0))",
+            ),
+            (
+                "Route_SetRouteActionResult",
+                "void",
+                Some("u32"),
+                "route.set_action_result(_arg1)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            let mut args = vec![json!({"name":"route", "kind":"u32"})];
+            if let Some(kind) = argument {
+                args.push(json!({"name":"value", "kind":kind}));
+            }
+            declaration["arguments"] = json!(args);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_unimplemented"),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

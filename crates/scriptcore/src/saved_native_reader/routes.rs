@@ -24,6 +24,7 @@ use crate::{
 
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
+pub(crate) mod create;
 pub(super) mod follow;
 pub(super) mod obstruction;
 
@@ -93,6 +94,7 @@ pub(super) struct State {
     run_id: u64,
     random: RefCell<NativeRandom>,
     goal_locations: RefCell<BTreeMap<usize, GoalLocation>>,
+    free_route_slots: Vec<usize>,
     completed: u64,
     trace: Option<Trace>,
 }
@@ -107,6 +109,7 @@ impl State {
             run_id: 0,
             random: RefCell::new(NativeRandom::new(seed)),
             goal_locations: RefCell::default(),
+            free_route_slots: Vec::new(),
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
         }
@@ -202,16 +205,34 @@ fn search(
     }
 }
 
-fn replan(
+#[derive(Clone, Copy)]
+pub(super) enum Request {
+    Plan,
+    Replan,
+    ReplanFromPosition([f32; 3]),
+}
+
+impl Request {
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Plan => "Route_Plan",
+            Self::Replan => "Route_Replan",
+            Self::ReplanFromPosition(_) => "Route_ReplanFromPosition",
+        }
+    }
+}
+
+fn run_plan(
     reader: &Reader,
     package: Option<&Package>,
     handle: u32,
-    entry: &'static str,
-    position: Option<[f32; 3]>,
+    request: Request,
     calls: &PortalCalls,
 ) -> Outcome {
+    let entry = request.entry();
     let slot = reader.object_handles.get(&handle).copied();
     let route = slot.and_then(|slot| reader.payloads.get(slot)?.as_ref());
+    // An unknown handle may refer to an unrestored object. Keep the diagnostic.
     let Some(SavedPayload::Route(route)) = route else {
         if reader.routes.trace.is_some() {
             let _ = writeln!(std::io::stderr(), "ROUTE_CALL entry={entry} handle={handle:08X} slot=unknown status=2 unsupported=true stage=handle");
@@ -229,9 +250,12 @@ fn replan(
         route.goal_ordinal(),
         &mut random,
         Some(calls),
-        |search| match position {
-            Some(start) => route.replan_from_position(start, follower, search),
-            None => route.replan(follower, search),
+        |search| match request {
+            Request::Plan => route.plan(follower, search),
+            Request::Replan => route.replan(follower, search),
+            Request::ReplanFromPosition(start) => {
+                route.replan_from_position(start, follower, search)
+            }
         },
     );
     if calls.finished() {
@@ -252,16 +276,12 @@ fn replan(
     attempt.outcome
 }
 
-pub(super) fn registered(handle: u32, position: Option<[f32; 3]>) -> [u8; RESULT_SIZE] {
+/// A plan or replan on the same registered route, including portal callbacks.
+pub(super) fn registered(handle: u32, request: Request) -> [u8; RESULT_SIZE] {
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let entry = if position.is_some() {
-        "Route_ReplanFromPosition"
-    } else {
-        "Route_Replan"
-    };
     dispatch(
-        entry,
-        |reader, calls| replan(reader, package.as_deref(), handle, entry, position, calls),
+        request.entry(),
+        |reader, calls| run_plan(reader, package.as_deref(), handle, request, calls),
         crate::route_lock_bridge::portal_locked,
     )
 }
@@ -443,25 +463,30 @@ pub(super) mod tests {
         let slot = reader.object_handles[&handle];
         let route = crate::saved_routes::tests::fixture(Some(goal.into()));
         let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
-        let input = Some([3.0; 3]);
-        let entry = "Route_ReplanFromPosition";
+        let input = Request::ReplanFromPosition([3.0; 3]);
         let calls = PortalCalls::new(23);
         assert_eq!(
-            replan(reader, None, handle, entry, input, &calls),
+            run_plan(reader, None, handle, input, &calls),
             Err(Unsupported)
         );
         assert_eq!(
-            replan(reader, Some(&package), handle, entry, input, &calls),
+            run_plan(reader, Some(&package), handle, input, &calls),
             Err(Unsupported)
         );
         reader.routing = Some(crate::saved_world_routing::routing_fixture(7, false));
         // A lot not present in this world is a supported rejection, not a planner failure.
-        let bytes = replan(reader, Some(&package), handle, entry, input, &calls).unwrap();
+        let bytes = run_plan(reader, Some(&package), handle, input, &calls).unwrap();
         assert_eq!(bytes, crate::route_plan::result_with_status(10));
-        let bytes = replan(reader, Some(&package), handle, "Route_Replan", None, &calls).unwrap();
-        assert_eq!(bytes, crate::route_plan::result_with_status(5));
+        for request in [Request::Plan, Request::Replan] {
+            let bytes = run_plan(reader, Some(&package), handle, request, &calls).unwrap();
+            assert_eq!(bytes, crate::route_plan::result_with_status(5));
+        }
         assert_eq!(
-            replan(reader, Some(&package), u32::MAX, entry, input, &calls),
+            run_plan(reader, Some(&package), u32::MAX, input, &calls),
+            Err(Unsupported)
+        );
+        assert_eq!(
+            run_plan(reader, Some(&package), 0, Request::Plan, &calls),
             Err(Unsupported)
         );
         let goal = RouteGoal {
