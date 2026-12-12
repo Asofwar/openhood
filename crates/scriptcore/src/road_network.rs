@@ -262,6 +262,290 @@ impl Roads {
     }
 }
 
+/// Road width (`0x1184464`) and sidewalk width (`0x1184468`) of the road
+/// placement offsets.
+const ROAD_WIDTH: f32 = 6.;
+const SIDEWALK_WIDTH: f32 = 1.;
+/// Smallest squared tangent length that still gives a direction
+/// (`0xFBAA24`).
+const MIN_TANGENT_SQUARED: f32 = 1e-6;
+/// Roads examined after the box sort (`0xB7C9AE`).
+const NEAREST_CANDIDATES: usize = 5;
+
+/// One Newton step after `rsqrtps`, repeated; the seed here is the exact
+/// value, TS3W seeds with the processor's 12-bit estimate.
+fn rsqrt(x: f32, steps: u32) -> f32 {
+    let mut r = 1. / x.sqrt();
+    for _ in 0..steps {
+        r += (1. - r * r * x) * (r * 0.5);
+    }
+    r
+}
+
+/// `v · rsqrt((z² + y²) + x²)` with two Newton steps.
+fn normalized(v: [f32; 3]) -> [f32; 3] {
+    let r = rsqrt((v[2] * v[2] + v[1] * v[1]) + v[0] * v[0], 2);
+    v.map(|value| value * r)
+}
+
+/// The rotation of the row-vector basis with rows `R`, `U` and `D` as a
+/// quaternion `(x, y, z, w)`, as `0xC7AC8C..0xC7AEAC` builds it.
+fn basis_quaternion(right: [f32; 3], up: [f32; 3], back: [f32; 3]) -> [f32; 4] {
+    let [m00, m10, m20] = right;
+    let [m01, m11, m21] = up;
+    let [m02, m12, m22] = back;
+    let diagonal = m00 + m11;
+    let trace = m22 + diagonal;
+    let root = |value: f32| {
+        let s = (1. + value).sqrt();
+        (0.5 / s, s * 0.5)
+    };
+    if trace > 0. {
+        let (k, half) = root(trace);
+        [(m12 - m21) * k, (m20 - m02) * k, (m01 - m10) * k, half]
+    } else if m00 > m11 && m00 > m22 {
+        let (k, half) = root(m00 - (m22 + m11));
+        [half, (m10 + m01) * k, (m20 + m02) * k, (m12 - m21) * k]
+    } else if m11 > m22 {
+        let (k, half) = root(m11 - (m22 + m00));
+        [(m10 + m01) * k, half, (m12 + m21) * k, (m20 - m02) * k]
+    } else {
+        let (k, half) = root(m22 - diagonal);
+        [(m20 + m02) * k, (m12 + m21) * k, half, (m01 - m10) * k]
+    }
+}
+
+/// Distance from a point to a curve's widened box along X plus along Z
+/// (`0xB7AF54`), the order key of the road search.
+fn box_gap(curve: &Curve, point: [f32; 2]) -> f32 {
+    let gap = |axis: usize| {
+        if curve.min[axis] > point[axis] {
+            curve.min[axis] - point[axis]
+        } else if point[axis] > curve.max[axis] {
+            point[axis] - curve.max[axis]
+        } else {
+            0.
+        }
+    };
+    gap(1) + gap(0)
+}
+
+/// `std::_Adjust_heap` and `_Push_heap` of the TS3W runtime (`0xB79FF0`,
+/// `0xB78F40`): a max-heap by `key`, a tie going to the right child.
+fn adjust_heap(items: &mut [usize], mut hole: usize, bottom: usize, value: usize, key: &[f32]) {
+    let top = hole;
+    let mut child = 2 * hole + 2;
+    while child < bottom {
+        if key[items[child - 1]] > key[items[child]] {
+            child -= 1;
+        }
+        items[hole] = items[child];
+        hole = child;
+        child = 2 * child + 2;
+    }
+    if child == bottom {
+        items[hole] = items[bottom - 1];
+        hole = bottom - 1;
+    }
+    while hole > top {
+        let parent = (hole - 1) / 2;
+        if key[items[parent]] >= key[value] {
+            break;
+        }
+        items[hole] = items[parent];
+        hole = parent;
+    }
+    items[hole] = value;
+}
+
+/// `std::partial_sort` (`0xB7AF00`): the `middle` smallest first in order,
+/// the rest in the order the heap leaves them.
+fn partial_sort(items: &mut [usize], middle: usize, key: &[f32]) {
+    if middle >= 2 {
+        let mut hole = (middle - 2) / 2 + 1;
+        while hole > 0 {
+            hole -= 1;
+            adjust_heap(items, hole, middle, items[hole], key);
+        }
+    }
+    for next in middle..items.len() {
+        if key[items[0]] > key[items[next]] {
+            let value = items[next];
+            items[next] = items[0];
+            adjust_heap(items, 0, middle, value, key);
+        }
+    }
+    for len in (2..=middle).rev() {
+        let value = items[len - 1];
+        items[len - 1] = items[0];
+        adjust_heap(items, 0, len - 1, value, key);
+    }
+}
+
+/// A place beside a road: its position and facing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RoadPlace {
+    pub(crate) position: [f32; 3],
+    pub(crate) rotation: [f32; 4],
+}
+
+impl Curve {
+    /// The power form at `t` without the exact end points.
+    fn polynomial(&self, t: f32) -> [f32; 2] {
+        let [a, b, c, d] = self.coefficients;
+        [0, 1].map(|axis| ((a[axis] * t + b[axis]) * t + c[axis]) * t + d[axis])
+    }
+
+    /// `0xB77770`: the nearest point within `reach` of `point`, its
+    /// parameter clamped to the segment, and its distance.
+    fn within(&self, point: [f32; 2], reach: f32) -> Option<(f32, f32)> {
+        let inside = point[0] >= self.min[0] - reach
+            && point[1] >= self.min[1] - reach
+            && self.max[0] + reach > point[0]
+            && self.max[1] + reach > point[1];
+        if !inside {
+            return None;
+        }
+        let t = self.nearest(point);
+        let t = t.clamp(0., 1.);
+        let offset = sub(self.polynomial(t), point);
+        let distance = (offset[1] * offset[1] + offset[0] * offset[0]).sqrt();
+        (reach > distance).then_some((t, distance))
+    }
+}
+
+impl Roads {
+    /// `0xB7C930`: the road nearest `point` among the five whose boxes are
+    /// nearest, and the parameter there. Kind 3 asks for sidewalks, which
+    /// the road list (`+0x30`) does not hold.
+    fn nearest_road(&self, point: [f32; 2], kind: u32) -> Option<(usize, f32)> {
+        let key: Vec<f32> = self
+            .roads
+            .iter()
+            .map(|curve| box_gap(curve, point))
+            .collect();
+        let mut order: Vec<usize> = (0..self.roads.len()).collect();
+        let count = if order.len() > NEAREST_CANDIDATES {
+            partial_sort(&mut order, NEAREST_CANDIDATES - 1, &key);
+            NEAREST_CANDIDATES
+        } else {
+            // Insertion sort (`0xB78D10`): stable.
+            order.sort_by(|a, b| {
+                key[*a]
+                    .partial_cmp(&key[*b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            order.len()
+        };
+        if kind == 3 {
+            return None;
+        }
+        let mut best = None;
+        let mut reach = f32::MAX;
+        for &road in &order[..count] {
+            if let Some((t, distance)) = self.roads[road].within(point, reach) {
+                best = Some((road, t));
+                reach = distance;
+            }
+        }
+        best
+    }
+
+    /// Whether the road has a neighbour at either end (`vt+0x2C`): the last
+    /// link of that end names an object of the network.
+    fn connected(&self, road: usize) -> bool {
+        let objects = self.network.object_count();
+        let links = &self.network.roads[road].links;
+        (0..2).any(|end| {
+            links
+                .iter()
+                .rev()
+                .find(|link| link.slot == end)
+                .is_some_and(|link| (1..=objects).contains(&usize::from(link.object)))
+        })
+    }
+
+    /// Distance of the place from the road's axis by placement kind
+    /// (`0xC7A649`); kind 4 on a road keeps to the sidewalk beside it.
+    fn lane_offset(kind: u32) -> f32 {
+        match kind {
+            0 => (ROAD_WIDTH - SIDEWALK_WIDTH * 2.) * 0.5,
+            1 => (ROAD_WIDTH - SIDEWALK_WIDTH * 2.) * 0.75,
+            2 | 4 => ROAD_WIDTH - SIDEWALK_WIDTH * 0.5,
+            3 => SIDEWALK_WIDTH * 0.5,
+            5 => ROAD_WIDTH - 2. - 0.4,
+            _ => ROAD_WIDTH,
+        }
+    }
+
+    /// `0xC7A570` without an object to place: the side of the nearest
+    /// connected road nearest `position`, at the ground height, facing
+    /// along the road. `Ok(None)` is TS3W's "no place"; `Err(())` means a
+    /// ground height OpenHood cannot give.
+    pub(crate) fn place_on_road(
+        &self,
+        position: [f32; 3],
+        kind: u32,
+        mut ground: impl FnMut(f32, f32) -> Option<f32>,
+    ) -> Result<Option<RoadPlace>, ()> {
+        let query = [position[0], position[2]];
+        let Some((road, t)) = self.nearest_road(query, kind) else {
+            return Ok(None);
+        };
+        // Without a neighbour the attempt repeats with the same point
+        // until the limit of 20 and fails.
+        if !self.connected(road) {
+            return Ok(None);
+        }
+        let curve = &self.roads[road];
+        let offset = Self::lane_offset(kind);
+        let centre = curve.polynomial(t);
+        let tangent = curve.derivatives(t).0;
+        let length = tangent[1] * tangent[1] + tangent[0] * tangent[0];
+        if length.partial_cmp(&MIN_TANGENT_SQUARED) != Some(std::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let r = rsqrt(length, 2);
+        let direction = tangent.map(|value| value * r);
+        let side = [offset * direction[1], offset * (0. - direction[0])];
+        let left = [side[0] + centre[0], side[1] + centre[1]];
+        let right = [centre[0] - side[0], centre[1] - side[1]];
+        let distance = |point: [f32; 2]| {
+            let d = sub(query, point);
+            d[1] * d[1] + d[0] * d[0]
+        };
+        let (place, ahead) = if distance(right) <= distance(left) {
+            let ahead = [right[0] - direction[0], right[1] - direction[1]];
+            (right, ahead)
+        } else {
+            let ahead = [left[0] + direction[0], left[1] + direction[1]];
+            (left, ahead)
+        };
+        let height = ground(place[0], place[1]).ok_or(())?;
+        let ahead_height = ground(ahead[0], ahead[1]).ok_or(())?;
+        let back = normalized([
+            0. - (ahead[0] - place[0]),
+            0. - (ahead_height - height),
+            0. - (ahead[1] - place[1]),
+        ]);
+        let up = [0., 1., 0.];
+        let right_axis = normalized([
+            up[1] * back[2] - up[2] * back[1],
+            up[2] * back[0] - up[0] * back[2],
+            up[0] * back[1] - up[1] * back[0],
+        ]);
+        let up_axis = [
+            right_axis[2] * back[1] - right_axis[1] * back[2],
+            right_axis[0] * back[2] - right_axis[2] * back[0],
+            right_axis[1] * back[0] - right_axis[0] * back[1],
+        ];
+        Ok(Some(RoadPlace {
+            position: [place[0], height, place[1]],
+            rotation: basis_quaternion(right_axis, up_axis, back),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +575,68 @@ mod tests {
         let t = bent.nearest([5., 9.]);
         assert!((t - 0.5).abs() < 1e-3, "{t}");
         assert!((bent.at(t)[1] - 7.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_box_sort_keeps_the_heap_order_of_the_runtime() {
+        let key = [5., 3., 9., 1., 7., 2., 8.];
+        let mut order: Vec<usize> = (0..key.len()).collect();
+        partial_sort(&mut order, 4, &key);
+        // The fifth candidate is the heap's old top (key 9), not key 7.
+        assert_eq!(order, [3, 5, 1, 0, 2, 4, 6]);
+    }
+
+    fn linked(mut spline: Spline) -> Spline {
+        spline.links = vec![Link {
+            slot: 1,
+            object: 1,
+            other_slot: 0,
+        }];
+        spline
+    }
+
+    #[test]
+    fn a_place_lies_beside_the_nearest_connected_road_facing_along_it() {
+        let roads = Roads::new(network(
+            vec![linked(straight([0., 0.], [30., 0.]))],
+            Vec::new(),
+        ));
+        let place = roads
+            .place_on_road([15., 0., 3.], 4, |_, _| Some(2.))
+            .unwrap()
+            .unwrap();
+        let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        assert!(
+            close(place.position, [15., 2., 5.5]),
+            "{:?}",
+            place.position
+        );
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let [x, y, z, w] = place.rotation;
+        assert!(x.abs() < 1e-6 && z.abs() < 1e-6, "{x} {z}");
+        assert!(
+            (y + half).abs() < 1e-6 && (w - half).abs() < 1e-6,
+            "{y} {w}"
+        );
+        let other = roads
+            .place_on_road([15., 0., -3.], 0, |_, _| Some(2.))
+            .unwrap()
+            .unwrap();
+        assert!(
+            close(other.position, [15., 2., -2.]),
+            "{:?}",
+            other.position
+        );
+        assert!(roads
+            .place_on_road([15., 0., 3.], 3, |_, _| Some(0.))
+            .unwrap()
+            .is_none());
+        assert!(roads.place_on_road([15., 0., 3.], 4, |_, _| None).is_err());
+        let alone = Roads::new(network(vec![straight([0., 0.], [30., 0.])], Vec::new()));
+        assert!(alone
+            .place_on_road([15., 0., 3.], 4, |_, _| Some(0.))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

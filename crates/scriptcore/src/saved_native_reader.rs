@@ -2115,6 +2115,39 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     })
 }
 
+/// `World_FindPlaceOnRoad` (`0x78B330` → `0xC7A570`) for no object: the
+/// place beside the nearest road with the ground height of `0xC6A250` on
+/// level 0 with lots. `None` is TS3W's `false`. An object to place
+/// (`0xC79BB0`), a world without a road network and a ground height
+/// OpenHood cannot give stay unimplemented.
+#[cfg(native_stubs)]
+pub(crate) fn place_on_road(
+    object: u64,
+    position: [f32; 3],
+    kind: u32,
+) -> Option<crate::road_network::RoadPlace> {
+    let find = || -> Result<Option<crate::road_network::RoadPlace>, ()> {
+        if object != 0 {
+            return Err(());
+        }
+        let package = crate::save_resource_scope::active_package().map_err(|_| ())?;
+        let readers = READERS.lock().map_err(|_| ())?;
+        let reader = readers.active.as_ref().ok_or(())?;
+        let roads = reader
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.roads.as_ref())
+            .ok_or(())?;
+        roads.place_on_road(position, kind, |x, z| {
+            ground_height(reader, package.as_deref()?, x, z)
+        })
+    };
+    find().unwrap_or_else(|()| {
+        record_unimplemented("World_FindPlaceOnRoad");
+        None
+    })
+}
+
 /// `0xC6A250` on level 0 with lots and without objects: the floor of the lot
 /// under the point, else the world heightmap. `None` where OpenHood cannot
 /// reproduce the lot floor.

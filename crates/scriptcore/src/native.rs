@@ -309,6 +309,41 @@ pub(super) unsafe fn write_route_path_start(
     }
 }
 
+/// `World_FindPlaceOnRoad` (`0x78B330`): a null start position answers
+/// `false`; null outputs are skipped.
+///
+/// Non-null pointers must be the Vector3 and Quaternion supplied by Mono.
+pub(super) unsafe fn find_place_on_road(
+    object: u64,
+    position: *mut core::ffi::c_void,
+    kind: u32,
+    out_position: *mut core::ffi::c_void,
+    out_rotation: *mut core::ffi::c_void,
+) -> i8 {
+    if position.is_null() {
+        return 0;
+    }
+    let start = unsafe { position.cast::<[f32; 3]>().read_unaligned() };
+    let Some(place) = crate::saved_native_reader::place_on_road(object, start, kind) else {
+        return 0;
+    };
+    if !out_position.is_null() {
+        unsafe {
+            out_position
+                .cast::<[f32; 3]>()
+                .write_unaligned(place.position)
+        };
+    }
+    if !out_rotation.is_null() {
+        unsafe {
+            out_rotation
+                .cast::<[f32; 4]>()
+                .write_unaligned(place.rotation)
+        };
+    }
+    1
+}
+
 /// Writes the scoped saved location supported by the reader.
 ///
 /// Non-null pointers must be writable out parameters supplied by Mono.
