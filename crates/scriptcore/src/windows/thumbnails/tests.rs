@@ -1,0 +1,206 @@
+use super::*;
+
+fn key(type_id: u32, group: u32) -> Tgi {
+    Tgi {
+        type_id,
+        group,
+        instance: 0x1234_5678_90ab_cdef,
+    }
+}
+
+fn request() -> Request {
+    Request {
+        source: key(types::SIMO, 0xa012_3456),
+        template: 0,
+        index: 0,
+        age_gender: 0x1120,
+        size: 2,
+        live_update: false,
+        camera: 0,
+        technique: 0,
+        geometry: 3,
+        material: 7,
+        placeholder: 0,
+        do_not_cache: false,
+        additional_sizes: 0,
+    }
+}
+
+#[test]
+fn the_sim_portrait_key_combines_pose_camera_technique_and_expansion() {
+    let mut req = request();
+    assert_eq!(req.key(2, None), Some(key(0x0580_a2ce, 0xa012_3456)));
+    req.index = 0x100;
+    assert_eq!(req.key(0, None), Some(key(0x0580_a2cc, 0xa000_0100)));
+    req.index = 0x300;
+    assert_eq!(req.key(3, None), Some(key(0x0580_a2cf, 0xa000_0100)));
+    req.template = u64::MAX - 8;
+    assert_eq!(req.key(1, None), Some(key(0x0580_a2cd, 0xa012_3456)));
+    req.index = -1;
+    req.camera = 1;
+    req.technique = 4;
+    assert_eq!(req.key(2, None), Some(key(0x0580_a2ce, 0xa014_0000)));
+    req.index = 255;
+    assert_eq!(req.key(2, None), Some(key(0x0580_a2ce, 0xa014_00ff)));
+}
+
+#[test]
+fn missing_templates_fail_and_objects_replace_the_description() {
+    let mut req = request();
+    req.template = 9;
+    assert!(!req.resolve(ThumbnailTemplate::Missing));
+    let outfit = key(types::SIMO, 17);
+    assert!(req.resolve(ThumbnailTemplate::Sim(Some(outfit))));
+    assert_eq!(req.source, outfit);
+    assert_eq!(req.template, 9);
+    let product = key(types::OBJD, 0x9912_3000);
+    assert!(req.resolve(ThumbnailTemplate::Object(Some(product))));
+    assert_eq!(req.source, product);
+    assert_eq!(req.template, 0);
+    assert_eq!(req.key(2, None), Some(key(0x0580_a2b6, product.group)));
+    assert_eq!(
+        req.key(0, Some(39)),
+        Some(Tgi {
+            instance: 39,
+            ..key(0x2e75_c764, 0x9900_0000)
+        })
+    );
+}
+
+#[test]
+fn dimensions_keep_the_rectangle_inside_a_power_of_two_texture() {
+    let sizes = Sizes::parse(
+        b"[ThumbnailDefault]\nsmall=(10, 20)\n[ThumbnailSIM]\nLarge = (77, 819) ; note\n",
+    )
+    .unwrap();
+    let image = Thumbnail::new(8, request(), &sizes, None).unwrap();
+    let slot = &image.variants[0];
+    assert_eq!(slot.extent, [77, 512]);
+    assert_eq!(slot.texture, [128, 512]);
+    assert_eq!(slot.state, State::Pending);
+}
+
+#[test]
+fn additional_sizes_are_ordered_and_have_their_own_cache_policy() {
+    let mut req = request();
+    req.do_not_cache = true;
+    req.additional_sizes = 0xf000_000d;
+    let image = Thumbnail::new(8, req, &Sizes::default(), None).unwrap();
+    let keys: Vec<_> = image
+        .variants
+        .iter()
+        .map(|v| (v.key.type_id, v.cache))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (0x0580_a2ce, false),
+            (0x0580_a2cc, true),
+            (0x0580_a2ce, true),
+            (0x0580_a2cf, true)
+        ]
+    );
+    assert_eq!(image.request.geometry, 3);
+    assert_eq!(image.request.material, 7);
+}
+
+fn thumbnail(registry: &WindowRegistry, handle: u32) -> &Thumbnail {
+    let ImageObject::Thumbnail(image) = &registry.images[&handle].source else {
+        panic!("expected a thumbnail");
+    };
+    image
+}
+
+#[test]
+fn the_next_pass_publishes_real_bytes_or_a_render_request_per_size() {
+    let mut registry = WindowRegistry::new();
+    let mut jobs = Queue::new();
+    let mut req = request();
+    req.additional_sizes = 3;
+    let image = Thumbnail::new(7, req, &Sizes::default(), None).unwrap();
+    let handle = registry.register_thumbnail(image).unwrap();
+    jobs.submit(handle, thumbnail(&registry, handle), |world, key| {
+        assert_eq!(world, 7);
+        match key.type_id & 3 {
+            0 => Ok(None),
+            1 => anyhow::bail!("synthetic read failure"),
+            _ => Ok(Some(Arc::from([2, 4, 6]))),
+        }
+    });
+    assert!(jobs.jobs.drain_due(0).is_empty());
+    assert!(thumbnail(&registry, handle)
+        .variants
+        .iter()
+        .all(|v| v.state == State::Pending));
+    registry.publish_thumbnails(jobs.drain());
+    let variants = &thumbnail(&registry, handle).variants;
+    assert_eq!(variants[0].state, State::Packed(Arc::from([2, 4, 6])));
+    assert_eq!(variants[1].state, State::NeedsRender);
+    assert_eq!(variants[2].state, State::Failed);
+    assert!(jobs.drain().is_empty());
+}
+
+#[test]
+fn only_the_same_world_and_cacheable_size_share_a_read() {
+    let mut registry = WindowRegistry::new();
+    let mut jobs = Queue::new();
+    for (owner, disabled) in [(7, false), (7, false), (8, false), (7, true)] {
+        let mut req = request();
+        req.do_not_cache = disabled;
+        let image = Thumbnail::new(owner, req, &Sizes::default(), None).unwrap();
+        let handle = registry.register_thumbnail(image).unwrap();
+        jobs.submit(handle, thumbnail(&registry, handle), |_, _| Ok(None));
+        registry.release_image(handle);
+    }
+    assert_eq!(jobs.jobs.len(), 3);
+    registry.publish_thumbnails(jobs.drain());
+    assert!(registry.images.is_empty());
+}
+
+#[test]
+fn the_placeholder_survives_its_script_handle_and_its_references_are_released() {
+    let mut registry = WindowRegistry::new();
+    let placeholder = registry
+        .register_image(ImageObject::Bitmap(key(types::IMAG_PNG, 0)))
+        .unwrap();
+    let mut req = request();
+    req.placeholder = placeholder;
+    let image = Thumbnail::new(0, req, &Sizes::default(), None).unwrap();
+    let handle = registry.register_thumbnail(image).unwrap();
+    registry.release_image(placeholder);
+    assert!(registry.images.contains_key(&placeholder));
+    registry.release_image(handle);
+    assert!(registry.images.is_empty());
+}
+
+#[test]
+fn malformed_and_truncated_ini_data_stays_bounded() {
+    for bytes in [
+        &b"\xff"[..],
+        b"[x]\nlarge=(0,1)",
+        b"[x]\nlarge=(99,)",
+        b"[x]\nlarge=(-3,1)",
+    ] {
+        assert!(Sizes::parse(bytes).is_none());
+    }
+    let bytes = b"[x]\nlarge=(11,71)\n";
+    for len in 0..=bytes.len() {
+        let _ = Sizes::parse(&bytes[..len]);
+    }
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the base game packages"]
+fn installed_size_sections_cover_sim_and_product_requests() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").unwrap());
+    for name in ["FullBuild0", "DeltaBuild0"] {
+        let package =
+            oh_dbpf::Package::open(root.join(format!("GameData/Shared/Packages/{name}.package")))?;
+        let entry = package.entries().iter().find(|e| e.tgi == SIZES).unwrap();
+        let sizes = Sizes::parse(&package.read(entry)?).unwrap();
+        for section in [SIM, OBJECT, DEFAULT] {
+            assert!(sizes.0[&section].iter().all(Option::is_some));
+        }
+    }
+    Ok(())
+}

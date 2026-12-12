@@ -259,7 +259,7 @@ pub(crate) fn cas_part_load(resource_key: [u8; 16]) -> [u8; 72] {
     cas_part(managed_key(resource_key))
 }
 
-fn managed_key(bytes: [u8; 16]) -> Tgi {
+pub(crate) fn managed_key(bytes: [u8; 16]) -> Tgi {
     Tgi {
         type_id: u32::from_le_bytes(bytes[..4].try_into().expect("resource type")),
         group: u32::from_le_bytes(bytes[4..8].try_into().expect("resource group")),
@@ -326,14 +326,16 @@ fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
 
 const SIM_OUTFIT_HANDLE: u32 = 0x3500_0000;
 
-/// Loaded `SimOutfit` part keys by handle. TS3W tags these handles with
-/// `0x35` in the top byte (`0x5A88C0`); the low bits are OpenHood's own.
+/// Each handle keeps the parsed flags and part keys until the managed owner frees it.
 static SIM_OUTFITS: Mutex<(u32, Vec<LoadedOutfit>)> = Mutex::new((0, Vec::new()));
 
-/// A handle and the CAS part key of each outfit slot, empty slots included.
-type LoadedOutfit = (u32, Vec<Option<Tgi>>);
+struct LoadedOutfit {
+    handle: u32,
+    flags: u32,
+    parts: Vec<Option<Tgi>>,
+}
 
-/// `CASUtils_SimOutfitLoadImpl` (`0x5A88C0`) loads a SIMO from the saved
+/// `CASUtils_SimOutfitLoadImpl` loads a SIMO from the saved
 /// world or the mounted packages and returns 0 when none parses.
 pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
     let key = managed_key(resource_key);
@@ -350,11 +352,14 @@ pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
         Err(_) => None,
     };
     outfit.map_or(0, |outfit| {
-        register_sim_outfit(outfit.parts.iter().map(|part| part.key).collect())
+        register_sim_outfit(
+            outfit.appearance.age_gender_species(),
+            outfit.parts.iter().map(|part| part.key).collect(),
+        )
     })
 }
 
-fn register_sim_outfit(parts: Vec<Option<Tgi>>) -> u32 {
+fn register_sim_outfit(flags: u32, parts: Vec<Option<Tgi>>) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
     };
@@ -364,12 +369,16 @@ fn register_sim_outfit(parts: Vec<Option<Tgi>>) -> u32 {
         *next = 1;
     }
     let handle = SIM_OUTFIT_HANDLE | *next;
-    loaded.retain(|(existing, _)| *existing != handle);
-    loaded.push((handle, parts));
+    loaded.retain(|entry| entry.handle != handle);
+    loaded.push(LoadedOutfit {
+        handle,
+        flags,
+        parts,
+    });
     handle
 }
 
-fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&[Option<Tgi>]) -> R) -> Option<R> {
+fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&LoadedOutfit) -> R) -> Option<R> {
     if handle & 0xFF00_0000 != SIM_OUTFIT_HANDLE {
         return None;
     }
@@ -377,27 +386,34 @@ fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&[Option<Tgi>]) -> R) -> Op
     outfits
         .1
         .iter()
-        .find(|(existing, _)| *existing == handle)
-        .map(|(_, parts)| read(parts))
+        .find(|entry| entry.handle == handle)
+        .map(read)
 }
 
-/// `CASUtils_SimOutfitGetNumPartsImpl` (`0x5A8A50`).
+/// The handle can be stale or refer to a different kind of resource.
+pub(crate) fn sim_outfit_age_gender_species(handle: u32) -> u32 {
+    with_sim_outfit(handle, |outfit| outfit.flags).unwrap_or(0)
+}
+
+/// `CASUtils_SimOutfitGetNumPartsImpl`.
 pub(crate) fn sim_outfit_part_count(handle: u32) -> u32 {
-    with_sim_outfit(handle, |parts| parts.len() as u32).unwrap_or(0)
+    with_sim_outfit(handle, |outfit| outfit.parts.len() as u32).unwrap_or(0)
 }
 
-/// `CASUtils_SimOutfitGetPartImpl` (`0x5A8AA0`): an empty slot or an index
-/// past the end gives a zero part; otherwise the slot key goes to the catalog.
+/// `CASUtils_SimOutfitGetPartImpl` returns a zero part for an empty slot or an index
+/// past the end. Otherwise the slot key goes to the catalog.
 pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
-    with_sim_outfit(handle, |parts| parts.get(index as usize).copied().flatten())
-        .flatten()
-        .map_or([0; 72], cas_part)
+    with_sim_outfit(handle, |outfit| {
+        outfit.parts.get(index as usize).copied().flatten()
+    })
+    .flatten()
+    .map_or([0; 72], cas_part)
 }
 
-/// `CASUtils_SimOutfitFreeImpl` (`0x5A6890`).
+/// `CASUtils_SimOutfitFreeImpl`.
 pub(crate) fn sim_outfit_free(handle: u32) {
     if let Ok(mut outfits) = SIM_OUTFITS.lock() {
-        outfits.1.retain(|(existing, _)| *existing != handle);
+        outfits.1.retain(|entry| entry.handle != handle);
     }
 }
 
@@ -696,7 +712,17 @@ mod tests {
             group: 0,
             instance: 1,
         };
-        let handle = super::register_sim_outfit(vec![Some(part), None]);
+        let handle = super::register_sim_outfit(0x1120, vec![Some(part), None]);
+        let pet = super::register_sim_outfit(0x6210, Vec::new());
+        assert_eq!(super::sim_outfit_age_gender_species(handle), 0x1120);
+        assert_eq!(super::sim_outfit_age_gender_species(pet), 0x6210);
+        assert_eq!(
+            super::sim_outfit_age_gender_species(handle ^ 0x0100_0000),
+            0
+        );
+        super::sim_outfit_free(pet);
+        assert_eq!(super::sim_outfit_age_gender_species(pet), 0);
+        assert_eq!(super::sim_outfit_age_gender_species(handle), 0x1120);
         assert_eq!(handle >> 24, 0x35);
         assert_eq!(super::sim_outfit_part_count(handle), 2);
         // Neither a non-CASP key nor an empty slot is in the catalog.
@@ -705,6 +731,7 @@ mod tests {
         assert_eq!(super::sim_outfit_part(handle, 2), [0; 72]);
         assert_eq!(super::sim_outfit_part_count(handle & 0x00FF_FFFF), 0);
         super::sim_outfit_free(handle);
+        assert_eq!(super::sim_outfit_age_gender_species(handle), 0);
         assert_eq!(super::sim_outfit_part_count(handle), 0);
         assert_eq!(super::sim_outfit_load([0; 16]), 0);
     }

@@ -29,6 +29,8 @@ pub struct Object {
     pub instance_name: String,
     pub price: f32,
     pub show_in_catalog: bool,
+    /// Instance of the catalog thumbnail override, if the record specifies one.
+    pub thumbnail_instance: Option<u64>,
     /// First word of the placement block: the object's placement flags.
     pub object_flags: u32,
     /// Secondary OBJD flags introduced in version 0x1A, including snow exclusion.
@@ -134,6 +136,11 @@ pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
     Ok(parse_catalog(data, false)?.model_link)
 }
 
+/// Reads an OBJD's thumbnail override without decoding material presets.
+pub fn thumbnail_instance(data: &[u8]) -> Result<Option<u64>, Error> {
+    Ok(parse_catalog(data, false)?.thumbnail_instance)
+}
+
 /// Reads the spatial cutout selector without decoding material presets.
 pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
     Ok(parse_catalog(data, false)?.cutout)
@@ -198,7 +205,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     }
     body.skip(8)?; // Niceness and crap scores.
     let show_in_catalog = body.byte()? & 1 != 0;
-    body.skip(23)?;
+    let thumbnail_instance = body.long()?;
+    body.skip(15)?;
     body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
     if common_version >= 0x0f {
         body.skip(4)?;
@@ -261,6 +269,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         instance_name,
         price,
         show_in_catalog,
+        thumbnail_instance: (thumbnail_instance != 0).then_some(thumbnail_instance),
         object_flags,
         secondary_flags,
         function_categories,

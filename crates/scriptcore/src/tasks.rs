@@ -262,6 +262,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
         let pass = tasks().runtime.begin_pass();
         if pass.is_ok() {
             crate::saved_native_reader::process_sound_completions();
+            #[cfg(native_stubs)]
+            crate::windows::process_thumbnails();
         }
         if pass.is_ok() {
             // A simulator update also starts with `PendingAdds` (`0xD818FF`).

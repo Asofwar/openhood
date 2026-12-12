@@ -77,6 +77,20 @@ pub struct Appearance {
     pub fur_map: Option<Tgi>,
 }
 
+impl Appearance {
+    /// The packed flags used by SimOutfit queries and portrait requests.
+    /// Old outfits can encode a human with a legacy species word. An
+    /// explicit zero is distinct and must survive the conversion.
+    pub fn age_gender_species(&self) -> u32 {
+        let species = match self.species {
+            None | Some(0x10000) => 0x100,
+            Some(value) => value,
+        };
+        let age_gender = (self.age & 0x7f) | (self.gender & 0x307f);
+        (age_gender | species) & 0xff7f
+    }
+}
+
 /// A weighted facial appearance resource referenced by the outfit.
 #[derive(Debug)]
 pub struct FaceBlend {
@@ -249,7 +263,7 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     body.skip(12)?;
     let age = body.word()?;
     let gender = body.word()?;
-    body.skip(4)?;
+    let species = body.word()?;
     let skin_tone = body.igt()?;
     let hair_tone = body.igt()?;
     let mut dependencies = Vec::new();
@@ -282,7 +296,7 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
         appearance: Appearance {
             age,
             gender,
-            species: None,
+            species: Some(species),
             body_weights: None,
             skin_tone,
             skin_tone_position: None,

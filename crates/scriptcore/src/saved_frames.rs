@@ -68,8 +68,14 @@ pub extern "system" fn oh_saved_produce_frame(lot_id: u64) -> u64 {
 
 #[no_mangle]
 pub extern "system" fn oh_saved_produce_timed_frame(lot_id: u64, world_seconds: f32) -> u64 {
+    #[cfg(all(native_stubs, feature = "tracy"))]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_saved_produce_timed_frame");
     if !world_seconds.is_finite() || world_seconds.abs() >= 86_400.0 {
         return 0;
+    }
+    #[cfg(native_stubs)]
+    if lot_id != 0 && has_frame_producer() {
+        crate::windows::advance_ui_frame();
     }
     produce_frame(lot_id, Some(world_seconds))
 }

@@ -170,6 +170,36 @@ pub(crate) fn outfit(guid: u64) -> [u8; 16] {
     }
 }
 
+/// Source for a UI thumbnail in the current world.
+pub(crate) enum ThumbnailTemplate {
+    Direct,
+    Missing,
+    Sim(Option<Tgi>),
+    Object(Option<Tgi>),
+}
+
+/// An object without a Sim component supplies its catalog description.
+/// A null outfit still belongs to a Sim. Objects with unknown components
+/// must remain distinguishable from objects that no longer exist.
+pub(crate) fn thumbnail_template(guid: u64) -> Option<(u32, ThumbnailTemplate)> {
+    let readers = READERS.lock().ok()?;
+    let owner = readers.active.as_ref().map_or(0, |reader| reader.handle);
+    if guid == 0 {
+        return Some((owner, ThumbnailTemplate::Direct));
+    }
+    let Some(reader) = readers.active.as_ref() else {
+        return Some((owner, ThumbnailTemplate::Missing));
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return Some((owner, ThumbnailTemplate::Missing));
+    };
+    let template = match reader.components.get(&guid)?.sim_outfit {
+        Some(outfit) => ThumbnailTemplate::Sim(outfit),
+        None => ThumbnailTemplate::Object(reader.world.get(handle)?.catalog),
+    };
+    Some((owner, template))
+}
+
 /// `Slots_GetContainedObjectImpl`: the saved child occupying a named slot.
 ///
 /// Standalone effects follow a slot without occupying it.

@@ -1,0 +1,437 @@
+//! Native UI thumbnail requests. See the thumbnail section of docs/scriptcore/UIManager.md.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+use anyhow::Result;
+use oh_dbpf::Tgi;
+use oh_formats::{audio_tuning::name_hash, objd, sim_presets, types};
+
+use super::{lock, ImageObject, WindowRegistry, WINDOWS};
+use crate::parallel::{TickJobs, Ticket, WorkerPool};
+use crate::saved_native_reader::component_queries::{thumbnail_template, ThumbnailTemplate};
+use crate::{resources, save_resource_scope};
+
+const SIZES: Tgi = Tgi {
+    type_id: 0x1f88_6ead,
+    group: 0,
+    instance: 0x03f6_2529_d665_a8df,
+};
+
+const DEFAULT: u32 = 0x4f52_2b1a;
+const SIM: u32 = 0x8a5b_4bec;
+const OBJECT: u32 = 0x5a2d_d454;
+const CUSTOM: u32 = 0x2e75_c764;
+
+#[derive(Default)]
+struct Sizes(BTreeMap<u32, [Option<[u32; 2]>; 4]>);
+
+impl Sizes {
+    /// The installed INI contains one pair of dimensions per named size.
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut sizes = Self::default();
+        let mut section = None;
+        for line in std::str::from_utf8(data)
+            .ok()?
+            .trim_start_matches('\u{feff}')
+            .lines()
+        {
+            let line = line.split(';').next()?.trim();
+            if let Some(name) = line.strip_prefix('[') {
+                section = Some(name_hash(name.strip_suffix(']')?.trim()));
+                continue;
+            }
+            let Some((property, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(index) = ["small", "medium", "large", "xlarge"]
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(property.trim()))
+            else {
+                continue;
+            };
+            let (width, height) = value
+                .trim()
+                .strip_prefix('(')?
+                .strip_suffix(')')?
+                .split_once(',')?;
+            let pair = [width.trim().parse().ok()?, height.trim().parse().ok()?];
+            if pair.contains(&0) {
+                return None;
+            }
+            sizes.0.entry(section?).or_default()[index] = Some(pair);
+        }
+        Some(sizes)
+    }
+
+    fn installed() -> Option<&'static Self> {
+        static TABLE: OnceLock<Sizes> = OnceLock::new();
+        if let Some(table) = TABLE.get() {
+            return Some(table);
+        }
+        // Do not memoize missing data before the archive view has been published.
+        let sizes = if resources::installed_resource_exists(&SIZES)? {
+            Self::parse(&resources::installed_bytes(SIZES).ok()??)?
+        } else {
+            Self::default()
+        };
+        Some(TABLE.get_or_init(|| sizes))
+    }
+
+    fn extent(&self, key: Tgi, size: usize) -> [u32; 2] {
+        let section = match key.type_id & !3 {
+            0x0580_a2cc | 0x5437_2470 => SIM,
+            0x0580_a2b4 => OBJECT,
+            0x626f_60cc => 0x6283_ae8a,
+            0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
+            0x6b6d_837c | 0x9a6b_ff0c => 0xae0b_beee,
+            0x56fe_4680 => 0x9a3a_ee83,
+            0x0cc0_ec90 => return [200; 2],
+            0xdc0_fb990 => return [64 << size; 2],
+            _ => DEFAULT,
+        };
+        self.0
+            .get(&section)
+            .and_then(|row| row[size])
+            .or_else(|| self.0.get(&DEFAULT).and_then(|row| row[size]))
+            .unwrap_or([[32; 2], [64; 2], [128; 2], [512; 2]][size])
+            .map(|n| n.min(512))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Request {
+    pub(super) source: Tgi,
+    pub(super) template: u64,
+    pub(super) index: i32,
+    pub(super) age_gender: u32,
+    size: u32,
+    pub(super) live_update: bool,
+    pub(super) camera: i32,
+    pub(super) technique: i32,
+    pub(super) geometry: u32,
+    pub(super) material: u32,
+    pub(super) placeholder: u32,
+    do_not_cache: bool,
+    additional_sizes: u32,
+}
+
+impl Request {
+    fn resolve(&mut self, template: ThumbnailTemplate) -> bool {
+        let source = match template {
+            ThumbnailTemplate::Direct => return true,
+            ThumbnailTemplate::Missing => return false,
+            ThumbnailTemplate::Sim(outfit) => outfit,
+            ThumbnailTemplate::Object(catalog) => {
+                self.template = 0;
+                catalog
+            }
+        };
+        self.source = source.unwrap_or(Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        });
+        true
+    }
+
+    /// Convert a description key to the stored image key. An unsupported
+    /// description stays visible to the bridge's unimplemented-call report.
+    fn key(&self, size: u32, replacement: Option<u64>) -> Option<Tgi> {
+        let mut key = self.source;
+        let camera = (self.camera as u32) << 20;
+        let mut group = 0;
+        key.type_id = match key.type_id {
+            types::SIMO => {
+                let pose = match self.index {
+                    0..=255 => self.index as u32,
+                    256..=768 if self.template == 0 => 256,
+                    _ => 0,
+                };
+                group = camera | (u32::from(self.technique as u8) << 16) | pose;
+                0x0580_a2cc + size
+            }
+            types::OBJD => {
+                if let Some(instance) = replacement {
+                    key.instance = instance;
+                    key.group &= 0xff00_0000;
+                    CUSTOM + size
+                } else {
+                    0x0580_a2b4 + size
+                }
+            }
+            types::CASP | 0x051d_f2dd | 0x93d8_4841 => {
+                group = self.index.max(0) as u32;
+                0x626f_60cc + size
+            }
+            0x0355_5ba8 => 0x626f_60cc + size,
+            0x04f8_8964 => {
+                group = camera;
+                0x5437_2470 + size.min(2)
+            }
+            0xdea2_951c => {
+                group = camera | self.index as u32;
+                0x0580_a2cc + size
+            }
+            0x0b3a_415e => 0x6b6d_837c + size,
+            0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
+            0x436f_ee4c => 0xd84e_7fc4 + size,
+            0x9a6b_ff0c | 0xf6a0_b710 | CUSTOM => key.type_id + size,
+            0x0cc0_ec90 | 0xdc0_fb990 => key.type_id,
+            0 | types::IMAG_PNG => types::IMAG_PNG,
+            _ => return None,
+        };
+        if group != 0 {
+            key.group = group | (key.group & 0xf800_0000);
+        }
+        Some(key)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum State {
+    Pending,
+    Packed(Arc<[u8]>),
+    NeedsRender,
+    Failed,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Variant {
+    pub(super) key: Tgi,
+    pub(super) extent: [u32; 2],
+    pub(super) texture: [u32; 2],
+    cache: bool,
+    pub(super) state: State,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Thumbnail {
+    pub(super) owner: u32,
+    pub(super) request: Request,
+    pub(super) variants: Vec<Variant>,
+}
+
+impl Thumbnail {
+    fn new(owner: u32, request: Request, sizes: &Sizes, replacement: Option<u64>) -> Option<Self> {
+        if request.size > 3 {
+            return None;
+        }
+        let mut variants = Vec::new();
+        let extra = (0..4).filter(|size| request.additional_sizes & (1 << size) != 0);
+        for size in std::iter::once(request.size).chain(extra) {
+            let key = request.key(size, replacement)?;
+            let extent = sizes.extent(key, size as usize);
+            variants.push(Variant {
+                key,
+                extent,
+                texture: extent.map(u32::next_power_of_two),
+                cache: !variants.is_empty() || !request.do_not_cache,
+                state: State::Pending,
+            });
+        }
+        Some(Self {
+            owner,
+            request,
+            variants,
+        })
+    }
+}
+
+/// Read from the mounted world first (including its retained Sim outfits),
+/// then from the same installation archive view used by the UI.
+pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
+        return Ok(Some(value));
+    }
+    resources::installed_bytes(key)?
+        .map(|bytes| read(&bytes))
+        .transpose()
+}
+
+fn outfit_flags(bytes: &[u8]) -> Result<u32> {
+    Ok(sim_presets::parse_simo(bytes)?
+        .appearance
+        .age_gender_species())
+}
+
+type Bytes = Result<Option<Arc<[u8]>>>;
+type Slot = (u32, usize);
+
+fn load(owner: u32, key: Tgi) -> Bytes {
+    anyhow::ensure!(
+        thumbnail_template(0).is_some_and(|(current, _)| current == owner),
+        "thumbnail world expired"
+    );
+    with_bytes(key, |bytes| Ok(Arc::from(bytes)))
+}
+
+/// Jobs never hold the window lock during package IO. A ticket may supply
+/// several images, but each script receives a distinct UI object.
+struct Queue {
+    tick: u64,
+    jobs: TickJobs<Bytes>,
+    shared: BTreeMap<(u32, Tgi), Ticket>,
+    destinations: BTreeMap<Ticket, Vec<Slot>>,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            jobs: TickJobs::new(Arc::new(WorkerPool::new(0))),
+            shared: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+        }
+    }
+
+    fn submit(&mut self, handle: u32, image: &Thumbnail, read: fn(u32, Tgi) -> Bytes) {
+        let owner = image.owner;
+        for (index, variant) in image.variants.iter().enumerate() {
+            let key = variant.key;
+            let existing = self.shared.get(&(owner, key)).filter(|_| variant.cache);
+            let ticket = if let Some(ticket) = existing {
+                *ticket
+            } else {
+                let ticket = self.jobs.submit(self.tick, 1, move || read(owner, key));
+                if variant.cache {
+                    self.shared.insert((owner, key), ticket);
+                }
+                ticket
+            };
+            self.destinations
+                .entry(ticket)
+                .or_default()
+                .push((handle, index));
+        }
+    }
+
+    fn drain(&mut self) -> Vec<(Vec<Slot>, State)> {
+        self.tick = self.tick.saturating_add(1);
+        self.shared.clear();
+        self.jobs
+            .drain_due(self.tick)
+            .into_iter()
+            .map(|(ticket, result)| {
+                let state = match result {
+                    Ok(Ok(Some(bytes))) => State::Packed(bytes),
+                    Ok(Ok(None)) => State::NeedsRender,
+                    Ok(Err(_)) | Err(_) => State::Failed,
+                };
+                (self.destinations.remove(&ticket).unwrap_or_default(), state)
+            })
+            .collect()
+    }
+}
+
+static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(|| Mutex::new(Queue::new()));
+
+impl WindowRegistry {
+    fn register_thumbnail(&mut self, mut image: Thumbnail) -> Option<u32> {
+        let placeholder = image.request.placeholder;
+        if placeholder != 0 {
+            if matches!(
+                self.images.get(&placeholder)?.source,
+                ImageObject::HitMask(_)
+            ) {
+                image.request.placeholder = 0;
+            } else {
+                self.retain_image(placeholder)?;
+            }
+        }
+        let retained = image.request.placeholder;
+        let handle = self.register_image(ImageObject::Thumbnail(Box::new(image)));
+        if handle.is_none() && retained != 0 {
+            self.release_image(retained);
+        }
+        handle
+    }
+
+    fn publish_thumbnails(&mut self, completed: Vec<(Vec<Slot>, State)>) {
+        for (targets, state) in completed {
+            for (handle, index) in targets {
+                // The script can release an image while the read is pending.
+                if let Some(ImageObject::Thumbnail(image)) =
+                    self.images.get_mut(&handle).map(|v| &mut v.source)
+                {
+                    image.variants[index].state = state.clone();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn process_thumbnails() {
+    let completed = QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain();
+    if !completed.is_empty() {
+        lock(&WINDOWS).publish_thumbnails(completed);
+    }
+}
+
+/// Native ABI order, including both single-byte booleans and the managed key.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn thumbnail_image(
+    key: [u8; 16],
+    template: u64,
+    index: i32,
+    age_gender: u32,
+    size: i32,
+    live_update: bool,
+    camera: i32,
+    technique: i32,
+    geometry: u32,
+    material: u32,
+    placeholder: u32,
+    do_not_cache: bool,
+    additional_sizes: u32,
+) -> Option<u32> {
+    let mut request = Request {
+        source: resources::managed_key(key),
+        template,
+        index,
+        age_gender,
+        size: u32::try_from(size).ok()?,
+        live_update,
+        camera,
+        technique,
+        geometry,
+        material,
+        placeholder,
+        do_not_cache,
+        additional_sizes,
+    };
+    let (owner, template) = thumbnail_template(template)?;
+    if !request.resolve(template) {
+        return Some(0);
+    }
+    if request.template != 0 && request.source.type_id == types::SIMO {
+        if let Some(flags) = with_bytes(request.source, outfit_flags).ok()? {
+            request.age_gender = flags;
+        }
+    }
+    let replacement = if request.source.type_id == types::OBJD {
+        let mut catalog = request.source;
+        catalog.group &= 0xff00_0000;
+        with_bytes(catalog, |bytes| Ok(objd::thumbnail_instance(bytes)?))
+            .ok()?
+            .flatten()
+    } else {
+        None
+    };
+    let thumbnail = Thumbnail::new(owner, request, Sizes::installed()?, replacement)?;
+    let mut queue = QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut registry = lock(&WINDOWS);
+    let handle = registry.register_thumbnail(thumbnail)?;
+    if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
+        queue.submit(handle, image, load);
+    }
+    Some(handle)
+}
+
+#[cfg(test)]
+mod tests;

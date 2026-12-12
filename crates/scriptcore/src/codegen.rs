@@ -532,6 +532,10 @@ fn native_forwarder(
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetAgeGenderSpeciesImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::resources::sim_outfit_age_gender_species(_arg0)",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumPartsImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::resources::sim_outfit_part_count(_arg0)",
@@ -563,6 +567,10 @@ fn native_forwarder(
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetOption") => (
                 Scalar("i8"), &[AbiKind::WideString, Pointer],
                 "unsafe { crate::device_config::get_option(crate::wide_path(_arg0), _arg1) }",
+            ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetProperty") => (
+                Scalar("i32"), &[AbiKind::WideString, Scalar("i32")],
+                "crate::device_config::get_property(unsafe { crate::wide_path(_arg0) }, _arg1)",
             ),
             ("ScriptCore.World", "World_IsEditInGameFromWBModeImpl") => (Scalar("i8"), &[], "0"),
             ("ScriptCore.World", "World_GetLotLocationImpl") => (
@@ -1019,6 +1027,18 @@ fn native_forwarder(
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
             "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
         ),
+        ("ScriptCore.CameraController", "Camera_GetObjectFollowId") => (
+            Scalar("u64"), &[],
+            "crate::saved_native_reader::camera::object_follow_id()",
+        ),
+        ("ScriptCore.CameraController", "Camera_EnableObjectFollow") => (
+            Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
+            "crate::saved_native_reader::camera::enable_object_follow(_arg0, crate::native::read_vector3(_arg1.0));",
+        ),
+        ("ScriptCore.CameraController", "Camera_DisableObjectFollow") => (
+            Void, &[],
+            "crate::saved_native_reader::camera::disable_object_follow();",
+        ),
             ("ScriptCore.World", "World_ChangeStairStateImpl") => (
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
@@ -1080,6 +1100,12 @@ fn native_forwarder(
             ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_InitUserToolManagerImpl") => (
                 Void, &[], "crate::user_tools::init_manager()",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ShutdownUserToolManagerImpl") => (
+                Void, &[], "crate::user_tools::shutdown_manager()",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_OnCloseImpl") => (
+                Void, &[], "crate::user_tools::on_close()",
             ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_UserToolGenericImpl") => (
                 Void, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
@@ -1395,17 +1421,23 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
             "if !crate::windows::set_uint32_property(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetUInt32PropertyImpl\"); }",
         ),
-        // TS3W binds all four to `0x779430`.
-        (
-            "ScriptCore.UIManager",
-            "UIManager_DestroyWindowImpl"
-            | "UIManager_DestroyUIImageImpl"
-            | "UIManager_DestroyUIHitMaskImpl"
-            | "UIManager_DestroyDrawableImpl",
-        ) => (
+        ("ScriptCore.UIManager", "UIManager_DestroyWindowImpl") => (
             Void,
             &[Scalar("u32")],
             "crate::windows::destroy_window(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DestroyDrawableImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_drawable(_arg0);",
+        ),
+        (
+            "ScriptCore.UIManager",
+            "UIManager_DestroyUIImageImpl" | "UIManager_DestroyUIHitMaskImpl",
+        ) => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_image(_arg0);",
         ),
         ("ScriptCore.UIManager", "UIManager_GetCursorPositionImpl") => (
             Void,
@@ -1447,6 +1479,15 @@ fn native_forwarder(
             &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
             "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetThumbnailImageImpl") => (
+            Scalar("u32"),
+            &[
+                AbiKind::Aggregate(16), Scalar("u64"), Scalar("i32"), Scalar("u32"),
+                Scalar("i32"), Scalar("i8"), Scalar("i32"), Scalar("i32"),
+                Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8"), Scalar("u32"),
+            ],
+            "crate::windows::thumbnail_image(_arg0.0, _arg1, _arg2, _arg3, _arg4, _arg5 != 0, _arg6, _arg7, _arg8, _arg9, _arg10, _arg11 != 0, _arg12).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetThumbnailImageImpl\"); 0 })",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetDrawablePropertyImpl") => (
             Scalar("u32"),
             &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
@@ -1462,10 +1503,50 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
             "if !crate::windows::set_image_property(_arg0, _arg1, _arg2, _arg3) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetImagePropertyImpl\"); }",
         ),
+        ("ScriptCore.UIManager", "UIManager_NewEffectImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::new_effect(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DestroyEffectImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_effect(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_TriggerEffectImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i8")],
+            "crate::windows::trigger_effect(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ResetEffectImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i8")],
+            "crate::windows::reset_effect(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_InvalidateImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::invalidate(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetFloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("f32")],
+            "if !crate::windows::set_float_property(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetFloatPropertyImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetVector2FloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "if !unsafe { crate::windows::vector2_float_into(_arg0, _arg1, _arg2) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetVector2FloatPropertyImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetVector2FloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "if !unsafe { crate::windows::set_vector2_float_from(_arg0, _arg1, _arg2.cast_const()) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetVector2FloatPropertyImpl\"); }",
+        ),
         ("ScriptCore.UIManager", "UIManager_EffectListGenericImpl") => (
             Scalar("i32"),
             &[Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("u32")],
-            "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+            "crate::windows::effect_list(_arg0, _arg1, _arg2, _arg3).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
         ),
         ("ScriptCore.UIManager", "UIManager_AddTriggerHookImpl") => (
             Scalar("u32"),
@@ -1552,6 +1633,18 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), AbiKind::WideString],
             "unsafe { crate::native::set_window_string(_arg0, _arg1, _arg2) }",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetStringPropertyImpl") => (
+            Pointer, &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::string_property(_arg0, _arg1)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_TextAutoSizeImpl") => (
+            Void, &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::text_auto_size(_arg0, _arg1 != 0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ShutdownLayoutImpl") => (
+            Void, &[Scalar("u32")],
+            "crate::windows::shutdown_layout(_arg0);",
+        ),
         ("ScriptCore.UIManager", "UIManager_DestroyLayoutImpl") => (
             Void,
             &[Scalar("u32")],
@@ -1636,6 +1729,12 @@ fn native_forwarder(
                 Scalar("u32"),
                 &[AbiKind::WideString, AbiKind::WideString, Pointer],
                 "unsafe { crate::native::offline_login(_arg2) }",
+            ),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsLoggedIn") => (
+                Scalar("i8"), &[], "crate::native::SERVICES.is_logged_in()",
+            ),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetStatus") => (
+                Scalar("u32"), &[], "crate::native::SERVICES.recording_status()",
             ),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetAvailableTravelSlot") => {
                 // Zero denotes an available host slot, not an offline session.
@@ -1839,6 +1938,11 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     "ScriptCore.CameraController",
                                     "Camera_SetPositionAndTarget",
                                     0 | 1
+                                )
+                                | (
+                                    "ScriptCore.CameraController",
+                                    "Camera_EnableObjectFollow",
+                                    1
                                 )
                                 | ("ScriptCore.Objects", "Objects_SetPosition", 1)
                                 | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
@@ -2550,8 +2654,13 @@ mod tests {
     }
 
     #[test]
-    fn binds_resource_key_searches() {
+    fn binds_resource_key_searches_and_outfit_queries() {
         for (entry, result, call) in [
+            (
+                "CASUtils_SimOutfitGetAgeGenderSpeciesImpl",
+                "u32",
+                "crate::resources::sim_outfit_age_gender_species(_arg0)",
+            ),
             (
                 "CASUtils_CreateKeySearchImpl",
                 "u32",
@@ -2584,6 +2693,105 @@ mod tests {
             declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_saved_world_activation_services_with_the_installed_abi() {
+        for (class, entry, result, arguments, call) in [
+            (
+                "ScriptCore.SocialFeatures",
+                "SocialFeaturesHost_IsLoggedIn",
+                "i8",
+                json!([]),
+                "crate::native::SERVICES.is_logged_in()",
+            ),
+            (
+                "ScriptCore.VideoRecorder",
+                "VideoRecorder_GetStatus",
+                "u32",
+                json!([]),
+                "crate::native::SERVICES.recording_status()",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetProperty",
+                "i32",
+                json!([{"name":"name", "kind":"wstr"}, {"name":"default", "kind":"i32"}]),
+                "crate::device_config::get_property(unsafe { crate::wide_path(_arg0) }, _arg1)",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_OnCloseImpl",
+                "void",
+                json!([]),
+                "crate::user_tools::on_close()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_ShutdownUserToolManagerImpl",
+                "void",
+                json!([]),
+                "crate::user_tools::shutdown_manager()",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetObjectFollowId",
+                "u64",
+                json!([]),
+                "crate::saved_native_reader::camera::object_follow_id()",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_EnableObjectFollow",
+                "void",
+                json!([{"name":"object", "kind":"u64"}, {"name":"offset", "kind":"aggregate:12"}]),
+                "camera::enable_object_follow(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_DisableObjectFollow",
+                "void",
+                json!([]),
+                "camera::disable_object_follow()",
+            ),
+            (
+                "ScriptCore.UIManager",
+                "UIManager_ShutdownLayoutImpl",
+                "void",
+                json!([{"name":"layout", "kind":"u32"}]),
+                "crate::windows::shutdown_layout(_arg0)",
+            ),
+            (
+                "ScriptCore.UIManager",
+                "UIManager_GetStringPropertyImpl",
+                "ptr",
+                json!([{"name":"window", "kind":"u32"}, {"name":"field", "kind":"u32"}]),
+                "crate::windows::string_property(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.UIManager",
+                "UIManager_TextAutoSizeImpl",
+                "void",
+                json!([{"name":"window", "kind":"u32"}, {"name":"height", "kind":"i32"}]),
+                "crate::windows::text_auto_size(_arg0, _arg1 != 0)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
+            declaration["result"] = json!("f64");
+            assert!(
+                generate_stubs(&json!([declaration]).to_string()).is_err(),
+                "{entry}"
+            );
         }
     }
 
@@ -2716,19 +2924,19 @@ mod tests {
                 "UIManager_DestroyUIImageImpl",
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
-                "crate::windows::destroy_window(_arg0);",
+                "crate::windows::destroy_image(_arg0);",
             ),
             (
                 "UIManager_DestroyUIHitMaskImpl",
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
-                "crate::windows::destroy_window(_arg0);",
+                "crate::windows::destroy_image(_arg0);",
             ),
             (
                 "UIManager_DestroyDrawableImpl",
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
-                "crate::windows::destroy_window(_arg0);",
+                "crate::windows::destroy_drawable(_arg0);",
             ),
             (
                 "UIManager_GetChildByIDImpl",
@@ -2890,6 +3098,26 @@ mod tests {
                 "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
             ),
             (
+                "UIManager_GetThumbnailImageImpl",
+                "u32",
+                json!([
+                    {"name": "key", "kind": "aggregate:16"},
+                    {"name": "templateObjectId", "kind": "u64"},
+                    {"name": "index", "kind": "i32"},
+                    {"name": "ageGender", "kind": "u32"},
+                    {"name": "size", "kind": "i32"},
+                    {"name": "liveUpdate", "kind": "i8"},
+                    {"name": "camera", "kind": "i32"},
+                    {"name": "technique", "kind": "i32"},
+                    {"name": "geoState", "kind": "u32"},
+                    {"name": "matState", "kind": "u32"},
+                    {"name": "placeholder", "kind": "u32"},
+                    {"name": "doNotCache", "kind": "i8"},
+                    {"name": "additionalSizesToCache", "kind": "u32"}
+                ]),
+                "crate::windows::thumbnail_image(_arg0.0, _arg1, _arg2, _arg3, _arg4, _arg5 != 0, _arg6, _arg7, _arg8, _arg9, _arg10, _arg11 != 0, _arg12)",
+            ),
+            (
                 "UIManager_GetDrawablePropertyImpl",
                 "u32",
                 json!([
@@ -2921,6 +3149,54 @@ mod tests {
                 "if !crate::windows::set_image_property(_arg0, _arg1, _arg2, _arg3) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetImagePropertyImpl\"); }",
             ),
             (
+                "UIManager_NewEffectImpl",
+                "u32",
+                json!([{"name":"kind", "kind":"u32"}]),
+                "crate::windows::new_effect(_arg0)",
+            ),
+            (
+                "UIManager_DestroyEffectImpl",
+                "void",
+                json!([{"name":"h", "kind":"u32"}]),
+                "crate::windows::destroy_effect(_arg0)",
+            ),
+            (
+                "UIManager_TriggerEffectImpl",
+                "void",
+                json!([{"name":"h", "kind":"u32"}, {"name":"reverse", "kind":"i8"}]),
+                "crate::windows::trigger_effect(_arg0, _arg1 != 0)",
+            ),
+            (
+                "UIManager_ResetEffectImpl",
+                "void",
+                json!([{"name":"h", "kind":"u32"}, {"name":"reverse", "kind":"i8"}]),
+                "crate::windows::reset_effect(_arg0, _arg1 != 0)",
+            ),
+            (
+                "UIManager_InvalidateImpl",
+                "void",
+                json!([{"name":"h", "kind":"u32"}]),
+                "crate::windows::invalidate(_arg0)",
+            ),
+            (
+                "UIManager_SetFloatPropertyImpl",
+                "void",
+                json!([{"name":"h","kind":"u32"}, {"name":"p","kind":"u32"}, {"name":"value","kind":"f32"}]),
+                "crate::windows::set_float_property(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_GetVector2FloatPropertyImpl",
+                "void",
+                json!([{"name":"h","kind":"u32"}, {"name":"p","kind":"u32"}, {"name":"value","kind":"ptr"}]),
+                "crate::windows::vector2_float_into(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_SetVector2FloatPropertyImpl",
+                "void",
+                json!([{"name":"h","kind":"u32"}, {"name":"p","kind":"u32"}, {"name":"value","kind":"ptr"}]),
+                "crate::windows::set_vector2_float_from(_arg0, _arg1, _arg2.cast_const())",
+            ),
+            (
                 "UIManager_EffectListGenericImpl",
                 "i32",
                 json!([
@@ -2929,7 +3205,7 @@ mod tests {
                     {"name": "i", "kind": "i32"},
                     {"name": "e", "kind": "u32"}
                 ]),
-                "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+                "crate::windows::effect_list(_arg0, _arg1, _arg2, _arg3)",
             ),
             (
                 "UIManager_AddTriggerHookImpl",

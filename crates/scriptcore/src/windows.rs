@@ -1,10 +1,27 @@
 //! Window identity for the headless managed bootstrap.
 
+mod custom;
+mod effects;
 mod grid;
+mod hud;
+mod image_frame;
 mod images;
+mod text;
+mod thumbnails;
 
-pub(crate) use images::{image_property, set_image_property};
-use images::{parse_image_key, DrawableObject, ImageSlot};
+use custom::CustomProperty;
+pub(crate) use effects::{
+    advance_ui_frame, destroy_effect, effect_list, invalidate, new_effect, reset_effect,
+    set_float_property, set_vector2_float_from, trigger_effect, vector2_float_into,
+};
+use effects::{EffectFields, EffectId, Effects};
+pub(crate) use image_frame::{image_layers, visit_image_bytes};
+pub(crate) use images::{destroy_drawable, destroy_image, image_property, set_image_property};
+use images::{
+    parse_image_key, DrawableHandle, DrawableObject, ImageObject, ImageSlot, RegisteredImage,
+};
+pub(crate) use text::text_auto_size;
+pub(crate) use thumbnails::{process_thumbnails, thumbnail_image};
 
 use grid::{
     grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,
@@ -42,6 +59,8 @@ const PROCEDURES_PROPERTY: u32 = 0xeec1_b00c;
 const AREA_PROPERTY: u32 = 0xeec1_b005;
 /// `ShadeColor` (`+0x1FC`), set through `0x513A10`.
 const SHADE_COLOR_PROPERTY: u32 = 0xeec1_b004;
+/// The ordinary draw-state field aliases the button's state word.
+const DRAW_STATE_PROPERTY: u32 = 0xeec1_b003;
 /// `+0x74`, set through `0x513BB0`.
 const B009_PROPERTY: u32 = 0xeec1_b009;
 /// `ButtonStateFlags`: the window state `+0x78` of a button (`0x518390`).
@@ -193,6 +212,8 @@ struct Window {
     id: u32,
     flags: u32,
     class: u32,
+    /// Icon buttons report the ordinary button class but paint three parts.
+    icon_button: bool,
     /// `UIManager_GetCustomControlIDImpl` (`0x77A660`).
     custom: u32,
     /// Created by a factory that the script registered for this class id
@@ -201,12 +222,17 @@ struct Window {
     /// `+0x254` of a factory window: its attach handler ran before.
     loaded: bool,
     attached: bool,
+    /// Owners outside the parent/child links.
+    layout_refs: usize,
+    script_refs: usize,
     children: Vec<u32>,
     /// Event types of the script window procedure (`0x742460`).
     events: BTreeSet<u32>,
     /// Script properties of a factory window (`+0x258`): property id to
     /// value type and the getter and setter delegates (`0x7E2FB0`).
     custom_properties: BTreeMap<u32, CustomProperty>,
+    /// Custom layout fields in document order, drained after the first load.
+    pending_properties: Vec<custom::Pending>,
     /// Scalar fields that the layout gave (`0x54B290`), by property id.
     properties: BTreeMap<u32, PropertyValue>,
     parent: Option<u32>,
@@ -238,18 +264,29 @@ struct Window {
 }
 
 impl Window {
-    /// Whether an effect may change the window's transform (`+0xB0`)
-    /// through message 0x14, which OpenHood does not model.
-    fn moving(&self) -> bool {
+    fn string_field(&self, property: u32) -> Option<&str> {
+        match self.properties.get(&property) {
+            Some(PropertyValue::Text(text)) => Some(text),
+            None if matches!(property, CAPTION_PROPERTY | TOOLTIP_PROPERTY) => Some(""),
+            _ => None,
+        }
+    }
+
+    fn remove_trigger_procedures(&mut self) -> bool {
+        let count = self.layouts.len();
         self.layouts
-            .iter()
-            .any(|layout| matches!(layout, LayoutProc::Effect { moves: true, .. }))
+            .retain(|layout| !matches!(layout, LayoutProc::Hook { .. }));
+        if self.layouts.len() == count {
+            return false;
+        }
+        self.procedures = !self.layouts.is_empty();
+        true
     }
 }
 
 /// A window procedure from a layout's `WinProcs` list.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum LayoutProc {
+enum LayoutProc<E = EffectId> {
     /// `SimpleLayout` (`0x2F418D72`): the `Anchor` bits (8 right, 4 left,
     /// 2 bottom, 1 top), 5 from the constructor (`0x533130`).
     Simple(u8),
@@ -264,28 +301,9 @@ enum LayoutProc {
     /// parent's width and height added to left, top, right and bottom,
     /// zero from the constructor (`0x5330C0`).
     Proportional([f32; 4]),
-    /// An effect whose message dispatch (`0x5172E0` or `0x5049B0`) ignores
-    /// message 0xF. `moves` is set when its transform hook (slot `0xA0`, or
-    /// `0x53D240` for `StaticRotate`) changes the window's transform:
-    /// `Glide`, `Rotate`, `Inflate` and `StaticRotate`. `Fade`,
-    /// `GlowModulate` and `Modulate` have an empty hook (`0x861C50`).
-    ///
-    /// `listed` is set when the effect answers the effect interface
-    /// `0x8F2B630B` (`0x516800`), which `UIManager_EffectListGenericImpl`
-    /// counts: all of these but `StaticRotate` (`0x53D0E0`). `handle` is
-    /// the script handle once `UIManager_EffectListGenericImpl` gave it.
-    ///
-    /// `class` is the layout `clsid`: each effect's class id (slot `0x14`
-    /// of its interface at `+4`, for example `0x522590` for `Fade`) returns
-    /// it. `time` is `Time` (`0x4F2B0000`, field `+0x18` of the base effect
-    /// table `0xFBADD0`), which the base constructor (`0x5179E0`) sets to 0.
-    Effect {
-        moves: bool,
-        listed: bool,
-        handle: Option<u32>,
-        class: u32,
-        time: f32,
-    },
+    /// Layouts carry the initial fields. Installed procedures name a shared
+    /// object whose lifetime is independent of the script's registrations.
+    Effect(E),
     /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
     /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
     /// with ids `0x8EF24284` and `0x8EF24283` (`+0x10`, `+0x14`). It answers
@@ -307,7 +325,7 @@ const LAYOUT_DIMENSIONS_PROPERTY: u32 = 0x0f3d_0001;
 /// An effect's `Time`, which `EffectBase.Duration` reads.
 const EFFECT_TIME_PROPERTY: u32 = 0x4f2b_0000;
 
-impl LayoutProc {
+impl LayoutProc<EffectFields> {
     fn new(class: Option<u32>) -> Self {
         match class {
             Some(0x2f41_8d72) => Self::Simple(5),
@@ -317,24 +335,9 @@ impl LayoutProc {
                 dimensions: [1024.0, 768.0],
             },
             Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
-            Some(class @ (0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d)) => {
-                Self::effect(false, true, class)
-            }
-            Some(class @ 0x037d_7402) => Self::effect(true, false, class),
-            Some(class @ (0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02)) => {
-                Self::effect(true, true, class)
-            }
-            _ => Self::Other,
-        }
-    }
-
-    fn effect(moves: bool, listed: bool, class: u32) -> Self {
-        Self::Effect {
-            moves,
-            listed,
-            handle: None,
-            class,
-            time: 0.0,
+            _ => class
+                .and_then(EffectFields::new)
+                .map_or(Self::Other, Self::Effect),
         }
     }
 
@@ -343,22 +346,9 @@ impl LayoutProc {
     fn with_property(self, property: u32, text: &str) -> Self {
         let text = text.trim();
         match (self, property) {
-            (
-                Self::Effect {
-                    moves,
-                    listed,
-                    handle,
-                    class,
-                    ..
-                },
-                EFFECT_TIME_PROPERTY,
-            ) => text.parse().map_or(Self::Other, |time| Self::Effect {
-                moves,
-                listed,
-                handle,
-                class,
-                time,
-            }),
+            (Self::Effect(mut fields), _) => fields
+                .parse(property, text)
+                .map_or(Self::Other, |()| Self::Effect(fields)),
             (Self::Simple(_), LAYOUT_VALUE_PROPERTY) => {
                 text.parse().map_or(Self::Other, Self::Simple)
             }
@@ -393,7 +383,9 @@ impl LayoutProc {
             (other, _) => other,
         }
     }
+}
 
+impl LayoutProc {
     /// The layout's message `0xF` handler (`0x532CE0`): the procedure moves
     /// the area by the parent's area (slot `0x14`), then the right edge is
     /// kept at or past the left one and the bottom at or below the top.
@@ -405,7 +397,7 @@ impl LayoutProc {
             Self::Proportional(proportions) => proportional_layout(proportions, parent, area),
             // Message 0xF does not reach a layout handler, so nothing is
             // clamped either.
-            Self::Effect { .. } => return Some(()),
+            Self::Effect(_) => return Some(()),
             // `ScrollWindow` hears 0xF (flags `0x88 & 0x108`) and passes it
             // on unhandled (`0x7EC800`).
             Self::Scroll(_) | Self::Hook { .. } => return Some(()),
@@ -521,6 +513,12 @@ fn center_layout(spacing: f32, parent: [f32; 4], area: &mut [f32; 4]) {
 enum PropertyValue {
     Unsigned(u32),
     Signed(i32),
+    I8(i8),
+    I16(i16),
+    I64(i64),
+    U8(u8),
+    U16(u16),
+    U64(u64),
     Float(f32),
     Rect([f32; 4]),
     Point([f32; 2]),
@@ -528,7 +526,9 @@ enum PropertyValue {
     Text(String),
     /// A string array field such as the `ValueList` of a combo box.
     TextList(Vec<String>),
-    /// The window's drawable object (`+0x204`) from the layout.
+    /// State-dependent caption colours of a button.
+    ButtonColors([u32; 8]),
+    /// A window drawable object from the layout.
     Drawable(Box<DrawableObject>),
 }
 
@@ -544,15 +544,29 @@ impl PropertyValue {
     }
 }
 
-/// One entry of a factory window's script property table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CustomProperty {
-    kind: u16,
-    get: usize,
-    set: usize,
-}
-
 impl Window {
+    fn state_word(&self) -> Option<u32> {
+        match self
+            .properties
+            .get(&BUTTON_STATE_PROPERTY)
+            .or_else(|| self.properties.get(&DRAW_STATE_PROPERTY))
+        {
+            Some(value) => value.word(),
+            None => Some(self.draw_state),
+        }
+    }
+
+    fn store_state(&mut self, state: u32) {
+        self.draw_state = state;
+        if let Some(field) = self.properties.get_mut(&DRAW_STATE_PROPERTY) {
+            *field = PropertyValue::Signed(state as i32);
+        }
+        if family(self) == Family::Button || self.properties.contains_key(&BUTTON_STATE_PROPERTY) {
+            self.properties
+                .insert(BUTTON_STATE_PROPERTY, PropertyValue::Unsigned(state));
+        }
+    }
+
     fn new(class: u32) -> Self {
         // `0x51A2F0`, `0x52B7C0`, `0x538BD0`: these constructors mark the
         // layout dirty and set window flag 8.
@@ -579,13 +593,17 @@ impl Window {
                 | if dirty { BUTTON_STATE_FLAG } else { 0 }
                 | if class == DIALOG_CLASS { 4 } else { 0 },
             class,
+            icon_button: false,
             custom: 0,
             factory: false,
             loaded: false,
             attached: false,
+            layout_refs: 0,
+            script_refs: 0,
             children: Vec::new(),
             events: BTreeSet::new(),
             custom_properties: BTreeMap::new(),
+            pending_properties: Vec::new(),
             properties,
             parent: None,
             procedures: false,
@@ -606,6 +624,14 @@ impl Window {
 struct Layout {
     exports: BTreeMap<i32, u32>,
     top: Vec<u32>,
+    /// Only links made by the loader are undone on shutdown.
+    parent: Option<u32>,
+}
+
+impl Layout {
+    fn owners(&self) -> impl Iterator<Item = u32> + '_ {
+        self.top.iter().copied().chain(self.parent)
+    }
 }
 
 struct WindowRegistry {
@@ -614,6 +640,8 @@ struct WindowRegistry {
     windows: BTreeMap<u32, Window>,
     /// Class ids registered by `UIManager_RegisterCustomControlFactoryImpl`.
     factories: BTreeSet<u32>,
+    /// Shared by every grid in this UI manager, including reentrant calls.
+    grid_layout_depth: u8,
     /// The cursor manager's table (`+8`): cursor id to the window and its
     /// pick point truncated to integers (`0x7F2810`).
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
@@ -622,32 +650,30 @@ struct WindowRegistry {
     /// hook is active.
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
-    /// Effects that `UIManager_EffectListGenericImpl` registered in the
-    /// handle table: class id and `Time`.
-    effects: BTreeMap<u32, (u32, f32)>,
+    effects: Effects,
     /// Drawables that `UIManager_GetDrawablePropertyImpl` registered in the
-    /// handle table, with the window that holds each.
-    drawables: BTreeMap<u32, u32>,
+    /// handle table, with the object that holds each.
+    drawables: BTreeMap<u32, DrawableHandle>,
     /// Image and hit mask objects registered in the handle table.
-    images: BTreeSet<u32>,
+    images: BTreeMap<u32, RegisteredImage>,
 }
 
 impl WindowRegistry {
     fn new() -> Self {
         let mut main = Window::new(WINDOW_CLASS);
-        main.flags = 0;
         main.attached = true;
         Self {
             next: MAIN_WINDOW + 1,
             layouts: BTreeMap::new(),
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
+            grid_layout_depth: 0,
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
-            effects: BTreeMap::new(),
+            effects: Effects::default(),
             drawables: BTreeMap::new(),
-            images: BTreeSet::new(),
+            images: BTreeMap::new(),
         }
     }
 
@@ -676,7 +702,11 @@ impl WindowRegistry {
             }
             let parent = self.windows.get(&window.parent?)?.actual?;
             for layout in &window.layouts {
-                layout.apply(parent, &mut area)?;
+                if let LayoutProc::Effect(id) = layout {
+                    self.effects.grow(*id, &mut area);
+                } else {
+                    layout.apply(parent, &mut area)?;
+                }
             }
         }
         Some(area)
@@ -752,13 +782,14 @@ impl WindowRegistry {
             return Some(false);
         }
         let layout = window.layouts.iter().any(|layout| {
-            matches!(
-                layout,
-                LayoutProc::Simple(_)
-                    | LayoutProc::Center(_)
-                    | LayoutProc::Hud { .. }
-                    | LayoutProc::Proportional(_)
-            )
+            self.effects.is_grow(layout)
+                || matches!(
+                    layout,
+                    LayoutProc::Simple(_)
+                        | LayoutProc::Center(_)
+                        | LayoutProc::Hud { .. }
+                        | LayoutProc::Proportional(_)
+                )
         });
         if layout {
             Some(true)
@@ -820,98 +851,10 @@ impl WindowRegistry {
         }
     }
 
-    /// `0x514C20` (slot `0xC4`): from the window up to the top, each area
-    /// in use maps the point around its centre through the window's
-    /// transform (`+0xB0`, applied by `0x511D60`) into the parent's
-    /// coordinates. No layout gives a transform and OpenHood plays no
-    /// window effects, so the transform is the identity.
-    fn window_to_screen(&self, handle: u32, point: [f32; 2]) -> Option<[f32; 2]> {
-        let mut point = [point[0], point[1], 0.0];
-        let mut current = Some(handle);
-        while let Some(handle) = current {
-            let window = self.windows.get(&handle)?;
-            if window.moving() {
-                return None;
-            }
-            let [left, top, right, bottom] = window.actual?;
-            let centre = [(right + left) * 0.5, (bottom + top) * 0.5];
-            let local = [
-                point[0] - (right - left) * 0.5,
-                point[1] - (bottom - top) * 0.5,
-                point[2] - 0.0 * 0.5,
-            ];
-            // The identity rows: x * row0 + row3 + y * row1 + z * row2.
-            let mut mapped = [0.0_f32; 3];
-            for (axis, value) in mapped.iter_mut().enumerate() {
-                let unit = |row: usize| if row == axis { 1.0 } else { 0.0 };
-                *value = ((local[0] * unit(0) + 0.0) + local[1] * unit(1)) + local[2] * unit(2);
-            }
-            point = [
-                centre[0] + mapped[0],
-                centre[1] + mapped[1],
-                0.0 + mapped[2],
-            ];
-            current = window.parent;
-        }
-        Some([point[0], point[1]])
-    }
-
-    /// From screen to window (`0x514DB0`, slot `0xCC`) with the cached
-    /// matrix `+0x1A0`. `0x50CB60` builds it from the root down: the
-    /// parent's matrix (the root: none) moved by minus the centre of the
-    /// window's area (`0x5126D0`), by the inverse of the window's own
-    /// transform (`0x511C10`, identity) and by half its size. The point is
-    /// multiplied by the matrix rows, the depth is removed with row 2
-    /// (`0x34000000` is the near-zero bound), and `x` and `y` are divided
-    /// by `w`. A `w` within the bound gives zeros and `false`.
-    fn screen_to_window(&self, handle: u32, point: [f32; 2]) -> Option<(bool, [f32; 2])> {
-        let mut areas = Vec::new();
-        let mut current = Some(handle);
-        while let Some(handle) = current {
-            let window = self.windows.get(&handle)?;
-            if window.moving() {
-                return None;
-            }
-            areas.push(window.actual?);
-            current = window.parent;
-        }
-        let mut row3 = [0.0_f32, 0.0, 0.0, 1.0];
-        for [left, top, right, bottom] in areas.into_iter().rev() {
-            let centre = [(right + left) * 0.5, (bottom + top) * 0.5, 0.0];
-            let half = [(right - left) * 0.5, (bottom - top) * 0.5, 0.0];
-            for axis in 0..3 {
-                row3[axis] += row3[3] * (0.0 - centre[axis]);
-            }
-            for axis in 0..3 {
-                row3[axis] += row3[3] * half[axis];
-            }
-        }
-        let rows = [
-            [1.0_f32, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            row3,
-        ];
-        let mut mapped = [0.0_f32; 4];
-        for (axis, value) in mapped.iter_mut().enumerate() {
-            *value = (point[0] * rows[0][axis] + point[1] * rows[1][axis]) + rows[3][axis];
-        }
-        let bound = f32::from_bits(0x3400_0000);
-        let near_zero = |value: f32| bound >= value && value >= -bound;
-        if !near_zero(rows[2][2]) {
-            let depth = mapped[2] / rows[2][2];
-            for (axis, value) in mapped.iter_mut().enumerate() {
-                *value -= rows[2][axis] * depth;
-            }
-        }
-        if near_zero(mapped[3]) {
-            return Some((false, [0.0, 0.0]));
-        }
-        let inverse = 1.0 / mapped[3];
-        Some((true, [mapped[0] * inverse, mapped[1] * inverse]))
-    }
-
     fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
+        if let Some(PropertyValue::Rect(rect)) = self.effects.read(handle, property) {
+            return Some(rect);
+        }
         match self.windows.get(&handle)?.properties.get(&property)? {
             PropertyValue::Rect(rect) => Some(*rect),
             _ => None,
@@ -1038,6 +981,7 @@ impl WindowRegistry {
             class => class,
         });
         window.factory = factory;
+        window.icon_button = !factory && class == ICON_BUTTON_CLASS;
         if window.factory {
             // `0x7E2900`: a factory window's custom control id is its class.
             window.custom = class;
@@ -1071,10 +1015,38 @@ impl WindowRegistry {
         }
     }
 
-    fn add_layout(&mut self, exports: BTreeMap<i32, u32>, top: Vec<u32>) -> Option<u32> {
-        let layout = self.allocate()?;
-        self.layouts.insert(layout, Layout { exports, top });
-        Some(layout)
+    fn add_layout(&mut self, layout: Layout) -> Option<u32> {
+        let handle = self.allocate()?;
+        for owner in layout.owners() {
+            self.windows.get_mut(&owner)?.layout_refs += 1;
+        }
+        self.layouts.insert(handle, layout);
+        Some(handle)
+    }
+
+    fn retain_result(&mut self, result: Option<u32>) -> u32 {
+        let Some(handle) = result else {
+            return 0;
+        };
+        let Some(window) = self.windows.get_mut(&handle) else {
+            return 0;
+        };
+        if handle != MAIN_WINDOW {
+            window.script_refs += 1;
+        }
+        handle
+    }
+
+    fn release_result(&mut self, handle: u32) {
+        let Some(window) = self.windows.get_mut(&handle) else {
+            return;
+        };
+        if window.script_refs != 0 {
+            window.script_refs -= 1;
+            if window.script_refs == 0 && window.parent.is_none() {
+                self.release_windows(vec![handle]);
+            }
+        }
     }
 
     /// `UIManager_DestroyLayoutImpl` (`0x77A570`): the layout's last
@@ -1085,21 +1057,41 @@ impl WindowRegistry {
         let Some(layout) = self.layouts.remove(&layout) else {
             return false;
         };
-        let mut doomed: Vec<u32> = layout
-            .top
-            .into_iter()
-            .filter(|handle| {
-                self.windows
-                    .get(handle)
-                    .is_some_and(|window| window.parent.is_none())
-            })
-            .collect();
-        while let Some(handle) = doomed.pop() {
-            if let Some(window) = self.windows.remove(&handle) {
-                doomed.extend(window.children);
+        self.release_layout_windows(layout);
+        true
+    }
+
+    fn release_layout_windows(&mut self, layout: Layout) {
+        for owner in layout.owners() {
+            if let Some(window) = self.windows.get_mut(&owner) {
+                window.layout_refs -= 1;
             }
         }
-        true
+        self.release_windows(layout.owners().collect());
+    }
+
+    fn release_windows(&mut self, mut candidates: Vec<u32>) {
+        while let Some(handle) = candidates.pop() {
+            if handle == MAIN_WINDOW
+                || !self.windows.get(&handle).is_some_and(|window| {
+                    window.parent.is_none() && window.layout_refs == 0 && window.script_refs == 0
+                })
+            {
+                continue;
+            }
+            if let Some(mut window) = self.windows.remove(&handle) {
+                self.release_window_effects(handle, &window);
+                self.release_window_drawables(&mut window);
+                self.hooks.retain(|_, (owner, _)| *owner != handle);
+                self.cursors.retain(|_, (owner, _)| *owner != handle);
+                for child in window.children {
+                    if let Some(window) = self.windows.get_mut(&child) {
+                        window.parent = None;
+                        candidates.push(child);
+                    }
+                }
+            }
+        }
     }
 
     fn exported_window(&self, layout: u32, export_id: i32) -> Option<u32> {
@@ -1166,6 +1158,7 @@ fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle
     for child in again {
         relayout(windows, events, child);
     }
+    grid::resized(windows, events, handle);
 }
 
 /// `0x513C40`: the window is placed again (slot `0x94`, whose message
@@ -1177,6 +1170,7 @@ fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u
     if let Some(event) = event {
         events(event);
     }
+    grid::resized(windows, events, handle);
     let children = lock(windows)
         .windows
         .get(&handle)
@@ -1252,13 +1246,15 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
     for child in children {
         attach(windows, events, child);
     }
+    effects::attach_procedures(windows, events, handle);
     let factory_load = {
         let mut registry = lock(windows);
         match registry.windows.get_mut(&handle) {
             Some(window) if window.factory => {
-                let reloaded = window.loaded;
-                window.loaded = true;
-                Some(reloaded)
+                if window.loaded {
+                    window.custom_properties.clear();
+                }
+                Some(window.loaded)
             }
             _ => None,
         }
@@ -1268,6 +1264,7 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
             events(load_event(PRELOAD_EVENT, handle));
         }
         events(load_event(LOAD_EVENT, handle));
+        custom::finish_load(windows, handle);
     }
     if lock(windows).registered(handle, ATTACH_MESSAGE) {
         events(window_event(handle, ATTACH_MESSAGE, 0));
@@ -1292,13 +1289,17 @@ enum LayoutStep {
     /// A nonempty `WinProcs` list (`0xEEC1B00C`).
     Procedures {
         node: usize,
-        procs: Vec<LayoutProc>,
+        procs: Vec<LayoutProc<EffectFields>>,
     },
     /// Any other scalar field.
     Field {
         node: usize,
         property: u32,
         value: PropertyValue,
+    },
+    CellFormat {
+        node: usize,
+        format: grid::CellFormat,
     },
     /// The children property (`0x5145A0`) once its list is read.
     Children {
@@ -1325,16 +1326,23 @@ enum Frame {
     },
     /// A `Borders` structure field: left, top, right and bottom.
     Borders {
-        node: usize,
+        /// None denotes the current drawable's scale area.
+        node: Option<usize>,
         property: u32,
         sides: [Option<f32>; 4],
     },
     /// The `struct` element inside a `Borders` field.
     BordersBody,
+    CellFormatField(usize),
+    CellFormat {
+        node: usize,
+        format: grid::CellFormat,
+    },
+    CellColors(Vec<String>),
     /// A `WinProcs` list and the procedures read so far.
     Procedures {
         node: usize,
-        procs: Vec<LayoutProc>,
+        procs: Vec<LayoutProc<EffectFields>>,
     },
     /// One procedure object inside a `WinProcs` list.
     Procedure,
@@ -1347,12 +1355,16 @@ enum Frame {
     /// array.
     ProcedureValue(String),
     /// The window drawable field, waiting for its object.
-    DrawableField(usize),
-    /// The drawable object of the layout step with this index.
-    Drawable(usize),
+    DrawableField {
+        node: usize,
+        property: u32,
+    },
+    /// A drawable being read, either the window's or one of a composite's.
+    Drawable(Box<DrawableObject>),
+    DrawableChildren(Vec<Option<Box<DrawableObject>>>),
+    DrawableColors(Vec<String>),
     /// An image array of a drawable object and the elements read so far.
     DrawableImages {
-        step: usize,
         property: u32,
         slots: Vec<ImageSlot>,
     },
@@ -1369,6 +1381,12 @@ fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
     for attribute in tag.attributes() {
         let attribute = attribute?;
         if attribute.key.as_ref() == name {
+            if name == b"value" && attribute.value.contains(&b'&') {
+                let raw = std::str::from_utf8(&attribute.value)?;
+                return Ok(Some(
+                    quick_xml::escape::unescape(raw)?.into_owned().into_bytes(),
+                ));
+            }
             return Ok(Some(attribute.value.into_owned()));
         }
     }
@@ -1376,8 +1394,8 @@ fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Reads a layout graph. Windows are the objects directly under the graph
-/// and the objects in a children property; other objects (drawables,
-/// layouts, effects) belong to properties the headless host does not use.
+/// and the objects in a children property. Drawables, layouts and effects
+/// are part of their owner's properties.
 fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut reader = Reader::from_reader(bytes);
@@ -1418,7 +1436,33 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                     Some(Frame::Window(node)) if tag.name().as_ref() == b"prop" => {
                         window_property(&mut graph, *node, tag, open)?
                     }
-                    Some(Frame::Borders { .. }) if tag.name().as_ref() == b"struct" => {
+                    Some(Frame::CellFormatField(node))
+                        if tag.name().as_ref() == b"struct"
+                            && attribute(tag, b"cls")?.as_deref() == Some(b"CellFormat") =>
+                    {
+                        Frame::CellFormat {
+                            node: *node,
+                            format: grid::CellFormat::default(),
+                        }
+                    }
+                    Some(Frame::CellFormat { format, .. }) if tag.name().as_ref() == b"prop" => {
+                        let property = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        match (property, attribute(tag, b"type")?.as_deref()) {
+                            (Some(2), Some(b"uint32")) => Frame::CellColors(Vec::new()),
+                            (Some(id @ (4 | 5)), Some(b"int8")) => {
+                                if let Some(value) = attribute(tag, b"value")?
+                                    .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
+                                {
+                                    format.alignment[id as usize - 4] = value;
+                                }
+                                Frame::Skip
+                            }
+                            _ => Frame::Skip,
+                        }
+                    }
+                    Some(Frame::Borders { .. } | Frame::ProcedureValues { .. })
+                        if tag.name().as_ref() == b"struct" =>
+                    {
                         if attribute(tag, b"cls")?.as_deref() == Some(b"Borders".as_slice()) {
                             Frame::BordersBody
                         } else {
@@ -1430,45 +1474,83 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                             .as_deref()
                             .and_then(number)
                             .filter(|side| (1..=4).contains(side));
-                        let value = attribute(tag, b"value")?
-                            .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok());
+                        let value = attribute(tag, b"value")?;
                         let depth = frames.len();
                         if let (Some(side), Some(value)) = (side, value) {
-                            if let Some(Frame::Borders { sides, .. }) = frames.get_mut(depth - 2) {
-                                sides[side as usize - 1] = Some(value);
+                            let index = side as usize - 1;
+                            match frames.get_mut(depth - 2) {
+                                Some(Frame::Borders { sides, .. }) => {
+                                    sides[index] = std::str::from_utf8(&value)
+                                        .ok()
+                                        .and_then(|s| s.parse().ok());
+                                }
+                                Some(Frame::ProcedureValues { values, .. }) => {
+                                    values.resize_with(4, String::new);
+                                    values[index] = String::from_utf8_lossy(&value).into_owned();
+                                }
+                                _ => {}
                             }
                         }
                         Frame::Skip
                     }
-                    Some(Frame::DrawableField(node)) if object => {
+                    Some(Frame::DrawableField { .. } | Frame::DrawableChildren(_)) if object => {
+                        // Drawables form a recursive value, unlike flat window nodes.
+                        ensure!(frames.len() < 256, "drawable nesting too deep");
                         let class = attribute(tag, b"clsid")?
                             .as_deref()
                             .and_then(number)
                             .unwrap_or_default();
-                        graph.steps.push(LayoutStep::Field {
-                            node: *node,
-                            property: DRAWABLE_PROPERTY,
-                            value: PropertyValue::Drawable(Box::new(DrawableObject::new(class))),
-                        });
-                        Frame::Drawable(graph.steps.len() - 1)
+                        Frame::Drawable(Box::new(DrawableObject::new(class)))
                     }
-                    Some(Frame::Drawable(step)) if tag.name().as_ref() == b"prop" => {
-                        let step = *step;
+                    Some(Frame::DrawableChildren(children)) if tag.name().as_ref() == b"value" => {
+                        ensure!(
+                            children.len() < images::MAX_DRAWABLES,
+                            "too many child drawables"
+                        );
+                        children.push(None);
+                        Frame::Skip
+                    }
+                    Some(Frame::Drawable(drawable)) if tag.name().as_ref() == b"prop" => {
                         let property = attribute(tag, b"propid")?.as_deref().and_then(number);
-                        let image =
-                            attribute(tag, b"type")?.as_deref() == Some(b"image".as_slice());
-                        let key = attribute(tag, b"key")?;
-                        match (property, image, key) {
-                            (Some(property), true, Some(key)) => {
-                                let slot = parse_image_key(&String::from_utf8_lossy(&key));
-                                drawable_images(&mut graph, step, property, vec![slot]);
+                        let kind = attribute(tag, b"type")?;
+                        match (property, kind.as_deref()) {
+                            (Some(property @ image_frame::SCALE_AREA), Some(b"struct")) if open => {
+                                Frame::Borders {
+                                    node: None,
+                                    property,
+                                    sides: [None; 4],
+                                }
+                            }
+                            (Some(image_frame::STATE_COLORS), Some(b"uint32"))
+                                if drawable.class == image_frame::ICON && open =>
+                            {
+                                Frame::DrawableColors(Vec::new())
+                            }
+                            (Some(images::DRAWABLES), Some(b"object"))
+                                if drawable.class == images::MULTI_DRAWABLE && open =>
+                            {
+                                Frame::DrawableChildren(Vec::new())
+                            }
+                            (Some(property), Some(b"image" | b"hitmask")) => {
+                                if let Some(key) = attribute(tag, b"key")? {
+                                    let slot = parse_image_key(&String::from_utf8_lossy(&key));
+                                    drawable.images.insert(property, vec![slot]);
+                                    Frame::Skip
+                                } else if open {
+                                    Frame::DrawableImages {
+                                        property,
+                                        slots: Vec::new(),
+                                    }
+                                } else {
+                                    Frame::Skip
+                                }
+                            }
+                            (Some(property), _) => {
+                                if let Some(value) = attribute(tag, b"value")? {
+                                    drawable.style.set(drawable.class, property, &value);
+                                }
                                 Frame::Skip
                             }
-                            (Some(property), true, None) if open => Frame::DrawableImages {
-                                step,
-                                property,
-                                slots: Vec::new(),
-                            },
                             _ => Frame::Skip,
                         }
                     }
@@ -1511,7 +1593,10 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         }
                     }
                     Some(
-                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                        Frame::ProcedureValues { values, .. }
+                        | Frame::FieldValues { values, .. }
+                        | Frame::CellColors(values)
+                        | Frame::DrawableColors(values),
                     ) if tag.name().as_ref() == b"value" => {
                         if !open {
                             values.push(String::new());
@@ -1522,21 +1607,57 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 };
                 if open {
                     frames.push(frame);
+                } else if let Frame::Drawable(drawable) = frame {
+                    finish_drawable(&mut graph, &mut frames, drawable)?;
                 }
             }
             Event::Text(text) => {
                 if let Some(Frame::ProcedureValue(value)) = frames.last_mut() {
-                    value.push_str(&String::from_utf8_lossy(text));
+                    value.push_str(&text.decode()?);
+                }
+            }
+            Event::CData(text) => {
+                if let Some(Frame::ProcedureValue(value)) = frames.last_mut() {
+                    value.push_str(&text.decode()?);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(Frame::ProcedureValue(value)) = frames.last_mut() {
+                    if let Some(ch) = reference.resolve_char_ref()? {
+                        value.push(ch);
+                    } else {
+                        value.push_str(
+                            quick_xml::escape::resolve_xml_entity(&reference.decode()?)
+                                .context("unknown layout XML entity")?,
+                        );
+                    }
                 }
             }
             Event::End(_) => match frames.pop() {
                 Some(Frame::ProcedureValue(value)) => {
                     if let Some(
-                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                        Frame::ProcedureValues { values, .. }
+                        | Frame::FieldValues { values, .. }
+                        | Frame::CellColors(values)
+                        | Frame::DrawableColors(values),
                     ) = frames.last_mut()
                     {
                         values.push(value);
                     }
+                }
+                Some(Frame::CellColors(values)) => {
+                    if let Some(Frame::CellFormat { format, .. }) = frames.last_mut() {
+                        for (color, index) in format.colors.iter_mut().zip([1, 7, 5, 3]) {
+                            if let Some(value) =
+                                values.get(index).and_then(|v| number(v.trim().as_bytes()))
+                            {
+                                *color = value;
+                            }
+                        }
+                    }
+                }
+                Some(Frame::CellFormat { node, format }) => {
+                    graph.steps.push(LayoutStep::CellFormat { node, format })
                 }
                 Some(Frame::FieldValues {
                     node,
@@ -1545,7 +1666,16 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 }) => graph.steps.push(LayoutStep::Field {
                     node,
                     property,
-                    value: PropertyValue::TextList(values),
+                    value: if property == hud::BUTTON_COLORS {
+                        let mut colors = [0; 8];
+                        for (color, value) in colors.iter_mut().zip(values) {
+                            *color =
+                                number(value.trim().as_bytes()).context("invalid button colour")?;
+                        }
+                        PropertyValue::ButtonColors(colors)
+                    } else {
+                        PropertyValue::TextList(values)
+                    },
                 }),
                 Some(Frame::ProcedureValues {
                     property: Some(property),
@@ -1563,16 +1693,34 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
                 }
-                Some(Frame::DrawableImages {
-                    step,
-                    property,
-                    slots,
-                }) => drawable_images(&mut graph, step, property, slots),
+                Some(Frame::Drawable(drawable)) => {
+                    finish_drawable(&mut graph, &mut frames, drawable)?
+                }
+                Some(Frame::DrawableChildren(children)) => {
+                    if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
+                        drawable.children = children;
+                    }
+                }
+                Some(Frame::DrawableImages { property, slots }) => {
+                    if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
+                        drawable.images.insert(property, slots);
+                    }
+                }
+                Some(Frame::DrawableColors(values)) => {
+                    if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
+                        ensure!(values.len() <= 8, "too many icon state colors");
+                        for (color, value) in drawable.style.colors.iter_mut().zip(values) {
+                            if let Some(number) = number(value.trim().as_bytes()) {
+                                *color = number;
+                            }
+                        }
+                    }
+                }
                 Some(Frame::Procedures { node, procs }) => {
                     graph.steps.push(LayoutStep::Procedures { node, procs });
                 }
                 Some(Frame::Borders {
-                    node,
+                    node: Some(node),
                     property,
                     sides: [Some(left), Some(top), Some(right), Some(bottom)],
                 }) => graph.steps.push(LayoutStep::Field {
@@ -1580,6 +1728,14 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                     property,
                     value: PropertyValue::Rect([left, top, right, bottom]),
                 }),
+                Some(Frame::Borders {
+                    node: None, sides, ..
+                }) => {
+                    if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
+                        drawable.style.area =
+                            sides.map(|n| n.filter(|v| v.is_finite()).unwrap_or_default());
+                    }
+                }
                 Some(_) => {}
                 None => bail!("unexpected layout closing tag"),
             },
@@ -1593,15 +1749,27 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
     }
 }
 
-/// Stores an image field in the drawable object of a layout step.
-fn drawable_images(graph: &mut LayoutGraph, step: usize, property: u32, slots: Vec<ImageSlot>) {
-    if let Some(LayoutStep::Field {
-        value: PropertyValue::Drawable(object),
-        ..
-    }) = graph.steps.get_mut(step)
-    {
-        object.images.insert(property, slots);
+fn finish_drawable(
+    graph: &mut LayoutGraph,
+    frames: &mut [Frame],
+    drawable: Box<DrawableObject>,
+) -> Result<()> {
+    match frames.last_mut() {
+        Some(Frame::DrawableField { node, property }) => graph.steps.push(LayoutStep::Field {
+            node: *node,
+            property: *property,
+            value: PropertyValue::Drawable(drawable),
+        }),
+        Some(Frame::DrawableChildren(children)) => {
+            ensure!(
+                children.len() < images::MAX_DRAWABLES,
+                "too many child drawables"
+            );
+            children.push(Some(drawable));
+        }
+        _ => bail!("drawable without owner"),
     }
+    Ok(())
 }
 
 fn window_property(
@@ -1663,8 +1831,15 @@ fn window_property(
         }
         return Ok(Frame::Skip);
     }
-    if property == DRAWABLE_PROPERTY && open {
-        return Ok(Frame::DrawableField(node));
+    if open && (property == DRAWABLE_PROPERTY || !images::auxiliary_owners(property).is_empty()) {
+        return Ok(Frame::DrawableField { node, property });
+    }
+    if property == hud::BUTTON_COLORS && open {
+        return Ok(Frame::FieldValues {
+            node,
+            property,
+            values: Vec::new(),
+        });
     }
     if kind.as_deref() == Some(b"string".as_slice()) && attribute(tag, b"count")?.is_some() {
         if open {
@@ -1682,8 +1857,11 @@ fn window_property(
         return Ok(Frame::Skip);
     }
     if open && kind.as_deref() == Some(b"struct".as_slice()) {
+        if property == grid::GRID_CELL_FORMAT_PROPERTY {
+            return Ok(Frame::CellFormatField(node));
+        }
         return Ok(Frame::Borders {
-            node,
+            node: Some(node),
             property,
             sides: [None; 4],
         });
@@ -1697,11 +1875,14 @@ fn window_property(
             .collect()
     };
     let value = match (kind.as_deref(), text.as_deref()) {
+        (Some(b"int8"), Some(text)) => decimal(text).map(PropertyValue::I8),
+        (Some(b"int16"), Some(text)) => decimal(text).map(PropertyValue::I16),
+        (Some(b"int32"), Some(text)) => decimal(text).map(PropertyValue::Signed),
+        (Some(b"int64"), Some(text)) => decimal(text).map(PropertyValue::I64),
+        (Some(b"uint8"), Some(text)) => unsigned_number(text).map(PropertyValue::U8),
+        (Some(b"uint16"), Some(text)) => unsigned_number(text).map(PropertyValue::U16),
         (Some(b"uint32"), Some(text)) => number(text).map(PropertyValue::Unsigned),
-        (Some(b"int32"), Some(text)) => std::str::from_utf8(text)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .map(PropertyValue::Signed),
+        (Some(b"uint64"), Some(text)) => unsigned_number(text).map(PropertyValue::U64),
         (Some(b"float"), Some(text)) => floats(text)
             .filter(|values| values.len() == 1)
             .map(|values| PropertyValue::Float(values[0])),
@@ -1711,8 +1892,12 @@ fn window_property(
         (Some(b"pointf"), Some(text)) => floats(text)
             .and_then(|values| <[f32; 2]>::try_from(values).ok())
             .map(PropertyValue::Point),
-        (Some(b"bool"), Some(b"true")) => Some(PropertyValue::Bool(true)),
-        (Some(b"bool"), Some(b"false")) => Some(PropertyValue::Bool(false)),
+        (Some(b"bool"), Some(text)) if text.eq_ignore_ascii_case(b"true") => {
+            Some(PropertyValue::Bool(true))
+        }
+        (Some(b"bool"), Some(text)) if text.eq_ignore_ascii_case(b"false") => {
+            Some(PropertyValue::Bool(false))
+        }
         (Some(b"string"), text) if !open => Some(PropertyValue::Text(
             String::from_utf8_lossy(text.unwrap_or_default()).into_owned(),
         )),
@@ -1749,11 +1934,20 @@ fn window_object(graph: &mut LayoutGraph, tag: &BytesStart<'_>) -> Result<usize>
 }
 
 fn number(value: &[u8]) -> Option<u32> {
+    unsigned_number(value)
+}
+
+fn decimal<T: std::str::FromStr>(value: &[u8]) -> Option<T> {
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+fn unsigned_number<T: TryFrom<u64>>(value: &[u8]) -> Option<T> {
     let text = std::str::from_utf8(value).ok()?;
-    match text.strip_prefix("0x") {
-        Some(digits) => u32::from_str_radix(digits, 16).ok(),
-        None => text.parse().ok(),
-    }
+    let value = match text.strip_prefix("0x") {
+        Some(digits) => u64::from_str_radix(digits, 16).ok()?,
+        None => text.parse().ok()?,
+    };
+    T::try_from(value).ok()
 }
 
 /// Builds the windows of a read layout as TS3W does. Each object is created
@@ -1784,10 +1978,7 @@ fn build_layout(
                 value,
             } => lock(windows).set_layout_property(handles[*node], *property, *value),
             LayoutStep::Procedures { node, procs } => {
-                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
-                    window.procedures = true;
-                    window.layouts.clone_from(procs);
-                }
+                lock(windows).set_procedures(handles[*node], procs);
             }
             LayoutStep::Field {
                 node,
@@ -1795,7 +1986,25 @@ fn build_layout(
                 value,
             } => {
                 if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
-                    window.properties.insert(*property, value.clone());
+                    custom::read_field(window, *property, value);
+                    if matches!(*property, DRAW_STATE_PROPERTY | BUTTON_STATE_PROPERTY) {
+                        if let Some(state) = window
+                            .properties
+                            .get(property)
+                            .and_then(PropertyValue::word)
+                        {
+                            window.store_state(state);
+                        }
+                    }
+                }
+            }
+            LayoutStep::CellFormat { node, format } => {
+                if let Some(window) = lock(windows)
+                    .windows
+                    .get_mut(&handles[*node])
+                    .filter(|w| family(w) == Family::Grid)
+                {
+                    window.grid.format = *format;
                 }
             }
             LayoutStep::Children { parent, children } => {
@@ -1811,7 +2020,11 @@ fn build_layout(
         .map(|(&id, &node)| (id, handles[node]))
         .collect();
     let top = graph.top.iter().map(|&node| handles[node]).collect();
-    let layout = lock(windows).add_layout(exports, top)?;
+    let layout = lock(windows).add_layout(Layout {
+        exports,
+        top,
+        parent,
+    })?;
     for &node in &graph.top {
         if lock(windows).proxy(handles[node]) {
             events(load_event(LOAD_EVENT, handles[node]));
@@ -1840,17 +2053,11 @@ pub(crate) fn class_id(handle: u32) -> u32 {
 }
 
 fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
-    if let Some(&owner) = registry.drawables.get(&handle) {
-        if let Some(PropertyValue::Drawable(object)) = registry
-            .windows
-            .get(&owner)
-            .and_then(|window| window.properties.get(&DRAWABLE_PROPERTY))
-        {
-            return object.class;
-        }
+    if let Some(drawable) = registry.drawables.get(&handle) {
+        return drawable.class;
     }
     registry.windows.get(&handle).map_or_else(
-        || registry.effects.get(&handle).map_or(0, |&(class, _)| class),
+        || registry.effects.class_id(handle).unwrap_or(0),
         |window| window.class,
     )
 }
@@ -1865,14 +2072,11 @@ pub(crate) fn custom_control_id(handle: u32) -> u32 {
         .map_or(0, |window| window.custom)
 }
 
-/// `UIManager_DestroyWindowImpl` (`0x779430`) releases the reference that a
-/// handle lookup (`GetMainWindowImpl` `0x779540`, `GetChildByIDImpl`
-/// `0x77A7D0`) added before returning the handle. The window itself stays
-/// held by its parent, so nothing a script can observe changes. TS3W binds
-/// `DestroyUIImageImpl`, `DestroyUIHitMaskImpl` and `DestroyDrawableImpl`
-/// to the same function. An image or hit mask handle names an object
-/// that only drawing uses, and the headless host draws nothing.
-pub(crate) fn destroy_window(_handle: u32) {}
+/// Release one lookup reference. The parent and the loading layout can
+/// still own the window, and the host owns the main window throughout.
+pub(crate) fn destroy_window(handle: u32) {
+    lock(&WINDOWS).release_result(handle);
+}
 
 /// `UIManager_InitUIHierarchyImpl` (`0x77A130`) runs only while the UI
 /// main window exists, which the headless host always has. It builds the
@@ -1894,7 +2098,9 @@ pub(crate) fn init_ui_hierarchy() {
 /// creates, among them the scene window (`0x034B248B`). The headless host
 /// creates none of them: this is an OpenHood decision.
 pub(crate) fn child_by_id(handle: u32, id: u32, recursive: bool) -> u32 {
-    lock(&WINDOWS).child(handle, id, recursive).unwrap_or(0)
+    let mut registry = lock(&WINDOWS);
+    let child = registry.child(handle, id, recursive);
+    registry.retain_result(child)
 }
 
 /// `UIManager_IsWindowAttachedImpl` (`0x77AA20`): whether the window is in
@@ -1913,7 +2119,9 @@ pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
     if handle == MAIN_WINDOW {
         return None;
     }
-    Some(lock(&WINDOWS).child_at(handle, index).unwrap_or(0))
+    let mut registry = lock(&WINDOWS);
+    let child = registry.child_at(handle, index);
+    Some(registry.retain_result(child))
 }
 
 /// `UIManager_MoveDrawOrderImpl` (`0x77ABF0`): a window without a parent
@@ -2130,9 +2338,9 @@ fn bar_set_value(
 /// `0x535E20`) and `0x40` (`VisibleRange`, `0x535E70`) of the scroll bar
 /// interface. A changed field is stored and the value set again through
 /// slot `0x28`. `TopBoundValue` first moves the target through `0x535D30`
-/// and sets the value to it only when `ScrollbarFlags & 3` is 0; a target
-/// that then differs from the value starts the timed scroll, which is not
-/// modelled. `VisibleRange` also derives the page step `+0x278`, which no
+/// and sets the value to it only when `ScrollbarFlags & 3` is 0. Otherwise
+/// a changed target needs the timed scroll, which is not modelled.
+/// `VisibleRange` also derives the page step `+0x278`, which no
 /// property shows. Slot `0x9C` follows each change.
 fn bar_set_field(
     window: &mut Window,
@@ -2150,11 +2358,11 @@ fn bar_set_field(
         .insert(property, PropertyValue::Signed(value));
     let again = if property == SCROLLBAR_TOP {
         let target = scrollbar_field(window, SCROLLBAR_TARGET);
-        if !scroll_to(window, target) {
+        let immediate = scrollbar_field(window, SCROLLBAR_FLAGS) & 3 == 0;
+        if !scroll_to(window, target) && !immediate {
             return None;
         }
-        (scrollbar_field(window, SCROLLBAR_FLAGS) & 3 == 0)
-            .then(|| scrollbar_field(window, SCROLLBAR_TARGET))
+        immediate.then(|| scrollbar_field(window, SCROLLBAR_TARGET))
     } else {
         Some(scrollbar_field(window, SCROLLBAR_VALUE))
     };
@@ -2306,120 +2514,65 @@ fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool
 /// The window's drawable (`+0x204`, entry `0x114E5E4`), one object.
 const DRAWABLE_PROPERTY: u32 = 0xeec1_b007;
 
-/// `UIManager_GetDrawablePropertyImpl` (`0x77BEA0`) finds the field
-/// through the class property table and, for an index below its count
-/// (1 here), registers the object in the handle table (slot `0xC8`, prefix
-/// `0x30`). Like `GetChildByID`, a registered object keeps its handle. An
-/// empty field answers 0 (`0x779DE0`). The window constructor
-/// (`0x515D7D`) leaves the field empty; other classes may fill it, so
-/// OpenHood knows an empty field only for plain windows.
+/// Registers one scalar window field or one component of a MultiDrawable.
 fn drawable_property_with(
     registry: &mut WindowRegistry,
     handle: u32,
     property: u32,
     index: u32,
 ) -> Option<u32> {
-    if handle == MAIN_WINDOW || property != DRAWABLE_PROPERTY {
+    if handle == MAIN_WINDOW {
         return None;
     }
-    let window = registry.windows.get(&handle)?;
-    let known = match window.properties.get(&property) {
-        Some(PropertyValue::Drawable(object)) => object.handle,
-        Some(_) => return None,
-        None if window.class == WINDOW_CLASS => return Some(0),
-        None => return None,
+    let field = if property == images::DRAWABLES {
+        if registry.drawables.get(&handle)?.class != images::MULTI_DRAWABLE {
+            return None;
+        }
+        images::DrawableField::Child(index as usize)
+    } else {
+        let window = registry.windows.get(&handle)?;
+        if property != DRAWABLE_PROPERTY
+            && !images::auxiliary_owners(property).contains(&window.class)
+        {
+            return None;
+        }
+        if index != 0 {
+            return Some(0);
+        }
+        if !window.properties.contains_key(&property) {
+            // Only these constructors have been verified to leave the field empty.
+            return matches!(
+                window.class,
+                WINDOW_CLASS
+                    | BUTTON_CLASS
+                    | SCROLLBAR_CLASS
+                    | TEXT_EDIT_CLASS
+                    | DIALOG_CLASS
+                    | COMBO_BOX_CLASS
+                    | 0x03aa_4138
+                    | 0x03aa_4148
+            )
+            .then_some(0);
+        }
+        images::DrawableField::Window(property)
     };
-    if index != 0 {
-        return Some(0);
+    let Some(object) = registry.drawable_at(handle, field) else {
+        return matches!(field, images::DrawableField::Child(_)).then_some(0);
+    };
+    if let Some(known) = object.handle {
+        return registry.retain_drawable(known);
     }
-    if let Some(known) = known {
-        return Some(known);
-    }
+    let class = object.property_class();
     let drawable = registry.allocate()?;
-    if let Some(PropertyValue::Drawable(object)) = registry
-        .windows
-        .get_mut(&handle)?
-        .properties
-        .get_mut(&property)
-    {
-        object.handle = Some(drawable);
-    }
-    registry.drawables.insert(drawable, handle);
+    registry.drawable_at(handle, field)?.handle = Some(drawable);
+    registry
+        .drawables
+        .insert(drawable, DrawableHandle::new(handle, field, class));
     Some(drawable)
 }
 
 pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Option<u32> {
     drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
-}
-
-/// `UIManager_EffectListGenericImpl` operations OpenHood answers.
-const EFFECT_LIST_GET: u32 = 3;
-const EFFECT_LIST_COUNT: u32 = 5;
-
-/// `UIManager_EffectListGenericImpl` (`0x77CD90`, jump table `0x77D050`).
-/// It walks the window's procedures (slot `0x110`) and counts those that
-/// answer `0x8F2B630B` or `BiState`'s `0x8239C2F`. Operation 5 returns the
-/// count, operation 3 the handle of the effect at `index` (handle table
-/// slot `0xC8`, prefix `0x30`) or 0 past the end, and operations above 5
-/// return 0. Adding, removing and finding an effect (0, 1, 2, 4) are not
-/// modelled, nor a list with a procedure OpenHood does not know.
-fn effect_list_with(
-    registry: &mut WindowRegistry,
-    handle: u32,
-    op: u32,
-    index: i32,
-) -> Option<i32> {
-    if handle == MAIN_WINDOW {
-        return None;
-    }
-    let window = registry.windows.get(&handle)?;
-    if op > EFFECT_LIST_COUNT {
-        return Some(0);
-    }
-    if !matches!(op, EFFECT_LIST_GET | EFFECT_LIST_COUNT)
-        || window.layouts.contains(&LayoutProc::Other)
-    {
-        return None;
-    }
-    let mut effects = window
-        .layouts
-        .iter()
-        .enumerate()
-        .filter(|(_, layout)| matches!(layout, LayoutProc::Effect { listed: true, .. }))
-        .map(|(position, _)| position);
-    if op == EFFECT_LIST_COUNT {
-        return i32::try_from(effects.count()).ok();
-    }
-    let Some(position) = usize::try_from(index)
-        .ok()
-        .and_then(|index| effects.nth(index))
-    else {
-        return Some(0);
-    };
-    let LayoutProc::Effect {
-        handle: known,
-        class,
-        time,
-        ..
-    } = window.layouts[position]
-    else {
-        return Some(0);
-    };
-    if let Some(known) = known {
-        return Some(known as i32);
-    }
-    let effect = registry.allocate()?;
-    if let LayoutProc::Effect { handle, .. } =
-        &mut registry.windows.get_mut(&handle)?.layouts[position]
-    {
-        *handle = Some(effect);
-    }
-    registry.effects.insert(effect, (class, time));
-    Some(effect as i32)
-}
-
-pub(crate) fn effect_list(handle: u32, op: u32, index: i32) -> Option<i32> {
-    effect_list_with(&mut lock(&WINDOWS), handle, op, index)
 }
 
 /// The trigger table types `0x7EF8B0` tries in turn for the hashed name.
@@ -2512,11 +2665,7 @@ fn remove_hook_with(registry: &mut WindowRegistry, id: u32) -> bool {
         return false;
     };
     if let Some(window) = registry.windows.get_mut(&handle) {
-        window
-            .layouts
-            .retain(|layout| !matches!(layout, LayoutProc::Hook { .. }));
-        // The list held only what OpenHood tracks in `layouts`.
-        window.procedures = !window.layouts.is_empty();
+        window.remove_trigger_procedures();
     }
     true
 }
@@ -2609,7 +2758,7 @@ const BUILT_IMAGE_TYPE: u32 = 0x0cc0_ec90;
 /// A new image or hit mask gets a handle from the window manager's table
 /// (slot `0xC8`, prefix `0x30`), which the headless host shares with the
 /// windows. `None` when the game lookup is not ready.
-fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+fn image_handle(instance: u64, group: u32, type_id: u32, hit_mask: bool) -> Option<u32> {
     let key = oh_dbpf::Tgi {
         type_id,
         group,
@@ -2618,10 +2767,7 @@ fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if !crate::resources::installed_resource_exists(&key)? {
         return Some(0);
     }
-    let mut registry = lock(&WINDOWS);
-    let image = registry.allocate()?;
-    registry.images.insert(image);
-    Some(image)
+    lock(&WINDOWS).register_image(ImageObject::from_key(key, hit_mask))
 }
 
 /// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
@@ -2632,7 +2778,7 @@ fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
 /// resource gives 0. `None` when the answer is not known.
 pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if READER_IMAGE_TYPES.contains(&(type_id & !3)) || FACTORY_IMAGE_TYPES.contains(&type_id) {
-        return image_handle(instance, group, type_id);
+        return image_handle(instance, group, type_id, false);
     }
     if type_id == BUILT_IMAGE_TYPE {
         return None;
@@ -2644,13 +2790,14 @@ pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u
 /// (`0x548CB0`) reads the types `0x2F7D0000` to `0x2F7D0031`. A missing
 /// resource gives 0. `None` when the answer is not known.
 pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Option<u32> {
-    if type_id == u32::MAX {
-        return None;
-    }
-    if (0x2f7d_0000..0x2f7d_0032).contains(&type_id) {
-        return image_handle(instance, group, type_id);
+    if hit_mask_type(type_id)? {
+        return image_handle(instance, group, type_id, true);
     }
     Some(0)
+}
+
+fn hit_mask_type(type_id: u32) -> Option<bool> {
+    (type_id != u32::MAX).then_some((0x2f7d_0000..0x2f7d_0032).contains(&type_id))
 }
 
 /// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
@@ -2704,9 +2851,9 @@ pub(crate) fn register_custom_control_factory(class: u32, register: bool) {
 
 /// `UIManager_RegisterCustomControlDelegatesImpl` (`0x77A2A0`): only a
 /// factory window answers the custom control interface (`0x7E28E0`,
-/// `0x56BB768`); it keeps the first registration of each property
-/// (`0x7E2FB0`). Any other handle is ignored. No headless code calls the
-/// delegates: TS3W calls them only from the layout and renderer.
+/// `0x56BB768`); it keeps the first registration of each property.
+/// Any other handle is ignored. The layout retains the
+/// managed delegates before the caller releases its interface pointers.
 pub(crate) fn register_custom_control_delegates(
     handle: u32,
     property: u32,
@@ -2714,11 +2861,14 @@ pub(crate) fn register_custom_control_delegates(
     get: *mut core::ffi::c_void,
     set: *mut core::ffi::c_void,
 ) {
-    let entry = CustomProperty {
-        kind,
-        get: get as usize,
-        set: set as usize,
-    };
+    if !lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .is_some_and(|window| window.factory && !window.custom_properties.contains_key(&property))
+    {
+        return;
+    }
+    let entry = CustomProperty::bind(kind, get, set);
     lock(&WINDOWS).register_delegates(handle, property, entry);
 }
 
@@ -2752,10 +2902,19 @@ pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
 }
 
 fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option<u32> {
+    if registry.effects.class_id(handle).is_some() {
+        return match registry.effects.read(handle, property) {
+            Some(field) => field.word(),
+            None => Some(0),
+        };
+    }
     let window = registry.windows.get(&handle)?;
     match property {
         FLAGS_PROPERTY => Some(window.flags),
         ID_PROPERTY => Some(window.id),
+        DRAW_STATE_PROPERTY => window.state_word(),
+        BUTTON_STATE_PROPERTY if family(window) == Family::Button => window.state_word(),
+        SHADE_COLOR_PROPERTY if !window.properties.contains_key(&property) => Some(u32::MAX),
         // The three custom proxy classes have `CustomControlID` as a plain
         // unsigned field (`0x100E2C4`, `0x100E58C`, `0x100E860`).
         CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
@@ -2765,19 +2924,27 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
     }
 }
 
-/// `UIManager_GetFloatPropertyImpl` (`0x77B5B0`): a float field that the
-/// layout gave, or an effect's `Time`.
+/// Float fields read from layout objects, grid defaults and effect descriptors.
 pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
     float_property_with(&lock(&WINDOWS), handle, property)
 }
 
 fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) -> Option<f32> {
     let Some(window) = registry.windows.get(&handle) else {
-        let &(_, time) = registry.effects.get(&handle)?;
-        return (property == EFFECT_TIME_PROPERTY).then_some(time);
+        return match registry.effects.read(handle, property) {
+            Some(PropertyValue::Float(value)) => Some(value),
+            Some(_) => None,
+            None if registry.drawables.contains_key(&handle) => None,
+            None => Some(0.0),
+        };
     };
-    match window.properties.get(&property)? {
-        PropertyValue::Float(value) => Some(*value),
+    match window.properties.get(&property) {
+        Some(PropertyValue::Float(value)) => Some(*value),
+        None if window.class == GRID_CLASS => match property {
+            grid::GRID_DEFAULT_COLUMN_WIDTH_PROPERTY => Some(100.0),
+            grid::GRID_DEFAULT_ROW_HEIGHT_PROPERTY => Some(20.0),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2864,7 +3031,7 @@ fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
         0xeec1_b001 | 0xeec1_b002 | 0xeec1_b006 | 0xeec1_b00e | 0xeec1_b010 => {
             (Owner::Window, Word)
         }
-        0xeec1_b003 => (Owner::Window, Signed),
+        DRAW_STATE_PROPERTY => (Owner::Window, Signed),
         0x6f43_fccd if family == Family::Text => (Owner::Window, Word),
         0xeec2_b000 | 0xeec2_b009 | 0xeec2_b00a | 0xeec2_b00b if family == Family::Grid => {
             (Owner::Grid, Word)
@@ -2945,7 +3112,7 @@ fn first_change_flag(window: &mut Window, handle: u32, sent: &mut Vec<UiEvent>) 
 /// Sends the collected messages that the window's script registered, after
 /// the lock is dropped.
 fn deliver(
-    registry: std::sync::MutexGuard<'_, WindowRegistry>,
+    mut registry: std::sync::MutexGuard<'_, WindowRegistry>,
     events: &dyn Fn(UiEvent),
     handle: u32,
     sent: Vec<UiEvent>,
@@ -2953,9 +3120,11 @@ fn deliver(
     if scroll_layout_unmodelled(&registry, &sent) {
         crate::saved_native_reader::record_initialization_stub("UIManager_SetupScrollbarsImpl");
     }
+    registry.react_to_effect_messages(handle, &sent);
     let sent: Vec<_> = sent
         .into_iter()
-        .filter(|event| registry.registered(handle, event.kind))
+        .chain(registry.effect_notifications())
+        .filter(|event| registry.registered(event.window, event.kind))
         .collect();
     drop(registry);
     for event in sent {
@@ -3002,7 +3171,10 @@ fn set_uint32_with(
     }
     let mut registry = lock(windows);
     let Some(window) = registry.windows.get_mut(&handle) else {
-        return false;
+        return registry
+            .effects
+            .write(handle, property, PropertyValue::Unsigned(value))
+            .unwrap_or(false);
     };
     let mut sent = Vec::new();
     match property {
@@ -3024,19 +3196,16 @@ fn set_uint32_with(
         // `0x77D678`: only a button (`0x779DC0`, interface `0x8ED27E7A`)
         // has the state field; the generic path finds none elsewhere.
         BUTTON_STATE_PROPERTY => {
-            let Some(old) = window
-                .properties
-                .get(&property)
-                .and_then(PropertyValue::word)
-            else {
+            if family(window) != Family::Button {
+                return false;
+            }
+            let Some(old) = window.state_word() else {
                 return false;
             };
             // `0x518390` -> `0x5139B0`: a changed state is stored and sent
             // to the window itself as message 0x12 (new, old).
             if old != value {
-                window
-                    .properties
-                    .insert(property, PropertyValue::Unsigned(value));
+                window.store_state(value);
                 sent.push(UiEvent {
                     second: old as i32,
                     ..window_event(handle, STATE_MESSAGE, value as i32)
@@ -3057,6 +3226,9 @@ fn set_uint32_with(
                 FieldKind::Signed => PropertyValue::Signed(value as i32),
             };
             window.properties.insert(property, stored);
+            if property == DRAW_STATE_PROPERTY {
+                window.store_state(value);
+            }
             if !field_changed(window, handle, owner, &mut sent) {
                 return false;
             }
@@ -3070,21 +3242,22 @@ fn set_uint32_with(
 /// OpenHood does not model: `0x514950` sends message 0xF through
 /// `0x50CA50` and lays out the children again. A script handler of that
 /// message beside layouts is not modelled either, because the area it gets
-/// depends on the procedure order (`0x515900`). Effects, `ScrollWindow`
-/// and the trigger procedures leave the area alone, so their order does
+/// depends on the procedure order. Effects other than Grow,
+/// `ScrollWindow` and trigger procedures leave the area alone, so their order does
 /// not matter.
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
     let lays_out = window.layouts.iter().any(|layout| {
-        matches!(
-            layout,
-            LayoutProc::Simple(_)
-                | LayoutProc::Center(_)
-                | LayoutProc::Hud { .. }
-                | LayoutProc::Proportional(_)
-        )
+        registry.effects.is_grow(layout)
+            || matches!(
+                layout,
+                LayoutProc::Simple(_)
+                    | LayoutProc::Center(_)
+                    | LayoutProc::Hud { .. }
+                    | LayoutProc::Proportional(_)
+            )
     });
     (window.procedures
         && (window.layouts.is_empty()
@@ -3096,8 +3269,9 @@ fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
             .any(|&child| area_reaches_procedures(registry, child))
 }
 
-/// `UIManager_SetRectFloatPropertyImpl` (`0x77B6A0`). Only `Area` is
-/// modelled: `0x513A90` stores a changed area and calls slot `0x94`.
+/// `UIManager_SetRectFloatPropertyImpl`. An `Area` change
+/// stores the new rectangle and calls slot `0x94`. Grid gutters and Grow
+/// borders belong to their respective class property tables.
 /// Returns false when the window, class or effect is not modelled.
 pub(crate) fn set_rect_float_property(handle: u32, property: u32, rect: [f32; 4]) -> bool {
     set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect)
@@ -3114,6 +3288,13 @@ fn set_rect_float_with(
         return false;
     }
     if property != AREA_PROPERTY {
+        if let Some(result) =
+            lock(windows)
+                .effects
+                .write(handle, property, PropertyValue::Rect(rect))
+        {
+            return result;
+        }
         return set_grid_rect(windows, events, handle, property, rect);
     }
     store_area(windows, events, handle, rect)
@@ -3130,7 +3311,10 @@ fn set_grid_rect(
 ) -> bool {
     if !matches!(
         property,
-        GRID_GUTTERS_PROPERTY | GRID_CELL_GUTTER_PROPERTY | GRID_CLIP_GUTTER_PROPERTY
+        GRID_GUTTERS_PROPERTY
+            | GRID_CELL_GUTTER_PROPERTY
+            | GRID_CLIP_GUTTER_PROPERTY
+            | grid::GRID_SCROLLBAR_OFFSETS_PROPERTY
     ) {
         return false;
     }
@@ -3165,11 +3349,11 @@ fn store_area(
         return false;
     };
     let button = match family(window) {
-        Family::Window | Family::Text | Family::TextEdit => false,
+        Family::Window | Family::Text | Family::TextEdit | Family::Grid => false,
         // A scroll bar's and a dialog's slot `0x94` (`0x539230`) first run
         // the class's slot `0x9C` (`0x536470`, `0x51F550`).
         Family::Button | Family::Scrollbar | Family::Dialog => true,
-        Family::Grid | Family::Other => return false,
+        Family::Other => return false,
     };
     if window.attached && area_reaches_procedures(&registry, handle) {
         return false;
@@ -3190,6 +3374,26 @@ fn store_area(
     deliver(registry, events, handle, sent);
     move_window(windows, events, handle);
     true
+}
+
+/// Return a fresh LPWStr to Mono, including an allocation for an empty field.
+pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_void {
+    let units = {
+        let registry = lock(&WINDOWS);
+        let Some(window) = registry.windows.get(&handle) else {
+            return std::ptr::null_mut();
+        };
+        window
+            .string_field(property)
+            .map(|text| text.encode_utf16().collect::<Vec<_>>())
+    };
+    if let Some(units) = units {
+        if let Ok(buffer) = crate::resources::task_string(&units, 0u16) {
+            return buffer.cast();
+        }
+    }
+    crate::saved_native_reader::record_unimplemented("UIManager_GetStringPropertyImpl");
+    std::ptr::null_mut()
 }
 
 /// `UIManager_SetStringPropertyImpl` (`0x77BAE0`). A changed caption is
@@ -3224,10 +3428,7 @@ fn set_string_with(
                 return false;
             }
             // A new window's caption is empty.
-            let old = match window.properties.get(&property) {
-                Some(PropertyValue::Text(old)) => old.as_str(),
-                _ => "",
-            };
+            let old = window.string_field(property).unwrap_or_default();
             if old != text {
                 window
                     .properties
@@ -3440,14 +3641,54 @@ pub(crate) fn destroy_layout(layout: u32) {
     lock(&WINDOWS).destroy_layout(layout);
 }
 
+pub(crate) fn shutdown_layout(layout: u32) {
+    shutdown_with(&WINDOWS, &send_to_script, layout);
+}
+
+fn shutdown_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    // Transfer the references to this call across synchronous detach events.
+    // A handler may look up an export or even destroy the layout.
+    let graph = {
+        let mut registry = lock(windows);
+        let Some(layout) = registry.layouts.get_mut(&handle) else {
+            return;
+        };
+        if layout.top.is_empty() && layout.parent.is_none() {
+            return;
+        }
+        Layout {
+            top: std::mem::take(&mut layout.top),
+            parent: layout.parent.take(),
+            ..Layout::default()
+        }
+    };
+    if let Some(parent) = graph.parent {
+        for &child in &graph.top {
+            let linked = lock(windows)
+                .windows
+                .get(&child)
+                .is_some_and(|w| w.parent == Some(parent));
+            if linked {
+                grid::remove_child(windows, events, parent, child);
+            }
+        }
+    }
+    let mut registry = lock(windows);
+    if let Some(layout) = registry.layouts.get_mut(&handle) {
+        layout.exports.clear();
+    }
+    registry.release_layout_windows(graph);
+}
+
 /// `UIManager_GetParentWindowImpl` (`0x77A760`): the parent (`+0x2C`),
 /// 0 for a window without one.
 pub(crate) fn parent_window(handle: u32) -> u32 {
-    lock(&WINDOWS)
+    let mut registry = lock(&WINDOWS);
+    let parent = registry
         .windows
         .get(&handle)
-        .and_then(|window| window.parent)
-        .unwrap_or(0)
+        .and_then(|window| window.parent);
+    registry.retain_result(parent)
 }
 
 /// `UIManager_AddChildImpl` (`0x77AA80`) calls the parent's `0x514FA0`,
@@ -3469,9 +3710,9 @@ pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
 }
 
 pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
-    lock(&WINDOWS)
-        .exported_window(layout, export_id)
-        .unwrap_or(0)
+    let mut registry = lock(&WINDOWS);
+    let window = registry.exported_window(layout, export_id);
+    registry.retain_result(window)
 }
 
 #[cfg(test)]
@@ -3551,20 +3792,8 @@ mod tests {
                     dimensions: [800.0, 600.0]
                 },
                 LayoutProc::Proportional([0.0, 0.5, 0.25, 1.0]),
-                LayoutProc::Effect {
-                    moves: false,
-                    listed: true,
-                    handle: None,
-                    class: 0x6f2b_6d2c,
-                    time: 0.2,
-                },
-                LayoutProc::Effect {
-                    moves: true,
-                    listed: true,
-                    handle: None,
-                    class: 0xcf2b_2ad4,
-                    time: 0.0,
-                },
+                LayoutProc::new(Some(0x6f2b_6d2c)).with_property(EFFECT_TIME_PROPERTY, "0.2"),
+                LayoutProc::new(Some(0xcf2b_2ad4)),
             ],
         }));
         Ok(())
@@ -3603,16 +3832,7 @@ mod tests {
         );
         // Effects ignore message 0xF, so even an inverted area stays.
         assert_eq!(
-            moved(
-                LayoutProc::Effect {
-                    moves: true,
-                    listed: true,
-                    handle: None,
-                    class: 0x4f3d_af02,
-                    time: 0.0,
-                },
-                [3.0, 4.0, 1.0, 2.0],
-            ),
+            moved(LayoutProc::Effect(1), [3.0, 4.0, 1.0, 2.0],),
             Some([3.0, 4.0, 1.0, 2.0])
         );
         let mut area = [1.0, 2.0, 3.0, 4.0];
@@ -3691,7 +3911,7 @@ mod tests {
         let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
         assert_eq!(
             drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0),
-            None
+            Some(0)
         );
         registry
             .windows
@@ -4054,71 +4274,6 @@ mod tests {
     }
 
     #[test]
-    fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
-        let mut registry = WindowRegistry::new();
-        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
-        let effect = |listed| LayoutProc::Effect {
-            moves: true,
-            listed,
-            handle: None,
-            class: 0x4f3d_af02,
-            time: 0.0,
-        };
-        registry.windows.get_mut(&window).unwrap().layouts = vec![
-            LayoutProc::Simple(5),
-            effect(true),
-            effect(false),
-            effect(true),
-        ];
-        assert_eq!(effect_list_with(&mut registry, window, 5, 0), Some(2));
-        let second = effect_list_with(&mut registry, window, 3, 1).unwrap();
-        assert_ne!(second, 0);
-        assert_eq!(effect_list_with(&mut registry, window, 3, 1), Some(second));
-        let first = effect_list_with(&mut registry, window, 3, 0).unwrap();
-        assert!(first != 0 && first != second);
-        assert_eq!(effect_list_with(&mut registry, window, 3, 2), Some(0));
-        assert_eq!(effect_list_with(&mut registry, window, 3, -1), Some(0));
-        assert_eq!(effect_list_with(&mut registry, window, 6, 0), Some(0));
-        assert_eq!(effect_list_with(&mut registry, window, 0, 0), None);
-        assert_eq!(effect_list_with(&mut registry, 0x3000_9999, 5, 0), None);
-        registry
-            .windows
-            .get_mut(&window)
-            .unwrap()
-            .layouts
-            .push(LayoutProc::Other);
-        assert_eq!(effect_list_with(&mut registry, window, 5, 0), None);
-    }
-
-    #[test]
-    fn handed_out_effects_answer_their_class_and_time() {
-        let mut registry = WindowRegistry::new();
-        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
-        let fade = LayoutProc::new(Some(0x6f2b_6d2c));
-        let inflate = LayoutProc::new(Some(0x4f3d_af02)).with_property(EFFECT_TIME_PROPERTY, "0.2");
-        assert_eq!(
-            LayoutProc::new(Some(0x4f3d_af02)).with_property(EFFECT_TIME_PROPERTY, "x"),
-            LayoutProc::Other
-        );
-        registry.windows.get_mut(&window).unwrap().layouts = vec![fade, inflate];
-        let first = effect_list_with(&mut registry, window, 3, 0).unwrap() as u32;
-        let second = effect_list_with(&mut registry, window, 3, 1).unwrap() as u32;
-        assert_eq!(class_id_with(&registry, first), 0x6f2b_6d2c);
-        assert_eq!(class_id_with(&registry, second), 0x4f3d_af02);
-        assert_eq!(
-            float_property_with(&registry, first, EFFECT_TIME_PROPERTY),
-            Some(0.0)
-        );
-        assert_eq!(
-            float_property_with(&registry, second, EFFECT_TIME_PROPERTY),
-            Some(0.2)
-        );
-        assert_eq!(float_property_with(&registry, second, 0x4f2b_0008), None);
-        assert_eq!(class_id_with(&registry, 0x3000_9999), 0);
-        assert_eq!(class_id_with(&registry, window), WINDOW_CLASS);
-    }
-
-    #[test]
     fn an_icon_button_is_a_button() {
         let mut registry = WindowRegistry::new();
         let (icon, factory) = registry.create(ICON_BUTTON_CLASS).unwrap();
@@ -4277,22 +4432,19 @@ mod tests {
             Some((true, [1.0, 2.0]))
         );
         assert_eq!(registry.screen_to_window(hud, [1.0, 2.0]), None);
-        // A moving effect leaves the transform unknown, a fading one not.
-        for (moves, known) in [(false, true), (true, false)] {
-            registry.windows.get_mut(&icon).unwrap().layouts = vec![
-                LayoutProc::Simple(9),
-                LayoutProc::Effect {
-                    moves,
-                    listed: true,
-                    handle: None,
-                    class: 0x4f3d_af02,
-                    time: 0.0,
-                },
-            ];
-            assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]).is_some(), known);
-            assert_eq!(registry.screen_to_window(icon, [1.0, 2.0]).is_some(), known);
+        // At their initial state both a fade and an inflate leave the point unchanged.
+        for class in [0x6f2b_6d2c, 0x4f3d_af02] {
+            registry.set_procedures(icon, &[LayoutProc::Simple(9), LayoutProc::new(Some(class))]);
+            assert_eq!(
+                registry.window_to_screen(icon, [1.0, 2.0]),
+                Some([183.0, 33.0])
+            );
+            assert_eq!(
+                registry.screen_to_window(icon, [183.0, 33.0]),
+                Some((true, [1.0, 2.0]))
+            );
         }
-        registry.windows.get_mut(&icon).unwrap().layouts = vec![LayoutProc::Simple(9)];
+        registry.set_procedures(icon, &[LayoutProc::Simple(9)]);
         // A resize places again the children with flag 0x800 or a layout.
         // A child with an unknown procedure becomes unknown, the others
         // keep their areas.
@@ -4430,12 +4582,12 @@ mod tests {
         windows.factories.insert(0x0aa0_0001);
         let (factory, _) = windows.create(0x0aa0_0001).unwrap();
         let (plain, _) = windows.create(0x0aa0_0002).unwrap();
-        let entry = |kind, get, set| CustomProperty { kind, get, set };
-        windows.register_delegates(factory, 7, entry(3, 16, 32));
-        windows.register_delegates(factory, 7, entry(4, 48, 64));
-        windows.register_delegates(factory, 8, entry(1, 80, 96));
-        windows.register_delegates(plain, 7, entry(3, 16, 32));
-        windows.register_delegates(u32::MAX, 7, entry(3, 16, 32));
+        let entry = |kind| CustomProperty { kind, setter: None };
+        windows.register_delegates(factory, 7, entry(3));
+        windows.register_delegates(factory, 7, entry(4));
+        windows.register_delegates(factory, 8, entry(1));
+        windows.register_delegates(plain, 7, entry(3));
+        windows.register_delegates(u32::MAX, 7, entry(3));
         // An unknown handle is ignored as TS3W ignores it.
         register_custom_control_delegates(
             u32::MAX,
@@ -4445,14 +4597,7 @@ mod tests {
             std::ptr::null_mut(),
         );
         let table = &windows.windows[&factory].custom_properties;
-        assert_eq!(
-            table[&7],
-            CustomProperty {
-                kind: 3,
-                get: 16,
-                set: 32
-            }
-        );
+        assert_eq!(table[&7].kind, 3);
         assert_eq!(table[&8].kind, 1);
         assert!(windows.windows[&plain].custom_properties.is_empty());
     }
@@ -4832,10 +4977,10 @@ mod tests {
             ]
         );
 
-        // A grid moves with its own slot. A detached window only copies the
+        // A grid refreshes its extents. A detached window only copies the
         // area, and an attached window whose child has procedures that
         // OpenHood does not model lays it out again.
-        assert!(!area(grid, [0.0; 4]));
+        assert!(area(grid, [0.0; 4]));
         assert!(area(anchored, [0.0; 4]));
         add_child(&windows, &events, button, anchored);
         assert!(!area(button, [0.0; 4]));
@@ -4934,6 +5079,133 @@ mod tests {
         registry.move_draw_order(lead, false).unwrap();
         assert_eq!(order(&registry)[0], lead);
         assert!(before.contains(&second));
+    }
+
+    #[test]
+    fn layout_strings_decode_once_and_script_values_are_literal() -> Result<()> {
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout">
+          <object clsid="0x6f15f51b">
+            <prop propid="0xeec1b00a" type="string" value="&#x416;&amp;lt;&#10;&quot;"/>
+            <prop propid="0x61230000" type="string" count="3">
+              <value>&lt;x&gt;&#169;</value><value><![CDATA[&amp;]]></value><value/>
+            </prop>
+          </object>
+        </graph>"#,
+        )?;
+        let windows = Mutex::new(WindowRegistry::new());
+        build_layout(&windows, &|_| {}, &graph, None).unwrap();
+        {
+            let registry = lock(&windows);
+            let window = &registry.windows[&2];
+            assert_eq!(window.string_field(CAPTION_PROPERTY), Some("Ж&lt;\n\""));
+            assert_eq!(window.string_field(TOOLTIP_PROPERTY), Some(""));
+            assert_eq!(window.string_field(FLAGS_PROPERTY), None);
+            assert_eq!(
+                window.properties[&0x6123_0000],
+                PropertyValue::TextList(vec!["<x>©".to_owned(), "&amp;".to_owned(), String::new()])
+            );
+        }
+        let value = "Ж &amp; 42";
+        assert!(set_string_with(
+            &windows,
+            &|_| {},
+            2,
+            TOOLTIP_PROPERTY,
+            value.to_owned()
+        ));
+        assert_eq!(
+            lock(&windows).windows[&2].string_field(TOOLTIP_PROPERTY),
+            Some(value)
+        );
+        assert!(string_property(0, CAPTION_PROPERTY).is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_unlinks_before_delivery_and_releases_only_unowned_windows() -> Result<()> {
+        let windows = Mutex::new(WindowRegistry::new());
+        let layout =
+            build_layout(&windows, &|_| {}, &parse_layout(LAYOUT)?, Some(MAIN_WINDOW)).unwrap();
+        let (outer, child, other, second) = (2, 3, 4, 5);
+        {
+            let mut registry = lock(&windows);
+            for handle in [outer, child, other, second] {
+                registry
+                    .windows
+                    .get_mut(&handle)
+                    .unwrap()
+                    .events
+                    .insert(0x11);
+            }
+            let by_index = registry.child_at(outer, 0);
+            let by_id = registry.child(outer, 0x10, true);
+            assert_eq!(registry.retain_result(by_index), child);
+            assert_eq!(registry.retain_result(by_id), child);
+            registry.hooks.insert(1, (child, true));
+            registry
+                .windows
+                .get_mut(&child)
+                .unwrap()
+                .layouts
+                .push(LayoutProc::Hook { keys: false });
+        }
+        let sent = RefCell::new(Vec::new());
+        shutdown_with(
+            &windows,
+            &|event| {
+                let registry = lock(&windows);
+                assert!(registry.windows[&event.source].attached);
+                assert_eq!(registry.exported_window(layout, 1), Some(outer));
+                assert!(!registry.windows[&MAIN_WINDOW].children.contains(&outer));
+                sent.borrow_mut().push(event);
+            },
+            layout,
+        );
+        assert_eq!(
+            *sent.borrow(),
+            [outer, child, other, second].map(|handle| window_event(handle, 0x11, 0))
+        );
+        shutdown_with(&windows, &|_| panic!("duplicate detach"), layout);
+        let mut registry = lock(&windows);
+        assert!(registry.windows[&MAIN_WINDOW].children.is_empty());
+        assert!(registry.hooks.is_empty());
+        assert_eq!(registry.exported_window(layout, 1), None);
+        assert!(registry.destroy_layout(layout));
+        assert!(!registry.destroy_layout(layout));
+        assert!(!registry.windows[&child].attached);
+        assert_eq!(registry.windows[&child].parent, None);
+        assert_eq!(registry.windows.len(), 2);
+        registry.release_result(child);
+        assert!(registry.windows.contains_key(&child));
+        registry.release_result(child);
+        registry.release_result(child);
+        assert_eq!(registry.windows.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_keeps_windows_added_manually_and_script_exports() -> Result<()> {
+        let windows = Mutex::new(WindowRegistry::new());
+        let layout = build_layout(&windows, &|_| {}, &parse_layout(LAYOUT)?, None).unwrap();
+        let (manual, retained) = {
+            let mut registry = lock(&windows);
+            let result = registry.exported_window(layout, 2);
+            (
+                registry.exported_window(layout, 1).unwrap(),
+                registry.retain_result(result),
+            )
+        };
+        add_child(&windows, &|_| {}, MAIN_WINDOW, manual);
+        shutdown_with(&windows, &|_| panic!("manual link removed"), layout);
+        let mut registry = lock(&windows);
+        assert!(registry.windows[&manual].attached);
+        assert_eq!(registry.windows[&manual].parent, Some(MAIN_WINDOW));
+        assert!(registry.windows.contains_key(&retained));
+        registry.release_result(retained);
+        assert!(!registry.windows.contains_key(&retained));
+        assert!(registry.destroy_layout(layout));
+        Ok(())
     }
 
     #[test]
