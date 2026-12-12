@@ -17,17 +17,22 @@ namespace OpenHood.Compat
         {
             internal readonly string Alias;
             internal readonly int[] OpaquePositions;
+            internal readonly string OriginalModule;
+            internal readonly string OriginalEntryPoint;
 
-            internal ImportAdjustment(string alias, int[] opaquePositions)
+            internal ImportAdjustment(string alias, int[] opaquePositions, string module, string entryPoint)
             {
                 Alias = alias;
                 OpaquePositions = opaquePositions;
+                OriginalModule = module;
+                OriginalEntryPoint = entryPoint;
             }
         }
 
         /// <summary>
         /// Accepts UTF-8 lines with assembly name, decimal MethodDef token, alias, and optional
         /// comma-separated parameter positions. Zero selects the result. An empty alias keeps the entry point.
+        /// A generated row also includes the original import module and entry point.
         /// </summary>
         public static bool Configure(byte[] aliases)
         {
@@ -42,14 +47,16 @@ namespace OpenHood.Compat
                     row++;
                     var fields = line.Split('\t');
                     int token;
-                    if ((fields.Length != 3 && fields.Length != 4) || string.IsNullOrWhiteSpace(fields[0])
+                    if ((fields.Length != 3 && fields.Length != 4 && fields.Length != 6)
+                        || string.IsNullOrWhiteSpace(fields[0])
+                        || (fields.Length == 6 && (fields[4].Length == 0 || fields[5].Length == 0))
                         || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out token)
                         || (token & unchecked((int)0xff000000)) != 0x06000000
                         || (token & 0x00ffffff) == 0)
                         throw new FormatException("Invalid P/Invoke adjustment on line " + row + ".");
 
                     string alias = fields[2];
-                    int[] positions = fields.Length == 4 && fields[3].Length != 0
+                    int[] positions = fields.Length >= 4 && fields[3].Length != 0
                         ? ParseOpaquePositions(fields[3], row) : new int[0];
                     if (alias.Length == 0 ? positions.Length == 0 : !IsExportName(alias))
                         throw new FormatException("Invalid P/Invoke alias on line " + row + ".");
@@ -62,7 +69,8 @@ namespace OpenHood.Compat
                     }
                     if (assembly.ContainsKey(token) || (alias.Length != 0 && !symbols.Add(alias)))
                         throw new FormatException("Duplicate P/Invoke adjustment on line " + row + ".");
-                    assembly.Add(token, new ImportAdjustment(alias, positions));
+                    assembly.Add(token, new ImportAdjustment(alias, positions,
+                        fields.Length == 6 ? fields[4] : null, fields.Length == 6 ? fields[5] : null));
                 }
             }
             lock (sync)
@@ -110,16 +118,26 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
                 AdjustCommandLineReturn(module);
+                AdjustProductGenericReturn(module);
+                AdjustLocalizedStringReturns(module);
+                AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
+                AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
+                AdjustWeatherSettings(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
                     var import = method != null && method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                    if (import == null || import.Module == null || !IsRedirectedModule(import.Module.Name))
+                    if (import == null || import.Module == null || !IsRedirectedModule(import.Module.Name)
+                        || (entry.Value.OriginalModule != null
+                            && (import.Module.Name != entry.Value.OriginalModule
+                                || import.EntryPoint != entry.Value.OriginalEntryPoint)))
                         throw new InvalidOperationException("Invalid P/Invoke alias target in "
                             + assembly.Name.Name + " at token 0x" + entry.Key.ToString("x8", CultureInfo.InvariantCulture) + ".");
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
+                        AdjustSlotNamesReturn(method, import);
+                        AdjustDoorRoomsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -159,6 +177,55 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
+        private static void AdjustSlotNamesReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.Slots"
+                || (import.EntryPoint != "Slots_GetRoutingSlotNamesImpl"
+                    && import.EntryPoint != "Slots_GetContainmentSlotNamesImpl")
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.UInt32[]" || method.Parameters.Count != 1
+                || method.Parameters[0].ParameterType.FullName != "System.UInt64"
+                || array == null || array.ElementType != VariantType.UI4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
+                Cookie = string.Empty
+            };
+            result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustDoorRoomsReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.World"
+                || import.EntryPoint != "World_GetDoorRoomsImpl"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != 2
+                || method.Parameters[0].ParameterType.FullName != "System.UInt64"
+                || method.Parameters[1].ParameterType.FullName != "Sims3.SimIFace.eRoomDefinition"
+                || array == null || array.ElementType != VariantType.I4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
+                Cookie = "room-ids"
+            };
+            result.HasFieldMarshal = true;
+        }
+
         private static void AdjustCommandLineReturn(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
@@ -185,6 +252,139 @@ namespace OpenHood.Compat
 
                 result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
                 result.HasFieldMarshal = true;
+            }
+        }
+
+        // The engine fills ProductGeneric's string result through its variant
+        // marshaler. OpenHood returns a Mono-owned wide string instead.
+        private static void AdjustProductGenericReturn(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var tools = module.GetType("ScriptCore.UserToolUtils");
+            if (tools == null)
+                return;
+
+            foreach (var method in tools.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "UserToolUtils_ProductGenericImpl"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var result = method.MethodReturnType;
+                var variant = result.MarshalInfo as CustomMarshalInfo;
+                if (method.ReturnType.MetadataType != MetadataType.String
+                    || variant == null || variant.ManagedType == null
+                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                result.HasFieldMarshal = true;
+            }
+        }
+
+        // Localized strings, the locale and logo suffixes also come back
+        // through the variant marshaler, whose managed side always yields null.
+        private static void AdjustLocalizedStringReturns(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var service = module.GetType("ScriptCore.LocalizedStringService");
+            if (service == null)
+                return;
+
+            foreach (var method in service.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name)
+                    || (import.EntryPoint != "LocalizedStringService_GetLocalizedStringByUInt64"
+                        && import.EntryPoint != "LocalizedStringService_GetLocalizedStringByString"
+                        && import.EntryPoint != "LocalizedStringService_GetLocale"
+                        && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffix"
+                        && import.EntryPoint != "LocalizedStringService_GetLocalizedLogoSuffixEP"))
+                    continue;
+                var result = method.MethodReturnType;
+                var variant = result.MarshalInfo as CustomMarshalInfo;
+                if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count > 1
+                    || variant == null || variant.ManagedType == null
+                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                result.HasFieldMarshal = true;
+            }
+        }
+
+        // Mono passes a SafeArray float[] argument (element type R4, or unset for
+        // Camera_LoadTuning) as a bare data pointer, so
+        // the native side would not know how many values the script sent.
+        private static void AdjustFloatArrayParameter(ModuleDefinition module, string typeName, string entryPoint,
+            int parameterCount, int index)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var type = module.GetType(typeName);
+            if (type == null)
+                return;
+
+            foreach (var method in type.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != entryPoint
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var values = method.Parameters.Count == parameterCount ? method.Parameters[index] : null;
+                var array = values == null ? null : values.MarshalInfo as SafeArrayMarshalInfo;
+                if (values == null || values.ParameterType.FullName != "System.Single[]"
+                    || array == null || (array.ElementType != VariantType.R4 && array.ElementType != VariantType.None))
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+                values.MarshalInfo = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
+                    Cookie = string.Empty
+                };
+                values.HasFieldMarshal = true;
+            }
+        }
+
+        // WeatherControl exchanges its settings as SafeArray float[] values.
+        // OpenHood passes both directions as count-prefixed buffers.
+        private static void AdjustWeatherSettings(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return;
+            var weather = module.GetType("ScriptCore.WeatherControl");
+            if (weather == null)
+                return;
+
+            foreach (var method in weather.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var marshal = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
+                    Cookie = import.EntryPoint == "WeatherControl_GetSettings" ? "result" : string.Empty
+                };
+                if (import.EntryPoint == "WeatherControl_SetSettings")
+                {
+                    var values = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                    if (values == null || values.ParameterType.FullName != "System.Single[]")
+                        throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                    values.MarshalInfo = marshal;
+                    values.HasFieldMarshal = true;
+                }
+                else if (import.EntryPoint == "WeatherControl_GetSettings")
+                {
+                    if (method.ReturnType.FullName != "System.Single[]" || method.Parameters.Count != 0)
+                        throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                    method.MethodReturnType.MarshalInfo = marshal;
+                    method.MethodReturnType.HasFieldMarshal = true;
+                }
             }
         }
 

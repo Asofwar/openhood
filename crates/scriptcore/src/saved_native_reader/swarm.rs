@@ -1,0 +1,622 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
+use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
+mod emitter;
+mod graph;
+mod meta;
+mod sequence;
+
+use oh_world::native_objects::{
+    appearance::Appearance,
+    effect::{Effect, EffectCommand},
+};
+
+use super::{stage_object, READERS};
+
+/// Steam stores one pair of static managed method names for callback kind zero.
+static FINISHED: Mutex<Option<(String, String)>> = Mutex::new(None);
+static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
+    Mutex::new(ParticleRandom::new(
+        crate::random::configured_seed().unwrap_or(0),
+    ))
+});
+
+pub(crate) fn register(kind: u32, class: Option<String>, method: Option<String>) {
+    if kind == 0 {
+        if let Ok(mut finished) = FINISHED.lock() {
+            *finished = class.zip(method);
+        }
+    }
+}
+
+pub(crate) fn create(name: Option<String>) -> u64 {
+    let Some(name) = name else { return 0 };
+    let effect = Effect::new(name);
+    let Ok(object) = stage_object(
+        effect.object_key(),
+        None,
+        None,
+        true,
+        Appearance::from_catalog(false, true),
+    ) else {
+        return 0;
+    };
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|r| r.handle == object.reader)
+    else {
+        return 0;
+    };
+    if !reader.world.insert_effect(object.guid, effect) {
+        return 0;
+    }
+    let Some(dynamic) = reader.dynamic.get_mut(&object.guid) else {
+        return 0;
+    };
+    dynamic.published = true;
+    object.guid
+}
+
+pub(crate) fn has_started(guid: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    mark_unrestored(reader, guid, "Swarm_HasEffectStarted");
+    reader.world.effect(guid).is_some_and(Effect::started) as i8
+}
+
+fn mark_unrestored(reader: &mut super::Reader, guid: u64, entry: &'static str) {
+    if reader.world.unresolved_saved_effect(guid)
+        && super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire) == reader.handle
+    {
+        *reader.unimplemented.entry(entry).or_default() += 1;
+    }
+}
+
+pub(crate) fn set_frame(guid: u64, position: [f32; 3], forward: [f32; 3], up: [f32; 3]) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.world.handle_for_guid(guid).is_some()
+        && !reader.world.set_effect_frame(guid, position, forward, up)
+        && super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire) == reader.handle
+    {
+        *reader
+            .unimplemented
+            .entry("Swarm_SetPosAndOrient")
+            .or_default() += 1;
+    }
+}
+
+pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if reader.world.set_effect_color_scale(guid, scale).is_some() {
+        return 1;
+    }
+    mark_unrestored(reader, guid, "Swarm_SetEffectColorScale");
+    0
+}
+
+pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    match reader.world.effect_transition(guid, command) {
+        None => {
+            mark_unrestored(
+                reader,
+                guid,
+                match command {
+                    EffectCommand::Start { .. } => "Swarm_StartVisualEffect",
+                    EffectCommand::Stop { .. } => "Swarm_StopVisualEffect",
+                },
+            );
+            0
+        }
+        Some(false) => 1,
+        Some(true) => {
+            let entry = match command {
+                EffectCommand::Start { .. } => "Swarm_StartVisualEffect",
+                EffectCommand::Stop { .. } => "Swarm_StopVisualEffect",
+            };
+            let Some(effect) = reader.world.effect(guid) else {
+                return 0;
+            };
+            let name = &effect.name;
+            let pose = reader
+                .world
+                .world_pose(guid)
+                .map(|p| p.transform_affine(graph::IDENTITY));
+            let result = reader
+                .particle_scene
+                .apply(guid, name, command, &mut reader.sounds, pose);
+            if let Err(error) = result {
+                if matches!(command, EffectCommand::Start { .. }) {
+                    reader
+                        .particle_scene
+                        .failed_starts
+                        .insert(guid, format!("{error:#}"));
+                }
+                if super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire)
+                    == reader.handle
+                {
+                    eprintln!("{entry}({guid:#018X}, {name}): {error:#}");
+                    *reader.unimplemented.entry(entry).or_default() += 1;
+                }
+            }
+            1
+        }
+    }
+}
+
+struct Instance {
+    runtime: graph::Graph,
+    frame_error: Option<String>,
+}
+
+type Sources = HashMap<String, Result<Option<Arc<LoadedParticleEffect>>, String>>;
+
+#[derive(Default)]
+pub(super) struct Scene {
+    view: Option<graph::View>,
+    instances: BTreeMap<u64, Instance>,
+    failed_starts: HashMap<u64, String>,
+    sources: Sources,
+    /// Names whose visual graphs were built once without error.
+    checked: HashSet<String>,
+}
+
+/// Loads named visuals for graphs and answers where a point lies.
+struct SceneHost<'a> {
+    sources: &'a mut Sources,
+    checked: &'a mut HashSet<String>,
+    on_lot: Option<&'a dyn Fn([f32; 3]) -> Option<bool>>,
+}
+
+impl graph::Host for SceneHost<'_> {
+    fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>> {
+        self.sources
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| {
+                crate::resources::player_vfs()
+                    .and_then(|vfs| load_particle_effect(vfs, name))
+                    .map(|source| source.map(Arc::new))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn begin_check(&mut self, name: &str) -> bool {
+        self.checked.insert(name.to_ascii_lowercase())
+    }
+
+    fn fail_check(&mut self, name: &str) {
+        self.checked.remove(&name.to_ascii_lowercase());
+    }
+
+    fn on_lot(&self, position: [f32; 3]) -> Result<bool> {
+        self.on_lot
+            .and_then(|on_lot| on_lot(position))
+            .context("Swarm point without a resolved lot")
+    }
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_set_swarm_view_v1(
+    x: f32,
+    y: f32,
+    z: f32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    i32::from(reader.particle_scene.set_view([x, y, z], [fx, fy, fz]))
+}
+
+impl Scene {
+    pub(super) fn set_view(&mut self, eye: [f32; 3], forward: [f32; 3]) -> bool {
+        let length = forward.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !eye.iter().all(|n| n.is_finite()) || !length.is_finite() || length == 0. {
+            return false;
+        }
+        self.view = Some(graph::View {
+            eye,
+            forward: forward.map(|v| v / length),
+        });
+        true
+    }
+
+    fn apply(
+        &mut self,
+        guid: u64,
+        name: &str,
+        command: EffectCommand,
+        mixer: &mut oh_audio::ObjectSounds,
+        pose: Option<oh_world::particles::ParticlePose>,
+    ) -> Result<()> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        match command {
+            EffectCommand::Start {
+                transition: 0,
+                notify: false,
+            } => {
+                let mut host = SceneHost {
+                    sources: &mut self.sources,
+                    checked: &mut self.checked,
+                    on_lot: None,
+                };
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
+                {
+                    use graph::Host;
+                    let source = host.effect(name)?.context("missing Swarm effect")?;
+                    let runtime = graph::Graph::new(source, &mut host)?;
+                    slot.insert(Instance {
+                        runtime,
+                        frame_error: None,
+                    });
+                }
+                if let Some(instance) = self.instances.get_mut(&guid) {
+                    let mut random = PARTICLE_RANDOM
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    instance.runtime.start(mixer, pose, &mut random)?;
+                }
+                self.failed_starts.remove(&guid);
+            }
+            EffectCommand::Stop { transition } => {
+                if let Some(error) = self.failed_starts.get(&guid) {
+                    bail!("scene could not start this effect: {error}");
+                }
+                ensure!(
+                    matches!(transition, 0 | 1),
+                    "unhandled stop transition {transition}"
+                );
+                self.instances
+                    .get_mut(&guid)
+                    .context("unresolved particle instance")?
+                    .runtime
+                    .stop(transition == 1, mixer);
+            }
+            _ => bail!("unhandled particle transition {command:?}"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, guid: u64, mixer: &mut oh_audio::ObjectSounds) {
+        if let Some(mut instance) = self.instances.remove(&guid) {
+            instance.runtime.stop(true, mixer);
+        }
+        self.failed_starts.remove(&guid);
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        seconds: f32,
+        world: &NativeObjects,
+        mixer: &mut oh_audio::ObjectSounds,
+        on_lot: &dyn Fn([f32; 3]) -> Option<bool>,
+    ) {
+        let Some(eye) = self.view else { return };
+        let mut host = SceneHost {
+            sources: &mut self.sources,
+            checked: &mut self.checked,
+            on_lot: Some(on_lot),
+        };
+        let mut random = PARTICLE_RANDOM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&guid, instance) in &mut self.instances {
+            if let Some(pose) = world.world_pose(guid) {
+                let error = instance
+                    .runtime
+                    .advance(
+                        seconds,
+                        pose.transform_affine(graph::IDENTITY),
+                        eye,
+                        &mut random,
+                        mixer,
+                        &mut host,
+                    )
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                if error != instance.frame_error {
+                    if let Some(message) = &error {
+                        eprintln!("Swarm frame for {guid:#018X}: {message}");
+                    }
+                    instance.frame_error = error;
+                }
+            }
+        }
+    }
+}
+
+/// Visits a stable frame even if a callback reenters the DLL or drops the reader.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v1(
+    visit: Option<crate::particle_frame::ParticleVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    visit_particle_frame(|packet| visit(context, &packet.base))
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v2(
+    visit: Option<crate::particle_frame::ParticleVisitorV2>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    visit_particle_frame(|packet| visit(context, packet))
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_models_v1(
+    visit: Option<crate::particle_frame::ParticleModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    let Some((_, models, incomplete)) = particle_frame() else {
+        return -1;
+    };
+    for packet in &models {
+        visit(context, packet);
+    }
+    if incomplete {
+        -2
+    } else {
+        models.len() as isize
+    }
+}
+
+fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)) -> isize {
+    let Some((sprites, _, incomplete)) = particle_frame() else {
+        return -1;
+    };
+    for (packet, _keep_textures_alive) in &sprites {
+        visit(packet);
+    }
+    if incomplete {
+        -2
+    } else {
+        sprites.len() as isize
+    }
+}
+
+type SpritePackets = Vec<(
+    crate::particle_frame::ParticlePacketV2,
+    Arc<oh_assets::swarm::LoadedParticleEffect>,
+)>;
+
+/// A stable copy of the current frame's sprites and model particles, and
+/// whether a started effect could not contribute; `None` when unavailable.
+fn particle_frame() -> Option<(
+    SpritePackets,
+    Vec<crate::particle_frame::ParticleModelPacketV1>,
+    bool,
+)> {
+    use crate::particle_frame::{ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2};
+    let mut snapshot = Vec::new();
+    let mut models = Vec::new();
+    let mut incomplete = false;
+    {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        incomplete |= reader
+            .particle_scene
+            .failed_starts
+            .keys()
+            .any(|&guid| reader.world.effect(guid).is_some_and(Effect::started));
+        for (&guid, instance) in &reader.particle_scene.instances {
+            if reader.world.effect(guid).is_some_and(Effect::started)
+                && (reader.world.world_pose(guid).is_none()
+                    || reader.particle_scene.view.is_none()
+                    || instance.frame_error.is_some())
+            {
+                incomplete = true;
+                continue;
+            }
+            let object = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|h| reader.world.get(h));
+            let parent = object.and_then(|o| o.transform?.parent);
+            let lot_id = parent
+                .and_then(|p| reader.locations.get(&p.guid).map(|location| location.lot))
+                .or_else(|| {
+                    object
+                        .map(|object| object.group)
+                        .filter(|g| reader.lot_ids.contains(g))
+                })
+                .unwrap_or_default();
+            let mut drawables = Vec::new();
+            instance.runtime.visit([1.; 4], &mut |source, particle| {
+                drawables.push((source, particle))
+            });
+            for (source, particle) in drawables {
+                let draw = particle.draw;
+                if let Some(transform) = particle.model {
+                    models.push(ParticleModelPacketV1 {
+                        owner: guid,
+                        lot_id,
+                        model_type: particle.texture.type_id,
+                        model_group: particle.texture.group,
+                        model_instance: particle.texture.instance,
+                        transform,
+                        color: particle.rgba,
+                        sort_offset: draw.sort_offset,
+                        mode_word: draw.mode_word.unwrap_or_default(),
+                        flags: draw.flags,
+                        layer: draw.layer,
+                        format: draw.format,
+                        mode: draw.mode,
+                        mode_byte: draw.mode_byte.unwrap_or_default(),
+                        buffer: draw.buffer,
+                    });
+                    continue;
+                }
+                let texture = source.textures.get(&draw.primary)?;
+                let [[u0, v0], [u1, v1]] = particle.uv;
+                let packet = ParticlePacketV1 {
+                    owner: guid,
+                    lot_id,
+                    primary: draw.primary,
+                    secondary: draw.secondary,
+                    texture_type: texture.key.type_id,
+                    texture_group: texture.key.group,
+                    position: particle.position,
+                    color: particle.rgba,
+                    size: particle.size,
+                    rotation: particle.rotation,
+                    uv: [u0, v0, u1, v1],
+                    sort_offset: draw.sort_offset,
+                    mode_word: draw.mode_word.unwrap_or_default(),
+                    flags: draw.flags,
+                    layer: draw.layer,
+                    format: draw.format,
+                    mode: draw.mode,
+                    mode_byte: draw.mode_byte.unwrap_or_default(),
+                    buffer: draw.buffer,
+                    width: texture.dimensions[0],
+                    height: texture.dimensions[1],
+                    pixels: texture.rgba8.as_ptr(),
+                    pixel_bytes: texture.rgba8.len(),
+                };
+                snapshot.push((
+                    ParticlePacketV2 {
+                        base: packet,
+                        velocity: particle.velocity,
+                        velocity_stretch: particle.velocity_stretch,
+                        align_mode: particle.align_mode,
+                        emitter_axes: particle.emitter_axes,
+                    },
+                    Arc::clone(source),
+                ));
+            }
+        }
+    }
+    Some((snapshot, models, incomplete))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "uses mounted original Swarm library and textures"]
+    fn installed_effect_reaches_the_frame_visitor_and_disposes() -> Result<()> {
+        use crate::particle_frame::ParticlePacketV1;
+        let _reader = super::super::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            7,
+            Vec::new(),
+            HashMap::new(),
+            None,
+        )?;
+        let guid = create(Some("ep2JunkPileTwinkleSmall".to_owned()));
+        ensure!(openhood_set_swarm_view_v1(32., 4., -19., 0., 0., 1.) == 1);
+        ensure!(guid != 0 && has_started(guid) == 0);
+        set_frame(guid, [32., 4., -19.], [0., 0., 1.], [0., 1., 0.]);
+        ensure!(
+            transition(
+                guid,
+                EffectCommand::Start {
+                    transition: 0,
+                    notify: false
+                }
+            ) == 1
+        );
+        {
+            let mut readers = READERS
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned reader"))?;
+            let reader = readers.active.as_mut().context("active reader")?;
+            for _ in 0..120 {
+                reader
+                    .particle_scene
+                    .advance(1. / 60., &reader.world, &mut reader.sounds, &|_| {
+                        Some(false)
+                    });
+            }
+        }
+        #[allow(unsafe_code)]
+        extern "C" fn visit(context: *mut std::ffi::c_void, packet: *const ParticlePacketV1) {
+            // The test owns the bool and the exporter keeps the borrowed packet/pixels live.
+            let (ok, p) = unsafe { (&mut *context.cast::<bool>(), &*packet) };
+            *ok &= p.primary == 0x794456948D5D8EF7
+                && p.texture_type == oh_formats::types::DDS
+                && p.pixel_bytes == p.width as usize * p.height as usize * 4
+                && p.pixel_bytes > 0
+                && !p.pixels.is_null()
+                && (p.position[0] - 32.).abs() < 5.
+                && has_started(p.owner) == 1;
+        }
+        let mut ok = true;
+        let ctx = std::ptr::from_mut(&mut ok).cast();
+        let count = openhood_visit_particle_frame_v1(Some(visit), ctx);
+        ensure!(count > 0 && ok);
+        #[allow(unsafe_code)]
+        extern "C" fn visit_v2(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV2,
+        ) {
+            // Both visitors borrow the same texture while the snapshot is alive.
+            let packet = unsafe { &*packet };
+            visit(context, &packet.base);
+            let ok = unsafe { &mut *context.cast::<bool>() };
+            *ok &= packet.align_mode == 0
+                && packet.velocity == [0.; 3]
+                && packet.velocity_stretch == 0.;
+        }
+        ensure!(openhood_visit_particle_frame_v2(Some(visit_v2), ctx) == count && ok);
+        ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
+        ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
+        ensure!(super::super::destroy_dynamic(guid) == Some(false));
+        ensure!(
+            transition(
+                guid,
+                EffectCommand::Start {
+                    transition: 0,
+                    notify: false
+                }
+            ) == 0
+        );
+        Ok(())
+    }
+}

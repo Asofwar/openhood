@@ -33,6 +33,8 @@ mod native_api;
 mod native_stubs;
 #[path = "s3inspect/objects.rs"]
 mod objects;
+#[path = "s3inspect/profile_summary.rs"]
+mod profile_summary;
 #[path = "s3inspect/stats.rs"]
 mod stats;
 #[path = "s3inspect/strings.rs"]
@@ -84,6 +86,23 @@ enum Command {
         /// Maximum number of initial calls to display.
         #[arg(long, default_value_t = 20)]
         first: usize,
+    },
+    /// Summarize a Mono snapshot and a Tracy aggregate export as Markdown.
+    ProfileSummary {
+        #[arg(long)]
+        mono: PathBuf,
+        /// Default CPU aggregate output from tracy-csvexport --sep '|'.
+        #[arg(long)]
+        tracy: PathBuf,
+        /// Optional CPU interval output from tracy-csvexport --unwrap --sep '|'.
+        #[arg(long)]
+        tracy_timeline: Option<PathBuf>,
+        /// Optional process-memory.json from one of the captures.
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        /// Completed saved-profile.json from the same live workload as the captures.
+        #[arg(long, conflicts_with = "memory")]
+        saved_window: Option<PathBuf>,
     },
     /// Generate Windows x64 Rust stubs from the installed managed import inventory.
     NativeStubs {
@@ -278,6 +297,20 @@ fn main() -> Result<()> {
         } => extract_all(&package, &output, type_id),
         Command::Stats { path } => stats::run(&path, &mut output),
         Command::TraceStats { path, first } => trace_stats::run(&path, first, &mut output),
+        Command::ProfileSummary {
+            mono,
+            tracy,
+            tracy_timeline,
+            memory,
+            saved_window,
+        } => profile_summary::run(
+            &mono,
+            &tracy,
+            tracy_timeline.as_deref(),
+            memory.as_deref(),
+            saved_window.as_deref(),
+            &mut output,
+        ),
         Command::NativeStubs {
             game_dir,
             cecil,

@@ -53,7 +53,7 @@ RLE2 (`0x3453CF95`) и RLES (`0xBA856C78`) документированы для
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo test --release --locked -p oh-tools --test installed_textures -- --ignored --nocapture
+cargo test --release --locked -p oh-tools --test installed_textures -- --ignored --nocapture
 ```
 
 ## Источники

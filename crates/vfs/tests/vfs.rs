@@ -198,3 +198,89 @@ fn never_overwrites_a_package_at_the_cache_path() {
     assert!(result.is_err());
     assert_eq!(fs::read(&file).unwrap(), original);
 }
+
+#[test]
+fn instance_matches_follow_package_priority_across_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("base.package");
+    let addon = temp.path().join("addon.package");
+    let pack = Tgi {
+        group: 0x7801,
+        ..KEY
+    };
+    let shadowed = Tgi {
+        group: 0x0801,
+        ..KEY
+    };
+    let unrelated = Tgi { instance: 8, ..KEY };
+    package(
+        &base,
+        &[
+            (KEY, b"base", false),
+            (shadowed, b"old", false),
+            (unrelated, b"x", false),
+        ],
+    );
+    package(&addon, &[(shadowed, b"new", false), (pack, b"pack", false)]);
+    let vfs = Vfs::new(vec![Source::new(base, 0), Source::new(addon, 10)]).unwrap();
+    let matches: Vec<_> = vfs
+        .instance_matches(KEY.type_id, KEY.instance)
+        .iter()
+        .map(|entry| (entry.tgi(), vfs.read(entry).unwrap().into_owned()))
+        .collect();
+    assert_eq!(
+        matches,
+        [
+            (shadowed, b"new".to_vec()),
+            (pack, b"pack".to_vec()),
+            (KEY, b"base".to_vec()),
+        ]
+    );
+    assert!(vfs.instance_matches(OTHER.type_id, 9).is_empty());
+}
+
+#[test]
+fn type_by_precedence_meets_higher_packages_first_in_index_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("base.package");
+    let addon = temp.path().join("addon.package");
+    let low = Tgi { instance: 1, ..KEY };
+    let shared = Tgi { instance: 2, ..KEY };
+    let late = Tgi { instance: 9, ..KEY };
+    let early = Tgi { instance: 3, ..KEY };
+    package(
+        &base,
+        &[
+            (low, b"low", false),
+            (shared, b"old", false),
+            (OTHER, b"x", false),
+        ],
+    );
+    package(
+        &addon,
+        &[
+            (late, b"late", false),
+            (shared, b"new", false),
+            (early, b"early", false),
+        ],
+    );
+    let vfs = Vfs::with_cache(
+        vec![Source::new(base, 0), Source::new(addon, 10)],
+        &temp.path().join("index"),
+    )
+    .unwrap();
+    let order: Vec<_> = vfs
+        .type_by_precedence(KEY.type_id)
+        .iter()
+        .map(|entry| (entry.tgi(), vfs.read(entry).unwrap().into_owned()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (late, b"late".to_vec()),
+            (shared, b"new".to_vec()),
+            (early, b"early".to_vec()),
+            (low, b"low".to_vec()),
+        ]
+    );
+}

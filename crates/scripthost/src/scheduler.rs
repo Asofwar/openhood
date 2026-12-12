@@ -15,6 +15,7 @@ pub enum ScheduleError {
     TaskRunning(TaskId),
     TaskNotRunning(TaskId),
     TimeReversed { now: u64, through: u64 },
+    TickPublicationRejected(u64),
     DeadlineOverflow,
     SequenceExhausted,
 }
@@ -32,6 +33,9 @@ impl fmt::Display for ScheduleError {
                     "scheduler cannot advance from tick {now} to {through}"
                 )
             }
+            Self::TickPublicationRejected(tick) => {
+                write!(formatter, "clock rejected scheduler tick {tick}")
+            }
             Self::DeadlineOverflow => formatter.write_str("sleep deadline exceeds the clock range"),
             Self::SequenceExhausted => formatter.write_str("scheduler enqueue sequence exhausted"),
         }
@@ -47,7 +51,19 @@ enum Pending {
     Ready(QueueKey),
     Sleeping(QueueKey),
     Waiting,
+    External,
     Deferred(u64),
+}
+
+/// How a task enters the native simulation phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FirstPermit {
+    /// Ordinary simulation work waits in the ready queue.
+    Queued,
+    /// A saved worker waits for its restored deadline.
+    Waiting,
+    /// The loader grants one PostLoad call at the current tick.
+    Initialization,
 }
 
 /// Orders tasks by their simulation deadline and then by enqueue order.
@@ -89,14 +105,33 @@ impl Scheduler {
 
     /// Queues a new task at the current tick.
     pub fn enqueue(&mut self, id: TaskId) -> Result<(), ScheduleError> {
+        self.register(id, FirstPermit::Queued)
+    }
+
+    /// Registers the first permit in its designated execution phase.
+    pub(crate) fn register(
+        &mut self,
+        id: TaskId,
+        permit: FirstPermit,
+    ) -> Result<(), ScheduleError> {
         if id == 0 {
             return Err(ScheduleError::ZeroId);
         }
         if self.running == Some(id) || self.pending.contains_key(&id) {
             return Err(ScheduleError::DuplicateTask(id));
         }
-        let key = self.next_key(self.now, id)?;
-        self.insert_pending(id, Pending::Ready(key));
+        let initial = match permit {
+            FirstPermit::Initialization => {
+                if let Some(running) = self.running {
+                    return Err(ScheduleError::TaskRunning(running));
+                }
+                self.running = Some(id);
+                return Ok(());
+            }
+            FirstPermit::Waiting => Pending::Waiting,
+            FirstPermit::Queued => Pending::Ready(self.next_key(self.now, id)?),
+        };
+        self.insert_pending(id, initial);
         Ok(())
     }
 
@@ -119,6 +154,14 @@ impl Scheduler {
     /// A dispatched task observes its own deadline. With no due task, the clock
     /// advances to the horizon. Keep calling until no task is returned.
     pub fn dispatch(&mut self, through: u64) -> Result<Option<TaskId>, ScheduleError> {
+        self.dispatch_with_tick(through, |_| true)
+    }
+
+    pub(crate) fn dispatch_with_tick(
+        &mut self,
+        through: u64,
+        publish_tick: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<TaskId>, ScheduleError> {
         if let Some(id) = self.running {
             return Err(ScheduleError::TaskRunning(id));
         }
@@ -128,19 +171,22 @@ impl Scheduler {
                 through,
             });
         }
-        let Some(key) = self
+        let due = self
             .deadlines
             .first()
             .copied()
-            .filter(|key| key.0 <= through)
-        else {
-            self.now = through;
+            .filter(|key| key.0 <= through);
+        let tick = due.map_or(through, |key| key.0);
+        if !publish_tick(tick) {
+            return Err(ScheduleError::TickPublicationRejected(tick));
+        }
+        self.now = tick;
+        let Some(key) = due else {
             return Ok(None);
         };
-        let (deadline, _, id) = key;
+        let (_, _, id) = key;
         self.deadlines.remove(&key);
         self.pending.remove(&id);
-        self.now = deadline;
         self.running = Some(id);
         Ok(Some(id))
     }
@@ -149,16 +195,7 @@ impl Scheduler {
     /// A zero delay yields to other tasks already queued for the current tick.
     pub fn sleep(&mut self, id: TaskId, delay: u64) -> Result<(), ScheduleError> {
         self.check_running(id)?;
-        let deadline = self
-            .now
-            .checked_add(delay)
-            .ok_or(ScheduleError::DeadlineOverflow)?;
-        let key = self.next_key(deadline, id)?;
-        let pending = if delay == 0 {
-            Pending::Ready(key)
-        } else {
-            Pending::Sleeping(key)
-        };
+        let pending = self.pending_after(id, delay)?;
         self.running = None;
         self.insert_pending(id, pending);
         Ok(())
@@ -181,6 +218,22 @@ impl Scheduler {
         Ok(())
     }
 
+    pub(crate) fn wait_for_external(&mut self, id: TaskId) -> Result<(), ScheduleError> {
+        self.check_running(id)?;
+        self.running = None;
+        self.insert_pending(id, Pending::External);
+        Ok(())
+    }
+
+    pub(crate) fn complete_external(&mut self, id: TaskId) -> Result<bool, ScheduleError> {
+        if !matches!(self.pending.get(&id), Some(Pending::External)) {
+            return Ok(false);
+        }
+        let key = self.next_key(self.now, id)?;
+        self.insert_pending(id, Pending::Ready(key));
+        Ok(true)
+    }
+
     /// Queues a sleeping or waiting task at the current tick.
     /// Returns false for absent, ready, running or deferred tasks.
     pub fn wake(&mut self, id: TaskId) -> Result<bool, ScheduleError> {
@@ -193,6 +246,23 @@ impl Scheduler {
         let key = self.next_key(self.now, id)?;
         self.remove_pending(id);
         self.insert_pending(id, Pending::Ready(key));
+        Ok(true)
+    }
+
+    /// Schedules an indefinitely waiting task after its remaining simulation ticks.
+    ///
+    /// Returns false if the task is no longer waiting for an explicit wake.
+    /// A zero delay queues the task at the current tick.
+    pub fn resume_after(
+        &mut self,
+        id: TaskId,
+        remaining_ticks: u64,
+    ) -> Result<bool, ScheduleError> {
+        if !matches!(self.pending.get(&id), Some(Pending::Waiting)) {
+            return Ok(false);
+        }
+        let pending = self.pending_after(id, remaining_ticks)?;
+        self.insert_pending(id, pending);
         Ok(true)
     }
 
@@ -220,6 +290,19 @@ impl Scheduler {
         }
     }
 
+    fn pending_after(&mut self, id: TaskId, delay: u64) -> Result<Pending, ScheduleError> {
+        let deadline = self
+            .now
+            .checked_add(delay)
+            .ok_or(ScheduleError::DeadlineOverflow)?;
+        let key = self.next_key(deadline, id)?;
+        Ok(if delay == 0 {
+            Pending::Ready(key)
+        } else {
+            Pending::Sleeping(key)
+        })
+    }
+
     fn next_key(&mut self, deadline: u64, id: TaskId) -> Result<QueueKey, ScheduleError> {
         let sequence = self.next_sequence;
         self.next_sequence = sequence
@@ -236,7 +319,7 @@ impl Scheduler {
             Pending::Deferred(sequence) => {
                 self.deferred.insert((sequence, id));
             }
-            Pending::Waiting => {}
+            Pending::Waiting | Pending::External => {}
         }
         self.pending.insert(id, pending);
     }
@@ -252,7 +335,7 @@ impl Scheduler {
             Pending::Deferred(sequence) => {
                 self.deferred.remove(&(sequence, id));
             }
-            Pending::Waiting => {}
+            Pending::Waiting | Pending::External => {}
         }
         true
     }
@@ -261,6 +344,26 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::{ScheduleError, Scheduler, TaskId};
+
+    #[test]
+    fn initialization_grants_only_its_own_task_without_advancing_time() {
+        use super::FirstPermit;
+        let mut scheduler = Scheduler::new(31);
+        scheduler.enqueue(4).unwrap();
+        scheduler.register(7, FirstPermit::Initialization).unwrap();
+        assert_eq!(scheduler.running(), Some(7));
+        assert_eq!(scheduler.now(), 31);
+        assert_eq!(
+            scheduler.register(8, FirstPermit::Initialization),
+            Err(ScheduleError::TaskRunning(7))
+        );
+        scheduler.sleep(7, 0).unwrap();
+        assert_eq!(scheduler.cancel(7), Ok(true));
+        scheduler.register(7, FirstPermit::Initialization).unwrap();
+        scheduler.finish(7).unwrap();
+        assert_eq!(scheduler.cancel(7), Ok(false));
+        assert_eq!(scheduler.dispatch(31), Ok(Some(4)));
+    }
 
     #[test]
     fn processes_deadlines_in_order_and_yields_zero_delay_at_the_tail() {
@@ -375,6 +478,63 @@ mod tests {
         assert_eq!(scheduler.wake(2), Ok(false));
         assert_eq!(scheduler.cancel(3), Ok(false));
         assert_eq!(scheduler.dispatch(5), Ok(None));
+    }
+
+    #[test]
+    fn reschedules_only_indefinite_waiters_and_preserves_them_on_overflow() {
+        let mut scheduler = Scheduler::new(u64::MAX - 2);
+
+        assert_eq!(scheduler.resume_after(2, 0), Ok(false));
+        scheduler.enqueue(1).unwrap();
+        scheduler.enqueue(2).unwrap();
+        assert_eq!(scheduler.resume_after(2, 0), Ok(false));
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(1)));
+        assert_eq!(scheduler.resume_after(1, 0), Ok(false));
+        scheduler.sleep(1, 2).unwrap();
+        assert_eq!(scheduler.resume_after(1, 0), Ok(false));
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(2)));
+        scheduler.wait(2).unwrap();
+        assert_eq!(
+            scheduler.resume_after(2, 3),
+            Err(ScheduleError::DeadlineOverflow)
+        );
+        assert_eq!(scheduler.dispatch(u64::MAX - 1), Ok(None));
+        assert_eq!(scheduler.resume_after(2, 0), Ok(true));
+        assert_eq!(scheduler.resume_after(2, 1), Ok(false));
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(2)));
+        assert_eq!(scheduler.now(), u64::MAX - 1);
+        scheduler.finish(2).unwrap();
+
+        assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(1)));
+        assert_eq!(scheduler.now(), u64::MAX);
+    }
+
+    #[test]
+    fn restored_waiters_remain_wakeable_and_cancellable() {
+        let mut scheduler = Scheduler::new(0);
+        for id in [1, 2, 3] {
+            scheduler.enqueue(id).unwrap();
+            assert_eq!(scheduler.dispatch(0), Ok(Some(id)));
+            if id == 3 {
+                scheduler.yield_until_next_pass(id).unwrap();
+            } else {
+                scheduler.wait(id).unwrap();
+            }
+        }
+
+        assert_eq!(scheduler.resume_after(3, 1), Ok(false));
+        assert_eq!(scheduler.resume_after(1, 5), Ok(true));
+        assert_eq!(scheduler.resume_after(2, 5), Ok(true));
+        assert_eq!(scheduler.wake(1), Ok(true));
+        assert_eq!(scheduler.cancel(2), Ok(true));
+        assert_eq!(scheduler.dispatch(5), Ok(Some(1)));
+        assert_eq!(scheduler.now(), 0);
+        scheduler.finish(1).unwrap();
+        assert_eq!(scheduler.dispatch(5), Ok(None));
+        scheduler.begin_pass().unwrap();
+        assert_eq!(scheduler.dispatch(5), Ok(Some(3)));
     }
 
     #[test]

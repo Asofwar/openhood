@@ -87,9 +87,19 @@ pub struct IndexEntry {
     pub compressed: bool,
 }
 
+impl IndexEntry {
+    /// Whether the indexed resource offers a stream to the game resource manager.
+    pub fn has_stream(&self) -> bool {
+        !(self.file_size == 1 && self.mem_size == u32::MAX)
+    }
+}
+
 /// Failure to open or interpret a DBPF package.
 #[derive(Debug, Error)]
 pub enum DbpfError {
+    /// A higher-priority package can suppress an older resource with this marker.
+    #[error("resource {0} has no stream")]
+    NoResourceStream(Tgi),
     /// Opening or reading the package failed.
     #[error("cannot read package: {0}")]
     Io(#[from] io::Error),
@@ -198,6 +208,9 @@ impl Package {
     ///
     /// Pass an entry from this package to read its resource.
     pub fn read(&self, entry: &IndexEntry) -> Result<Cow<'_, [u8]>> {
+        if !entry.has_stream() {
+            return Err(DbpfError::NoResourceStream(entry.tgi));
+        }
         let raw = self.raw(entry)?;
         if !entry.compressed {
             return Ok(Cow::Borrowed(raw));

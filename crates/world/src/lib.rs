@@ -6,7 +6,16 @@
 pub mod action;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
+/// Detailed lot requests and published frame readiness.
+pub mod lot_detail;
+/// Room lighting readiness of detailed lots.
+pub mod lot_lighting;
+pub mod lot_lighting_job;
+/// Native entities restored from saved world object groups.
+pub mod native_objects;
 /// Authored neighborhood cells and stable lot placement.
 pub mod neighborhood;
+/// Runtime for particle effects loaded from installed game resources.
+pub mod particles;
 /// Stable city streets, lot entrances, and deterministic directed routes.
 pub mod streets;

@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -10,7 +12,11 @@ static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
 static TRACE_ERROR: OnceLock<()> = OnceLock::new();
 const MAX_TRACE_STRING: usize = 4096;
 
-pub(super) fn record_native_call(class: &str, function: &str, arguments: Vec<Value>) {
+pub(super) fn record_native_call(
+    class: &str,
+    function: &str,
+    arguments: impl FnOnce() -> Vec<Value>,
+) {
     let output = TRACE.get_or_init(|| {
         let path = std::env::var_os("OPENHOOD_NATIVE_TRACE")?;
         match OpenOptions::new().append(true).create(true).open(path) {
@@ -28,10 +34,33 @@ pub(super) fn record_native_call(class: &str, function: &str, arguments: Vec<Val
         }
     });
     if let Some(writer) = output {
-        if let Err(error) = writer.append(class, function, arguments) {
+        if let Err(error) = writer.append_lazy(class, function, arguments) {
             report_error(error);
         }
     }
+}
+
+pub(super) fn vector3_argument(bytes: [u8; 12]) -> Value {
+    serde_json::json!(read_vector3(bytes))
+}
+
+pub(super) fn read_vector3(bytes: [u8; 12]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        let start = axis * 4;
+        f32::from_le_bytes(
+            bytes[start..start + 4]
+                .try_into()
+                .expect("vector component"),
+        )
+    })
+}
+
+pub(super) fn write_vector3(components: [f32; 3]) -> [u8; 12] {
+    let mut bytes = [0; 12];
+    for (target, component) in bytes.chunks_exact_mut(4).zip(components) {
+        target.copy_from_slice(&component.to_le_bytes());
+    }
+    bytes
 }
 
 fn report_error(error: io::Error) {
@@ -47,7 +76,7 @@ fn report_error(error: io::Error) {
 ///
 /// The pointer must remain valid through the terminator or the capture limit.
 pub(super) unsafe fn ansi_argument(pointer: *const u8) -> Value {
-    let Some(data) = (unsafe { read_string(pointer) }) else {
+    let Some(data) = (unsafe { read_string(pointer, MAX_TRACE_STRING) }) else {
         return Value::Null;
     };
     Value::String(String::from_utf8_lossy(&data).into_owned())
@@ -57,7 +86,7 @@ pub(super) unsafe fn ansi_argument(pointer: *const u8) -> Value {
 ///
 /// The pointer must remain valid through the terminator or the capture limit.
 pub(super) unsafe fn wide_argument(pointer: *const u16) -> Value {
-    let Some(data) = (unsafe { read_string(pointer) }) else {
+    let Some(data) = (unsafe { read_string(pointer, MAX_TRACE_STRING) }) else {
         return Value::Null;
     };
     Value::String(String::from_utf16_lossy(&data))
@@ -80,12 +109,195 @@ pub(super) unsafe fn bstr_argument(pointer: *const u16) -> Value {
     Value::String(String::from_utf16_lossy(units))
 }
 
-unsafe fn read_string<T: Default + Copy + PartialEq>(pointer: *const T) -> Option<Vec<T>> {
+/// Reads the Windows path passed by Mono independently of the trace limit.
+///
+/// The pointer must remain valid through its terminator or the Windows path limit.
+pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
+    let units = unsafe { read_string(pointer, 32_767) }?;
+    (units.len() < 32_767).then(|| OsString::from_wide(&units))
+}
+
+/// `LocalizedStringService_GetLocalizedStringByString`; a null name hashes
+/// as an empty one.
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+#[cfg(native_stubs)]
+pub(super) unsafe fn localized_string_by_name(pointer: *const u16) -> *mut std::ffi::c_void {
+    let name = unsafe { read_string(pointer, usize::MAX) }.unwrap_or_default();
+    crate::game_locale::localized_string_by_name(&name)
+}
+
+/// `UIManager_SetStringPropertyImpl`; TS3W ignores a null string (`0x77BB03`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *const u16) {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return;
+    };
+    if !crate::windows::set_string_property(handle, property, String::from_utf16_lossy(&units)) {
+        crate::saved_native_reader::record_initialization_stub("UIManager_SetStringPropertyImpl");
+    }
+}
+
+/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn combo_box_generic(handle: u32, operation: u32, text: *const u16) -> i32 {
+    let text =
+        unsafe { read_string(text, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
+    crate::windows::combo_box_generic(handle, operation, text).unwrap_or_else(|| {
+        crate::saved_native_reader::record_initialization_stub("UIManager_ComboBoxGenericImpl");
+        0
+    })
+}
+
+/// `UIManager_AddTriggerHookImpl` (`0x77CC00`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn add_trigger_hook(handle: u32, name: *const u16, mode: i32) -> u32 {
+    let name =
+        unsafe { read_string(name, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
+    name.and_then(|name| crate::windows::add_trigger_hook(handle, &name, mode))
+        .unwrap_or_else(|| {
+            crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
+            0
+        })
+}
+
+/// Records the two event names passed to native car locomotion.
+///
+/// Non-null pointers must reference NUL-terminated UTF-16 strings owned by Mono.
+pub(super) unsafe fn set_route_sound_spec(guid: u64, start: *const u16, stop: *const u16) {
+    use oh_world::native_objects::vehicle::{RouteSoundSpec, VehicleRouteUpdate};
+
+    let start_loop = unsafe { read_string(start, usize::MAX) }.unwrap_or_default();
+    let stop = unsafe { read_string(stop, usize::MAX) }.unwrap_or_default();
+    crate::saved_native_reader::update_vehicle_route(
+        guid,
+        VehicleRouteUpdate::Sound(RouteSoundSpec { start_loop, stop }),
+    );
+}
+
+pub(crate) unsafe fn start_object_sound(
+    owner: u64,
+    name: *const u16,
+    flags: u32,
+    entry: &'static str,
+) -> u32 {
+    // The native descriptor has 64 bytes including its terminator.
+    let units = unsafe { read_string(name, 63) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_object_sound(owner, &name, flags, entry)
+}
+
+/// Reads the count-prefixed buffer OpenHood's compat layer builds from a
+/// managed `float[]`. Null stays `Some(None)`; a negative count is `None`.
+pub(crate) unsafe fn float_array(buffer: *const core::ffi::c_void) -> Option<Option<Vec<f32>>> {
+    if buffer.is_null() {
+        return Some(None);
+    }
+    let count = usize::try_from(unsafe { buffer.cast::<i32>().read_unaligned() }).ok()?;
+    let data = unsafe { buffer.cast::<u8>().add(4).cast::<f32>() };
+    Some(Some(
+        (0..count)
+            .map(|i| unsafe { data.add(i).read_unaligned() })
+            .collect(),
+    ))
+}
+
+/// Reads `count` XYZ vertices of a routing contour passed as `float[]` by reference.
+///
+/// Mono passes the reference as the address of a pointer to the array data.
+pub(crate) unsafe fn contour_vertices(
+    array: *const core::ffi::c_void,
+    count: i32,
+) -> Option<Vec<[f32; 3]>> {
+    let count = usize::try_from(count).ok()?;
+    let data = if array.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { array.cast::<*const f32>().read_unaligned() }
+    };
+    if data.is_null() {
+        return (count == 0).then(Vec::new);
+    }
+    Some(
+        (0..count)
+            .map(|i| std::array::from_fn(|axis| unsafe { data.add(i * 3 + axis).read_unaligned() }))
+            .collect(),
+    )
+}
+
+/// `Audio_StartSoundImpl`: a sound with no owner or position, played as a
+/// 2D voice. The name is read like the positioned start's.
+#[cfg(native_stubs)]
+pub(crate) unsafe fn start_sound(name: *const u16) -> u32 {
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_sound(&name)
+}
+
+/// `Audio_CreateSoundImpl`: the name is read like [`start_sound`]'s.
+#[cfg(native_stubs)]
+pub(crate) unsafe fn create_sound(name: *const u16) -> u32 {
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::create_sound(&name)
+}
+
+pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
+    // `0x863F38` copies the name into a 128-byte descriptor.
+    let units = unsafe { read_string(name, 127) }.unwrap_or_default();
+    let name = String::from_utf16_lossy(&units);
+    crate::saved_native_reader::start_sound_at_position(&name, position)
+}
+
+/// `0x7CFDD0`: FNV-1 over the `towlower` units of a model name, folded to
+/// 24 bits. Null hashes to zero; non-ASCII names are not supported.
+pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> Option<u32> {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return Some(0);
+    };
+    let hash = units.into_iter().try_fold(0x811c9dc5u32, |h, unit| {
+        let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
+        Some(h.wrapping_mul(0x01000193) ^ u32::from(byte.to_ascii_lowercase()))
+    })?;
+    Some((hash & 0x00ff_ffff) ^ (hash >> 24))
+}
+
+/// Hash the supported ASCII subset of the game's lowercased UTF-16 names.
+/// Null has a separate native meaning (clear material or skip geometry).
+pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return Some(0);
+    };
+    units.into_iter().try_fold(0x811c9dc5u32, |h, unit| {
+        let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
+        Some(h.wrapping_mul(0x01000193) ^ u32::from(byte.to_ascii_lowercase()))
+    })
+}
+
+pub(crate) unsafe fn effect_name(pointer: *const u16) -> Option<String> {
+    let units = unsafe { read_string(pointer, 255) }?;
+    // Native 0x4FDDD0 writes a UTF-8 C string into the 256-byte descriptor.
+    let mut value = String::from_utf16_lossy(&units);
+    let mut end = value.len().min(255);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    Some(value)
+}
+
+unsafe fn read_string<T: Default + Copy + PartialEq>(
+    pointer: *const T,
+    limit: usize,
+) -> Option<Vec<T>> {
     if pointer.is_null() {
         return None;
     }
     let mut data = Vec::new();
-    for offset in 0..MAX_TRACE_STRING {
+    for offset in 0..limit {
         let value = unsafe { pointer.add(offset).read() };
         if value == T::default() {
             break;
@@ -109,4 +321,169 @@ pub(super) unsafe fn offline_login(error_message: *mut core::ffi::c_void) -> u32
     5 // ScriptCore.OnlineFeatures.Login sets serversDown for this result.
 }
 
+/// Copies a nullable, NUL-terminated Mono UTF-16 buffer into the steering label.
+///
+/// A non-null pointer must be readable through its terminator.
+pub(super) unsafe fn set_steering_debug_identifier(guid: u64, pointer: *const u16) {
+    let units = unsafe { read_string(pointer, usize::MAX) }.unwrap_or_default();
+    crate::saved_native_reader::set_steering_debug_identifier(guid, steering_label(&units));
+}
+
+fn steering_label(units: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(units.len());
+    for &unit in units {
+        if let Some(character) = char::from_u32(u32::from(unit)) {
+            bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            // The original narrow encoding treats surrogate units independently.
+            bytes.extend([
+                0xe0 | (unit >> 12) as u8,
+                0x80 | ((unit >> 6) & 0x3f) as u8,
+                0x80 | (unit & 0x3f) as u8,
+            ]);
+        }
+    }
+    bytes
+}
+
+/// Writes the first world-space waypoint of the requested native path.
+///
+/// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
+pub(super) unsafe fn write_route_path_start(
+    route: u32,
+    index: u32,
+    output: *mut core::ffi::c_void,
+) {
+    if !output.is_null() {
+        let point = crate::saved_native_reader::with_route(route, |route| route.path_start(index))
+            .unwrap_or_default();
+        unsafe { output.cast::<[f32; 3]>().write_unaligned(point) };
+    }
+}
+
+/// `World_FindGoodLocationForSpecialLotObject`: the place and rotation of a
+/// lot's mailbox or trash can; null outputs are skipped.
+///
+/// Non-null pointers must be the Vector3 and Quaternion supplied by Mono.
+pub(super) unsafe fn find_special_lot_location(
+    object: u64,
+    near: u64,
+    lot: u64,
+    out_position: *mut core::ffi::c_void,
+    out_rotation: *mut core::ffi::c_void,
+) -> i8 {
+    let Some((position, rotation)) =
+        crate::saved_native_reader::special_lot::find_location(object, near, lot)
+    else {
+        return 0;
+    };
+    if !out_position.is_null() {
+        unsafe { out_position.cast::<[f32; 3]>().write_unaligned(position) };
+    }
+    if !out_rotation.is_null() {
+        unsafe { out_rotation.cast::<[f32; 4]>().write_unaligned(rotation) };
+    }
+    1
+}
+
+/// `World_FindPlaceOnRoad` (`0x78B330`): a null start position answers
+/// `false`; null outputs are skipped.
+///
+/// Non-null pointers must be the Vector3 and Quaternion supplied by Mono.
+pub(super) unsafe fn find_place_on_road(
+    object: u64,
+    position: *mut core::ffi::c_void,
+    kind: u32,
+    out_position: *mut core::ffi::c_void,
+    out_rotation: *mut core::ffi::c_void,
+) -> i8 {
+    if position.is_null() {
+        return 0;
+    }
+    let start = unsafe { position.cast::<[f32; 3]>().read_unaligned() };
+    let Some(place) = crate::saved_native_reader::place_on_road(object, start, kind) else {
+        return 0;
+    };
+    if !out_position.is_null() {
+        unsafe {
+            out_position
+                .cast::<[f32; 3]>()
+                .write_unaligned(place.position)
+        };
+    }
+    if !out_rotation.is_null() {
+        unsafe {
+            out_rotation
+                .cast::<[f32; 4]>()
+                .write_unaligned(place.rotation)
+        };
+    }
+    1
+}
+
+/// Writes the scoped saved location supported by the reader.
+///
+/// Non-null pointers must be writable out parameters supplied by Mono.
+pub(super) unsafe fn write_object_location(
+    guid: u64,
+    lot: *mut core::ffi::c_void,
+    level: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+) {
+    let Some((lot_id, level_id, room_id)) = crate::saved_native_reader::object_location(guid)
+    else {
+        return;
+    };
+    if !lot.is_null() {
+        unsafe { lot.cast::<u64>().write_unaligned(lot_id) };
+    }
+    if !level.is_null() {
+        unsafe { level.cast::<i32>().write_unaligned(level_id) };
+    }
+    if !room.is_null() {
+        unsafe { room.cast::<i32>().write_unaligned(room_id) };
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn model_names_hash_case_blind_into_24_bits() {
+        let hash = |name: &str| {
+            let units = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+            unsafe { model_name_hash(units.as_ptr()) }
+        };
+        assert_eq!(hash("fooPlant"), Some(0x57_f589));
+        assert_eq!(hash("FOOPLANT"), Some(0x57_f589));
+        assert_eq!(hash("ф"), None);
+        assert_eq!(unsafe { model_name_hash(std::ptr::null()) }, Some(0));
+    }
+
+    #[test]
+    fn steering_label_converts_each_utf16_unit() {
+        assert_eq!(steering_label(&[]), b"");
+        assert_eq!(
+            steering_label(&[0x0041, 0x0411, 0xd83d, 0xdc31]),
+            [0x41, 0xd0, 0x91, 0xed, 0xa0, 0xbd, 0xed, 0xb0, 0xb1]
+        );
+    }
+
+    #[test]
+    fn save_path_preserves_units_beyond_trace_limit() {
+        let path = "x".repeat(MAX_TRACE_STRING + 32) + "/Family.sims3";
+        let units = path.encode_utf16().chain([0]).collect::<Vec<_>>();
+        // Both decoders receive the same live, terminated marshaler buffer.
+        let decoded = unsafe { wide_path(units.as_ptr()) }.expect("wide path");
+        assert!(decoded.encode_wide().eq(path.encode_utf16()));
+        let trace = unsafe { wide_argument(units.as_ptr()) };
+        assert_eq!(
+            trace.as_str().expect("trace argument").len(),
+            MAX_TRACE_STRING
+        );
+    }
+}

@@ -1,0 +1,230 @@
+//! Catalog wall products (`9151E6BC`) as TS3W reads them (`0xC9B390`).
+//!
+//! See `docs/formats/catalog-wall.md`.
+
+use thiserror::Error;
+
+/// Resource type of catalog walls.
+pub const TYPE: u32 = 0x9151_E6BC;
+
+/// Instance of the `Pool` wall: FNV-1 64 of `pool` (`0xF8E3E0`).
+pub const POOL: u64 = 0xACCB_E77E_B1D1_8D97;
+/// Instance of the `Fountain` wall (`0xF8E410`).
+pub const FOUNTAIN: u64 = 0xE2E6_DC49_C73E_D2D5;
+/// Instance of the `Platform` wall (`0xF8E440`).
+pub const PLATFORM: u64 = 0x2A6F_465F_137C_E4C0;
+
+/// The fields of a catalog wall up to the build product block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogWall {
+    /// Wall record version.
+    pub version: u32,
+    /// Product name key or text (`+0x38`).
+    pub name: String,
+    /// Build product `+0x88`: wall type.
+    pub kind: u32,
+    /// Build product `+0x8C`.
+    pub field_8c: u32,
+    /// Build product `+0x90` flags; versions below 2 add `0xE000`.
+    pub flags: u32,
+    /// Build product `+0x94`.
+    pub shape: u32,
+    /// Build product `+0x98`..`+0xA4`.
+    pub tail: [u32; 4],
+}
+
+/// Failure to read a catalog wall.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    /// The record ends early.
+    #[error("truncated catalog wall")]
+    Truncated,
+    /// A version 2 record has no reference table (`0x99ED50`).
+    #[error("catalog wall without a reference table")]
+    NoReferences,
+    /// A string is not valid UTF-16.
+    #[error("invalid catalog wall string")]
+    Text,
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, tail) = self
+            .bytes
+            .split_first_chunk::<N>()
+            .ok_or(Error::Truncated)?;
+        self.bytes = tail;
+        Ok(*head)
+    }
+
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
+
+    fn skip(&mut self, n: usize) -> Result<(), Error> {
+        self.bytes = self.bytes.get(n..).ok_or(Error::Truncated)?;
+        Ok(())
+    }
+
+    /// `0x5C70A0`: 7-bit byte length, then big-endian UTF-16 units.
+    fn text(&mut self) -> Result<String, Error> {
+        let mut length = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.u8()?;
+            length = length.wrapping_add(u32::from(byte & 0x7F).wrapping_shl(shift));
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let units = (length >> 1) as usize;
+        let bytes = self.bytes.get(..units * 2).ok_or(Error::Truncated)?;
+        self.bytes = &self.bytes[units * 2..];
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| Error::Text)
+    }
+}
+
+/// Reads a catalog wall: the wall version (with the reference table
+/// header from version 2), the build product (`0xC99820`) and its common
+/// product block (`0xC931A0`).
+pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
+    let mut r = Reader { bytes };
+    let version = r.u32()?;
+    if version >= 2 && r.u32()? == 0 {
+        return Err(Error::NoReferences);
+    }
+    if version >= 2 {
+        r.u32()?;
+    }
+    let build = r.u32()?;
+    let p = r.u32()?;
+    if p >= 10 {
+        r.skip(16)?;
+    }
+    let name = r.text()?;
+    r.text()?;
+    r.skip(13)?;
+    if p < 6 {
+        r.text()?;
+    }
+    r.skip(if p < 9 { 16 } else { 8 })?;
+    r.u8()?;
+    for (from, size) in [(3, 4), (7, 4), (8, 1), (11, 1), (12, 4)] {
+        if p >= from {
+            r.skip(size)?;
+        }
+    }
+    if (4..=9).contains(&p) {
+        r.skip(16)?;
+    }
+    for (from, size) in [(13, 1), (14, 1), (15, 4)] {
+        if p >= from {
+            r.skip(size)?;
+        }
+    }
+    let kind = r.u32()?;
+    let field_8c = r.u32()?;
+    let mut flags = r.u32()?;
+    if build < 2 {
+        flags |= 0xE000;
+    }
+    let shape = r.u32()?;
+    let tail = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+    Ok(CatalogWall {
+        version,
+        name,
+        kind,
+        field_8c,
+        flags,
+        shape,
+        tail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Vec<u8> {
+        let units: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut out = vec![units.len() as u8];
+        out.extend(units);
+        out
+    }
+
+    fn wall(build: u32, product: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [2u32, 190, 20, build, product] {
+            b.extend(v.to_le_bytes());
+        }
+        if product >= 10 {
+            b.extend([0u8; 16]);
+        }
+        b.extend(text("Normal"));
+        b.extend(text("Normal wall."));
+        b.extend([0u8; 13]);
+        if product < 6 {
+            b.extend(text("old"));
+        }
+        b.extend(vec![0u8; if product < 9 { 16 } else { 8 }]);
+        b.push(0);
+        for (from, size) in [(3, 4), (7, 4), (8, 1), (11, 1), (12, 4)] {
+            if product >= from {
+                b.extend(vec![0u8; size]);
+            }
+        }
+        if (4..=9).contains(&product) {
+            b.extend([0u8; 16]);
+        }
+        for (from, size) in [(13, 1), (14, 1), (15, 4)] {
+            if product >= from {
+                b.extend(vec![0u8; size]);
+            }
+        }
+        for v in [10u32, 0, 0x1FDCF, 5, 7, 4, 1, 0x11] {
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn reads_the_build_fields_after_the_product_block() {
+        for product in [2, 5, 9, 12, 15] {
+            let parsed = parse(&wall(2, product)).unwrap();
+            assert_eq!(parsed.name, "Normal");
+            assert_eq!((parsed.kind, parsed.flags, parsed.shape), (10, 0x1FDCF, 5));
+            assert_eq!(parsed.tail, [7, 4, 1, 0x11]);
+        }
+        assert_eq!(parse(&wall(1, 12)).unwrap().flags, 0x1FDCF | 0xE000);
+        let bytes = wall(2, 12);
+        assert_eq!(parse(&bytes[..bytes.len() - 1]), Err(Error::Truncated));
+        let mut empty = bytes.clone();
+        empty[4] = 0;
+        assert_eq!(parse(&empty), Err(Error::NoReferences));
+    }
+
+    #[test]
+    fn special_wall_instances_are_lowercase_fnv_names() {
+        let fnv = |s: &str| {
+            s.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+                h.wrapping_mul(0x0100_0000_01B3) ^ u64::from(b.to_ascii_lowercase())
+            })
+        };
+        assert_eq!(fnv("Pool"), POOL);
+        assert_eq!(fnv("Fountain"), FOUNTAIN);
+        assert_eq!(fnv("Platform"), PLATFORM);
+    }
+}

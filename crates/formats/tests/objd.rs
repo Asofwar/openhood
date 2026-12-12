@@ -27,6 +27,203 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn reads_model_link_without_decoding_the_material_preset() {
+    let mut body = 1u32.to_le_bytes().to_vec();
+    body.push(1);
+    body.extend(1u32.to_le_bytes()); // Declared preset size.
+    body.push(0); // Preset payload too short for a Complate.
+    body.extend(0u32.to_le_bytes()); // Preset trailer.
+    catalog_fields(&mut body, 0x21);
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    assert!(objd::parse(&bytes).is_err());
+    assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
+}
+
+#[test]
+fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
+    for version in [0x19, 0x21] {
+        for (flags, walls, expected) in [
+            (0_u32, 0, None),
+            (1 << 24, 0, None),
+            (1 << 25, 0, Some(objd::Cutout::Floor)),
+            (0, 2, Some(objd::Cutout::Wall)),
+            (1 << 25, 1, Some(objd::Cutout::Wall)),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            let flags_offset = catalog_fields(&mut body, version);
+            body[flags_offset..flags_offset + 4].copy_from_slice(&flags.to_le_bytes());
+            let count = flags_offset + if version >= 0x1a { 24 } else { 20 };
+            body[count] = walls;
+            body.splice(count + 1..count + 1, vec![0; 24 * usize::from(walls)]);
+            assert_eq!(
+                objd::spatial_cutout(&keyed_resource(version, body, &[OBJK])).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn reads_the_wall_placement_word_in_both_block_sizes() {
+    for version in [0x19, 0x21] {
+        for (wall, cutouts, on_wall) in [
+            (0, 0, false),
+            (0x0002, 0, false),
+            (0xCC02, 0, true),
+            (0x4002, 0, true),
+            (0x2C002, 0, true),
+            (0x4000, 0, false),
+            (0x24000, 0, false),
+            (0x0002, 2, true),
+            (0x1002, 2, false),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            placed_catalog_fields(&mut body, version, wall, cutouts);
+            let object = objd::parse(&keyed_resource(version, body, &[OBJK])).unwrap();
+            assert_eq!(object.wall_placement, wall);
+            assert_eq!(object.wall_cutouts.len(), usize::from(cutouts));
+            assert_eq!(object.function_categories, 0x800);
+            assert_eq!(
+                object.on_wall(),
+                on_wall,
+                "{version:#x} {wall:#x} {cutouts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bit_17_of_the_secondary_flags_marks_a_greenhouse() {
+    for (version, flags, expected) in [
+        (0x21, 1_u32 << 17, true),
+        (0x21, 1 << 13, false),
+        (0x19, 0, false),
+    ] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags_offset = catalog_fields(&mut body, version);
+        if version >= 0x1a {
+            body[flags_offset + 4..flags_offset + 8].copy_from_slice(&flags.to_le_bytes());
+        }
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::catalog_marks_greenhouse(&bytes).unwrap(), expected);
+        assert_eq!(objd::catalog_blocks_snow(&bytes).unwrap(), flags == 1 << 13);
+    }
+}
+
+#[test]
+fn preserves_directed_wall_cutout_rows_in_catalog_order() {
+    let version = 0x19;
+    let mut body = 0u32.to_le_bytes().to_vec();
+    let flags_offset = catalog_fields(&mut body, version);
+    let count = flags_offset + 20;
+    body[count] = 2;
+    let mut records = Vec::new();
+    for x in [-0.5_f32, 0.5] {
+        for value in [x, -0.5, -x, -0.5] {
+            records.extend(value.to_le_bytes());
+        }
+        records.extend(u32::from(x > 0.).to_le_bytes()); // Mode.
+        records.extend(u32::from(x < 0.).to_le_bytes()); // Mask key index.
+    }
+    body.splice(count + 1..count + 1, records);
+    let mask = Tgi {
+        type_id: 0x00B2_D882,
+        group: 0,
+        instance: 9,
+    };
+    let bytes = keyed_resource(version, body, &[OBJK, mask]);
+    let cutouts = objd::wall_cutouts(&bytes).unwrap();
+    assert_eq!(objd::parse(&bytes).unwrap().wall_cutouts, cutouts);
+    assert_eq!([cutouts[0].mode, cutouts[1].mode], [0, 1]);
+    assert_eq!(cutouts[0].mask, Some(mask));
+    assert_eq!(cutouts[1].mask, Some(OBJK));
+    assert_eq!(cutouts[0].start, [-0.5, -0.5]);
+    assert_eq!(cutouts[0].end, [0.5, -0.5]);
+    assert_eq!(cutouts[1].start, cutouts[0].end);
+    assert_eq!(cutouts[1].end, cutouts[0].start);
+}
+
+#[test]
+fn reads_the_ambient_emitter_type_after_the_wall_cutout_rows() {
+    for (version, walls) in [(0x19, 0_u8), (0x21, 1)] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags_offset = catalog_fields(&mut body, version);
+        let count = flags_offset + if version >= 0x1a { 24 } else { 20 };
+        body[count] = walls;
+        body.splice(count + 1..count + 1, vec![0; 24 * usize::from(walls)]);
+        let ambience = count + 1 + 24 * usize::from(walls) + 5;
+        body[ambience..ambience + 4].copy_from_slice(&0xC602_CD31_u32.to_le_bytes());
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::ambience(&bytes), Ok(0xC602_CD31));
+        assert_eq!(objd::parse(&bytes).unwrap().ambience, 0xC602_CD31);
+    }
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
+fn installed_trees_register_as_tree_emitters() -> Result<(), Box<dyn std::error::Error>> {
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").ok_or("missing installation")?,
+    );
+    let tree = oh_formats::audio_layers::name_hash("tree");
+    for (package, instances) in [
+        (
+            "FullBuild0",
+            &[0x46A_u64, 0x46B, 0x46C, 0x46D, 0x46E, 0x92F][..],
+        ),
+        (
+            "DeltaBuild0",
+            &[0x46A, 0x46B, 0x46C, 0x46F, 0x76A, 0x93B][..],
+        ),
+    ] {
+        let package = oh_dbpf::Package::open(
+            game.join(format!("GameData/Shared/Packages/{package}.package")),
+        )?;
+        let mut trees = 0;
+        let mut checked = 0;
+        for entry in package.entries() {
+            if entry.tgi.type_id != types::OBJD || entry.tgi.group != 0 {
+                continue;
+            }
+            let Ok(kind) = objd::ambience(&package.read(entry)?) else {
+                continue;
+            };
+            checked += 1;
+            trees += usize::from(kind == tree);
+            if instances.contains(&entry.tgi.instance) {
+                assert_eq!(kind, tree, "{:X}", entry.tgi.instance);
+            }
+        }
+        println!("{checked} OBJD read, {trees} tree emitters");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and the base game catalog"]
+fn installed_library_books_have_no_architectural_cutouts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").ok_or("missing installation")?,
+    );
+    let package = oh_dbpf::Package::open(game.join("GameData/Shared/Packages/FullBuild0.package"))?;
+    for instance in [0x3a6, 0x3d3, 0x9af] {
+        let key = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance,
+        };
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == key)
+            .ok_or("missing book OBJD")?;
+        assert_eq!(objd::spatial_cutout(&package.read(entry)?)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn distinguishes_complate_texture_inputs() {
     let diffuse = Tgi {
         type_id: types::DDS,
@@ -66,6 +263,60 @@ fn distinguishes_complate_texture_inputs() {
 }
 
 #[test]
+fn reads_inline_complate_with_external_keys_and_exact_bounds() {
+    let template = Tgi {
+        type_id: types::XML,
+        group: 0,
+        instance: 1,
+    };
+    let texture = Tgi {
+        type_id: types::DDS,
+        instance: 2,
+        ..template
+    };
+    let mut nodes = vec![0, 0, 0]; // Root template, name and pattern.
+    nodes.extend(0u32.to_le_bytes()); // No root properties.
+    nodes.extend(1u32.to_le_bytes()); // One child.
+    nodes.extend([0, 0, 0]); // Same template, name and pattern.
+    nodes.extend(1u32.to_le_bytes());
+    nodes.extend([0x14, 3, 1]); // Multiplier, external key index 1.
+    nodes.extend(0u32.to_le_bytes()); // No grandchildren.
+
+    let keys = [template, texture];
+    let mut body = 0x42u16.to_le_bytes().to_vec();
+    body.extend(u32::try_from(nodes.len() + 4).unwrap().to_le_bytes());
+    body.extend(4u32.to_le_bytes());
+    body.extend(nodes);
+    body.extend(0u32.to_le_bytes());
+    let material = objd::parse_inline_material(&body, &keys).unwrap();
+    assert_eq!(material.templates, [template]);
+    assert_eq!(material.textures, [texture]);
+    assert_eq!(material.diffuse, [texture]);
+
+    for (keys, kind) in [(&keys[..0], "template"), (&keys[..1], "texture property")] {
+        assert_eq!(
+            objd::parse_inline_material(&body, keys).unwrap_err(),
+            objd::Error::Invalid("inline Complate key index"),
+            "{kind}"
+        );
+    }
+
+    for len in 0..body.len() {
+        assert!(objd::parse_inline_material(&body[..len], &keys).is_err());
+    }
+    for offset in [0, 2, 6, body.len() - 1] {
+        let mut invalid = body.clone();
+        invalid[offset] ^= 1;
+        assert!(objd::parse_inline_material(&invalid, &keys).is_err());
+    }
+    // A correct wrapper length still requires the node stream to end exactly.
+    body.push(0);
+    let size = u32::try_from(body.len() - 10).unwrap();
+    body[2..6].copy_from_slice(&size.to_le_bytes());
+    assert!(objd::parse_inline_material(&body, &keys).is_err());
+}
+
+#[test]
 fn follows_only_the_objk_model_property() {
     let proxy = Tgi {
         type_id: types::VPXY,
@@ -73,7 +324,7 @@ fn follows_only_the_objk_model_property() {
         instance: 2,
     };
     let mut body = vec![0, 2]; // No component IDs, two data fields.
-    for (name, index) in [("otherКлюч🔑", 0u32), ("modelKey", 1)] {
+    for (name, index) in [("otherРљР»СЋС‡рџ”‘", 0u32), ("modelKey", 1)] {
         body.extend((name.encode_utf16().count() as u32).to_le_bytes());
         body.extend(name.as_bytes());
         body.push(1);
@@ -84,6 +335,166 @@ fn follows_only_the_objk_model_property() {
         objd::parse_objk(&keyed_resource(7, body, &[OBJK, proxy])).unwrap(),
         Some(proxy)
     );
+}
+
+#[test]
+fn distinguishes_explicit_objk_slot_keys_from_a_vpxy_fallback() {
+    let table = Tgi {
+        type_id: oh_formats::lot::RSLT_TYPE,
+        group: 1,
+        instance: 7,
+    };
+    let no_property = keyed_resource(7, vec![0, 0, 0], &[]);
+    assert_eq!(objd::parse_objk_slot_key(&no_property), Ok(None));
+
+    let mut body = vec![0, 1];
+    body.extend(7u32.to_le_bytes());
+    body.extend(b"slotKey");
+    body.push(1);
+    body.extend(0u32.to_le_bytes());
+    body.push(0);
+    assert_eq!(
+        objd::parse_objk_slot_key(&keyed_resource(7, body.clone(), &[table])),
+        Ok(Some(Some(table)))
+    );
+    assert_eq!(
+        objd::parse_objk_slot_key(&keyed_resource(7, body, &[])),
+        Ok(Some(None))
+    );
+}
+
+#[test]
+fn reads_the_footprint_key_by_its_lowercased_name_hash() {
+    let placement = Tgi {
+        type_id: 0xd382_bf57,
+        group: 0,
+        instance: 9,
+    };
+    let mut body = vec![0, 2];
+    for (name, index) in [("FootprintKEY", 1u32), ("modelKey", 0)] {
+        body.extend((name.len() as u32).to_le_bytes());
+        body.extend(name.as_bytes());
+        body.push(1);
+        body.extend(index.to_le_bytes());
+    }
+    body.push(0);
+    assert_eq!(
+        objd::parse_objk_footprint_keys(&keyed_resource(7, body, &[OBJK, placement])),
+        Ok([Some(placement), None])
+    );
+    assert_eq!(
+        objd::parse_objk_footprint_keys(&keyed_resource(7, vec![0, 0, 0], &[])),
+        Ok([None, None])
+    );
+    let mut text = vec![0, 1];
+    objk_text(&mut text, "footprintKey", "x");
+    text.push(0);
+    assert!(objd::parse_objk_footprint_keys(&keyed_resource(7, text, &[])).is_err());
+}
+
+#[test]
+fn reads_the_objk_script_class_independently_of_its_model() {
+    let mut body = vec![1]; // One component.
+    body.extend(0x1234_5678u32.to_le_bytes());
+    body.push(2);
+    objk_text(&mut body, "scriptClass", "Fixture.Phone");
+    body.extend(8u32.to_le_bytes());
+    body.extend(b"modelKey");
+    body.push(1);
+    body.extend(0u32.to_le_bytes());
+    body.push(0); // Visibility.
+    let bytes = keyed_resource(7, body, &[OBJK]);
+    assert!(objd::objk_has_component(&bytes, 0x1234_5678).unwrap());
+    assert!(!objd::objk_has_component(&bytes, 0).unwrap());
+    assert_eq!(
+        objd::parse_objk_script_class(&bytes).unwrap(),
+        Some("Fixture.Phone")
+    );
+    assert_eq!(objd::parse_objk(&bytes).unwrap(), Some(OBJK));
+    assert_eq!(objd::parse_objk_visibility(&bytes).unwrap(), 0);
+    assert_eq!(
+        objd::parse_objk_visibility(&keyed_resource(7, vec![0, 0, 2], &[])).unwrap(),
+        2
+    );
+    assert_eq!(
+        objd::parse_objk_script_class(&keyed_resource(7, vec![0, 0, 0], &[])).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn rejects_an_ambiguous_objk_script_class_without_changing_model_lookup() {
+    let mut body = vec![0, 2];
+    objk_text(&mut body, "scriptClass", "Fixture.First");
+    objk_text(&mut body, "scriptClass", "Fixture.Second");
+    body.push(0);
+    let bytes = keyed_resource(7, body, &[]);
+    assert!(objd::parse_objk_script_class(&bytes).is_err());
+    assert_eq!(objd::parse_objk(&bytes).unwrap(), None);
+}
+
+#[test]
+#[ignore = "requires the installed base game and EP9 packages"]
+fn installed_objk_supplies_the_catalog_script_class() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let root = std::path::Path::new(&root);
+    let cases = [
+        (
+            "GameData/Shared/Packages/FullBuild0.package",
+            0,
+            0x0383,
+            ".FailureObject",
+        ),
+        (
+            "EP9/GameData/Shared/Packages/FullBuild_p18.package",
+            0x8800_0000,
+            0x0098_db49,
+            ".PhoneSmart",
+        ),
+    ];
+    for (path, group, instance, class_suffix) in cases {
+        let package = oh_dbpf::Package::open(root.join(path))?;
+        let object_key = Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        };
+        let object = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == object_key)
+            .ok_or("missing installed catalog object")?;
+        let bytes = package.read(object)?;
+        let script_key = objd::parse(&bytes)?
+            .model_link
+            .filter(|key| key.type_id == OBJK.type_id)
+            .ok_or("missing installed catalog object link")?;
+        let script = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == script_key)
+            .ok_or("missing installed object script data")?;
+        let bytes = package.read(script)?;
+        assert!(objd::parse_objk_script_class(&bytes)?
+            .is_some_and(|class| class.ends_with(class_suffix)));
+    }
+    Ok(())
+}
+
+fn objk_text(body: &mut Vec<u8>, key: &str, value: &str) {
+    body.extend(
+        u32::try_from(key.encode_utf16().count())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend(key.as_bytes());
+    body.push(0);
+    body.extend(
+        u32::try_from(value.encode_utf16().count())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend(value.as_bytes());
 }
 
 #[test]
@@ -98,22 +509,43 @@ fn visual_proxy_resolves_model_entries_and_skips_other_keys() {
     body.extend(1u32.to_le_bytes());
     body.push(1);
     body.extend(1u32.to_le_bytes()); // Second entry repeats the model key.
-    body.extend([0; 30]); // Bounds and footprint flag.
+    body.push(2); // Bounds tag.
+    for value in [-0.5f32, 0.0, -0.25, 0.5, 1.75, 0.25] {
+        body.extend(value.to_le_bytes());
+    }
+    body.extend([0; 5]); // Unused word and footprint flag.
     let mut proxy = b"VPXY".to_vec();
     proxy.extend(keyed_resource(4, body, &[OBJK, model]));
     assert_eq!(objd::parse_vpxy(&proxy).unwrap(), [model]);
+    assert_eq!(
+        objd::parse_vpxy_bounds(&proxy).unwrap(),
+        [[-0.5, 0.0, -0.25], [0.5, 1.75, 0.25]]
+    );
 }
 
 proptest! {
     #[test]
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
+        let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
+        let _ = objd::parse_vpxy_bounds(&data);
+        let _ = objd::parse_objk_visibility(&data);
     }
 }
 
-fn catalog_fields(body: &mut Vec<u8>, version: u32) {
+fn catalog_fields(body: &mut Vec<u8>, version: u32) -> usize {
+    placed_catalog_fields(body, version, 0, 0)
+}
+
+/// Returns the offset of the placement block, which starts with the object flags.
+fn placed_catalog_fields(
+    body: &mut Vec<u8>,
+    version: u32,
+    wall_placement: u32,
+    cutouts: u8,
+) -> usize {
     body.push(0); // InstanceName (empty).
     body.extend(0x0Fu32.to_le_bytes());
     body.extend(0x1234u64.to_le_bytes());
@@ -126,13 +558,22 @@ fn catalog_fields(body: &mut Vec<u8>, version: u32) {
     body.push(1); // ShowInCatalog.
     body.extend([0; 29]);
     body.extend(0u32.to_le_bytes()); // OBJK index.
-    body.extend([0; 20]);
+    let flags_offset = body.len();
     if version >= 0x1A {
         body.extend([0; 4]);
     }
-    body.extend([0; 14]);
+    body.extend([0; 4]);
+    body.extend(wall_placement.to_le_bytes());
+    body.extend([0; 12]);
+    body.push(cutouts);
+    for _ in 0..cutouts {
+        body.extend([0; 20]);
+        body.extend(u32::MAX.to_le_bytes()); // No mask.
+    }
+    body.extend([0; 13]);
     body.extend(0x800u32.to_le_bytes());
     body.extend([0; 28]); // Subcategories and build category.
+    flags_offset
 }
 
 fn keyed_resource(version: u32, body: Vec<u8>, keys: &[Tgi]) -> Vec<u8> {

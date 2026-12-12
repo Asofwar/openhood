@@ -29,7 +29,7 @@
 
 ```powershell
 $env:OPENHOOD_MONO_DIR = 'C:/Program Files/Mono'
-rtk proxy cargo test --locked -p oh-scripthost --test managed
+cargo test --locked -p oh-scripthost --test managed
 ```
 
 Собери локальную [прослойку совместимости](../compat/oh-compat/README.md). Затем в том же окне PowerShell, где задан `$shimOut`, выполни проверку установки.
@@ -38,7 +38,7 @@ rtk proxy cargo test --locked -p oh-scripthost --test managed
 $env:OPENHOOD_GAME_DIR = 'D:/OpenHood/The Sims 3'
 $env:OPENHOOD_MONO_COMPAT = Join-Path $shimOut 'oh-compat.dll'
 $env:OPENHOOD_MONO_CECIL = Join-Path $shimOut 'Mono.Cecil.dll'
-rtk proxy cargo test --locked -p oh-scripthost --test installed -- --ignored --nocapture
+cargo test --locked -p oh-scripthost --test installed -- --ignored --nocapture
 ```
 
 На Steam 1.67.2.024037 тест прочитал 10 S3SA из трёх пакетов `Game/Bin`. Mono разрешила 35 ссылок на сборки в семи прикладных образах и семь перенаправленных ссылок на тип очереди и его члены. Статический запрос из `Sims3Metadata` вернул значение типа `bool`. Пакеты из каталога профиля не сканировались. Сборки игры не записывались на диск.
@@ -57,24 +57,48 @@ $env:OPENHOOD_MONO_COMPAT = Join-Path $shimOut 'oh-compat.dll'
 $env:OPENHOOD_MONO_CECIL = Join-Path $shimOut 'Mono.Cecil.dll'
 $nativeOut = Join-Path $shimOut 'native'
 $stubTarget = Join-Path $shimOut 'stub-target'
-rtk proxy cargo run --locked -p oh-tools --bin s3inspect -- native-stubs $env:OPENHOOD_GAME_DIR --cecil $env:OPENHOOD_MONO_CECIL --compat $env:OPENHOOD_MONO_COMPAT --output-dir $nativeOut
+cargo run --locked -p oh-tools --bin s3inspect -- native-stubs $env:OPENHOOD_GAME_DIR --cecil $env:OPENHOOD_MONO_CECIL --compat $env:OPENHOOD_MONO_COMPAT --output-dir $nativeOut
 if ($LASTEXITCODE -ne 0) { throw 'native stub generation failed' }
 $env:OPENHOOD_NATIVE_STUBS = Join-Path $nativeOut 'native_stubs.rs'
 $env:OPENHOOD_NATIVE_ALIASES = Join-Path $nativeOut 'native_aliases.tsv'
-rtk proxy cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --lib --crate-type cdylib -- -A linker_messages
+cargo rustc --locked --target-dir $stubTarget -p oh-scriptcore --lib --crate-type cdylib -- -A linker_messages
 if ($LASTEXITCODE -ne 0) { throw 'native stub build failed' }
 $env:OPENHOOD_NATIVE_LIBRARY = (Resolve-Path -LiteralPath (Join-Path $stubTarget 'debug/oh_scriptcore.dll')).Path
 Remove-Item Env:OPENHOOD_NATIVE_STUBS
-rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
+cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
 ```
 
+При загрузке сохранения, для которого нужна сборка из локального пакета модификации, задай `OPENHOOD_SCRIPT_OVERLAY` абсолютным путём к этому `.package`. Передай то же значение при генерации нативных перенаправлений и запуске игры. VFS выбирает ресурсы S3SA из указанного пакета с приоритетом над `Game/Bin`. Без переменной используются штатные сборки. Генерируй `native_aliases.tsv` в новом временном каталоге после смены пакета. При загрузке прослойка сверяет исходные имена модулей и точек входа с выбранными токенами методов.
+
 Для записи трассы задай `OPENHOOD_NATIVE_TRACE` со своим путём к JSONL. Точные фильтры задаются через `OPENHOOD_NATIVE_TRACE_CLASS` и `OPENHOOD_NATIVE_TRACE_FUNCTION`. Команда `s3inspect trace-stats <file>` показывает частоты и первые события. Строки ограничены по длине. Указатели записываются в hex, значения параметров `password`, `token` и `credentials` скрываются. `UTFConnector` возвращает значения по умолчанию без записи.
+
+Для проверки длительности нативных вызовов и ожиданий планировщика используй [запись запуска через Tracy](perf/native-profiling.md).
+
+Методы, аллокации и паузы GC при запуске доступны в [профиле Mono](perf/mono-profiling.md).
 
 На той же Steam-установке Mono разрешила 1 934 объявления в DLL-заглушку. Из них 1 786 объявлений покрывают 1 783 точки входа `Sims3Common`, ещё 148 относятся к `UTFConnector`. Четыре контрольных вызова из `ScriptCore` вернули значения по умолчанию и появились в журнале, включая `StreamHost_WriteStringUTF8` со встроенным нулём в BSTR. Контрольный вызов `UTFConnector` в журнал не попал. Разрешение импорта подтверждает адрес функции. Поведение всех маршалеров при вызове и игровые операции проверяются отдельно. [Длина BSTR](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-sysstringlen)
 
 ## Планировщик задач и проверка S05
 
-`oh-scripthost` планирует задачи по паре «тик готовности, порядок постановки». Управляемый поток ждёт разрешения до запуска и в каждом `Sleep`. Выполняется один поток за раз. Поток ОС сохраняет управляемый стек Mono в точке вызова P/Invoke. Драйвер ждёт, пока поток завершится или уступит разрешение. Лимит ожидания в пять секунд выявляет поток, который перестал уступать. Сроки сна определяются игровыми тиками.
+`oh-scripthost` планирует задачи по паре «тик готовности, порядок постановки». Управляемый поток ждёт разрешения до запуска и в каждом `Sleep`. Выполняется один поток за раз. Поток ОС сохраняет управляемый стек Mono в точке вызова P/Invoke. Драйвер ждёт, пока поток завершится или уступит разрешение. Сразу после загрузки `oh-compat` хост вызывает `HostCulture.Apply`. Встроенная
+среда игры разбирает и печатает числа в инвариантной культуре. Mono 6.12
+берёт культуру пользователя, и на русской Windows `float.TryParse("0.5")`
+не срабатывает: разбор дробных чисел настроек вернул бы значения ошибки.
+`Apply` ставит инвариантную культуру и культуру интерфейса потоку хоста и
+по умолчанию всем потокам, которые создаются позже. Это потоки задач и
+пула.
+
+Медленный проход не считается ошибкой. Длительность каждого прохода
+записывается в профиль, а `ManagedTaskBridge.PassProfile()` выдаёт сводку:
+число проходов, суммарное и наибольшее время и проходы дольше секунды с их
+тиком и числом задач. Загрузочный сценарий выводит сводку этапом
+`BOOT_STAGE`. Ограничений два. Первое — бюджет прохода: 120 секунд в
+работающей игре (`OPENHOOD_TASK_PASS_MS`). Загрузка мира, инициализация и
+активация получают 600 секунд (`OPENHOOD_BOOT_TIMEOUT_MS`). Второе — лимит
+зависания: в работающей игре один поток не может держать разрешение дольше
+60 секунд (`OPENHOOD_TASK_HANG_MS`). Иначе проход завершается ошибкой
+зависания. При загрузке ожидание потока ограничено только бюджетом прохода:
+одна задача загрузки мира может идти долго. Сроки сна определяются игровыми тиками.
 
 Проверочный драйвер берёт прошедшее игровое время из `oh-sim::clock::GameClock`, включая долю минуты, и передаёт его в `ScriptHost::advance_managed_tasks`. Пауза останавливает продвижение календаря, быстрая скорость увеличивает его шаг в четыре раза. Хост переводит суммарное время в 0,625 тика скриптов на игровую секунду и округляет вниз. Полноценный цикл загрузки и вызовы движка относятся к S06.
 
@@ -85,7 +109,7 @@ rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --noc
 После [сборки DLL-заглушки](#нативные-импорты-и-проверка-s04) запусти тесты в том же окне PowerShell:
 
 ```powershell
-rtk proxy cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
+cargo test --locked -p oh-tools --test native_stubs -- --ignored --nocapture
 ```
 
 Синтетический тест проверяет три управляемые задачи, порядок при равном сроке, досрочный `Wake`, прохождение `Sleep(0)`, паузу и быструю скорость. Тест установки в отдельном процессе Mono вызывает оригинальный `FinalizerTask.StaticInitialize` из Steam 1.67.2.024037. Трасса фиксирует один `AddObject` и два `Sleep(30)` на одном потоке. Планировщик запускает задачу на тике 0, оставляет в ожидании на тике 29 и возобновляет на тике 30. После повторного сна процесс проверки завершается.

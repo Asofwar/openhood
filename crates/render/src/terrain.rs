@@ -43,9 +43,21 @@ impl<'a> TerrainGrid<'a> {
 
     /// Builds one draw range per chunk in row-major order, with +Y-facing triangles.
     pub fn mesh(&self, chunk_cells: u32) -> Result<PreparedMesh> {
+        self.mesh_with_holes(chunk_cells, &[])
+    }
+
+    /// Builds the chunked mesh without the cells marked in `holes`.
+    ///
+    /// `holes` has one entry per cell with X varying fastest, or is empty. Chunks
+    /// keep their draw ranges when every cell in them is omitted.
+    pub fn mesh_with_holes(&self, chunk_cells: u32, holes: &[bool]) -> Result<PreparedMesh> {
         ensure!(
             chunk_cells > 0,
             "terrain chunks must contain at least one cell"
+        );
+        ensure!(
+            holes.is_empty() || holes.len() == (self.size[0] * self.size[1]) as usize,
+            "incorrect terrain hole count"
         );
         let [width, depth] = self.size;
         let mut mesh = Mesh::default();
@@ -69,6 +81,9 @@ impl<'a> TerrainGrid<'a> {
                 let first_index = mesh.indices.len();
                 for row in z..end_z {
                     for col in x..end_x {
+                        if holes.get((row * width + col) as usize) == Some(&true) {
+                            continue;
+                        }
                         let a = row * stride + col;
                         let b = a + 1;
                         let c = a + stride;
@@ -112,11 +127,11 @@ impl<'a> TerrainGrid<'a> {
 pub struct PaintLayer<'a> {
     pub image: &'a PreparedTexture,
     pub coverage: &'a [u8],
+    pub size: [u32; 2],
 }
 
 /// Terrain textures and output resolution for GPU paint composition.
 pub struct Paint<'a> {
-    pub grid_size: [u32; 2],
     pub output_size: [u32; 2],
     pub base: &'a PreparedTexture,
     pub layers: &'a [PaintLayer<'a>],
@@ -129,18 +144,13 @@ pub fn paint(
     compositor: &Compositor,
     paint: &Paint<'_>,
 ) -> Result<ComposedTexture> {
-    ensure!(
-        paint
-            .grid_size
-            .into_iter()
-            .all(|side| (1..=1024).contains(&side)),
-        "invalid terrain dimensions"
-    );
-    let [width, height] = paint.grid_size.map(|side| side + 1);
     let mut masks = Vec::with_capacity(paint.layers.len());
     for layer in paint.layers {
+        let [width, height] = layer.size;
         ensure!(
-            layer.coverage.len() == (width * height) as usize,
+            (2..=4097).contains(&width)
+                && (2..=4097).contains(&height)
+                && layer.coverage.len() == (width * height) as usize,
             "incorrect terrain coverage count"
         );
         masks.push(PreparedTexture {

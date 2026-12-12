@@ -13,7 +13,12 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
-use oh_formats::types::XML;
+use oh_formats::species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY as SPECIES_KEY};
+use oh_formats::{lot, types};
+use types::XML;
+
+use crate::name_guid_lookup::NameGuidLookup;
+use crate::save_resource_scope;
 use oh_vfs::{GameInstall, Vfs};
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
@@ -26,6 +31,8 @@ type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
 
 struct XmlResources {
     vfs: Vfs,
+    name_guids: OnceLock<NameGuidLookup>,
+    dynamic_avoidance: OnceLock<Option<DynamicAvoidanceDefinitions>>,
     parser: XmlParser,
     product_flags: u32,
 }
@@ -44,6 +51,8 @@ extern "system" {
 /// pointer only during the callback and owns the returned opaque handle.
 #[no_mangle]
 pub extern "system" fn oh_xml_enable(parser: Option<XmlParser>) -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_xml_enable");
     catch_unwind(|| match configure(parser) {
         Ok(()) => 1,
         Err(error) => {
@@ -69,10 +78,140 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
     XML_RESOURCES
         .set(XmlResources {
             vfs,
+            name_guids: OnceLock::new(),
+            dynamic_avoidance: OnceLock::new(),
             parser,
             product_flags,
         })
         .map_err(|_| anyhow!("XML lookup already enabled"))
+}
+
+fn installed_name_guids() -> Option<&'static NameGuidLookup> {
+    let resources = XML_RESOURCES.get()?;
+    Some(resources.name_guids.get_or_init(|| {
+        NameGuidLookup::read(&resources.vfs).unwrap_or_else(|error| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot prepare catalog name lookup: {error:#}"
+            );
+            NameGuidLookup::default()
+        })
+    }))
+}
+
+pub(crate) fn guid_by_name(name: Option<&str>) -> u64 {
+    installed_name_guids().map_or(0, |lookup| lookup.by_name(name))
+}
+
+pub(crate) fn guid_by_name_hash(hash: u64) -> u64 {
+    installed_name_guids().map_or(0, |lookup| lookup.by_hash(hash))
+}
+
+pub(super) fn read_installed_resource(key: Tgi) -> Result<Cow<'static, [u8]>> {
+    find_installed_resource(key)?.with_context(|| format!("missing installed resource {key}"))
+}
+
+/// Catalog and audio resources use the player's mounted packages, including mod overrides.
+pub(super) fn player_vfs() -> Result<&'static Vfs> {
+    static PLAYER: OnceLock<Vfs> = OnceLock::new();
+    static MOUNT: Mutex<()> = Mutex::new(());
+    if let Some(vfs) = PLAYER.get() {
+        return Ok(vfs);
+    }
+    let _guard = MOUNT
+        .lock()
+        .map_err(|_| anyhow!("player resource mount lock was poisoned"))?;
+    if let Some(vfs) = PLAYER.get() {
+        return Ok(vfs);
+    }
+    let game = configured_path("OPENHOOD_GAME_DIR")?;
+    let cache = configured_path("OPENHOOD_BOOT_SCRATCH")?.join("player-index");
+    let vfs = mount_player_vfs(&game, None, &cache)?;
+    Ok(PLAYER.get_or_init(|| vfs))
+}
+
+fn mount_player_vfs(
+    game: &std::path::Path,
+    user: Option<&std::path::Path>,
+    cache: &std::path::Path,
+) -> Result<Vfs> {
+    let install = GameInstall::discover_with_user_content(game, user)?;
+    Vfs::with_cache(install.sources().to_vec(), cache)
+}
+
+#[cfg(test)]
+pub(super) fn deleted_audio_stream(vfs: &Vfs, name: &str) -> Result<bool> {
+    Ok(matches!(
+        crate::object_audio::event_stream(vfs, name)?,
+        crate::object_audio::EventStream::Deleted
+    ))
+}
+
+pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+    let vfs = &XML_RESOURCES
+        .get()
+        .context("installed resources are unavailable")?
+        .vfs;
+    vfs.get(&key)
+        .map(|resource| {
+            vfs.read(&resource)
+                .with_context(|| format!("read installed resource {key}"))
+        })
+        .transpose()
+}
+
+/// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
+pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
+    let Some(resources) = XML_RESOURCES.get() else {
+        return [0; 16];
+    };
+    let definitions = resources.dynamic_avoidance.get_or_init(|| {
+        let load = || -> Result<DynamicAvoidanceDefinitions> {
+            let tables = resources
+                .vfs
+                .iter_type(SPECIES_KEY.type_id)
+                .filter(|entry| entry.tgi().instance == SPECIES_KEY.instance)
+                .filter_map(|entry| match resources.vfs.read(&entry) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "Cannot read installed species definitions {}: {error:#}",
+                            entry.tgi()
+                        );
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok(DynamicAvoidanceDefinitions::read(
+                tables.iter().map(|bytes| bytes.as_ref()),
+            )?)
+        };
+        match load() {
+            Ok(definitions) => Some(definitions),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Cannot load dynamic avoidance dimensions: {error:#}"
+                );
+                None
+            }
+        }
+    });
+    let Some(rect) = definitions
+        .as_ref()
+        .and_then(|definitions| definitions.rect(flags))
+    else {
+        crate::saved_native_reader::record_unimplemented(
+            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+        );
+        return [0; 16];
+    };
+    let mut bytes = [0; 16];
+    for (slot, value) in bytes.chunks_exact_mut(4).zip(rect) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 /// Returns the products detected when the local installation was mounted.
@@ -84,14 +223,172 @@ pub(crate) fn installed_product_flags() -> u32 {
 
 /// Supplies an explicitly selected installed world to the original command-line facade.
 pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
+    if flag.eq_ignore_ascii_case("SimulatorRandomSeed") {
+        let Some(seed) = crate::random::configured_seed() else {
+            return null_mut();
+        };
+        let units = (seed as i32).to_string().encode_utf16().collect::<Vec<_>>();
+        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+    }
     if !flag.eq_ignore_ascii_case("worldFile") {
         return null_mut();
     }
-    let Some(world) = env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()) else {
+    let Some(world) = env::var_os("OPENHOOD_BOOT_SAVE")
+        .filter(|name| !name.is_empty())
+        .or_else(|| env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()))
+    else {
         return null_mut();
     };
     let units = world.encode_wide().collect::<Vec<_>>();
     task_string(&units, 0u16).map_or(null_mut(), |value| value.cast())
+}
+
+/// `CASUtils_CASPartLoadImpl` (`0x5A86A0` -> `0x5A7650`) returns the 72-byte
+/// `CASPart` of a key found in the CAS part catalog.
+pub(crate) fn cas_part_load(resource_key: [u8; 16]) -> [u8; 72] {
+    cas_part(managed_key(resource_key))
+}
+
+fn managed_key(bytes: [u8; 16]) -> Tgi {
+    Tgi {
+        type_id: u32::from_le_bytes(bytes[..4].try_into().expect("resource type")),
+        group: u32::from_le_bytes(bytes[4..8].try_into().expect("resource group")),
+        instance: u64::from_le_bytes(bytes[8..].try_into().expect("resource instance")),
+    }
+}
+
+fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    if let Some(key) = key {
+        bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
+        bytes[4..8].copy_from_slice(&key.group.to_le_bytes());
+        bytes[8..].copy_from_slice(&key.instance.to_le_bytes());
+    }
+    bytes
+}
+
+/// The TS3W catalog (`0x5AEDF0`) holds the CASP resources of the mounted
+/// packages under their full keys and is searched (`0x5AEEC0`) with the group
+/// cut to its top byte, so only that key can match.
+fn cas_part(key: Tgi) -> [u8; 72] {
+    if key.type_id != types::CASP {
+        return [0; 72];
+    }
+    let catalog_key = Tgi {
+        group: key.group & 0xFF00_0000,
+        ..key
+    };
+    let casp = player_vfs().ok().and_then(|vfs| {
+        let entry = vfs.get(&catalog_key)?;
+        vfs.read(&entry).ok()
+    });
+    cas_part_record(key, casp.as_deref())
+}
+
+/// Lays out `CASPart` as `0x5A5020` fills it from a catalog entry: the
+/// requested key, then the CASP fields read by `0x5B2290`.
+fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
+    use oh_formats::casp::{self, Role};
+    let mut part = [0; 72];
+    let Some(casp) = casp.and_then(|bytes| casp::parse(bytes).ok()) else {
+        return part;
+    };
+    let link = |role| {
+        casp.links
+            .iter()
+            .find(|link| link.role == role)
+            .and_then(|link| link.target)
+    };
+    // Version 9 and later give parts without a species bit the human one.
+    let mut age_gender_species = casp.applicability;
+    if age_gender_species & 0xCF00 == 0 {
+        age_gender_species |= 0x100;
+    }
+    part[..16].copy_from_slice(&managed_key_bytes(Some(key)));
+    part[16..20].copy_from_slice(&age_gender_species.to_le_bytes());
+    part[20..24].copy_from_slice(&casp.category.0.to_le_bytes());
+    part[24..28].copy_from_slice(&casp.clothing_flags.to_le_bytes());
+    part[28..32].copy_from_slice(&casp.sort_priority.to_le_bytes());
+    part[32..48].copy_from_slice(&managed_key_bytes(link(Role::Parent)));
+    part[48..64].copy_from_slice(&managed_key_bytes(link(Role::Naked)));
+    part
+}
+
+const SIM_OUTFIT_HANDLE: u32 = 0x3500_0000;
+
+/// Loaded `SimOutfit` part keys by handle. TS3W tags these handles with
+/// `0x35` in the top byte (`0x5A88C0`); the low bits are OpenHood's own.
+static SIM_OUTFITS: Mutex<(u32, Vec<LoadedOutfit>)> = Mutex::new((0, Vec::new()));
+
+/// A handle and the CAS part key of each outfit slot, empty slots included.
+type LoadedOutfit = (u32, Vec<Option<Tgi>>);
+
+/// `CASUtils_SimOutfitLoadImpl` (`0x5A88C0`) loads a SIMO from the saved
+/// world or the mounted packages and returns 0 when none parses.
+pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
+    let key = managed_key(resource_key);
+    if key.type_id != types::SIMO {
+        return 0;
+    }
+    let parse = |bytes: &[u8]| oh_formats::sim_presets::parse_simo(bytes).map_err(Into::into);
+    let outfit = match save_resource_scope::with_resource(&key, parse) {
+        Ok(Some(outfit)) => Some(outfit),
+        Ok(None) => player_vfs().ok().and_then(|vfs| {
+            let entry = vfs.get(&key)?;
+            parse(&vfs.read(&entry).ok()?).ok()
+        }),
+        Err(_) => None,
+    };
+    outfit.map_or(0, |outfit| {
+        register_sim_outfit(outfit.parts.iter().map(|part| part.key).collect())
+    })
+}
+
+fn register_sim_outfit(parts: Vec<Option<Tgi>>) -> u32 {
+    let Ok(mut outfits) = SIM_OUTFITS.lock() else {
+        return 0;
+    };
+    let (next, loaded) = &mut *outfits;
+    *next = (*next + 1) & 0x00FF_FFFF;
+    if *next == 0 {
+        *next = 1;
+    }
+    let handle = SIM_OUTFIT_HANDLE | *next;
+    loaded.retain(|(existing, _)| *existing != handle);
+    loaded.push((handle, parts));
+    handle
+}
+
+fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&[Option<Tgi>]) -> R) -> Option<R> {
+    if handle & 0xFF00_0000 != SIM_OUTFIT_HANDLE {
+        return None;
+    }
+    let outfits = SIM_OUTFITS.lock().ok()?;
+    outfits
+        .1
+        .iter()
+        .find(|(existing, _)| *existing == handle)
+        .map(|(_, parts)| read(parts))
+}
+
+/// `CASUtils_SimOutfitGetNumPartsImpl` (`0x5A8A50`).
+pub(crate) fn sim_outfit_part_count(handle: u32) -> u32 {
+    with_sim_outfit(handle, |parts| parts.len() as u32).unwrap_or(0)
+}
+
+/// `CASUtils_SimOutfitGetPartImpl` (`0x5A8AA0`): an empty slot or an index
+/// past the end gives a zero part; otherwise the slot key goes to the catalog.
+pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
+    with_sim_outfit(handle, |parts| parts.get(index as usize).copied().flatten())
+        .flatten()
+        .map_or([0; 72], cas_part)
+}
+
+/// `CASUtils_SimOutfitFreeImpl` (`0x5A6890`).
+pub(crate) fn sim_outfit_free(handle: u32) {
+    if let Ok(mut outfits) = SIM_OUTFITS.lock() {
+        outfits.1.retain(|(existing, _)| *existing != handle);
+    }
 }
 
 /// Checks the installed VFS for the exact key in the Windows ResourceKey layout.
@@ -101,11 +398,41 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
         group: u32::from_le_bytes(resource_key[4..8].try_into().expect("resource group")),
         instance: u64::from_le_bytes(resource_key[8..].try_into().expect("resource instance")),
     };
-    i8::from(
-        XML_RESOURCES
+    i8::from(resource_exists_by_key(&key))
+}
+
+/// Whether the installed packages hold the key, or `None` before the game
+/// lookup is ready.
+pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
+    XML_RESOURCES
+        .get()
+        .map(|resources| resources.vfs.get(key).is_some())
+}
+
+pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
+    (key.type_id != XML && save_resource_scope::contains(key))
+        || XML_RESOURCES
             .get()
-            .is_some_and(|resources| resources.vfs.get(&key).is_some()),
-    )
+            .is_some_and(|resources| resources.vfs.get(key).is_some())
+}
+
+pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
+    let location = lot::companion_key(lot_key, types::LOT_LOCATION);
+    ensure!(
+        resource_exists_by_key(&lot_key) && resource_exists_by_key(&location),
+        "saved lot resources are unavailable from world lookup"
+    );
+    save_resource_scope::with_resource(&lot_key, |bytes| {
+        lot::parse_description(bytes)
+            .context("parse saved lot description through world lookup")?;
+        Ok(())
+    })?
+    .context("saved lot description is absent from the mounted world")?;
+    save_resource_scope::with_resource(&location, |bytes| {
+        ensure!(!bytes.is_empty(), "saved lot location resource is empty");
+        Ok(())
+    })?
+    .context("saved lot location is absent from the mounted world")
 }
 
 fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {
@@ -116,6 +443,13 @@ fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {
         .fold(1, |flags, (index, _)| flags | (1 << (index + 1)))
 }
 
+/// Reads a loose file of the game installation, such as the shared sky
+/// settings in `GameData/Shared/NonPackaged/Ini`.
+#[cfg(native_stubs)]
+pub(crate) fn game_file(relative: &str) -> Option<Vec<u8>> {
+    std::fs::read(configured_path("OPENHOOD_GAME_DIR").ok()?.join(relative)).ok()
+}
+
 fn configured_path(variable: &str) -> Result<PathBuf> {
     env::var_os(variable)
         .filter(|value| !value.is_empty())
@@ -123,11 +457,11 @@ fn configured_path(variable: &str) -> Result<PathBuf> {
         .with_context(|| format!("set {variable}"))
 }
 
-/// Resolves an installed XML key and returns the managed parser's opaque handle.
+/// Resolves an installed key and returns the managed parser's opaque handle.
+///
+/// TS3W (`0x76D330` through `0x76CB60`) looks the full key up without
+/// checking its type: dream trees (`0x0604ABDA`) are XML documents too.
 pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
-    if type_id != XML {
-        return null_mut();
-    }
     let Some(resources) = XML_RESOURCES.get() else {
         return null_mut();
     };
@@ -182,7 +516,43 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
     Ok(task_string(text.as_bytes(), 0)?)
 }
 
-fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
+/// Every key of a type that `resource_exists` finds: the installed packages
+/// and, except for XML, the mounted save world.
+pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
+    let mut keys: Vec<Tgi> = XML_RESOURCES.get().map_or_else(Vec::new, |resources| {
+        resources
+            .vfs
+            .iter_type(type_id)
+            .map(|row| row.tgi())
+            .collect()
+    });
+    if type_id != XML {
+        keys.extend(save_resource_scope::keys_of_type(type_id));
+    }
+    keys
+}
+
+/// Answers `Simulator_CountResources` for an installed key.
+///
+/// The stock function lists every mounted entry matching the key and returns
+/// how many it found. Its only caller discards the result, so OpenHood
+/// reports whether the winning key exists without counting shadowed copies.
+pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
+    XML_RESOURCES.get().map_or(0, |resources| {
+        counted_resource(&resources.vfs, type_id, group, instance)
+    })
+}
+
+fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    u32::from(vfs.get(&key).is_some())
+}
+
+pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
     let bytes = (units.len() + 1) * std::mem::size_of::<T>();
     // Mono owns each marshaled native string and releases it with CoTaskMemFree.
     let result = unsafe { CoTaskMemAlloc(bytes) }.cast::<T>();
@@ -241,7 +611,155 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_xml_text, product_flags};
+    use super::{cas_part_load, counted_resource, decode_xml_text, product_flags};
+    use oh_dbpf::Tgi;
+    use oh_formats::types;
+
+    #[test]
+    fn the_empty_cas_part_key_loads_an_empty_part() {
+        assert_eq!(cas_part_load([0; 16]), [0; 72]);
+    }
+
+    fn casp(applicability: u32, keys: &[Tgi]) -> Vec<u8> {
+        let mut data = 18u32.to_le_bytes().to_vec();
+        data.extend([0; 4]);
+        data.extend(0u32.to_le_bytes()); // No presets.
+        data.push(0); // Empty name.
+        data.extend(3.5f32.to_le_bytes());
+        data.push(0);
+        for value in [5, 0x8000_0000, applicability, 0x0004_0001u32] {
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0, 1, 255, 255, 255, 255]); // Naked, parent, blends.
+        data.extend(0u32.to_le_bytes());
+        data.extend([0; 7]); // Visual, LODs and texture lists.
+        data.push(0); // Empty shoe material.
+        let offset = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&offset.to_le_bytes());
+        data.push(keys.len() as u8);
+        for key in keys {
+            data.extend(key.instance.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.type_id.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn cas_parts_carry_the_catalog_fields_in_managed_key_order() {
+        let key = Tgi {
+            type_id: types::CASP,
+            group: 0x0800_0012,
+            instance: 0x1122_3344_5566_7788,
+        };
+        let naked = Tgi {
+            instance: 0xA,
+            ..key
+        };
+        let parent = Tgi {
+            instance: 0xB,
+            ..key
+        };
+        let part = super::cas_part_record(key, Some(&casp(0x1048, &[naked, parent])));
+        assert_eq!(part[..16], super::managed_key_bytes(Some(key)));
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
+        assert_eq!(word(16), 0x1148, "the human bit fills a missing species");
+        assert_eq!(word(20), 5);
+        assert_eq!(word(24), 0x0004_0001);
+        assert_eq!(f32::from_bits(word(28)), 3.5);
+        assert_eq!(part[32..48], super::managed_key_bytes(Some(parent)));
+        assert_eq!(part[48..64], super::managed_key_bytes(Some(naked)));
+        assert_eq!(part[64..], [0; 8]);
+        let pet = super::cas_part_record(key, Some(&casp(0x0400_0248, &[naked, parent])));
+        assert_eq!(
+            u32::from_le_bytes(pet[16..20].try_into().unwrap()),
+            0x0400_0248
+        );
+        assert_eq!(super::cas_part_record(key, Some(&[1, 2, 3])), [0; 72]);
+        assert_eq!(super::cas_part_record(key, None), [0; 72]);
+    }
+
+    #[test]
+    fn sim_outfit_handles_count_and_release_their_parts() {
+        let part = Tgi {
+            type_id: 0x1234,
+            group: 0,
+            instance: 1,
+        };
+        let handle = super::register_sim_outfit(vec![Some(part), None]);
+        assert_eq!(handle >> 24, 0x35);
+        assert_eq!(super::sim_outfit_part_count(handle), 2);
+        // Neither a non-CASP key nor an empty slot is in the catalog.
+        assert_eq!(super::sim_outfit_part(handle, 0), [0; 72]);
+        assert_eq!(super::sim_outfit_part(handle, 1), [0; 72]);
+        assert_eq!(super::sim_outfit_part(handle, 2), [0; 72]);
+        assert_eq!(super::sim_outfit_part_count(handle & 0x00FF_FFFF), 0);
+        super::sim_outfit_free(handle);
+        assert_eq!(super::sim_outfit_part_count(handle), 0);
+        assert_eq!(super::sim_outfit_load([0; 16]), 0);
+    }
+
+    #[test]
+    fn player_mod_can_restore_a_suppressed_audio_event() -> anyhow::Result<()> {
+        use oh_dbpf::PackageWriter;
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        let data = game.join("GameData");
+        let player = temp.path().join("player");
+        let overrides = player.join("Mods/Overrides");
+        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&overrides)?;
+        let cache = temp.path().join("index");
+        let name = "test_water_loop";
+        let event = oh_formats::audio_tuning::event_key(name);
+        let mut writer = PackageWriter::new();
+        writer.add(event, &[0], false)?;
+        let mut masked = writer.finish()?;
+        // One DBPF row ends with the expanded size and compression words.
+        let size = masked.len() - 8;
+        masked[size..size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(data.join("DeltaBuild1.package"), masked)?;
+
+        let base = super::mount_player_vfs(&game, Some(&player), &cache)?;
+        assert!(super::deleted_audio_stream(&base, name)?);
+        drop(base);
+
+        let mut writer = PackageWriter::new();
+        writer.add(event, &0u32.to_be_bytes(), false)?;
+        fs::write(overrides.join("restored.package"), writer.finish()?)?;
+        let mounted = super::mount_player_vfs(&game, Some(&player), &cache)?;
+        assert!(!super::deleted_audio_stream(&mounted, name)?);
+        assert_eq!(
+            mounted.source(&mounted.get(&event).unwrap()).unwrap().1,
+            "Mods"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn counted_resources_report_the_installed_key() -> anyhow::Result<()> {
+        use oh_dbpf::PackageWriter;
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("game/GameData");
+        fs::create_dir_all(&data)?;
+        let key = oh_dbpf::Tgi {
+            type_id: 0x1a32_01cd,
+            group: 0,
+            instance: 7,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key, b"<a/>", false)?;
+        fs::write(data.join("DeltaBuild0.package"), writer.finish()?)?;
+        let vfs =
+            super::mount_player_vfs(&temp.path().join("game"), None, &temp.path().join("index"))?;
+        assert_eq!(counted_resource(&vfs, key.type_id, 0, 7), 1);
+        assert_eq!(counted_resource(&vfs, key.type_id, 0, 8), 0);
+        Ok(())
+    }
 
     #[test]
     fn product_masks_use_product_version_order_on_sparse_installs() {

@@ -1,17 +1,32 @@
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
 use super::{
-    vertex_layouts, CameraView, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget, COLOR, DEPTH,
+    fullbright_vertex_layouts, vertex_entry, vertex_layouts, CameraView, GpuCube, GpuMesh,
+    Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer, RenderTarget, COLOR,
+    DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
+use crate::preview::TerrainFog;
 
+mod bloom;
+mod diffuse_probe;
+mod gamma;
+mod particles;
+pub use particles::{ParticlePass, ParticleSprite, ParticleVelocityBasis};
+mod probe;
+mod probe_mips;
 mod resources;
+mod sky;
 mod timing;
-use resources::{LightParameters, Resources};
-use timing::FrameQueries;
+pub use probe::SceneProbe;
+use resources::{
+    LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines, TerrainShadowView,
+};
+use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
 
 const SHADOW_FORMAT: TextureFormat = TextureFormat::Depth32Float;
@@ -27,6 +42,29 @@ pub struct SceneInstances<'a> {
     pub buffer: &'a InstanceBuffer,
     pub transforms: &'a [Instance],
     pub batches: &'a [InstanceBatch<'a>],
+    /// Submit one indexed draw per instance for profiling.
+    pub individual_draws: bool,
+}
+
+impl SceneInstances<'_> {
+    /// Counts regular indexed object draws in the main color pass.
+    pub fn draw_calls(&self) -> usize {
+        self.batches
+            .iter()
+            .filter(|batch| batch.mesh.sea_surface.is_none())
+            .map(|batch| {
+                let parts = (0..batch.mesh.draws.len())
+                    .filter(|&part| batch.mesh.has_solid_part(part))
+                    .count();
+                let submissions = if self.individual_draws {
+                    batch.instances.len()
+                } else {
+                    1
+                };
+                parts * submissions
+            })
+            .sum()
+    }
 }
 
 /// Static and instanced geometry used in both color and depth passes.
@@ -55,10 +93,35 @@ impl Default for SceneLight {
     }
 }
 
+/// Dedicated world-terrain depth projection for the current camera.
+#[derive(Clone, Copy)]
+pub struct TerrainShadowFrame {
+    pub projection: [[f32; 4]; 4],
+    pub resolution: u32,
+}
+
+/// A terrain depth map submitted for a subsequent color pass on the same renderer.
+///
+/// A renderer permits one outstanding map. Drawing with the token or dropping it
+/// releases that reservation.
+pub struct PreparedTerrainShadow<'r> {
+    renderer: &'r SceneRenderer,
+    frame: TerrainShadowFrame,
+    view: &'r TerrainShadowView,
+    timing: Option<TimestampReadback>,
+    _guard: MutexGuard<'r, ()>,
+}
+
+enum TerrainShadow<'r> {
+    Inline(TerrainShadowFrame),
+    Prepared(PreparedTerrainShadow<'r>),
+}
+
 /// Draws authored surfaces and object instances with a common directional light.
 pub struct SceneRenderer {
     settings: CascadeSettings,
     resources: Resources,
+    terrain_shadow: Mutex<()>,
 }
 
 impl SceneRenderer {
@@ -76,6 +139,7 @@ impl SceneRenderer {
         Ok(Self {
             settings,
             resources: Resources::new(device, preview, settings.resolution),
+            terrain_shadow: Mutex::new(()),
         })
     }
 
@@ -91,28 +155,250 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         light: SceneLight,
     ) -> Result<Option<PendingSceneTiming>> {
-        let (device, queue) = gpu;
+        self.draw_with_probe_yaw(gpu, preview, target, (camera, 0.0), scene, light)
+    }
+
+    /// Draws a scene whose local axes are rotated from the static probe's world axes.
+    ///
+    /// Supply the local-to-world Y rotation in radians. Positions and the camera stay
+    /// in the same scene space; only the final reflection direction is rotated.
+    pub fn draw_with_probe_yaw(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw): (&CameraView, f32),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_probe(
+            gpu,
+            preview,
+            target,
+            (camera, probe_yaw, None),
+            scene,
+            light,
+        )
+    }
+
+    /// Draws the scene with a captured exterior probe when available.
+    ///
+    /// A probe with no successful capture leaves each mesh's static fallback active.
+    pub fn draw_with_probe(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe): (&CameraView, f32, Option<&SceneProbe>),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_terrain_shadow(
+            gpu,
+            preview,
+            target,
+            (camera, probe_yaw, probe, None),
+            scene,
+            light,
+        )
+    }
+
+    /// Draws the scene using a separate depth map for distant world terrain.
+    pub fn draw_with_terrain_shadow(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe, terrain_shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<TerrainShadowFrame>,
+        ),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_scene(
+            gpu,
+            preview,
+            target,
+            (
+                camera,
+                probe_yaw,
+                probe,
+                terrain_shadow.map(TerrainShadow::Inline),
+                None,
+            ),
+            scene,
+            light,
+        )
+    }
+
+    /// Submits the terrain shadow using its own set of casters and instance transforms.
+    pub fn prepare_terrain_shadow(
+        &self,
+        (device, queue): (&Device, &Queue),
+        preview: &PreviewRenderer,
+        frame: TerrainShadowFrame,
+        scene: &SceneBatches<'_>,
+        timestamps: bool,
+    ) -> Result<PreparedTerrainShadow<'_>> {
+        let guard = self.lock_terrain_shadow()?;
+        let view = self.terrain_shadow_view(device, frame)?;
+        prepare_batches(queue, scene)?;
+        let queries = (timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
+            .then(|| FrameQueries::new(device, 1));
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("World terrain shadow frame"),
+        });
+        self.encode_terrain_shadow(
+            queue,
+            preview,
+            scene,
+            &mut encoder,
+            (frame, view),
+            queries.as_ref().map(|queries| queries.writes(0)),
+        );
+        let timing = queries.map(|queries| queries.resolve(device, queue, &mut encoder));
+        queue.submit([encoder.finish()]);
+        Ok(PreparedTerrainShadow {
+            renderer: self,
+            frame,
+            view,
+            timing,
+            _guard: guard,
+        })
+    }
+
+    /// Uses an already submitted terrain depth map while drawing the camera frame.
+    pub fn draw_with_prepared_terrain_shadow(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe, terrain_shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<PreparedTerrainShadow<'_>>,
+        ),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_scene(
+            gpu,
+            preview,
+            target,
+            (
+                camera,
+                probe_yaw,
+                probe,
+                terrain_shadow.map(TerrainShadow::Prepared),
+                None,
+            ),
+            scene,
+            light,
+        )
+    }
+
+    /// Submits live Swarm particles in the lot's color pass.
+    pub fn draw_with_particles(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, yaw, probe, shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<PreparedTerrainShadow<'_>>,
+        ),
+        scene: &SceneBatches<'_>,
+        (light, particles): (SceneLight, Option<&ParticlePass>),
+    ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_scene(
+            gpu,
+            preview,
+            target,
+            (
+                camera,
+                yaw,
+                probe,
+                shadow.map(TerrainShadow::Prepared),
+                particles,
+            ),
+            scene,
+            light,
+        )
+    }
+
+    fn draw_scene(
+        &self,
+        (device, queue): (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, probe_yaw, probe, terrain_shadow, particles): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<TerrainShadow<'_>>,
+            Option<&ParticlePass>,
+        ),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<Option<PendingSceneTiming>> {
+        #[cfg(feature = "tracy")]
+        let _frame = crate::profiling::scene_frame();
+        ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
+        let mut inline = None;
+        let mut prepared = None;
+        match terrain_shadow.filter(|_| light.shadows) {
+            Some(TerrainShadow::Inline(frame)) => {
+                let guard = self.lock_terrain_shadow()?;
+                inline = Some((frame, self.terrain_shadow_view(device, frame)?, guard));
+            }
+            Some(TerrainShadow::Prepared(shadow)) => {
+                ensure!(
+                    std::ptr::eq(shadow.renderer, self),
+                    "terrain shadow was prepared on a different scene renderer"
+                );
+                prepared = Some(shadow);
+            }
+            None => {}
+        }
+        let terrain = inline
+            .as_ref()
+            .map(|(frame, view, _)| (*frame, *view))
+            .or_else(|| prepared.as_ref().map(|shadow| (shadow.frame, shadow.view)));
         let direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
-        for batch in scene.surfaces {
-            ensure!(
-                batch
-                    .parts
-                    .is_none_or(|parts| parts.iter().all(|&part| part < batch.mesh.draws.len())),
-                "unknown lot surface part"
-            );
-        }
-        if let Some(objects) = &scene.objects {
-            objects
-                .buffer
-                .write(queue, objects.transforms, objects.batches)?;
-        }
+        prepare_batches(queue, scene)?;
         let cascades = if light.shadows {
             camera_cascades(camera, light.toward_light, self.settings)?
         } else {
             None
         };
+        let [terrain_fog_parameters, terrain_fog_color, terrain_water_parameters, terrain_water_color] =
+            camera
+                .terrain_fog()
+                .map_or([[0.; 4]; 4], TerrainFog::uniforms);
+        let diffuse = probe.and_then(SceneProbe::diffuse_cube);
+        let curve = camera.gamma_curve();
+        let bloom = camera.bloom_high_resolution();
+        let mut gamma_cache = curve.map(|_| {
+            self.resources
+                .gamma_blit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let gamma = gamma_cache.as_mut().zip(curve).map(|(cache, curve)| {
+            let blit = cache.get_or_insert_with(|| gamma::GammaBlit::new(device, target.size));
+            blit.resize(device, target.size);
+            blit.write_curve(queue, curve.channels(), bloom.is_some());
+            blit
+        });
+        let (world_sin, world_cos) = probe_yaw.sin_cos();
         let mut params = LightParameters {
             projections: Default::default(),
             camera_depth: camera
@@ -124,11 +410,32 @@ impl SceneRenderer {
                 .to_array(),
             splits: [0.; 4],
             blend_starts: [0.; 4],
+            camera_eye: Vec3::from_array(camera.eye())
+                .extend(u32::from(terrain.is_some()) as f32)
+                .to_array(),
+            terrain_projection: terrain.map_or([[0.; 4]; 4], |(frame, _)| frame.projection),
+            terrain_fog_parameters,
+            terrain_fog_color,
+            terrain_water_parameters,
+            terrain_water_color,
+            diffuse_probe: [
+                u32::from(diffuse.is_some()) as f32,
+                world_sin,
+                world_cos,
+                0.,
+            ],
+            raw_color: [
+                u8::from(gamma.is_some()) as f32,
+                u8::from(bloom.is_some()) as f32,
+                0.,
+                0.,
+            ],
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
         });
-        let shadow_passes = if cascades.is_some() { CASCADES } else { 0 };
+        let cascade_passes = if cascades.is_some() { CASCADES } else { 0 };
+        let shadow_passes = cascade_passes + usize::from(inline.is_some());
         let queries = (light.timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
             .then(|| FrameQueries::new(device, shadow_passes + 1));
         if let Some(cascades) = cascades {
@@ -154,69 +461,353 @@ impl SceneRenderer {
                     timestamp_writes: queries.as_ref().map(|queries| queries.writes(index)),
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.resources.depth);
                 pass.set_bind_group(0, &shadow.bind, &[]);
-                draw_batches(preview, &mut pass, scene);
+                draw_batches(
+                    preview,
+                    &mut pass,
+                    scene,
+                    BatchPass::Material(&self.resources.depth, None, None),
+                );
             }
+        }
+        if let Some((frame, view, _)) = inline.as_ref() {
+            self.encode_terrain_shadow(
+                queue,
+                preview,
+                scene,
+                &mut encoder,
+                (*frame, view),
+                queries
+                    .as_ref()
+                    .map(|queries| queries.writes(cascade_passes)),
+            );
         }
         queue.write_buffer(
             &self.resources.lighting_buffer,
             0,
             bytemuck::bytes_of(&params),
         );
-        queue.write_buffer(&preview.matrix, 0, bytemuck::bytes_of(&camera.matrix));
+        preview.write_camera(queue, camera, probe_yaw);
+        let lighting =
+            self.resources
+                .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
+        let sky = camera.sky_gradient().map(|gradient| {
+            let sky = self.resources.sky(device);
+            let vertex_count = sky.write(queue, camera, gradient);
+            (sky, vertex_count)
+        });
         {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Lot color"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &target.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color {
-                            r: 0.09,
-                            g: 0.11,
-                            b: 0.14,
-                            a: 1.,
-                        }),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(Operations {
-                        load: LoadOp::Clear(1.),
-                        store: StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: queries
+            let mut pass = color_pass(
+                &mut encoder,
+                gamma
+                    .as_deref()
+                    .map_or(&target.color, gamma::GammaBlit::source),
+                &target.depth,
+                "Lot color",
+                Color {
+                    r: 0.09,
+                    g: 0.11,
+                    b: 0.14,
+                    a: f64::from(u8::from(bloom.is_none())),
+                },
+                queries
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.resources.color);
+            );
+            if let Some((sky, vertex_count)) = sky {
+                sky.draw(&mut pass, vertex_count);
+            }
             pass.set_bind_group(0, &preview.view, &[]);
-            pass.set_bind_group(2, &self.resources.lighting, &[]);
-            draw_batches(preview, &mut pass, scene);
+            pass.set_bind_group(2, lighting.as_ref(), &[]);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Material(
+                    &self.resources.color,
+                    bloom.map(|_| &self.resources.terrain_bloom),
+                    gamma.as_ref().map(|_| &self.resources.fullbright),
+                ),
+            );
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::Mirror {
+                    probe: probe.and_then(SceneProbe::captured_cube),
+                    preserve_alpha: bloom.is_some(),
+                },
+            );
+            let mut sea = scene
+                .surfaces
+                .iter()
+                .filter_map(|batch| {
+                    batch
+                        .mesh
+                        .sea_surface
+                        .as_ref()
+                        .map(|surface| (batch, surface))
+                })
+                .peekable();
+            if sea.peek().is_some() {
+                pass.set_pipeline(&self.resources.sea);
+                pass.set_bind_group(0, &preview.view, &[]);
+                pass.set_bind_group(2, lighting.as_ref(), &[]);
+                for (batch, surface) in sea {
+                    surface.draw(&mut pass, batch.mesh, batch.parts);
+                }
+            }
+            if let Some(particles) = particles {
+                particles.draw(&mut pass);
+            }
         }
-        let timing = queries.map(|queries| queries.resolve(device, queue, &mut encoder));
+        if let Some(gamma) = gamma {
+            gamma.draw(device, &mut encoder, &target.color, bloom);
+        }
+        let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
+        let timing = queries.map(|queries| {
+            PendingSceneTiming::new(queries.resolve(device, queue, &mut encoder), earlier_timing)
+        });
         queue.submit([encoder.finish()]);
         Ok(timing)
     }
+
+    fn lock_terrain_shadow(&self) -> Result<MutexGuard<'_, ()>> {
+        self.terrain_shadow.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => anyhow::anyhow!("the terrain shadow map is still reserved"),
+            TryLockError::Poisoned(_) => {
+                anyhow::anyhow!("the terrain shadow reservation is poisoned")
+            }
+        })
+    }
+
+    fn terrain_shadow_view(
+        &self,
+        device: &Device,
+        frame: TerrainShadowFrame,
+    ) -> Result<&TerrainShadowView> {
+        ensure!(
+            matches!(frame.resolution, 1024 | 2048)
+                && frame.resolution <= device.limits().max_texture_dimension_2d
+                && frame
+                    .projection
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite()),
+            "invalid terrain shadow map"
+        );
+        Ok(self.resources.terrain_shadow(device, frame.resolution))
+    }
+
+    fn encode_terrain_shadow(
+        &self,
+        queue: &Queue,
+        preview: &PreviewRenderer,
+        scene: &SceneBatches<'_>,
+        encoder: &mut CommandEncoder,
+        (frame, view): (TerrainShadowFrame, &TerrainShadowView),
+        timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+    ) {
+        let shadow = &view.shadow;
+        queue.write_buffer(&shadow.matrix, 0, bytemuck::bytes_of(&frame.projection));
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("World terrain shadow"),
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &shadow.layer,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Clear(1.),
+                    store: StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes,
+            ..Default::default()
+        });
+        pass.set_scissor_rect(1, 1, frame.resolution - 2, frame.resolution - 2);
+        pass.set_bind_group(0, &shadow.bind, &[]);
+        draw_batches_with_casters(
+            preview,
+            &mut pass,
+            scene,
+            BatchPass::Material(&self.resources.terrain_depth, None, None),
+            GpuMesh::casts_terrain_shadows,
+        );
+    }
 }
 
-fn draw_batches(preview: &PreviewRenderer, pass: &mut RenderPass<'_>, scene: &SceneBatches<'_>) {
+fn prepare_batches(queue: &Queue, scene: &SceneBatches<'_>) -> Result<()> {
+    for batch in scene.surfaces {
+        ensure!(
+            batch
+                .parts
+                .is_none_or(|parts| parts.iter().all(|&part| part < batch.mesh.draws.len())),
+            "unknown lot surface part"
+        );
+    }
+    if let Some(objects) = &scene.objects {
+        objects
+            .buffer
+            .write(queue, objects.transforms, objects.batches)?;
+    }
+    Ok(())
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    color: &TextureView,
+    depth: &TextureView,
+    label: &str,
+    clear: Color,
+    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+) -> RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(clear),
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(1.0),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BatchPass<'a> {
+    Material(
+        &'a MaterialPipelines,
+        Option<&'a TerrainBloomPipelines>,
+        Option<&'a RenderPipeline>,
+    ),
+    Mirror {
+        probe: Option<&'a GpuCube>,
+        preserve_alpha: bool,
+    },
+}
+
+fn draw_batches(
+    preview: &PreviewRenderer,
+    pass: &mut RenderPass<'_>,
+    scene: &SceneBatches<'_>,
+    batch_pass: BatchPass<'_>,
+) {
+    draw_batches_with_casters(
+        preview,
+        pass,
+        scene,
+        batch_pass,
+        GpuMesh::casts_scene_shadows,
+    );
+}
+
+fn draw_batches_with_casters(
+    preview: &PreviewRenderer,
+    pass: &mut RenderPass<'_>,
+    scene: &SceneBatches<'_>,
+    batch_pass: BatchPass<'_>,
+    casts_shadow: impl Fn(&GpuMesh) -> bool,
+) {
+    let draw =
+        |pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts, instances, regular| match batch_pass {
+            BatchPass::Material(pipelines, bloom, fullbright) => {
+                if pipelines.depth_only && !casts_shadow(mesh) {
+                    return;
+                }
+                preview.draw_solid(
+                    pass,
+                    mesh,
+                    parts,
+                    instances,
+                    bloom.is_some(),
+                    fullbright.zip(regular),
+                );
+            }
+            BatchPass::Mirror {
+                probe,
+                preserve_alpha,
+            } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
+        };
+    if let BatchPass::Material(pipelines, _, _) = batch_pass {
+        pass.set_pipeline(&pipelines.regular);
+    }
     if !scene.surfaces.is_empty() {
         pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
-            preview.draw_solid(pass, batch.mesh, batch.parts, 0..1);
+            let mut regular = None;
+            let restore = if let BatchPass::Material(pipelines, terrain_bloom, _) = batch_pass {
+                regular = Some(&pipelines.regular);
+                let painted =
+                    terrain_bloom.map_or(pipelines.terrain.as_ref(), |bloom| Some(&bloom.painted));
+                let baked = terrain_bloom.map_or(pipelines.baked_terrain_fog.as_ref(), |bloom| {
+                    Some(&bloom.baked)
+                });
+                if let Some(pipeline) = pipelines
+                    .baked_lot
+                    .as_ref()
+                    .filter(|_| batch.mesh.is_baked_lot)
+                {
+                    pass.set_pipeline(pipeline);
+                    Some(&pipelines.regular)
+                } else if let Some((paint, pipeline)) =
+                    batch.mesh.terrain_paint.as_ref().zip(painted)
+                {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(3, &paint.binding, &[]);
+                    Some(&pipelines.regular)
+                } else if let Some(pipeline) =
+                    baked.filter(|_| batch.mesh.is_terrain && batch.mesh.terrain_paint.is_none())
+                {
+                    pass.set_pipeline(pipeline);
+                    Some(&pipelines.regular)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            draw(
+                pass,
+                batch.mesh,
+                batch.parts,
+                InstanceDraw::Batched(0..1),
+                regular.filter(|_| restore.is_none()),
+            );
+            if let Some(regular) = restore {
+                pass.set_pipeline(regular);
+            }
         }
     }
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+        let regular = if let BatchPass::Material(pipelines, _, _) = batch_pass {
+            objects.buffer.bind_billboards(pass, &pipelines.billboards);
+            Some(if objects.buffer.billboards.is_some() {
+                &pipelines.billboards
+            } else {
+                &pipelines.regular
+            })
+        } else {
+            None
+        };
         for batch in objects.batches {
-            preview.draw_solid(pass, batch.mesh, None, batch.instances.clone());
+            let instances = if objects.individual_draws {
+                InstanceDraw::Individual(batch.instances.clone())
+            } else {
+                InstanceDraw::Batched(batch.instances.clone())
+            };
+            draw(pass, batch.mesh, None, instances, regular);
         }
     }
 }

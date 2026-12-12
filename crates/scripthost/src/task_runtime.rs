@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{error::Error, fmt};
 
-use crate::scheduler::{ScheduleError, Scheduler, TaskId};
+use crate::scheduler::{FirstPermit, ScheduleError, Scheduler, TaskId};
 
 /// Failure to transition a scheduled worker.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,16 +69,27 @@ impl Shared {
         self.state.lock().map_err(|_| TaskRuntimeError::Poisoned)
     }
 
-    fn wait_for_permit(&self, id: TaskId, state: MutexGuard<'_, State>) -> Result<bool> {
-        let state = self
-            .changed
-            .wait_while(state, |state| {
-                state.registrations.get(&id) == Some(&Registration::Active)
-                    && state.scheduler.running() != Some(id)
-            })
-            .map_err(|_| TaskRuntimeError::Poisoned)?;
+    fn wait_for_permit(&self, id: TaskId, mut state: MutexGuard<'_, State>) -> Result<bool> {
+        while state.registrations.get(&id) == Some(&Registration::Active)
+            && state.scheduler.running() != Some(id)
+        {
+            #[cfg(feature = "tracy")]
+            let _span = wait_span("oh-scripthost::worker_permit_wait");
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| TaskRuntimeError::Poisoned)?;
+        }
         Ok(state.scheduler.running() == Some(id))
     }
+}
+
+#[cfg(feature = "tracy")]
+fn wait_span(name: &'static str) -> Option<tracy_client::Span> {
+    if !tracy_client::Client::is_connected() {
+        return None;
+    }
+    tracy_client::Client::running().map(|client| client.span_alloc(Some(name), name, file!(), 0, 0))
 }
 
 impl TaskRuntime {
@@ -97,11 +108,16 @@ impl TaskRuntime {
 
     /// Queues a task and issues its unique worker token.
     pub fn register(&self, id: TaskId) -> Result<TaskWorker> {
+        self.register_worker(id, FirstPermit::Queued)
+    }
+
+    /// Reserves a worker for the specified phase without dispatching another task.
+    pub fn register_worker(&self, id: TaskId, permit: FirstPermit) -> Result<TaskWorker> {
         let mut state = self.shared.lock()?;
         if state.registrations.contains_key(&id) {
             return Err(ScheduleError::DuplicateTask(id).into());
         }
-        state.scheduler.enqueue(id)?;
+        state.scheduler.register(id, permit)?;
         state.registrations.insert(id, Registration::Active);
         Ok(TaskWorker {
             shared: self.shared.clone(),
@@ -126,7 +142,23 @@ impl TaskRuntime {
     /// Returns immediately. If a worker already holds the permit, the scheduler
     /// rejects the dispatch until that worker reports its next transition.
     pub fn dispatch(&self, through: u64) -> Result<Option<TaskId>> {
-        let task = self.shared.lock()?.scheduler.dispatch(through)?;
+        self.dispatch_with_tick(through, |_| true)
+    }
+
+    /// Publishes the selected deadline or idle tick before committing dispatch.
+    ///
+    /// The callback runs under the scheduler lock and must not reenter this
+    /// runtime. Returning false leaves the clock and worker permits unchanged.
+    pub fn dispatch_with_tick(
+        &self,
+        through: u64,
+        publish_tick: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<TaskId>> {
+        let task = self
+            .shared
+            .lock()?
+            .scheduler
+            .dispatch_with_tick(through, publish_tick)?;
         if task.is_some() {
             self.shared.changed.notify_all();
         }
@@ -136,19 +168,38 @@ impl TaskRuntime {
     /// Waits until the current permit is released or the wall-clock timeout expires.
     /// This wait never advances simulation time.
     pub fn wait_until_idle(&self, timeout: Duration) -> Result<bool> {
-        let (state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(self.shared.lock()?, timeout, |state| {
-                state.scheduler.running().is_some()
-            })
-            .map_err(|_| TaskRuntimeError::Poisoned)?;
+        let state = self.shared.lock()?;
+        if state.scheduler.running().is_none() {
+            return Ok(true);
+        }
+        if timeout.is_zero() {
+            return Ok(false);
+        }
+        let (state, _) = {
+            #[cfg(feature = "tracy")]
+            let _span = wait_span("oh-scripthost::driver_idle_wait");
+            self.shared
+                .changed
+                .wait_timeout_while(state, timeout, |state| state.scheduler.running().is_some())
+                .map_err(|_| TaskRuntimeError::Poisoned)?
+        };
         Ok(state.scheduler.running().is_none())
     }
 
     /// Queues a suspended task at the current simulation tick.
     pub fn wake(&self, id: TaskId) -> Result<bool> {
         Ok(self.shared.lock()?.scheduler.wake(id)?)
+    }
+
+    /// Queues the existing indefinite waiter after its remaining simulation ticks.
+    ///
+    /// Returns false unless the registered worker is waiting for an explicit wake.
+    pub fn resume_after(&self, id: TaskId, remaining_ticks: u64) -> Result<bool> {
+        Ok(self
+            .shared
+            .lock()?
+            .scheduler
+            .resume_after(id, remaining_ticks)?)
     }
 
     /// Cancels a task without an active permit and releases its blocked worker.
@@ -233,6 +284,25 @@ impl RunningTask {
         self.suspend(Scheduler::wait)
     }
 
+    /// Releases the permit during an external operation and reacquires it on dispatch.
+    /// Ordinary wakes cannot substitute for the operation. Cancellation discards its result.
+    pub fn external<T>(&mut self, operation: impl FnOnce() -> T) -> Result<Option<T>> {
+        let shared = &self.worker.shared;
+        let id = self.id();
+        {
+            let mut state = shared.lock()?;
+            state.scheduler.wait_for_external(id)?;
+            shared.changed.notify_all();
+        }
+        let result = operation();
+        let mut state = shared.lock()?;
+        if !state.scheduler.complete_external(id)? {
+            return Ok(None);
+        }
+        shared.changed.notify_all();
+        Ok(shared.wait_for_permit(id, state)?.then_some(result))
+    }
+
     /// Completes a task that currently holds the permit.
     pub fn finish(mut self) -> Result<()> {
         let mut state = self.worker.shared.lock()?;
@@ -258,12 +328,49 @@ impl RunningTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{sync::mpsc, thread};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn idle(runtime: &TaskRuntime) {
         assert!(runtime.wait_until_idle(TIMEOUT).unwrap());
+    }
+
+    #[test]
+    fn external_work_controls_its_own_wake_and_respects_cancellation() {
+        for cancel in [false, true] {
+            let runtime = TaskRuntime::new(0);
+            let worker = runtime.register(9).unwrap();
+            let (release, rendering) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                let mut task = worker.wait_for_start().unwrap().unwrap();
+                let frame = task
+                    .external(|| rendering.recv_timeout(TIMEOUT).unwrap())
+                    .unwrap();
+                if frame.is_some() {
+                    task.finish().unwrap();
+                }
+                frame
+            });
+            assert_eq!(runtime.dispatch(0).unwrap(), Some(9));
+            idle(&runtime);
+            assert!(!runtime.wake(9).unwrap());
+            assert!(!runtime.resume_after(9, 0).unwrap());
+            assert_eq!(runtime.dispatch(50).unwrap(), None);
+            if cancel {
+                assert!(runtime.cancel(9).unwrap());
+            }
+            release.send(7).unwrap();
+            if !cancel {
+                let start = std::time::Instant::now();
+                while runtime.dispatch(50).unwrap().is_none() {
+                    assert!(start.elapsed() < TIMEOUT);
+                    thread::yield_now();
+                }
+            }
+            assert_eq!(thread.join().unwrap(), (!cancel).then_some(7));
+        }
     }
 
     #[test]
@@ -310,6 +417,109 @@ mod tests {
     fn sleep_with_local_state(task: &mut RunningTask, local: u64) {
         assert!(task.sleep(local).unwrap());
         assert_eq!(local, 3);
+    }
+
+    #[test]
+    fn resumes_the_parked_worker_at_its_restored_deadline() {
+        let runtime = TaskRuntime::new(4);
+        let worker = runtime.register(17).unwrap();
+        let (events, received) = mpsc::channel();
+        let worker_runtime = runtime.clone();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            let thread_before_wait = thread::current().id();
+            let local = String::from("saved frame state");
+            events
+                .send((thread_before_wait, task.id(), 0, None))
+                .unwrap();
+            assert!(task.wait().unwrap());
+            events
+                .send((
+                    thread::current().id(),
+                    task.id(),
+                    worker_runtime.now().unwrap(),
+                    Some(local),
+                ))
+                .unwrap();
+            task.finish().unwrap();
+        });
+
+        assert_eq!(runtime.dispatch(4).unwrap(), Some(17));
+        let (thread_before_wait, id, _, _) = received.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(id, 17);
+        idle(&runtime);
+
+        assert_eq!(runtime.dispatch(10).unwrap(), None);
+        assert!(runtime.resume_after(17, 99).unwrap());
+        assert!(!runtime.resume_after(17, 0).unwrap());
+        assert!(received.try_recv().is_err());
+        assert_eq!(runtime.dispatch(108).unwrap(), None);
+        assert!(received.try_recv().is_err());
+
+        assert_eq!(runtime.dispatch(120).unwrap(), Some(17));
+        assert_eq!(
+            received.recv_timeout(TIMEOUT).unwrap(),
+            (
+                thread_before_wait,
+                id,
+                109,
+                Some(String::from("saved frame state"))
+            )
+        );
+        idle(&runtime);
+        handle.join().unwrap();
+        assert_eq!(runtime.dispatch(120).unwrap(), None);
+    }
+
+    #[test]
+    fn publishes_deadlines_before_start_and_resume_and_rejects_failed_updates() {
+        let runtime = TaskRuntime::new(7);
+        let worker = runtime.register(19).unwrap();
+        let published = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&published);
+        let (events, received) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            events.send(observed.load(Ordering::Acquire)).unwrap();
+            assert!(task.sleep(5).unwrap());
+            events.send(observed.load(Ordering::Acquire)).unwrap();
+            task.finish().unwrap();
+        });
+        let publish = |tick| {
+            published.store(tick, Ordering::Release);
+            true
+        };
+
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(7).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 7);
+        assert!(runtime.wait_until_idle(Duration::ZERO).unwrap());
+        assert!(received.try_recv().is_err());
+
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), Some(19));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), 7);
+        idle(&runtime);
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(12).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 7);
+        assert!(runtime.wait_until_idle(Duration::ZERO).unwrap());
+
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), Some(19));
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), 12);
+        idle(&runtime);
+        assert_eq!(
+            runtime.dispatch_with_tick(40, |_| false),
+            Err(ScheduleError::TickPublicationRejected(40).into())
+        );
+        assert_eq!(runtime.now().unwrap(), 12);
+        assert_eq!(runtime.dispatch_with_tick(40, publish).unwrap(), None);
+        assert_eq!(published.load(Ordering::Acquire), 40);
+        assert_eq!(runtime.now().unwrap(), 40);
+        handle.join().unwrap();
     }
 
     #[test]

@@ -3,9 +3,9 @@
 На Windows из корня репозитория в PowerShell:
 
 ```powershell
-rtk proxy cargo run --release --locked -p oh-tools --bin viewer -- --demo
+cargo run --release --locked -p oh-tools --bin viewer -- --demo
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo run --release --locked -p oh-tools --bin viewer -- --lang ru
+cargo run --release --locked -p oh-tools --bin viewer -- --lang ru
 ```
 
 В каталоге можно найти объект по имени или ввести TGI ресурса в виде `тип:группа:экземпляр` и нажать Enter. Поддерживаются OBJD, OBJK, VPXY, MODL и MLOD. Параметр `--find` открывает результат сразу после запуска. Левая кнопка мыши вращает камеру, колесо меняет масштаб, **Reset camera** возвращает исходный ракурс. Панель **Model** показывает геометрию и текстуры и даёт переключить LOD и каркас.
@@ -21,7 +21,7 @@ rtk proxy cargo run --release --locked -p oh-tools --bin viewer -- --lang ru
 На локальной установке 3 800 из 3 819 записей каталога дали модель, 3 715 (97,28%) дали текстурированный основной LOD. Проход рисования в wgpu подтвердил покрытие на том же каталоге. В окне на синтетическом кубе проверены поворот камеры, каркасный режим и смена LOD с 96 вершин и 48 треугольников на 24 вершины и 12 треугольников.
 
 ```powershell
-rtk proxy cargo test --release --locked -p oh-tools --test installed_viewer -- --ignored --nocapture
+cargo test --release --locked -p oh-tools --test installed_viewer -- --ignored --nocapture
 ```
 
 ## Кэш ресурсов
@@ -36,7 +36,7 @@ rtk proxy cargo test --release --locked -p oh-tools --test installed_viewer -- -
 Просмотрщик собирает статичный персонаж из локальных пакетов. Для SIME он выбирает первый повседневный наряд, для SIMO открывает указанный наряд.
 
 ```powershell
-rtk proxy cargo run --release --locked -p oh-tools --bin viewer -- 'D:\OpenHood\The Sims 3' --character 04F88964:00000000:025D018A413C9B89
+cargo run --release --locked -p oh-tools --bin viewer -- 'D:\OpenHood\The Sims 3' --character 04F88964:00000000:025D018A413C9B89
 ```
 
 Левая панель показывает найденные SIME. Справа перечислены части наряда и диагностика материалов. Камеру можно вращать, пока загружается выбранный пресет. Последний готовый кадр остаётся видимым до получения актуальной сборки.

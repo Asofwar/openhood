@@ -49,7 +49,15 @@ pub fn open_assets(
     locale: u8,
     textures: TextureOptions,
 ) -> Result<AssetServer> {
-    super::objects::open(vfs, workers, budget, locale, textures, true)
+    super::objects::open(
+        vfs,
+        workers,
+        budget,
+        locale,
+        textures,
+        true,
+        Default::default(),
+    )
 }
 
 /// Generates the pavilion, garden terrain, stairs and planting for the demo.
@@ -169,6 +177,7 @@ pub fn courtyard() -> LotSpec {
             heights,
             material: 1,
             layers: vec![TerrainLayer {
+                coverage_size: None,
                 material: 2,
                 coverage: path,
             }],
@@ -363,9 +372,15 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             });
         }
         lods.push(ColorLod {
+            source: resource,
             id,
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),
             mesh: prepare_mesh(&mesh)?,
+            placement_diffuse: vec![false; palette.len()],
+            mirror_parts: Vec::new(),
+            fullbright_parts: Box::default(),
+            vertex_colors: Box::default(),
+            vertical_billboard: None,
             colors: palette
                 .iter()
                 .map(|&color| vec![key(types::DDS, color)])

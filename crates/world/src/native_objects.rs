@@ -1,0 +1,2312 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Mutex,
+};
+
+use anyhow::{ensure, Context, Result};
+use bevy_ecs::{
+    component::Component, entity::Entity, event::Event, observer::Trigger, world::World,
+};
+use oh_dbpf::Tgi;
+
+pub mod appearance;
+pub mod attachment;
+pub mod effect;
+pub mod vehicle;
+
+/// The failure result of a native object lookup.
+pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
+
+/// Lighting component colour (`+0x1C..+0x24`). A new component holds
+/// `-1` in every channel; the colour is not saved with the object.
+#[derive(Component)]
+struct LightColor([f32; 3]);
+
+#[derive(Event)]
+struct LightDimmerChanged {
+    owner: u64,
+    value: f32,
+}
+
+/// Squared quaternion distance (1/65536 squared) within which a detached
+/// Transform keeps its rotation.
+const ROTATION_TOLERANCE_SQUARED: f32 = 1. / 4_294_967_296.;
+
+// Preserve handle identity across world replacements and across failed lookups on old worlds.
+static NEXT_HANDLE: Mutex<u32> = Mutex::new(1);
+
+/// An OBJN object's saved placement transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeTransform {
+    /// Position in the group's saved coordinate frame.
+    pub position: [f32; 3],
+    /// Saved quaternion in x, y, z, w order.
+    pub rotation: [f32; 4],
+    /// Container attachment, when the object has one.
+    pub parent: Option<NativeParent>,
+}
+
+/// Persisted fields of the native Location component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeLocation {
+    pub flags: u32,
+    pub x: f32,
+    pub z: f32,
+    pub level: i32,
+}
+
+/// Saved attachment to another object, independent of its current native handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeParent {
+    /// The parent object's persisted GUID.
+    pub guid: u64,
+    /// Slot name hash from the placement record.
+    pub slot_hash: u32,
+    /// Attachment payload bytes retained with the slot.
+    pub flags: [u8; 2],
+}
+
+/// Target world frame of the saved placement group.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeGroupFrame {
+    /// World XYZ origin.
+    pub origin: [f32; 3],
+    /// Heading in radians about positive Y.
+    pub heading: f32,
+}
+
+/// Native components that determine which spatial shape can be restored.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeSpatialComponents {
+    /// Physics component flag for line-of-sight ray filtering, absent without that component.
+    pub physics_visible_for_los: Option<bool>,
+    /// The placement contains a native Sim component.
+    pub sim: bool,
+    /// The placement contains a native Steering component.
+    pub steering: bool,
+    /// The placement contains a native Footprint component.
+    pub footprint: bool,
+    /// The placement contains a native Model component.
+    pub model: bool,
+    /// The placement contains a native Effect component.
+    pub effect: bool,
+    /// The placement contains a native Tree component.
+    pub tree: bool,
+    /// Bit 0 of the saved VisualState flags, which admits the object's
+    /// shapes to native spatial queries.
+    pub query_visible: bool,
+}
+
+/// Key update requested through the native routing API.
+#[derive(Clone, Copy)]
+pub enum FootprintLockChange<'a> {
+    /// Replace the selector's keys verbatim, retaining the supplied order and duplicates.
+    Set(u32, &'a [u64]),
+    /// Insert a key in the specified set.
+    Add(u32, u64),
+    /// Erase a key from the specified set.
+    Remove(u32, u64),
+    /// Empty both sets while preserving the lock.
+    Clear,
+}
+
+// Native LockType indexes must-have (0) and must-not-have (1).
+#[derive(Component, Default)]
+struct FootprintLock([Vec<u64>; 2]);
+
+impl FootprintLock {
+    fn rejects(&self, context: FootprintRouteContext<'_>) -> bool {
+        let has_key = |key: &u64| {
+            *key != 0
+                && (*key == context.special_key
+                    || context.keys.get(lock_key_index(context.keys, *key)) == Some(key))
+        };
+        !self.0[0].iter().all(has_key) || self.0[1].iter().any(has_key)
+    }
+}
+
+// The native lower-bound routine is also used after Set has supplied unsorted input.
+fn lock_key_index(keys: &[u64], key: u64) -> usize {
+    let mut first = 0;
+    let mut count = keys.len();
+    while count != 0 {
+        let half = count / 2;
+        if keys[first + half] < key {
+            first += half + 1;
+            count -= half + 1;
+        } else {
+            count = half;
+        }
+    }
+    first
+}
+
+/// Drop shadow requested through the native Model component.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+struct DropShadow(bool);
+
+/// Which dynamic routing contour of an owner an operation addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFootprintKind {
+    /// Area other agents avoid, as for a parked boat or a Sim on a surface.
+    Private,
+    /// Area routes are discouraged from crossing.
+    Discourage {
+        /// Blocks routing instead of only adding cost.
+        high_impassable: bool,
+        /// Also restricts object placement.
+        placement: bool,
+    },
+}
+
+/// Dynamic routing contours stored in the owner's Transform frame as XZ points.
+#[derive(Component, Default)]
+struct DynamicFootprints {
+    private: Option<Vec<[f32; 2]>>,
+    discourage: Option<(Vec<[f32; 2]>, DynamicFootprintKind)>,
+}
+
+/// Route query context used by the native obstacle-type filter.
+#[derive(Clone, Copy, Default)]
+pub struct FootprintRouteContext<'a> {
+    /// The individually accepted nonzero key in the routing options.
+    pub special_key: u64,
+    /// Other credentials carried by the route.
+    pub keys: &'a [u64],
+    /// Owners whose obstacles the route ignores before testing locks.
+    pub ignored_owners: &'a [u64],
+}
+
+#[derive(Component)]
+struct SteeringDebugIdentifier(Vec<u8>);
+
+/// Placement state retained on a materialized entity.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct NativeObjectState {
+    /// Persisted 64-bit identity used by scripts and other saved objects.
+    pub guid: u64,
+    /// Instance of the object group that contains the placement.
+    pub group: u64,
+    /// Origin of the saved group coordinate frame.
+    pub group_origin: [f32; 3],
+    /// Heading of the saved group coordinate frame.
+    pub group_heading: f32,
+    /// Destination frame, if the target group frame is known.
+    pub destination_frame: Option<NativeGroupFrame>,
+    /// Spatial components observed in the original placement record.
+    pub spatial: NativeSpatialComponents,
+    /// Current dimmer from the owner's native Lighting component, if present.
+    pub lighting_dimmer: Option<f32>,
+    /// The saved placement contains the native SACS component.
+    pub sacs: bool,
+    /// Presence of a native Audio component in the placement.
+    pub audio: bool,
+    /// Exact catalog resource key if the placement stores one.
+    pub catalog: Option<Tgi>,
+    /// Exact object preset key, when present.
+    pub preset: Option<Tgi>,
+    /// Exact visual proxy key, when present.
+    pub visual: Option<Tgi>,
+    /// The slot table referenced by the object's native Slots component.
+    pub slot_resource: Option<Tgi>,
+    /// Zero-based link into the original managed object graph.
+    pub managed_record: Option<u32>,
+    /// Saved transform if the placement contains a transform component.
+    pub transform: Option<NativeTransform>,
+    /// Saved Location if the placement contains that component.
+    pub location: Option<NativeLocation>,
+}
+
+impl NativeObjectState {
+    fn validate_frames(&self) -> Result<()> {
+        ensure!(
+            self.group_origin
+                .into_iter()
+                .chain([self.group_heading])
+                .all(f32::is_finite),
+            "invalid saved object group frame"
+        );
+        if let Some(frame) = self.destination_frame {
+            ensure!(
+                frame
+                    .origin
+                    .into_iter()
+                    .chain([frame.heading])
+                    .all(f32::is_finite),
+                "invalid destination object group frame"
+            );
+        }
+        if let Some(transform) = self.transform {
+            ensure!(
+                transform
+                    .position
+                    .into_iter()
+                    .chain(transform.rotation)
+                    .all(f32::is_finite),
+                "invalid saved object transform"
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolves the world transform of a detached placement with a known destination.
+    ///
+    /// Attached placements require the parent slot, independently of the group frame.
+    pub fn world_transform(&self) -> Option<NativeTransform> {
+        let mut transform = self.transform?;
+        let destination = self.destination_frame?;
+        if transform.parent.is_some() {
+            return None;
+        }
+        if self.group_origin == destination.origin && self.group_heading == destination.heading {
+            return Some(transform);
+        }
+
+        let delta = destination.heading - self.group_heading;
+        let [x, y, z] =
+            std::array::from_fn(|axis| transform.position[axis] - self.group_origin[axis]);
+        let (sin, cos) = delta.sin_cos();
+        transform.position = [
+            destination.origin[0] + cos * x + sin * z,
+            destination.origin[1] + y,
+            destination.origin[2] - sin * x + cos * z,
+        ];
+
+        let [x, y, z, w] = transform.rotation;
+        let (sin, cos) = (delta * 0.5).sin_cos();
+        transform.rotation = [
+            cos * x + sin * z,
+            cos * y + sin * w,
+            cos * z - sin * x,
+            cos * w - sin * y,
+        ];
+
+        transform
+            .position
+            .into_iter()
+            .chain(transform.rotation)
+            .all(f32::is_finite)
+            .then_some(transform)
+    }
+
+    /// Resolves the world position of a detached placement with a known destination.
+    pub fn world_position(&self) -> Option<[f32; 3]> {
+        self.world_transform().map(|transform| transform.position)
+    }
+}
+
+/// Resolved position and basis of an original placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeWorldPose {
+    /// World XYZ position.
+    pub position: [f32; 3],
+    /// World-space local Y axis.
+    pub up: [f32; 3],
+    x_axis: [f32; 3],
+    z_axis: [f32; 3],
+}
+
+impl NativeWorldPose {
+    fn from_affine(matrix: Affine) -> Self {
+        Self {
+            position: std::array::from_fn(|axis| matrix[axis][3]),
+            up: std::array::from_fn(|axis| matrix[axis][1]),
+            x_axis: std::array::from_fn(|axis| matrix[axis][0]),
+            z_axis: std::array::from_fn(|axis| matrix[axis][2]),
+        }
+    }
+
+    /// Maps a local affine frame into world space using this placement's full basis.
+    pub fn transform_affine(&self, local: [[f32; 4]; 3]) -> [[f32; 4]; 3] {
+        let world = std::array::from_fn(|axis| {
+            [
+                self.x_axis[axis],
+                self.up[axis],
+                self.z_axis[axis],
+                self.position[axis],
+            ]
+        });
+        compose(&world, &local)
+    }
+
+    /// World-space local X axis, the native transform's right row.
+    pub fn x_axis(&self) -> [f32; 3] {
+        self.x_axis
+    }
+
+    /// World-space local Z axis, the native transform's forward row.
+    pub fn z_axis(&self) -> [f32; 3] {
+        self.z_axis
+    }
+
+    /// Maps a point from the object's local coordinates to world coordinates.
+    pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            self.position[axis] + self.x_axis[axis] * x + self.up[axis] * y + self.z_axis[axis] * z
+        })
+    }
+}
+
+type Affine = [[f32; 4]; 3];
+
+struct DynamicObject {
+    entity: Entity,
+    pose: Option<NativeWorldPose>,
+}
+
+/// Owns saved and dynamically created native ECS entities for one world.
+pub struct NativeObjects {
+    world: World,
+    by_guid: HashMap<u64, u32>,
+    first_handle: u32,
+    by_handle: Vec<Entity>,
+    world_poses: Vec<Option<NativeWorldPose>>,
+    dynamic: BTreeMap<u32, DynamicObject>,
+    material_messages: std::collections::VecDeque<appearance::SceneMessage>,
+}
+
+impl NativeObjects {
+    /// Validates a complete set of persisted placements, then materializes their native entities.
+    pub fn from_saved(objects: impl IntoIterator<Item = NativeObjectState>) -> Result<Self> {
+        Self::from_saved_with_slots(objects, [])
+    }
+
+    /// Materializes saved placements and resolves world poses using verified static slot matrices.
+    ///
+    /// Slot transforms are row-major 3Р вЂњРІР‚вЂќ4 affine matrices indexed by parent GUID and slot hash.
+    pub fn from_saved_with_slots(
+        objects: impl IntoIterator<Item = NativeObjectState>,
+        slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
+    ) -> Result<Self> {
+        let objects: Vec<_> = objects.into_iter().collect();
+        let mut parents = HashMap::with_capacity(objects.len());
+        for object in &objects {
+            let parent = object
+                .transform
+                .and_then(|transform| transform.parent.map(|parent| parent.guid));
+            ensure!(
+                object.guid != 0 && parents.insert(object.guid, parent).is_none(),
+                "invalid or duplicate saved object GUID"
+            );
+            object.validate_frames()?;
+        }
+        let parent_order = parent_first_order(&parents)?;
+
+        let count = u32::try_from(objects.len()).context("too many native objects")?;
+        let first = reserve_native_handles(count)?;
+
+        let mut world = World::new();
+        let mut by_guid = HashMap::with_capacity(objects.len());
+        let mut by_handle = Vec::with_capacity(objects.len());
+        for (handle, object) in (first..first + count).zip(objects) {
+            by_guid.insert(object.guid, handle);
+            by_handle.push(world.spawn(object).id());
+        }
+        let world_poses =
+            resolve_world_poses(&world, &by_handle, &by_guid, first, parent_order, slots);
+        Ok(Self {
+            world,
+            by_guid,
+            first_handle: first,
+            by_handle,
+            world_poses,
+            dynamic: BTreeMap::new(),
+            material_messages: Default::default(),
+        })
+    }
+
+    /// Inserts a detached object using its caller-assigned GUID and a fresh native handle.
+    ///
+    /// Existing saved placements and their cached world poses remain unchanged.
+    pub fn insert_dynamic(&mut self, object: NativeObjectState) -> Result<u32> {
+        ensure!(
+            object.guid != 0 && !self.by_guid.contains_key(&object.guid),
+            "invalid or duplicate dynamic object GUID"
+        );
+        ensure!(
+            object.managed_record.is_none()
+                && !matches!(object.transform, Some(transform) if transform.parent.is_some()),
+            "dynamic object must be detached and have no saved managed record"
+        );
+        object
+            .validate_frames()
+            .context("invalid dynamic object placement")?;
+        let pose = object
+            .world_transform()
+            .map(affine)
+            .filter(finite_matrix)
+            .map(NativeWorldPose::from_affine);
+        let handle = reserve_native_handles(1)?;
+        let guid = object.guid;
+        let entity = self.world.spawn(object).id();
+        self.by_guid.insert(guid, handle);
+        self.dynamic.insert(handle, DynamicObject { entity, pose });
+        Ok(handle)
+    }
+
+    /// Registers a dynamic object in its selected manager and sets its world-space transform.
+    pub fn place_dynamic(
+        &mut self,
+        handle: u32,
+        group: u64,
+        transform: Option<NativeTransform>,
+    ) -> bool {
+        let Some(object) = self.dynamic.get_mut(&handle) else {
+            return false;
+        };
+        let pose = if let Some(transform) = transform {
+            let matrix = affine(transform);
+            if transform.parent.is_some() || !finite_matrix(&matrix) {
+                return false;
+            }
+            Some(NativeWorldPose::from_affine(matrix))
+        } else {
+            object.pose
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        state.group = group;
+        if transform.is_some() {
+            state.group_origin = [0.0; 3];
+            state.group_heading = 0.0;
+            state.destination_frame = Some(NativeGroupFrame::default());
+            state.transform = transform;
+        }
+        object.pose = pose;
+        true
+    }
+
+    /// Removes an object inserted dynamically. Saved and stale handles are rejected.
+    pub fn remove_dynamic(&mut self, handle: u32) -> bool {
+        let Some(object) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(state) = self.world.get::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        let guid = state.guid;
+        if !self.world.despawn(object.entity) {
+            return false;
+        }
+        self.dynamic.remove(&handle);
+        self.by_guid.remove(&guid);
+        true
+    }
+
+    /// Removes one saved placement without changing any other saved handles.
+    ///
+    /// A parent with attached children requires the caller's detach path.
+    pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
+        let Some(index) = handle
+            .checked_sub(self.first_handle)
+            .map(|index| index as usize)
+        else {
+            return false;
+        };
+        let Some(&entity) = self.by_handle.get(index) else {
+            return false;
+        };
+        let Some(state) = self.world.get::<NativeObjectState>(entity) else {
+            return false;
+        };
+        let guid = state.guid;
+        if self.iter().any(|object| {
+            object
+                .transform
+                .and_then(|transform| transform.parent)
+                .is_some_and(|parent| parent.guid == guid)
+        }) || !self.world.despawn(entity)
+        {
+            return false;
+        }
+        self.by_guid.remove(&guid);
+        self.world_poses[index] = None;
+        true
+    }
+
+    /// Borrows the world instance that owns the native entities.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Returns the number of materialized native entities.
+    pub fn len(&self) -> usize {
+        self.by_guid.len()
+    }
+
+    /// Reports whether the registry contains no native entities.
+    pub fn is_empty(&self) -> bool {
+        self.by_guid.is_empty()
+    }
+
+    /// Resolves a GUID in this world's native handle table.
+    pub fn handle_for_guid(&self, guid: u64) -> Option<u32> {
+        self.by_guid.get(&guid).copied()
+    }
+
+    /// Borrows the state of the entity identified by a native handle.
+    pub fn get(&self, handle: u32) -> Option<&NativeObjectState> {
+        self.world.get(self.entity_for_handle(handle)?)
+    }
+
+    fn entity_for_handle(&self, handle: u32) -> Option<Entity> {
+        let index = handle.checked_sub(self.first_handle)? as usize;
+        self.by_handle
+            .get(index)
+            .copied()
+            .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))
+    }
+
+    /// Returns whether a routing geometry update may be observable, including first allocation.
+    pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange<'_>) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.footprint)
+        {
+            return false;
+        }
+        let created = self.world.get::<FootprintLock>(entity).is_none();
+        if created {
+            if !matches!(
+                change,
+                FootprintLockChange::Add(..) | FootprintLockChange::Set(..)
+            ) {
+                return false;
+            }
+            self.world
+                .entity_mut(entity)
+                .insert(FootprintLock::default());
+        }
+        let mut lock = self
+            .world
+            .get_mut::<FootprintLock>(entity)
+            .expect("existing footprint lock");
+        let changed = match change {
+            FootprintLockChange::Set(kind, replacement) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    if keys.as_slice() == replacement {
+                        return false;
+                    }
+                    keys.clear();
+                    keys.extend_from_slice(replacement);
+                    true
+                })
+            }
+            FootprintLockChange::Add(kind, key) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    let index = lock_key_index(keys, key);
+                    if keys.get(index) == Some(&key) {
+                        return false;
+                    }
+                    keys.insert(index, key);
+                    true
+                })
+            }
+            FootprintLockChange::Remove(kind, key) => {
+                lock.0.get_mut(kind as usize).is_some_and(|keys| {
+                    let index = lock_key_index(keys, key);
+                    if keys.get(index) != Some(&key) {
+                        return false;
+                    }
+                    keys.remove(index);
+                    true
+                })
+            }
+            FootprintLockChange::Clear => {
+                let changed = lock.0.iter().any(|keys| !keys.is_empty());
+                lock.0.iter_mut().for_each(Vec::clear);
+                changed
+            }
+        };
+        created || changed
+    }
+
+    /// Tests membership in the same owner and lock set updated by routing mutations.
+    pub fn footprint_has_lock_key(&self, guid: u64, kind: u32, key: u64) -> bool {
+        let entity = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle));
+        entity
+            .and_then(|entity| self.world.get::<FootprintLock>(entity))
+            .and_then(|lock| lock.0.get(kind as usize))
+            .is_some_and(|keys| keys.get(lock_key_index(keys, key)) == Some(&key))
+    }
+
+    /// Evaluates the effective obstacle type of a registered owner-linked routing shape.
+    /// A null query preserves its saved base type. A query without options uses an empty context.
+    pub fn footprint_obstacle_type(
+        &self,
+        owner: u64,
+        base_type: i8,
+        context: Option<FootprintRouteContext<'_>>,
+    ) -> i8 {
+        let Some(context) = context else {
+            return base_type;
+        };
+        if context.ignored_owners.contains(&owner) {
+            return 0;
+        }
+        let Some(lock) = self.footprint_lock(owner) else {
+            return base_type;
+        };
+        if lock.0.iter().all(Vec::is_empty) {
+            return base_type;
+        }
+        if lock.rejects(context) {
+            6
+        } else {
+            0
+        }
+    }
+
+    /// Category-one obstruction query after geometry intersection and the caller's flag checks.
+    /// A missing lock counts as obstructing, while an allocated empty lock admits the caller.
+    pub fn footprint_blocks_category_one(
+        &self,
+        owner: u64,
+        context: FootprintRouteContext<'_>,
+    ) -> bool {
+        self.footprint_lock(owner)
+            .map_or(true, |lock| lock.rejects(context))
+    }
+
+    /// Whether the component owns an allocated lock, including one with two empty key arrays.
+    pub fn has_footprint_lock(&self, owner: u64) -> bool {
+        self.footprint_lock(owner).is_some()
+    }
+
+    /// Returns whether the object's Physics shape participates in line-of-sight rays.
+    pub fn visible_for_los(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|handle| self.get(handle)?.spatial.physics_visible_for_los)
+            .unwrap_or(false)
+    }
+
+    /// Updates Physics ray visibility. An existing object without Physics is already invisible.
+    pub fn set_visible_for_los(&mut self, owner: u64, visible: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(entity) else {
+            return false;
+        };
+        match state.spatial.physics_visible_for_los {
+            Some(flag) => {
+                if flag != visible {
+                    state.spatial.physics_visible_for_los = Some(visible);
+                }
+                true
+            }
+            None => !visible,
+        }
+    }
+
+    /// Returns the Lighting component's dimmer or zero for a missing component.
+    pub fn light_dimmer(&self, owner: u64) -> f32 {
+        self.handle_for_guid(owner)
+            .and_then(|handle| self.get(handle)?.lighting_dimmer)
+            .unwrap_or(0.0)
+    }
+
+    /// Stores the value before delivering the native dimmer notification, even when it is unchanged.
+    pub fn set_light_dimmer(&mut self, owner: u64, value: f32) {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) else {
+            return;
+        };
+        if object.lighting_dimmer.is_none() {
+            return;
+        }
+        object.lighting_dimmer = Some(value);
+        self.world.trigger(LightDimmerChanged { owner, value });
+    }
+
+    /// `World_LightSetColorImpl` (`0x78A410` -> `0x9496C0`): stores the colour
+    /// and reports whether the change message is sent. An already set colour
+    /// within 2^-16 per channel is left as it is.
+    pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.lighting_dimmer.is_some())
+        {
+            return false;
+        }
+        let current = self
+            .world
+            .get::<LightColor>(entity)
+            .map_or([-1.0; 3], |color| color.0);
+        let same = current.iter().all(|value| *value >= 0.0)
+            && current
+                .iter()
+                .zip(color)
+                .all(|(old, new)| (old - new).abs() <= 1.0 / 65536.0);
+        if same {
+            return false;
+        }
+        self.world.entity_mut(entity).insert(LightColor(color));
+        true
+    }
+
+    pub fn light_color(&self, owner: u64) -> Option<[f32; 3]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        self.world
+            .get::<NativeObjectState>(entity)?
+            .lighting_dimmer?;
+        Some(
+            self.world
+                .get::<LightColor>(entity)
+                .map_or([-1.0; 3], |color| color.0),
+        )
+    }
+
+    /// Receives synchronous dimmer notifications for the scene attached to this world.
+    pub fn observe_light_dimmer(
+        &mut self,
+        mut observer: impl FnMut(u64, f32) + Send + Sync + 'static,
+    ) {
+        self.world
+            .add_observer(move |trigger: Trigger<LightDimmerChanged>| {
+                observer(trigger.event().owner, trigger.event().value);
+            });
+        self.world.flush();
+    }
+
+    /// Records a drop shadow request on an object with a Model component.
+    ///
+    /// Returns whether the request was accepted.
+    pub fn set_drop_shadow(&mut self, guid: u64, enabled: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return false;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.model)
+        {
+            return false;
+        }
+        self.world.entity_mut(entity).insert(DropShadow(enabled));
+        true
+    }
+
+    /// The last drop shadow request, or `None` when the object definition's flag stands.
+    pub fn drop_shadow(&self, guid: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get::<DropShadow>(entity).map(|shadow| shadow.0)
+    }
+
+    /// Stores a world-space contour of at least three vertices in the owner's frame.
+    ///
+    /// Discourage contours need the owner's Footprint component. Returns whether
+    /// the contour was stored.
+    pub fn add_dynamic_footprint(
+        &mut self,
+        owner: u64,
+        kind: DynamicFootprintKind,
+        vertices: &[[f32; 3]],
+    ) -> bool {
+        if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
+            return false;
+        }
+        let Some(entity) = self.dynamic_footprint_owner(owner, kind) else {
+            return false;
+        };
+        let Some(pose) = self.world_pose(owner) else {
+            return false;
+        };
+        let local = vertices
+            .iter()
+            .map(|vertex| {
+                let offset: [f32; 3] = std::array::from_fn(|i| vertex[i] - pose.position[i]);
+                let dot = |axis: [f32; 3]| axis.iter().zip(offset).map(|(a, b)| a * b).sum();
+                [dot(pose.x_axis), dot(pose.z_axis)]
+            })
+            .collect();
+        let mut entity = self.world.entity_mut(entity);
+        if entity.get::<DynamicFootprints>().is_none() {
+            entity.insert(DynamicFootprints::default());
+        }
+        let mut footprints = entity
+            .get_mut::<DynamicFootprints>()
+            .expect("inserted dynamic footprints");
+        match kind {
+            DynamicFootprintKind::Private => footprints.private = Some(local),
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage = Some((local, kind)),
+        }
+        true
+    }
+
+    /// Clears a dynamic contour. `None` when the owner could not hold one,
+    /// otherwise whether a contour was stored.
+    pub fn remove_dynamic_footprint(
+        &mut self,
+        owner: u64,
+        kind: DynamicFootprintKind,
+    ) -> Option<bool> {
+        let entity = self.dynamic_footprint_owner(owner, kind)?;
+        let Some(mut footprints) = self.world.get_mut::<DynamicFootprints>(entity) else {
+            return Some(false);
+        };
+        Some(match kind {
+            DynamicFootprintKind::Private => footprints.private.take().is_some(),
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage.take().is_some(),
+        })
+    }
+
+    /// The stored contour in the owner's frame, with its discourage flags.
+    pub fn dynamic_footprint(
+        &self,
+        owner: u64,
+        private: bool,
+    ) -> Option<(&[[f32; 2]], DynamicFootprintKind)> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let footprints = self.world.get::<DynamicFootprints>(entity)?;
+        if private {
+            Some((
+                footprints.private.as_deref()?,
+                DynamicFootprintKind::Private,
+            ))
+        } else {
+            let (points, kind) = footprints.discourage.as_ref()?;
+            Some((points, *kind))
+        }
+    }
+
+    fn dynamic_footprint_owner(&self, owner: u64, kind: DynamicFootprintKind) -> Option<Entity> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let object = self.world.get::<NativeObjectState>(entity)?;
+        (kind == DynamicFootprintKind::Private || object.spatial.footprint).then_some(entity)
+    }
+
+    fn footprint_lock(&self, owner: u64) -> Option<&FootprintLock> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        self.world.get::<FootprintLock>(entity)
+    }
+
+    /// Replaces the diagnostic label of the object's native Steering component.
+    pub fn set_steering_debug_identifier(&mut self, guid: u64, identifier: Vec<u8>) {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|handle| self.entity_for_handle(handle))
+        else {
+            return;
+        };
+        if self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|object| object.spatial.steering)
+        {
+            self.world
+                .entity_mut(entity)
+                .insert(SteeringDebugIdentifier(identifier));
+        }
+    }
+
+    /// Borrows the last assigned diagnostic label of the object's Steering component.
+    pub fn steering_debug_identifier(&self, guid: u64) -> Option<&[u8]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world
+            .get::<SteeringDebugIdentifier>(entity)
+            .map(|identifier| identifier.0.as_slice())
+    }
+
+    /// Records the lot-local coordinates and floor computed for a live, detached object.
+    pub fn set_dynamic_location(&mut self, handle: u32, local: [f32; 2], level: i32) -> bool {
+        let Some(dynamic) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(location) = state.location.as_mut() else {
+            return false;
+        };
+        [location.x, location.z] = local;
+        location.level = level;
+        true
+    }
+
+    /// Sets bits in the Location flags of a dynamic object that has a Location.
+    pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
+        let Some(dynamic) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(location) = state.location.as_mut() else {
+            return false;
+        };
+        location.flags |= bits;
+        true
+    }
+
+    /// Moves the detached Transform of an already materialized dynamic object in world space.
+    pub fn set_dynamic_position(&mut self, handle: u32, position: [f32; 3]) -> bool {
+        let Some(dynamic) = self.dynamic.get_mut(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(mut transform) = state.world_transform() else {
+            return false;
+        };
+        if !position.iter().copied().all(f32::is_finite) {
+            return false;
+        }
+        if transform.position != position {
+            if let Some(location) = &mut state.location {
+                location.flags &= !0x80;
+            }
+        }
+        // The native detached Transform suppresses translations within 1/65536 per axis.
+        if transform
+            .position
+            .into_iter()
+            .zip(position)
+            .any(|(old, new)| (new - old).abs() > 1. / 65536.)
+        {
+            transform.position = position;
+            dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+            state.group_origin = [0.; 3];
+            state.group_heading = 0.;
+            state.destination_frame = Some(NativeGroupFrame::default());
+            state.transform = Some(transform);
+        }
+        true
+    }
+
+    /// Sets the rotation of an already materialized dynamic object without a
+    /// parent, as the native detached Transform does: a rotation within
+    /// 1/65536 of the current one in quaternion space (after aligning the
+    /// sign of `w`) is not a change. The stored quaternion is the one given.
+    /// Returns whether the object accepted the call and whether it turned.
+    pub fn set_dynamic_rotation(&mut self, handle: u32, rotation: [f32; 4]) -> Option<bool> {
+        let dynamic = self.dynamic.get_mut(&handle)?;
+        let mut state = self.world.get_mut::<NativeObjectState>(dynamic.entity)?;
+        let mut transform = state.world_transform()?;
+        if !rotation.iter().copied().all(f32::is_finite) {
+            return None;
+        }
+        let current = transform.rotation;
+        let sign = if (current[3] < 0.) != (rotation[3] < 0.) {
+            -1.
+        } else {
+            1.
+        };
+        let distance = (0..4)
+            .map(|axis| {
+                let delta = sign * rotation[axis] - current[axis];
+                delta * delta
+            })
+            .sum::<f32>();
+        if distance <= ROTATION_TOLERANCE_SQUARED {
+            return Some(false);
+        }
+        transform.rotation = rotation;
+        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = Some(NativeGroupFrame::default());
+        state.transform = Some(transform);
+        Some(true)
+    }
+
+    /// Returns the resolved original world pose, if the placement chain is supported.
+    pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
+        let handle = self.handle_for_guid(guid)?;
+        let index = (handle - self.first_handle) as usize;
+        match self.world_poses.get(index) {
+            Some(pose) => *pose,
+            None => {
+                let object = self.dynamic.get(&handle)?;
+                if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
+                    return self.attached_effect_pose(self.get(handle)?.transform?, slot);
+                }
+                object.pose
+            }
+        }
+    }
+
+    /// Borrows saved placements in input order, followed by dynamic objects in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &NativeObjectState> {
+        self.by_handle
+            .iter()
+            .copied()
+            .chain(self.dynamic.values().map(|object| object.entity))
+            .filter_map(|entity| self.world.get(entity))
+    }
+}
+
+fn reserve_native_handles(count: u32) -> Result<u32> {
+    let mut next = NEXT_HANDLE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("native object handle allocator lock was poisoned"))?;
+    let first = *next;
+    *next = first
+        .checked_add(count)
+        .context("native object handles exhausted")?;
+    Ok(first)
+}
+
+fn parent_first_order(parents: &HashMap<u64, Option<u64>>) -> Result<Vec<u64>> {
+    let mut validated = HashSet::with_capacity(parents.len());
+    let mut pending = HashSet::new();
+    let mut path = Vec::new();
+    let mut ordered = Vec::with_capacity(parents.len());
+    for &guid in parents.keys() {
+        let mut next = Some(guid);
+        while let Some(current) = next {
+            if validated.contains(&current) {
+                break;
+            }
+            ensure!(pending.insert(current), "cyclic saved object parent links");
+            path.push(current);
+            next = *parents
+                .get(&current)
+                .context("saved object parent is missing")?;
+        }
+        validated.extend(pending.drain());
+        ordered.extend(path.drain(..).rev());
+    }
+    Ok(ordered)
+}
+
+fn resolve_world_poses(
+    world: &World,
+    entities: &[Entity],
+    by_guid: &HashMap<u64, u32>,
+    first: u32,
+    parent_order: Vec<u64>,
+    slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
+) -> Vec<Option<NativeWorldPose>> {
+    let mut by_slot = HashMap::new();
+    for (key, matrix) in slots {
+        by_slot
+            .entry(key)
+            .and_modify(|entry| *entry = None)
+            .or_insert_with(|| finite_matrix(&matrix).then_some(matrix));
+    }
+
+    let index_for = |guid: u64| (by_guid[&guid] - first) as usize;
+    let mut matrices = vec![None; entities.len()];
+    for guid in parent_order {
+        let index = index_for(guid);
+        let object: &NativeObjectState = world.get(entities[index]).expect("native object entity");
+        matrices[index] = object
+            .transform
+            .and_then(|local| {
+                let Some(parent) = local.parent else {
+                    return object.world_transform().map(affine);
+                };
+                if parent.flags != [1, 0] {
+                    return None;
+                }
+                let parent_matrix = matrices[index_for(parent.guid)].as_ref()?;
+                let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
+                Some(compose(&compose(parent_matrix, slot), &affine(local)))
+            })
+            .filter(finite_matrix);
+    }
+
+    matrices
+        .into_iter()
+        .map(|matrix| matrix.map(NativeWorldPose::from_affine))
+        .collect()
+}
+
+fn finite_matrix(matrix: &Affine) -> bool {
+    matrix.iter().flatten().all(|value| value.is_finite())
+}
+
+fn affine(transform: NativeTransform) -> Affine {
+    let [x, y, z, w] = transform.rotation;
+    let [px, py, pz] = transform.position;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+            px,
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+            py,
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+            pz,
+        ],
+    ]
+}
+
+fn compose(parent: &Affine, local: &Affine) -> Affine {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            let value = parent[row][0] * local[0][column]
+                + parent[row][1] * local[1][column]
+                + parent[row][2] * local[2][column];
+            if column == 3 {
+                value + parent[row][3]
+            } else {
+                value
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_missing_objects_and_physics_for_line_of_sight() -> Result<()> {
+        let mut curtain = object(17, None);
+        curtain.spatial.physics_visible_for_los = Some(true);
+        let mut world = NativeObjects::from_saved([curtain, object(18, None)])?;
+        assert!(world.visible_for_los(17));
+        assert!(world.set_visible_for_los(17, false));
+        assert!(world.set_visible_for_los(17, false));
+        assert!(!world.visible_for_los(17));
+        assert!(world.set_visible_for_los(17, true));
+        assert!(world.visible_for_los(17));
+        assert!(world.set_visible_for_los(18, false));
+        assert!(!world.set_visible_for_los(18, true));
+        assert!(!world.visible_for_los(18));
+        assert!(!world.set_visible_for_los(19, false));
+        assert!(!world.visible_for_los(19));
+        Ok(())
+    }
+
+    #[test]
+    fn lighting_dimmer_round_trips_and_notifies_even_on_an_equal_write() -> Result<()> {
+        use std::sync::Arc;
+        let mut light = object(17, None);
+        light.lighting_dimmer = Some(1.5);
+        let mut world = NativeObjects::from_saved([light, object(18, None)])?;
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let captured = writes.clone();
+        world.observe_light_dimmer(move |owner, value| {
+            captured.lock().unwrap().push((owner, value))
+        });
+        assert_eq!(world.light_dimmer(17), 1.5);
+        world.set_light_dimmer(17, 1.5);
+        world.set_light_dimmer(17, -3.0);
+        world.set_light_dimmer(18, 4.0);
+        world.set_light_dimmer(19, 4.0);
+        assert_eq!(world.light_dimmer(17), -3.0);
+        assert_eq!(world.light_dimmer(18), 0.0);
+        assert_eq!(world.light_dimmer(19), 0.0);
+        assert_eq!(*writes.lock().unwrap(), [(17, 1.5), (17, -3.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn light_color_starts_unset_and_skips_a_matching_write() -> Result<()> {
+        let mut light = object(17, None);
+        light.lighting_dimmer = Some(1.0);
+        let mut world = NativeObjects::from_saved([light, object(18, None)])?;
+        assert_eq!(world.light_color(17), Some([-1.0; 3]));
+        assert!(world.set_light_color(17, [0.5, 0.25, 1.0]));
+        assert!(!world.set_light_color(17, [0.5, 0.25, 1.0 + 1.0 / 131072.0]));
+        assert!(world.set_light_color(17, [0.5, 0.25, 0.9]));
+        assert_eq!(world.light_color(17), Some([0.5, 0.25, 0.9]));
+        assert!(world.set_light_color(17, [-1.0, 0.0, 0.0]));
+        assert!(world.set_light_color(17, [-1.0, 0.0, 0.0]));
+        assert!(!world.set_light_color(18, [1.0; 3]));
+        assert_eq!(world.light_color(18), None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_effect_takes_a_color_scale() -> Result<()> {
+        use effect::Effect;
+        let mut world = NativeObjects::from_saved([object(17, None), object(18, None)])?;
+        assert!(world.insert_effect(17, Effect::new("fx".into())));
+        assert_eq!(world.set_effect_color_scale(17, [1.0, 0.5, 0.0]), Some(()));
+        assert_eq!(
+            world.effect(17).and_then(|fx| fx.color_scale),
+            Some([1.0, 0.5, 0.0])
+        );
+        assert_eq!(world.set_effect_color_scale(18, [1.0; 3]), None);
+        assert_eq!(world.set_effect_color_scale(19, [1.0; 3]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_footprint_keys_preserve_sequence_for_native_lower_bound() -> Result<()> {
+        use FootprintLockChange::{Add, Remove, Set};
+        let mut door = object(1, None);
+        door.spatial.footprint = true;
+        let mut world = NativeObjects::from_saved([door])?;
+        let ctx = FootprintRouteContext::default();
+        assert!(!world.has_footprint_lock(1));
+        assert!(world.footprint_blocks_category_one(1, ctx));
+        assert!(world.change_footprint_lock(1, Set(8, &[])));
+        assert!(world.has_footprint_lock(1));
+        assert!(!world.footprint_blocks_category_one(1, ctx));
+        assert!(world.change_footprint_lock(1, Set(0, &[7, 2, 2])));
+        assert!(!world.change_footprint_lock(1, Set(0, &[7, 2, 2])));
+        assert!(!world.footprint_has_lock_key(1, 0, 7));
+        assert!(!world.footprint_has_lock_key(1, 0, 2));
+        assert!(!world.change_footprint_lock(1, Remove(0, 7)));
+        assert!(world.change_footprint_lock(1, Add(0, 7)));
+        assert!(world.footprint_has_lock_key(1, 0, 7));
+        assert!(world.footprint_blocks_category_one(1, ctx));
+        assert!(!world.footprint_blocks_category_one(
+            1,
+            FootprintRouteContext {
+                keys: &[2, 7],
+                ..ctx
+            }
+        ));
+        assert!(world.change_footprint_lock(1, Set(0, &[2, 2])));
+        assert!(world.change_footprint_lock(1, Remove(0, 2)));
+        assert!(world.footprint_has_lock_key(1, 0, 2));
+        assert!(world.change_footprint_lock(1, Set(0, &[])));
+        assert!(!world.footprint_blocks_category_one(1, ctx));
+        Ok(())
+    }
+
+    #[test]
+    fn registered_footprint_obstacle_uses_route_credentials_and_owner_exceptions() -> Result<()> {
+        use FootprintLockChange::{Add, Clear, Remove};
+        let owner = 0x880f_00e0_9464_10b0;
+        let mut door = object(owner, None);
+        door.spatial.footprint = true;
+        let mut objects = NativeObjects::from_saved([door])?;
+        let context = FootprintRouteContext {
+            special_key: owner,
+            keys: &[0, 7],
+            ignored_owners: &[],
+        };
+        assert_eq!(
+            objects.footprint_obstacle_type(owner, -1, Some(context)),
+            -1
+        );
+        objects.change_footprint_lock(owner, Add(0, owner));
+        objects.change_footprint_lock(owner, Add(0, 7));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, None), 4);
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 0);
+        assert_eq!(
+            objects.footprint_obstacle_type(owner, 4, Some(Default::default())),
+            6
+        );
+        objects.change_footprint_lock(owner, Add(1, 0));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 0);
+        objects.change_footprint_lock(owner, Add(1, 7));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 6);
+        assert_eq!(
+            objects.footprint_obstacle_type(
+                owner,
+                4,
+                Some(FootprintRouteContext {
+                    ignored_owners: &[owner],
+                    ..context
+                })
+            ),
+            0
+        );
+        objects.change_footprint_lock(owner, Remove(1, 7));
+        objects.change_footprint_lock(owner, Add(0, 0));
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 6);
+        objects.change_footprint_lock(owner, Clear);
+        assert_eq!(objects.footprint_obstacle_type(owner, 4, Some(context)), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn set_model_compares_with_the_model_component_key() -> Result<()> {
+        use appearance::Appearance;
+        let key = |instance| Tgi {
+            type_id: 0x0166_1233,
+            group: 1,
+            instance,
+        };
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, None)])?;
+        world.restore_appearance(
+            1,
+            Appearance {
+                model_source: Some(key(5)),
+                bounds_source: None,
+                ..Appearance::from_catalog(true, true)
+            },
+        );
+        world.restore_appearance(2, Appearance::from_catalog(false, true));
+        let proxy = |instance| Tgi {
+            type_id: 0x7368_84f1,
+            ..key(instance)
+        };
+        assert_eq!(
+            world.set_model_source(1, key(5), Some(proxy(5))),
+            Some(false)
+        );
+        assert_eq!(world.model_bounds_source(1), None);
+        assert_eq!(
+            world.set_model_source(1, key(6), Some(proxy(6))),
+            Some(true)
+        );
+        assert_eq!(world.saved_model_source(1), Some(key(6)));
+        assert_eq!(world.model_bounds_source(1), Some(proxy(6)));
+        // Unreadable bounds keep the previous ones.
+        assert_eq!(world.set_model_source(1, key(7), None), Some(true));
+        assert_eq!(world.saved_model_source(1), Some(key(7)));
+        assert_eq!(world.model_bounds_source(1), Some(proxy(6)));
+        assert_eq!(world.set_model_source(2, key(6), None), None);
+        assert_eq!(world.set_model_source(3, key(6), None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_pump_delivers_city_hall_blend_and_publishes_dirty_weight() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let guid = 0x2a9e0050b9d0a980;
+        let default = 0x2ea8fb98;
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(
+            guid,
+            Appearance::from_saved(Some(default), Some((0, u32::MAX))),
+        );
+        for duration in [1., 0.] {
+            let change = world.update_appearance(
+                guid,
+                Command::Material {
+                    name: default,
+                    duration,
+                    transition: true,
+                },
+            );
+            assert!(!change.material);
+        }
+        assert_eq!(world.model_draw_state(guid).unwrap().blend_weight, None);
+        world.advance_material_blends(0.005);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().blend_weight,
+            Some(0.5)
+        );
+        world.advance_material_blends(0.005);
+        let draw = world.model_draw_state(guid).unwrap();
+        assert_eq!((draw.blend_weight, draw.revision), (Some(1.), 2));
+        world.advance_material_blends(1.);
+        assert_eq!(world.model_draw_state(guid).unwrap().revision, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_draw_queue_binds_selected_triangles_and_shader_textures() -> Result<()> {
+        use appearance::{Appearance, CatalogMaterials, Command};
+        use oh_formats::rcol::{mlod::GeometryVariant, MaterialVariant, TextureBinding};
+        let guid = 41;
+        let tex = Tgi {
+            type_id: 1,
+            group: 0,
+            instance: 9,
+        };
+        let material = MaterialVariant {
+            lod: tex,
+            name: 7,
+            group: 0,
+            material: Tgi { type_id: 2, ..tex },
+            textures: vec![TextureBinding {
+                parameter: oh_formats::rcol::DIFFUSE_MAP,
+                texture: tex,
+            }],
+        };
+        let geometry = GeometryVariant {
+            lod: tex,
+            name: 5,
+            group: 0,
+            indices: vec![3, 2, 1],
+        };
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        let base = GeometryVariant {
+            name: 0,
+            indices: vec![1, 2, 3],
+            ..geometry.clone()
+        };
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![material.clone()].into(),
+                geometry: vec![geometry.clone()].into(),
+                base_geometry: vec![base.clone()].into(),
+            },
+        );
+        assert!(world.can_bind_geometry(guid, 5));
+        assert!(world.can_bind_geometry(guid, 77));
+        assert!(!world.can_bind_material(guid, 7, |_| false));
+        assert!(world.can_bind_material(guid, 7, |key| key == tex));
+        world.update_appearance(guid, Command::Geometry(5));
+        world.update_appearance(
+            guid,
+            Command::Material {
+                name: 7,
+                transition: true,
+                duration: 0.,
+            },
+        );
+        let opacity = world.update_appearance(
+            guid,
+            Command::Opacity {
+                target: 1.,
+                duration: 0.,
+            },
+        );
+        assert_eq!(opacity.opacity, None);
+        assert!(world
+            .model_draw_state(guid)
+            .unwrap()
+            .bound_geometry
+            .is_empty());
+        world.advance_material_blends(0.01);
+        let draw = world.model_draw_state(guid).unwrap();
+        assert_eq!(draw.bound_geometry, [geometry]);
+        assert_eq!(draw.bound_materials, [material]);
+        assert_eq!(draw.blend_weight, Some(1.));
+        world.update_appearance(guid, Command::Geometry(77));
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(guid).unwrap().bound_geometry, [base]);
+        let fade = world.update_appearance(
+            guid,
+            Command::Opacity {
+                target: 0.5,
+                duration: 2.,
+            },
+        );
+        assert_eq!(fade.opacity, Some(2.));
+        assert_eq!(world.model_draw_state(guid).unwrap().opacity, None);
+        world.advance_material_blends(0.);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().opacity,
+            Some(super::appearance::OpacityMessage {
+                duration: 2.,
+                force: false,
+                start_argb: 0x00ff_ffff,
+                target_argb: 0x80ff_ffff,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snow_reaches_children_only_when_the_aggregate_changes() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;
+        for guid in [1, 2] {
+            world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        }
+        world.restore_snow_reasons(1, false, false);
+        assert_eq!(world.set_leaf_snow(1, false, true), Some(true));
+        assert_eq!(world.set_leaf_snow(1, false, true), Some(false));
+        assert_eq!(world.snow_blocked(1), Some(true));
+        // The child keeps its own catalog reason and takes the parent's aggregate.
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), true, true),
+            Some(true)
+        );
+        assert_eq!(world.snow_blocked(2), Some(true));
+        assert_eq!(world.set_leaf_snow(1, true, true), Some(true));
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(true), false, true),
+            Some(false)
+        );
+        assert_eq!(world.snow_blocked(2), Some(true));
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), false, true),
+            Some(true)
+        );
+        assert_eq!(world.snow_blocked(2), Some(false));
+        // An effect child keeps the catalog reason it already has.
+        assert_eq!(world.inherit_parent_snow(2, None, true, true), Some(true));
+        assert_eq!(world.inherit_parent_snow(2, None, false, true), Some(true));
+        world.exclude_snow_scene(2);
+        assert_eq!(
+            world.inherit_parent_snow(2, Some(false), true, true),
+            Some(false)
+        );
+        assert_eq!(world.snow_blocked(9), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ghost_state_is_kept_in_visual_state() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(5, None), object(6, None)])?;
+        world.restore_appearance(5, Appearance::from_catalog(true, true));
+        world.restore_appearance(6, Appearance::from_catalog(true, false));
+        assert!(world.set_ghost_state(5, 23, 0x2010));
+        assert!(!world.set_ghost_state(6, 23, 0x2010));
+        let entity = world
+            .entity_for_handle(world.handle_for_guid(5).unwrap())
+            .unwrap();
+        let visual = world
+            .world
+            .get::<Appearance>(entity)
+            .unwrap()
+            .visual
+            .unwrap();
+        assert_eq!(visual.ghost, [23, 0x2010]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_active_lot_bit_lives_in_visual_state() -> Result<()> {
+        use super::appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(5, None), object(6, None)])?;
+        world.restore_appearance(5, Appearance::from_catalog(true, true));
+        world.restore_appearance(6, Appearance::from_catalog(true, false));
+        assert_eq!(world.on_active_lot(5), Some(false));
+        assert_eq!(world.set_on_active_lot(5, true), Some(true));
+        assert_eq!(world.set_on_active_lot(5, true), Some(false));
+        assert_eq!(world.on_active_lot(5), Some(true));
+        assert_eq!(world.set_on_active_lot(6, true), None);
+        assert_eq!(world.set_on_active_lot(7, true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn alien_and_tan_fixups_are_stored_on_the_model() -> Result<()> {
+        use super::appearance::{Appearance, ALIEN_FIXUP, FROSTED_GLASS, TAN_FIXUP};
+        let owner = 78;
+        let mut world = NativeObjects::from_saved([object(owner, None)])?;
+        assert!(!world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
+        world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        assert!(world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
+        assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.5; 9], true));
+        assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.25; 9], true));
+        assert!(world.set_visual_fixup(owner, FROSTED_GLASS, vec![], false));
+        let draw = world.model_draw_state(owner).unwrap();
+        assert!(draw.tan_fixup_female);
+        assert_eq!(
+            draw.visual_overrides.iter().collect::<Vec<_>>(),
+            [
+                (&ALIEN_FIXUP, &vec![]),
+                (&FROSTED_GLASS, &vec![]),
+                (&TAN_FIXUP, &vec![0.25; 9])
+            ]
+        );
+        assert!(world.remove_visual_override(owner, 6));
+        assert!(world.remove_visual_override(owner, 8));
+        assert!(world.remove_visual_override(owner, 10));
+        assert!(world
+            .model_draw_state(owner)
+            .unwrap()
+            .visual_overrides
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn vehicle_visual_commands_update_the_selected_model_properties() -> Result<()> {
+        use super::appearance::{Appearance, ModelDrawState};
+        let owner = 77;
+        let mut world = NativeObjects::from_saved([object(owner, None)])?;
+        assert!(!world.remove_visual_override(owner, 8));
+        world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        let entity = world
+            .entity_for_handle(world.handle_for_guid(owner).unwrap())
+            .unwrap();
+        {
+            let mut draw = world.world.get_mut::<ModelDrawState>(entity).unwrap();
+            draw.visual_overrides.insert(0x0d64_6e03, vec![]);
+            draw.visual_overrides.insert(0x2463_ae7d, vec![2.]);
+        }
+        world.propagate_fade(owner, true);
+        world.propagate_fade(owner, true);
+        assert_eq!(world.model_draw_state(owner).unwrap().revision, 1);
+        assert!(world.set_never_fade(owner, true));
+        assert!(!world.set_never_fade(owner, true));
+        assert!(world.model_draw_state(owner).unwrap().never_fade);
+        assert!(world.set_never_fade(owner, false));
+        assert_eq!(world.model_draw_state(owner).unwrap().revision, 3);
+        assert!(!world.set_never_fade(owner + 1, true));
+        assert!(world.remove_visual_override(owner, 8));
+        assert!(!world.restore_snow_reasons(owner, false, false));
+        world.set_leaf_snow(owner, false, true);
+        let draw = world.model_draw_state(owner).unwrap();
+        assert!(draw.propagate_fade);
+        assert_eq!(
+            draw.visual_overrides.keys().copied().collect::<Vec<_>>(),
+            [0x2463_ae7d]
+        );
+        assert_eq!(draw.shader_switches.get(&0x7bfe_f7db), Some(&true));
+        assert_eq!(draw.shader_switches.get(&0x38dd_71a4), Some(&true));
+        assert!(world.restore_snow_reasons(owner, false, true));
+        world.set_leaf_snow(owner, true, true);
+        assert_eq!(
+            world
+                .model_draw_state(owner)
+                .unwrap()
+                .shader_switches
+                .get(&0x7bfe_f7db),
+            Some(&true)
+        );
+        world.restore_snow_reasons(owner, false, false);
+        world.set_leaf_snow(owner, false, true);
+        world.set_leaf_snow(owner, true, true);
+        assert_eq!(
+            world
+                .model_draw_state(owner)
+                .unwrap()
+                .shader_switches
+                .get(&0x7bfe_f7db),
+            Some(&false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_shadow_requests_need_a_model_component() -> Result<()> {
+        let mut modeled = object(1, None);
+        modeled.spatial.model = true;
+        let mut world = NativeObjects::from_saved([modeled, object(2, None)])?;
+        assert_eq!(world.drop_shadow(1), None);
+        assert!(world.set_drop_shadow(1, false));
+        assert_eq!(world.drop_shadow(1), Some(false));
+        assert!(world.set_drop_shadow(1, true));
+        assert_eq!(world.drop_shadow(1), Some(true));
+        assert!(!world.set_drop_shadow(2, false));
+        assert!(!world.set_drop_shadow(9, false));
+        assert_eq!(world.drop_shadow(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_footprints_are_stored_in_the_owner_frame() -> Result<()> {
+        use super::DynamicFootprintKind::{Discourage, Private};
+
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let mut owner = object(1, None);
+        owner.transform.as_mut().unwrap().rotation = [0.0, half, 0.0, half];
+        let mut plain = object(2, None);
+        plain.spatial.footprint = false;
+        owner.spatial.footprint = true;
+        let mut world = NativeObjects::from_saved([owner, plain])?;
+        let discourage = Discourage {
+            high_impassable: true,
+            placement: false,
+        };
+        // Owner at (1, 2, 3) turned a quarter about Y: local +Z points to world +X.
+        let square = [
+            [2.0, 0.0, 3.0],
+            [1.0, 0.0, 4.0],
+            [0.0, 0.0, 3.0],
+            [1.0, 0.0, 2.0],
+        ];
+        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2]));
+        assert!(!world.add_dynamic_footprint(9, discourage, &square));
+        assert!(!world.add_dynamic_footprint(2, discourage, &square));
+        assert!(world.add_dynamic_footprint(2, Private, &square));
+        assert!(world.add_dynamic_footprint(1, discourage, &square));
+        let (points, kind) = world.dynamic_footprint(1, false).context("contour")?;
+        assert_eq!(kind, discourage);
+        let expected = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        for (point, expected) in points.iter().zip(expected) {
+            assert!(
+                point
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+                "{point:?}"
+            );
+        }
+        assert!(world.dynamic_footprint(1, true).is_none());
+        assert_eq!(world.remove_dynamic_footprint(1, discourage), Some(true));
+        assert_eq!(world.remove_dynamic_footprint(1, discourage), Some(false));
+        assert!(world.dynamic_footprint(1, false).is_none());
+        assert_eq!(world.remove_dynamic_footprint(2, discourage), None);
+        assert_eq!(world.remove_dynamic_footprint(2, Private), Some(true));
+        assert_eq!(world.remove_dynamic_footprint(9, Private), None);
+        Ok(())
+    }
+
+    fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
+        NativeObjectState {
+            guid,
+            group: 10,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: Some(Tgi {
+                type_id: 1,
+                group: 2,
+                instance: 3,
+            }),
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            location: None,
+            transform: Some(NativeTransform {
+                position: [1.0, 2.0, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: parent.map(|guid| NativeParent {
+                    guid,
+                    slot_hash: 4,
+                    flags: [5, 6],
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn effect_slot_attachment_preserves_offsets_and_bone_following() -> Result<()> {
+        use super::{attachment::NativeSlotFrame, effect::Effect};
+
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        let effect = world.insert_dynamic(object(2, None))?;
+        assert!(world.insert_effect(2, Effect::new("fixture".into())));
+        let mut child = NativeTransform {
+            position: [1., 2., 3.],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 1,
+                slot_hash: 7,
+                flags: [1, 0],
+            }),
+        };
+        let frame = NativeSlotFrame {
+            matrix: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
+            bone_hash: 0,
+            resting_bone_frame: None,
+        };
+        assert!(world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert_eq!(world.world_pose(2).unwrap().position, [4., 7., 10.]);
+
+        child.position = [0.; 3];
+        assert!(!world.attach_effect_to_saved_slot(2, child, frame));
+        assert_eq!(world.world_pose(2).unwrap().position, [3., 5., 7.]);
+        child.parent.as_mut().unwrap().slot_hash = 8;
+        assert!(world.attach_effect_to_saved_slot(
+            2,
+            child,
+            NativeSlotFrame {
+                bone_hash: 8,
+                ..frame
+            }
+        ));
+        assert_eq!(world.get(effect).unwrap().transform, Some(child));
+        assert!(world.world_pose(2).is_none());
+        assert!(!world.attach_effect_to_saved_slot(
+            2,
+            child,
+            NativeSlotFrame {
+                bone_hash: 8,
+                resting_bone_frame: Some([[2., 0., 0., 5.], [0., 1., 0., 0.], [0., 0., 1., 0.]]),
+                ..frame
+            }
+        ));
+        assert_eq!(world.world_pose(2).unwrap().position, [10., 5., 7.]);
+        world.invalidate_resting_attachment_bones(1);
+        assert!(world.world_pose(2).is_none());
+        assert!(world.remove_dynamic(effect));
+        assert!(world.handle_for_guid(2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn steering_debug_identifier_follows_the_native_entity() -> Result<()> {
+        let mut saved = object(1, None);
+        saved.spatial.steering = true;
+        let mut native = NativeObjects::from_saved([saved])?;
+        let mut dynamic = object(2, None);
+        dynamic.spatial.steering = true;
+        let handle = native.insert_dynamic(dynamic.clone())?;
+        native.insert_dynamic(object(3, None))?;
+
+        native.set_steering_debug_identifier(1, b"saved".to_vec());
+        native.set_steering_debug_identifier(2, b"first".to_vec());
+        native.set_steering_debug_identifier(2, b"second".to_vec());
+        native.set_steering_debug_identifier(3, b"unavailable".to_vec());
+        native.set_steering_debug_identifier(0, b"invalid".to_vec());
+        assert_eq!(native.steering_debug_identifier(1), Some(b"saved".as_ref()));
+        assert_eq!(
+            native.steering_debug_identifier(2),
+            Some(b"second".as_ref())
+        );
+        assert_eq!(native.steering_debug_identifier(3), None);
+        assert_eq!(native.steering_debug_identifier(0), None);
+
+        native.set_steering_debug_identifier(2, Vec::new());
+        assert_eq!(native.steering_debug_identifier(2), Some([].as_ref()));
+        assert!(native.remove_dynamic(handle));
+        native.insert_dynamic(dynamic)?;
+        assert_eq!(native.steering_debug_identifier(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn vehicle_route_settings_follow_the_steering_component() -> Result<()> {
+        use super::vehicle::{RouteSoundSpec, VehicleRouteUpdate};
+
+        let mut saved = object(1, None);
+        saved.spatial.steering = true;
+        let mut world = NativeObjects::from_saved([saved, object(3, None)])?;
+        let mut dynamic = object(2, None);
+        dynamic.spatial.steering = true;
+        let handle = world.insert_dynamic(dynamic.clone())?;
+
+        let defaults = world.vehicle_route_settings(1).unwrap().clone();
+        assert_eq!(defaults.speed, 5.0);
+        assert_eq!(defaults.acceleration, 5.0);
+        assert_eq!(defaults.fade_priority, 0);
+        assert_eq!(defaults.audio, RouteSoundSpec::default());
+
+        let pickup = RouteSoundSpec {
+            start_loop: "veh_start_loop_pickup".encode_utf16().collect(),
+            stop: "veh_stop_pickup".encode_utf16().collect(),
+        };
+        world.update_vehicle_route(2, VehicleRouteUpdate::Speed(35.0));
+        world.update_vehicle_route(2, VehicleRouteUpdate::Acceleration(9.0));
+        world.update_vehicle_route(2, VehicleRouteUpdate::FadePriority(10));
+        world.update_vehicle_route(2, VehicleRouteUpdate::Sound(pickup.clone()));
+        let configured = world.vehicle_route_settings(2).unwrap();
+        assert_eq!(configured.speed, 35.0);
+        assert_eq!(configured.acceleration, 9.0);
+        assert_eq!(configured.fade_priority, 10);
+        assert_eq!(configured.audio, pickup);
+        assert_eq!(world.vehicle_route_settings(1), Some(&defaults));
+
+        world.update_vehicle_route(2, VehicleRouteUpdate::Sound(RouteSoundSpec::default()));
+        assert_eq!(
+            world.vehicle_route_settings(2).unwrap().audio,
+            RouteSoundSpec::default()
+        );
+        for guid in [0, 3] {
+            world.update_vehicle_route(guid, VehicleRouteUpdate::Speed(35.0));
+            assert!(world.vehicle_route_settings(guid).is_none());
+        }
+        assert!(world.remove_dynamic(handle));
+        world.insert_dynamic(dynamic)?;
+        assert_eq!(world.vehicle_route_settings(2), Some(&defaults));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_position_updates_world_pose_and_respects_translation_tolerance() -> Result<()> {
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let mut moved = object(51, None);
+        let start = [0., 3., 4.];
+        let rotation = [0., 1., 0., 0.];
+        moved.transform = Some(NativeTransform {
+            position: start,
+            rotation,
+            parent: None,
+        });
+        moved.location = Some(NativeLocation {
+            x: 0.,
+            z: 0.,
+            level: 0,
+            flags: 0x82,
+        });
+        let handle = scene.insert_dynamic(moved)?;
+        assert!(scene.set_dynamic_position(handle, start));
+        assert_eq!(scene.get(handle).unwrap().location.unwrap().flags, 0x82);
+        assert!(scene.set_dynamic_position(handle, [1. / 65536., 3., 4.]));
+        assert_eq!(scene.world_pose(51).unwrap().position, start);
+        assert_eq!(scene.get(handle).unwrap().location.unwrap().flags, 2);
+        let end = [5., 6., 7.];
+        assert!(scene.set_dynamic_position(handle, end));
+        let pose = scene.world_pose(51).unwrap();
+        assert_eq!(pose.position, end);
+        assert_eq!(pose.transform_point([0., 0., 1.]), [5., 6., 6.]);
+        assert_eq!(
+            scene.get(handle).unwrap().transform.unwrap().rotation,
+            rotation
+        );
+        assert!(!scene.set_dynamic_position(handle, [f32::NAN, 1., 2.]));
+        assert_eq!(scene.world_pose(51).unwrap().position, end);
+        assert!(!scene.set_dynamic_position(scene.handle_for_guid(50).unwrap(), end));
+        assert!(scene.remove_dynamic(handle));
+        assert!(!scene.set_dynamic_position(handle, end));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_rotation_keeps_turns_within_the_quaternion_tolerance() -> Result<()> {
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let mut turned = object(52, None);
+        turned.transform = Some(NativeTransform {
+            position: [5., 6., 7.],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        });
+        let handle = scene.insert_dynamic(turned)?;
+        // The opposite quaternion is the same rotation.
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., -0., 0., -1.]),
+            Some(false)
+        );
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., 1. / 131_072., 0., 1.]),
+            Some(false)
+        );
+        assert_eq!(
+            scene.get(handle).unwrap().transform.unwrap().rotation,
+            [0., 0., 0., 1.]
+        );
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., half, 0., half]),
+            Some(true)
+        );
+        let pose = scene.world_pose(52).unwrap();
+        assert_eq!(pose.position, [5., 6., 7.]);
+        let forward = pose.transform_point([0., 0., 1.]);
+        assert!((forward[0] - 6.).abs() < 1e-6 && (forward[2] - 7.).abs() < 1e-6);
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [f32::NAN, 0., 0., 1.]),
+            None
+        );
+        assert_eq!(
+            scene.set_dynamic_rotation(scene.handle_for_guid(50).unwrap(), [0., 0., 0., 1.]),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn materializes_placements_and_rejects_stale_handles() -> Result<()> {
+        let guid = 0x1234_5678_0000_0000;
+        let parent = object(guid, None);
+        let mut child = object(guid + 1, Some(parent.guid));
+        child.group += 1;
+        let scene = NativeObjects::from_saved([child.clone(), parent.clone()])?;
+        let child_handle = scene.handle_for_guid(child.guid).context("child handle")?;
+        let parent_handle = scene
+            .handle_for_guid(parent.guid)
+            .context("parent handle")?;
+
+        assert_eq!(scene.len(), 2);
+        assert!(scene.iter().eq([&child, &parent]));
+        assert_eq!(scene.world().entities().len(), 2);
+        assert_ne!(child_handle, parent_handle);
+        assert_ne!(child_handle, 0);
+        assert_ne!(child_handle, INVALID_NATIVE_OBJECT);
+        assert_eq!(scene.get(child_handle), Some(&child));
+        assert_eq!(scene.get(parent_handle), Some(&parent));
+        assert_eq!(scene.get(INVALID_NATIVE_OBJECT), None);
+
+        let replacement = NativeObjects::from_saved([parent])?;
+        assert_eq!(replacement.get(parent_handle), None);
+        assert!(replacement.handle_for_guid(guid).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamically_inserted_objects_can_be_rolled_back_without_reusing_handles() -> Result<()> {
+        let parent = object(20, None);
+        let child = object(21, Some(parent.guid));
+        let mut scene = NativeObjects::from_saved([child.clone(), parent.clone()])?;
+        let saved_handle = scene
+            .handle_for_guid(parent.guid)
+            .context("parent handle")?;
+        let saved_pose = scene.world_pose(parent.guid);
+
+        // Reserving a range for another world leaves a gap in this world's handles.
+        let other = NativeObjects::from_saved([object(100, None)])?;
+        let foreign = other.handle_for_guid(100).context("other world handle")?;
+        let added = object(22, None);
+        let first = scene.insert_dynamic(added.clone())?;
+        assert!(first > foreign && first != INVALID_NATIVE_OBJECT);
+        assert_eq!(scene.handle_for_guid(added.guid), Some(first));
+        assert_eq!(scene.get(first), Some(&added));
+        assert_eq!(
+            scene.world_pose(added.guid).map(|pose| pose.position),
+            added.world_position(),
+        );
+        assert_eq!(scene.world().entities().len(), 3);
+        assert!(scene.iter().eq([&child, &parent, &added]));
+        assert!(!scene.remove_dynamic(saved_handle));
+        assert!(!scene.remove_dynamic(foreign));
+        assert_eq!(scene.get(foreign), None);
+
+        let later = object(23, None);
+        let later_handle = scene.insert_dynamic(later.clone())?;
+        assert!(scene.iter().eq([&child, &parent, &added, &later]));
+        assert!(scene.remove_dynamic(first));
+        assert!(!scene.remove_dynamic(first));
+        assert_eq!(scene.get(first), None);
+        assert_eq!(scene.world_pose(added.guid), None);
+        assert_eq!(scene.handle_for_guid(added.guid), None);
+        assert_eq!(scene.world_pose(parent.guid), saved_pose);
+        assert_eq!(scene.get(saved_handle), Some(&parent));
+        assert_eq!(scene.world().entities().len(), 3);
+        assert_eq!(scene.len(), 3);
+        assert_eq!(scene.get(later_handle), Some(&later));
+        assert!(scene.iter().eq([&child, &parent, &later]));
+
+        let second = scene.insert_dynamic(added)?;
+        assert!(second > later_handle);
+        assert_eq!(scene.get(first), None);
+        assert!(scene.get(second).is_some());
+
+        let mut empty = NativeObjects::from_saved([])?;
+        let unique = empty.insert_dynamic(object(23, None))?;
+        assert!(!empty.is_empty());
+        assert!(empty.remove_dynamic(unique));
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_leaf_removal_is_idempotent_and_preserves_other_handles() -> Result<()> {
+        let parent = object(71, None);
+        let child = object(72, Some(parent.guid));
+        let sibling = object(73, None);
+        let mut scene = NativeObjects::from_saved([parent, child, sibling])?;
+        let parent = scene.handle_for_guid(71).context("parent handle")?;
+        let child = scene.handle_for_guid(72).context("child handle")?;
+        let sibling = scene.handle_for_guid(73).context("sibling handle")?;
+        assert!(!scene.remove_saved_leaf(parent));
+        assert!(scene.remove_saved_leaf(child));
+        assert!(!scene.remove_saved_leaf(child));
+        assert!(scene.get(child).is_none() && scene.world_pose(72).is_none());
+        assert_eq!(scene.handle_for_guid(73), Some(sibling));
+        assert!(scene.iter().map(|object| object.guid).eq([71, 73]));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_insert_rejects_invalid_identity_and_preserves_the_registry() -> Result<()> {
+        let saved = object(1, None);
+        let mut scene = NativeObjects::from_saved([saved.clone()])?;
+        let mut managed = object(7, None);
+        managed.managed_record = Some(9);
+        let mut bad_transform = object(8, None);
+        bad_transform.transform.as_mut().unwrap().position[0] = f32::NAN;
+        for invalid in [
+            object(0, None),
+            saved.clone(),
+            object(5, Some(saved.guid)),
+            managed,
+            bad_transform,
+        ] {
+            assert!(scene.insert_dynamic(invalid).is_err());
+        }
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene.world().entities().len(), 1);
+        assert!(scene.iter().eq([&saved]));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_registration_keeps_selected_manager_and_world_pose_together() -> Result<()> {
+        let mut state = object(51, None);
+        state.transform = None;
+        state.destination_frame = None;
+        let guid = state.guid;
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let handle = scene.insert_dynamic(state)?;
+        let transform = NativeTransform {
+            position: [33.0, 12.0, 18.0],
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            parent: None,
+        };
+        assert!(scene.place_dynamic(handle, 5, Some(transform)));
+        assert_eq!(scene.get(handle).unwrap().group, 5);
+        assert_eq!(
+            scene.get(handle).unwrap().world_transform(),
+            Some(transform)
+        );
+        let pose = scene.world_pose(guid).unwrap();
+        assert_eq!(pose.transform_point([0.0, 0.0, 1.0]), [33.0, 12.0, 17.0]);
+
+        let invalid = NativeTransform {
+            position: [0.0, 0.0, f32::NAN],
+            ..transform
+        };
+        assert!(!scene.place_dynamic(handle, 6, Some(invalid)));
+        assert_eq!(scene.get(handle).unwrap().group, 5);
+        assert_eq!(scene.world_pose(guid), Some(pose));
+        assert!(!scene.place_dynamic(scene.handle_for_guid(50).unwrap(), 6, None));
+        Ok(())
+    }
+
+    #[test]
+    fn projects_detached_placements_only_from_known_frames() {
+        let mut placed = object(1, None);
+        placed.group_origin = [10.0, 20.0, 30.0];
+        placed.group_heading = 0.25;
+        placed.transform.as_mut().unwrap().position = [12.0, 22.0, 33.0];
+        placed.destination_frame = Some(NativeGroupFrame {
+            origin: placed.group_origin,
+            heading: placed.group_heading,
+        });
+        assert_eq!(placed.world_transform(), placed.transform);
+
+        placed.destination_frame = Some(NativeGroupFrame {
+            origin: [100.0, 200.0, 300.0],
+            heading: placed.group_heading + std::f32::consts::FRAC_PI_2,
+        });
+        let moved = placed.world_transform().unwrap();
+        assert_eq!(moved.position, [103.0, 202.0, 298.0]);
+        assert_eq!(placed.world_position(), Some(moved.position));
+        let quarter_turn_component = std::f32::consts::FRAC_1_SQRT_2;
+        for (actual, expected) in moved.rotation.into_iter().zip([
+            0.0,
+            quarter_turn_component,
+            0.0,
+            quarter_turn_component,
+        ]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+
+        placed.transform.as_mut().unwrap().rotation =
+            [quarter_turn_component, 0.0, 0.0, quarter_turn_component];
+        let rotated = placed.world_transform().unwrap().rotation;
+        for (actual, expected) in rotated.into_iter().zip([0.5, 0.5, -0.5, 0.5]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+
+        placed.destination_frame = None;
+        assert_eq!(placed.world_transform(), None);
+        assert_eq!(object(2, Some(1)).world_position(), None);
+    }
+
+    #[test]
+    fn composes_static_slots_in_parent_and_child_order() -> Result<()> {
+        let mut root = object(1, None);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        root.transform.as_mut().unwrap().rotation = [0.0, q, 0.0, q];
+        let mut child = object(2, Some(1));
+        let local = child.transform.as_mut().unwrap();
+        local.parent.as_mut().unwrap().flags = [1, 0];
+        local.position = [0.0, 1.0, 0.0];
+        local.rotation = [q, 0.0, 0.0, q];
+        let mut grandchild = object(3, Some(2));
+        let local = grandchild.transform.as_mut().unwrap();
+        local.parent.as_mut().unwrap().flags = [1, 0];
+        local.position = [0.0, 1.0, 0.0];
+        let mut dynamic = object(4, Some(1));
+        dynamic
+            .transform
+            .as_mut()
+            .unwrap()
+            .parent
+            .as_mut()
+            .unwrap()
+            .flags = [1, 1];
+
+        let slot = [
+            [0.0, -1.0, 0.0, 3.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let offset = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let objects = [grandchild, dynamic, child, root];
+        let world = NativeObjects::from_saved_with_slots(
+            objects.clone(),
+            [((1, 4), slot), ((2, 4), offset)],
+        )?;
+        let assert_vector = |actual: [f32; 3], expected: [f32; 3]| {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+        };
+        let child = world.world_pose(2).context("child pose")?;
+        assert_vector(child.position, [2.0, 4.0, 1.0]);
+        assert_vector(child.up, [1.0, 0.0, 0.0]);
+        assert_vector(child.transform_point([0.0, 1.0, 1.0]), [3.0, 4.0, 0.0]);
+        let grandchild = world.world_pose(3).context("grandchild pose")?;
+        assert_vector(grandchild.position, [3.0, 4.0, 0.0]);
+        assert_vector(grandchild.up, child.up);
+        assert!(world.world_pose(4).is_none());
+        assert!(world.world_pose(999).is_none());
+
+        let unknown = NativeObjects::from_saved(objects.clone())?;
+        assert!(unknown.world_pose(2).is_none());
+        assert!(unknown.world_pose(3).is_none());
+
+        let ambiguous = NativeObjects::from_saved_with_slots(
+            objects.clone(),
+            [((1, 4), slot), ((1, 4), slot), ((2, 4), offset)],
+        )?;
+        assert!(ambiguous.world_pose(2).is_none());
+        assert!(ambiguous.world_pose(3).is_none());
+
+        let mut invalid = slot;
+        invalid[1][2] = f32::NAN;
+        let nonfinite = NativeObjects::from_saved_with_slots(objects, [((1, 4), invalid)])?;
+        assert!(nonfinite.world_pose(2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_deep_static_slot_chains_without_recursion() -> Result<()> {
+        const COUNT: u64 = 16_384;
+        let objects = (1..=COUNT).rev().map(|id| {
+            let mut saved = object(id, id.checked_sub(1).filter(|&parent| parent != 0));
+            let transform = saved.transform.as_mut().unwrap();
+            transform.position = [1.0, 0.0, 0.0];
+            if let Some(parent) = &mut transform.parent {
+                parent.flags = [1, 0];
+            }
+            saved
+        });
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let slots = (1..COUNT).map(|parent| ((parent, 4), identity));
+        let world = NativeObjects::from_saved_with_slots(objects, slots)?;
+        let last = world.world_pose(COUNT).context("deep chain pose")?;
+        assert_eq!(last.position, [COUNT as f32, 0.0, 0.0]);
+        assert_eq!(last.up, [0.0, 1.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_placement_graphs() {
+        assert!(NativeObjects::from_saved([object(0, None)]).is_err());
+        assert!(NativeObjects::from_saved([object(1, None), object(1, None)]).is_err());
+        assert!(NativeObjects::from_saved([object(1, Some(2))]).is_err());
+        assert!(NativeObjects::from_saved([object(1, Some(2)), object(2, Some(1))]).is_err());
+
+        let mut nonfinite = object(1, None);
+        nonfinite.transform.as_mut().unwrap().rotation[2] = f32::NAN;
+        assert!(NativeObjects::from_saved([nonfinite]).is_err());
+    }
+}

@@ -1,0 +1,369 @@
+//! Per-object footprint area state behind the World footprint imports.
+//!
+//! See `docs/scriptcore/World.md`, section «Следы объектов».
+
+use oh_dbpf::Tgi;
+use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+
+/// Footprint state stored in one saved placement, with its resource keys resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedFootprint {
+    /// Resources of the placement list and the slot list; `None` for an empty key.
+    pub(crate) resources: [Option<Tgi>; 2],
+    /// Current flag words parallel to the two lists.
+    pub(crate) states: [Vec<u32>; 2],
+}
+
+/// Area flag bit of placement areas that form the owner's routing obstacle.
+///
+/// In the P01 save the saved type-4 outline of 6 050 single-shape owners is
+/// exactly the set of their placement areas with both this bit and
+/// `AREA_ENABLED` set.
+pub(crate) const AREA_ROUTING: u32 = 0x2;
+
+/// Area names, authored flags, current flags and object-local outlines of one list.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AreaList {
+    names: Vec<u32>,
+    authored: Vec<u32>,
+    states: Vec<u32>,
+    points: Vec<Vec<[f32; 2]>>,
+}
+
+/// Both lists of a footprint component after its resources were read.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FootprintState {
+    lists: [AreaList; 2],
+    saved: [Vec<u32>; 2],
+}
+
+impl FootprintState {
+    /// Joins saved flags with the placement areas of the first resource and
+    /// the slot areas of the second. Returns `None` when a list cannot be matched.
+    ///
+    /// Without its resource a list is empty: the component's resource pointer
+    /// (`+0x28` or `+0x30`) stays null and `0x947160` skips the list, so its
+    /// saved flag words are never read.
+    pub(crate) fn new(saved: SavedFootprint, resources: [Option<&Footprint>; 2]) -> Option<Self> {
+        let [placement, slots] = resources;
+        let areas: [Option<&[Area]>; 2] = [
+            placement.map(|resource| resource.areas.as_slice()),
+            slots.map(|resource| resource.slots.as_slice()),
+        ];
+        let mut lists: [AreaList; 2] = Default::default();
+        let mut kept: [Vec<u32>; 2] = Default::default();
+        for (((list, areas), states), kept) in
+            lists.iter_mut().zip(areas).zip(saved.states).zip(&mut kept)
+        {
+            let Some(areas) = areas else {
+                continue;
+            };
+            if areas.len() != states.len() {
+                return None;
+            }
+            *list = AreaList {
+                names: areas.iter().map(|area| area.name).collect(),
+                authored: areas.iter().map(|area| area.flags).collect(),
+                states: states.clone(),
+                points: areas.iter().map(|area| area.points.clone()).collect(),
+            };
+            *kept = states;
+        }
+        Some(Self { lists, saved: kept })
+    }
+
+    /// State of a component created with its object (`0x948E20`): the
+    /// placement list takes the authored flags of the areas, and the slot
+    /// list is resized from empty, so its words are 0.
+    pub(crate) fn created(
+        resources: [Option<Tgi>; 2],
+        footprints: [Option<&Footprint>; 2],
+    ) -> Option<Self> {
+        let [placement, slots] = footprints;
+        let states = [
+            placement.map_or_else(Vec::new, |resource| {
+                resource.areas.iter().map(|area| area.flags).collect()
+            }),
+            slots.map_or_else(Vec::new, |resource| vec![0; resource.slots.len()]),
+        ];
+        Self::new(SavedFootprint { resources, states }, footprints)
+    }
+
+    /// Whether an enable request would change a flag word.
+    pub(crate) fn enable_changes(&self, name: u32, enable: bool) -> bool {
+        self.clone().enable(name, enable)
+    }
+
+    /// Whether a reset would change a flag word.
+    pub(crate) fn reset_changes(&self) -> bool {
+        self.lists.iter().any(|list| list.states != list.authored)
+    }
+
+    /// Sets or clears the enabled bit of every area with the name.
+    ///
+    /// The slot list is searched only when no placement area has the name.
+    /// Returns whether a flag word changed.
+    pub(crate) fn enable(&mut self, name: u32, enable: bool) -> bool {
+        let Some(list) = self
+            .lists
+            .iter_mut()
+            .find(|list| list.names.contains(&name))
+        else {
+            return false;
+        };
+        let mut changed = false;
+        for (state, &area) in list.states.iter_mut().zip(&list.names) {
+            if area != name {
+                continue;
+            }
+            let previous = *state;
+            if enable {
+                *state |= AREA_ENABLED;
+            } else {
+                *state &= !AREA_ENABLED;
+            }
+            changed |= *state != previous;
+        }
+        changed
+    }
+
+    /// Reports the enabled bit of the first area with the name.
+    pub(crate) fn is_enabled(&self, name: u32) -> bool {
+        self.lists.iter().find_map(|list| {
+            let index = list.names.iter().position(|&area| area == name)?;
+            Some(list.states[index] & AREA_ENABLED != 0)
+        }) == Some(true)
+    }
+
+    /// Restores the authored flags. Returns whether a flag word changed.
+    pub(crate) fn reset(&mut self) -> bool {
+        let mut changed = false;
+        for list in &mut self.lists {
+            changed |= list.states != list.authored;
+            list.states.clone_from(&list.authored);
+        }
+        changed
+    }
+
+    /// The flags still equal those the saved routing shapes were built from.
+    pub(crate) fn matches_saved(&self) -> bool {
+        self.lists
+            .iter()
+            .zip(&self.saved)
+            .all(|(list, saved)| &list.states == saved)
+    }
+
+    /// Object-local outlines of enabled routing placement areas, from the
+    /// saved flags or from the current ones.
+    pub(crate) fn routing_outlines(&self, saved: bool) -> Vec<&[[f32; 2]]> {
+        let list = &self.lists[0];
+        let states = if saved { &self.saved[0] } else { &list.states };
+        const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
+        list.points
+            .iter()
+            .zip(states)
+            .filter(|(_, &state)| state & ROUTING == ROUTING)
+            .map(|(points, _)| points.as_slice())
+            .collect()
+    }
+}
+
+/// Reads both FTPT resources, first from the saved world and then from the
+/// player's packages, and joins them with the saved flags.
+///
+/// A resource found nowhere leaves its list empty, as in the original.
+/// `Ok(None)` means a resource does not match the saved lists.
+#[cfg(native_stubs)]
+pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = read_resources(saved.resources)?;
+    Ok(FootprintState::new(
+        saved,
+        [placement.as_ref(), slots.as_ref()],
+    ))
+}
+
+/// Builds the state of a component created with an object from its OBJK keys.
+#[cfg(native_stubs)]
+pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = read_resources(resources)?;
+    Ok(FootprintState::created(
+        resources,
+        [placement.as_ref(), slots.as_ref()],
+    ))
+}
+
+#[cfg(native_stubs)]
+fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
+    use crate::{resources, save_resource_scope};
+    use anyhow::{ensure, Context};
+
+    let read = |key: Tgi| -> anyhow::Result<Option<Footprint>> {
+        ensure!(
+            key.type_id == oh_formats::footprint::TYPE_ID,
+            "footprint key {key} has the wrong type"
+        );
+        let decode = |bytes: &[u8]| {
+            oh_formats::footprint::parse(bytes).with_context(|| format!("footprint {key}"))
+        };
+        if let Some(footprint) = save_resource_scope::with_resource(&key, decode)? {
+            return Ok(Some(footprint));
+        }
+        let vfs = resources::player_vfs()?;
+        vfs.get(&key)
+            .map(|entry| decode(&vfs.read(&entry)?))
+            .transpose()
+    };
+    let mut loaded: [Option<Footprint>; 2] = Default::default();
+    for (slot, key) in loaded.iter_mut().zip(keys) {
+        if let Some(key) = key {
+            *slot = read(key)?;
+        }
+    }
+    Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(name: u32, flags: u32) -> Area {
+        Area {
+            name,
+            priority: 0,
+            flags,
+            points: Vec::new(),
+            intersection: 0,
+            surface_type: 0,
+            extra_mask: None,
+            surface_attributes: 0,
+            level_offset: 0,
+            height: None,
+            bounds: [0.0; 4],
+        }
+    }
+
+    fn resource(areas: Vec<Area>, slots: Vec<Area>) -> Footprint {
+        Footprint {
+            version: 6,
+            areas,
+            slots,
+        }
+    }
+
+    fn saved(primary: Vec<u32>, secondary: Vec<u32>) -> SavedFootprint {
+        SavedFootprint {
+            resources: [None; 2],
+            states: [primary, secondary],
+        }
+    }
+
+    #[test]
+    fn toggles_every_matching_placement_area_and_leaves_slots_alone() {
+        let placement = resource(vec![area(1, 0x7), area(2, 0x3), area(1, 0x3)], vec![]);
+        let slots = resource(vec![], vec![area(1, 0x4)]);
+        let mut state = FootprintState::new(
+            saved(vec![0x7, 0x3, 0x3], vec![0x4]),
+            [Some(&placement), Some(&slots)],
+        )
+        .expect("matching lists");
+        assert!(state.is_enabled(1));
+        assert!(state.enable(1, false));
+        assert_eq!(state.lists[0].states, [0x3, 0x3, 0x3]);
+        assert_eq!(state.lists[1].states, [0x4]);
+        assert!(!state.is_enabled(1));
+        assert!(!state.enable(1, false));
+        assert!(state.enable(1, true));
+        assert_eq!(state.lists[0].states, [0x7, 0x3, 0x7]);
+    }
+
+    #[test]
+    fn falls_back_to_slot_areas_and_reports_unknown_names_as_disabled() {
+        let slots = resource(vec![], vec![area(9, 0x0)]);
+        let mut state =
+            FootprintState::new(saved(vec![], vec![0x4]), [None, Some(&slots)]).expect("lists");
+        assert!(state.is_enabled(9));
+        assert!(state.enable(9, false));
+        assert!(!state.is_enabled(9));
+        assert!(!state.enable(5, true));
+        assert!(!state.is_enabled(5));
+    }
+
+    #[test]
+    fn reset_restores_authored_flags_and_reports_a_change_once() {
+        let placement = resource(vec![area(1, 0x6), area(2, 0x2)], vec![]);
+        let mut state =
+            FootprintState::new(saved(vec![0x2, 0x2], vec![]), [Some(&placement), None])
+                .expect("lists");
+        assert!(state.reset());
+        assert_eq!(state.lists[0].states, [0x6, 0x2]);
+        assert!(!state.reset());
+        assert!(state.enable(1, false));
+    }
+
+    #[test]
+    fn routing_outlines_follow_enabled_routing_areas() {
+        let mut first = area(1, 0x6);
+        first.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let mut second = area(2, 0x2);
+        second.points = vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]];
+        let mut third = area(3, 0x4);
+        third.points = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
+        let placement = resource(vec![first, second, third], vec![]);
+        let mut state =
+            FootprintState::new(saved(vec![0x6, 0x2, 0x4], vec![]), [Some(&placement), None])
+                .expect("lists");
+        assert_eq!(
+            state.routing_outlines(false),
+            [&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]][..]]
+        );
+        assert!(state.enable(1, false));
+        assert!(state.enable(2, true));
+        assert_eq!(
+            state.routing_outlines(false),
+            [&[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]][..]]
+        );
+        assert!(!state.matches_saved());
+        assert_eq!(state.routing_outlines(true).len(), 1);
+        assert_eq!(state.routing_outlines(true)[0][0], [0.0, 0.0]);
+        assert!(state.reset());
+        assert!(state.matches_saved());
+    }
+
+    #[test]
+    fn rejects_lists_that_do_not_match_their_resources() {
+        let placement = resource(vec![area(1, 0x6)], vec![]);
+        assert!(FootprintState::new(saved(vec![], vec![]), [Some(&placement), None]).is_none());
+        assert!(FootprintState::new(saved(vec![], vec![]), [None, None]).is_some());
+    }
+
+    #[test]
+    fn a_created_component_takes_authored_placement_flags_and_zero_slot_flags() {
+        let placement = resource(vec![area(1, 0x6), area(2, 0x2)], vec![]);
+        let slots = resource(vec![], vec![area(7, 0x4)]);
+        let state =
+            FootprintState::created([None, None], [Some(&placement), Some(&slots)]).expect("lists");
+        assert_eq!(state.lists[0].states, [0x6, 0x2]);
+        assert_eq!(state.lists[1].states, [0]);
+        assert!(state.is_enabled(1) && !state.is_enabled(7));
+        assert!(state.enable_changes(1, false));
+        assert!(!state.enable_changes(2, false));
+        assert!(state.reset_changes());
+        assert!(FootprintState::created([None, None], [None, None])
+            .is_some_and(|state| !state.reset_changes()));
+    }
+
+    #[test]
+    fn a_list_without_its_resource_is_empty_and_ignores_its_saved_flags() {
+        let slots = resource(vec![], vec![area(7, 0x4)]);
+        let mut state = FootprintState::new(saved(vec![0x6, 0x2], vec![0x4]), [None, Some(&slots)])
+            .expect("lists");
+        assert!(state.matches_saved());
+        assert!(state.routing_outlines(true).is_empty());
+        assert!(!state.enable(1, false));
+        assert!(!state.is_enabled(1));
+        assert!(state.enable(7, false));
+        assert!(!state.matches_saved());
+        assert!(state.reset());
+        assert!(state.matches_saved());
+    }
+}

@@ -1,0 +1,158 @@
+//! Sampled terrain elevations from an installed world package.
+
+use thiserror::Error;
+
+/// Resource type of the installed world's terrain heightmap.
+pub const TYPE_ID: u32 = 0x2AD1_95F2;
+/// Instance of the primary heightmap resource in group zero.
+pub const INSTANCE_ID: u64 = 1;
+
+const HEADER_SIZE: usize = 20;
+
+/// World-space ground heights on an X-major grid starting at the world origin.
+#[derive(Debug)]
+pub struct WorldHeightmap {
+    dimensions: [usize; 2],
+    height_scale: f32,
+    spacing: f32,
+    samples: Vec<u16>,
+}
+
+/// Failure to decode the supported world heightmap format.
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum WorldHeightmapError {
+    #[error("unsupported world heightmap header")]
+    Header,
+    #[error("invalid world heightmap scale or spacing")]
+    Scale,
+    #[error("world heightmap dimensions do not match its sample data")]
+    Dimensions,
+}
+
+impl WorldHeightmap {
+    /// Decodes the grid of little-endian 16-bit elevation samples.
+    pub fn parse(bytes: &[u8]) -> Result<Self, WorldHeightmapError> {
+        let (header, payload) = bytes
+            .split_at_checked(HEADER_SIZE)
+            .ok_or(WorldHeightmapError::Header)?;
+        let [width, depth, height_scale, spacing, layout] = std::array::from_fn(|index| {
+            let offset = index * 4;
+            u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap())
+        });
+        if layout != 1 {
+            return Err(WorldHeightmapError::Header);
+        }
+        let height_scale = f32::from_bits(height_scale);
+        let spacing = f32::from_bits(spacing);
+        if height_scale <= 0.0
+            || !(f32::from(u16::MAX) * height_scale).is_finite()
+            || spacing <= 0.0
+            || !spacing.is_finite()
+        {
+            return Err(WorldHeightmapError::Scale);
+        }
+        let dimensions = [width as usize, depth as usize];
+        let expected_bytes = dimensions[0]
+            .checked_mul(dimensions[1])
+            .and_then(|count| count.checked_mul(2));
+        if width < 2 || depth < 2 || expected_bytes != Some(payload.len()) {
+            return Err(WorldHeightmapError::Dimensions);
+        }
+
+        let samples = payload
+            .chunks_exact(2)
+            .map(|sample| u16::from_le_bytes([sample[0], sample[1]]))
+            .collect();
+        Ok(Self {
+            dimensions,
+            height_scale,
+            spacing,
+            samples,
+        })
+    }
+
+    /// Number of stored sample columns and rows, including the final boundary.
+    pub fn dimensions(&self) -> [usize; 2] {
+        self.dimensions
+    }
+
+    /// World-space distance between adjacent samples in either horizontal axis.
+    pub fn spacing(&self) -> f32 {
+        self.spacing
+    }
+
+    /// Interpolates ground Y from the stored elevations. Returns `None` outside the grid.
+    pub fn sample_height(&self, x: f32, z: f32) -> Option<f32> {
+        let x = f64::from(x) / f64::from(self.spacing);
+        let z = f64::from(z) / f64::from(self.spacing);
+        let [width, depth] = self.dimensions;
+        if !(0.0..=(width - 1) as f64).contains(&x) || !(0.0..=(depth - 1) as f64).contains(&z) {
+            return None;
+        }
+
+        let column = x as usize;
+        let row = z as usize;
+        let next_column = (column + 1).min(width - 1);
+        let next_row = (row + 1).min(depth - 1);
+        let horizontal = (x - column as f64) as f32;
+        let vertical = (z - row as f64) as f32;
+        let sample = |column, row| f32::from(self.samples[row * width + column]);
+        let interpolate = |a, b, fraction| a + (b - a) * fraction;
+        let top = interpolate(sample(column, row), sample(next_column, row), horizontal);
+        let bottom = interpolate(
+            sample(column, next_row),
+            sample(next_column, next_row),
+            horizontal,
+        );
+        Some(interpolate(top, bottom, vertical) * self.height_scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [2, 3, 0.25_f32.to_bits(), 0.5_f32.to_bits(), 1] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for sample in [0_u16, 4, 12, 24, 40, 48] {
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn samples_scaled_x_major_heights_in_world_coordinates() {
+        let terrain = WorldHeightmap::parse(&fixture()).unwrap();
+        assert_eq!(terrain.dimensions(), [2, 3]);
+        assert_eq!(terrain.sample_height(0.5, 0.0), Some(1.0));
+        assert_eq!(terrain.sample_height(0.0, 0.5), Some(3.0));
+        assert_eq!(terrain.sample_height(0.25, 0.25), Some(2.5));
+        assert_eq!(terrain.sample_height(0.5, 1.0), Some(12.0));
+        assert_eq!(terrain.sample_height(0.25, 1.0), Some(11.0));
+        assert_eq!(terrain.sample_height(-0.01, 0.0), None);
+        assert_eq!(terrain.sample_height(0.0, 1.01), None);
+        assert_eq!(terrain.sample_height(f32::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn rejects_malformed_headers_and_sample_lengths() {
+        let mut bytes = fixture();
+        assert!(matches!(
+            WorldHeightmap::parse(&bytes[..bytes.len() - 1]),
+            Err(WorldHeightmapError::Dimensions)
+        ));
+        bytes[12..16].copy_from_slice(&0_f32.to_le_bytes());
+        assert!(matches!(
+            WorldHeightmap::parse(&bytes),
+            Err(WorldHeightmapError::Scale)
+        ));
+        bytes[16..20].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            WorldHeightmap::parse(&bytes),
+            Err(WorldHeightmapError::Header)
+        ));
+    }
+}

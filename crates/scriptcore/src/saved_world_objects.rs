@@ -1,0 +1,721 @@
+//! Exact placement and script links from a selected saved world.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{IndexEntry, Package, Tgi};
+use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
+use oh_formats::save_objects::{SavedClass, SavedObjects};
+use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
+
+pub(crate) mod deferred_scripts;
+mod manager_order;
+pub(crate) mod resource_substitutions;
+
+const OBJN: u32 = 0x4D1A_5589;
+const LOT_KEYS: u32 = 0x05ED_1226;
+const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
+const SCRIPT: u32 = 0x2317_7498;
+const SIM: u32 = 0x2270_6efa;
+const STEERING: u32 = 0x61bd_317c;
+const FOOTPRINT: u32 = 0xc807_312a;
+const MODEL: u32 = 0x2954_e734;
+/// Native VisualState component.
+const VISUAL_STATE: u32 = 0x50b3_d17c;
+const EFFECT: u32 = 0x80d9_1e9e;
+const TREE: u32 = 0xc602_cd31;
+const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
+const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
+
+/// Saved data from which the host can construct its runtime object registry.
+#[derive(Debug)]
+pub(crate) struct SavedWorldObjects {
+    pub(crate) lot_added: Vec<u64>,
+    pub(crate) groups: Vec<SavedWorldGroup>,
+    pub(crate) objects: Vec<SavedWorldObject>,
+    pub(crate) substitution_requests: Vec<resource_substitutions::SubstitutionRequest>,
+    /// Dependency signature tables by group ID; a lot's group shares its lot ID.
+    #[cfg(native_stubs)]
+    pub(crate) group_signatures: HashMap<u64, resource_substitutions::GroupSignatures>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedWorldGroup {
+    pub(crate) key: Tgi,
+    pub(crate) data_record: usize,
+    pub(crate) origin: [f32; 3],
+    pub(crate) heading: f32,
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedWorldObject {
+    pub(crate) guid: u64,
+    pub(crate) group_id: u64,
+    pub(crate) catalog: Option<Tgi>,
+    pub(crate) preset: Option<Tgi>,
+    pub(crate) visual: Option<Tgi>,
+    pub(crate) signatures: resource_substitutions::SavedSignatures,
+    #[cfg(native_stubs)]
+    pub(crate) slots: Option<Tgi>,
+    pub(crate) transform: Option<PlacementTransform>,
+    pub(crate) location: Option<NativeLocation>,
+    pub(crate) spatial: NativeSpatialComponents,
+    pub(crate) lighting_dimmer: Option<f32>,
+    pub(crate) sacs: bool,
+    /// NOBJ indices of the drivers the saved SACS component lists.
+    #[cfg(native_stubs)]
+    pub(crate) sacs_drivers: Vec<i32>,
+    pub(crate) audio: bool,
+    #[cfg(native_stubs)]
+    pub(crate) effect: bool,
+    #[cfg(native_stubs)]
+    pub(crate) sim_component: bool,
+    pub(crate) model_material: Option<u32>,
+    pub(crate) model_source: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) animation_rig: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) animation_has_controllers: bool,
+    /// Priorities of the saved Animation tracks whose controller is present.
+    #[cfg(native_stubs)]
+    pub(crate) animation_tracks: Vec<u32>,
+    /// Outfit key of the Sim component; `None` without the component or for a null key.
+    #[cfg(native_stubs)]
+    pub(crate) sim_outfit: Option<Tgi>,
+    pub(crate) visual_state: Option<(u32, u32)>,
+    /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
+    #[cfg(native_stubs)]
+    pub(crate) footprint: Option<crate::footprints::SavedFootprint>,
+    pub(crate) script: Option<SavedScriptLink>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SavedScriptLink {
+    pub(crate) task_stack_index: i32,
+    pub(crate) managed_record: u32,
+    pub(crate) allow_catalog_class_update: bool,
+}
+
+/// Native object GUID and both indices passed to the managed save probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub(crate) struct SavedScriptBinding {
+    pub(crate) guid: u64,
+    pub(crate) managed_record: u32,
+    pub(crate) task_stack_index: i32,
+}
+
+impl SavedWorldObjects {
+    pub(crate) fn script_bindings(&self) -> impl Iterator<Item = SavedScriptBinding> + '_ {
+        self.objects.iter().filter_map(|object| {
+            object.script.map(|script| SavedScriptBinding {
+                guid: object.guid,
+                managed_record: script.managed_record,
+                task_stack_index: script.task_stack_index,
+            })
+        })
+    }
+}
+
+/// Reads all joined groups without guessing where one placement ends.
+pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<SavedWorldObjects> {
+    let mut resources = HashMap::new();
+    for entry in package.entries().iter().filter(|entry| {
+        matches!(
+            (entry.tgi.type_id, entry.tgi.group),
+            (OBJN, 0) | (LOT_KEYS, LOT_KEYS_GROUP)
+        )
+    }) {
+        ensure!(
+            resources.insert(entry.tgi, entry).is_none(),
+            "duplicate saved placement resource"
+        );
+    }
+
+    let classes: Vec<_> = graph.classes().collect();
+    let mut groups = Vec::new();
+    let mut group_records = HashMap::new();
+    let mut objects = Vec::new();
+    let mut substitution_requests = Vec::new();
+    #[cfg(native_stubs)]
+    let mut group_signatures = HashMap::new();
+    let mut guids = HashSet::new();
+    let mut task_stack_slots = HashSet::new();
+    let mut managed_records = HashSet::new();
+    for index in 0..graph.record_count() {
+        let Some((class, body)) = graph.typed_record(index) else {
+            continue;
+        };
+        if classes[class].plain_name() != Some(GROUP_CLASS) {
+            continue;
+        }
+        let (group_id, data_record) = group_identity(graph, &classes, body)
+            .with_context(|| format!("invalid saved group record {index}"))?;
+        ensure!(
+            group_records.insert(group_id, data_record).is_none(),
+            "duplicate saved object group"
+        );
+    }
+    let manager_order = manager_order::read(package)?;
+    for group_id in manager_order.placements {
+        let data_record = group_records
+            .remove(&group_id)
+            .context("native manager has no saved object group")?;
+        let key = Tgi {
+            type_id: OBJN,
+            group: 0,
+            instance: group_id,
+        };
+        let objn = read_resource(package, &resources, key).context("read saved placements")?;
+        let placements = lot::parse_placements(&objn).context("parse saved placement header")?;
+        let signatures = resource_substitutions::GroupSignatures::read(&objn)
+            .context("read saved placement dependency signatures")?;
+        let keys_key = Tgi {
+            type_id: LOT_KEYS,
+            group: LOT_KEYS_GROUP,
+            instance: group_id,
+        };
+        let key_bytes =
+            read_resource(package, &resources, keys_key).context("read saved placement keys")?;
+        let keys = lot::parse_key_table(&key_bytes).context("parse saved placement keys")?;
+        groups.push(SavedWorldGroup {
+            key,
+            data_record,
+            origin: placements.origin,
+            heading: placements.heading,
+        });
+
+        let mut row = 0usize;
+        let mut join = Ok(());
+        placements
+            .read_records(&keys, |placement| {
+                if join.is_ok() {
+                    join = (|| {
+                        let object = join_placement(
+                            graph,
+                            &classes,
+                            &keys,
+                            &signatures,
+                            group_id,
+                            placement,
+                        )?;
+                        ensure!(guids.insert(object.guid), "duplicate saved object GUID");
+                        if let Some(script) = object.script {
+                            ensure!(
+                                script.task_stack_index < 0
+                                    || task_stack_slots.insert(script.task_stack_index),
+                                "duplicate saved task-stack slot"
+                            );
+                            ensure!(
+                                managed_records.insert(script.managed_record),
+                                "multiple native placements reference the same managed record"
+                            );
+                        }
+                        substitution_requests.extend(
+                            resource_substitutions::SubstitutionRequest::from_object(&object),
+                        );
+                        objects.push(object);
+                        Ok(())
+                    })()
+                    .with_context(|| format!("join saved group {group_id:016X}, placement {row}"));
+                }
+                row += 1;
+            })
+            .with_context(|| format!("parse placements for saved group {group_id:016X}"))?;
+        join?;
+        #[cfg(native_stubs)]
+        group_signatures.insert(group_id, signatures);
+    }
+
+    ensure!(
+        !groups.is_empty(),
+        "save has no supported native object groups"
+    );
+    ensure!(
+        group_records.is_empty(),
+        "saved object group is absent from native manager lists"
+    );
+    ensure!(
+        resources.keys().filter(|key| key.type_id == OBJN).count() == groups.len(),
+        "saved placements have no managed group"
+    );
+    ensure!(
+        objects.iter().all(|object| {
+            object
+                .transform
+                .as_ref()
+                .and_then(|transform| transform.parent.as_ref())
+                .map_or(true, |parent| {
+                    parent.object_id != object.guid && guids.contains(&parent.object_id)
+                })
+        }),
+        "saved placements have a dangling parent object"
+    );
+    Ok(SavedWorldObjects {
+        groups,
+        objects,
+        substitution_requests,
+        #[cfg(native_stubs)]
+        group_signatures,
+        lot_added: manager_order.lot_added,
+    })
+}
+
+fn group_identity(
+    graph: &SavedObjects<'_>,
+    classes: &[SavedClass<'_>],
+    body: &[u8],
+) -> Result<(u64, usize)> {
+    let [id @ .., a, b, c, d] = <[u8; 12]>::try_from(body).context("saved group body size")?;
+    let target = u32::from_le_bytes([a, b, c, d])
+        .checked_sub(1)
+        .context("saved group data reference is null")?;
+    let (class, _) = graph
+        .typed_record(target as usize)
+        .context("saved group data reference is invalid")?;
+    ensure!(
+        classes[class].plain_name() == Some(GROUP_DATA_CLASS),
+        "saved group data reference has the wrong type"
+    );
+    Ok((u64::from_le_bytes(id), target as usize))
+}
+
+fn read_resource<'a>(
+    package: &'a Package,
+    resources: &HashMap<Tgi, &'a IndexEntry>,
+    key: Tgi,
+) -> Result<Cow<'a, [u8]>> {
+    let entry = resources.get(&key).context("missing exact resource key")?;
+    let bytes = package.read(entry)?;
+    ensure!(
+        bytes.len() == entry.mem_size as usize,
+        "incorrect saved resource size"
+    );
+    Ok(bytes)
+}
+
+fn join_placement(
+    graph: &SavedObjects<'_>,
+    classes: &[SavedClass<'_>],
+    keys: &KeyTable<'_>,
+    signatures: &resource_substitutions::GroupSignatures,
+    group_id: u64,
+    placement: Placement<'_>,
+) -> Result<SavedWorldObject> {
+    let prefix = placement.prefix;
+    ensure!(prefix.id != 0, "saved object GUID is null");
+    ensure!(
+        !prefix.components.contains(&SCRIPT) || placement.script.is_some(),
+        "saved script link uses an unsupported layout"
+    );
+    let script = if let Some(script) = placement.script {
+        ensure!(
+            script.task_stack_index >= -1,
+            "saved task-stack slot is out of range"
+        );
+        let (class, _) = graph
+            .typed_record(script.managed_record as usize)
+            .context("invalid saved managed record reference")?;
+        ensure!(
+            classes[class].plain_name() == Some(script.class_name),
+            "saved managed record type does not match its native script"
+        );
+        Some(SavedScriptLink {
+            task_stack_index: script.task_stack_index,
+            managed_record: script.managed_record,
+            allow_catalog_class_update: script.flag != 0,
+        })
+    } else {
+        None
+    };
+    let catalog = resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?;
+    let visual = resolve_key(keys, prefix.visual_ref).context("saved visual reference")?;
+    Ok(SavedWorldObject {
+        guid: prefix.id,
+        group_id,
+        catalog,
+        preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
+        visual,
+        signatures: signatures.signatures(catalog, visual),
+        #[cfg(native_stubs)]
+        slots: placement
+            .slots_ref
+            .map(|ordinal| resolve_key(keys, ordinal))
+            .transpose()
+            .context("saved slot table reference")?
+            .flatten(),
+        transform: placement.transform,
+        location: placement.location.map(|location| NativeLocation {
+            flags: location.flags,
+            x: location.x,
+            z: location.z,
+            level: location.level,
+        }),
+        spatial: NativeSpatialComponents {
+            physics_visible_for_los: placement.physics_visible_for_los,
+            sim: prefix.components.contains(&SIM),
+            steering: prefix.components.contains(&STEERING),
+            footprint: prefix.components.contains(&FOOTPRINT),
+            model: prefix.components.contains(&MODEL),
+            effect: prefix.components.contains(&EFFECT),
+            tree: prefix.components.contains(&TREE),
+            // A new index record admits queries; a VisualState component
+            // then sets that from its bit 0.
+            query_visible: match placement.visual_state_flags {
+                Some(flags) => flags & 1 != 0,
+                None => !prefix.components.contains(&VISUAL_STATE),
+            },
+        },
+        sacs: prefix.components.contains(&lot::SACS_COMPONENT),
+        #[cfg(native_stubs)]
+        sacs_drivers: placement.sacs_drivers.clone(),
+        audio: prefix.components.contains(&0x3fc4_0859),
+        #[cfg(native_stubs)]
+        effect: prefix.components.contains(&EFFECT),
+        #[cfg(native_stubs)]
+        sim_component: prefix.components.contains(&0x2270_6efa),
+        lighting_dimmer: placement.lighting_dimmer,
+        model_material: placement.model_material,
+        #[cfg(native_stubs)]
+        animation_rig: placement
+            .animation_ref
+            .map(|ordinal| resolve_key(keys, ordinal))
+            .transpose()
+            .context("saved animation resource reference")?
+            .flatten(),
+        #[cfg(native_stubs)]
+        animation_has_controllers: placement.animation_controller_count != 0,
+        #[cfg(native_stubs)]
+        animation_tracks: placement.animation_tracks.clone(),
+        #[cfg(native_stubs)]
+        sim_outfit: placement
+            .sim_outfit_refs
+            .map(|[outfit, _]| resolve_key(keys, outfit))
+            .transpose()
+            .context("saved Sim outfit reference")?
+            .flatten(),
+        model_source: placement
+            .model_keys
+            .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())
+            .filter(|k| k.type_id != 0),
+        visual_state: placement.visual_state,
+        #[cfg(native_stubs)]
+        footprint: placement.footprint.and_then(|footprint| {
+            let key = |ordinal| resolve_key(keys, ordinal).ok();
+            Some(crate::footprints::SavedFootprint {
+                resources: [key(footprint.primary_ref)?, key(footprint.secondary_ref)?],
+                states: [footprint.primary_states, footprint.secondary_states],
+            })
+        }),
+        script,
+    })
+}
+
+fn resolve_key(keys: &KeyTable<'_>, ordinal: u16) -> Result<Option<Tgi>> {
+    let key = keys
+        .keys
+        .get(&ordinal)
+        .copied()
+        .context("missing lot key ordinal")?;
+    Ok((key.type_id != 0 || key.group != 0 || key.instance != 0).then_some(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_formats::{save_objects, types};
+
+    const GROUP: u64 = 31;
+    const OBJECT: u64 = 1_000_000_001;
+    const CLASS: &str = "Fixture.Object";
+    const ORIGIN: [f32; 3] = [2.5, -1.0, 4.0];
+    const HEADING: f32 = 0.25;
+    const CATALOG: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 17,
+    };
+
+    fn put_word(bytes: &mut Vec<u8>, word: u32) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    fn graph_bytes() -> Vec<u8> {
+        let mut bytes = b"\0\x05\0\0OBJS".to_vec();
+        put_word(&mut bytes, 3);
+        put_word(&mut bytes, 3);
+        bytes.resize(28, 0);
+        let mut offsets = Vec::new();
+        for class in 0..3 {
+            offsets.push(bytes.len() as u32);
+            bytes.push(0x10);
+            put_word(&mut bytes, class);
+            if class == 0 {
+                bytes.extend_from_slice(&GROUP.to_le_bytes());
+                put_word(&mut bytes, 2);
+            }
+        }
+        let index_start = bytes.len() as u32;
+        for offset in offsets {
+            put_word(&mut bytes, offset);
+        }
+        let class_start = bytes.len() as u32;
+        for name in [GROUP_CLASS, GROUP_DATA_CLASS, CLASS] {
+            bytes.extend_from_slice(&[0, name.len() as u8]);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0x7F);
+        }
+        let key_start = bytes.len() as u32;
+        put_word(&mut bytes, 0);
+        for (offset, word) in [(16, class_start), (20, index_start), (24, key_start)] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn placement_bytes(class: &str, guids: &[u64], components: &[(u32, u16, &[u8])]) -> Vec<u8> {
+        const LOCATION: u32 = 0x4619_22c8;
+        let mut bytes = Vec::new();
+        for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
+            put_word(&mut bytes, word);
+        }
+        for coordinate in ORIGIN.into_iter().chain([HEADING]) {
+            put_word(&mut bytes, coordinate.to_bits());
+        }
+        for word in [0, 0, 0] {
+            put_word(&mut bytes, word);
+        }
+        let mut records = Vec::new();
+        for guid in guids {
+            records.extend_from_slice(&guid.to_le_bytes());
+            for word in [10, 2 + components.len() as u32, SCRIPT, LOCATION] {
+                put_word(&mut records, word);
+            }
+            for &(hash, _, _) in components {
+                put_word(&mut records, hash);
+            }
+            records.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+            put_word(&mut records, 6);
+            put_word(&mut records, class.len() as u32);
+            records.extend_from_slice(class.as_bytes());
+            records.push(1);
+            put_word(&mut records, 2);
+            put_word(&mut records, 0);
+            for word in [0, 0, 0, i32::MAX as u32, 0, 0.001_f32.to_bits()] {
+                put_word(&mut records, word);
+            }
+            for &(_, _, body) in components {
+                records.extend_from_slice(body);
+            }
+        }
+        put_word(&mut records, 0);
+        put_word(&mut bytes, records.len() as u32);
+        put_word(&mut bytes, guids.len() as u32);
+        bytes.extend_from_slice(&records);
+        for word in [SCRIPT, 4, 6 << 16, LOCATION, 4, 4 << 16] {
+            put_word(&mut bytes, word);
+        }
+        for &(hash, version, _) in components {
+            for word in [hash, 4, u32::from(version) << 16] {
+                put_word(&mut bytes, word);
+            }
+        }
+        bytes
+    }
+
+    fn package(
+        class: &str,
+        guids: &[u64],
+        key_group: u32,
+        components: &[(u32, u16, &[u8])],
+    ) -> Result<Package> {
+        let mut writer = PackageWriter::new();
+        let mut list = [2u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        list.extend(GROUP.to_le_bytes());
+        list.extend(1u32.to_le_bytes());
+        writer.add(manager_order::ROOT_LIST, &list, false)?;
+        writer.add(
+            Tgi {
+                type_id: OBJN,
+                group: 0,
+                instance: GROUP,
+            },
+            &placement_bytes(class, guids, components),
+            false,
+        )?;
+        let mut keys = vec![3, 0, 0];
+        put_word(&mut keys, 2);
+        put_word(&mut keys, CATALOG.type_id);
+        put_word(&mut keys, CATALOG.group);
+        keys.extend_from_slice(&CATALOG.instance.to_le_bytes());
+        keys.extend_from_slice(&[0, 0]);
+        keys.extend_from_slice(&[0; 16]);
+        keys.extend_from_slice(&[1, 0]);
+        writer.add(
+            Tgi {
+                type_id: LOT_KEYS,
+                group: key_group,
+                instance: GROUP,
+            },
+            &keys,
+            false,
+        )?;
+        Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    #[test]
+    fn resolves_the_task_stack_slot_to_the_saved_object() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let result = parse(&package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[])?, &graph)?;
+        assert_eq!(result.groups.len(), 1);
+        assert_eq!(result.lot_added, [GROUP]);
+        assert_eq!(result.groups[0].key.instance, GROUP);
+        assert_eq!(result.groups[0].data_record, 1);
+        assert_eq!(result.groups[0].origin, ORIGIN);
+        assert_eq!(result.groups[0].heading, HEADING);
+        assert_eq!(result.objects.len(), 1);
+        assert_eq!(
+            result.script_bindings().collect::<Vec<_>>(),
+            [SavedScriptBinding {
+                guid: OBJECT,
+                managed_record: 2,
+                task_stack_index: 0,
+            }],
+        );
+        let object = &result.objects[0];
+        assert_eq!(object.guid, OBJECT);
+        assert_eq!(object.group_id, GROUP);
+        assert_eq!(object.catalog, Some(CATALOG));
+        assert_eq!(object.preset, None);
+        assert_eq!(object.visual, None);
+        assert!(object.transform.is_none());
+        assert_eq!(
+            object.location,
+            Some(NativeLocation {
+                flags: 0,
+                x: 0.0,
+                z: 0.0,
+                level: i32::MAX,
+            })
+        );
+        assert_eq!(
+            object.script,
+            Some(SavedScriptLink {
+                task_stack_index: 0,
+                managed_record: 2,
+                allow_catalog_class_update: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_native_component_presence_from_placements() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let sim = (0x2270_6efa, 0, &[0, 0, 1, 0][..]);
+        let physics = (0x1a8f_eb14, 1, &[0][..]);
+        let physics_true = (0x1a8f_eb14, 1, &[0x80][..]);
+        let legacy_physics = (0x1a8f_eb14, 0, &[][..]);
+        let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
+        let steering = (0x61bd_317c, 6, &[0; 25][..]);
+        let footprint = (0xc807_312a, 3, &[0; 18][..]);
+        let mut light_body = [0; 18];
+        light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
+        let audio = (0x3fc4_0859, 2, &[][..]);
+        let lighting = (0xda6c_50fd, 2, &light_body[..]);
+        let mut model_body = [0; 48];
+        model_body[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        model_body[16..20].copy_from_slice(&123u32.to_le_bytes());
+        let model = (0x2954_e734, 14, &model_body[..]);
+        let visual = (0x50b3_d17c, 8, &[0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
+        let shown = (0x50b3_d17c, 8, &[1, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
+        for (components, expected) in [
+            (&[][..], (false, false, false, false)),
+            (&[model, visual][..], (false, false, false, false)),
+            (&[shown][..], (false, false, false, false)),
+            (&[sim][..], (true, false, false, false)),
+            (&[physics][..], (false, true, false, false)),
+            (&[physics_true][..], (false, true, false, false)),
+            (&[legacy_physics][..], (false, true, false, false)),
+            (&[sacs][..], (false, false, true, false)),
+            (&[steering][..], (false, false, false, true)),
+            (
+                &[sim, physics, sacs, steering, footprint, lighting, audio][..],
+                (true, true, true, true),
+            ),
+        ] {
+            let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
+            let objects = parse(&package, &graph)?.objects;
+            let object = &objects[0];
+            assert_eq!(
+                object.spatial.physics_visible_for_los,
+                components
+                    .iter()
+                    .find(|part| part.0 == physics.0)
+                    .map(|part| part.1 == 0 || part.2[0] != 0)
+            );
+            assert_eq!(object.audio, components.contains(&audio));
+            assert_eq!(
+                object.model_source,
+                components.contains(&model).then_some(CATALOG)
+            );
+            assert_eq!(
+                object.model_material,
+                components.contains(&model).then_some(123)
+            );
+            assert_eq!(
+                object.visual_state,
+                (components.contains(&visual) || components.contains(&shown)).then_some((3, 4))
+            );
+            let has_visual_state = components.iter().any(|part| part.0 == visual.0);
+            assert_eq!(
+                object.spatial.query_visible,
+                components.contains(&shown) || !has_visual_state
+            );
+            assert_eq!(object.spatial.footprint, components.contains(&footprint));
+            assert_eq!(
+                object.lighting_dimmer,
+                components.contains(&lighting).then_some(1.5)
+            );
+            assert_eq!(
+                (
+                    object.spatial.sim,
+                    object.spatial.physics_visible_for_los.is_some(),
+                    object.sacs,
+                    object.spatial.steering
+                ),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_managed_types_and_duplicate_stack_slots() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        for (class, guids, key_group, expected) in [
+            (
+                "Fixture.Other",
+                &[OBJECT][..],
+                LOT_KEYS_GROUP,
+                "does not match",
+            ),
+            (
+                CLASS,
+                &[OBJECT, OBJECT + 1],
+                LOT_KEYS_GROUP,
+                "duplicate saved task-stack slot",
+            ),
+            (CLASS, &[OBJECT], 0, "missing exact resource key"),
+        ] {
+            let error = parse(&package(class, guids, key_group, &[])?, &graph).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+}

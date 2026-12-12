@@ -1,0 +1,84 @@
+//! Shared inputs of the Swarm particle runtime and its render frame.
+
+use oh_dbpf::Tgi;
+use oh_formats::swarm::ParticleDraw;
+
+/// Row-major world affine matrix, in the same coordinate frame as saved objects.
+pub type ParticlePose = [[f32; 4]; 3];
+
+/// One resolved particle instance and its original draw descriptor.
+pub struct ParticleDrawable<'a> {
+    pub position: [f32; 3],
+    pub rgba: [f32; 4],
+    pub size: [f32; 2],
+    pub rotation: f32,
+    /// Authored atlas-frame UV limits in native vertex order.
+    pub uv: [[f32; 2]; 2],
+    pub velocity: [f32; 3],
+    pub velocity_stretch: f32,
+    pub emitter_axes: [[f32; 3]; 2],
+    /// Authored orientation control for the render pass.
+    pub align_mode: u8,
+    /// The sprite image, or the model key of a model particle.
+    pub texture: Tgi,
+    /// The world transform of a model particle, size included; `None` for sprites.
+    pub model: Option<ParticlePose>,
+    pub draw: &'a ParticleDraw,
+}
+
+/// Scene-wide Swarm random stream. Zero requests the platform seed at first use.
+pub struct ParticleRandom(u32);
+
+impl ParticleRandom {
+    pub const fn new(seed: u32) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> f64 {
+        if self.0 == 0 {
+            self.0 = process_seed();
+        }
+        self.0 = self.0.wrapping_mul(0x278d_de6d);
+        f64::from(self.0 as i32) / 4_294_967_296. + 0.5
+    }
+
+    /// One draw in `[0, 1)` from the shared stream.
+    pub fn unit(&mut self) -> f64 {
+        self.next()
+    }
+
+    /// TS3W 1.67.2 `0x8D9750`: a draw between the bounds, computed in double
+    /// precision and limited to the authored interval.
+    pub fn uniform(&mut self, [min, max]: [f32; 2]) -> f32 {
+        let (min, max) = (f64::from(min), f64::from(max));
+        let value = min + (max - min) * self.next();
+        value.clamp(min.min(max), min.max(max)) as f32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+fn process_seed() -> u32 {
+    // SAFETY: RDTSC is supported by x86-64; it only reads the processor counter.
+    unsafe { core::arch::x86_64::_rdtsc() as u32 }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn process_seed() -> u32 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(1, |time| time.as_nanos() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_the_shared_swarm_word_and_uniform_conversion() {
+        let mut random = ParticleRandom::new(23);
+        assert_eq!(random.next(), 0.053_695_427_952_334_285);
+        assert_eq!(random.next(), 0.079_990_353_202_447_3);
+        assert_eq!(random.next(), 0.578_892_008_168_622_9);
+    }
+}

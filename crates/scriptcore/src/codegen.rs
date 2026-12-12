@@ -170,8 +170,15 @@ impl ValidatedImport {
     fn requires_abi_alias(&self) -> bool {
         self.trace
             && self.row.assembly == "ScriptCore"
-            && self.row.class == "ScriptCore.VideoRecorder"
-            && self.row.entry_point == "VideoRecorder_GetSettings"
+            && matches!(
+                (self.row.class.as_str(), self.row.entry_point.as_str()),
+                ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetDoorRoomsImpl")
+                    | (
+                        "ScriptCore.Slots",
+                        "Slots_GetRoutingSlotNamesImpl" | "Slots_GetContainmentSlotNamesImpl"
+                    )
+            )
     }
 
     fn new(row: Import, trace: bool) -> Result<Self, String> {
@@ -236,6 +243,628 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Slots", "Slots_AttachToSlotWithOffsetImpl") => (
+                Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8"), Pointer, Pointer, Scalar("f32")],
+                "unsafe { crate::slots::attach_to_slot_with_offset(_arg0, _arg1, _arg2, [_arg3, _arg4], [_arg5, _arg6], _arg7) }",
+            ),
+            ("ScriptCore.Animation", "Animation_CreateTimeController") => (
+                Void, &[Scalar("u64")], "crate::time_controller::create(_arg0)",
+            ),
+            ("ScriptCore.Animation", "Animation_SetBoneTimeRotation") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("f32")],
+                "crate::time_controller::set_bone_rotation(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Objects", "Objects_SetVisibleForLOS") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::visible_for_los(_arg0, Some(_arg1 as u8 != 0))",
+            ),
+            ("ScriptCore.World", "World_CanSeeObjectImpl") => (
+                Scalar("i8"),
+                &[AbiKind::Aggregate(12), Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::can_see_object(crate::native::read_vector3(_arg0.0), _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.Objects", "Objects_IsVisibleForLOS") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::visible_for_los(_arg0, None)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetWorldName") => (
+                Scalar("i32"), &[], "crate::world_name::current()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetWorldType") => (
+                Scalar("i32"), &[], "crate::world_name::current_type()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_SetGameTimeScaleImpl") => (
+                Void, &[Scalar("f32")], "crate::game_time::set_scale(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetGameTimeScaleImpl") => (
+                Scalar("f32"), &[], "crate::game_time::scale()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_SetGameTimeSpeedLevel") => (
+                Void, &[Scalar("i32")], "crate::game_time::set_level(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_GetGameTimeSpeedLevel") => (
+                Scalar("i32"), &[], "crate::game_time::level()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_PauseImpl") => (
+                Void, &[], "crate::game_time::set_paused(true)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_UnpauseImpl") => (
+                Void, &[], "crate::game_time::set_paused(false)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_IsPausedImpl") => (
+                Scalar("i8"), &[], "crate::game_time::paused()",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ProductGenericImpl") => (
+                Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer],
+                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg3, _arg4, _arg5, _arg6) }",
+            ),
+            ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::resources::guid_by_name_hash(_arg0)",
+            ),
+            ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByName") => (
+                Scalar("u64"), &[AbiKind::WideString],
+                "crate::resources::guid_by_name(unsafe { crate::wide_path(_arg0) }.as_deref().and_then(std::ffi::OsStr::to_str))",
+            ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_CreateLoadSaveFileInfo_Impl") => (
+                Scalar("u32"),
+                &[AbiKind::WideString],
+                "crate::save_handles::create(unsafe { crate::wide_path(_arg0) }.as_deref())",
+            ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::save_handles::release(_arg0)",
+            ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadGame_Impl") => (
+                Scalar("i8"),
+                &[Scalar("u32")],
+                "crate::save_handles::load(_arg0)",
+            ),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadNativeObject") => (
+                Scalar("u32"),
+                &[Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::load_object(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Simulator", "Simulator_DestroyObjectImpl") => (
+                Void, &[Scalar("u64")], "crate::object_factory::destroy(_arg0);",
+            ),
+            ("ScriptCore.Simulator", "Simulator_GetTaskImpl") => (
+                Pointer,
+                &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::get_task(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Queries", "Query_GetObjectsInRange") => (
+                Pointer,
+                &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
+                "crate::saved_native_reader::query_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
+            ("ScriptCore.Queries", "Query_GetObjects") => (
+                Pointer,
+                &[Pointer],
+                "crate::saved_native_reader::query_all(_arg0)",
+            ),
+            ("ScriptCore.Queries", "Query_CountObjects") => (
+                Scalar("u32"),
+                &[Pointer],
+                "crate::saved_native_reader::count_all(_arg0)",
+            ),
+            ("ScriptCore.Queries", "Query_GetGlobalObjects") => (
+                Pointer,
+                &[Pointer],
+                "crate::saved_native_reader::query_global(_arg0)",
+            ),
+            ("ScriptCore.Queries", "Query_GetObjectsOnLot") => (
+                Pointer,
+                &[Pointer, Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::query_on_lot(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Queries", "Query_CountObjectsOnLot") => (
+                Scalar("u32"),
+                &[Pointer, Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::count_on_lot(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetPosition") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
+            ),
+            ("ScriptCore.Objects", "Objects_DoPreLeavingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPreLeavingValidSpatialConfiguration\");",
+            ),
+            ("ScriptCore.Objects", "Objects_DoPostReachingValidSpatialConfiguration") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPostReachingValidSpatialConfiguration\");",
+            ),
+            ("ScriptCore.Objects", "Objects_EnableDropShadow") => (
+                Void,
+                &[Scalar("u64"), Scalar("i32")],
+                // The managed bool is marshaled as a 32-bit BOOL; the native reads its low byte.
+                "crate::saved_native_reader::enable_drop_shadow(_arg0, _arg1 as u8 != 0)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetHeightAboveFloor") => (
+                Scalar("f32"),
+                &[Scalar("u64")],
+                "crate::saved_native_reader::object_height_above_floor(_arg0)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetForward") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_forward(_arg0)))",
+            ),
+            ("ScriptCore.Objects", "Objects_GetTransform") => (
+                AbiKind::Aggregate(64),
+                &[Scalar("u64")],
+                "NativeAggregate64(crate::saved_native_reader::object_transform(_arg0))",
+            ),
+            ("ScriptCore.Objects", "Objects_SetPosition") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::set_object_position(_arg0, crate::native::read_vector3(_arg1.0));",
+            ),
+            ("ScriptCore.Objects", "Objects_SetRotation") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::set_object_rotation(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Objects", "Objects_GetLocation") => (
+                Void,
+                &[Scalar("u64"), Pointer, Pointer, Pointer],
+                "unsafe { crate::native::write_object_location(_arg0, _arg1, _arg2, _arg3) };",
+            ),
+            ("ScriptCore.Objects", "Objects_IsValid") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "crate::saved_native_reader::object_is_valid(_arg0)",
+            ),
+            ("ScriptCore.ScriptProxy", "ScriptProxy_GetResourceKeyImpl") => (
+                AbiKind::Aggregate(16),
+                &[Scalar("u64")],
+                "NativeAggregate16(crate::saved_native_reader::object_resource_key(_arg0))",
+            ),
+            ("ScriptCore.EventQueue", "EventQueue_CreateEventQueueImpl") => (
+                Scalar("u32"), &[Pointer], "unsafe { crate::saved_event_queues::create(_arg0) }",
+            ),
+            ("ScriptCore.EventQueue", "EventQueue_ReleaseEventQueueImpl") => (
+                Void, &[Scalar("u32")], "crate::saved_event_queues::release(_arg0);",
+            ),
+            ("ScriptCore.Route", "Route_Replan") => (
+                AbiKind::Aggregate(72), &[Scalar("u32")],
+                "NativeAggregate72(crate::saved_native_reader::replan_route(_arg0))",
+            ),
+            ("ScriptCore.Random", "Random_NextDoubleImpl") => (
+                Scalar("f64"), &[], "crate::random::next_double()",
+            ),
+            ("ScriptCore.Route", "Route_GetPathStartPoint") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_path_start(_arg0, _arg1, _arg2) }",
+            ),
+            ("ScriptCore.Route", "Route_DestroyRoute") => (
+                Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x25);",
+            ),
+            ("ScriptCore.Route", "Route_ClearObjectToIgnoreForRoute") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_ignored_objects());",
+            ),
+            ("ScriptCore.Route", "Route_AddObjectToIgnoreForRoute") => (
+                Void, &[Scalar("u32"), Scalar("u64")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_ignored_object(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_ClearForbiddenPortalList") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_forbidden_portals());",
+            ),
+            ("ScriptCore.Route", "Route_AddObjectToForbiddenPortalList") => (
+                Void, &[Scalar("u32"), Scalar("u64")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.forbid_portal(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_GetRouteMetaType") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.meta_type()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_SetRouteMetaType") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_meta_type(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_GetOption") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.get_option(_arg1, _arg2 != 0)).unwrap_or(false))",
+            ),
+            ("ScriptCore.Route", "Route_SetOption") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8"), Scalar("i8")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.set_option(_arg1, _arg2 != 0, _arg3 != 0)).unwrap_or(false))",
+            ),
+            ("ScriptCore.Slots", "Slots_GetContainedObjectImpl") => (
+                Scalar("u64"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::component_queries::contained_object(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Animation", "Animation_GetClipInstanceIdForAges") => (
+                Scalar("u64"), &[AbiKind::WideString, Scalar("u32"), Scalar("u32")],
+                "crate::clip_ids::clip_instance_id(unsafe { crate::wide_path(_arg0) }, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Animation", "Animation_HasAnimation") => (
+                Scalar("u8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::component_queries::has_animation(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Animation", "Animation_PlayPose") => (
+                Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
+            ),
+            ("ScriptCore.Animation", "Animation_EnableDisableForceDiscontinuousOnParenting") => (
+                Void, &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CreateKeySearchImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::key_search::create(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchCompleteImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::key_search::complete(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchMoveNextImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::key_search::move_next(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchGetCurrentImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::key_search::current(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchFreeSearchImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::key_search::free(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitLoadImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16)],
+                "crate::resources::sim_outfit_load(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumPartsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::resources::sim_outfit_part_count(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetPartImpl") => (
+                AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32")],
+                "NativeAggregate72(crate::resources::sim_outfit_part(_arg0, _arg1))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitFreeImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::resources::sim_outfit_free(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
+                AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
+                "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_EnableCustomLightRiggingImpl") => (
+                Void, &[Scalar("i8")],
+                "crate::ambient_world::enable_custom_light_rigging(_arg0 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_GetOutfitInGameObjectImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u64")],
+                "NativeAggregate16(crate::saved_native_reader::component_queries::outfit(_arg0))",
+            ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetProcessorLevel") => (
+                Scalar("i32"), &[],
+                "crate::device_config::processor_level()",
+            ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetOption") => (
+                Scalar("i8"), &[AbiKind::WideString, Pointer],
+                "unsafe { crate::device_config::get_option(crate::wide_path(_arg0), _arg1) }",
+            ),
+            ("ScriptCore.World", "World_IsEditInGameFromWBModeImpl") => (Scalar("i8"), &[], "0"),
+            ("ScriptCore.World", "World_GetLotLocationImpl") => (
+                Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
+                "crate::saved_native_reader::component_queries::lot_location(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetTerrainExtentsImpl") => (
+                AbiKind::Aggregate(16), &[],
+                "NativeAggregate16(crate::saved_native_reader::terrain_extents())",
+            ),
+            ("ScriptCore.World", "World_GetLotMainEntranceLocationImpl") => (
+                Scalar("i8"), &[Scalar("u64"), Pointer],
+                "crate::saved_native_reader::component_queries::lot_main_entrance_location(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetLotLocationAtFloorImpl") => (
+                Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
+                "crate::saved_native_reader::component_queries::lot_location_at_floor(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_LotWasRefreshedImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::lot_was_refreshed(_arg0))",
+            ),
+            ("ScriptCore.World", "World_IsOnRoofImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::is_on_roof(_arg0))",
+            ),
+            ("ScriptCore.World", "World_GetObjectTombRoomIdImpl") => (
+                Scalar("i16"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetLotName") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Name)",
+            ),
+            ("ScriptCore.World", "World_GetLotNameKey") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::NameKey)",
+            ),
+            ("ScriptCore.World", "World_GetLotAddressKey") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::AddressKey)",
+            ),
+            ("ScriptCore.World", "World_FindPlaceOnRoad") => (
+                Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer],
+                "unsafe { crate::native::find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
+            ("ScriptCore.World", "World_FindGoodLocationForSpecialLotObject") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u64"), Pointer, Pointer],
+                "unsafe { crate::native::find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
+            ("ScriptCore.World", "World_GetTerrainHeightImpl") => (
+                Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::terrain_height(_arg0, _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.World", "World_LotGetCornersImpl") => (
+                AbiKind::Aggregate(48), &[Scalar("u64")],
+                "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
+            ),
+            ("ScriptCore.World", "World_LotGetWorldToLotTransformImpl") => (
+                AbiKind::Aggregate(64), &[Scalar("u64")],
+                "NativeAggregate64(crate::saved_native_reader::component_queries::world_to_lot_transform(_arg0))",
+            ),
+            ("ScriptCore.World", "World_GetLotSaveFileName") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            ("ScriptCore.World", "World_GetResidentialLotSubType") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::ResidentialSubtype)",
+            ),
+            ("ScriptCore.World", "World_GetCommercialLotSubType") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::CommercialSubtype)",
+            ),
+            ("ScriptCore.World", "World_GetLotBuildBuyEnabledFlag") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::BuildBuyEnabled) != 0)",
+            ),
+            ("ScriptCore.World", "World_IsHouseboatLotImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::Houseboat) != 0)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::saved_native_reader::parent_id(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_DetachFromParentImpl") => (
+                Scalar("u8"), &[Scalar("u64")],
+                "crate::saved_native_reader::detach_from_parent(_arg0)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetRoutingSlotNamesImpl") => (
+                Pointer,
+                &[Scalar("u64")],
+                "crate::slots::slot_names(_arg0, crate::slots::SlotCategory::Routing)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetContainmentSlotNamesImpl") => (
+                Pointer,
+                &[Scalar("u64")],
+                "crate::slots::slot_names(_arg0, crate::slots::SlotCategory::Containment)",
+            ),
+            ("ScriptCore.Slots", "Slots_GetPositionOfSlotImpl") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u8")],
+                "NativeAggregate12(crate::native::write_vector3(crate::slots::slot_position(_arg0, _arg1, _arg2, _arg3)))",
+            ),
+            ("ScriptCore.Slots", "Slots_GetMatrixOfSlotImpl") => (
+                AbiKind::Aggregate(64),
+                &[Scalar("u64"), Scalar("u32")],
+                "NativeAggregate64(crate::slots::slot_matrix(_arg0, _arg1))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddStairPortals") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::add_stair_portals(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPortal") => (
+                Scalar("u32"),
+                &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("i32"), Scalar("u64")],
+                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_DestroyPortalHandle") => (
+                Void, &[Scalar("u32")],
+                "crate::saved_native_reader::destroy_portal_handle(_arg0);",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPortalLocationVariation") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u64")],
+                "crate::saved_native_reader::add_portal_location_variation(_arg1, [_arg2.0, _arg3.0, _arg4.0, _arg5.0].map(crate::native::read_vector3), _arg6)",
+            ),
+            ("ScriptCore.World", "World_HandToolGetObjectHeld") => (
+                // Only the build and buy hand tool (game mode 4) holds objects (`0xCFE470`).
+                Scalar("u64"), &[], "0",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::remove_portals(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetOceanPortalOwner") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::set_ocean_portal_owner(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetPortalLockStatus") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::set_portal_lock_status(_arg0, _arg1)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetDebugIdentifier") => (
+                Void, &[Scalar("u64"), AbiKind::WideString],
+                "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarSpeed") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Speed(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarAcceleration") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Acceleration(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetFadePriority") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::FadePriority(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetRouteSoundSpec") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, AbiKind::WideString],
+                "unsafe { crate::native::set_route_sound_spec(_arg0, _arg1, _arg2) };",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddDiscourageFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Pointer, Scalar("i32"), Scalar("i8"), Scalar("i8"), Scalar("i8")],
+                "i8::from(unsafe { crate::native::contour_vertices(_arg1, _arg2) }.is_some_and(|vertices| crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Discourage { high_impassable: _arg3 != 0, placement: _arg5 != 0 }, Some((vertices, _arg4 != 0)))))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RemoveDiscourageFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Discourage { high_impassable: false, placement: false }, None))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_AddPrivateFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64"), Pointer, Scalar("i32"), Scalar("i8")],
+                "i8::from(unsafe { crate::native::contour_vertices(_arg1, _arg2) }.is_some_and(|vertices| crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Private, Some((vertices, _arg3 != 0)))))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RemovePrivateFootprint") => (
+                Scalar("i8"),
+                &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::change_dynamic_footprint(_arg0, oh_world::native_objects::DynamicFootprintKind::Private, None))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintAddLockKey") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Add(_arg1, _arg2))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintRemoveLockKey") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Remove(_arg1, _arg2))",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintClearLockKeys") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::change_footprint_lock(_arg0, oh_world::native_objects::FootprintLockChange::Clear)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintHasLockKey") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::footprint_has_lock_key(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation") => (
+                Scalar("u32"), &[Scalar("u64"), Pointer, Scalar("f32"), Scalar("u32")],
+                "crate::saved_native_reader::idle_at_current_location(_arg0)",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_RoutingBlockerCheck2d") => (
+                Scalar("i32"),
+                &[AbiKind::Aggregate(8), Scalar("i32"), AbiKind::Aggregate(8), Scalar("i32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))",
+            ),
+            ("ScriptCore.SACS", "SACS_StopAllAnimationImpl") => (
+                Scalar("i32"), &[AbiKind::Aggregate(8)],
+                "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
+            ),
+            ("ScriptCore.SACS", "SACS_AcquireDriverNoYieldImpl") => (
+                Scalar("u32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::acquire_driver(_arg0, oh_dbpf::Tgi { type_id: _arg3, group: _arg2, instance: _arg1 }, _arg4)",
+            ),
+            ("ScriptCore.SACS", "SACS_ReleaseDriverImpl") => (
+                Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x20);",
+            ),
+            ("ScriptCore.SACS", "SACS_IsEventQueueValidImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_driver(_arg0, |driver| driver.queue_valid()).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_SetEventQueueImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "let queue = crate::saved_event_queues::retain(_arg1); crate::saved_native_reader::with_driver(_arg0, |driver| driver.attach_queue(queue));",
+            ),
+            ("ScriptCore.SACS", "SACS_HasActorImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_driver(_arg0, |driver| driver.has_actor(_arg1)).unwrap_or(false))",
+            ),
+            ("ScriptCore.SACS", "SACS_SetActorImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u64")],
+                "crate::saved_native_reader::set_driver_actor(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.SACS", "SACS_GetParamImpl") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.param(_arg1)).unwrap_or_default()",
+            ),
+            ("ScriptCore.SACS", "SACS_SetParamImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.set_param(_arg1, _arg2));",
+            ),
+            ("ScriptCore.SACS", "SACS_GetNumParamsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.num_params()).unwrap_or_default()",
+            ),
+            ("ScriptCore.SACS", "SACS_EnterStateImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::enter_sacs_state(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.SACS", "SACS_UpdateEventFilterImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_driver(_arg0, |driver| driver.update_event_filter(_arg1, _arg2, _arg3, _arg4));",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadInt") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Scalar("i32"), Pointer],
+                "crate::save_stream_bridge::read_int(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadInt64") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_int64(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadFloat") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_float(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadDouble") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_double(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadCharUTF8") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_char(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_ReadStringUTF8") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Pointer],
+                "crate::save_stream_bridge::read_string(_arg0, _arg1)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_GetSize") => (
+                Scalar("i32"),
+                &[Scalar("u32")],
+                "crate::save_stream_bridge::size(_arg0)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_GetPosition") => (
+                Scalar("i32"),
+                &[Scalar("u32")],
+                "crate::save_stream_bridge::position(_arg0)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_SetPosition") => (
+                Scalar("i32"),
+                &[Scalar("u32"), Scalar("i32"), Scalar("i32")],
+                "crate::save_stream_bridge::seek(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.StreamHost", "StreamHost_Close") => (
+                Void,
+                &[Scalar("u32")],
+                "crate::save_stream::close(_arg0);",
+            ),
             ("ScriptCore.Simulator", "Simulator_SleepImpl") => (
                 Scalar("i8"),
                 &[Scalar("u32")],
@@ -264,6 +893,11 @@ fn native_forwarder(
                 &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::resources::load_xml(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.Simulator", "Simulator_CountResources") => (
+                Scalar("u32"),
+                &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::resources::count_resources(_arg0, _arg1, _arg2)",
+            ),
             ("ScriptCore.Simulator", "Simulator_LoadXmlAsString") => (
                 AbiKind::AnsiString,
                 &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
@@ -282,20 +916,417 @@ fn native_forwarder(
                 &[],
                 "crate::boot_events::transition_to_not_in_world();",
             ),
+            // TS3W binds both load event markers to the bare `ret` at `0xC0FD60`.
+            ("ScriptCore.GameUtils", "GameUtils_BeginLoadEvent") => {
+                (Void, &[AbiKind::WideString], "let _ = _arg0;")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_EndLoadEvent") => (Void, &[], "{}"),
+            // TS3W binds both to the bare `ret` at `0xC0FD60`.
+            ("ScriptCore.GameUtils", "GameUtils_ResetProfilerScopeAverages") => (Void, &[], "{}"),
+            ("ScriptCore.RouteManager", "RouteManager_SetCarSpeedGlobalMultiplier") => {
+                (Void, &[Scalar("f32")], "let _ = _arg0;")
+            }
+            ("ScriptCore.GameUtils", "GameUtils_ToggleDebugInfo") => (
+                Void,
+                &[Scalar("i32")],
+                "crate::travel_settings::toggle_debug_info(_arg0 != 0);",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetMinimumDistanceForCarTravel") => (
+                Void,
+                &[Scalar("f32")],
+                "crate::travel_settings::set_minimum_car_distance(_arg0);",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetMinimumDistanceForBoatTravel") => (
+                Void,
+                &[Scalar("f32")],
+                "crate::travel_settings::set_minimum_boat_distance(_arg0);",
+            ),
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByUInt64") => {
+            (Pointer, &[Scalar("u64")], "crate::game_locale::localized_string(_arg0)")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByString") => (
+            Pointer,
+            &[AbiKind::WideString],
+            "unsafe { crate::native::localized_string_by_name(_arg0) }",
+        ),
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocale") => {
+            (Pointer, &[], "crate::game_locale::locale()")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffix") => {
+            (Pointer, &[], "crate::game_locale::localized_logo_suffix(false)")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffixEP") => {
+            (Pointer, &[], "crate::game_locale::localized_logo_suffix(true)")
+        }
         ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
             Pointer,
             &[AbiKind::WideString],
             "crate::resources::command_line_switch(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default())",
         ),
+        ("ScriptCore.GameUtils", "GameUtils_IsValidSavegame") => (
+            Scalar("i8"),
+            &[AbiKind::WideString],
+            "crate::saved_menu_metadata::is_valid_slot(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default())",
+        ),
         ("ScriptCore.GameUtils", "GameUtils_TransitionToLoadWorldImpl") => (
             Void,
             &[AbiKind::WideString],
-            "crate::world_load::request(unsafe { crate::wide_argument(_arg0) }.as_str().unwrap_or_default());",
+            "crate::world_load::request(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default());",
         ),
+        ("ScriptCore.CameraController", "Camera_LoadTuning") => (
+            Void,
+            &[Scalar("u32"), Pointer, Scalar("i8")],
+            "crate::saved_native_reader::camera::load_tuning(_arg0, unsafe { crate::native::float_array(_arg1) }, _arg2);",
+        ),
+        ("ScriptCore.CameraController", "Camera_SetPositionAndTarget") => (
+            Void,
+            &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+            "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
+        ),
+            ("ScriptCore.World", "World_ChangeStairStateImpl") => (
+                Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::change_stair_state(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_ObjectSetGhostState") => (
+                Void, &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::object_set_ghost_state(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.World", "World_ObjectPropagateFade") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::object_propagate_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_IsObjectOnScreenImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::camera::object_on_screen(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetRoomIdImpl") => (
+                Scalar("i16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::room_at_lot_location(_arg0, _arg1.0, _arg2)",
+            ),
+            ("ScriptCore.World", "World_WallExistsBetweenImpl") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::wall_exists_between(_arg0, _arg1.0, _arg2.0)",
+            ),
+            ("ScriptCore.World", "World_ObjectSetNeverFade") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::object_set_never_fade(_arg0,_arg1 as u8!=0);",
+            ),
+            ("ScriptCore.World", "World_ObjectRemoveVisualOverride") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("u32")],
+                "crate::saved_native_reader::object_remove_visual_override(_arg0,_arg1 as u16)",
+            ),
+            ("ScriptCore.World", "World_SetObjectSnowImpl") => (
+                Void, &[Scalar("u64"),Scalar("i8")],
+                "crate::saved_native_reader::set_object_snow(_arg0,_arg1!=0);",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_CreateVisualEffect") => (
+                Scalar("u64"), &[AbiKind::WideString], "crate::saved_native_reader::swarm::create(unsafe {crate::native::effect_name(_arg0)})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_SetPosAndOrient") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::swarm::set_frame(_arg0,crate::native::read_vector3(_arg1.0),crate::native::read_vector3(_arg2.0),crate::native::read_vector3(_arg3.0));",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_RegisterCallbackMethod") => (
+                Void, &[Scalar("u32"),AbiKind::WideString,AbiKind::WideString], "crate::saved_native_reader::swarm::register(_arg0,unsafe {crate::wide_path(_arg1)}.map(|s|s.to_string_lossy().into_owned()),unsafe {crate::wide_path(_arg2)}.map(|s|s.to_string_lossy().into_owned()));",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_StartVisualEffect") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("i32"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Start{transition:_arg1,notify:_arg2 as u8 != 0})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_StopVisualEffect") => (
+                Scalar("i8"), &[Scalar("u64"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Stop{transition:_arg1})",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectColorScale") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::swarm::set_color_scale(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_InitUserToolManagerImpl") => (
+                Void, &[], "crate::user_tools::init_manager()",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_UserToolGenericImpl") => (
+                Void, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::user_tools::generic(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_InitWorldImpl") => (
+                Scalar("i8"), &[], "crate::saved_native_reader::ambience::init_world()",
+            ),
+            ("ScriptCore.Audio", "Audio_ShutdownWorldImpl") => (
+                Void, &[], "crate::saved_native_reader::ambience::shutdown_world()",
+            ),
+            ("ScriptCore.Audio", "Audio_StartObjectSoundImpl") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i32")],
+                "unsafe { crate::native::start_object_sound(_arg0, _arg1, u32::from(_arg2 != 0), \"Audio_StartObjectSoundImpl\") }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartObjectSoundWithFlagsImpl") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
+                "unsafe { crate::native::start_object_sound(_arg0, _arg1, _arg2, \"Audio_StartObjectSoundWithFlagsImpl\") }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartSoundAtPositionImpl") => (
+                Scalar("u32"), &[AbiKind::WideString, AbiKind::Aggregate(12)],
+                "unsafe { crate::native::start_sound_at_position(_arg0, crate::native::read_vector3(_arg1.0)) }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartSoundImpl") => (
+                Scalar("u32"), &[AbiKind::WideString],
+                "unsafe { crate::native::start_sound(_arg0) }",
+            ),
+            ("ScriptCore.Audio", "Audio_StopSoundImpl") => (
+                Scalar("i8"), &[Scalar("u32")], "crate::saved_native_reader::stop_sound(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_SetSoundPropertyImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::set_sound_property(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Audio", "Audio_PauseGroupImpl") => (
+                Void, &[Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::pause_sound_group(_arg0, _arg1 & 0xFF != 0)",
+            ),
+            ("ScriptCore.Audio", "Audio_StopGroupImpl") => (
+                Void, &[Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::stop_sound_group(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.Audio", "Audio_CreateSoundImpl") => (
+                Scalar("u32"), &[AbiKind::WideString],
+                "unsafe { crate::native::create_sound(_arg0) }",
+            ),
+            ("ScriptCore.Audio", "Audio_StartSoundByIdImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::saved_native_reader::start_sound_by_id(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_MuteAllObjectSoundsImpl") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::mute_all_object_sounds(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.Audio", "Audio_StopSoundArrayImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::saved_native_reader::sound_arrays::stop(_arg0)",
+            ),
+            ("ScriptCore.Audio", "Audio_SetSoundArrayGainImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::sound_arrays::set_gain(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
+                Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
+            ),
+            ("ScriptCore.Audio", "Audio_StopAllObjectSoundImpl") => (
+                Void, &[Scalar("u64")], "crate::saved_native_reader::stop_object_sound(_arg0, None)",
+            ),
+            ("ScriptCore.World", "World_LightGetDimmerImpl") => (
+                Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::light_dimmer(_arg0)",
+            ),
+            ("ScriptCore.World", "World_LightSetDimmerImpl") => (
+                Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::set_light_dimmer(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_LightSetColorImpl") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::set_light_color(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            ("ScriptCore.World", "World_GetGlobalObjectManagerId") => (
+                Scalar("u64"),
+                &[],
+                "crate::saved_native_reader::global_object_manager_id()",
+            ),
+            ("ScriptCore.World", "World_SetStartTime") => (
+                Void, &[Scalar("i64")], "crate::ambient_world::set_start_time(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetAdvancedTime") => (
+                Void, &[Scalar("i64")], "crate::ambient_world::set_advanced_time(_arg0)",
+            ),
+            ("ScriptCore.WeatherControl", "WeatherControl_SetSettings") => (
+                Void, &[Pointer], "crate::weather::set_settings(unsafe { crate::native::float_array(_arg0) })",
+            ),
+            ("ScriptCore.WeatherControl", "WeatherControl_GetSettings") => (
+                Pointer, &[], "crate::weather::settings_result()",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_SetWeatherOverride") => (
+                Void, &[Scalar("f32"), Scalar("f32")], "crate::clouds::set_override(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_RandomizeCloudinessImmediately") => (
+                Void, &[Scalar("f32")], "crate::clouds::randomize(_arg0)",
+            ),
+            ("ScriptCore.World", "World_LotSetDisplayLevelImpl") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::display_level::set_display_level(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_LotRoofUpImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::display_level::roof_up(_arg0)",
+            ),
+            ("ScriptCore.World", "World_LotChangeDisplayLevelImpl") => (
+                Void, &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::display_level::change_display_level(_arg0, _arg1 != 0)",
+            ),
+            ("ScriptCore.World", "World_LotGetDisplayLevelInfoImpl") => (
+                AbiKind::Aggregate(24), &[Scalar("u64")],
+                "NativeAggregate24(crate::saved_native_reader::display_level::display_level_info(_arg0))",
+            ),
+            ("ScriptCore.World", "World_SetActiveLotImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::display_level::set_active_lot(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetNumPonds") => (
+                Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::ponds::pond_count(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetPondAtPoint") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::ponds::pond_at_point(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            ("ScriptCore.World", "World_GetPondInfo") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u64"), Pointer],
+                "unsafe { crate::saved_native_reader::ponds::pond_info(_arg0, _arg1, _arg2) }",
+            ),
+            ("ScriptCore.World", "World_HasAnySnowAtPoint") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::snow::has_any_snow(crate::native::read_vector3(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_GetPondLevelImpl") => (
+                Scalar("i8"), &[Scalar("f32"), Scalar("f32"), Pointer],
+                "unsafe { crate::saved_native_reader::ponds::pond_level(_arg0, _arg1, _arg2) }",
+            ),
+            ("ScriptCore.World", "World_HasAnyValidRainPuddlesOnLotImpl") => (
+                Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::puddles::has_rain_puddles(_arg0)",
+            ),
+            ("ScriptCore.World", "World_ForceMoonCycleImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::force_cycle(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetMoonCycleImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::set_cycle(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetMoonCycleImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::cycle()",
+            ),
+            ("ScriptCore.World", "World_ForceMoonPhaseImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::force_phase(_arg0)",
+            ),
+            ("ScriptCore.World", "World_SetMoonPhaseImpl") => (
+                Void, &[Scalar("i32")], "crate::lunar_cycle::set_phase(_arg0)",
+            ),
+            ("ScriptCore.World", "World_GetMoonPhaseImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::phase()",
+            ),
+            ("ScriptCore.World", "World_GetNumDaysUntilFullMoonImpl") => (
+                Scalar("i32"), &[], "crate::lunar_cycle::days_until_full()",
+            ),
+            ("ScriptCore.World", "World_GetSunriseTime") => (
+                Scalar("f32"), &[], "crate::sky_time::sunrise()",
+            ),
+            ("ScriptCore.World", "World_GetSunsetTime") => (
+                Scalar("f32"), &[], "crate::sky_time::sunset()",
+            ),
+            ("ScriptCore.ScriptProxy", "ScriptProxy_SetResetState") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::set_reset_state(_arg0, _arg1);",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_IsWorldInstalled") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::world_name::is_installed(_arg0)",
+            ),
+            ("ScriptCore.World", "World_IsPosInsideGreenhouseImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::is_pos_inside_greenhouse(crate::native::read_vector3(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_GetTerrainTypeImpl") => (
+                Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
+                "crate::saved_native_reader::terrain_type(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_IsPositionOutsideImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::is_position_outside(crate::native::read_vector3(_arg0.0))",
+            ),
+            ("ScriptCore.World", "World_GetRoomIdAtPosImpl") => (
+                Scalar("i16"), &[AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::room_at_position(crate::native::read_vector3(_arg0.0), _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetDoorRoomsImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::door_rooms(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
+                "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
+            ),
+            ("ScriptCore.World", "World_AddObjectToSceneImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::add_object_to_scene(_arg0);",
+            ),
+            ("ScriptCore.World", "World_RemoveObjectFromObjectManagerImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::remove_object_from_manager(_arg0);",
+            ),
+            ("ScriptCore.World", "World_GetManagerIdForObject") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::saved_native_reader::object_manager_id(_arg0)",
+            ),
+            ("ScriptCore.World", "World_MoveObjectToObjectManager") => (
+                Void, &[Scalar("u64"), Scalar("u64")],
+                "crate::saved_native_reader::move_object_to_manager(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ObjectSetHiddenFlags") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::set_dynamic_hidden(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ObjectSetModel") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
+                "crate::saved_native_reader::object_set_model(_arg0, unsafe {crate::native::model_name_hash(_arg1)}, _arg2);",
+            ),
+            ("ScriptCore.World", "World_ObjectSetMaterial") => (
+                Void, &[Scalar("u64"), AbiKind::WideString, Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(|name| oh_world::native_objects::appearance::Command::Material{name, duration:_arg2, transition:_arg3!=0}), \"World_ObjectSetMaterial\");",
+            ),
+            ("ScriptCore.World", "World_ObjectSetGeometryVisibilityState") => (
+                Void, &[Scalar("u64"), AbiKind::WideString],
+                "crate::saved_native_reader::update_appearance(_arg0, unsafe {crate::native::appearance_name(_arg1)}.map(oh_world::native_objects::appearance::Command::Geometry), \"World_ObjectSetGeometryVisibilityState\");",
+            ),
+            ("ScriptCore.World", "World_ObjectSetVisualOverride") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer],
+                "crate::saved_native_reader::set_visual_override(_arg0, _arg1, unsafe { crate::native::float_array(_arg2) })",
+            ),
+            ("ScriptCore.World", "World_ObjectSetOpacity") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::Opacity{target:_arg1,duration:_arg2}), \"World_ObjectSetOpacity\");",
+            ),
+            ("ScriptCore.World", "World_ObjectEnableFootprint") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("i8")],
+                "crate::saved_native_reader::footprints::enable_import(_arg0, _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.World", "World_ObjectIsFootprintEnabled") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::footprints::is_enabled(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_ObjectResetFootprintState") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::footprints::reset(_arg0)",
+            ),
+            ("ScriptCore.World", "World_ObjectGetHiddenFlags") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::dynamic_hidden(_arg0)",
+            ),
+            ("ScriptCore.World", "World_ObjectSetPosition") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::world_object_set_position(_arg0, crate::native::read_vector3(_arg1.0), _arg2);",
+            ),
+            ("ScriptCore.World", "World_SetRoomMarkerSeed") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::set_room_marker_seed(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ClearRoomMarkerSeed") => (
+                Void, &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::clear_room_marker_seed(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_LotSetDetailPriority") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_lot_detail::set_priority(_arg0, _arg1);",
+            ),
             ("ScriptCore.World", "World_ResourceExistsImpl") => (
                 Scalar("i8"),
                 &[AbiKind::Aggregate(16)],
                 "crate::resources::resource_exists(_arg0.0)",
+            ),
+            ("ScriptCore.UIManager", "UIManager_GetSaveGameMetadataImpl") => (
+                Pointer,
+                &[AbiKind::WideString, Pointer, Pointer],
+                "unsafe { crate::saved_menu_metadata::get(crate::wide_path(_arg0).as_deref().unwrap_or_default(), _arg1.cast(), _arg2.cast()) }",
             ),
             ("ScriptCore.UIManager", "UIManager_GetMainWindowImpl") => {
                 (Scalar("u32"), &[], "crate::windows::main_window()")
@@ -305,10 +1336,210 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::windows::class_id(_arg0)",
             ),
+        ("ScriptCore.UIManager", "UIManager_GetCustomControlIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::custom_control_id(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetChildByIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i8")],
+            "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_InitUIHierarchyImpl") => {
+            (Void, &[], "crate::windows::init_ui_hierarchy();")
+        }
+        ("ScriptCore.UIManager", "UIManager_GetUInt32PropertyImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::uint32_property(_arg0, _arg1).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetUInt32PropertyImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetUInt32PropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::set_uint32_property(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetUInt32PropertyImpl\"); }",
+        ),
+        // TS3W binds all four to `0x779430`.
+        (
+            "ScriptCore.UIManager",
+            "UIManager_DestroyWindowImpl"
+            | "UIManager_DestroyUIImageImpl"
+            | "UIManager_DestroyUIHitMaskImpl"
+            | "UIManager_DestroyDrawableImpl",
+        ) => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_window(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetCursorPositionImpl") => (
+            Void,
+            &[Pointer],
+            "unsafe { crate::windows::cursor_position(_arg0) };",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetWindowFromPointImpl") => (
+            Scalar("u32"),
+            &[Pointer],
+            "crate::windows::window_from_point(_arg0)",
+        ),
         ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
             Scalar("u32"),
             &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
-            "crate::windows::load_layout(_arg0, _arg1, _arg2)",
+            "crate::windows::load_layout_by_id(_arg0, _arg1, _arg2, _arg3)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout_detached(_arg0, _arg1, _arg2)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout_into(_arg0, _arg1, _arg2, _arg3)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetChildByIndexImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "match crate::windows::child_by_index(_arg0, _arg1) { Some(child) => child, None => { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetChildByIndexImpl\"); 0 } }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_MoveDrawOrderImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_WindowScreenTransformImpl") => (
+            Void,
+            &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
+            "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetDrawablePropertyImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_EffectListGenericImpl") => (
+            Scalar("i32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("u32")],
+            "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_AddTriggerHookImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), AbiKind::WideString, Scalar("i32"), Scalar("i32"), Scalar("i32")],
+            "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ActivateTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::activate_trigger_hook(_arg0, true))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DeactivateTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::activate_trigger_hook(_arg0, false))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RemoveTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::remove_trigger_hook(_arg0))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetupScrollbarsImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::setup_scrollbars(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetupScrollbarsImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ComboBoxGenericImpl") => (
+            Scalar("i32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i32"), AbiKind::WideString],
+            "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GridGenericImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer],
+            "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadUIImageImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_ui_image(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIImageImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadUIHitMaskImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_ui_hit_mask(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIHitMaskImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_InvalidateCursorImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::invalidate_cursor(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterWindowCursorImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer, Scalar("i32")],
+            "crate::windows::register_window_cursor(_arg0, _arg1, unsafe { crate::windows::read_point(_arg2) }, _arg3 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_IsWindowAttachedImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::is_window_attached(_arg0))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterCustomControlFactoryImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::register_custom_control_factory(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterCustomControlDelegatesImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
+            "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
+        ),
+        ("ScriptCore.GameUtils", "GameUtils_InitSceneWindowImpl") => (
+            Void,
+            &[],
+            "crate::windows::init_scene_window();",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetRectFloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "unsafe { crate::windows::set_rect_float_from(_arg0, _arg1, _arg2.cast_const()) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetStringPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), AbiKind::WideString],
+            "unsafe { crate::native::set_window_string(_arg0, _arg1, _arg2) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DestroyLayoutImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_layout(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetParentWindowImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::parent_window(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_AddChildImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::add_child_window(_arg0, _arg1) { crate::saved_native_reader::record_initialization_stub(\"UIManager_AddChildImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetFloatPropertyImpl") => (
+            Scalar("f32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::float_property(_arg0, _arg1).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetFloatPropertyImpl\"); 0.0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetRectFloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "match crate::windows::rect_float_property(_arg0, _arg1) { Some(rect) => unsafe { crate::windows::write_rect(_arg2, rect) }, None => crate::saved_native_reader::record_initialization_stub(\"UIManager_GetRectFloatPropertyImpl\") }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterEventImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::register_event(_arg0, _arg1);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DeRegisterEventImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::deregister_event(_arg0, _arg1);",
         ),
         ("ScriptCore.UIManager", "UIManager_GetWindowByExportIDImpl") => (
             Scalar("u32"),
@@ -522,18 +1753,63 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         output,
         "#[export_name = {symbol:?}]\npub {safety}extern \"system\" fn oh_generated_{index}({params}){result} {{"
     ).unwrap();
+    let zone = format!(
+        "oh-scriptcore::{}::{}",
+        import.row.class, import.row.entry_point
+    );
+    writeln!(
+        output,
+        "    #[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call({zone:?});"
+    )
+    .unwrap();
     if import.trace {
-        let args = import
-            .arguments
-            .iter()
-            .zip(&import.row.arguments)
-            .enumerate()
-            .map(|(index, (kind, argument))| kind.trace_expression(index, &argument.name))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let arguments = if import.arguments.is_empty() {
+            "Vec::new".to_owned()
+        } else {
+            let args = import
+                .arguments
+                .iter()
+                .zip(&import.row.arguments)
+                .enumerate()
+                .map(|(index, (kind, argument))| {
+                    if *kind == AbiKind::Aggregate(12)
+                        && matches!(
+                            (
+                                import.row.class.as_str(),
+                                import.row.entry_point.as_str(),
+                                index
+                            ),
+                            ("ScriptCore.Queries", "Query_GetObjectsInRange", 1)
+                                | (
+                                    "ScriptCore.CameraController",
+                                    "Camera_SetPositionAndTarget",
+                                    0 | 1
+                                )
+                                | ("ScriptCore.Objects", "Objects_SetPosition", 1)
+                                | ("ScriptCore.World", "World_ObjectSetPosition", 1)
+                                | (
+                                    "ScriptCore.World",
+                                    "World_AddObjectToObjectManagersImpl",
+                                    2 | 4
+                                )
+                                | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
+                                | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
+                                | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
+                                | ("ScriptCore.World", "World_GetPondAtPoint", 1)
+                                | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
+                        )
+                    {
+                        return format!("crate::native::vector3_argument(_arg{index}.0)");
+                    }
+                    kind.trace_expression(index, &argument.name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("|| vec![{args}]")
+        };
         writeln!(
             output,
-            "    crate::record_native_call({:?}, {:?}, vec![{args}]);",
+            "    crate::record_native_call({:?}, {:?}, {arguments});",
             import.row.class, import.row.entry_point
         )
         .unwrap();
@@ -546,6 +1822,30 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
     if let Some(body) = body {
         writeln!(output, "    {body}").unwrap();
     } else {
+        if import.trace
+            && matches!(
+                import.row.class.as_str(),
+                "ScriptCore.Route"
+                    | "ScriptCore.RouteManager"
+                    | "ScriptCore.SACS"
+                    | "ScriptCore.EventQueue"
+                    | "ScriptCore.Queries"
+            )
+        {
+            writeln!(
+                output,
+                "    crate::saved_native_reader::record_unimplemented({:?});",
+                import.row.entry_point
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                output,
+                "    crate::saved_native_reader::record_initialization_stub({:?});",
+                import.row.entry_point
+            )
+            .unwrap();
+        }
         let default = import.result.default_result();
         if !default.is_empty() {
             writeln!(output, "    {default}").unwrap();
@@ -578,6 +1878,1241 @@ mod tests {
     }
 
     #[test]
+    fn forwards_the_installed_lot_detail_priority_signature() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common",
+            "World_LotSetDetailPriority",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"lot", "kind":"u64"}, {"name":"priority", "kind":"i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_lot_detail::set_priority(_arg0, _arg1);"));
+        declaration["arguments"][1]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn instruments_every_generated_entry_point_including_silent_aliases() {
+        let common = import(0x0600_0001, "Sims3Common.dll", "Shared", "i32");
+        let silent = import(0x0600_0002, "UTFConnector.dll", "Shared", "i32");
+        let generated = generate_stubs(&json!([common, silent]).to_string()).unwrap();
+        assert_eq!(
+            generated.rust_source.matches(
+                "#[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call(\"oh-scriptcore::Fixture.Native::Shared\");"
+            ).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn binds_the_steering_debug_identifier_to_the_wide_string_import() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_SetDebugIdentifier",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "guid", "kind": "u64"},
+            {"name": "identifier", "kind": "wstr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn binds_detach_from_parent_with_a_one_byte_result() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Slots_DetachFromParentImpl",
+            "u8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([{"name": "child", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn binds_the_first_sim_component_and_lot_queries() {
+        let cases = [
+            (
+                "ScriptCore.Slots",
+                "Slots_GetContainedObjectImpl",
+                "u64",
+                json!([{"name": "parent", "kind": "u64"}, {"name": "slot", "kind": "u32"}]),
+                "component_queries::contained_object(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_GetClipInstanceIdForAges",
+                "u64",
+                json!([{"name": "name", "kind": "wstr"}, {"name": "a", "kind": "u32"}, {"name": "b", "kind": "u32"}]),
+                "crate::clip_ids::clip_instance_id(",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_HasAnimation",
+                "u8",
+                json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}]),
+                "component_queries::has_animation(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_PlayPose",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}, {"name": "clip", "kind": "aggregate:16"}]),
+                "component_queries::play_pose(_arg0, _arg1, _arg2.0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetOceanPortalOwner",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "set_ocean_portal_owner(_arg0)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_EnableDisableForceDiscontinuousOnParenting",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "enable", "kind": "i8"}]),
+                "component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_DestroyPortalHandle",
+                "void",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "destroy_portal_handle(_arg0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_AddPortalLocationVariation",
+                "i8",
+                json!([
+                    {"name": "id", "kind": "u64"},
+                    {"name": "handle", "kind": "u32"},
+                    {"name": "start", "kind": "aggregate:12"},
+                    {"name": "end", "kind": "aggregate:12"},
+                    {"name": "variation_start", "kind": "aggregate:12"},
+                    {"name": "variation_end", "kind": "aggregate:12"},
+                    {"name": "flags", "kind": "u64"}
+                ]),
+                "add_portal_location_variation(_arg1,",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsObjectOnScreenImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "camera::object_on_screen(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetRoomIdImpl",
+                "i16",
+                json!([
+                    {"name": "lot", "kind": "u64"},
+                    {"name": "location", "kind": "aggregate:12"},
+                    {"name": "definition", "kind": "i32"}
+                ]),
+                "room_at_lot_location(_arg0, _arg1.0, _arg2)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_WallExistsBetweenImpl",
+                "i8",
+                json!([
+                    {"name": "lot", "kind": "u64"},
+                    {"name": "from", "kind": "aggregate:12"},
+                    {"name": "to", "kind": "aggregate:12"}
+                ]),
+                "wall_exists_between(_arg0, _arg1.0, _arg2.0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_ObjectSetNeverFade",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "enabled", "kind": "i32"}]),
+                "object_set_never_fade(_arg0,_arg1 as u8!=0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_GetOutfitInGameObjectImpl",
+                "aggregate:16",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::outfit(_arg0)",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetProcessorLevel",
+                "i32",
+                json!([]),
+                "crate::device_config::processor_level()",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetOption",
+                "i8",
+                json!([{"name": "name", "kind": "wstr"}, {"name": "value", "kind": "ptr"}]),
+                "crate::device_config::get_option(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsEditInGameFromWBModeImpl",
+                "i8",
+                json!([]),
+                "World_IsEditInGameFromWBModeImpl",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotLocationImpl",
+                "u64",
+                json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
+                "component_queries::lot_location(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotRoofUpImpl",
+                "void",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "display_level::roof_up(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetTerrainExtentsImpl",
+                "aggregate:16",
+                json!([]),
+                "terrain_extents()",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotMainEntranceLocationImpl",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}, {"name": "location", "kind": "ptr"}]),
+                "component_queries::lot_main_entrance_location(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotLocationAtFloorImpl",
+                "u64",
+                json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
+                "component_queries::lot_location_at_floor(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotWasRefreshedImpl",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "component_queries::lot_was_refreshed(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsOnRoofImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::is_on_roof(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetObjectTombRoomIdImpl",
+                "i16",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::tomb_room(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotName",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::Name)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotNameKey",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::NameKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotAddressKey",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotText::AddressKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotGetCornersImpl",
+                "aggregate:48",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotGetWorldToLotTransformImpl",
+                "aggregate:64",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "world_to_lot_transform(_arg0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotSaveFileName",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_InitUserToolManagerImpl",
+                "void",
+                json!([]),
+                "user_tools::init_manager()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_UserToolGenericImpl",
+                "void",
+                json!([
+                    {"name": "operation", "kind": "u32"},
+                    {"name": "object", "kind": "u64"},
+                    {"name": "a", "kind": "u32"},
+                    {"name": "b", "kind": "u32"},
+                    {"name": "c", "kind": "u32"},
+                ]),
+                "user_tools::generic(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_InitWorldImpl",
+                "i8",
+                json!([]),
+                "ambience::init_world()",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_ShutdownWorldImpl",
+                "void",
+                json!([]),
+                "ambience::shutdown_world()",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StartSoundImpl",
+                "u32",
+                json!([{"name": "name", "kind": "wstr"}]),
+                "native::start_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopSoundImpl",
+                "i8",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "stop_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_SetSoundPropertyImpl",
+                "i8",
+                json!([
+                    {"name": "handle", "kind": "u32"},
+                    {"name": "key", "kind": "u32"},
+                    {"name": "value", "kind": "f32"},
+                ]),
+                "set_sound_property(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_PauseGroupImpl",
+                "void",
+                json!([{"name": "group", "kind": "u32"}, {"name": "pause", "kind": "i32"}]),
+                "pause_sound_group(_arg0, _arg1 & 0xFF != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopGroupImpl",
+                "void",
+                json!([{"name": "group", "kind": "u32"}, {"name": "hard", "kind": "i32"}]),
+                "stop_sound_group(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_CreateSoundImpl",
+                "u32",
+                json!([{"name": "name", "kind": "wstr"}]),
+                "native::create_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StartSoundByIdImpl",
+                "i8",
+                json!([{"name": "handle", "kind": "u32"}]),
+                "start_sound_by_id(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_MuteAllObjectSoundsImpl",
+                "void",
+                json!([{"name": "object", "kind": "u64"}, {"name": "mute", "kind": "i32"}]),
+                "mute_all_object_sounds(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopSoundArrayImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}]),
+                "sound_arrays::stop(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_SetSoundArrayGainImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}, {"name": "gain", "kind": "f32"}]),
+                "sound_arrays::set_gain(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Queries",
+                "Query_CountObjects",
+                "u32",
+                json!([{"name": "type", "kind": "ptr"}]),
+                "count_all(_arg0)",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetPortalLockStatus",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}, {"name": "locked", "kind": "i8"}]),
+                "set_portal_lock_status(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_FindPlaceOnRoad",
+                "i8",
+                json!([{"name": "object", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "kind", "kind": "u32"}, {"name": "place", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
+                "find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_FindGoodLocationForSpecialLotObject",
+                "i8",
+                json!([{"name": "object", "kind": "u64"}, {"name": "near", "kind": "u64"}, {"name": "lot", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
+                "find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetTerrainHeightImpl",
+                "f32",
+                json!([{"name": "x", "kind": "f32"}, {"name": "z", "kind": "f32"}, {"name": "objects", "kind": "i8"}]),
+                "terrain_height(_arg0, _arg1, _arg2 != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetResidentialLotSubType",
+                "u32",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::ResidentialSubtype)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetCommercialLotSubType",
+                "u32",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::CommercialSubtype)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotBuildBuyEnabledFlag",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::BuildBuyEnabled) != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsHouseboatLotImpl",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::Houseboat) != 0)",
+            ),
+        ];
+        for (class, entry, result, arguments, body) in cases {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(body), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn binds_the_parent_slot_lookup_as_a_guid_return() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Slots_GetParentIdImpl",
+            "u64",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Slots");
+        declaration["arguments"] = json!([{"name": "child", "kind": "u64"}]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::parent_id(_arg0)"));
+    }
+
+    #[test]
+    fn binds_idle_location_query_to_its_unsigned_result_and_guid_array() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_IsOkToIdleAtCurrentLocation",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "guid", "kind": "u64"},
+            {"name": "ignore", "kind": "ptr"},
+            {"name": "radius", "kind": "f32"},
+            {"name": "flags", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::idle_at_current_location(_arg0)"));
+    }
+
+    #[test]
+    fn binds_routing_blocker_with_two_inline_vector2_values() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_RoutingBlockerCheck2d",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "start", "kind": "aggregate:8"},
+            {"name": "startLevel", "kind": "i32"},
+            {"name": "end", "kind": "aggregate:8"},
+            {"name": "endLevel", "kind": "i32"},
+            {"name": "options", "kind": "u64"},
+            {"name": "options2", "kind": "u64"},
+            {"name": "firstIgnore", "kind": "u64"},
+            {"name": "secondIgnore", "kind": "u64"},
+            {"name": "agsFlags", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])"
+        ));
+    }
+
+    #[test]
+    fn binds_dynamic_avoidance_rect_as_a_16_byte_value() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+            "aggregate:16",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([{ "name": "flags", "kind": "u32" }]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn recognizes_the_spatial_query_center_as_a_vector() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_GetObjectsInRange",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "ptr"},
+            {"name": "center", "kind": "aggregate:12"},
+            {"name": "radius", "kind": "f32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_line_of_sight_to_the_saved_world_with_a_byte_flag() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_CanSeeObjectImpl",
+            "i8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name": "eyePos", "kind": "aggregate:12"},
+            {"name": "targetId", "kind": "u64"},
+            {"name": "passThrough", "kind": "i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::can_see_object(crate::native::read_vector3(_arg0.0), _arg1, _arg2 != 0)"
+        ));
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg0.0)"));
+    }
+
+    #[test]
+    fn binds_resource_key_searches() {
+        for (entry, result, call) in [
+            (
+                "CASUtils_CreateKeySearchImpl",
+                "u32",
+                "crate::key_search::create(_arg0)",
+            ),
+            (
+                "CASUtils_KeySearchCompleteImpl",
+                "i8",
+                "i8::from(crate::key_search::complete(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchMoveNextImpl",
+                "i8",
+                "i8::from(crate::key_search::move_next(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchGetCurrentImpl",
+                "aggregate:16",
+                "NativeAggregate16(crate::key_search::current(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchFreeSearchImpl",
+                "void",
+                "crate::key_search::free(_arg0);",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_locale_and_logo_suffixes() {
+        for (entry, call, arguments) in [
+            (
+                "LocalizedStringService_GetLocalizedStringByUInt64",
+                "crate::game_locale::localized_string(_arg0)",
+                json!([{"name": "key", "kind": "u64"}]),
+            ),
+            (
+                "LocalizedStringService_GetLocalizedStringByString",
+                "unsafe { crate::native::localized_string_by_name(_arg0) }",
+                json!([{"name": "key", "kind": "wstr"}]),
+            ),
+            (
+                "LocalizedStringService_GetLocale",
+                "crate::game_locale::locale()",
+                json!([]),
+            ),
+            (
+                "LocalizedStringService_GetLocalizedLogoSuffix",
+                "crate::game_locale::localized_logo_suffix(false)",
+                json!([]),
+            ),
+            (
+                "LocalizedStringService_GetLocalizedLogoSuffixEP",
+                "crate::game_locale::localized_logo_suffix(true)",
+                json!([]),
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.LocalizedStringService");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_manager_removal_and_scene_entry_to_the_saved_world() {
+        for (entry, call) in [
+            (
+                "World_RemoveObjectFromObjectManagerImpl",
+                "crate::saved_native_reader::remove_object_from_manager(_arg0);",
+            ),
+            (
+                "World_AddObjectToSceneImpl",
+                "crate::saved_native_reader::add_object_to_scene(_arg0);",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.World");
+            declaration["arguments"] = json!([{"name": "objectId", "kind": "u64"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_headless_pointer_and_window_teardown() {
+        for (entry, result, arguments, call) in [
+            (
+                "UIManager_GetCustomControlIDImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::custom_control_id(_arg0)",
+            ),
+            (
+                "UIManager_DestroyWindowImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyUIImageImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyUIHitMaskImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyDrawableImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_GetChildByIDImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "id", "kind": "u32"},
+                    {"name": "recursive", "kind": "i8"}
+                ]),
+                "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
+            ),
+            (
+                "UIManager_InitUIHierarchyImpl",
+                "void",
+                json!([]),
+                "crate::windows::init_ui_hierarchy();",
+            ),
+            (
+                "UIManager_DestroyLayoutImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_layout(_arg0);",
+            ),
+            (
+                "UIManager_GetParentWindowImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::parent_window(_arg0)",
+            ),
+            (
+                "UIManager_AddChildImpl",
+                "void",
+                json!([{"name": "p", "kind": "u32"}, {"name": "c", "kind": "u32"}]),
+                "crate::windows::add_child_window(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_GetFloatPropertyImpl",
+                "f32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "p", "kind": "u32"}]),
+                "crate::windows::float_property(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_GetRectFloatPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "ptr"}
+                ]),
+                "crate::windows::write_rect(_arg2, rect)",
+            ),
+            (
+                "UIManager_SetRectFloatPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "ptr"}
+                ]),
+                "crate::windows::set_rect_float_from(_arg0, _arg1, _arg2.cast_const())",
+            ),
+            (
+                "UIManager_SetStringPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "wstr"}
+                ]),
+                "crate::native::set_window_string(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_RegisterCustomControlDelegatesImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "t", "kind": "u16"},
+                    {"name": "get", "kind": "ptr"},
+                    {"name": "set", "kind": "ptr"}
+                ]),
+                "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
+            ),
+            (
+                "UIManager_GetUInt32PropertyImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "p", "kind": "u32"}]),
+                "crate::windows::uint32_property(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_SetUInt32PropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "v", "kind": "u32"}
+                ]),
+                "crate::windows::set_uint32_property(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_LoadLayoutAndAddToWindowByIDImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"},
+                    {"name": "id", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_by_id(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            (
+                "UIManager_LoadLayoutImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_detached(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_LoadLayoutAndAddToWindowImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"},
+                    {"name": "h", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_into(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            (
+                "UIManager_IsWindowAttachedImpl",
+                "i8",
+                json!([{"name": "h", "kind": "u32"}]),
+                "i8::from(crate::windows::is_window_attached(_arg0))",
+            ),
+            (
+                "UIManager_GetChildByIndexImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "i", "kind": "u32"}]),
+                "crate::windows::child_by_index(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_MoveDrawOrderImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "f", "kind": "i32"}]),
+                "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_WindowScreenTransformImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "i", "kind": "ptr"},
+                    {"name": "o", "kind": "ptr"},
+                    {"name": "s", "kind": "i32"}
+                ]),
+                "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+            ),
+            (
+                "UIManager_GetDrawablePropertyImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "i", "kind": "u32"}
+                ]),
+                "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
+            ),
+            (
+                "UIManager_EffectListGenericImpl",
+                "i32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "op", "kind": "u32"},
+                    {"name": "i", "kind": "i32"},
+                    {"name": "e", "kind": "u32"}
+                ]),
+                "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+            ),
+            (
+                "UIManager_AddTriggerHookImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "name", "kind": "wstr"},
+                    {"name": "a", "kind": "i32"},
+                    {"name": "b", "kind": "i32"},
+                    {"name": "f", "kind": "i32"}
+                ]),
+                "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+            ),
+            (
+                "UIManager_ActivateTriggerHookImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}]),
+                "i8::from(crate::windows::activate_trigger_hook(_arg0, true))",
+            ),
+            (
+                "UIManager_SetupScrollbarsImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "a", "kind": "u32"},
+                    {"name": "b", "kind": "u32"}
+                ]),
+                "if !crate::windows::setup_scrollbars(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetupScrollbarsImpl\"); }",
+            ),
+            (
+                "UIManager_ComboBoxGenericImpl",
+                "i32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "o", "kind": "u32"},
+                    {"name": "i", "kind": "i32"},
+                    {"name": "v", "kind": "wstr"}
+                ]),
+                "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
+            ),
+            (
+                "UIManager_GridGenericImpl",
+                "i8",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "o", "kind": "u32"},
+                    {"name": "a", "kind": "ptr"},
+                    {"name": "b", "kind": "ptr"},
+                    {"name": "c", "kind": "ptr"},
+                    {"name": "d", "kind": "ptr"}
+                ]),
+                "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
+            ),
+            (
+                "UIManager_LoadUIImageImpl",
+                "u32",
+                json!([
+                    {"name": "i", "kind": "u64"},
+                    {"name": "g", "kind": "u32"},
+                    {"name": "t", "kind": "u32"}
+                ]),
+                "crate::windows::load_ui_image(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIImageImpl\"); 0 })",
+            ),
+            (
+                "UIManager_LoadUIHitMaskImpl",
+                "u32",
+                json!([
+                    {"name": "i", "kind": "u64"},
+                    {"name": "g", "kind": "u32"},
+                    {"name": "t", "kind": "u32"}
+                ]),
+                "crate::windows::load_ui_hit_mask(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIHitMaskImpl\"); 0 })",
+            ),
+            (
+                "UIManager_InvalidateCursorImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::invalidate_cursor(_arg0);",
+            ),
+            (
+                "UIManager_RegisterWindowCursorImpl",
+                "void",
+                json!([
+                    {"name": "c", "kind": "u32"},
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "ptr"},
+                    {"name": "r", "kind": "i32"}
+                ]),
+                "crate::windows::register_window_cursor(_arg0, _arg1, unsafe { crate::windows::read_point(_arg2) }, _arg3 != 0);",
+            ),
+            (
+                "UIManager_RegisterCustomControlFactoryImpl",
+                "void",
+                json!([{"name": "id", "kind": "u32"}, {"name": "b", "kind": "i32"}]),
+                "crate::windows::register_custom_control_factory(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_RegisterEventImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "e", "kind": "u32"}]),
+                "crate::windows::register_event(_arg0, _arg1);",
+            ),
+            (
+                "UIManager_DeRegisterEventImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "e", "kind": "u32"}]),
+                "crate::windows::deregister_event(_arg0, _arg1);",
+            ),
+            (
+                "UIManager_GetCursorPositionImpl",
+                "void",
+                json!([{"name": "p", "kind": "ptr"}]),
+                "unsafe { crate::windows::cursor_position(_arg0) };",
+            ),
+            (
+                "UIManager_GetWindowFromPointImpl",
+                "u32",
+                json!([{"name": "p", "kind": "ptr"}]),
+                "crate::windows::window_from_point(_arg0)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.UIManager");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_forbidden_portals_and_meta_type_of_saved_routes() {
+        for (entry, ret, arguments, call) in [
+            (
+                "Route_ClearForbiddenPortalList",
+                "void",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.clear_forbidden_portals()",
+            ),
+            (
+                "Route_AddObjectToForbiddenPortalList",
+                "void",
+                json!([{"name": "route", "kind": "u32"}, {"name": "portal", "kind": "u64"}]),
+                "route.forbid_portal(_arg1)",
+            ),
+            (
+                "Route_GetRouteMetaType",
+                "u32",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.meta_type()).unwrap_or(0)",
+            ),
+            (
+                "Route_SetRouteMetaType",
+                "void",
+                json!([{"name": "route", "kind": "u32"}, {"name": "kind", "kind": "u32"}]),
+                "route.set_meta_type(_arg1)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_start_up_route_and_debug_settings() {
+        for (class, entry, arguments, call) in [
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_ToggleDebugInfo",
+                // A platform-invoke `bool` is a four-byte Win32 BOOL.
+                json!([{"name": "on", "kind": "i32"}]),
+                "crate::travel_settings::toggle_debug_info(_arg0 != 0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetMinimumDistanceForCarTravel",
+                json!([{"name": "d", "kind": "f32"}]),
+                "crate::travel_settings::set_minimum_car_distance(_arg0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetMinimumDistanceForBoatTravel",
+                json!([{"name": "d", "kind": "f32"}]),
+                "crate::travel_settings::set_minimum_boat_distance(_arg0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetCarSpeedGlobalMultiplier",
+                json!([{"name": "m", "kind": "f32"}]),
+                "let _ = _arg0;",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_ResetProfilerScopeAverages",
+                json!([]),
+                "{}",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_InitSceneWindowImpl",
+                json!([]),
+                "crate::windows::init_scene_window();",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn passes_camera_tuning_values_as_a_counted_float_array() {
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "Camera_LoadTuning", "void");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CameraController");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "u32"},
+            {"name": "vars", "kind": "ptr"},
+            {"name": "b", "kind": "i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::camera::load_tuning(_arg0, unsafe { crate::native::float_array(_arg1) }, _arg2);"
+        ));
+    }
+
+    #[test]
+    fn binds_both_camera_vectors_for_the_live_camera() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Camera_SetPositionAndTarget",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CameraController");
+        declaration["arguments"] = json!([
+            {"name": "position", "kind": "aggregate:12"},
+            {"name": "target", "kind": "aggregate:12"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::camera::set_position_and_target"));
+        for index in [0, 1] {
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::native::vector3_argument(_arg{index}.0)")));
+        }
+    }
+
+    #[test]
+    fn binds_the_verified_lot_object_count_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_CountObjectsOnLot",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "ptr"},
+            {"name": "lot", "kind": "u64"},
+            {"name": "room", "kind": "i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::count_on_lot(_arg0, _arg1, _arg2)"));
+
+        declaration["result"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn binds_the_verified_sacs_enter_state_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "SACS_EnterStateImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.SACS");
+        declaration["arguments"] = json!([
+            {"name": "driver", "kind": "u32"},
+            {"name": "actor", "kind": "u32"},
+            {"name": "state", "kind": "u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::enter_sacs_state(_arg0, _arg1, _arg2);"));
+
+        declaration["arguments"][1]["kind"] = json!("u64");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
     fn binds_the_verified_simulator_sleep_import_only() {
         let mut real = import(0x0600_0001, "Sims3Common.dll", "Simulator_SleepImpl", "i8");
         real["assembly"] = json!("ScriptCore");
@@ -597,6 +3132,58 @@ mod tests {
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
         assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn game_utils_world_type_uses_the_saved_world_scope() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "GameUtils_GetWorldType",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.GameUtils");
+        declaration["arguments"] = json!([]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::world_name::current_type()"));
+    }
+
+    #[test]
+    fn verifies_game_time_scale_and_speed_level_abis() {
+        for (entry, result, argument, target) in [
+            (
+                "GameUtils_SetGameTimeScaleImpl",
+                "void",
+                Some("f32"),
+                "set_scale(_arg0)",
+            ),
+            ("GameUtils_GetGameTimeScaleImpl", "f32", None, "scale()"),
+            (
+                "GameUtils_SetGameTimeSpeedLevel",
+                "void",
+                Some("i32"),
+                "set_level(_arg0)",
+            ),
+            ("GameUtils_GetGameTimeSpeedLevel", "i32", None, "level()"),
+            ("GameUtils_PauseImpl", "void", None, "set_paused(true)"),
+            ("GameUtils_UnpauseImpl", "void", None, "set_paused(false)"),
+            ("GameUtils_IsPausedImpl", "i8", None, "paused()"),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.GameUtils");
+            declaration["arguments"] = json!(argument
+                .map(|kind| json!({"name": "value", "kind": kind}))
+                .into_iter()
+                .collect::<Vec<_>>());
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::game_time::{target}")));
+        }
     }
 
     #[test]
@@ -655,6 +3242,69 @@ mod tests {
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn binds_slot_queries_as_native_aggregates() {
+        for (entry_point, size, body, arguments) in [
+            (
+                "Slots_GetPositionOfSlotImpl",
+                12,
+                "crate::slots::slot_position(_arg0, _arg1, _arg2, _arg3)",
+                json!([
+                    { "name": "guid", "kind": "u64" },
+                    { "name": "slot", "kind": "u32" },
+                    { "name": "level_query", "kind": "u32" },
+                    { "name": "adjust", "kind": "u8" }
+                ]),
+            ),
+            (
+                "Slots_GetMatrixOfSlotImpl",
+                64,
+                "crate::slots::slot_matrix(_arg0, _arg1)",
+                json!([{ "name": "guid", "kind": "u64" }, { "name": "slot", "kind": "u32" }]),
+            ),
+        ] {
+            let mut declaration = import(
+                0x0600_07fa,
+                "Sims3Common.dll",
+                entry_point,
+                &format!("aggregate:{size}"),
+            );
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Slots");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(body));
+            assert!(generated
+                .rust_source
+                .contains(&format!("-> NativeAggregate{size}")));
+        }
+    }
+
+    #[test]
+    fn slot_names_use_a_managed_array_alias() {
+        for entry_point in [
+            "Slots_GetRoutingSlotNamesImpl",
+            "Slots_GetContainmentSlotNamesImpl",
+        ] {
+            let mut declaration = import(0x0600_07fa, "Sims3Common.dll", entry_point, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Slots");
+            declaration["arguments"] = json!([{ "name": "guid", "kind": "u64" }]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (original, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(original.contains("core::ptr::null_mut()"));
+            assert!(!original.contains("crate::slots::slot_names("));
+            assert!(alias.contains("crate::slots::slot_names("));
+        }
     }
 
     #[test]
@@ -745,6 +3395,7 @@ mod tests {
                 .count(),
             3
         );
+        assert_eq!(forward.rust_source.matches(", || vec![").count(), 3);
     }
 
     #[test]

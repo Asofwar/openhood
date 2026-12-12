@@ -1,13 +1,79 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::{clr, s3sa::ScriptAssembly};
+use oh_formats::{clr, s3sa, s3sa::ScriptAssembly, types};
+use oh_vfs::{GameInstall, Source, Vfs};
 
 use crate::{ManagedValue, ScriptHost};
 
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
+const REPLACEMENTS: &str = "OpenHood.Compat.MethodReplacement";
+const MARKED_METHODS: &str = "OpenHood.Compat.MarkedMethods";
+const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
+const REPLACEMENT_REPLAY: &str = "OpenHood.Compat.ReplacementReplay";
+const REPLACEMENT_BENCH: &str = "OpenHood.Compat.ReplacementBench";
+
+/// Reads winning S3SA images from Game/Bin and an explicitly configured overlay package.
+/// Use the same OPENHOOD_SCRIPT_OVERLAY value for native stub generation and boot.
+pub fn read_legacy_install(root: &Path, cache: Option<&Path>) -> Result<Vec<ScriptAssembly>> {
+    let root = root.canonicalize()?;
+    let bin = root.join("Game").join("Bin");
+    let install = GameInstall::discover(&root)?;
+    let mut sources: Vec<_> = install
+        .sources()
+        .iter()
+        .filter(|source| source.path().parent() == Some(bin.as_path()))
+        .cloned()
+        .collect();
+    ensure!(
+        !sources.is_empty(),
+        "no package sources in {}",
+        bin.display()
+    );
+
+    let overlay = std::env::var_os("OPENHOOD_SCRIPT_OVERLAY")
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            PathBuf::from(path)
+                .canonicalize()
+                .context("resolve OPENHOOD_SCRIPT_OVERLAY")
+        })
+        .transpose()?;
+    if let Some(path) = &overlay {
+        ensure!(path.is_file(), "script overlay must be a package file");
+        sources.push(Source::new(path, i32::MAX));
+    }
+    let vfs = match cache {
+        Some(path) => Vfs::with_cache(sources, path)?,
+        None => Vfs::new(sources)?,
+    };
+    let mut images = Vec::new();
+    let mut overlay_images = 0;
+    for resource in vfs.iter_type(types::S3SA) {
+        let key = resource.tgi();
+        if vfs.source(&resource).map(|(path, _)| path) == overlay.as_deref() && overlay.is_some() {
+            overlay_images += 1;
+        }
+        let bytes = vfs
+            .read(&resource)
+            .with_context(|| format!("read S3SA {key}"))?;
+        images.push(s3sa::parse(&bytes).with_context(|| format!("decode S3SA {key}"))?);
+    }
+    ensure!(
+        !images.is_empty(),
+        "no S3SA resources found in {}",
+        bin.display()
+    );
+    ensure!(
+        overlay.is_none() || overlay_images != 0,
+        "script overlay contains no S3SA images"
+    );
+    Ok(images)
+}
 
 /// In-memory bootstrap and resolution counts for a group of legacy CLI images.
 #[derive(Debug)]
@@ -17,6 +83,47 @@ pub struct LegacyLoadReport {
     pub application_images: usize,
     pub resolved_assembly_references: usize,
     pub resolved_compatibility_references: usize,
+    /// Methods rewritten to dispatch to an oh-compat replacement.
+    pub replaced_methods: usize,
+    /// Time spent rewriting images for method replacements, cache hits included.
+    pub replacement_rewrite: Duration,
+}
+
+/// State of one installed method replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementStatus {
+    pub id: String,
+    /// `on`, `off`, `shadow` or `record`.
+    pub mode: String,
+    /// Calls that ran both bodies in shadow or record mode.
+    pub observed: u64,
+    /// Observed calls whose results differed.
+    pub mismatches: u64,
+    /// Calls written to the record log.
+    pub recorded: u64,
+}
+
+/// Assemblies to rewrite for method replacements and attributes to index.
+#[derive(Default)]
+struct ReplacementPlan {
+    assemblies: BTreeSet<String>,
+    markers: Vec<(String, String)>,
+}
+
+impl ReplacementPlan {
+    /// Appends `attribute, assembly, tokens` lines for the image that will be loaded.
+    fn index_marked_methods(&self, assembly: &str, image: &[u8], index: &mut String) -> Result<()> {
+        for (namespace, name) in &self.markers {
+            let tokens = clr::methods_with_attribute(image, namespace, name)
+                .with_context(|| format!("list marked methods in {assembly}"))?;
+            let tokens: Vec<String> = tokens.iter().map(|token| format!("{token:08x}")).collect();
+            index.push_str(&format!(
+                "{namespace}.{name}\t{assembly}\t{}\n",
+                tokens.join(",")
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Image {
@@ -52,6 +159,89 @@ impl ScriptHost {
         self.load_legacy(source, cecil, compatibility, Some(aliases))
     }
 
+    /// Sets the method replacement configuration for the next legacy load, replacing the
+    /// value read from [`crate::METHOD_REPLACEMENTS_ENV`]. `None` loads images unchanged.
+    pub fn set_method_replacements(&mut self, configuration: Option<String>) {
+        self.method_replacements = configuration.filter(|config| !config.trim().is_empty());
+    }
+
+    /// Changes modes of installed replacements at run time, with the configuration syntax.
+    pub fn set_method_replacement_modes(&mut self, configuration: &str) -> Result<()> {
+        let result = self.invoke_static(
+            REPLACEMENT_GATE,
+            "SetModes",
+            &[ManagedValue::Bytes(configuration.as_bytes().to_vec())],
+        )?;
+        ensure!(
+            result == ManagedValue::Bool(true),
+            "oh-compat rejected replacement modes"
+        );
+        Ok(())
+    }
+
+    /// Reads modes and shadow counters of every installed replacement.
+    pub fn method_replacement_status(&mut self) -> Result<Vec<ReplacementStatus>> {
+        let text = self.managed_text(REPLACEMENT_GATE, "Report", &[])?;
+        text.lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                ensure!(fields.len() == 5, "malformed replacement report line");
+                Ok(ReplacementStatus {
+                    id: fields[0].to_owned(),
+                    mode: fields[1].to_owned(),
+                    observed: fields[2].parse()?,
+                    mismatches: fields[3].parse()?,
+                    recorded: fields[4].parse()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns diagnostic lines: rewrite cache hits and how the last scoring function
+    /// search found its methods (`indexed` and `enumerated` assembly counts).
+    pub fn method_replacement_diagnostics(&mut self) -> Result<String> {
+        self.managed_text(REPLACEMENT_GATE, "Diagnostics", &[])
+    }
+
+    /// Replays a record-mode log through the original bodies and the replacements.
+    /// Returns tab-separated lines `id, replayed, mismatches, skipped`.
+    pub fn replay_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_REPLAY,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    /// Times original bodies against replacements on the inputs of a record-mode log.
+    /// Returns tab-separated lines `id, calls, rounds, original ns/call, replacement ns/call, speedup`.
+    pub fn bench_method_replacements(&mut self, log: &std::path::Path) -> Result<String> {
+        let path = log
+            .to_str()
+            .context("replacement log path must be valid UTF-8")?;
+        self.managed_text(
+            REPLACEMENT_BENCH,
+            "Run",
+            &[ManagedValue::Bytes(path.as_bytes().to_vec())],
+        )
+    }
+
+    fn managed_text(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &[ManagedValue],
+    ) -> Result<String> {
+        let ManagedValue::Bytes(bytes) = self.invoke_static(type_name, method, args)? else {
+            anyhow::bail!("{type_name}.{method} must return UTF-8 bytes");
+        };
+        String::from_utf8(bytes)
+            .with_context(|| format!("{type_name}.{method} returned invalid UTF-8"))
+    }
+
     fn load_legacy(
         &mut self,
         source: Vec<ScriptAssembly>,
@@ -78,11 +268,12 @@ impl ScriptHost {
                 "duplicate legacy assembly {key}"
             );
         }
+        let mut framework_images = Vec::with_capacity(FRAMEWORK.len());
         for framework in FRAMEWORK {
-            ensure!(
-                images.remove(framework).is_some(),
-                "missing source framework assembly {framework}"
-            );
+            let image = images
+                .remove(framework)
+                .with_context(|| format!("missing source framework assembly {framework}"))?;
+            framework_images.push(image.bytes);
         }
         let order = dependency_order(&images)?;
         for name in FRAMEWORK {
@@ -95,6 +286,12 @@ impl ScriptHost {
             .context("load Mono.Cecil")?;
         self.load_assembly_from_memory(compatibility)
             .context("load oh-compat")?;
+        // Game code parses tuning numbers with the original runtime's invariant culture.
+        ensure!(
+            self.invoke_static("OpenHood.Compat.HostCulture", "Apply", &[])?
+                == ManagedValue::Bool(true),
+            "oh-compat did not apply the invariant culture"
+        );
 
         let redirect_imports = aliases.is_some();
         if let Some(aliases) = aliases {
@@ -107,11 +304,59 @@ impl ScriptHost {
                 "oh-compat rejected the native alias manifest"
             );
         }
-        let report = self.load_legacy_applications(images, &order, redirect_imports);
+        // Saved task stacks continue unless OPENHOOD_RESTORE_SAVED_TASKS=0 turns them off.
+        let restore_saved_tasks = redirect_imports
+            && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
+            && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").map_or(true, |value| value != "0");
+        if restore_saved_tasks {
+            ensure!(
+                self.invoke_static(REWRITER, "EnableSavedTaskContinuations", &[])?
+                    == ManagedValue::Bool(true),
+                "oh-compat rejected saved task continuations"
+            );
+            // The original translator laid out saved frames against the legacy framework bodies.
+            for image in framework_images {
+                ensure!(
+                    self.invoke_static(
+                        REWRITER,
+                        "RegisterLayoutImage",
+                        &[ManagedValue::Bytes(image)]
+                    )? == ManagedValue::Bool(true),
+                    "oh-compat rejected a legacy framework layout image"
+                );
+            }
+        }
+        let plan = match self.method_replacements.clone() {
+            Some(configuration) => Some(self.plan_method_replacements(configuration)?),
+            None => None,
+        };
+        let replace_methods = plan.is_some();
+        let mut replacement_rewrite = Duration::ZERO;
+        let report = self.load_legacy_applications(
+            images,
+            &order,
+            redirect_imports,
+            plan.as_ref(),
+            &mut replacement_rewrite,
+        );
+        let missing_replacements =
+            replace_methods.then(|| self.managed_text(REPLACEMENTS, "Clear", &[]));
         let cleared = self.invoke_static(REWRITER, "ClearDependencies", &[]);
         let aliases_cleared =
             redirect_imports.then(|| self.invoke_static(PINVOKE_REDIRECT, "Clear", &[]));
         let (resolved_assembly_references, resolved_compatibility_references) = report?;
+        let replaced_methods = match missing_replacements {
+            Some(missing) => {
+                let missing = missing?;
+                ensure!(
+                    missing.is_empty(),
+                    "method replacement targets not found: {}",
+                    missing.trim_end().replace('\n', ", ")
+                );
+                self.method_replacement_status()?.len()
+            }
+            None => 0,
+        };
         ensure!(
             cleared? == ManagedValue::Bool(true),
             "oh-compat did not release metadata"
@@ -128,7 +373,39 @@ impl ScriptHost {
             application_images: order.len(),
             resolved_assembly_references,
             resolved_compatibility_references,
+            replaced_methods,
+            replacement_rewrite,
         })
+    }
+
+    /// Configures oh-compat and returns the assemblies that declare configured targets and
+    /// the attributes whose marked methods the configured replacements want indexed.
+    fn plan_method_replacements(&mut self, configuration: String) -> Result<ReplacementPlan> {
+        ensure!(
+            self.invoke_static(
+                REPLACEMENTS,
+                "Configure",
+                &[ManagedValue::Bytes(configuration.into_bytes())]
+            )? == ManagedValue::Bool(true),
+            "oh-compat rejected the method replacement configuration"
+        );
+        let plan = self.managed_text(REPLACEMENTS, "Plan", &[])?;
+        let mut result = ReplacementPlan::default();
+        for line in plan.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["assembly", name] => {
+                    result.assemblies.insert((*name).to_owned());
+                }
+                ["marker", namespace, name] => {
+                    result
+                        .markers
+                        .push(((*namespace).to_owned(), (*name).to_owned()));
+                }
+                _ => anyhow::bail!("malformed method replacement plan line"),
+            }
+        }
+        Ok(result)
     }
 
     fn load_legacy_applications(
@@ -136,16 +413,19 @@ impl ScriptHost {
         mut images: BTreeMap<String, Image>,
         order: &[String],
         redirect_imports: bool,
+        replacements: Option<&ReplacementPlan>,
+        replacement_rewrite: &mut Duration,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
-            image.metadata.library_references.iter().any(|reference| {
-                reference.assembly == "System"
-                    && reference.class == "Sims3.Collections.PriorityQueue"
-            })
+            (redirect_imports && image.metadata.name == "ScriptCore")
+                || image.metadata.library_references.iter().any(|reference| {
+                    reference.assembly == "System"
+                        && reference.class == "Sims3.Collections.PriorityQueue"
+                })
         };
-        if redirect_imports || images.values().any(needs_rewrite) {
+        if redirect_imports || replacements.is_some() || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
                     REWRITER,
@@ -160,25 +440,47 @@ impl ScriptHost {
         }
 
         let mut compatibility_count = 0;
+        let mut marked_index = String::new();
         for name in order {
             let image = images
                 .remove(name)
                 .context("legacy load plan lost an image")?;
             let rewrite_compatibility = needs_rewrite(&image);
-            let bytes = if redirect_imports {
+            let mut bytes = if redirect_imports {
                 self.rewrite_image(PINVOKE_REDIRECT, image.bytes)?
             } else {
                 image.bytes
             };
-            if rewrite_compatibility {
-                let rewritten = self.rewrite_image(REWRITER, bytes)?;
-                self.load_assembly_from_memory(&rewritten)
-                    .with_context(|| format!("load rewritten {name}"))?;
-                compatibility_count += self.compatibility_count("VerifyRewrite", rewritten)?;
-            } else {
-                self.load_assembly_from_memory(&bytes)
-                    .with_context(|| format!("load legacy {name}"))?;
+            if replacements.is_some_and(|plan| plan.assemblies.contains(name)) {
+                let started = Instant::now();
+                bytes = self.rewrite_image(REPLACEMENTS, bytes)?;
+                *replacement_rewrite += started.elapsed();
             }
+            let bytes = if rewrite_compatibility {
+                self.rewrite_image(REWRITER, bytes)?
+            } else {
+                bytes
+            };
+            if let Some(plan) = replacements {
+                // Rewriting adds methods and renumbers the MethodDef table, so the index
+                // must come from the bytes that are actually loaded.
+                plan.index_marked_methods(name, &bytes, &mut marked_index)?;
+            }
+            self.load_assembly_from_memory(&bytes)
+                .with_context(|| format!("load legacy {name}"))?;
+            if rewrite_compatibility {
+                compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
+            }
+        }
+        if replacements.is_some_and(|plan| !plan.markers.is_empty()) {
+            ensure!(
+                self.invoke_static(
+                    MARKED_METHODS,
+                    "Set",
+                    &[ManagedValue::Bytes(marked_index.into_bytes())]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected the marked method index"
+            );
         }
         let mut dependency_count = 0;
         for name in order {
@@ -220,15 +522,37 @@ fn dependency_order(images: &BTreeMap<String, Image>) -> Result<Vec<String>> {
     while order.len() < images.len() {
         let next = images.iter().find(|(name, image)| {
             !available.contains(name.as_str())
-                && image
-                    .metadata
-                    .references
-                    .iter()
-                    .all(|name| available.contains(name.as_str()))
+                && image.metadata.references.iter().all(|dependency| {
+                    dependency == *name || available.contains(dependency.as_str())
+                })
         });
         let (name, _) = next.context("legacy assembly references contain a cycle")?;
         available.insert(name);
         order.push(name.clone());
     }
     Ok(order)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_self_reference_does_not_block_its_load() {
+        let images = [(
+            "ScriptCore".into(),
+            Image {
+                bytes: Vec::new(),
+                metadata: clr::Assembly {
+                    name: "ScriptCore".into(),
+                    module: "ScriptCore.dll".into(),
+                    references: vec!["ScriptCore".into(), "System".into()],
+                    declared_types: Vec::new(),
+                    native_methods: Vec::new(),
+                    library_references: Vec::new(),
+                },
+            },
+        )]
+        .into();
+        assert_eq!(dependency_order(&images).unwrap(), ["ScriptCore"]);
+    }
 }

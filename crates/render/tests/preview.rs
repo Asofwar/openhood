@@ -44,3 +44,49 @@ fn dds_block_upload_and_cpu_fallback_keep_the_same_color() {
     assert_eq!(rgba.data, [255, 0, 0, 255].repeat(16));
     assert_eq!(rgba.row_pitch, 16);
 }
+
+#[test]
+fn srgb_mip_chain_averages_in_linear_light_down_to_one_texel() {
+    use oh_render::preview::PreparedTexture;
+    // A 4x2 black/white checker with padded rows: every level must average to
+    // linear 0.5 (sRGB 188), not the gamma-space 128 that makes minified finishes dark.
+    let row = |first: u8| -> Vec<u8> {
+        let mut bytes: Vec<u8> = (0..4)
+            .flat_map(|x| {
+                let c = if (x % 2 == 0) == (first == 0) { 0 } else { 255 };
+                [c, c, c, 255]
+            })
+            .collect();
+        bytes.extend([9; 8]);
+        bytes
+    };
+    let texture = PreparedTexture {
+        size: [4, 2],
+        row_pitch: 24,
+        layout: PixelLayout::Rgba8,
+        data: [row(0), row(255)].concat(),
+    };
+    let chain = texture.srgb_mip_chain();
+    let generated: usize = chain.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert_eq!(generated, 12);
+    assert_eq!(
+        texture.srgb_upload_bytes(),
+        (texture.data.len() + generated) as u64
+    );
+    let sizes: Vec<_> = chain.iter().map(|(size, _)| *size).collect();
+    assert_eq!(sizes, [[2, 1], [1, 1]]);
+    for (_, bytes) in &chain {
+        for texel in bytes.as_chunks::<4>().0 {
+            assert_eq!(*texel, [188, 188, 188, 255]);
+        }
+    }
+
+    let block = PreparedTexture {
+        size: [4, 4],
+        row_pitch: 8,
+        layout: PixelLayout::Bc1,
+        data: vec![0; 8],
+    };
+    assert!(block.srgb_mip_chain().is_empty());
+    assert_eq!(block.srgb_upload_bytes(), 8);
+}

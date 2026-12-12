@@ -1,0 +1,1011 @@
+{
+  "adapter": {
+    "backend": "Vulkan",
+    "device_id": 11266,
+    "device_type": "DiscreteGpu",
+    "driver": "NVIDIA",
+    "driver_info": "621.40",
+    "name": "NVIDIA GeForce RTX 5080",
+    "vendor_id": 4318
+  },
+  "arch": "x86_64",
+  "build": "release",
+  "os": "windows",
+  "runs": [
+    {
+      "background_assets_ready_ms": 2788.1991,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.52382683333333,
+        "p50": 4.5363,
+        "p95": 5.0708,
+        "p99": 5.502199999999999
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.8201618333333336,
+        "p50": 0.8254,
+        "p95": 0.9732999999999999,
+        "p99": 1.1109
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13255839999999997,
+          "p50": 0.133504,
+          "p95": 0.14928,
+          "p99": 0.150688
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.013498133333333337,
+            "p50": 0.013632,
+            "p95": 0.021184,
+            "p99": 0.022912
+          },
+          {
+            "count": 60,
+            "mean": 0.0162656,
+            "p50": 0.01488,
+            "p95": 0.020768,
+            "p99": 0.022336
+          },
+          {
+            "count": 60,
+            "mean": 0.0072144,
+            "p50": 0.007072,
+            "p95": 0.008768,
+            "p99": 0.00896
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.0454416,
+          "p50": 0.042944,
+          "p95": 0.059648,
+          "p99": 0.060512
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 221.05178576500938,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1555.6000000000001,
+      "resource_loads_total": 93,
+      "run": 1,
+      "warmup_laps": 3,
+      "warmup_ms": 1607.6044,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2730.6697,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 2.8281284999999947,
+        "p50": 2.7547,
+        "p95": 3.6979,
+        "p99": 4.3094
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.42004812499999955,
+        "p50": 0.4063,
+        "p95": 0.6272,
+        "p99": 0.8346
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.12019200000000002,
+          "p50": 0.113408,
+          "p95": 0.128416,
+          "p99": 0.39376
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 353.59072262805665,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48256164,
+      "open_ms": 1523.1107000000002,
+      "resource_loads_total": 93,
+      "run": 1,
+      "warmup_laps": 5,
+      "warmup_ms": 1619.1543,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2735.9431,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.748865499999999,
+        "p50": 4.6998,
+        "p95": 5.5963,
+        "p99": 6.0564
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.8780674583333318,
+        "p50": 0.8663,
+        "p95": 1.1081,
+        "p99": 1.2413999999999998
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13749280000000005,
+          "p50": 0.133696,
+          "p95": 0.148608,
+          "p99": 0.429984
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.013401600000000005,
+            "p50": 0.013152,
+            "p95": 0.020896,
+            "p99": 0.022208
+          },
+          {
+            "count": 60,
+            "mean": 0.01621386666666667,
+            "p50": 0.01488,
+            "p95": 0.020704,
+            "p99": 0.021216
+          },
+          {
+            "count": 60,
+            "mean": 0.006894933333333335,
+            "p50": 0.006688,
+            "p95": 0.00832,
+            "p99": 0.008448
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.04596533333333334,
+          "p50": 0.044128,
+          "p95": 0.060224,
+          "p99": 0.0608
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 210.57661035040897,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 100.12666666666667,
+        "p50": 110.0,
+        "p95": 138.0,
+        "p99": 138.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1527.8632,
+      "resource_loads_total": 93,
+      "run": 1,
+      "warmup_laps": 3,
+      "warmup_ms": 1741.3829,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2727.9676999999997,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 2.6186263333333337,
+        "p50": 2.5490999999999997,
+        "p95": 3.332,
+        "p99": 3.8524000000000003
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.3906768333333331,
+        "p50": 0.3809,
+        "p95": 0.5475,
+        "p99": 0.6962
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.11568746666666667,
+          "p50": 0.113632,
+          "p95": 0.129184,
+          "p99": 0.1352
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 381.879608889088,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48256164,
+      "open_ms": 1517.0223,
+      "resource_loads_total": 93,
+      "run": 2,
+      "warmup_laps": 5,
+      "warmup_ms": 1551.0978,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2722.2631,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.558035000000002,
+        "p50": 4.576700000000001,
+        "p95": 5.3711,
+        "p99": 6.2187
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.8350481666666673,
+        "p50": 0.8326,
+        "p95": 1.0588,
+        "p99": 1.2844
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13219199999999998,
+          "p50": 0.132672,
+          "p95": 0.147552,
+          "p99": 0.153056
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.0134048,
+            "p50": 0.013152,
+            "p95": 0.020864,
+            "p99": 0.022592
+          },
+          {
+            "count": 60,
+            "mean": 0.0162064,
+            "p50": 0.014784,
+            "p95": 0.020896,
+            "p99": 0.0216
+          },
+          {
+            "count": 60,
+            "mean": 0.006916800000000001,
+            "p50": 0.006816,
+            "p95": 0.008416,
+            "p99": 0.008576
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.045816533333333354,
+          "p50": 0.044128,
+          "p95": 0.060256,
+          "p99": 0.061728
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 219.3927865845698,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 100.12666666666667,
+        "p50": 110.0,
+        "p95": 138.0,
+        "p99": 138.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1555.8122,
+      "resource_loads_total": 93,
+      "run": 2,
+      "warmup_laps": 3,
+      "warmup_ms": 1632.0338,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2728.6884000000005,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.617894166666667,
+        "p50": 4.6322,
+        "p95": 5.3271999999999995,
+        "p99": 6.097799999999999
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.8494317083333333,
+        "p50": 0.8512,
+        "p95": 1.0441999999999998,
+        "p99": 1.2562
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13611893333333333,
+          "p50": 0.132704,
+          "p95": 0.150336,
+          "p99": 0.373152
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.013349866666666661,
+            "p50": 0.013664,
+            "p95": 0.020928,
+            "p99": 0.02288
+          },
+          {
+            "count": 60,
+            "mean": 0.0161728,
+            "p50": 0.014784,
+            "p95": 0.020448,
+            "p99": 0.021344
+          },
+          {
+            "count": 60,
+            "mean": 0.006916799999999999,
+            "p50": 0.006688,
+            "p95": 0.008288,
+            "p99": 0.00848
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.045709866666666654,
+          "p50": 0.044096,
+          "p95": 0.059392,
+          "p99": 0.060224
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 216.54892119838894,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1540.3843,
+      "resource_loads_total": 93,
+      "run": 2,
+      "warmup_laps": 3,
+      "warmup_ms": 1686.5149999999999,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2727.3513,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.6977160000000024,
+        "p50": 4.6471,
+        "p95": 5.7822000000000005,
+        "p99": 6.3781
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.869730916666665,
+        "p50": 0.8566,
+        "p95": 1.1677,
+        "p99": 1.3314
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13720533333333335,
+          "p50": 0.132928,
+          "p95": 0.1496,
+          "p99": 0.431392
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.013457599999999998,
+            "p50": 0.013856,
+            "p95": 0.021536,
+            "p99": 0.02256
+          },
+          {
+            "count": 60,
+            "mean": 0.0162256,
+            "p50": 0.014784,
+            "p95": 0.020864,
+            "p99": 0.021696
+          },
+          {
+            "count": 60,
+            "mean": 0.006939733333333333,
+            "p50": 0.00672,
+            "p95": 0.008384,
+            "p99": 0.008768
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.045797866666666666,
+          "p50": 0.044256,
+          "p95": 0.059552,
+          "p99": 0.061888
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 212.86940291835424,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "IndividualDraws",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 100.12666666666667,
+        "p50": 110.0,
+        "p95": 138.0,
+        "p99": 138.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1537.2776,
+      "resource_loads_total": 93,
+      "run": 3,
+      "warmup_laps": 3,
+      "warmup_ms": 1710.1136000000001,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2726.1077999999998,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 4.564739166666664,
+        "p50": 4.575,
+        "p95": 5.1083,
+        "p99": 5.635000000000001
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.8354867083333316,
+        "p50": 0.8400000000000001,
+        "p95": 0.9833000000000001,
+        "p99": 1.1778
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.13708959999999998,
+          "p50": 0.132992,
+          "p95": 0.149216,
+          "p99": 0.40592
+        },
+        "shadow_cascades_ms": [
+          {
+            "count": 60,
+            "mean": 0.013352000000000003,
+            "p50": 0.013344,
+            "p95": 0.021056,
+            "p99": 0.023104
+          },
+          {
+            "count": 60,
+            "mean": 0.016164266666666666,
+            "p50": 0.014688,
+            "p95": 0.020896,
+            "p99": 0.021792
+          },
+          {
+            "count": 60,
+            "mean": 0.006906666666666666,
+            "p50": 0.006592,
+            "p95": 0.008608,
+            "p99": 0.008896
+          }
+        ],
+        "world_terrain_shadow_ms": {
+          "count": 60,
+          "mean": 0.04578560000000001,
+          "p50": 0.044,
+          "p95": 0.059968,
+          "p99": 0.060928
+        }
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 219.07056755889863,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "Baseline",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48259180,
+      "open_ms": 1535.7826,
+      "resource_loads_total": 93,
+      "run": 3,
+      "warmup_laps": 3,
+      "warmup_ms": 1629.9368,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    },
+    {
+      "background_assets_ready_ms": 2723.1662,
+      "completed_sample_ms": {
+        "count": 600,
+        "mean": 2.5419510000000027,
+        "p50": 2.5404999999999998,
+        "p95": 2.9518999999999997,
+        "p99": 3.1847
+      },
+      "cpu_cache_peak_bytes": 44349354,
+      "cpu_submit_ms_per_draw": {
+        "count": 2400,
+        "mean": 0.37597720833333237,
+        "p50": 0.37770000000000004,
+        "p95": 0.4677,
+        "p99": 0.5259
+      },
+      "drawn_objects": {
+        "count": 2400,
+        "mean": 40.888333333333335,
+        "p50": 43.0,
+        "p95": 57.0,
+        "p99": 57.0
+      },
+      "draws_over_budget": 0,
+      "draws_with_pending_resources": 0,
+      "gpu_passes": {
+        "color_ms": {
+          "count": 60,
+          "mean": 0.11529013333333334,
+          "p50": 0.113152,
+          "p95": 0.127968,
+          "p99": 0.129472
+        },
+        "shadow_cascades_ms": [
+          null,
+          null,
+          null
+        ],
+        "world_terrain_shadow_ms": null
+      },
+      "initial_scene": {
+        "cutaway_levels": [
+          0,
+          1
+        ],
+        "drawn": 57,
+        "issues": [
+          "Lot finish programs identified for 130 wall sides and 309 floor cells",
+          "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+          "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+        ],
+        "neighborhood_lods": 91,
+        "placed": 58,
+        "sea_resident": true,
+        "world_terrain_chunks": 64
+      },
+      "mean_samples_per_second": 393.3986138993233,
+      "measured_issues": [
+        "Lot appearance overrides: 50 placements, 98 texture recipes and 106 fabric recipes; 50 diffuse overrides resolved",
+        "Lot finish programs identified for 130 wall sides and 309 floor cells",
+        "Object 58: cannot open 319E4F1D:00000000:0000000000000471: SpeedTree model 021D7E8C:00000000:7883D1198EDB2B93 has no baked vertical billboard"
+      ],
+      "mode": "NoShadows",
+      "neighborhood_lod_draws": {
+        "count": 2400,
+        "mean": 3.4383333333333335,
+        "p50": 4.0,
+        "p95": 6.0,
+        "p99": 6.0
+      },
+      "object_draw_calls": {
+        "count": 2400,
+        "mean": 97.77333333333333,
+        "p50": 106.0,
+        "p95": 133.0,
+        "p99": 133.0
+      },
+      "object_gpu_peak_bytes": 48256164,
+      "open_ms": 1523.2687999999998,
+      "resource_loads_total": 93,
+      "run": 3,
+      "warmup_laps": 5,
+      "warmup_ms": 1523.8966,
+      "world_terrain_draws": {
+        "count": 2400,
+        "mean": 5.053333333333334,
+        "p50": 5.0,
+        "p95": 10.0,
+        "p99": 10.0
+      }
+    }
+  ],
+  "schema_version": 1,
+  "settings": {
+    "clear_noon": true,
+    "gpu_single_draw_samples": 60,
+    "lot_budget_bytes": 268435456,
+    "lot_key": "D063545B:00000000:6C11001BA64BDAF0",
+    "renders_per_sample": 4,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "route": "monotone-v1",
+    "runs_per_mode": 3,
+    "samples_per_run": 600,
+    "shadow_cascade_resolution": 1024,
+    "shadow_caster_margin_m": 24.0,
+    "shadow_distance_m": 64.0,
+    "shadow_split_weight": 0.550000011920929,
+    "warmup_min_ms": 1500,
+    "warmup_samples_per_lap": 120,
+    "world": "Sunset Valley.world"
+  },
+  "tracy": true
+}

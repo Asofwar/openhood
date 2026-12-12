@@ -1,0 +1,1202 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{ensure, Context, Result};
+use glam::{Quat, Vec3};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{character_materials::Recipe, lot, objd, types};
+use oh_world::lot::{
+    AssetKey, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, TerrainLayer,
+    TerrainSpec, WallSpec,
+};
+use oh_world::lot_detail::Status;
+
+use super::structures::WallHeights;
+
+mod attachments;
+pub(super) mod camera_profile;
+pub(super) mod daylight;
+pub(super) mod finishes;
+pub(super) mod lot_context;
+pub(super) mod lot_paint;
+pub(super) mod openings;
+pub(super) mod paint_mip;
+pub(super) mod roads;
+mod roof_grid;
+pub(super) mod roofs;
+mod rooms;
+pub(super) mod sea_material;
+pub(super) mod sea_mesh;
+pub(super) mod terrain_lod;
+pub(crate) mod vegetation;
+pub mod world_ground;
+pub(super) mod world_mesh;
+
+pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3]> {
+    let (root, _) = clear_noon_world(world)?;
+    daylight::clear_noon(&root, heading)
+}
+
+pub(super) fn clear_noon_world(world: &Path) -> Result<(PathBuf, Package)> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|path| !path.is_empty())
+        .context("set OPENHOOD_GAME_DIR for the installed clear-noon light")?;
+    let root = PathBuf::from(root);
+    let expected = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let expected = expected
+        .canonicalize()
+        .with_context(|| format!("resolve {}", expected.display()))?;
+    let world = world
+        .canonicalize()
+        .with_context(|| format!("resolve {}", world.display()))?;
+    ensure!(
+        world == expected,
+        "clear-noon lighting is verified for the installed Sunset Valley world"
+    );
+    let package = Package::open(&world).with_context(|| format!("open {}", world.display()))?;
+    ensure!(
+        !package
+            .entries()
+            .iter()
+            .any(|entry| entry.tgi.type_id == 0x1f88_6ead),
+        "installed world embeds INI overrides for the base environment"
+    );
+    Ok((root, package))
+}
+
+pub(super) fn sea_level(package: &Package) -> Result<f32> {
+    let data = resource(
+        package,
+        Tgi {
+            type_id: 0xb074_ace6,
+            group: 0,
+            instance: 1,
+        },
+    )?;
+    let header: [u8; 6] = data
+        .get(..6)
+        .context("truncated sea level resource")?
+        .try_into()?;
+    let [version_lo, version_hi, a, b, c, d] = header;
+    ensure!(
+        u16::from_le_bytes([version_lo, version_hi]) == 3,
+        "unsupported sea level resource version"
+    );
+    let height = f32::from_le_bytes([a, b, c, d]);
+    ensure!(height.is_finite(), "nonfinite sea level");
+    Ok(height)
+}
+
+/// Parts of a residential lot that can be loaded without running game code.
+pub struct InstalledLot {
+    pub spec: LotSpec,
+    pub issues: Vec<String>,
+    pub(super) catalog: CatalogParts,
+}
+
+pub(super) struct CatalogParts {
+    pub lowest_level: i32,
+    pub instance: u64,
+    pub heading: f32,
+    pub origin: [f32; 3],
+    pub rooms: Option<rooms::RoomMembership>,
+    pub roof: Option<roofs::RoofResources>,
+    pub attachments: attachments::Resources,
+    pub upper_edges: Vec<roofs::UpperEdge>,
+    pub wall_heights: BTreeMap<u32, WallHeights>,
+    pub wall_geometry: Status,
+    pub world_ground: Option<world_ground::WorldGround>,
+    pub object_appearance: ObjectAppearance,
+    pub finishes: finishes::Bindings,
+    pub ground_floors: finishes::GroundFloorGeometry,
+}
+
+/// Reads a residential lot directly from its world package.
+pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
+    read_lot_with_ground_context(world, key, None)
+}
+
+pub(super) fn read_lot_with_ground_context(
+    world: &Path,
+    key: Tgi,
+    base_world: Option<&Path>,
+) -> Result<InstalledLot> {
+    ensure!(key.type_id == types::LDES, "expected an LDES key");
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let descriptor = resource(&package, key)?;
+    let descriptor = lot::parse_description(&descriptor)?;
+    ensure!(descriptor.class == 0, "expected a residential lot ({key})");
+    let size = descriptor.dimensions;
+    let height_key = Tgi {
+        type_id: types::LOT_GRID,
+        group: 0x0093_d6d4,
+        instance: key.instance,
+    };
+    let heights = resource(&package, height_key)?;
+    let heights = lot::parse_height_grid(&heights)?;
+    ensure!(
+        heights.size.map(|side| side - 1) == size,
+        "height grid {height_key} disagrees with lot dimensions {size:?}"
+    );
+    let [width, depth] = heights.size;
+    let ground = (0..depth)
+        .flat_map(|z| (0..width).map(move |x| (x, z)))
+        .map(|(x, z)| heights.sample(0, x, z).context("missing lot ground sample"))
+        .collect::<Result<_>>()?;
+    let mut issues = Vec::new();
+    let mut spec = LotSpec {
+        version: 1,
+        size,
+        cell_size: 1.,
+        terrain: TerrainSpec {
+            heights: ground,
+            material: 0,
+            layers: Vec::new(),
+        },
+        materials: vec![MaterialSpec {
+            id: 0,
+            color: [128, 128, 128, 255],
+            texture: None,
+        }],
+        levels: vec![LevelSpec {
+            id: 0,
+            elevation: 0.,
+        }],
+        rooms: Vec::new(),
+        walls: Vec::new(),
+        floors: Vec::new(),
+        roofs: Vec::new(),
+        objects: Vec::new(),
+    };
+    spec.validate()?;
+    if let Err(error) = read_terrain_paint(&package, key, &mut spec) {
+        issues.push(format!("Lot terrain paint: {error:#}"));
+    }
+    let world_ground =
+        match world_ground::read_with_base(&package, &descriptor, world, key, base_world) {
+            Ok(ground) => Some(ground),
+            Err(error) => {
+                issues.push(format!("World ground material: {error:#}"));
+                None
+            }
+        };
+    let mut elevated_floor_heights = BTreeMap::new();
+    match read_elevated_floors(
+        &package,
+        key,
+        &heights,
+        &mut spec,
+        &mut elevated_floor_heights,
+    ) {
+        Ok(skipped) if skipped > 0 => issues.push(format!(
+            "Skipped {skipped} elevated floor cells with partial coverage or nonplanar heights"
+        )),
+        Ok(_) => {}
+        Err(error) => issues.push(format!("World lot floor flags: {error:#}")),
+    }
+    let mut upper_edges = Vec::new();
+    let mut wall_labels = BTreeMap::new();
+    let mut wall_heights = BTreeMap::new();
+    let wall_geometry = match read_walls(
+        &package,
+        (key, descriptor.level_range[0]),
+        &heights,
+        &mut spec,
+        &mut upper_edges,
+        &mut wall_labels,
+        &mut wall_heights,
+    ) {
+        Ok((skipped, platform)) => {
+            if skipped != 0 {
+                issues.push(format!(
+                    "Skipped {skipped} wall edges with unsupported geometry or attributes"
+                ));
+            }
+            if platform != 0 {
+                issues.push(format!(
+                    "Skipped {platform} platform wall edges outside the floor grid"
+                ));
+            }
+            if skipped == 0 && platform == 0 {
+                Status::Complete
+            } else {
+                Status::Unknown
+            }
+        }
+        Err(error) => {
+            issues.push(format!("World lot walls: {error:#}"));
+            Status::Failed
+        }
+    };
+    let mut ground_floors = match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
+        Ok(geometry) => {
+            if geometry.omitted > 0 {
+                issues.push(format!(
+                    "Skipped {} ground floor cells without supported floor geometry",
+                    geometry.omitted
+                ));
+            }
+            geometry
+        }
+        Err(error) => {
+            issues.push(format!("World lot ground floors: {error:#}"));
+            finishes::GroundFloorGeometry::default()
+        }
+    };
+    ground_floors.elevations.append(&mut elevated_floor_heights);
+    let finishes = match finishes::inspect(&package, key, &spec) {
+        Ok(bindings) => {
+            issues.push(format!(
+                "Lot finish programs identified for {} wall sides and {} floor cells",
+                bindings.wall_sides, bindings.floor_cells
+            ));
+            bindings
+        }
+        Err(error) => {
+            issues.push(format!("World lot finish bindings: {error:#}"));
+            finishes::Bindings::default()
+        }
+    };
+    let mut attachments = attachments::Resources::default();
+    let mut object_recipes = ObjectAppearance::default();
+    match read_objects(
+        &package,
+        key,
+        &descriptor,
+        &mut spec.objects,
+        &mut attachments,
+        &mut object_recipes,
+        &mut issues,
+    ) {
+        Ok(omitted) if omitted > 0 => issues.push(format!(
+            "Skipped {omitted} object placements with unsupported transforms or catalog keys"
+        )),
+        Ok(_) => {}
+        Err(error) => issues.push(format!("World lot objects: {error:#}")),
+    }
+    if object_recipes.placements > 0 {
+        issues.push(format!(
+            "Lot appearance overrides: {} placements, {} texture recipes and {} fabric recipes; {} diffuse overrides resolved",
+            object_recipes.placements,
+            object_recipes.textures.len(),
+            object_recipes.fabrics.len(),
+            object_recipes.diffuse.len(),
+        ));
+    }
+    let floor_origin = spec.levels[0].elevation;
+    for object in &mut spec.objects {
+        object.position[1] -= floor_origin;
+    }
+    let rooms = match rooms::read(
+        &package,
+        key,
+        &mut spec,
+        &wall_labels,
+        (&heights, descriptor.level_range[0]),
+    ) {
+        Ok(rooms) => Some(rooms),
+        Err(error) => {
+            issues.push(format!("World lot rooms: {error:#}"));
+            None
+        }
+    };
+    let roof = match roofs::read(&package, world, key, &heights, descriptor.level_range[0]) {
+        Ok(roof) => Some(roof),
+        Err(error) => {
+            issues.push(format!("World lot roof: {error:#}"));
+            None
+        }
+    };
+    spec.validate()?;
+    Ok(InstalledLot {
+        spec,
+        issues,
+        catalog: CatalogParts {
+            lowest_level: descriptor.level_range[0],
+            instance: key.instance,
+            heading: descriptor.heading,
+            origin: descriptor.origin,
+            rooms,
+            roof,
+            attachments,
+            upper_edges,
+            wall_heights,
+            wall_geometry,
+            world_ground,
+            object_appearance: object_recipes,
+            finishes,
+            ground_floors,
+        },
+    })
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceAppearance {
+    pub recipes: BTreeMap<Tgi, Recipe>,
+    pub walls: BTreeMap<u32, [u32; 2]>,
+    pub floors: BTreeMap<u32, super::structures::FloorDetail>,
+}
+
+pub(super) fn apply_surface_finishes(
+    spec: &mut LotSpec,
+    bindings: finishes::Bindings,
+    ground_floors: finishes::GroundFloorGeometry,
+) -> SurfaceAppearance {
+    let mut appearance = SurfaceAppearance::default();
+    let mut materials = BTreeMap::new();
+    let used: BTreeSet<_> = bindings
+        .floors
+        .values()
+        .copied()
+        .chain(bindings.walls.values().flatten().flatten().copied())
+        .chain(bindings.floor_faces.values().flatten().flatten().copied())
+        .collect();
+    for (ordinal, (key, recipe)) in bindings.recipes {
+        if !used.contains(&ordinal) {
+            continue;
+        }
+        let material = spec.materials.len() as u32;
+        spec.materials.push(MaterialSpec {
+            id: material,
+            color: [128, 128, 128, 255],
+            texture: Some(AssetKey(key)),
+        });
+        materials.insert(ordinal, material);
+        appearance.recipes.insert(key, recipe);
+    }
+    for floor in &mut spec.floors {
+        if let Some(material) = bindings
+            .floors
+            .get(&floor.id)
+            .and_then(|id| materials.get(id))
+        {
+            floor.material = *material;
+        }
+        let elevations = ground_floors.elevations.get(&floor.id).copied();
+        let sectors = ground_floors.mixed.get(&floor.id).map(|mask| {
+            let ids = bindings
+                .floor_faces
+                .get(&floor.id)
+                .copied()
+                .unwrap_or([None; 4]);
+            std::array::from_fn(|i| {
+                mask[i].then(|| {
+                    ids[i]
+                        .and_then(|id| materials.get(&id).copied())
+                        .unwrap_or(floor.material)
+                })
+            })
+        });
+        if elevations.is_some() || sectors.is_some() {
+            appearance.floors.insert(
+                floor.id,
+                super::structures::FloorDetail {
+                    elevations,
+                    sectors,
+                    center_elevation: ground_floors.centers.get(&floor.id).copied(),
+                },
+            );
+        }
+    }
+    for wall in &spec.walls {
+        if let Some(sides) = bindings.walls.get(&wall.id) {
+            appearance.walls.insert(
+                wall.id,
+                sides.map(|side| {
+                    side.and_then(|id| materials.get(&id).copied())
+                        .unwrap_or(wall.material)
+                }),
+            );
+        }
+    }
+    appearance
+}
+
+fn read_walls(
+    package: &Package,
+    (key, lowest_level): (Tgi, i32),
+    heights: &lot::HeightGrid<'_>,
+    spec: &mut LotSpec,
+    upper_edges: &mut Vec<roofs::UpperEdge>,
+    wall_labels: &mut BTreeMap<u32, [u32; 2]>,
+    wall_heights: &mut BTreeMap<u32, WallHeights>,
+) -> Result<(usize, usize)> {
+    // The wall renderer reads slots +0x64 and +0x6c of the native lot build data.
+    let graph = lot::parse_walls(&resource(
+        package,
+        Tgi {
+            type_id: types::LOT_WALL,
+            group: 0x002e_7b1e,
+            instance: key.instance,
+        },
+    )?)?;
+    let side_data = lot::parse_wall_edge_attributes(&resource(
+        package,
+        Tgi {
+            type_id: types::LOT_WALL_ATTRIBUTES,
+            group: 0x002f_dacf,
+            instance: key.instance,
+        },
+    )?)?;
+    ensure!(
+        graph.grid_size == heights.size,
+        "wall graph does not match the elevation grid"
+    );
+    let platform = Tgi {
+        type_id: types::LOT_WALL,
+        group: PLATFORM_WALL_GROUP,
+        instance: key.instance,
+    };
+    let platform = if package.entries().iter().any(|entry| entry.tgi == platform) {
+        Some(lot::parse_walls(&resource(package, platform)?)?)
+    } else {
+        None
+    };
+    let mut base_elevation = None;
+    for edge in &graph.edges {
+        let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
+        let Some(level) = from
+            .floor
+            .checked_sub(lowest_level)
+            .and_then(|index| u32::try_from(index).ok())
+        else {
+            continue;
+        };
+        let Some(next) = level.checked_add(1) else {
+            continue;
+        };
+        if to.floor != from.floor || !side_data.contains_key(&edge.id) {
+            continue;
+        }
+        let [Some(a), Some(b)] =
+            [from.position, to.position].map(|coords| grid_point(coords, spec.size))
+        else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let [Some(bottom_a), Some(bottom_b)] = [a, b].map(|[x, z]| heights.sample(level, x, z))
+        else {
+            continue;
+        };
+        let level_elevation = spec
+            .levels
+            .iter()
+            .find(|item| item.id == level)
+            .map_or(bottom_a, |item| item.elevation);
+        let [Some(top_a), Some(top_b)] = [a, b].map(|[x, z]| heights.sample(next, x, z)) else {
+            if level > 0 && level_elevation == bottom_a && bottom_a == bottom_b {
+                upper_edges.push(roofs::UpperEdge {
+                    level,
+                    points: [a, b],
+                });
+            }
+            continue;
+        };
+        if top_a <= bottom_a || top_b <= bottom_b {
+            continue;
+        }
+        if spec.levels.iter().all(|item| item.id != level) {
+            spec.levels.push(LevelSpec {
+                id: level,
+                elevation: level_elevation,
+            });
+        }
+        if level == 0 {
+            base_elevation.get_or_insert(bottom_a);
+        }
+        wall_heights.insert(
+            edge.id,
+            WallHeights {
+                bottom: [bottom_a, bottom_b],
+                top: [top_a, top_b],
+            },
+        );
+        spec.walls.push(WallSpec {
+            id: edge.id,
+            level,
+            room: None,
+            from: a,
+            to: b,
+            height: (top_a - bottom_a).max(top_b - bottom_b),
+            material: 0,
+            openings: Vec::new(),
+        });
+        wall_labels.insert(edge.id, edge.labels);
+    }
+    if let Some(elevation) = base_elevation {
+        spec.levels[0].elevation = elevation;
+    }
+    let skipped = graph.edges.len() - spec.walls.len() - upper_edges.len();
+    let platform_skipped = platform.map_or(0, |platform| {
+        add_platform_walls(&platform, lowest_level, heights, spec, wall_heights)
+    });
+    Ok((skipped, platform_skipped))
+}
+
+/// The sixth wall graph of a lot (`0x512E7B50` folded to group `002E7B01`).
+const PLATFORM_WALL_GROUP: u32 = 0x002e_7b01;
+/// Platform walls get IDs apart from the main graph's edge IDs.
+pub(super) const PLATFORM_WALL_ID: u32 = 0x8000_0000;
+/// `0xC5C9D0` height mode 6, chosen for wall category 4 (`0xC4DCA3`).
+const PLATFORM_WALL_HEIGHT: f32 = 0.1875;
+
+/// Every edge of the platform graph is drawn with the catalog wall
+/// `Platform` (`0xC5AE4D`). Its type 9 puts it in render category 4 with
+/// pool walls (`0xC4B460`), whose sides run from the floor of their level to
+/// 0.1875 m above it at each end (`0xC51A80`, `0xC5CB50`). Returns the
+/// number of edges left out.
+fn add_platform_walls(
+    graph: &lot::Walls,
+    lowest_level: i32,
+    heights: &lot::HeightGrid<'_>,
+    spec: &mut LotSpec,
+    wall_heights: &mut BTreeMap<u32, WallHeights>,
+) -> usize {
+    let mut skipped = 0;
+    for edge in &graph.edges {
+        let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
+        let wall = (|| {
+            if to.floor != from.floor || edge.id & PLATFORM_WALL_ID != 0 {
+                return None;
+            }
+            let level = u32::try_from(from.floor.checked_sub(lowest_level)?).ok()?;
+            let [a, b] = [from.position, to.position].map(|coords| grid_point(coords, spec.size));
+            let (a, b) = (a?, b?);
+            if a == b {
+                return None;
+            }
+            let [bottom_a, bottom_b] = [a, b].map(|[x, z]| heights.sample(level, x, z));
+            Some((level, a, b, [bottom_a?, bottom_b?]))
+        })();
+        let Some((level, a, b, bottom)) = wall else {
+            skipped += 1;
+            continue;
+        };
+        if spec.levels.iter().all(|item| item.id != level) {
+            spec.levels.push(LevelSpec {
+                id: level,
+                elevation: bottom[0],
+            });
+        }
+        let id = PLATFORM_WALL_ID | edge.id;
+        wall_heights.insert(
+            id,
+            WallHeights {
+                bottom,
+                top: bottom.map(|height| height + PLATFORM_WALL_HEIGHT),
+            },
+        );
+        spec.walls.push(WallSpec {
+            id,
+            level,
+            room: None,
+            from: a,
+            to: b,
+            height: PLATFORM_WALL_HEIGHT,
+            material: 0,
+            openings: Vec::new(),
+        });
+    }
+    skipped
+}
+
+fn grid_point(point: [f32; 2], size: [u32; 2]) -> Option<[u32; 2]> {
+    point
+        .into_iter()
+        .zip(size)
+        .all(|(coord, limit)| (0. ..=limit as f32).contains(&coord) && coord.fract() == 0.)
+        .then(|| point.map(|coord| coord as u32))
+}
+
+fn read_elevated_floors(
+    package: &Package,
+    key: Tgi,
+    heights: &lot::HeightGrid<'_>,
+    spec: &mut LotSpec,
+    floor_heights: &mut BTreeMap<u32, [f32; 4]>,
+) -> Result<usize> {
+    let raw = resource(
+        package,
+        Tgi {
+            type_id: types::LOT_GRID,
+            group: 0x0093_d6a5,
+            instance: key.instance,
+        },
+    )?;
+    let flags = lot::parse_floor_flags(&raw)?;
+    ensure!(
+        flags.size == spec.size && flags.levels == heights.levels,
+        "floor flags do not match the elevation grid"
+    );
+    let pattern_data = finishes::floor_pattern_data(package, key).ok();
+    let patterns = pattern_data
+        .as_deref()
+        .and_then(|data| lot::parse_floor_patterns(data).ok())
+        .filter(|patterns| patterns.size == heights.size && patterns.levels == heights.levels);
+    let palette = finishes::floor_finish_palette(package, key).ok();
+    let mut skipped = 0;
+    for level in 1..flags.levels {
+        let mut elevation = None;
+        for z in 0..flags.size[1] {
+            for x in 0..flags.size[0] {
+                let flag = flags.sample(level, x, z).context("missing floor cell")?;
+                if flag == 0x0f {
+                    continue;
+                }
+                let y = heights
+                    .sample(level, x, z)
+                    .context("missing floor elevation")?;
+                let other_corners = [[x + 1, z], [x, z + 1], [x + 1, z + 1]];
+                let alternate_height = elevation.is_some_and(|height| height != y);
+                let pattern = patterns.as_ref().and_then(|grid| grid.sample(level, x, z));
+                let flat = other_corners
+                    .into_iter()
+                    .all(|[x, z]| heights.sample(level, x, z) == Some(y));
+                let authored = matches!(pattern, Some(ids) if ids == [ids[0]; 4]
+                    && palette.as_ref().is_some_and(|items| items.contains_key(&ids[0])));
+                if flag != u8::MAX || !flat || (alternate_height && !authored) {
+                    skipped += 1;
+                    continue;
+                }
+                elevation.get_or_insert(y);
+                if pattern == Some([0; 4]) {
+                    continue;
+                }
+                let id = u32::try_from(spec.floors.len())?;
+                if alternate_height {
+                    floor_heights.insert(id, [y; 4]);
+                }
+                spec.floors.push(FloorSpec {
+                    id,
+                    level,
+                    bounds: GridRect {
+                        min: [x, z],
+                        max: [x + 1, z + 1],
+                    },
+                    material: 0,
+                });
+            }
+        }
+        if let Some(elevation) = elevation {
+            spec.levels.push(LevelSpec {
+                id: level,
+                elevation,
+            });
+        }
+    }
+    Ok(skipped)
+}
+
+fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result<()> {
+    let raw = resource(package, lot::companion_key(key, types::LOT_TERRAIN_LAYERS))?;
+    let layers = lot::parse_terrain_layers(&raw)?;
+    let raw_keys = resource(package, lot::companion_key(key, types::LOT_KEYS))?;
+    let keys = lot::parse_key_table(&raw_keys)?;
+    for (slot, layer) in layers.layers.iter().enumerate() {
+        let slot = u32::try_from(slot)?;
+        let asset = keys
+            .keys
+            .get(&layer.texture_ref)
+            .filter(|asset| asset.type_id == types::DDS)
+            .with_context(|| {
+                format!(
+                    "terrain texture index {} does not resolve",
+                    layer.texture_ref
+                )
+            })?;
+        let mask_key = Tgi {
+            type_id: types::LOT_TERRAIN_PAINT,
+            group: 0x00d4_daa4 + slot,
+            instance: key.instance,
+        };
+        let raw_mask = resource(package, mask_key)?;
+        let mask = lot::parse_terrain_mask(&raw_mask)?;
+        let [width, depth] = spec.size.map(|side| 4 * side + 1);
+        ensure!(
+            mask.size == [width, depth],
+            "invalid mask grid for {mask_key}"
+        );
+        let mut coverage = Vec::with_capacity((width * depth) as usize);
+        for z in 0..depth {
+            for x in 0..width {
+                coverage.push(mask.sample(x, z).context("missing terrain mask sample")?);
+            }
+        }
+        let material = slot + 1;
+        spec.materials.push(MaterialSpec {
+            id: material,
+            color: [128, 128, 128, 255],
+            texture: Some(AssetKey(*asset)),
+        });
+        spec.terrain.layers.push(TerrainLayer {
+            material,
+            coverage_size: Some(mask.size),
+            coverage,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct ObjectAppearance {
+    pub native_ids: BTreeMap<u32, u64>,
+    pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
+    placements: usize,
+    textures: BTreeSet<Tgi>,
+    fabrics: BTreeSet<Tgi>,
+    pub diffuse: BTreeMap<u32, Tgi>,
+    pub plant_models: BTreeMap<u32, Tgi>,
+    pub recipes: BTreeMap<Tgi, Recipe>,
+}
+
+fn read_objects(
+    package: &Package,
+    key: Tgi,
+    descriptor: &lot::Description<'_>,
+    out: &mut Vec<ObjectSpec>,
+    attachments: &mut attachments::Resources,
+    recipes: &mut ObjectAppearance,
+    issues: &mut Vec<String>,
+) -> Result<usize> {
+    let object_data = resource(package, lot::companion_key(key, types::LOT_OBJECTS))?;
+    let placements = lot::parse_placements(&object_data)?;
+    ensure!(
+        placements.origin == descriptor.origin && placements.heading == descriptor.heading,
+        "placement and LDES coordinate frames disagree"
+    );
+    let key_data = resource(
+        package,
+        Tgi {
+            group: 0x00f0_b54d,
+            ..lot::companion_key(key, types::LOT_KEYS)
+        },
+    )?;
+    let keys = lot::parse_key_table(&key_data)?;
+    let rules = placements.parse_texture_rules(&keys);
+    let origin = Vec3::from_array(placements.origin);
+    let world_to_lot = Quat::from_rotation_y(-placements.heading);
+    let mut index = 0;
+    let decoded = placements.read_records(&keys, |placement| {
+        index += 1;
+        if let Some(preset) = placement
+            .model_preset
+            .as_ref()
+            .filter(|preset| !preset.material.is_empty())
+        {
+            let result = (|| -> Result<()> {
+                ensure!(
+                    preset.version == 2,
+                    "unsupported wrapper version {}",
+                    preset.version
+                );
+                let references = preset
+                    .references
+                    .iter()
+                    .map(|ordinal| {
+                        keys.keys
+                            .get(ordinal)
+                            .copied()
+                            .with_context(|| format!("missing lot key ordinal {ordinal:#06x}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                objd::parse_inline_material(preset.material, &references)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                issues.push(format!(
+                    "Object {index}: inline model preset {:#06x}: {error:#}",
+                    preset.external_ordinal
+                ));
+            }
+        }
+        if !placement.texture_recipes.is_empty() {
+            recipes.placements += 1;
+            for (key, _) in &placement.texture_recipes {
+                match key.type_id {
+                    types::TXTC => {
+                        recipes.textures.insert(*key);
+                    }
+                    types::TXTF => {
+                        recipes.fabrics.insert(*key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(rules) = &rules {
+            if let Ok(Some((key, recipe))) = placement.diffuse_recipe(rules) {
+                recipes.recipes.entry(key).or_insert(recipe);
+                recipes.diffuse.insert(index, key);
+            }
+        }
+        let Some(model) = keys
+            .keys
+            .get(&placement.prefix.catalog_ref)
+            .copied()
+            .filter(|key| key.type_id == types::OBJD)
+        else {
+            return;
+        };
+        let Some(transform) = placement.transform else {
+            return;
+        };
+        let slots = placement
+            .slots_ref
+            .and_then(|ordinal| keys.keys.get(&ordinal))
+            .copied()
+            .filter(|key| key.type_id == types::RSLT);
+        recipes.native_ids.insert(index, placement.prefix.id);
+        if let Some(location) = placement.location {
+            recipes.wall_locations.insert(index, location);
+        }
+        let owner = attachments::Owner {
+            native_id: placement.prefix.id,
+            id: index,
+            slots,
+        };
+        let rotation = Quat::from_array(transform.rotation);
+        let position = Vec3::from_array(transform.position);
+        if let Some(parent) = transform.parent {
+            attachments.add_child(
+                parent,
+                attachments::Child {
+                    owner,
+                    model,
+                    position,
+                    rotation,
+                },
+            );
+            return;
+        }
+        if let Some(mut object) = object_spec(
+            descriptor.dimensions,
+            index,
+            0,
+            model,
+            world_to_lot * (position - origin),
+            world_to_lot * rotation,
+        ) {
+            if let Some(group) = placement.plants {
+                // OBJN selects the plant's SPT. The companion TREE metadata
+                // uses the same group and instance in the installed package.
+                recipes.plant_models.insert(
+                    index,
+                    Tgi {
+                        type_id: types::SPT2,
+                        ..group.model
+                    },
+                );
+                if let [plant] = group.instances.as_slice() {
+                    if group.object_id_low == owner.native_id as u32
+                        && (0.001..=1000.).contains(&plant.instance_factor)
+                    {
+                        object.scale = plant.instance_factor;
+                    }
+                }
+            }
+            out.push(object);
+            attachments.add_root(owner);
+        }
+    });
+    decoded.with_context(|| {
+        format!(
+            "{} of {} positions decoded",
+            out.len() + attachments.pending(),
+            placements.record_count
+        )
+    })?;
+    Ok(placements.record_count as usize - out.len() - attachments.pending())
+}
+
+fn object_spec(
+    size: [u32; 2],
+    id: u32,
+    level: u32,
+    model: Tgi,
+    position: Vec3,
+    rotation: Quat,
+) -> Option<ObjectSpec> {
+    if (rotation.length_squared() - 1.).abs() > 0.001
+        || rotation.x.abs().max(rotation.z.abs()) > 0.001
+    {
+        return None;
+    }
+    if !(0. ..=size[0] as f32).contains(&position.x)
+        || !(0. ..=size[1] as f32).contains(&position.z)
+        || position.y.abs() > 10_000.
+    {
+        return None;
+    }
+    let forward = rotation * Vec3::Z;
+    Some(ObjectSpec {
+        id,
+        level,
+        room: None,
+        model: AssetKey(model),
+        position: position.to_array(),
+        yaw: forward.x.atan2(forward.z),
+        scale: 1.,
+    })
+}
+
+fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .with_context(|| format!("missing {key} in selected world"))?;
+    package.read(entry).with_context(|| format!("read {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.levels.truncate(1);
+        spec.floors.clear();
+
+        fn words<const N: usize>(values: [u32; N]) -> impl Iterator<Item = u8> {
+            values.into_iter().flat_map(u32::to_le_bytes)
+        }
+        let mut heights: Vec<_> = words([1, 6, 2, 2]).collect();
+        heights.extend(
+            [0.0f32; 12]
+                .into_iter()
+                .chain([3.0; 4])
+                .chain([0.75; 8])
+                .flat_map(f32::to_le_bytes),
+        );
+        let heights = lot::parse_height_grid(&heights)?;
+
+        let key: Tgi = "D063545B:00000000:0000000000000001".parse()?;
+        let grid_key = |group| Tgi {
+            group,
+            ..lot::companion_key(key, types::LOT_GRID)
+        };
+        let mut flags: Vec<_> = words([1, 5, 1, 2]).collect();
+        flags.extend([u8::MAX; 10]);
+        let mut patterns: Vec<_> = words([1, 6, 2, 2]).collect();
+        patterns.extend([0; 12 * 8]);
+        for ids in [[7; 4], [7; 4], [7; 4], [99; 4], [7, 8, 7, 8], [0; 4]] {
+            patterns.extend(ids.into_iter().chain([0; 4]).flat_map(u16::to_le_bytes));
+        }
+        let mut palette: Vec<_> = words([4, 0, 0, 0, 0, 2]).collect();
+        for id in [7, 8] {
+            palette.extend(words([0, 0, id, 1]));
+        }
+        let mut builder = oh_dbpf::PackageWriter::new();
+        builder.add(grid_key(0x0093_d6a5), &flags, false)?;
+        builder.add(grid_key(0x0093_deb7), &patterns, false)?;
+        builder.add(
+            Tgi {
+                type_id: 0x0553_ead4,
+                group: 0x0093_d9d1,
+                ..key
+            },
+            &palette,
+            false,
+        )?;
+        let package = Package::from_bytes(builder.finish()?)?;
+        let mut elevations = BTreeMap::new();
+        let skipped = read_elevated_floors(&package, key, &heights, &mut spec, &mut elevations)?;
+        assert_eq!(skipped, 3);
+        assert_eq!(spec.levels.last().map(|level| level.elevation), Some(3.0));
+        assert_eq!(
+            spec.floors
+                .iter()
+                .map(|floor| floor.bounds.min)
+                .collect::<Vec<_>>(),
+            [[0, 0], [2, 0]]
+        );
+        assert_eq!(elevations, BTreeMap::from([(1, [0.75; 4])]));
+        Ok(())
+    }
+
+    #[test]
+    fn platform_walls_rise_a_fixed_height_above_their_floor() -> Result<()> {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.levels.truncate(1);
+        spec.walls.clear();
+        let mut heights: Vec<_> = [1u32, 6, 2, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let floor: Vec<f32> = (0..12).map(|index| index as f32 * 0.5).collect();
+        heights.extend(
+            floor
+                .iter()
+                .copied()
+                .chain([3.0; 12])
+                .flat_map(f32::to_le_bytes),
+        );
+        let heights = lot::parse_height_grid(&heights)?;
+        let vertex = |x: f32, floor| lot::WallVertex {
+            position: [x, 0.],
+            floor,
+        };
+        let graph = lot::Walls {
+            grid_size: [6, 2],
+            kind: 5,
+            vertices: BTreeMap::from([
+                (1, vertex(1., 0)),
+                (2, vertex(2., 0)),
+                (3, vertex(9., 0)),
+                (4, vertex(2., 1)),
+            ]),
+            labels: Vec::new(),
+            edges: [(7, [1, 2]), (8, [2, 3]), (9, [2, 4])]
+                .map(|(id, vertices)| lot::WallEdge {
+                    id,
+                    vertices,
+                    labels: [0; 2],
+                })
+                .into(),
+        };
+        let mut wall_heights = BTreeMap::new();
+        let skipped = add_platform_walls(&graph, 0, &heights, &mut spec, &mut wall_heights);
+        assert_eq!(skipped, 2);
+        let id = PLATFORM_WALL_ID | 7;
+        assert_eq!(
+            spec.walls
+                .iter()
+                .map(|wall| (wall.id, wall.level, wall.from, wall.to))
+                .collect::<Vec<_>>(),
+            [(id, 0, [1, 0], [2, 0])]
+        );
+        let wall = wall_heights[&id];
+        assert_eq!(wall.bottom, [1.0, 2.0]);
+        assert_eq!(wall.top, [1.1875, 2.1875]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_flat_floors_keep_their_actual_height() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let mut lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let floor = lot
+            .spec
+            .floors
+            .iter()
+            .find(|floor| floor.level == 2 && floor.bounds.min == [30, 9])
+            .context("missing authored floor cell [30, 9] on level 2")?;
+        let id = floor.id;
+        let levels = &lot.spec.levels;
+        assert_eq!(
+            levels
+                .iter()
+                .find(|level| level.id == 2)
+                .map(|level| level.elevation),
+            Some(3.0)
+        );
+        assert_eq!(
+            lot.spec
+                .floors
+                .iter()
+                .filter(|floor| floor.level == 2)
+                .count(),
+            1130
+        );
+        let finishes = apply_surface_finishes(
+            &mut lot.spec,
+            lot.catalog.finishes,
+            lot.catalog.ground_floors,
+        );
+        assert_eq!(finishes.floors[&id].elevations, Some([0.75; 4]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_room_lighting_finishes() -> Result<()> {
+        use oh_world::lot_lighting_job::{LotLightingJob, FRAME_BUDGET};
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let (levels, sunny) = lot.catalog.rooms.context("rooms")?.lighting;
+        let mut job = LotLightingJob::new(levels, &sunny, 0, false, 0);
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        while job.readiness() != Status::Complete {
+            job.frame(FRAME_BUDGET);
+            frames += 1;
+            assert!(frames < 1000, "room lighting never finished");
+        }
+        eprintln!(
+            "room lighting complete after {frames} frames, {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_walls_meet_the_upper_slab() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let walls = &lot.spec.walls;
+        let supported = walls
+            .iter()
+            .filter(|wall| {
+                wall.level == 2
+                    && lot
+                        .catalog
+                        .wall_heights
+                        .get(&wall.id)
+                        .is_some_and(|heights| {
+                            heights.bottom == [0.75; 2] && heights.top == [3.75; 2]
+                        })
+            })
+            .count();
+        let slab = lot
+            .spec
+            .floors
+            .iter()
+            .filter(|floor| floor.level == 3)
+            .count();
+        let slab_elevation = lot
+            .spec
+            .levels
+            .iter()
+            .find(|level| level.id == 3)
+            .map(|level| level.elevation);
+        println!(
+            "walls={} slab_supports={supported} slab_cells={slab}",
+            walls.len()
+        );
+        assert_eq!((walls.len(), supported, slab), (1393, 452, 603));
+        assert_eq!(walls.iter().filter(|wall| wall.level == 0).count(), 38);
+        assert_eq!(
+            lot.catalog
+                .wall_heights
+                .values()
+                .filter(|heights| heights.bottom[0] != heights.bottom[1]
+                    || heights.top[0] != heights.top[1])
+                .count(),
+            68
+        );
+        assert_eq!(slab_elevation, Some(3.75));
+        Ok(())
+    }
+}

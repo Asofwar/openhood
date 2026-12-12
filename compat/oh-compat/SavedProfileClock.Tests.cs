@@ -1,0 +1,237 @@
+using System;
+using System.Reflection;
+using OpenHood.Compat;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Utilities;
+
+public static class SavedProfileClockTests
+{
+    public static int Main()
+    {
+        var sample = typeof(ManagedTaskBridge).GetMethod("SecondsOfDay",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        var at = (Func<long, float>)Delegate.CreateDelegate(typeof(Func<long, float>), sample);
+        Require(at(54000L * 1000000 + 1) == 1.6f, "old calendar retains single-tick precision");
+        Require(at(54000) == 0 && at(2250) == 3600, "midnight and one hour");
+        Require(at(-1) == -1.6f, "signed native remainder");
+
+        var bind = typeof(ManagedTaskBridge).GetMethod("BindCalendar", BindingFlags.NonPublic | BindingFlags.Static);
+        var sampleCalendar = (Func<float?>)bind.Invoke(null, new object[] { typeof(SimClock) });
+        Require(sampleCalendar() == null, "early frames have no calendar singleton");
+        SimClockUtils.Activate();
+        SimClock.StartTicks = 53900;
+        SimClock.Counter = 25;
+        SimClock.TicksAdvanced = 76;
+        Require(sampleCalendar() == 1.6f, "frame samples all three managed clock components");
+
+        var type = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileClock", true);
+        var begin = type.GetMethod("Begin", BindingFlags.Static | BindingFlags.NonPublic);
+        var observe = type.GetMethod("ObserveElapsedTicks", BindingFlags.Instance | BindingFlags.NonPublic);
+        var target = type.GetProperty("TargetTicks", BindingFlags.Instance | BindingFlags.NonPublic);
+        var saved = new Household();
+        bool ready = false;
+        object[] args = { typeof(SavedProfileClockTests).Assembly, saved, new Func<bool>(() => ready) };
+
+        Household.ActiveHousehold = saved;
+        Rejects(() => begin.Invoke(null, args));
+        ready = true;
+        Household.ActiveHousehold = new Household();
+        Rejects(() => begin.Invoke(null, args));
+        Household.ActiveHousehold = saved;
+
+        SimClock.StartTicks = 53000;
+        SimClock.Counter = 124;
+        SimClock.TicksAdvanced = 1000;
+        object window = begin.Invoke(null, args);
+        Require((long)target.GetValue(window, null) == 112500, "50 hours use the installed units");
+        Require(Read(observe, window) == 0, "an unchanged paused clock contributes zero ticks");
+        SimClock.Counter += 2250;
+        Require(Read(observe, window) == 2250, "the saved offset does not count as elapsed time");
+        SimClock.Counter += 110249;
+        Require(Read(observe, window) == 112499, "the tick before the target is still below 50 hours");
+        SimClock.Counter += 1;
+        Require(Read(observe, window) == 112500, "the clock delta reaches 50 hours exactly");
+        SimClock.Counter++;
+        Require(Read(observe, window) == 112501, "report measured overshoot without rounding");
+
+        window = begin.Invoke(null, args);
+        SimClock.Counter--;
+        Rejects(() => observe.Invoke(window, null));
+        SimClock.Counter++;
+        Rejects(() => observe.Invoke(window, null));
+
+        window = begin.Invoke(null, args);
+        SimClock.TicksAdvanced += 112500;
+        Rejects(() => observe.Invoke(window, null));
+        window = begin.Invoke(null, args);
+        SimClock.StartTicks += 112500;
+        Rejects(() => observe.Invoke(window, null));
+
+        window = begin.Invoke(null, args);
+        Household.ActiveHousehold = new Household();
+        Rejects(() => observe.Invoke(window, null));
+        Household.ActiveHousehold = saved;
+        window = begin.Invoke(null, args);
+        ready = false;
+        Rejects(() => observe.Invoke(window, null));
+        VerifyWorkload(saved);
+        return 0;
+    }
+
+    private static void VerifyWorkload(Household saved)
+    {
+        const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
+        var fixture = typeof(SavedProfileClockTests).Assembly;
+        var adapter = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileSpeed", true);
+        var bind = adapter.GetMethod("Bind", PrivateStatic);
+        var useFastSpeed = (Action)bind.Invoke(null, new object[] { fixture, fixture });
+        Require(Sims3.Gameplay.Gameflow.Requests == 0, "binding does not change the original speed");
+        var workloadType = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true);
+        var register = workloadType.GetMethod("Register", PrivateStatic);
+        var prepare = workloadType.GetMethod("Prepare", PrivateStatic);
+        var run = workloadType.GetMethod("Run", PrivateStatic);
+        Rejects(() => prepare.Invoke(null, null));
+
+        bool ready = false;
+        int frames = 0;
+        register.Invoke(null, new object[]
+        {
+            fixture,
+            saved,
+            new Func<bool>(() => ready),
+            useFastSpeed,
+            new Action(() =>
+            {
+                Require(Sims3.Gameplay.Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Triple,
+                    "set the simulation driver's speed before its first frame");
+                ++frames;
+                SimClock.Counter += 28126;
+            })
+        });
+        Rejects(() => prepare.Invoke(null, null));
+        Rejects(() => run.Invoke(null, null));
+        Require(Sims3.Gameplay.Gameflow.Requests == 0 && frames == 0,
+            "do not request speed before scene readiness");
+        ready = true;
+        Household.ActiveHousehold = new Household();
+        Rejects(() => prepare.Invoke(null, null));
+        Require(Sims3.Gameplay.Gameflow.Requests == 0, "do not request speed for a different household");
+        Household.ActiveHousehold = saved;
+        Sims3.Gameplay.Gameflow.Locked = true;
+        Rejects(() => prepare.Invoke(null, null));
+        Rejects(() => run.Invoke(null, null));
+        Require(Sims3.Gameplay.Gameflow.Requests == 1 && frames == 0,
+            "do not start the workload when the original game rejects the speed request");
+        Sims3.Gameplay.Gameflow.Locked = false;
+        Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
+        Require((long)run.Invoke(null, null) == 112504 && frames == 4,
+            "finish only after completed frames reach the clock target");
+        Rejects(() => run.Invoke(null, null));
+    }
+
+    private static long Read(MethodInfo observe, object window)
+    {
+        return (long)observe.Invoke(window, null);
+    }
+
+    private static void Rejects(Action operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (TargetInvocationException error)
+        {
+            if (error.InnerException is InvalidOperationException)
+                return;
+            throw;
+        }
+        throw new InvalidOperationException("An invalid saved profiling window was accepted.");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+}
+
+namespace Sims3.SimIFace
+{
+    public class Gameflow
+    {
+        public enum GameSpeed
+        {
+            Normal = 1,
+            Triple = 3,
+            Skip = 4
+        }
+    }
+}
+
+namespace Sims3.Gameplay
+{
+    public static class Gameflow
+    {
+        public enum SetGameSpeedContext
+        {
+            User = 2,
+            Automation = 3
+        }
+
+        public static bool Locked { get; set; }
+        public static int Requests { get; private set; }
+        public static SimIFace.Gameflow.GameSpeed CurrentGameSpeed { get; private set; }
+
+        public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, SetGameSpeedContext context)
+        {
+            if (context != SetGameSpeedContext.Automation || speed != SimIFace.Gameflow.GameSpeed.Triple)
+                throw new InvalidOperationException("Expected a sustained profile speed in Automation context.");
+            ++Requests;
+            if (!Locked)
+                CurrentGameSpeed = speed;
+        }
+
+        public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, bool force)
+        {
+            throw new InvalidOperationException("The workload should use the public context-based overload.");
+        }
+    }
+}
+
+namespace Sims3.Gameplay.CAS
+{
+    public sealed class Household
+    {
+        public static Household ActiveHousehold { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Utilities
+{
+    public enum TimeUnit
+    {
+        Hours = 2
+    }
+
+    public sealed class SimClockUtils
+    {
+        private static SimClockUtils sSingleton;
+        public static void Activate() { if (sSingleton == null) sSingleton = new SimClockUtils(); }
+    }
+
+    public static class SimClock
+    {
+        internal static long StartTicks { get; set; }
+        public static long TicksAdvanced { get; set; }
+        public static long Counter { get; set; }
+        public static long CurrentTicks { get { return StartTicks + TicksAdvanced + Counter; } }
+
+        public static long ConvertToTicks(float interval, TimeUnit unit)
+        {
+            if (unit != TimeUnit.Hours)
+                throw new ArgumentOutOfRangeException("unit");
+            return (long)(interval * 2250);
+        }
+    }
+}

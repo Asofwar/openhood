@@ -1,196 +1,4994 @@
 //! Window identity for the headless managed bootstrap.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use oh_dbpf::Tgi;
-use quick_xml::{events::Event, Reader};
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader,
+};
 
 const MAIN_WINDOW: u32 = 1;
 const WINDOW_CLASS: u32 = 0x4ec1_b8d8;
 const LAYOUT_TYPE: u32 = 0x025c_95b6;
 
-static WINDOWS: LazyLock<Mutex<WindowRegistry>> = LazyLock::new(|| {
-    Mutex::new(WindowRegistry {
-        next: MAIN_WINDOW + 1,
-        layouts: BTreeMap::new(),
-    })
-});
+/// The window flags property, `0xEEC1B000`, at `+0x70` in the window
+/// property table (`0x114E580`).
+const FLAGS_PROPERTY: u32 = 0xeec1_b000;
+/// The window id property, `0xEEC1B001`, at `+0x38` (`0x114E558`).
+const ID_PROPERTY: u32 = 0xeec1_b001;
+/// The children property, `0xEEC1B00B`: the list at `+0x210`, written by
+/// `0x5145A0`.
+const CHILDREN_PROPERTY: u32 = 0xeec1_b00b;
+/// The custom control id of a layout proxy window (`+0x254` in
+/// `Sims3CustomWindow`, descriptor `0x100E288`).
+const CUSTOM_CONTROL_ID_PROPERTY: u32 = 0x03aa_2000;
+/// `WinProcs`: window procedures, among them the anchoring layouts.
+const PROCEDURES_PROPERTY: u32 = 0xeec1_b00c;
+/// `Area` (`+0x50`), relative to the parent.
+const AREA_PROPERTY: u32 = 0xeec1_b005;
+/// `ShadeColor` (`+0x1FC`), set through `0x513A10`.
+const SHADE_COLOR_PROPERTY: u32 = 0xeec1_b004;
+/// `+0x74`, set through `0x513BB0`.
+const B009_PROPERTY: u32 = 0xeec1_b009;
+/// `ButtonStateFlags`: the window state `+0x78` of a button (`0x518390`).
+const BUTTON_STATE_PROPERTY: u32 = 0xeec1_d001;
+/// The window flag a button sets once its state first changes (`0x518390`).
+const BUTTON_STATE_FLAG: u32 = 8;
+/// The state message `0x5139B0` sends: new state, then the old one.
+const STATE_MESSAGE: u32 = 0x12;
+/// Sent by `0x5147D0` when window flag 1 changes: whether it is now set.
+const VISIBLE_MESSAGE: u32 = 0x21;
+/// `Tooltip` (`0xEEC1B00F`).
+const TOOLTIP_PROPERTY: u32 = 0xeec1_b00f;
+/// `Caption` (`0xEEC1B00A`).
+const CAPTION_PROPERTY: u32 = 0xeec1_b00a;
+/// The argument of message 0xE after a caption change (`0x515810`).
+const CAPTION_CHANGE: i32 = 2;
+const BUTTON_CLASS: u32 = 0xeeef_e2c3;
+const TEXT_CLASS: u32 = 0x6f15_f51b;
+const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
+const GRID_CLASS: u32 = 0x6f1f_1aa6;
+const SCROLLBAR_CLASS: u32 = 0x8ef3_7d6d;
+/// `Dialog` (constructor `0x521C60`).
+const DIALOG_CLASS: u32 = 0x0f0b_8b73;
+/// `Value`.
+const SCROLLBAR_VALUE: u32 = 0xeec1_c001;
+/// The script's target value (`+0x25C`), which has no layout name.
+const SCROLLBAR_TARGET: u32 = 0xeec1_c00a;
+const SCROLLBAR_MIN: u32 = 0xeec1_c002;
+const SCROLLBAR_TOP: u32 = 0xeec1_c003;
+const SCROLLBAR_VISIBLE: u32 = 0xeec1_c004;
+const SCROLLBAR_ARROW: u32 = 0xeec1_c006;
+const SCROLLBAR_ORIENTATION: u32 = 0xeec1_c007;
+const SCROLLBAR_FLAGS: u32 = 0xeec1_c009;
+/// `ScrollbarFlags` bit 2: the target snaps to the arrow step (`0x535D3D`).
+const SCROLLBAR_SNAP: u32 = 2;
+/// The signed fields the scroll bar constructor (`0x538BD0`) sets:
+/// `Value`, `MinValue`, `TopBoundValue` 0x100, `VisibleRange` 0x10,
+/// `PageOverlap` 1, `ArrowDelta` 1, `MinThumbSize` 8 and the target.
+const SCROLLBAR_DEFAULTS: [(u32, i32); 8] = [
+    (SCROLLBAR_VALUE, 0),
+    (SCROLLBAR_MIN, 0),
+    (SCROLLBAR_TOP, 0x100),
+    (SCROLLBAR_VISIBLE, 0x10),
+    (0xeec1_c005, 1),
+    (SCROLLBAR_ARROW, 1),
+    (0xeec1_c008, 8),
+    (SCROLLBAR_TARGET, 0),
+];
+/// Flags the window constructor (`0x515C80`) stores at `+0x70`.
+const NEW_WINDOW_FLAGS: u32 = 0x2003;
+/// A child with this flag stays ahead of children added after it.
+const LEADING_CHILD: u32 = 0x40;
+/// Layout classes that answer interface `0x3F29FC8` and keep their custom
+/// control id as a property: `Sims3CustomWindow`, `Sims3CustomButton` and
+/// `Sims3CustomDialog`. Their load hook, slot 6 (`0x782B30`, `0x782B60`,
+/// `0x782B90`), posts the custom control load event.
+const CUSTOM_PROXY_CLASSES: [u32; 3] = [0x03aa_4128, 0x03aa_4138, 0x03aa_4148];
+/// `UIManager.CustomControlPreLoad` and `CustomControlLoad`, which the
+/// script registers on the main window.
+const PRELOAD_EVENT: u32 = 0x0369_97e5;
+const LOAD_EVENT: u32 = 0x0369_97e6;
+/// Messages the window manager sends while it attaches a window
+/// (`0x50D9F0`): area change before the children, then attach and `0xE`.
+const AREA_CHANGE_MESSAGE: u32 = 0xf;
+const ATTACH_MESSAGE: u32 = 0x10;
+const ATTACHED_FOLLOW_UP_MESSAGE: u32 = 0xe;
+
+/// `UIManager_InitUIHierarchyImpl` (`0x77A130`): parent id (0 for the main
+/// window), child id and whether the child gets flag `0x40`, in call order.
+const UI_HIERARCHY: [(u32, u32, bool); 19] = [
+    (0, 0x0372_D500, false),
+    (0x0372_D500, 0x0372_D50C, false),
+    (0x0372_D500, 0x0372_D511, false),
+    (0x0372_D500, 0x0372_D502, false),
+    (0x0372_D502, 0x0372_D503, false),
+    (0x0372_D500, 0x0372_D50D, false),
+    (0x0372_D502, 0x0372_D50B, true),
+    (0x0372_D500, 0x0372_D50E, false),
+    (0x0372_D500, 0x0372_D504, false),
+    (0x0372_D500, 0x0372_D505, false),
+    (0x0372_D500, 0x0372_D506, false),
+    (0x0372_D500, 0x0372_D50A, false),
+    (0x0372_D500, 0x0372_D50F, false),
+    (0x0372_D500, 0x0372_D510, false),
+    (0x0372_D500, 0x0372_D512, false),
+    (0x0372_D500, 0x0372_D507, false),
+    (0x0372_D500, 0x0372_D508, false),
+    (0x0372_D500, 0x0372_D501, false),
+    (0x0372_D501, 0x0372_D509, true),
+];
+
+static WINDOWS: LazyLock<Mutex<WindowRegistry>> =
+    LazyLock::new(|| Mutex::new(WindowRegistry::new()));
+
+/// `UIManager.ProcessEventCallback` without its result and text
+/// arguments, which TS3W passes as false and null for these events.
+type ScriptEventSink =
+    extern "system" fn(u32, u32, u32, u32, i32, i32, i32, f32, f32, f32, f32) -> i32;
+
+static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
+
+/// Roots the managed bridge that forwards window events to
+/// `Sims3.UI.UIManager.ProcessEventCallback`. TS3W posts these events only
+/// while its script UI object (`0x11D6988`) exists; the headless host
+/// posts them once the bridge is rooted.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_ui_enable_events(sink: Option<ScriptEventSink>) -> i32 {
+    i32::from(sink.is_some_and(|sink| SCRIPT_EVENTS.set(sink).is_ok()))
+}
+
+/// One call of `0x7801E0`: the window whose script receives the event, the
+/// event type, the source and destination windows, the three integer
+/// arguments and the four floats, which only message `0xF` fills with the
+/// window area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UiEvent {
+    window: u32,
+    kind: u32,
+    source: u32,
+    destination: u32,
+    argument: i32,
+    second: i32,
+    third: i32,
+    area: [f32; 4],
+}
+
+fn send_to_script(event: UiEvent) {
+    if let Some(sink) = SCRIPT_EVENTS.get() {
+        sink(
+            event.window,
+            event.kind,
+            event.source,
+            event.destination,
+            event.argument,
+            event.second,
+            event.third,
+            event.area[0],
+            event.area[1],
+            event.area[2],
+            event.area[3],
+        );
+    }
+}
+
+struct Window {
+    id: u32,
+    flags: u32,
+    class: u32,
+    /// `UIManager_GetCustomControlIDImpl` (`0x77A660`).
+    custom: u32,
+    /// Created by a factory that the script registered for this class id
+    /// (`0x7E3BF0`, window class `0x7E3020`).
+    factory: bool,
+    /// `+0x254` of a factory window: its attach handler ran before.
+    loaded: bool,
+    attached: bool,
+    children: Vec<u32>,
+    /// Event types of the script window procedure (`0x742460`).
+    events: BTreeSet<u32>,
+    /// Script properties of a factory window (`+0x258`): property id to
+    /// value type and the getter and setter delegates (`0x7E2FB0`).
+    custom_properties: BTreeMap<u32, CustomProperty>,
+    /// Scalar fields that the layout gave (`0x54B290`), by property id.
+    properties: BTreeMap<u32, PropertyValue>,
+    parent: Option<u32>,
+    /// The layout gave the window procedures (`WinProcs`), such as anchoring
+    /// layouts, which move the window when its parent's area changes.
+    procedures: bool,
+    /// The layout procedures in list order, as far as OpenHood knows them.
+    layouts: Vec<LayoutProc>,
+    /// The area in use (`+0x40`), in the parent's coordinates. `None` when
+    /// OpenHood cannot tell it.
+    actual: Option<[f32; 4]>,
+    /// A window of the UI hierarchy (`0x779FD0`), which takes its parent's
+    /// area.
+    native: bool,
+    /// The layout dirty byte of a button (`+0x254`), grid (`+0x258`) or
+    /// scroll bar (`+0x28C`). The constructor sets it with window flag 8;
+    /// TS3W's draw pass (`0x51A450` for a button) clears both, and a later
+    /// change sets them again. The headless host draws nothing, so the
+    /// byte stays set.
+    loaded_state: bool,
+    /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
+    /// (`0x538BD0`).
+    scroll_target: i32,
+    /// The grid's scroll and selection state (`0x52B2D0`).
+    grid: GridState,
+}
+
+/// Grid fields that only `UIManager_GridGenericImpl` reaches, as the grid
+/// constructor (`0x52B2D0`) sets them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridState {
+    /// The selection rule and the most cells selected (`+0x30C`, `+0x310`):
+    /// 1 and `0x7FFFFFFF`.
+    selection: [i32; 2],
+    /// The first visible column and row (`+0x2A8`, `+0x2B0`): 0.
+    first: [i32; 2],
+    /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
+    offset: [f32; 2],
+    /// The background colours: plain, selected, highlighted and disabled
+    /// (`+0x3B8`, `+0x3D0`, `+0x3C8`, `+0x3C0`): 0.
+    colors: [u32; 4],
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            selection: [1, i32::MAX],
+            first: [0; 2],
+            offset: [0.0; 2],
+            colors: [0; 4],
+        }
+    }
+}
+
+impl Window {
+    /// Whether an effect may change the window's transform (`+0xB0`)
+    /// through message 0x14, which OpenHood does not model.
+    fn moving(&self) -> bool {
+        self.layouts
+            .iter()
+            .any(|layout| matches!(layout, LayoutProc::Effect { moves: true, .. }))
+    }
+}
+
+/// A window procedure from a layout's `WinProcs` list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayoutProc {
+    /// `SimpleLayout` (`0x2F418D72`): the `Anchor` bits (8 right, 4 left,
+    /// 2 bottom, 1 top), 5 from the constructor (`0x533130`).
+    Simple(u8),
+    /// `CenterInParentLayout` (`0x5F1863A5`): `VerticalSpacing`, 0.5 from
+    /// the constructor (`0x7E99E0`).
+    Center(f32),
+    /// `HudLayout` (`0x1C9302DD`): the `Anchor` bits as in `SimpleLayout`
+    /// and `Dimensions`, the parent size the area was made for. The
+    /// constructor (`0x7E9A40`) sets 5 and 1024 by 768.
+    Hud { anchor: u8, dimensions: [f32; 2] },
+    /// `ProportionalLayout` (`0xAF3DF411`): the `Proportions` of the
+    /// parent's width and height added to left, top, right and bottom,
+    /// zero from the constructor (`0x5330C0`).
+    Proportional([f32; 4]),
+    /// An effect whose message dispatch (`0x5172E0` or `0x5049B0`) ignores
+    /// message 0xF. `moves` is set when its transform hook (slot `0xA0`, or
+    /// `0x53D240` for `StaticRotate`) changes the window's transform:
+    /// `Glide`, `Rotate`, `Inflate` and `StaticRotate`. `Fade`,
+    /// `GlowModulate` and `Modulate` have an empty hook (`0x861C50`).
+    ///
+    /// `listed` is set when the effect answers the effect interface
+    /// `0x8F2B630B` (`0x516800`), which `UIManager_EffectListGenericImpl`
+    /// counts: all of these but `StaticRotate` (`0x53D0E0`). `handle` is
+    /// the script handle once `UIManager_EffectListGenericImpl` gave it.
+    Effect {
+        moves: bool,
+        listed: bool,
+        handle: Option<u32>,
+    },
+    /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
+    /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
+    /// with ids `0x8EF24284` and `0x8EF24283` (`+0x10`, `+0x14`). It answers
+    /// flags `0x88` and ignores message 0xF (`0x7EC800`).
+    Scroll([u32; 2]),
+    /// The trigger manager's shared procedures (`0x7F0500`): the one at
+    /// `+0x3D0` (`keys` false, flags `0x400`) that removes the window's
+    /// hooks on detach (`0x7F1090`), and the one at `+0x3D4` (`keys` true,
+    /// flags `0x40`). Neither hears message 0xF.
+    Hook { keys: bool },
+    /// Any other procedure.
+    Other,
+}
+
+/// The value field of the layouts (`Anchor`, `VerticalSpacing`).
+const LAYOUT_VALUE_PROPERTY: u32 = 0x0f3d_0000;
+/// `HudLayout`'s `Dimensions`.
+const LAYOUT_DIMENSIONS_PROPERTY: u32 = 0x0f3d_0001;
+
+impl LayoutProc {
+    fn new(class: Option<u32>) -> Self {
+        match class {
+            Some(0x2f41_8d72) => Self::Simple(5),
+            Some(0x5f18_63a5) => Self::Center(0.5),
+            Some(0x1c93_02dd) => Self::Hud {
+                anchor: 5,
+                dimensions: [1024.0, 768.0],
+            },
+            Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
+            Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect {
+                moves: false,
+                listed: true,
+                handle: None,
+            },
+            Some(0x037d_7402) => Self::Effect {
+                moves: true,
+                listed: false,
+                handle: None,
+            },
+            Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02) => Self::Effect {
+                moves: true,
+                listed: true,
+                handle: None,
+            },
+            _ => Self::Other,
+        }
+    }
+
+    /// A property of the procedure object. A value that does not parse
+    /// leaves the procedure unknown.
+    fn with_property(self, property: u32, text: &str) -> Self {
+        let text = text.trim();
+        match (self, property) {
+            (Self::Simple(_), LAYOUT_VALUE_PROPERTY) => {
+                text.parse().map_or(Self::Other, Self::Simple)
+            }
+            (Self::Center(_), LAYOUT_VALUE_PROPERTY) => {
+                text.parse().map_or(Self::Other, Self::Center)
+            }
+            (Self::Hud { dimensions, .. }, LAYOUT_VALUE_PROPERTY) => text
+                .parse()
+                .map_or(Self::Other, |anchor| Self::Hud { anchor, dimensions }),
+            (Self::Proportional(_), LAYOUT_VALUE_PROPERTY) => {
+                let values: Option<Vec<f32>> = text
+                    .split(',')
+                    .map(|part| part.trim().parse().ok())
+                    .collect();
+                values
+                    .and_then(|values| <[f32; 4]>::try_from(values).ok())
+                    .map_or(Self::Other, Self::Proportional)
+            }
+            (Self::Hud { anchor, .. }, LAYOUT_DIMENSIONS_PROPERTY) => {
+                let values: Option<Vec<f32>> = text
+                    .split(',')
+                    .map(|part| part.trim().parse().ok())
+                    .collect();
+                match values.as_deref() {
+                    Some(&[width, height]) => Self::Hud {
+                        anchor,
+                        dimensions: [width, height],
+                    },
+                    _ => Self::Other,
+                }
+            }
+            (other, _) => other,
+        }
+    }
+
+    /// The layout's message `0xF` handler (`0x532CE0`): the procedure moves
+    /// the area by the parent's area (slot `0x14`), then the right edge is
+    /// kept at or past the left one and the bottom at or below the top.
+    fn apply(self, parent: [f32; 4], area: &mut [f32; 4]) -> Option<()> {
+        match self {
+            Self::Simple(anchor) => simple_layout(anchor, parent, area),
+            Self::Center(spacing) => center_layout(spacing, parent, area),
+            Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent, area),
+            Self::Proportional(proportions) => proportional_layout(proportions, parent, area),
+            // Message 0xF does not reach a layout handler, so nothing is
+            // clamped either.
+            Self::Effect { .. } => return Some(()),
+            // `ScrollWindow` hears 0xF (flags `0x88 & 0x108`) and passes it
+            // on unhandled (`0x7EC800`).
+            Self::Scroll(_) | Self::Hook { .. } => return Some(()),
+            Self::Other => return None,
+        }
+        if area[0] > area[2] {
+            area[2] = area[0];
+        }
+        if area[1] > area[3] {
+            area[3] = area[1];
+        }
+        Some(())
+    }
+}
+
+/// `0x532D60`, one axis: the far anchor moves the far edge by the parent's
+/// extent, and the near edge too without the near anchor; with neither
+/// anchor both edges move back by the parent's near edge.
+fn simple_axis(far: bool, near: bool, parent: [f32; 2], edges: [&mut f32; 2]) {
+    let [low, high] = edges;
+    if far {
+        *high += parent[1] - parent[0];
+        if !near {
+            *low += parent[1] - parent[0];
+        }
+    } else if !near {
+        *low -= parent[0];
+        *high -= parent[0];
+    }
+}
+
+fn simple_layout(anchor: u8, parent: [f32; 4], area: &mut [f32; 4]) {
+    let [left, top, right, bottom] = area;
+    simple_axis(
+        anchor & 8 != 0,
+        anchor & 4 != 0,
+        [parent[0], parent[2]],
+        [left, right],
+    );
+    simple_axis(
+        anchor & 2 != 0,
+        anchor & 1 != 0,
+        [parent[1], parent[3]],
+        [top, bottom],
+    );
+}
+
+/// `cvttss2si`: truncation toward zero, `i32::MIN` when out of range.
+#[allow(clippy::cast_possible_truncation)]
+fn truncate(value: f32) -> i32 {
+    if value.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+/// `ProportionalLayout` apply (`0x532F30`): each edge moves by the
+/// parent's width or height times its proportion, in the order left,
+/// right, top, bottom.
+fn proportional_layout(proportions: [f32; 4], parent: [f32; 4], area: &mut [f32; 4]) {
+    let width = parent[2] - parent[0];
+    let height = parent[3] - parent[1];
+    area[0] += width * proportions[0];
+    area[2] += width * proportions[2];
+    area[1] += height * proportions[1];
+    area[3] += height * proportions[3];
+}
+
+/// `HudLayout` apply (`0x7E9600`): nothing for an empty parent. With the
+/// right anchor (8) the right edge, and the left one unless anchored left
+/// (4), moves by the parent's width minus `Dimensions` width; the bottom
+/// anchor (2) does the same vertically, the top one (1) keeps the top.
+fn hud_layout(anchor: u8, dimensions: [f32; 2], parent: [f32; 4], area: &mut [f32; 4]) {
+    let [left, top, right, bottom] = parent;
+    if left >= right || top >= bottom {
+        return;
+    }
+    if anchor & 8 != 0 {
+        let shift = (right - left) - dimensions[0];
+        area[2] += shift;
+        if anchor & 4 == 0 {
+            area[0] += shift;
+        }
+    }
+    if anchor & 2 != 0 {
+        let shift = (bottom - top) - dimensions[1];
+        area[3] += shift;
+        if anchor & 1 == 0 {
+            area[1] += shift;
+        }
+    }
+}
+
+/// `0x7E9880`: an empty parent leaves the area. Otherwise the area moves by
+/// whole units: half the free width, and the free height times the
+/// spacing, less the area's near edges.
+#[allow(clippy::cast_precision_loss)]
+fn center_layout(spacing: f32, parent: [f32; 4], area: &mut [f32; 4]) {
+    if parent[0] >= parent[2] || parent[1] >= parent[3] {
+        return;
+    }
+    let dx = truncate(((parent[2] - parent[0]) - (area[2] - area[0])) * 0.5 - area[0]) as f32;
+    let dy = truncate(((parent[3] - parent[1]) - (area[3] - area[1])) * spacing - area[1]) as f32;
+    area[0] += dx;
+    area[1] += dy;
+    area[2] += dx;
+    area[3] += dy;
+}
+
+/// A scalar window field as the layout writes it.
+#[derive(Clone, Debug, PartialEq)]
+enum PropertyValue {
+    Unsigned(u32),
+    Signed(i32),
+    Float(f32),
+    Rect([f32; 4]),
+    Point([f32; 2]),
+    Bool(bool),
+    Text(String),
+    /// A string array field such as the `ValueList` of a combo box.
+    TextList(Vec<String>),
+    /// The window's drawable object (`+0x204`), with its handle once a
+    /// script asked for it.
+    Drawable(Option<u32>),
+}
+
+impl PropertyValue {
+    /// The four bytes `UIManager_GetUInt32PropertyImpl` reads from the
+    /// start of a 32-bit integer field.
+    fn word(&self) -> Option<u32> {
+        match *self {
+            Self::Unsigned(value) => Some(value),
+            Self::Signed(value) => Some(value as u32),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a factory window's script property table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CustomProperty {
+    kind: u16,
+    get: usize,
+    set: usize,
+}
+
+impl Window {
+    fn new(class: u32) -> Self {
+        // `0x51A2F0`, `0x52B7C0`, `0x538BD0`: these constructors mark the
+        // layout dirty and set window flag 8.
+        // `Dialog` (`0x521C60`) does the same (`+0x254`) and sets flag 4.
+        let dirty = matches!(
+            class,
+            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS
+        );
+        let properties = if class == SCROLLBAR_CLASS {
+            SCROLLBAR_DEFAULTS
+                .iter()
+                .map(|&(property, value)| (property, PropertyValue::Signed(value)))
+                .chain([
+                    (SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(2)),
+                    (SCROLLBAR_FLAGS, PropertyValue::Unsigned(0)),
+                ])
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        Self {
+            id: 0,
+            flags: NEW_WINDOW_FLAGS
+                | if dirty { BUTTON_STATE_FLAG } else { 0 }
+                | if class == DIALOG_CLASS { 4 } else { 0 },
+            class,
+            custom: 0,
+            factory: false,
+            loaded: false,
+            attached: false,
+            children: Vec::new(),
+            events: BTreeSet::new(),
+            custom_properties: BTreeMap::new(),
+            properties,
+            parent: None,
+            procedures: false,
+            layouts: Vec::new(),
+            actual: None,
+            native: false,
+            loaded_state: dirty,
+            scroll_target: 0,
+            grid: GridState::default(),
+        }
+    }
+}
+
+/// A read layout: its exported windows and the windows directly under its
+/// graph, which it holds (`+0xB0`).
+#[derive(Default)]
+struct Layout {
+    exports: BTreeMap<i32, u32>,
+    top: Vec<u32>,
+}
 
 struct WindowRegistry {
     next: u32,
-    layouts: BTreeMap<u32, BTreeMap<i32, u32>>,
+    layouts: BTreeMap<u32, Layout>,
+    windows: BTreeMap<u32, Window>,
+    /// Class ids registered by `UIManager_RegisterCustomControlFactoryImpl`.
+    factories: BTreeSet<u32>,
+    /// The cursor manager's table (`+8`): cursor id to the window and its
+    /// pick point truncated to integers (`0x7F2810`).
+    cursors: BTreeMap<u32, (u32, [i32; 2])>,
+    /// The trigger manager (`0x11D8C44`): the next id (`+0x3C8`, from 1 in
+    /// `0x7F1391`) and the hooks by id (`+0x10`): window and whether the
+    /// hook is active.
+    next_hook: u32,
+    hooks: BTreeMap<u32, (u32, bool)>,
 }
 
 impl WindowRegistry {
-    fn add_layout(&mut self, ids: BTreeSet<i32>) -> Option<u32> {
-        let layout = self.next;
-        let end = layout
-            .checked_add(1)?
-            .checked_add(ids.len().try_into().ok()?)?;
-        self.layouts
-            .insert(layout, ids.into_iter().zip(layout + 1..end).collect());
-        self.next = end;
+    fn new() -> Self {
+        let mut main = Window::new(WINDOW_CLASS);
+        main.flags = 0;
+        main.attached = true;
+        Self {
+            next: MAIN_WINDOW + 1,
+            layouts: BTreeMap::new(),
+            windows: BTreeMap::from([(MAIN_WINDOW, main)]),
+            factories: BTreeSet::new(),
+            cursors: BTreeMap::new(),
+            next_hook: 1,
+            hooks: BTreeMap::new(),
+        }
+    }
+
+    /// The requested area (`+0x50`): the layout's or the last one set, zero
+    /// from the window constructor (`0x515C80`).
+    fn requested(&self, handle: u32) -> Option<[f32; 4]> {
+        let window = self.windows.get(&handle)?;
+        match window.properties.get(&AREA_PROPERTY) {
+            Some(PropertyValue::Rect(rect)) => Some(*rect),
+            Some(_) => None,
+            None => (handle != MAIN_WINDOW
+                && !window.native
+                && !matches!(family(window), Family::Other))
+            .then_some([0.0; 4]),
+        }
+    }
+
+    /// `0x50CA50`: the requested area becomes the area in use. An attached
+    /// window's procedures then move it by the parent's area in use.
+    fn placed(&self, handle: u32) -> Option<[f32; 4]> {
+        let window = self.windows.get(&handle)?;
+        let mut area = self.requested(handle)?;
+        if window.attached && window.procedures {
+            if window.layouts.is_empty() {
+                return None;
+            }
+            let parent = self.windows.get(&window.parent?)?.actual?;
+            for layout in &window.layouts {
+                layout.apply(parent, &mut area)?;
+            }
+        }
+        Some(area)
+    }
+
+    /// `0x50CA50`: the requested area becomes the area in use, moved by
+    /// the procedures. A native window keeps its own area.
+    fn place(&mut self, handle: u32) {
+        if self
+            .windows
+            .get(&handle)
+            .is_some_and(|window| window.native)
+        {
+            return;
+        }
+        let actual = self.placed(handle);
+        if let Some(window) = self.windows.get_mut(&handle) {
+            window.actual = actual;
+        }
+    }
+
+    /// `0x513C40` and `0x514950` for one window: the area in use becomes
+    /// the requested area moved by the procedures. An attached window that
+    /// registered message `0xF` gets it with that area (`0x50CA50`). Returns
+    /// the old area in use and the message.
+    fn place_and_notify(&mut self, handle: u32) -> Option<(Option<[f32; 4]>, Option<UiEvent>)> {
+        let window = self.windows.get(&handle)?;
+        let old = window.actual;
+        let attached = window.attached;
+        self.place(handle);
+        let event = match self.windows.get(&handle) {
+            Some(window) if attached && window.events.contains(&AREA_CHANGE_MESSAGE) => {
+                window.actual.map(|area| UiEvent {
+                    area,
+                    ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+                })
+            }
+            _ => None,
+        };
+        Some((old, event))
+    }
+
+    /// Bit 4 of `+0x1F9`: an ancestor has window flag `0x400`. `0x513DC0`
+    /// passes it down when a child is added (`0x514FA0`) and when flags
+    /// change (`0x514340`).
+    fn ancestor_follows(&self, handle: u32) -> bool {
+        let mut current = self.windows.get(&handle).and_then(|window| window.parent);
+        while let Some(parent) = current {
+            let Some(window) = self.windows.get(&parent) else {
+                return false;
+            };
+            if window.flags & 0x400 != 0 {
+                return true;
+            }
+            current = window.parent;
+        }
+        false
+    }
+
+    /// Whether a child is placed again when its parent changes size
+    /// (`0x514A5D`): window flag `0x800`, bit 4 of `+0x1F9`, or bit `0x80`
+    /// of `+0x1F8`, which `0x5152A0` sets when a procedure's flags (slot
+    /// `0x14`) have `0x100`. The layouts answer `0x108` (`0x9D7660`), the
+    /// effects other than `Grow` do not have the bit, and the script
+    /// procedure answers 0 (`0x68EC50`). `None` when an unknown procedure
+    /// decides it.
+    fn follows_resize(&self, child: u32) -> Option<bool> {
+        let window = self.windows.get(&child)?;
+        if window.flags & 0x800 != 0 || self.ancestor_follows(child) {
+            return Some(true);
+        }
+        if !window.procedures {
+            return Some(false);
+        }
+        let layout = window.layouts.iter().any(|layout| {
+            matches!(
+                layout,
+                LayoutProc::Simple(_)
+                    | LayoutProc::Center(_)
+                    | LayoutProc::Hud { .. }
+                    | LayoutProc::Proportional(_)
+            )
+        });
+        if layout {
+            Some(true)
+        } else if window.layouts.contains(&LayoutProc::Other) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// The end of `0x514950` after its message. A changed size places
+    /// again the children that follow a resize; the others keep their
+    /// areas, which are in the parent's coordinates. Without a size change
+    /// the children are placed again only when bit 4 of `+0x1F9` is set
+    /// and the position changed. Returns the children to place again.
+    /// Without the window manager (`+0x30`) `0x514950` only copies the
+    /// area.
+    fn children_after_move(&mut self, handle: u32, old: Option<[f32; 4]>) -> Vec<u32> {
+        let Some(window) = self.windows.get(&handle) else {
+            return Vec::new();
+        };
+        if !window.attached {
+            return Vec::new();
+        }
+        let new = window.actual;
+        let children = window.children.clone();
+        let resized = match (old, new) {
+            (Some(old), Some(new)) => {
+                old[2] - old[0] != new[2] - new[0] || old[3] - old[1] != new[3] - new[1]
+            }
+            _ => true,
+        };
+        if !resized {
+            let moved = old.map(|o| o[..2] != new.unwrap_or_default()[..2]) == Some(true);
+            return if moved && self.ancestor_follows(handle) {
+                children
+            } else {
+                Vec::new()
+            };
+        }
+        let mut again = Vec::new();
+        for child in children {
+            match self.follows_resize(child) {
+                Some(true) => again.push(child),
+                Some(false) => {}
+                None => self.forget(child),
+            }
+        }
+        again
+    }
+
+    fn forget(&mut self, handle: u32) {
+        let Some(window) = self.windows.get_mut(&handle) else {
+            return;
+        };
+        window.actual = None;
+        for child in window.children.clone() {
+            self.forget(child);
+        }
+    }
+
+    /// `0x514C20` (slot `0xC4`): from the window up to the top, each area
+    /// in use maps the point around its centre through the window's
+    /// transform (`+0xB0`, applied by `0x511D60`) into the parent's
+    /// coordinates. No layout gives a transform and OpenHood plays no
+    /// window effects, so the transform is the identity.
+    fn window_to_screen(&self, handle: u32, point: [f32; 2]) -> Option<[f32; 2]> {
+        let mut point = [point[0], point[1], 0.0];
+        let mut current = Some(handle);
+        while let Some(handle) = current {
+            let window = self.windows.get(&handle)?;
+            if window.moving() {
+                return None;
+            }
+            let [left, top, right, bottom] = window.actual?;
+            let centre = [(right + left) * 0.5, (bottom + top) * 0.5];
+            let local = [
+                point[0] - (right - left) * 0.5,
+                point[1] - (bottom - top) * 0.5,
+                point[2] - 0.0 * 0.5,
+            ];
+            // The identity rows: x * row0 + row3 + y * row1 + z * row2.
+            let mut mapped = [0.0_f32; 3];
+            for (axis, value) in mapped.iter_mut().enumerate() {
+                let unit = |row: usize| if row == axis { 1.0 } else { 0.0 };
+                *value = ((local[0] * unit(0) + 0.0) + local[1] * unit(1)) + local[2] * unit(2);
+            }
+            point = [
+                centre[0] + mapped[0],
+                centre[1] + mapped[1],
+                0.0 + mapped[2],
+            ];
+            current = window.parent;
+        }
+        Some([point[0], point[1]])
+    }
+
+    /// From screen to window (`0x514DB0`, slot `0xCC`) with the cached
+    /// matrix `+0x1A0`. `0x50CB60` builds it from the root down: the
+    /// parent's matrix (the root: none) moved by minus the centre of the
+    /// window's area (`0x5126D0`), by the inverse of the window's own
+    /// transform (`0x511C10`, identity) and by half its size. The point is
+    /// multiplied by the matrix rows, the depth is removed with row 2
+    /// (`0x34000000` is the near-zero bound), and `x` and `y` are divided
+    /// by `w`. A `w` within the bound gives zeros and `false`.
+    fn screen_to_window(&self, handle: u32, point: [f32; 2]) -> Option<(bool, [f32; 2])> {
+        let mut areas = Vec::new();
+        let mut current = Some(handle);
+        while let Some(handle) = current {
+            let window = self.windows.get(&handle)?;
+            if window.moving() {
+                return None;
+            }
+            areas.push(window.actual?);
+            current = window.parent;
+        }
+        let mut row3 = [0.0_f32, 0.0, 0.0, 1.0];
+        for [left, top, right, bottom] in areas.into_iter().rev() {
+            let centre = [(right + left) * 0.5, (bottom + top) * 0.5, 0.0];
+            let half = [(right - left) * 0.5, (bottom - top) * 0.5, 0.0];
+            for axis in 0..3 {
+                row3[axis] += row3[3] * (0.0 - centre[axis]);
+            }
+            for axis in 0..3 {
+                row3[axis] += row3[3] * half[axis];
+            }
+        }
+        let rows = [
+            [1.0_f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            row3,
+        ];
+        let mut mapped = [0.0_f32; 4];
+        for (axis, value) in mapped.iter_mut().enumerate() {
+            *value = (point[0] * rows[0][axis] + point[1] * rows[1][axis]) + rows[3][axis];
+        }
+        let bound = f32::from_bits(0x3400_0000);
+        let near_zero = |value: f32| bound >= value && value >= -bound;
+        if !near_zero(rows[2][2]) {
+            let depth = mapped[2] / rows[2][2];
+            for (axis, value) in mapped.iter_mut().enumerate() {
+                *value -= rows[2][axis] * depth;
+            }
+        }
+        if near_zero(mapped[3]) {
+            return Some((false, [0.0, 0.0]));
+        }
+        let inverse = 1.0 / mapped[3];
+        Some((true, [mapped[0] * inverse, mapped[1] * inverse]))
+    }
+
+    fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
+        match self.windows.get(&handle)?.properties.get(&property)? {
+            PropertyValue::Rect(rect) => Some(*rect),
+            _ => None,
+        }
+    }
+
+    /// `0x77A850` walks the child list from its head (`+0x20C`) as many
+    /// steps as the index asks. A negative index or one past the end gives
+    /// no window.
+    fn child_at(&self, handle: u32, index: u32) -> Option<u32> {
+        let index = usize::try_from(i32::try_from(index).ok()?).ok()?;
+        self.windows.get(&handle)?.children.get(index).copied()
+    }
+
+    /// `MoveDrawOrder` moves a child within its parent's list: to the front
+    /// (`0x515040`) or to the back (`0x5150B0`). Children with flag `0x40`
+    /// lead the list. To the front, a leading child goes to the head and
+    /// another child goes ahead of the first one without the flag. To the
+    /// back, a leading child goes behind the last leading child and another
+    /// child goes to the tail.
+    fn move_draw_order(&mut self, handle: u32, front: bool) -> Option<()> {
+        let parent = self.windows.get(&handle)?.parent?;
+        let leading = |windows: &BTreeMap<u32, Window>, child: &u32| {
+            windows
+                .get(child)
+                .is_some_and(|window| window.flags & LEADING_CHILD != 0)
+        };
+        let own = leading(&self.windows, &handle);
+        let mut children = self.windows.get(&parent)?.children.clone();
+        children.retain(|&child| child != handle);
+        let position = match (front, own) {
+            (true, true) => 0,
+            (true, false) | (false, true) => children
+                .iter()
+                .position(|child| !leading(&self.windows, child))
+                .unwrap_or(children.len()),
+            (false, false) => children.len(),
+        };
+        children.insert(position, handle);
+        self.windows.get_mut(&parent)?.children = children;
+        Some(())
+    }
+
+    fn allocate(&mut self) -> Option<u32> {
+        let handle = self.next;
+        self.next = handle.checked_add(1)?;
+        Some(handle)
+    }
+
+    /// `0x514FA0` inserts ahead of the first child without flag 0x40.
+    fn insert_child(&mut self, parent: u32, child: u32) -> Option<()> {
+        let siblings = &self.windows.get(&parent)?.children;
+        let position = siblings
+            .iter()
+            .position(|sibling| {
+                self.windows
+                    .get(sibling)
+                    .map_or(true, |window| window.flags & LEADING_CHILD == 0)
+            })
+            .unwrap_or(siblings.len());
+        self.windows
+            .get_mut(&parent)?
+            .children
+            .insert(position, child);
+        if let Some(window) = self.windows.get_mut(&child) {
+            window.parent = Some(parent);
+        }
+        Some(())
+    }
+
+    /// `0x779FD0`: finds the parent (the main window for id 0, otherwise a
+    /// recursive search from it), creates a window with the parent's area,
+    /// gives it the id and flags `0x10`, `0x40` when asked, and `0x4000`.
+    fn add_native(&mut self, parent_id: u32, id: u32, leading: bool) -> Option<u32> {
+        let parent = if parent_id == 0 {
+            MAIN_WINDOW
+        } else {
+            self.child(MAIN_WINDOW, parent_id, true)?
+        };
+        let attached = self.windows.get(&parent)?.attached;
+        let handle = self.allocate()?;
+        let mut window = Window::new(WINDOW_CLASS);
+        window.id = id;
+        window.flags |= 0x10 | 0x4000 | if leading { LEADING_CHILD } else { 0 };
+        window.attached = attached;
+        window.native = true;
+        window.actual = self.windows.get(&parent)?.actual;
+        self.windows.insert(handle, window);
+        self.insert_child(parent, handle)?;
+        Some(handle)
+    }
+
+    /// `0x514100`: children in list order; a recursive search descends into
+    /// each child before trying the next one.
+    fn child(&self, handle: u32, id: u32, recursive: bool) -> Option<u32> {
+        for &child in &self.windows.get(&handle)?.children {
+            if self
+                .windows
+                .get(&child)
+                .is_some_and(|window| window.id == id)
+            {
+                return Some(child);
+            }
+            if recursive {
+                if let Some(found) = self.child(child, id, true) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// The layout reader (`0x54BA10`) creates the object for its class id:
+    /// a factory window when the script registered one for it.
+    fn create(&mut self, class: u32) -> Option<(u32, bool)> {
+        let handle = self.allocate()?;
+        let mut window = Window::new(class);
+        window.factory = self.factories.contains(&class);
+        if window.factory {
+            // `0x7E2900`: a factory window's custom control id is its class.
+            window.custom = class;
+        }
+        let factory = window.factory;
+        self.windows.insert(handle, window);
+        Some((handle, factory))
+    }
+
+    fn register_delegates(&mut self, handle: u32, property: u32, entry: CustomProperty) {
+        if let Some(window) = self.windows.get_mut(&handle).filter(|w| w.factory) {
+            window.custom_properties.entry(property).or_insert(entry);
+        }
+    }
+
+    fn set_layout_property(&mut self, handle: u32, property: u32, value: u32) {
+        let Some(window) = self.windows.get_mut(&handle) else {
+            return;
+        };
+        match property {
+            ID_PROPERTY => window.id = value,
+            FLAGS_PROPERTY => window.flags = value,
+            CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
+                window.custom = value;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_layout(&mut self, exports: BTreeMap<i32, u32>, top: Vec<u32>) -> Option<u32> {
+        let layout = self.allocate()?;
+        self.layouts.insert(layout, Layout { exports, top });
         Some(layout)
     }
 
+    /// `UIManager_DestroyLayoutImpl` (`0x77A570`): the layout's last
+    /// reference goes, and its destructor (`0x7E8CB0`) releases the graph.
+    /// A top window that no parent holds goes with its subtree. Returns
+    /// false for a handle without a layout.
+    fn destroy_layout(&mut self, layout: u32) -> bool {
+        let Some(layout) = self.layouts.remove(&layout) else {
+            return false;
+        };
+        let mut doomed: Vec<u32> = layout
+            .top
+            .into_iter()
+            .filter(|handle| {
+                self.windows
+                    .get(handle)
+                    .is_some_and(|window| window.parent.is_none())
+            })
+            .collect();
+        while let Some(handle) = doomed.pop() {
+            if let Some(window) = self.windows.remove(&handle) {
+                doomed.extend(window.children);
+            }
+        }
+        true
+    }
+
     fn exported_window(&self, layout: u32, export_id: i32) -> Option<u32> {
-        self.layouts.get(&layout)?.get(&export_id).copied()
+        self.layouts.get(&layout)?.exports.get(&export_id).copied()
     }
 
-    fn is_window(&self, handle: u32) -> bool {
-        self.layouts
-            .values()
-            .any(|exports| exports.values().any(|&window| window == handle))
+    fn proxy(&self, handle: u32) -> bool {
+        self.windows
+            .get(&handle)
+            .is_some_and(|window| CUSTOM_PROXY_CLASSES.contains(&window.class))
     }
-}
 
-pub(crate) fn main_window() -> u32 {
-    MAIN_WINDOW
-}
-
-pub(crate) fn class_id(handle: u32) -> u32 {
-    if handle == MAIN_WINDOW
-        || WINDOWS
-            .lock()
-            .is_ok_and(|windows| windows.is_window(handle))
-    {
-        WINDOW_CLASS
-    } else {
-        0
+    fn registered(&self, handle: u32, kind: u32) -> bool {
+        self.windows
+            .get(&handle)
+            .is_some_and(|window| window.events.contains(&kind))
     }
 }
 
-pub(crate) fn load_layout(instance: u64, group: u32, type_id: u32) -> u32 {
-    if type_id != LAYOUT_TYPE {
-        return 0;
-    }
-    let key = Tgi {
-        type_id,
-        group,
-        instance,
-    };
-    let Ok(Some(bytes)) = crate::resources::installed_bytes(key) else {
-        return 0;
-    };
-    let Ok(exports) = window_exports(&bytes) else {
-        return 0;
-    };
-    WINDOWS
+/// Script handlers run while no lock is held: they call back into the
+/// window natives.
+fn lock(windows: &Mutex<WindowRegistry>) -> MutexGuard<'_, WindowRegistry> {
+    windows
         .lock()
-        .ok()
-        .and_then(|mut windows| windows.add_layout(exports))
-        .unwrap_or(0)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
-    WINDOWS
-        .lock()
-        .ok()
-        .and_then(|windows| windows.exported_window(layout, export_id))
-        .unwrap_or(0)
+fn load_event(kind: u32, source: u32) -> UiEvent {
+    UiEvent {
+        window: MAIN_WINDOW,
+        kind,
+        source,
+        destination: 0,
+        argument: 0,
+        second: 0,
+        third: 0,
+        area: [0.0; 4],
+    }
 }
 
-fn window_exports(bytes: &[u8]) -> Result<BTreeSet<i32>> {
+fn window_event(handle: u32, kind: u32, argument: i32) -> UiEvent {
+    UiEvent {
+        window: handle,
+        kind,
+        source: handle,
+        destination: handle,
+        argument,
+        second: 0,
+        third: 0,
+        area: [0.0; 4],
+    }
+}
+
+/// `0x514950` after a new requested area. The message goes to the script
+/// before the children move, with no lock held.
+fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    let Some((old, event)) = lock(windows).place_and_notify(handle) else {
+        return;
+    };
+    if let Some(event) = event {
+        events(event);
+    }
+    let again = lock(windows).children_after_move(handle, old);
+    for child in again {
+        relayout(windows, events, child);
+    }
+}
+
+/// `0x513C40`: the window is placed again (slot `0x94`, whose message
+/// `0xF` reaches the script), then each child.
+fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    let event = lock(windows)
+        .place_and_notify(handle)
+        .and_then(|(_, event)| event);
+    if let Some(event) = event {
+        events(event);
+    }
+    let children = lock(windows)
+        .windows
+        .get(&handle)
+        .map(|window| window.children.clone())
+        .unwrap_or_default();
+    for child in children {
+        relayout(windows, events, child);
+    }
+}
+
+/// `0x514FA0`: links the child, attaches it when the parent is attached and
+/// then runs the child's load hook (slot 6), which for a layout proxy posts
+/// the custom control load event to the main window's script.
+fn add_child(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), parent: u32, child: u32) {
+    let attach_child = {
+        let mut registry = lock(windows);
+        if registry.insert_child(parent, child).is_none() {
+            return;
+        }
+        registry
+            .windows
+            .get(&parent)
+            .is_some_and(|window| window.attached)
+    };
+    if attach_child {
+        attach(windows, events, child);
+    }
+    if lock(windows).proxy(child) {
+        events(load_event(LOAD_EVENT, child));
+    }
+}
+
+/// `0x50D9F0`: marks the window attached, sends area change, attaches the
+/// children, then sends attach and message `0xE` (argument -1). A factory
+/// window's own attach handler (`0x7E3C30`) posts its load event, preceded
+/// by the preload event when it ran before. The script window procedure
+/// (`0x742110`) forwards a message to the script when the window
+/// registered its type. The children are taken as they stand when the
+/// window's own messages start.
+fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    let (children, area_change) = {
+        let mut registry = lock(windows);
+        let Some(window) = registry.windows.get_mut(&handle) else {
+            return;
+        };
+        window.attached = true;
+        let state = (
+            window.children.clone(),
+            window.events.contains(&AREA_CHANGE_MESSAGE),
+        );
+        registry.place(handle);
+        state
+    };
+    if area_change {
+        // `0x7801E0` passes the area that the procedures before the script
+        // procedure produced. Without procedures it is the area in use.
+        let area = {
+            let registry = lock(windows);
+            registry
+                .windows
+                .get(&handle)
+                .filter(|window| !window.procedures)
+                .and_then(|window| window.actual)
+        };
+        match area {
+            Some(area) => events(UiEvent {
+                area,
+                ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+            }),
+            None => crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl"),
+        }
+    }
+    for child in children {
+        attach(windows, events, child);
+    }
+    let factory_load = {
+        let mut registry = lock(windows);
+        match registry.windows.get_mut(&handle) {
+            Some(window) if window.factory => {
+                let reloaded = window.loaded;
+                window.loaded = true;
+                Some(reloaded)
+            }
+            _ => None,
+        }
+    };
+    if let Some(reloaded) = factory_load {
+        if reloaded {
+            events(load_event(PRELOAD_EVENT, handle));
+        }
+        events(load_event(LOAD_EVENT, handle));
+    }
+    if lock(windows).registered(handle, ATTACH_MESSAGE) {
+        events(window_event(handle, ATTACH_MESSAGE, 0));
+    }
+    if lock(windows).registered(handle, ATTACHED_FOLLOW_UP_MESSAGE) {
+        events(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
+    }
+}
+
+/// One step of the layout reader (`0x54BA10`, `0x54B290`) in document order.
+#[derive(Debug, PartialEq)]
+enum LayoutStep {
+    Create {
+        node: usize,
+        class: u32,
+    },
+    Property {
+        node: usize,
+        property: u32,
+        value: u32,
+    },
+    /// A nonempty `WinProcs` list (`0xEEC1B00C`).
+    Procedures {
+        node: usize,
+        procs: Vec<LayoutProc>,
+    },
+    /// Any other scalar field.
+    Field {
+        node: usize,
+        property: u32,
+        value: PropertyValue,
+    },
+    /// The children property (`0x5145A0`) once its list is read.
+    Children {
+        parent: usize,
+        children: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct LayoutGraph {
+    steps: Vec<LayoutStep>,
+    nodes: usize,
+    /// Objects directly under the graph, in document order.
+    top: Vec<usize>,
+    exports: BTreeMap<i32, usize>,
+}
+
+enum Frame {
+    Graph,
+    Window(usize),
+    Children {
+        parent: usize,
+        children: Vec<usize>,
+    },
+    /// A `Borders` structure field: left, top, right and bottom.
+    Borders {
+        node: usize,
+        property: u32,
+        sides: [Option<f32>; 4],
+    },
+    /// The `struct` element inside a `Borders` field.
+    BordersBody,
+    /// A `WinProcs` list and the procedures read so far.
+    Procedures {
+        node: usize,
+        procs: Vec<LayoutProc>,
+    },
+    /// One procedure object inside a `WinProcs` list.
+    Procedure,
+    /// A procedure property whose values are `value` elements.
+    ProcedureValues {
+        property: Option<u32>,
+        values: Vec<String>,
+    },
+    /// One `value` element of a procedure property or of a window string
+    /// array.
+    ProcedureValue(String),
+    /// The window drawable field, waiting for its object.
+    DrawableField(usize),
+    /// A window string array field and the values read so far.
+    FieldValues {
+        node: usize,
+        property: u32,
+        values: Vec<String>,
+    },
+    Skip,
+}
+
+fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    for attribute in tag.attributes() {
+        let attribute = attribute?;
+        if attribute.key.as_ref() == name {
+            return Ok(Some(attribute.value.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads a layout graph. Windows are the objects directly under the graph
+/// and the objects in a children property; other objects (drawables,
+/// layouts, effects) belong to properties the headless host does not use.
+fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut reader = Reader::from_reader(bytes);
-    let mut depth = 0usize;
+    let mut graph = LayoutGraph::default();
+    let mut frames: Vec<Frame> = Vec::new();
     let mut found_graph = false;
-    let mut exports = BTreeSet::new();
     loop {
         let event = reader.read_event()?;
         match &event {
             Event::Start(tag) | Event::Empty(tag) => {
-                if depth == 0 {
-                    ensure!(
-                        !found_graph && tag.name().as_ref() == b"graph",
-                        "expected one layout graph"
-                    );
-                    let mut class = false;
-                    let mut kind = false;
-                    for attribute in tag.attributes() {
-                        let attribute = attribute?;
-                        class |= attribute.key.as_ref() == b"class"
-                            && attribute.value.as_ref() == b"Layout";
-                        kind |= attribute.key.as_ref() == b"type"
-                            && attribute.value.as_ref() == b"Layout";
+                let open = matches!(event, Event::Start(_));
+                let object = tag.name().as_ref() == b"object";
+                let frame = match frames.last_mut() {
+                    None => {
+                        ensure!(
+                            !found_graph && tag.name().as_ref() == b"graph",
+                            "expected one layout graph"
+                        );
+                        ensure!(
+                            attribute(tag, b"class")?.as_deref() == Some(b"Layout".as_slice())
+                                && attribute(tag, b"type")?.as_deref()
+                                    == Some(b"Layout".as_slice()),
+                            "expected a layout graph"
+                        );
+                        found_graph = true;
+                        Frame::Graph
                     }
-                    ensure!(class && kind, "expected a layout graph");
-                    found_graph = true;
-                } else if depth == 1 && tag.name().as_ref() == b"object" {
-                    let mut window = false;
-                    let mut class = None;
-                    let mut id = None;
-                    for attribute in tag.attributes() {
-                        let attribute = attribute?;
-                        match attribute.key.as_ref() {
-                            b"cls" => window = attribute.value.as_ref() == b"Window",
-                            b"clsid" => class = hex(&attribute.value),
-                            b"id" => id = hex(&attribute.value),
-                            _ => {}
+                    Some(Frame::Graph) if object => {
+                        let node = window_object(&mut graph, tag)?;
+                        graph.top.push(node);
+                        Frame::Window(node)
+                    }
+                    Some(Frame::Children { children, .. }) if object => {
+                        let node = window_object(&mut graph, tag)?;
+                        children.push(node);
+                        Frame::Window(node)
+                    }
+                    Some(Frame::Window(node)) if tag.name().as_ref() == b"prop" => {
+                        window_property(&mut graph, *node, tag, open)?
+                    }
+                    Some(Frame::Borders { .. }) if tag.name().as_ref() == b"struct" => {
+                        if attribute(tag, b"cls")?.as_deref() == Some(b"Borders".as_slice()) {
+                            Frame::BordersBody
+                        } else {
+                            Frame::Skip
                         }
                     }
-                    if window && class == Some(WINDOW_CLASS) {
-                        if let Some(id) = id {
-                            ensure!(exports.insert(id as i32), "duplicate layout export");
+                    Some(Frame::BordersBody) if tag.name().as_ref() == b"prop" => {
+                        let side = attribute(tag, b"propid")?
+                            .as_deref()
+                            .and_then(number)
+                            .filter(|side| (1..=4).contains(side));
+                        let value = attribute(tag, b"value")?
+                            .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok());
+                        let depth = frames.len();
+                        if let (Some(side), Some(value)) = (side, value) {
+                            if let Some(Frame::Borders { sides, .. }) = frames.get_mut(depth - 2) {
+                                sides[side as usize - 1] = Some(value);
+                            }
+                        }
+                        Frame::Skip
+                    }
+                    Some(Frame::DrawableField(node)) if object => {
+                        graph.steps.push(LayoutStep::Field {
+                            node: *node,
+                            property: DRAWABLE_PROPERTY,
+                            value: PropertyValue::Drawable(None),
+                        });
+                        Frame::Skip
+                    }
+                    Some(Frame::Procedures { procs, .. }) if object => {
+                        let class = attribute(tag, b"clsid")?.as_deref().and_then(number);
+                        procs.push(LayoutProc::new(class));
+                        Frame::Procedure
+                    }
+                    Some(Frame::Procedure) if tag.name().as_ref() == b"prop" => {
+                        let property = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        let text = attribute(tag, b"value")?;
+                        let text = text
+                            .as_deref()
+                            .and_then(|text| std::str::from_utf8(text).ok());
+                        let depth = frames.len();
+                        if text.is_none() && open {
+                            Frame::ProcedureValues {
+                                property,
+                                values: Vec::new(),
+                            }
+                        } else {
+                            if let (
+                                Some(property),
+                                Some(text),
+                                Some(Frame::Procedures { procs, .. }),
+                            ) = (property, text, frames.get_mut(depth - 2))
+                            {
+                                if let Some(last) = procs.last_mut() {
+                                    *last = last.with_property(property, text);
+                                }
+                            }
+                            Frame::Skip
+                        }
+                    }
+                    Some(
+                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                    ) if tag.name().as_ref() == b"value" => {
+                        if !open {
+                            values.push(String::new());
+                        }
+                        Frame::ProcedureValue(String::new())
+                    }
+                    Some(_) => Frame::Skip,
+                };
+                if open {
+                    frames.push(frame);
+                }
+            }
+            Event::Text(text) => {
+                if let Some(Frame::ProcedureValue(value)) = frames.last_mut() {
+                    value.push_str(&String::from_utf8_lossy(text));
+                }
+            }
+            Event::End(_) => match frames.pop() {
+                Some(Frame::ProcedureValue(value)) => {
+                    if let Some(
+                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                    ) = frames.last_mut()
+                    {
+                        values.push(value);
+                    }
+                }
+                Some(Frame::FieldValues {
+                    node,
+                    property,
+                    values,
+                }) => graph.steps.push(LayoutStep::Field {
+                    node,
+                    property,
+                    value: PropertyValue::TextList(values),
+                }),
+                Some(Frame::ProcedureValues {
+                    property: Some(property),
+                    values,
+                }) => {
+                    let depth = frames.len();
+                    if let Some(Frame::Procedures { procs, .. }) =
+                        depth.checked_sub(2).and_then(|index| frames.get_mut(index))
+                    {
+                        if let Some(last) = procs.last_mut() {
+                            *last = last.with_property(property, &values.join(","));
                         }
                     }
                 }
-                if matches!(event, Event::Start(_)) {
-                    depth += 1;
+                Some(Frame::Children { parent, children }) => {
+                    graph.steps.push(LayoutStep::Children { parent, children });
                 }
-            }
-            Event::End(_) => {
-                ensure!(depth > 0, "unexpected layout closing tag");
-                depth -= 1;
-            }
-            Event::DocType(_) => anyhow::bail!("unexpected layout document type"),
+                Some(Frame::Procedures { node, procs }) => {
+                    graph.steps.push(LayoutStep::Procedures { node, procs });
+                }
+                Some(Frame::Borders {
+                    node,
+                    property,
+                    sides: [Some(left), Some(top), Some(right), Some(bottom)],
+                }) => graph.steps.push(LayoutStep::Field {
+                    node,
+                    property,
+                    value: PropertyValue::Rect([left, top, right, bottom]),
+                }),
+                Some(_) => {}
+                None => bail!("unexpected layout closing tag"),
+            },
+            Event::DocType(_) => bail!("unexpected layout document type"),
             Event::Eof => {
-                ensure!(found_graph && depth == 0, "incomplete layout graph");
-                return Ok(exports);
+                ensure!(found_graph && frames.is_empty(), "incomplete layout graph");
+                return Ok(graph);
             }
             _ => {}
         }
     }
 }
 
-fn hex(value: &[u8]) -> Option<u32> {
-    let digits = value.strip_prefix(b"0x")?;
-    u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+fn window_property(
+    graph: &mut LayoutGraph,
+    node: usize,
+    tag: &BytesStart<'_>,
+    open: bool,
+) -> Result<Frame> {
+    // Editor notes carry the name `Comment` as their id; like every
+    // property the headless host does not use, they are skipped.
+    let Some(property) = attribute(tag, b"propid")?.as_deref().and_then(number) else {
+        return Ok(Frame::Skip);
+    };
+    if property == CHILDREN_PROPERTY {
+        if !open {
+            graph.steps.push(LayoutStep::Children {
+                parent: node,
+                children: Vec::new(),
+            });
+        }
+        return Ok(Frame::Children {
+            parent: node,
+            children: Vec::new(),
+        });
+    }
+    if matches!(
+        property,
+        ID_PROPERTY | FLAGS_PROPERTY | CUSTOM_CONTROL_ID_PROPERTY
+    ) {
+        ensure!(
+            attribute(tag, b"type")?.as_deref() == Some(b"uint32".as_slice()),
+            "unexpected window property type"
+        );
+        let value = attribute(tag, b"value")?
+            .as_deref()
+            .and_then(number)
+            .context("unreadable window property")?;
+        graph.steps.push(LayoutStep::Property {
+            node,
+            property,
+            value,
+        });
+        return Ok(Frame::Skip);
+    }
+    let kind = attribute(tag, b"type")?;
+    if property == PROCEDURES_PROPERTY {
+        let count = attribute(tag, b"count")?.as_deref().and_then(number);
+        if count.is_some_and(|count| count > 0) {
+            if open {
+                return Ok(Frame::Procedures {
+                    node,
+                    procs: Vec::new(),
+                });
+            }
+            graph.steps.push(LayoutStep::Procedures {
+                node,
+                procs: vec![LayoutProc::Other],
+            });
+        }
+        return Ok(Frame::Skip);
+    }
+    if property == DRAWABLE_PROPERTY && open {
+        return Ok(Frame::DrawableField(node));
+    }
+    if kind.as_deref() == Some(b"string".as_slice()) && attribute(tag, b"count")?.is_some() {
+        if open {
+            return Ok(Frame::FieldValues {
+                node,
+                property,
+                values: Vec::new(),
+            });
+        }
+        graph.steps.push(LayoutStep::Field {
+            node,
+            property,
+            value: PropertyValue::TextList(Vec::new()),
+        });
+        return Ok(Frame::Skip);
+    }
+    if open && kind.as_deref() == Some(b"struct".as_slice()) {
+        return Ok(Frame::Borders {
+            node,
+            property,
+            sides: [None; 4],
+        });
+    }
+    let text = attribute(tag, b"value")?;
+    let floats = |text: &[u8]| -> Option<Vec<f32>> {
+        std::str::from_utf8(text)
+            .ok()?
+            .split(',')
+            .map(|part| part.trim().parse().ok())
+            .collect()
+    };
+    let value = match (kind.as_deref(), text.as_deref()) {
+        (Some(b"uint32"), Some(text)) => number(text).map(PropertyValue::Unsigned),
+        (Some(b"int32"), Some(text)) => std::str::from_utf8(text)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .map(PropertyValue::Signed),
+        (Some(b"float"), Some(text)) => floats(text)
+            .filter(|values| values.len() == 1)
+            .map(|values| PropertyValue::Float(values[0])),
+        (Some(b"rectf"), Some(text)) => floats(text)
+            .and_then(|values| <[f32; 4]>::try_from(values).ok())
+            .map(PropertyValue::Rect),
+        (Some(b"pointf"), Some(text)) => floats(text)
+            .and_then(|values| <[f32; 2]>::try_from(values).ok())
+            .map(PropertyValue::Point),
+        (Some(b"bool"), Some(b"true")) => Some(PropertyValue::Bool(true)),
+        (Some(b"bool"), Some(b"false")) => Some(PropertyValue::Bool(false)),
+        (Some(b"string"), text) if !open => Some(PropertyValue::Text(
+            String::from_utf8_lossy(text.unwrap_or_default()).into_owned(),
+        )),
+        _ => None,
+    };
+    if let Some(value) = value {
+        graph.steps.push(LayoutStep::Field {
+            node,
+            property,
+            value,
+        });
+    }
+    Ok(Frame::Skip)
+}
+
+/// `0x54BA10`: creates the object and, for a nonzero `id` outside
+/// `-0x10000..=-0x8001`, exports it; a later object replaces an earlier
+/// one with the same id (`0x54B6E0`).
+fn window_object(graph: &mut LayoutGraph, tag: &BytesStart<'_>) -> Result<usize> {
+    let class = attribute(tag, b"clsid")?
+        .as_deref()
+        .and_then(number)
+        .context("layout object without a class id")?;
+    let node = graph.nodes;
+    graph.nodes += 1;
+    graph.steps.push(LayoutStep::Create { node, class });
+    if let Some(id) = attribute(tag, b"id")? {
+        let id = number(&id).context("unreadable layout object id")?;
+        if id != 0 && id.wrapping_add(0x10000) > 0x7fff {
+            graph.exports.insert(id as i32, node);
+        }
+    }
+    Ok(node)
+}
+
+fn number(value: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(value).ok()?;
+    match text.strip_prefix("0x") {
+        Some(digits) => u32::from_str_radix(digits, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// Builds the windows of a read layout as TS3W does. Each object is created
+/// in document order; a factory window posts the preload event from its
+/// constructor (`0x7E3020`). A children list is linked in reverse through
+/// `0x514FA0`, which leaves it in document order. The layout then posts the
+/// load event for its top proxy windows (`0x7E92A0`) and adds each top
+/// window to the parent (`0x54A530`).
+fn build_layout(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    graph: &LayoutGraph,
+    parent: Option<u32>,
+) -> Option<u32> {
+    let mut handles = vec![0u32; graph.nodes];
+    for step in &graph.steps {
+        match step {
+            LayoutStep::Create { node, class } => {
+                let (handle, factory) = lock(windows).create(*class)?;
+                handles[*node] = handle;
+                if factory {
+                    events(load_event(PRELOAD_EVENT, handle));
+                }
+            }
+            LayoutStep::Property {
+                node,
+                property,
+                value,
+            } => lock(windows).set_layout_property(handles[*node], *property, *value),
+            LayoutStep::Procedures { node, procs } => {
+                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
+                    window.procedures = true;
+                    window.layouts.clone_from(procs);
+                }
+            }
+            LayoutStep::Field {
+                node,
+                property,
+                value,
+            } => {
+                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
+                    window.properties.insert(*property, value.clone());
+                }
+            }
+            LayoutStep::Children { parent, children } => {
+                for child in children.iter().rev() {
+                    add_child(windows, events, handles[*parent], handles[*child]);
+                }
+            }
+        }
+    }
+    let exports = graph
+        .exports
+        .iter()
+        .map(|(&id, &node)| (id, handles[node]))
+        .collect();
+    let top = graph.top.iter().map(|&node| handles[node]).collect();
+    let layout = lock(windows).add_layout(exports, top)?;
+    for &node in &graph.top {
+        if lock(windows).proxy(handles[node]) {
+            events(load_event(LOAD_EVENT, handles[node]));
+        }
+    }
+    if let Some(parent) = parent {
+        for &node in &graph.top {
+            add_child(windows, events, parent, handles[node]);
+        }
+    }
+    Some(layout)
+}
+
+pub(crate) fn main_window() -> u32 {
+    MAIN_WINDOW
+}
+
+/// `UIManager_GetClassIDImpl` (`0x77A5C0`): the class of the window, which
+/// for a factory window is its custom control id (`0x7E2900`).
+pub(crate) fn class_id(handle: u32) -> u32 {
+    lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .map_or(0, |window| window.class)
+}
+
+/// `UIManager_GetCustomControlIDImpl` (`0x77A660`): the id of a factory
+/// window or the custom control id property of a layout proxy; 0 for an
+/// invalid handle or a standard window.
+pub(crate) fn custom_control_id(handle: u32) -> u32 {
+    lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .map_or(0, |window| window.custom)
+}
+
+/// `UIManager_DestroyWindowImpl` (`0x779430`) releases the reference that a
+/// handle lookup (`GetMainWindowImpl` `0x779540`, `GetChildByIDImpl`
+/// `0x77A7D0`) added before returning the handle. The window itself stays
+/// held by its parent, so nothing a script can observe changes. TS3W binds
+/// `DestroyUIImageImpl`, `DestroyUIHitMaskImpl` and `DestroyDrawableImpl`
+/// to the same function. An image or hit mask handle names an object
+/// that only drawing uses, and the headless host draws nothing.
+pub(crate) fn destroy_window(_handle: u32) {}
+
+/// `UIManager_InitUIHierarchyImpl` (`0x77A130`) runs only while the UI
+/// main window exists, which the headless host always has. It builds the
+/// top UI window `0x0372D500` and its layers in TS3W's order. No script
+/// window procedure exists yet, so attaching them sends nothing to script.
+pub(crate) fn init_ui_hierarchy() {
+    let mut windows = lock(&WINDOWS);
+    if let Some(main) = windows.windows.get_mut(&MAIN_WINDOW) {
+        main.actual = display_mode().map(display_area);
+    }
+    for (parent, id, leading) in UI_HIERARCHY {
+        windows.add_native(parent, id, leading);
+    }
+}
+
+/// `UIManager_GetChildByIDImpl` (`0x77A7D0`) searches the children with
+/// `0x514100` and returns 0 for a handle without a live window. TS3W's
+/// native UI host also gives the main window children that no script call
+/// creates, among them the scene window (`0x034B248B`). The headless host
+/// creates none of them: this is an OpenHood decision.
+pub(crate) fn child_by_id(handle: u32, id: u32, recursive: bool) -> u32 {
+    lock(&WINDOWS).child(handle, id, recursive).unwrap_or(0)
+}
+
+/// `UIManager_IsWindowAttachedImpl` (`0x77AA20`): whether the window is in
+/// the window manager's tree.
+pub(crate) fn is_window_attached(handle: u32) -> bool {
+    lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .is_some_and(|window| window.attached)
+}
+
+/// `UIManager_GetChildByIndexImpl` (`0x77A850`). TS3W's main window also
+/// holds native windows that the headless host does not create, so an
+/// index into its children is answered with `None`.
+pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
+    if handle == MAIN_WINDOW {
+        return None;
+    }
+    Some(lock(&WINDOWS).child_at(handle, index).unwrap_or(0))
+}
+
+/// `UIManager_MoveDrawOrderImpl` (`0x77ABF0`): a window without a parent
+/// stays where it is. The window manager's invalidation (`0x50AF20`)
+/// only schedules drawing.
+pub(crate) fn move_draw_order(handle: u32, front: bool) {
+    lock(&WINDOWS).move_draw_order(handle, front);
+}
+
+/// `UIManager_WindowScreenTransformImpl` (`0x77ADE0`): an unknown handle
+/// leaves the output. From window to screen is `0x514C20`, from screen to
+/// window `0x514DB0`. Returns false when the answer is not known.
+pub(crate) fn window_screen_transform(
+    handle: u32,
+    point: [f32; 2],
+    to_screen: bool,
+) -> (bool, Option<[f32; 2]>) {
+    let windows = lock(&WINDOWS);
+    if !windows.windows.contains_key(&handle) {
+        return (true, None);
+    }
+    if !to_screen {
+        return match windows.screen_to_window(handle, point) {
+            Some((_, point)) => (true, Some(point)),
+            None => (false, None),
+        };
+    }
+    match windows.window_to_screen(handle, point) {
+        Some(point) => (true, Some(point)),
+        None => (false, None),
+    }
+}
+
+/// # Safety
+///
+/// `input` must be null or readable for two `f32` values, and `output`
+/// null or writable for two.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn window_screen_transform_into(
+    handle: u32,
+    input: *const core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    to_screen: bool,
+) -> bool {
+    let point = unsafe { read_point(input) };
+    let (known, result) = window_screen_transform(handle, point, to_screen);
+    if let (Some(result), false) = (result, output.is_null()) {
+        unsafe { output.cast::<[f32; 2]>().write_unaligned(result) };
+    }
+    known
+}
+
+const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
+const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
+const GRID_DEFAULT_COLUMN_WIDTH_PROPERTY: u32 = 0xeec2_b00c;
+const GRID_COLUMN_COUNT_PROPERTY: u32 = 0xeec2_b00e;
+const GRID_ROW_COUNT_PROPERTY: u32 = 0xeec2_b00f;
+/// `GridFlags` from the grid constructor (`0x52B2D0`, `+0x254`).
+const GRID_DEFAULT_FLAGS: u32 = 0x0801_9be6;
+const GRID_DRAW_PAST_LAST_COLUMN: u32 = 0x8000;
+const GRID_DRAW_PAST_LAST_ROW: u32 = 0x1_0000;
+const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
+
+/// The operations of `UIManager_GridGenericImpl` (`0x77C030`, jump table
+/// `0x77C950` indexed by the operation minus one) that OpenHood models.
+const GRID_SCROLL_TO_CELL: u32 = 7;
+const GRID_SET_SELECTION_RULE: u32 = 8;
+const GRID_CLEAR_ALL_CELLS: u32 = 13;
+/// `ComboBox` (`0x51CC00`); interface `0x2F5528D9` at `+0x250`.
+const COMBO_BOX_CLASS: u32 = 0xaf55_2c4b;
+/// `ValueList`, the strings at `+0x294` (entry `0x114E768`).
+const COMBO_VALUE_LIST_PROPERTY: u32 = 0xaf58_f7d1;
+const COMBO_ADD: u32 = 0;
+/// The ids `UIManager_SetupScrollbarsImpl` gives scroll bars of
+/// orientation 1 and of any other orientation.
+const SCROLLBAR_IDS: [u32; 2] = [0x8ef2_4284, 0x8ef2_4283];
+const COMBO_COUNT: u32 = 6;
+const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
+/// Set and get of the plain, selected, highlighted and disabled
+/// background colours, in pairs from 34 to 41.
+const GRID_COLORS: std::ops::RangeInclusive<u32> = 34..=41;
+const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
+
+/// `cvttss2si`: the integer part, or `0x80000000` when it does not fit.
+fn truncate_to_i32(value: f32) -> i32 {
+    if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+/// `fistp qword` with truncation, of which the low half is kept.
+fn truncate_to_low_u32(value: f32) -> u32 {
+    if value.is_nan() || value >= 9.223_372e18 || value < -9.223_372e18 {
+        0
+    } else {
+        value as i64 as u32
+    }
+}
+
+/// `0x524F50` (column) and `0x524FE0` (row): the smooth offset goes to
+/// zero, and a new first cell is clamped below the count when the grid
+/// draws past its last cell, and otherwise below the last cell plus one
+/// (`0x527D80`). The cell table is empty, because placing cells is not
+/// modelled, so that bound is 1. The row is also kept from going below
+/// zero.
+fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, past: bool) {
+    grid.offset[axis] = 0.0;
+    if cell == grid.first[axis] {
+        return;
+    }
+    let limit = if past {
+        (count > 0 && count != -1).then_some(count)
+    } else {
+        Some(1)
+    };
+    if let Some(limit) = limit {
+        if cell >= limit {
+            cell = limit - 1;
+        }
+    }
+    if axis == 1 && cell <= 0 {
+        cell = 0;
+    }
+    grid.first[axis] = cell;
+}
+
+/// `UIManager_GridGenericImpl` (`0x77C030`): the grid interface
+/// (`0xAF1EE902`, at `+0x250`) of the window runs the operation and the
+/// call returns its result. A handle without a grid or an operation out of
+/// range returns false, as in TS3W. `None` means the operation or state is
+/// not modelled. Window redraws (slot `0x90`, `0x513C20`) only mark the
+/// window dirty and send nothing.
+fn grid_generic_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    operation: u32,
+    first: &mut i32,
+    second: &mut i32,
+    third: &mut u32,
+) -> Option<bool> {
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return Some(false);
+    };
+    if window.class != GRID_CLASS || window.factory {
+        return Some(false);
+    }
+    if !(1..=50).contains(&operation) {
+        return Some(false);
+    }
+    let word = |window: &Window, property, default| {
+        window
+            .properties
+            .get(&property)
+            .and_then(PropertyValue::word)
+            .unwrap_or(default)
+    };
+    let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+    match operation {
+        // `0x523B20`: stores both, then clears the selection (`0x527D30`),
+        // which is empty because selecting is not modelled.
+        GRID_SET_SELECTION_RULE => {
+            window.grid.selection = [*first, *second];
+            Some(true)
+        }
+        // `0x5253C0`: an empty cell table (`0x527D80` finds no cell)
+        // leaves the grid as it is.
+        GRID_CLEAR_ALL_CELLS => Some(true),
+        // `0x523E70`.
+        GRID_GET_FIRST_VISIBLE_CELL => {
+            [*first, *second] = window.grid.first;
+            Some(true)
+        }
+        // Slots `0x80`/`0x7C` (`+0x168`), `0x88`/`0x84` (`+0x180`),
+        // `0x90`/`0x8C` (`+0x178`) and `0x98`/`0x94` (`+0x170`): the
+        // colour is `c`.
+        operation if GRID_COLORS.contains(&operation) => {
+            let color = &mut window.grid.colors[(operation - 34) as usize / 2];
+            if operation % 2 == 0 {
+                *color = *third;
+            } else {
+                *third = *color;
+            }
+            Some(true)
+        }
+        // `0x523AD0`: the column (`0x524F50`), then the row (`0x524FE0`).
+        // TS3W returns the low byte of whatever the last call left in
+        // `eax` (a pointer or window flags); the bridge returns true.
+        GRID_SCROLL_TO_CELL => {
+            let columns = word(window, GRID_COLUMN_COUNT_PROPERTY, u32::MAX) as i32;
+            let rows = word(window, GRID_ROW_COUNT_PROPERTY, u32::MAX) as i32;
+            grid_scroll_to(
+                &mut window.grid,
+                0,
+                *first,
+                columns,
+                flags & GRID_DRAW_PAST_LAST_COLUMN != 0,
+            );
+            grid_scroll_to(
+                &mut window.grid,
+                1,
+                *second,
+                rows,
+                flags & GRID_DRAW_PAST_LAST_ROW != 0,
+            );
+            Some(true)
+        }
+        // `0x530D50` with true, smooth scrolling: the cell area width
+        // (slot `0x1C`, `0x5243C0`: the area in use less the gutters), the
+        // width of the columns up to the last cell (none) and the width of
+        // the first visible column (`0x52DFD0`: no width of its own, so
+        // `DefaultColumnWidth`).
+        GRID_VERTICAL_SCROLL_METRICS if flags & GRID_SMOOTH_SCROLLING != 0 => {
+            let area = window.actual?;
+            let gutters = match window.properties.get(&GRID_GUTTERS_PROPERTY) {
+                Some(PropertyValue::Rect(rect)) => *rect,
+                Some(_) => return None,
+                None => [5.0; 4],
+            };
+            let width = match window.properties.get(&GRID_DEFAULT_COLUMN_WIDTH_PROPERTY) {
+                Some(PropertyValue::Float(width)) => *width,
+                Some(_) => return None,
+                None => 100.0,
+            };
+            let visible = ((area[2] - area[0]) - gutters[2]) - gutters[0];
+            *first = truncate_to_i32(visible);
+            *second = truncate_to_i32(0.0);
+            *third = truncate_to_low_u32(width);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`) for the operations of
+/// `ComboBox.ValueList` that OpenHood models. A window without the combo
+/// box interface answers 0. `None` is an operation or window the bridge
+/// does not know.
+fn combo_box_generic_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    operation: u32,
+    text: Option<String>,
+) -> Option<i32> {
+    let window = registry.windows.get_mut(&handle)?;
+    if window.class != COMBO_BOX_CLASS {
+        return Some(0);
+    }
+    let values = match window.properties.get_mut(&COMBO_VALUE_LIST_PROPERTY) {
+        Some(PropertyValue::TextList(values)) => Some(values),
+        Some(_) => return None,
+        None => None,
+    };
+    let count = values.as_ref().map_or(0, |values| values.len());
+    match operation {
+        // Slot `0x20` (`0x51D8F0`) appends; the answer is the count from
+        // slot `0x3C` (`0x51C650`) less one.
+        COMBO_ADD => {
+            let text = text?;
+            match values {
+                Some(values) => values.push(text),
+                None => {
+                    window.properties.insert(
+                        COMBO_VALUE_LIST_PROPERTY,
+                        PropertyValue::TextList(vec![text]),
+                    );
+                }
+            }
+            Some(count as i32)
+        }
+        COMBO_COUNT => Some(count as i32),
+        _ => None,
+    }
+}
+
+/// `UIManager_SetupScrollbarsImpl` (`0x77B240`). Each direct child with
+/// the scroll bar interface (`0x2EF0C885`) gets id `0x8EF24284` when its
+/// orientation (`+0x280`) is 1 and `0x8EF24283` otherwise (slot `0x54`
+/// stores `+0x38`). Then the window's `ScrollWindow` procedure takes the
+/// two modes and lays out its scroll bars at once (`0x7EC9F0` ->
+/// `0x7EC1A0`, [`lay_out_scroll_bars`]). Without one, a new procedure goes
+/// in front of the others (`0x515900`). Its flags `0x88` lack the attach
+/// bit `0x400` (`0x50E5B0`), so it hears neither message 0x1000 nor attach
+/// and does nothing yet.
+fn setup_scrollbars_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    modes: [u32; 2],
+) -> bool {
+    if handle == MAIN_WINDOW {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    if window.layouts.contains(&LayoutProc::Other) {
+        return false;
+    }
+    for child in window.children.clone() {
+        if let Some(child) = registry.windows.get_mut(&child) {
+            if child.class == SCROLLBAR_CLASS {
+                // `0x7EC1A0` measures the bar with orientation 1 across.
+                let across = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
+                child.id = SCROLLBAR_IDS[usize::from(!across)];
+            }
+        }
+    }
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    let procedure = window
+        .layouts
+        .iter_mut()
+        .find(|layout| matches!(layout, LayoutProc::Scroll(_)));
+    if let Some(procedure) = procedure {
+        *procedure = LayoutProc::Scroll(modes);
+        drop(registry);
+        return lay_out_scroll_bars(windows, events, handle, modes);
+    }
+    window.procedures = true;
+    window.layouts.insert(0, LayoutProc::Scroll(modes));
+    true
+}
+
+pub(crate) fn setup_scrollbars(handle: u32, first: u32, second: u32) -> bool {
+    setup_scrollbars_with(&WINDOWS, &send_to_script, handle, [first, second])
+}
+
+/// The thickness `0x7EC1A0` gives a scroll bar (`0xFF39E4`).
+const SCROLLBAR_THICKNESS: f32 = 18.0;
+
+/// `0x51FA00`: the union of two areas. An area with no width or no height
+/// (exact equality) gives way to the other one; the first area is tested
+/// first.
+fn area_union(first: [f32; 4], second: [f32; 4]) -> [f32; 4] {
+    let empty = |area: [f32; 4]| area[2] == area[0] || area[3] == area[1];
+    if empty(first) {
+        return second;
+    }
+    if empty(second) {
+        return first;
+    }
+    // `comiss` keeps the first operand only when it is strictly smaller or
+    // greater; otherwise the second one.
+    let low = |a: f32, b: f32| if b > a { a } else { b };
+    let high = |a: f32, b: f32| if a > b { a } else { b };
+    [
+        low(second[0], first[0]),
+        low(second[1], first[1]),
+        high(second[2], first[2]),
+        high(second[3], first[3]),
+    ]
+}
+
+/// Slot `0x28` of the scroll bar interface (`0x536840`): clamps the value
+/// to `TopBoundValue - VisibleRange`, then to `MinValue`. A changed value
+/// is stored and, without animation, so is the target (`+0x25C`); slot
+/// `0x9C` follows. With animation the bar sends message `0x8EF0C8DD`,
+/// which OpenHood does not model (`None`).
+fn bar_set_value(
+    window: &mut Window,
+    handle: u32,
+    value: i32,
+    animate: bool,
+    sent: &mut Vec<UiEvent>,
+) -> Option<()> {
+    let top = scrollbar_field(window, SCROLLBAR_TOP)
+        .wrapping_sub(scrollbar_field(window, SCROLLBAR_VISIBLE));
+    let value = value.min(top).max(scrollbar_field(window, SCROLLBAR_MIN));
+    if value == scrollbar_field(window, SCROLLBAR_VALUE) {
+        return Some(());
+    }
+    if animate {
+        return None;
+    }
+    let properties = &mut window.properties;
+    properties.insert(SCROLLBAR_VALUE, PropertyValue::Signed(value));
+    properties.insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
+    first_change_flag(window, handle, sent);
+    Some(())
+}
+
+/// Slots `0x30` (`MinValue`, `0x535DE0`), `0x38` (`TopBoundValue`,
+/// `0x535E20`) and `0x40` (`VisibleRange`, `0x535E70`) of the scroll bar
+/// interface. A changed field is stored and the value set again through
+/// slot `0x28`. `TopBoundValue` first moves the target through `0x535D30`
+/// and sets the value to it only when `ScrollbarFlags & 3` is 0; a target
+/// that then differs from the value starts the timed scroll, which is not
+/// modelled. `VisibleRange` also derives the page step `+0x278`, which no
+/// property shows. Slot `0x9C` follows each change.
+fn bar_set_field(
+    window: &mut Window,
+    handle: u32,
+    property: u32,
+    value: i32,
+    animate: bool,
+    sent: &mut Vec<UiEvent>,
+) -> Option<()> {
+    if scrollbar_field(window, property) == value {
+        return Some(());
+    }
+    window
+        .properties
+        .insert(property, PropertyValue::Signed(value));
+    let again = if property == SCROLLBAR_TOP {
+        let target = scrollbar_field(window, SCROLLBAR_TARGET);
+        if !scroll_to(window, target) {
+            return None;
+        }
+        (scrollbar_field(window, SCROLLBAR_FLAGS) & 3 == 0)
+            .then(|| scrollbar_field(window, SCROLLBAR_TARGET))
+    } else {
+        Some(scrollbar_field(window, SCROLLBAR_VALUE))
+    };
+    if let Some(again) = again {
+        bar_set_value(window, handle, again, animate, sent)?;
+    }
+    first_change_flag(window, handle, sent);
+    Some(())
+}
+
+/// `0x7EC1A0`, the `ScrollWindow` layout. The bars are the first direct
+/// children with ids `0x8EF24284` (across) and `0x8EF24283` (down) and
+/// the scroll bar interface; a missing bar is created (`0x538DD0`), which
+/// OpenHood does not model. The content is the union (`0x51FA00`) of the
+/// window's own size from the origin with the requested areas (slot
+/// `0x34`, `+0x50`) of the other direct children. For each axis the bar
+/// is hidden (window flag 1) in mode 1; otherwise it is shown when the
+/// content is larger than the window or the mode is 3, and then gets
+/// `MinValue` 0, `TopBoundValue` the content size, `VisibleRange` the
+/// window size (animated) and the value `|content start|`, all truncated
+/// to integers. Shown bars then get requested areas (slot `0x64`,
+/// `0x513A90`) along the right and bottom edges, 18 wide, shortened by 18
+/// when both show.
+fn lay_out_scroll_bars(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    modes: [u32; 2],
+) -> bool {
+    let measured = {
+        let registry = lock(windows);
+        let Some(window) = registry.windows.get(&handle) else {
+            return false;
+        };
+        let bar = |id| {
+            window
+                .children
+                .iter()
+                .copied()
+                .find(|child| registry.windows.get(child).is_some_and(|c| c.id == id))
+                .filter(|child| registry.windows[child].class == SCROLLBAR_CLASS)
+        };
+        let (Some(across), Some(down)) = (bar(SCROLLBAR_IDS[0]), bar(SCROLLBAR_IDS[1])) else {
+            return false;
+        };
+        let Some(area) = registry.requested(handle) else {
+            return false;
+        };
+        let size = [area[2] - area[0], area[3] - area[1]];
+        let mut content = [0.0, 0.0, size[0], size[1]];
+        for &child in &window.children {
+            if registry
+                .windows
+                .get(&child)
+                .is_some_and(|c| SCROLLBAR_IDS.contains(&c.id))
+            {
+                continue;
+            }
+            let Some(area) = registry.requested(child) else {
+                return false;
+            };
+            content = area_union(content, area);
+        }
+        ([across, down], size, content)
+    };
+    let (bars, size, content) = measured;
+    for axis in 0..2 {
+        let mut registry = lock(windows);
+        let Some(bar) = registry.windows.get_mut(&bars[axis]) else {
+            return false;
+        };
+        let mut sent = Vec::new();
+        let extent = content[axis + 2] - content[axis];
+        let mode = modes[axis];
+        let show = mode != 1 && (extent > size[axis] || mode == 3);
+        if show {
+            let done = bar_set_field(bar, bars[axis], SCROLLBAR_MIN, 0, false, &mut sent)
+                .and_then(|()| {
+                    bar_set_field(
+                        bar,
+                        bars[axis],
+                        SCROLLBAR_TOP,
+                        truncate(extent),
+                        false,
+                        &mut sent,
+                    )
+                })
+                .and_then(|()| {
+                    bar_set_field(
+                        bar,
+                        bars[axis],
+                        SCROLLBAR_VISIBLE,
+                        truncate(size[axis]),
+                        true,
+                        &mut sent,
+                    )
+                })
+                .and_then(|()| {
+                    let start = truncate(content[axis]).wrapping_abs();
+                    bar_set_value(bar, bars[axis], start, false, &mut sent)
+                });
+            if done.is_none() {
+                return false;
+            }
+        }
+        set_flag(bar, bars[axis], 1, show, &mut sent);
+        deliver(registry, events, bars[axis], sent);
+    }
+    let shown = {
+        let registry = lock(windows);
+        bars.map(|bar| registry.windows.get(&bar).is_some_and(|b| b.flags & 1 != 0))
+    };
+    let [width, height] = size;
+    let edge = SCROLLBAR_THICKNESS;
+    let placed: Vec<(u32, [f32; 4])> = match shown {
+        [true, true] => vec![
+            (bars[1], [width - edge, 0.0, width, height - edge]),
+            (bars[0], [0.0, height - edge, width - edge, height]),
+        ],
+        [false, true] => vec![(bars[1], [width - edge, 0.0, width, height])],
+        [true, false] => vec![(bars[0], [0.0, height - edge, width, height])],
+        [false, false] => Vec::new(),
+    };
+    for (bar, area) in placed {
+        if lock(windows).requested(bar) == Some(area) {
+            continue;
+        }
+        if !set_rect_float_with(windows, events, bar, AREA_PROPERTY, area) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Message 0xE (flags `8`) reaches a `ScrollWindow` procedure, which lays
+/// out its scroll bars (`0x7EC1A0`); OpenHood records that as unsupported.
+fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool {
+    sent.iter().any(|event| {
+        event.kind == ATTACHED_FOLLOW_UP_MESSAGE
+            && registry.windows.get(&event.window).is_some_and(|window| {
+                window
+                    .layouts
+                    .iter()
+                    .any(|layout| matches!(layout, LayoutProc::Scroll(_)))
+            })
+    })
+}
+
+/// The window's drawable (`+0x204`, entry `0x114E5E4`), one object.
+const DRAWABLE_PROPERTY: u32 = 0xeec1_b007;
+
+/// `UIManager_GetDrawablePropertyImpl` (`0x77BEA0`) finds the field
+/// through the class property table and, for an index below its count
+/// (1 here), registers the object in the handle table (slot `0xC8`, prefix
+/// `0x30`). Like `GetChildByID`, a registered object keeps its handle. An
+/// empty field answers 0 (`0x779DE0`). The window constructor
+/// (`0x515D7D`) leaves the field empty; other classes may fill it, so
+/// OpenHood knows an empty field only for plain windows.
+fn drawable_property_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    property: u32,
+    index: u32,
+) -> Option<u32> {
+    if handle == MAIN_WINDOW || property != DRAWABLE_PROPERTY {
+        return None;
+    }
+    let window = registry.windows.get(&handle)?;
+    let known = match window.properties.get(&property) {
+        Some(PropertyValue::Drawable(known)) => *known,
+        Some(_) => return None,
+        None if window.class == WINDOW_CLASS => return Some(0),
+        None => return None,
+    };
+    if index != 0 {
+        return Some(0);
+    }
+    if let Some(known) = known {
+        return Some(known);
+    }
+    let drawable = registry.allocate()?;
+    registry
+        .windows
+        .get_mut(&handle)?
+        .properties
+        .insert(property, PropertyValue::Drawable(Some(drawable)));
+    Some(drawable)
+}
+
+pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Option<u32> {
+    drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
+}
+
+/// `UIManager_EffectListGenericImpl` operations OpenHood answers.
+const EFFECT_LIST_GET: u32 = 3;
+const EFFECT_LIST_COUNT: u32 = 5;
+
+/// `UIManager_EffectListGenericImpl` (`0x77CD90`, jump table `0x77D050`).
+/// It walks the window's procedures (slot `0x110`) and counts those that
+/// answer `0x8F2B630B` or `BiState`'s `0x8239C2F`. Operation 5 returns the
+/// count, operation 3 the handle of the effect at `index` (handle table
+/// slot `0xC8`, prefix `0x30`) or 0 past the end, and operations above 5
+/// return 0. Adding, removing and finding an effect (0, 1, 2, 4) are not
+/// modelled, nor a list with a procedure OpenHood does not know.
+fn effect_list_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    op: u32,
+    index: i32,
+) -> Option<i32> {
+    if handle == MAIN_WINDOW {
+        return None;
+    }
+    let window = registry.windows.get(&handle)?;
+    if op > EFFECT_LIST_COUNT {
+        return Some(0);
+    }
+    if !matches!(op, EFFECT_LIST_GET | EFFECT_LIST_COUNT)
+        || window.layouts.contains(&LayoutProc::Other)
+    {
+        return None;
+    }
+    let mut effects = window
+        .layouts
+        .iter()
+        .enumerate()
+        .filter(|(_, layout)| matches!(layout, LayoutProc::Effect { listed: true, .. }))
+        .map(|(position, _)| position);
+    if op == EFFECT_LIST_COUNT {
+        return i32::try_from(effects.count()).ok();
+    }
+    let Some(position) = usize::try_from(index)
+        .ok()
+        .and_then(|index| effects.nth(index))
+    else {
+        return Some(0);
+    };
+    if let LayoutProc::Effect {
+        handle: Some(known),
+        ..
+    } = window.layouts[position]
+    {
+        return Some(known as i32);
+    }
+    let effect = registry.allocate()?;
+    if let LayoutProc::Effect { handle, .. } =
+        &mut registry.windows.get_mut(&handle)?.layouts[position]
+    {
+        *handle = Some(effect);
+    }
+    Some(effect as i32)
+}
+
+pub(crate) fn effect_list(handle: u32, op: u32, index: i32) -> Option<i32> {
+    effect_list_with(&mut lock(&WINDOWS), handle, op, index)
+}
+
+/// The trigger table types `0x7EF8B0` tries in turn for the hashed name.
+const TRIGGER_TYPES: [u32; 2] = [0xf0ff_5598, 0x11c2_58c0];
+
+/// `UIManager_AddTriggerHookImpl` (`0x77CC00`) -> `0x7F0E50`. The id comes
+/// first from the manager's range 1..=`u32::MAX`, skipping ids in use
+/// (`0x7F0B30`), and is used up even when the table is missing. `0x7F0C90`
+/// loads the trigger table named by the lower-case FNV-64 of the name
+/// (`0x7EF8B0`) and stores the hook; mode 0 activates it at once
+/// (`0x7EFE70`). The window then gets the shared procedure `+0x3D0`, and
+/// with mode 1 also `+0x3D4`, which then activates the hook when the
+/// window manager's slot `0x54(2)` names the window; OpenHood leaves
+/// mode 1 unsupported. A missing table answers 0. `None` is a call the
+/// bridge does not model.
+fn add_trigger_hook_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    name: &str,
+    mode: i32,
+    table_exists: &dyn Fn(u64) -> Option<bool>,
+) -> Option<u32> {
+    if mode == 1 || !name.is_ascii() || !registry.windows.contains_key(&handle) {
+        return None;
+    }
+    let instance = name
+        .to_ascii_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
+        });
+    let exists = table_exists(instance)?;
+    let mut id = registry.next_hook.max(1);
+    while registry.hooks.contains_key(&id) {
+        id = id.checked_add(1).unwrap_or(1);
+    }
+    registry.next_hook = id.wrapping_add(1);
+    if !exists {
+        return Some(0);
+    }
+    registry.hooks.insert(id, (handle, mode == 0));
+    let window = registry.windows.get_mut(&handle)?;
+    // `0x515900` puts a procedure the window lacks in front of the others.
+    let hook = LayoutProc::Hook { keys: false };
+    if !window.layouts.contains(&hook) {
+        window.layouts.insert(0, hook);
+        window.procedures = true;
+    }
+    Some(id)
+}
+
+pub(crate) fn add_trigger_hook(handle: u32, name: &str, mode: i32) -> Option<u32> {
+    add_trigger_hook_with(&mut lock(&WINDOWS), handle, name, mode, &|instance| {
+        let mut found = false;
+        for type_id in TRIGGER_TYPES {
+            let key = Tgi {
+                type_id,
+                group: 0,
+                instance,
+            };
+            found |= crate::resources::installed_bytes(key).ok()?.is_some();
+        }
+        Some(found)
+    })
+}
+
+/// `UIManager_ActivateTriggerHookImpl` (`0x7F0A50`) and
+/// `DeactivateTriggerHookImpl` (`0x7F0AC0`): true for a known id.
+pub(crate) fn activate_trigger_hook(id: u32, active: bool) -> bool {
+    activate_hook_with(&mut lock(&WINDOWS), id, active)
+}
+
+fn activate_hook_with(registry: &mut WindowRegistry, id: u32, active: bool) -> bool {
+    registry
+        .hooks
+        .get_mut(&id)
+        .map(|hook| hook.1 = active)
+        .is_some()
+}
+
+/// `UIManager_RemoveTriggerHookImpl` (`0x7F0EF0`): a known hook is
+/// deactivated, both shared procedures leave its window (slot `0x10C`)
+/// and the hook is erased; true then.
+pub(crate) fn remove_trigger_hook(id: u32) -> bool {
+    remove_hook_with(&mut lock(&WINDOWS), id)
+}
+
+fn remove_hook_with(registry: &mut WindowRegistry, id: u32) -> bool {
+    let Some((handle, _)) = registry.hooks.remove(&id) else {
+        return false;
+    };
+    if let Some(window) = registry.windows.get_mut(&handle) {
+        window
+            .layouts
+            .retain(|layout| !matches!(layout, LayoutProc::Hook { .. }));
+        // The list held only what OpenHood tracks in `layouts`.
+        window.procedures = !window.layouts.is_empty();
+    }
+    true
+}
+
+pub(crate) fn combo_box_generic(handle: u32, operation: u32, text: Option<String>) -> Option<i32> {
+    combo_box_generic_with(&mut lock(&WINDOWS), handle, operation, text)
+}
+
+/// # Safety
+///
+/// Each pointer must be null or valid for one value of its type.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn grid_generic_from(
+    handle: u32,
+    operation: u32,
+    first: *mut core::ffi::c_void,
+    second: *mut core::ffi::c_void,
+    third: *mut core::ffi::c_void,
+) -> Option<i8> {
+    let read = |pointer: *mut core::ffi::c_void| {
+        if pointer.is_null() {
+            0
+        } else {
+            unsafe { pointer.cast::<i32>().read_unaligned() }
+        }
+    };
+    let (mut a, mut b, mut c) = (read(first), read(second), read(third) as u32);
+    let result = grid_generic_with(
+        &mut lock(&WINDOWS),
+        handle,
+        operation,
+        &mut a,
+        &mut b,
+        &mut c,
+    )?;
+    for (pointer, value) in [(first, a), (second, b), (third, c as i32)] {
+        if !pointer.is_null() {
+            unsafe { pointer.cast::<i32>().write_unaligned(value) };
+        }
+    }
+    Some(i8::from(result))
+}
+
+/// Image types with their own reader (`0x1089780`, compared without the
+/// two low bits by `0xD63980`).
+const READER_IMAGE_TYPES: [u32; 24] = [
+    0x0580_a2b4,
+    0x0589_dc44,
+    0x0580_a2cc,
+    0x05b1_7698,
+    0x05b1_b524,
+    0x626f_60cc,
+    0x2e75_c764,
+    0xad36_6f94,
+    0xd84e_7fc4,
+    0x6b6d_837c,
+    0x2653_e3c8,
+    0x5de9_dba0,
+    0x2d42_84f0,
+    0xfcea_b658,
+    0xf6a0_b710,
+    0x9a6b_ff0c,
+    0x8f78_f748,
+    0x4894_85b4,
+    0x5437_2470,
+    0x4638_d6d0,
+    0xf708_262c,
+    0xdc0f_b990,
+    0x85aa_4520,
+    0x7461_adb0,
+];
+/// Types that the UI image factory reads (`0x7E73D0`): DDS, PNG, JPEG and
+/// TGA.
+const FACTORY_IMAGE_TYPES: [u32; 4] = [0x00b2_d882, 0x2f7d_0004, 0x2f7d_0002, 0x2f7d_0006];
+/// The type that `0x77F350` builds an image for without a resource.
+const BUILT_IMAGE_TYPE: u32 = 0x0cc0_ec90;
+
+/// A new image or hit mask gets a handle from the window manager's table
+/// (slot `0xC8`, prefix `0x30`), which the headless host shares with the
+/// windows. `None` when the game lookup is not ready.
+fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    let key = oh_dbpf::Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    if !crate::resources::installed_resource_exists(&key)? {
+        return Some(0);
+    }
+    lock(&WINDOWS).allocate()
+}
+
+/// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
+/// loads the resource (`0x7E8390`). Other types go to the UI image factory
+/// (`0x7E88D0`), which takes only its own types. Its stack of image
+/// replacements (`0x11658CC`) is filled and emptied by layout reading
+/// (`0x7E8DC0`, `0x7E8CB0`) and is empty when a script runs. A missing
+/// resource gives 0. `None` when the answer is not known.
+pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    if READER_IMAGE_TYPES.contains(&(type_id & !3)) || FACTORY_IMAGE_TYPES.contains(&type_id) {
+        return image_handle(instance, group, type_id);
+    }
+    if type_id == BUILT_IMAGE_TYPE {
+        return None;
+    }
+    Some(0)
+}
+
+/// `UIManager_LoadUIHitMaskImpl` (`0x779470`): the hit mask factory
+/// (`0x548CB0`) reads the types `0x2F7D0000` to `0x2F7D0031`. A missing
+/// resource gives 0. `None` when the answer is not known.
+pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    if type_id == u32::MAX {
+        return None;
+    }
+    if (0x2f7d_0000..0x2f7d_0032).contains(&type_id) {
+        return image_handle(instance, group, type_id);
+    }
+    Some(0)
+}
+
+/// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
+/// back (`+0x70`), and the window manager refreshes the cursor only when
+/// the window is, or holds, the window under the pointer (`0x50AEC0`). The
+/// headless pointer rests outside every window, so nothing changes.
+pub(crate) fn invalidate_cursor(_handle: u32) {}
+
+/// `UIManager_RegisterWindowCursorImpl` (`0x77AF90`): registering a cursor
+/// for a live window stores the window and the pick point truncated to
+/// integers under the cursor id, replacing an earlier entry (`0x7F2810`).
+/// Removal erases the id whatever the window (`0x7F2770`).
+pub(crate) fn register_window_cursor(cursor: u32, handle: u32, point: [f32; 2], register: bool) {
+    let mut windows = lock(&WINDOWS);
+    if !register {
+        windows.cursors.remove(&cursor);
+    } else if windows.windows.contains_key(&handle) {
+        // `cvttss2si`: truncation toward zero, `i32::MIN` when out of range.
+        let pick = point.map(|value| {
+            if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
+                i32::MIN
+            } else {
+                value as i32
+            }
+        });
+        windows.cursors.insert(cursor, (handle, pick));
+    }
+}
+
+/// # Safety
+///
+/// A non-null `point` must be readable for two `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn read_point(point: *const core::ffi::c_void) -> [f32; 2] {
+    if point.is_null() {
+        return [0.0; 2];
+    }
+    unsafe { point.cast::<[f32; 2]>().read_unaligned() }
+}
+
+/// `UIManager_RegisterCustomControlFactoryImpl` (`0x7793C0`) registers
+/// (`0x7E29B0`) or removes (`0x7E2820`) the factory for a class id.
+pub(crate) fn register_custom_control_factory(class: u32, register: bool) {
+    let mut windows = lock(&WINDOWS);
+    if register {
+        windows.factories.insert(class);
+    } else {
+        windows.factories.remove(&class);
+    }
+}
+
+/// `UIManager_RegisterCustomControlDelegatesImpl` (`0x77A2A0`): only a
+/// factory window answers the custom control interface (`0x7E28E0`,
+/// `0x56BB768`); it keeps the first registration of each property
+/// (`0x7E2FB0`). Any other handle is ignored. No headless code calls the
+/// delegates: TS3W calls them only from the layout and renderer.
+pub(crate) fn register_custom_control_delegates(
+    handle: u32,
+    property: u32,
+    kind: u16,
+    get: *mut core::ffi::c_void,
+    set: *mut core::ffi::c_void,
+) {
+    let entry = CustomProperty {
+        kind,
+        get: get as usize,
+        set: set as usize,
+    };
+    lock(&WINDOWS).register_delegates(handle, property, entry);
+}
+
+/// `UIManager_RegisterEventImpl` (`0x77B150` -> `0x742460`) adds the type
+/// to the window's script window procedure. Installing that procedure on an
+/// attached window sends it an attach message (`0x515900`), which reaches
+/// no script handler: the script adds the handler after this call returns.
+pub(crate) fn register_event(handle: u32, kind: u32) {
+    if let Some(window) = lock(&WINDOWS).windows.get_mut(&handle) {
+        window.events.insert(kind);
+    }
+}
+
+/// `UIManager_DeRegisterEventImpl` (`0x77B1A0`).
+pub(crate) fn deregister_event(handle: u32, kind: u32) {
+    if let Some(window) = lock(&WINDOWS).windows.get_mut(&handle) {
+        window.events.remove(&kind);
+    }
+}
+
+/// `UIManager_GetUInt32PropertyImpl` (`0x77B3C0`) reads the first four
+/// bytes of the field through the class property table (`0x5118B0`,
+/// `0x5116B0`). OpenHood knows the flags and id of every window and the
+/// 32-bit integer fields the layout gave; anything else, and every field of
+/// the main window but these, gives `None`.
+pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
+    if handle == MAIN_WINDOW {
+        return None;
+    }
+    uint32_field(&lock(&WINDOWS), handle, property)
+}
+
+fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option<u32> {
+    let window = registry.windows.get(&handle)?;
+    match property {
+        FLAGS_PROPERTY => Some(window.flags),
+        ID_PROPERTY => Some(window.id),
+        // The three custom proxy classes have `CustomControlID` as a plain
+        // unsigned field (`0x100E2C4`, `0x100E58C`, `0x100E860`).
+        CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
+            Some(window.custom)
+        }
+        _ => window.properties.get(&property)?.word(),
+    }
+}
+
+/// `UIManager_GetFloatPropertyImpl` (`0x77B5B0`): a float field that the
+/// layout gave.
+pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
+    let windows = lock(&WINDOWS);
+    match windows.windows.get(&handle)?.properties.get(&property)? {
+        PropertyValue::Float(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// `UIManager_GetRectFloatPropertyImpl` (`0x77B810`): a rectangle or
+/// `Borders` field that the layout gave. `Area` is the requested area
+/// (`+0x50`). Window procedures such as `SimpleLayout` change only the
+/// area in use (`+0x40`), which message `0xF` hands them, so a window with
+/// procedures answers its requested area as well.
+pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<[f32; 4]> {
+    lock(&WINDOWS).rect_field(handle, property)
+}
+
+/// # Safety
+///
+/// A non-null `out` must be writable for four `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn write_rect(out: *mut core::ffi::c_void, rect: [f32; 4]) {
+    if !out.is_null() {
+        unsafe { out.cast::<[f32; 4]>().write_unaligned(rect) };
+    }
+}
+
+/// How a class finishes the property setters. The interface tables of
+/// `Window`, `Text`, `TextEdit` and the custom window proxy, and the
+/// factory window (`0x101B648`), move the area with `0x514950`; a button and
+/// the custom button proxy first set flag 8 once (`0x518050`). Their
+/// caption setter is `0x515810`, except `TextEdit` (`0x541F90`). The other
+/// classes override these slots and stay unsupported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Window,
+    TextEdit,
+    Button,
+    Grid,
+    Scrollbar,
+    Text,
+    Dialog,
+    Other,
+}
+
+fn family(window: &Window) -> Family {
+    if window.factory {
+        return Family::Window;
+    }
+    match window.class {
+        WINDOW_CLASS | 0x03aa_4128 => Family::Window,
+        TEXT_CLASS => Family::Text,
+        TEXT_EDIT_CLASS => Family::TextEdit,
+        BUTTON_CLASS | 0x03aa_4138 => Family::Button,
+        GRID_CLASS => Family::Grid,
+        SCROLLBAR_CLASS => Family::Scrollbar,
+        DIALOG_CLASS => Family::Dialog,
+        _ => Family::Other,
+    }
+}
+
+/// A plain field of the class tables (`0xFBAA54` `Window`, `0xFBCD58`
+/// `Grid`, `0xFBE950` scroll bar, `0xFBF8E4` `Text`): an unsigned (type 9)
+/// or signed (type 5) 32-bit integer, with no accessor of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Word,
+    Signed,
+}
+
+/// The class that owns a generic field: the setter calls that class's
+/// change hook (descriptor `+0x1C`), not the hook of the window's class.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// `0x77EA70`: refresh (`0x514340`).
+    Window,
+    /// `0x539350` -> `0x5241D0`: flag 8 once (`+0x258`), then refresh.
+    Grid,
+    /// `0x539350` -> `0x535C10`: a changed target goes through `0x535D30`,
+    /// then flag 8 once (`0x536470`) and refresh.
+    Scrollbar,
+}
+
+fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
+    use FieldKind::{Signed, Word};
+    let family = family(window);
+    Some(match property {
+        0xeec1_b001 | 0xeec1_b002 | 0xeec1_b006 | 0xeec1_b00e | 0xeec1_b010 => {
+            (Owner::Window, Word)
+        }
+        0xeec1_b003 => (Owner::Window, Signed),
+        0x6f43_fccd if family == Family::Text => (Owner::Window, Word),
+        0xeec2_b000 | 0xeec2_b009 | 0xeec2_b00a | 0xeec2_b00b if family == Family::Grid => {
+            (Owner::Grid, Word)
+        }
+        0xeec2_b00e | 0xeec2_b00f if family == Family::Grid => (Owner::Grid, Signed),
+        SCROLLBAR_ORIENTATION | SCROLLBAR_FLAGS if family == Family::Scrollbar => {
+            (Owner::Scrollbar, Word)
+        }
+        0xeec1_c001..=0xeec1_c00a if family == Family::Scrollbar => (Owner::Scrollbar, Signed),
+        _ => return None,
+    })
+}
+
+/// The change hook of a generic field's owner. Returns false when it starts
+/// an effect that is not modelled.
+fn field_changed(window: &mut Window, handle: u32, owner: Owner, sent: &mut Vec<UiEvent>) -> bool {
+    match owner {
+        Owner::Window => {}
+        Owner::Grid => first_change_flag(window, handle, sent),
+        Owner::Scrollbar => {
+            let target = scrollbar_field(window, SCROLLBAR_TARGET);
+            if target != window.scroll_target && !scroll_to(window, target) {
+                return false;
+            }
+            first_change_flag(window, handle, sent);
+        }
+    }
+    if window.attached {
+        sent.push(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
+    }
+    true
+}
+
+fn scrollbar_field(window: &Window, property: u32) -> i32 {
+    window
+        .properties
+        .get(&property)
+        .and_then(PropertyValue::word)
+        .unwrap_or_default() as i32
+}
+
+/// `0x535D30`: snaps the target to the arrow step when asked, clamps it to
+/// `TopBoundValue - VisibleRange` and then to `MinValue`, and stores it in
+/// `+0x258` and `+0x25C`. A target that differs from `Value` starts the
+/// timed scroll (`+0x260`, `+0x298`), which OpenHood does not run; that
+/// case returns false.
+fn scroll_to(window: &mut Window, target: i32) -> bool {
+    let mut value = target;
+    if scrollbar_field(window, SCROLLBAR_FLAGS) as u32 & SCROLLBAR_SNAP != 0 {
+        let step = scrollbar_field(window, SCROLLBAR_ARROW);
+        // TS3W divides by the step without a check.
+        if step == 0 {
+            return false;
+        }
+        let (quotient, remainder) = (value.wrapping_div(step), value.wrapping_rem(step));
+        let round_up = i32::from(remainder.wrapping_mul(2) >= step);
+        value = quotient.wrapping_add(round_up).wrapping_mul(step);
+    }
+    let top = scrollbar_field(window, SCROLLBAR_TOP)
+        .wrapping_sub(scrollbar_field(window, SCROLLBAR_VISIBLE));
+    value = value.min(top).max(scrollbar_field(window, SCROLLBAR_MIN));
+    window.scroll_target = value;
+    window
+        .properties
+        .insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
+    value == scrollbar_field(window, SCROLLBAR_VALUE)
+}
+
+/// `0x518050`, `0x518270`, `0x5241D0`: the first change of a button or
+/// grid sets window flag 8.
+fn first_change_flag(window: &mut Window, handle: u32, sent: &mut Vec<UiEvent>) {
+    if !window.loaded_state {
+        window.loaded_state = true;
+        set_flag(window, handle, BUTTON_STATE_FLAG, true, sent);
+    }
+}
+
+/// Sends the collected messages that the window's script registered, after
+/// the lock is dropped.
+fn deliver(
+    registry: std::sync::MutexGuard<'_, WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    sent: Vec<UiEvent>,
+) {
+    if scroll_layout_unmodelled(&registry, &sent) {
+        crate::saved_native_reader::record_initialization_stub("UIManager_SetupScrollbarsImpl");
+    }
+    let sent: Vec<_> = sent
+        .into_iter()
+        .filter(|event| registry.registered(handle, event.kind))
+        .collect();
+    drop(registry);
+    for event in sent {
+        events(event);
+    }
+}
+
+/// # Safety
+///
+/// A non-null `rect` must be readable for four `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_rect_float_from(
+    handle: u32,
+    property: u32,
+    rect: *const core::ffi::c_void,
+) {
+    // `0x77B6C5`: TS3W ignores a null rectangle.
+    if rect.is_null() {
+        return;
+    }
+    let rect = unsafe { rect.cast::<[f32; 4]>().read_unaligned() };
+    if !set_rect_float_property(handle, property, rect) {
+        crate::saved_native_reader::record_initialization_stub(
+            "UIManager_SetRectFloatPropertyImpl",
+        );
+    }
+}
+
+/// `UIManager_SetUInt32PropertyImpl` (`0x77D570`). Returns false when the
+/// window or property is not modelled.
+pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
+    set_uint32_with(&WINDOWS, &send_to_script, handle, property, value)
+}
+
+fn set_uint32_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    value: u32,
+) -> bool {
+    if handle == MAIN_WINDOW {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    let mut sent = Vec::new();
+    match property {
+        // `0x77D5A4`: each changed bit through `0x5147D0`, lowest first.
+        FLAGS_PROPERTY => {
+            let mut changed = window.flags ^ value;
+            while changed != 0 {
+                let bit = changed & changed.wrapping_neg();
+                changed &= !bit;
+                set_flag(window, handle, bit, value & bit != 0, &mut sent);
+            }
+        }
+        // `0x513A10` and `0x513BB0` only store and redraw.
+        SHADE_COLOR_PROPERTY | B009_PROPERTY => {
+            window
+                .properties
+                .insert(property, PropertyValue::Unsigned(value));
+        }
+        // `0x77D678`: only a button (`0x779DC0`, interface `0x8ED27E7A`)
+        // has the state field; the generic path finds none elsewhere.
+        BUTTON_STATE_PROPERTY => {
+            let Some(old) = window
+                .properties
+                .get(&property)
+                .and_then(PropertyValue::word)
+            else {
+                return false;
+            };
+            // `0x518390` -> `0x5139B0`: a changed state is stored and sent
+            // to the window itself as message 0x12 (new, old).
+            if old != value {
+                window
+                    .properties
+                    .insert(property, PropertyValue::Unsigned(value));
+                sent.push(UiEvent {
+                    second: old as i32,
+                    ..window_event(handle, STATE_MESSAGE, value as i32)
+                });
+                // The first change sets window flag 8 (`+0x254`).
+                first_change_flag(window, handle, &mut sent);
+            }
+        }
+        _ => {
+            // The generic setter (`0x511950`) writes the field in its own
+            // type and then runs the owner's change hook. The refresh (`0x514340`) sends message
+            // 0xE (-1) to an attached window.
+            let Some((owner, kind)) = plain_field(window, property) else {
+                return false;
+            };
+            let stored = match kind {
+                FieldKind::Word => PropertyValue::Unsigned(value),
+                FieldKind::Signed => PropertyValue::Signed(value as i32),
+            };
+            window.properties.insert(property, stored);
+            if !field_changed(window, handle, owner, &mut sent) {
+                return false;
+            }
+        }
+    }
+    deliver(registry, events, handle, sent);
+    true
+}
+
+/// Whether moving an attached window could reach a procedure that
+/// OpenHood does not model: `0x514950` sends message 0xF through
+/// `0x50CA50` and lays out the children again. A script handler of that
+/// message beside layouts is not modelled either, because the area it gets
+/// depends on the procedure order (`0x515900`). Effects, `ScrollWindow`
+/// and the trigger procedures leave the area alone, so their order does
+/// not matter.
+fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    let lays_out = window.layouts.iter().any(|layout| {
+        matches!(
+            layout,
+            LayoutProc::Simple(_)
+                | LayoutProc::Center(_)
+                | LayoutProc::Hud { .. }
+                | LayoutProc::Proportional(_)
+        )
+    });
+    (window.procedures
+        && (window.layouts.is_empty()
+            || window.layouts.contains(&LayoutProc::Other)
+            || (lays_out && window.events.contains(&AREA_CHANGE_MESSAGE))))
+        || window
+            .children
+            .iter()
+            .any(|&child| area_reaches_procedures(registry, child))
+}
+
+/// `UIManager_SetRectFloatPropertyImpl` (`0x77B6A0`). Only `Area` is
+/// modelled: `0x513A90` stores a changed area and calls slot `0x94`.
+/// Returns false when the window, class or effect is not modelled.
+pub(crate) fn set_rect_float_property(handle: u32, property: u32, rect: [f32; 4]) -> bool {
+    set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect)
+}
+
+fn set_rect_float_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    rect: [f32; 4],
+) -> bool {
+    if handle == MAIN_WINDOW || property != AREA_PROPERTY {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    let button = match family(window) {
+        Family::Window | Family::Text | Family::TextEdit => false,
+        // A scroll bar's and a dialog's slot `0x94` (`0x539230`) first run
+        // the class's slot `0x9C` (`0x536470`, `0x51F550`).
+        Family::Button | Family::Scrollbar | Family::Dialog => true,
+        Family::Grid | Family::Other => return false,
+    };
+    if window.attached && area_reaches_procedures(&registry, handle) {
+        return false;
+    }
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    if window.properties.get(&AREA_PROPERTY) == Some(&PropertyValue::Rect(rect)) {
+        return true;
+    }
+    window
+        .properties
+        .insert(AREA_PROPERTY, PropertyValue::Rect(rect));
+    let mut sent = Vec::new();
+    if button {
+        first_change_flag(window, handle, &mut sent);
+    }
+    deliver(registry, events, handle, sent);
+    move_window(windows, events, handle);
+    true
+}
+
+/// `UIManager_SetStringPropertyImpl` (`0x77BAE0`). A changed caption is
+/// stored by `0x515810`, which sends message 0xE (2) to an attached window;
+/// `Tooltip` (`0xEEC1B00F`) takes the generic path and the `Window` refresh.
+/// Returns false when the window, class or property is not modelled.
+pub(crate) fn set_string_property(handle: u32, property: u32, text: String) -> bool {
+    set_string_with(&WINDOWS, &send_to_script, handle, property, text)
+}
+
+fn set_string_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    text: String,
+) -> bool {
+    if handle == MAIN_WINDOW {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    let mut sent = Vec::new();
+    match property {
+        CAPTION_PROPERTY => {
+            if matches!(
+                family(window),
+                Family::TextEdit | Family::Dialog | Family::Other
+            ) {
+                return false;
+            }
+            // A new window's caption is empty.
+            let old = match window.properties.get(&property) {
+                Some(PropertyValue::Text(old)) => old.as_str(),
+                _ => "",
+            };
+            if old != text {
+                window
+                    .properties
+                    .insert(property, PropertyValue::Text(text));
+                if window.attached {
+                    sent.push(window_event(
+                        handle,
+                        ATTACHED_FOLLOW_UP_MESSAGE,
+                        CAPTION_CHANGE,
+                    ));
+                }
+            }
+        }
+        TOOLTIP_PROPERTY => {
+            window
+                .properties
+                .insert(property, PropertyValue::Text(text));
+            field_changed(window, handle, Owner::Window, &mut sent);
+        }
+        _ => return false,
+    }
+    deliver(registry, events, handle, sent);
+    true
+}
+
+/// `0x5147D0`: sets or clears one window flag. A change on an attached
+/// window sends message 0x21 (visible) for flag 1 and then message 0xE
+/// (1, old flags, new flags). The other effects reach drawing and the
+/// pointer slots, which the headless host leaves empty.
+fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec<UiEvent>) {
+    let old = window.flags;
+    let new = if on { old | bit } else { old & !bit };
+    if new == old {
+        return;
+    }
+    window.flags = new;
+    if !window.attached {
+        return;
+    }
+    if bit == 1 {
+        sent.push(window_event(handle, VISIBLE_MESSAGE, i32::from(on)));
+    }
+    sent.push(UiEvent {
+        second: old as i32,
+        third: new as i32,
+        ..window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+    });
+}
+
+/// The headless host has no pointer device. Its cursor rests at the screen
+/// origin, which no displayed window covers, so `UIManager_GetWindowFromPointImpl`
+/// finds no window there. TS3W reads both from its input and window manager
+/// (`0x77ADB0`, `0x779650`).
+pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
+
+/// # Safety
+///
+/// A non-null `out` must be writable for two `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn cursor_position(out: *mut core::ffi::c_void) {
+    if !out.is_null() {
+        unsafe { out.cast::<[f32; 2]>().write_unaligned(HEADLESS_CURSOR) };
+    }
+}
+
+pub(crate) fn window_from_point(_point: *mut core::ffi::c_void) -> u32 {
+    0
+}
+
+fn installed_layout(instance: u64, group: u32, type_id: u32) -> Option<LayoutGraph> {
+    if type_id != LAYOUT_TYPE {
+        return None;
+    }
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    let bytes = crate::resources::installed_bytes(key).ok()??;
+    parse_layout(&bytes).ok()
+}
+
+fn load_layout(instance: u64, group: u32, type_id: u32, parent: Option<u32>) -> u32 {
+    let Some(graph) = installed_layout(instance, group, type_id) else {
+        return 0;
+    };
+    build_layout(&WINDOWS, &send_to_script, &graph, parent).unwrap_or(0)
+}
+
+/// `UIManager_LoadLayoutImpl` (`0x782BC0`) reads the layout into a new
+/// layout object (`0x7E7C30`) without a parent window, then runs the load
+/// hook (slot 6) of each top window that answers interface `0x3F29FC8`.
+/// The windows stay detached until the script adds them.
+pub(crate) fn load_layout_detached(instance: u64, group: u32, type_id: u32) -> u32 {
+    load_layout(instance, group, type_id, None)
+}
+
+/// `UIManager_LoadLayoutAndAddToWindowByIDImpl` (`0x77A440`) finds the
+/// parent with a recursive id search from the main window and returns 0
+/// before reading anything when there is none.
+pub(crate) fn load_layout_by_id(instance: u64, group: u32, type_id: u32, parent_id: u32) -> u32 {
+    let Some(parent) = lock(&WINDOWS).child(MAIN_WINDOW, parent_id, true) else {
+        return 0;
+    };
+    load_layout(instance, group, type_id, Some(parent))
+}
+
+/// `UIManager_LoadLayoutAndAddToWindowImpl` (`0x77A300`) adds the layout
+/// to the window with the given handle and returns 0 without one.
+pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: u32) -> u32 {
+    if !lock(&WINDOWS).windows.contains_key(&parent) {
+        return 0;
+    }
+    load_layout(instance, group, type_id, Some(parent))
+}
+
+/// `UIManager_GetWindowByExportIDImpl` (`0x77F500`): the object the
+/// layout exported under the id.
+/// The scene window's id and custom control id (`0x7EC0F0` stores the
+/// latter at `+0x254`).
+const SCENE_WINDOW_ID: u32 = 0x034b_248b;
+const SCENE_CUSTOM_CONTROL: u32 = 0x0423_6c67;
+
+/// `GameUtils_InitSceneWindowImpl` (`0xEC1600`) with the display mode's
+/// size. Returns the scene window, or None when a step is not modelled.
+fn init_scene_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    width: i32,
+    height: i32,
+) -> Option<u32> {
+    // `0x7EC0F0`: a `SceneWindow`, whose class answers the custom window
+    // proxy (`0x3AA4128`).
+    let scene = {
+        let mut registry = lock(windows);
+        let (scene, _) = registry.create(CUSTOM_PROXY_CLASSES[0])?;
+        registry.windows.get_mut(&scene)?.custom = SCENE_CUSTOM_CONTROL;
+        scene
+    };
+    // Slot `0xDC` (`0x514FA0`) and slot `0xF0` (`0x5150B0`) of the main
+    // window.
+    add_child(windows, events, MAIN_WINDOW, scene);
+    lock(windows).move_draw_order(scene, false);
+    #[allow(clippy::cast_precision_loss)]
+    let area = [0.0, 0.0, width as f32, height as f32];
+    if !set_rect_float_with(windows, events, scene, AREA_PROPERTY, area) {
+        return None;
+    }
+    // Slot `0x54` (`0x513680`) stores the id without a message.
+    lock(windows).windows.get_mut(&scene)?.id = SCENE_WINDOW_ID;
+    Some(scene)
+}
+
+/// `GameUtils_InitSceneWindowImpl`. The display mode (`0x60E6A0`, set by
+/// `0x60E550`) comes from `resolution` in `Options.ini`.
+pub(crate) fn init_scene_window() {
+    let size = display_mode();
+    let created =
+        size.and_then(|(width, height)| init_scene_with(&WINDOWS, &send_to_script, width, height));
+    if created.is_none() {
+        crate::saved_native_reader::record_unimplemented("GameUtils_InitSceneWindowImpl");
+    }
+}
+
+fn display_mode() -> Option<(i32, i32)> {
+    std::env::var_os("OPENHOOD_USER_DIR")
+        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
+        .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)))
+}
+
+/// The main window covers the display mode from the origin, as the scene
+/// window that `0xEC1600` sizes to it.
+#[allow(clippy::cast_precision_loss)]
+fn display_area((width, height): (i32, i32)) -> [f32; 4] {
+    [0.0, 0.0, width as f32, height as f32]
+}
+
+/// The width and height of the single `resolution = W H R` entry in the
+/// `[options]` section.
+fn display_size(profile: &str) -> Option<(i32, i32)> {
+    let profile = profile.strip_prefix('\u{feff}').unwrap_or(profile);
+    let mut in_options = false;
+    let mut found = None;
+    for line in profile.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_options = line.eq_ignore_ascii_case("[options]");
+            continue;
+        }
+        let Some((key, text)) = line.split_once('=') else {
+            continue;
+        };
+        if !in_options || !key.trim().eq_ignore_ascii_case("resolution") {
+            continue;
+        }
+        let mut parts = text.split_whitespace().map(str::parse::<i32>);
+        let (Some(Ok(width)), Some(Ok(height))) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        if found.replace((width, height)).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// `UIManager_DestroyLayoutImpl` (`0x77A570`); TS3W ignores a handle
+/// without a layout.
+pub(crate) fn destroy_layout(layout: u32) {
+    lock(&WINDOWS).destroy_layout(layout);
+}
+
+/// `UIManager_GetParentWindowImpl` (`0x77A760`): the parent (`+0x2C`),
+/// 0 for a window without one.
+pub(crate) fn parent_window(handle: u32) -> u32 {
+    lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .and_then(|window| window.parent)
+        .unwrap_or(0)
+}
+
+/// `UIManager_AddChildImpl` (`0x77AA80`) calls the parent's `0x514FA0`,
+/// like a layout does. It does not unlink a child that has a parent;
+/// OpenHood leaves that case unsupported. Returns false then.
+pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
+    {
+        let registry = lock(&WINDOWS);
+        let (Some(_), Some(window)) = (registry.windows.get(&parent), registry.windows.get(&child))
+        else {
+            return true;
+        };
+        if window.parent.is_some() {
+            return false;
+        }
+    }
+    add_child(&WINDOWS, &send_to_script, parent, child);
+    true
+}
+
+pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
+    lock(&WINDOWS)
+        .exported_window(layout, export_id)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     #[test]
     fn only_the_main_handle_has_a_window_class_before_loading() {
         assert_eq!(class_id(main_window()), WINDOW_CLASS);
         assert_eq!(class_id(0), 0);
         assert_eq!(class_id(u32::MAX), 0);
+        assert!(is_window_attached(main_window()));
+        assert!(!is_window_attached(0));
     }
 
     #[test]
-    fn layout_registry_exposes_verified_standard_windows() -> Result<()> {
-        let fixture = b"\xef\xbb\xbf<graph class=\"Layout\" type=\"Layout\">\
-            <object cls=\"Window\" clsid=\"0x4ec1b8d8\" id=\"0x8\"/>\
-            <object cls=\"Other\" clsid=\"0x4ec1b8d8\" id=\"0x9\"/>\
-            <object cls=\"Window\" clsid=\"0x12345678\" id=\"0xa\"/>\
-            </graph>";
-        let mut windows = WindowRegistry {
-            next: MAIN_WINDOW + 1,
-            layouts: BTreeMap::new(),
-        };
-        let layout = windows.add_layout(window_exports(fixture)?).unwrap();
-        let window = windows.exported_window(layout, 8).unwrap();
-        assert_ne!(window, layout);
-        assert_ne!(window, MAIN_WINDOW);
-        assert!(windows.is_window(window));
-        assert!(!windows.is_window(layout));
-        assert_eq!(windows.exported_window(layout, 9), None);
-        assert_eq!(windows.exported_window(layout, 10), None);
-        assert!(window_exports(b"<graph class=\"Layout\" type=\"Layout\">").is_err());
+    #[allow(unsafe_code)]
+    fn the_headless_pointer_rests_outside_every_window() {
+        let mut cursor = [1.0_f32, 2.0];
+        unsafe { cursor_position(cursor.as_mut_ptr().cast()) };
+        assert_eq!(cursor, HEADLESS_CURSOR);
+        assert_eq!(window_from_point(cursor.as_mut_ptr().cast()), 0);
+        assert_eq!(custom_control_id(0), 0);
+        assert_eq!(custom_control_id(main_window()), 0);
+        destroy_window(0);
+        destroy_window(main_window());
+    }
+
+    const PROCEDURE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<graph class="Layout" type="Layout">
+  <object cls="Window" clsid="0x4ec1b8d8" id="0x00000001">
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="8">
+      <object cls="SimpleLayout" clsid="0x2f418d72">
+        <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="9" />
+      </object>
+      <object cls="CenterInParentLayout" clsid="0x5f1863a5">
+        <prop name="VerticalSpacing" propid="0x0f3d0000" type="float" value="0.25" />
+      </object>
+      <object cls="SimpleLayout" clsid="0x2f418d72" />
+      <object cls="HudLayout" clsid="0x1c9302dd" />
+      <object cls="HudLayout" clsid="0x1c9302dd">
+        <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="15" />
+        <prop name="Dimensions" propid="0x0f3d0001" type="pointf" value="800, 600" />
+      </object>
+      <object cls="ProportionalLayout" clsid="0xaf3df411">
+        <prop name="Proportions" propid="0x0f3d0000" type="float" count="4">
+          <value>0</value>
+          <value>0.5</value>
+          <value>0.25</value>
+          <value>1</value>
+        </prop>
+      </object>
+      <object cls="Fade" clsid="0x6f2b6d2c" />
+      <object cls="Glide" clsid="0xcf2b2ad4" />
+    </prop>
+  </object>
+</graph>"#;
+
+    #[test]
+    fn layout_procedures_are_read_in_list_order() -> Result<()> {
+        let graph = parse_layout(PROCEDURE_LAYOUT)?;
+        assert!(graph.steps.contains(&LayoutStep::Procedures {
+            node: 0,
+            procs: vec![
+                LayoutProc::Simple(9),
+                LayoutProc::Center(0.25),
+                LayoutProc::Simple(5),
+                LayoutProc::Hud {
+                    anchor: 5,
+                    dimensions: [1024.0, 768.0]
+                },
+                LayoutProc::Hud {
+                    anchor: 15,
+                    dimensions: [800.0, 600.0]
+                },
+                LayoutProc::Proportional([0.0, 0.5, 0.25, 1.0]),
+                LayoutProc::Effect {
+                    moves: false,
+                    listed: true,
+                    handle: None
+                },
+                LayoutProc::Effect {
+                    moves: true,
+                    listed: true,
+                    handle: None
+                },
+            ],
+        }));
         Ok(())
+    }
+
+    #[test]
+    fn layouts_move_the_area_in_use_as_ts3w_does() {
+        let parent = [10.0, 20.0, 206.0, 70.0];
+        let moved =
+            |layout: LayoutProc, mut area: [f32; 4]| layout.apply(parent, &mut area).map(|()| area);
+        // HudLayout moves by the parent's size less the design size: right
+        // and bottom anchors without left and top move the whole area.
+        let hud = |anchor| LayoutProc::Hud {
+            anchor,
+            dimensions: [100.0, 40.0],
+        };
+        assert_eq!(
+            moved(hud(10), [1.0, 2.0, 3.0, 4.0]),
+            Some([97.0, 12.0, 99.0, 14.0])
+        );
+        assert_eq!(
+            moved(hud(15), [1.0, 2.0, 3.0, 4.0]),
+            Some([1.0, 2.0, 99.0, 14.0])
+        );
+        assert_eq!(
+            moved(hud(5), [1.0, 2.0, 3.0, 4.0]),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+        // Proportions of the parent's 196 by 50, then the clamp.
+        assert_eq!(
+            moved(
+                LayoutProc::Proportional([0.5, 0.5, 0.25, 0.0]),
+                [1.0, 2.0, 3.0, 4.0]
+            ),
+            Some([99.0, 27.0, 99.0, 27.0])
+        );
+        // Effects ignore message 0xF, so even an inverted area stays.
+        assert_eq!(
+            moved(
+                LayoutProc::Effect {
+                    moves: true,
+                    listed: true,
+                    handle: None,
+                },
+                [3.0, 4.0, 1.0, 2.0],
+            ),
+            Some([3.0, 4.0, 1.0, 2.0])
+        );
+        let mut area = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(hud(15).apply([5.0, 0.0, 5.0, 9.0], &mut area), Some(()));
+        assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
+        // Right and top: the right edge follows the parent's width.
+        assert_eq!(
+            moved(LayoutProc::Simple(9), [-24.0, 11.0, 4.0, 39.0]),
+            Some([172.0, 11.0, 200.0, 39.0])
+        );
+        // Left, right, top and bottom: both far edges stretch.
+        assert_eq!(
+            moved(LayoutProc::Simple(15), [5.0, 5.0, -5.0, -5.0]),
+            Some([5.0, 5.0, 191.0, 45.0])
+        );
+        // No anchor: both edges move back by the parent's near edges.
+        assert_eq!(
+            moved(LayoutProc::Simple(0), [5.0, 5.0, 15.0, 15.0]),
+            Some([-5.0, -15.0, 5.0, -5.0])
+        );
+        // The right edge is kept at or past the left one.
+        assert_eq!(
+            moved(LayoutProc::Simple(5), [30.0, 30.0, 10.0, 10.0]),
+            Some([30.0, 30.0, 30.0, 30.0])
+        );
+        // Centred by whole units, vertically by the spacing.
+        assert_eq!(
+            moved(LayoutProc::Center(0.25), [0.0, 0.0, 41.0, 10.0]),
+            Some([77.0, 10.0, 118.0, 20.0])
+        );
+        let mut area = [1.0, 2.0, 3.0, 4.0];
+        center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
+        assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn a_drawable_gets_one_handle_from_the_window_counter() {
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout">
+  <object clsid="0x8ed27e7a" id="0x1">
+    <prop name="FillDrawable" propid="0xeec1b007" type="object">
+      <object cls="StdDrawable" clsid="0xb03c196f" />
+    </prop>
+  </object>
+</graph>"#,
+        )
+        .unwrap();
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field {
+                property: DRAWABLE_PROPERTY,
+                value: PropertyValue::Drawable(None),
+                ..
+            }
+        )));
+        let mut registry = WindowRegistry::new();
+        let (button, _) = registry.create(BUTTON_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0),
+            None
+        );
+        registry
+            .windows
+            .get_mut(&button)
+            .unwrap()
+            .properties
+            .insert(DRAWABLE_PROPERTY, PropertyValue::Drawable(None));
+        let first = drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0).unwrap();
+        assert_eq!(first, plain + 1);
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0),
+            Some(first)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 1),
+            Some(0)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, plain, DRAWABLE_PROPERTY, 0),
+            Some(0)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, plain, 0x0f3a_c75f, 0),
+            None
+        );
+        assert_eq!(registry.allocate(), Some(first + 1));
+    }
+
+    #[test]
+    fn trigger_hooks_take_ids_in_turn_and_a_procedure() {
+        let mut registry = WindowRegistry::new();
+        let (dialog, _) = registry.create(WINDOW_CLASS).unwrap();
+        let ok_cancel = 0x7854_907e_233e_15a9;
+        let tables =
+            |instance: u64| Some(instance == ok_cancel || instance == 0x27a7_2f76_9021_3201);
+        let add = |registry: &mut WindowRegistry, handle, name: &str, mode| {
+            add_trigger_hook_with(registry, handle, name, mode, &tables)
+        };
+        assert_eq!(
+            add(&mut registry, MAIN_WINDOW, "script_gameflow", 0),
+            Some(1)
+        );
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(2));
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 2), Some(3));
+        // A missing table uses up its id.
+        assert_eq!(add(&mut registry, dialog, "missing", 0), Some(0));
+        assert_eq!(add(&mut registry, dialog, "okcanceldialog", 2), Some(5));
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 1), None);
+        assert_eq!(add(&mut registry, 0xdead, "OKCancelDialog", 0), None);
+        assert_eq!(
+            registry.windows[&dialog].layouts,
+            vec![LayoutProc::Hook { keys: false }]
+        );
+        assert_eq!(registry.hooks[&2], (dialog, true));
+        assert_eq!(registry.hooks[&3], (dialog, false));
+        assert!(activate_hook_with(&mut registry, 3, true));
+        assert_eq!(registry.hooks[&3], (dialog, true));
+        assert!(!activate_hook_with(&mut registry, 4, true));
+        assert!(remove_hook_with(&mut registry, 2));
+        assert!(!remove_hook_with(&mut registry, 2));
+        // The shared procedure leaves even though hook 3 remains.
+        assert!(registry.windows[&dialog].layouts.is_empty());
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(6));
+    }
+
+    #[test]
+    fn setting_up_scroll_bars_names_them_and_adds_the_procedure() {
+        let mut registry = WindowRegistry::new();
+        let (list, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (across, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (down, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry
+            .windows
+            .get_mut(&across)
+            .unwrap()
+            .properties
+            .insert(SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(1));
+        registry.windows.get_mut(&plain).unwrap().id = 7;
+        registry.windows.get_mut(&list).unwrap().children = vec![across, down, plain];
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        let registry = lock(&windows);
+        let id = |registry: &WindowRegistry, handle| registry.windows[&handle].id;
+        assert_eq!(
+            [
+                id(&registry, across),
+                id(&registry, down),
+                id(&registry, plain)
+            ],
+            [0x8ef2_4284, 0x8ef2_4283, 7]
+        );
+        let window = &registry.windows[&list];
+        assert!(window.procedures);
+        assert_eq!(window.layouts, vec![LayoutProc::Scroll([1, 2])]);
+        // Message 0xE to the window would start the layout.
+        assert!(scroll_layout_unmodelled(
+            &registry,
+            &[window_event(list, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+        ));
+        assert!(!scroll_layout_unmodelled(
+            &registry,
+            &[window_event(down, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+        ));
+        drop(registry);
+        assert!(!setup_scrollbars_with(&windows, &events, 0xdead, [1, 2]));
+    }
+
+    #[test]
+    fn a_second_scroll_bar_setup_lays_out_the_bars() {
+        let mut registry = WindowRegistry::new();
+        let (list, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (across, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (down, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (item, _) = registry.create(WINDOW_CLASS).unwrap();
+        let area = |registry: &mut WindowRegistry, handle, rect| {
+            registry
+                .windows
+                .get_mut(&handle)
+                .unwrap()
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect(rect));
+        };
+        area(&mut registry, list, [10.0, 10.0, 110.0, 60.0]);
+        area(&mut registry, item, [-5.5, 0.0, 80.0, 130.0]);
+        registry
+            .windows
+            .get_mut(&across)
+            .unwrap()
+            .properties
+            .insert(SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(1));
+        registry.windows.get_mut(&list).unwrap().children = vec![across, down, item];
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        // Across: mode 2 and the content (-5.5..100) is wider than 100.
+        // Down: mode 2 and the content (0..130) is taller than 50.
+        assert!(setup_scrollbars_with(&windows, &events, list, [2, 2]));
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&list].layouts,
+            vec![LayoutProc::Scroll([2, 2])]
+        );
+        let field = |handle, property| scrollbar_field(&registry.windows[&handle], property);
+        assert_eq!(
+            [
+                field(across, SCROLLBAR_MIN),
+                field(across, SCROLLBAR_TOP),
+                field(across, SCROLLBAR_VISIBLE),
+                field(across, SCROLLBAR_VALUE),
+            ],
+            [0, 105, 100, 5]
+        );
+        assert_eq!(
+            [
+                field(down, SCROLLBAR_TOP),
+                field(down, SCROLLBAR_VISIBLE),
+                field(down, SCROLLBAR_VALUE),
+            ],
+            [130, 50, 0]
+        );
+        assert_eq!(registry.windows[&across].flags & 1, 1);
+        assert_eq!(registry.windows[&down].flags & 1, 1);
+        assert_eq!(registry.requested(down), Some([82.0, 0.0, 100.0, 32.0]));
+        assert_eq!(registry.requested(across), Some([0.0, 32.0, 82.0, 50.0]));
+        drop(registry);
+        // Mode 1 hides the bar across; the one down then takes the full
+        // height.
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        let registry = lock(&windows);
+        assert_eq!(registry.windows[&across].flags & 1, 0);
+        assert_eq!(registry.requested(down), Some([82.0, 0.0, 100.0, 50.0]));
+    }
+
+    #[test]
+    fn an_area_union_lets_an_empty_area_give_way() {
+        assert_eq!(
+            area_union([0.0, 0.0, 0.0, 5.0], [1.0, 2.0, 3.0, 4.0]),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            area_union([1.0, 2.0, 3.0, 4.0], [7.0, 7.0, 7.0, 9.0]),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            area_union([1.0, 2.0, 3.0, 4.0], [-1.0, 3.0, 2.0, 9.0]),
+            [-1.0, 2.0, 3.0, 9.0]
+        );
+        assert_eq!(truncate(-5.5), -5);
+        assert_eq!(truncate(f32::NAN), i32::MIN);
+        assert_eq!(truncate(3e9), i32::MIN);
+    }
+
+    #[test]
+    fn combo_boxes_count_their_layout_values_and_additions() {
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout">
+  <object clsid="0xaf552c4b" id="0x1">
+    <prop name="ValueList" propid="0xaf58f7d1" type="string" count="2">
+      <value>one</value>
+      <value>two</value>
+    </prop>
+  </object>
+  <object clsid="0xaf552c4b" id="0x2">
+    <prop name="ValueList" propid="0xaf58f7d1" type="string" count="0" />
+  </object>
+</graph>"#,
+        )
+        .unwrap();
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field { property: COMBO_VALUE_LIST_PROPERTY, value: PropertyValue::TextList(values), .. }
+                if values == &["one".to_owned(), "two".to_owned()]
+        )));
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field { node: 1, value: PropertyValue::TextList(values), .. }
+                if values.is_empty()
+        )));
+        let mut registry = WindowRegistry::new();
+        let (combo, _) = registry.create(COMBO_BOX_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        let mut call = |handle, operation, text: Option<&str>| {
+            combo_box_generic_with(&mut registry, handle, operation, text.map(str::to_owned))
+        };
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(0));
+        assert_eq!(call(combo, COMBO_ADD, Some("a")), Some(0));
+        assert_eq!(call(combo, COMBO_ADD, Some("b")), Some(1));
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(2));
+        assert_eq!(call(plain, COMBO_COUNT, Some("")), Some(0));
+        assert_eq!(call(combo, 3, Some("")), None);
+        assert_eq!(call(0xdead, COMBO_COUNT, Some("")), None);
+        registry.windows.get_mut(&combo).unwrap().properties.insert(
+            COMBO_VALUE_LIST_PROPERTY,
+            PropertyValue::TextList(vec!["x".into()]),
+        );
+        assert_eq!(
+            combo_box_generic_with(&mut registry, combo, COMBO_ADD, Some("y".into())),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn custom_proxies_answer_their_custom_control_id() {
+        let mut registry = WindowRegistry::new();
+        let (proxy, _) = registry.create(CUSTOM_PROXY_CLASSES[1]).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        assert_eq!(
+            uint32_field(&registry, proxy, CUSTOM_CONTROL_ID_PROPERTY),
+            Some(0)
+        );
+        registry.set_layout_property(proxy, CUSTOM_CONTROL_ID_PROPERTY, 0x0396_1f14);
+        registry.set_layout_property(plain, CUSTOM_CONTROL_ID_PROPERTY, 0x0396_1f14);
+        assert_eq!(
+            uint32_field(&registry, proxy, CUSTOM_CONTROL_ID_PROPERTY),
+            Some(0x0396_1f14)
+        );
+        assert_eq!(
+            uint32_field(&registry, plain, CUSTOM_CONTROL_ID_PROPERTY),
+            None
+        );
+    }
+
+    #[test]
+    fn grids_answer_the_item_grid_operations_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let (grid, _) = registry.create(GRID_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        let call = |registry: &mut WindowRegistry, handle, operation, a: i32, b: i32| {
+            let (mut a, mut b, mut c) = (a, b, 7);
+            let result = grid_generic_with(registry, handle, operation, &mut a, &mut b, &mut c);
+            (result, a, b, c)
+        };
+        // Not a grid, or an operation out of range: false.
+        assert_eq!(call(&mut registry, plain, 8, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 0, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 51, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 8, 2, 1), (Some(true), 2, 1, 7));
+        assert_eq!(registry.windows[&grid].grid.selection, [2, 1]);
+        assert_eq!(call(&mut registry, grid, 13, 0, 0), (Some(true), 0, 0, 7));
+        // The constructor's flags have no smooth scrolling.
+        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
+        // An item grid: smooth scrolling, gutters 2 and columns 250 wide.
+        let window = registry.windows.get_mut(&grid).unwrap();
+        window
+            .properties
+            .insert(GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(0x0201_1980));
+        window
+            .properties
+            .insert(GRID_GUTTERS_PROPERTY, PropertyValue::Rect([2.0; 4]));
+        window.properties.insert(
+            GRID_DEFAULT_COLUMN_WIDTH_PROPERTY,
+            PropertyValue::Float(250.5),
+        );
+        window
+            .properties
+            .insert(GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(3));
+        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
+        registry.windows.get_mut(&grid).unwrap().actual = Some([10.0, 0.0, 514.7, 150.0]);
+        assert_eq!(
+            call(&mut registry, grid, 50, 9, 9),
+            (Some(true), 500, 0, 250)
+        );
+        // Columns stop below the last cell plus one; rows below the count
+        // when the grid draws past its last row.
+        registry.windows.get_mut(&grid).unwrap().grid.offset = [3.0, 4.0];
+        assert_eq!(call(&mut registry, grid, 7, 5, 5), (Some(true), 5, 5, 7));
+        let state = registry.windows[&grid].grid;
+        assert_eq!((state.first, state.offset), ([0, 2], [0.0; 2]));
+        call(&mut registry, grid, 7, -4, -4);
+        assert_eq!(registry.windows[&grid].grid.first, [-4, 0]);
+        assert_eq!(call(&mut registry, grid, 28, 9, 9), (Some(true), -4, 0, 7));
+        // Background colours start at zero; each has its own field.
+        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 0));
+        assert_eq!(call(&mut registry, grid, 38, 0, 0), (Some(true), 0, 0, 7));
+        assert_eq!(call(&mut registry, grid, 39, 0, 0), (Some(true), 0, 0, 7));
+        assert_eq!(call(&mut registry, grid, 41, 0, 0), (Some(true), 0, 0, 0));
+        assert_eq!(registry.windows[&grid].grid.colors, [0, 0, 7, 0]);
+        assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
+        assert_eq!(truncate_to_i32(-2.9), -2);
+        assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
+    }
+
+    #[test]
+    fn the_script_gets_the_area_change_before_the_children_move() {
+        let mut registry = WindowRegistry::new();
+        let (parent, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (child, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.insert_child(parent, child).unwrap();
+        for (handle, area) in [
+            (parent, [0.0, 0.0, 10.0, 10.0]),
+            (child, [1.0, 2.0, 3.0, 4.0]),
+        ] {
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window.attached = true;
+            window.actual = Some(area);
+            window
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect(area));
+            window.events.insert(AREA_CHANGE_MESSAGE);
+        }
+        registry.windows.get_mut(&child).unwrap().flags |= 0x800;
+        let windows = Mutex::new(registry);
+        let seen = RefCell::new(Vec::new());
+        let events = |event: UiEvent| {
+            // No lock is held, and the child has not moved yet when the
+            // parent's script runs.
+            let child_area = lock(&windows).windows[&child].actual;
+            seen.borrow_mut().push((event, child_area));
+        };
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            parent,
+            AREA_PROPERTY,
+            [5.0, 5.0, 25.0, 25.0]
+        ));
+        let area_change = |handle, area| UiEvent {
+            area,
+            ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+        };
+        let child_area = Some([1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            seen.into_inner(),
+            vec![
+                (area_change(parent, [5.0, 5.0, 25.0, 25.0]), child_area),
+                (area_change(child, [1.0, 2.0, 3.0, 4.0]), child_area),
+            ]
+        );
+        // Beside a layout the area the script gets depends on the
+        // procedure order, which is not modelled.
+        {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&child).unwrap();
+            window.procedures = true;
+            window.layouts = vec![LayoutProc::Simple(0)];
+        }
+        assert!(!set_rect_float_with(
+            &windows,
+            &|_| {},
+            parent,
+            AREA_PROPERTY,
+            [0.0; 4]
+        ));
+    }
+
+    #[test]
+    fn a_scroll_bar_area_sets_flag_eight_once_then_moves() {
+        let mut registry = WindowRegistry::new();
+        let (bar, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        {
+            let window = registry.windows.get_mut(&bar).unwrap();
+            window.loaded_state = false;
+            window.flags = NEW_WINDOW_FLAGS;
+        }
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            bar,
+            AREA_PROPERTY,
+            [1.0, 2.0, 3.0, 4.0]
+        ));
+        let registry = lock(&windows);
+        let window = &registry.windows[&bar];
+        assert!(window.loaded_state);
+        assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8);
+        assert_eq!(
+            registry.rect_field(bar, AREA_PROPERTY),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+    }
+
+    #[test]
+    fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let effect = |listed| LayoutProc::Effect {
+            moves: true,
+            listed,
+            handle: None,
+        };
+        registry.windows.get_mut(&window).unwrap().layouts = vec![
+            LayoutProc::Simple(5),
+            effect(true),
+            effect(false),
+            effect(true),
+        ];
+        assert_eq!(effect_list_with(&mut registry, window, 5, 0), Some(2));
+        let second = effect_list_with(&mut registry, window, 3, 1).unwrap();
+        assert_ne!(second, 0);
+        assert_eq!(effect_list_with(&mut registry, window, 3, 1), Some(second));
+        let first = effect_list_with(&mut registry, window, 3, 0).unwrap();
+        assert!(first != 0 && first != second);
+        assert_eq!(effect_list_with(&mut registry, window, 3, 2), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 3, -1), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 6, 0), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 0, 0), None);
+        assert_eq!(effect_list_with(&mut registry, 0x3000_9999, 5, 0), None);
+        registry
+            .windows
+            .get_mut(&window)
+            .unwrap()
+            .layouts
+            .push(LayoutProc::Other);
+        assert_eq!(effect_list_with(&mut registry, window, 5, 0), None);
+    }
+
+    #[test]
+    fn a_dialog_starts_with_flags_eight_and_four_and_takes_an_area() {
+        let mut registry = WindowRegistry::new();
+        let (dialog, _) = registry.create(DIALOG_CLASS).unwrap();
+        let window = &registry.windows[&dialog];
+        assert!(window.loaded_state);
+        assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8 | 4);
+        let windows = Mutex::new(registry);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let events = |event| sent.borrow_mut().push(event);
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            dialog,
+            AREA_PROPERTY,
+            [1.0, 2.0, 3.0, 4.0]
+        ));
+        assert_eq!(
+            lock(&windows).rect_field(dialog, AREA_PROPERTY),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+    }
+
+    #[test]
+    fn procedures_that_leave_the_area_alone_do_not_block_a_move() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.procedures = true;
+        entry.layouts = vec![LayoutProc::Scroll([1, 2])];
+        entry.events.insert(AREA_CHANGE_MESSAGE);
+        assert!(!area_reaches_procedures(&registry, window));
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.layouts.push(LayoutProc::Simple(5));
+        assert!(area_reaches_procedures(&registry, window));
+        // A window whose only procedure was a trigger hook has none left.
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.layouts = vec![LayoutProc::Hook { keys: false }];
+        registry.hooks.insert(7, (window, true));
+        assert!(remove_hook_with(&mut registry, 7));
+        assert!(!registry.windows[&window].procedures);
+        assert!(!area_reaches_procedures(&registry, window));
+    }
+
+    #[test]
+    fn setting_the_area_of_a_laid_out_window_runs_its_layouts() {
+        let mut registry = WindowRegistry::new();
+        registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((800, 600)));
+        let layer = registry.add_native(0, 0x10, false).unwrap();
+        let mut make = |layouts: Vec<LayoutProc>| {
+            let (handle, _) = registry.create(WINDOW_CLASS).unwrap();
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 100.0, 50.0]));
+            window.procedures = !layouts.is_empty();
+            window.layouts = layouts;
+            handle
+        };
+        let panel = make(Vec::new());
+        let icon = make(vec![LayoutProc::Simple(9)]);
+        let other = make(Vec::new());
+        let hud = make(vec![LayoutProc::Other]);
+        registry.insert_child(panel, icon).unwrap();
+        registry.insert_child(other, hud).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        add_child(&windows, &events, layer, panel);
+        add_child(&windows, &events, layer, other);
+        // The right anchor moves the area by the parent's width.
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            icon,
+            AREA_PROPERTY,
+            [-24.0, 11.0, 4.0, 39.0]
+        ));
+        assert_eq!(
+            lock(&windows).windows[&icon].actual,
+            Some([76.0, 11.0, 104.0, 39.0])
+        );
+        // A child with a procedure that OpenHood does not model.
+        assert!(!set_rect_float_with(
+            &windows,
+            &events,
+            other,
+            AREA_PROPERTY,
+            [1.0, 1.0, 2.0, 2.0]
+        ));
+    }
+
+    #[test]
+    fn the_area_in_use_follows_attachment_and_moves() {
+        let mut registry = WindowRegistry::new();
+        registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((800, 600)));
+        let layer = registry.add_native(0, 0x10, false).unwrap();
+        assert_eq!(
+            registry.windows[&layer].actual,
+            Some([0.0, 0.0, 800.0, 600.0])
+        );
+        let mut make = |area: Option<[f32; 4]>, layouts: Vec<LayoutProc>| {
+            let (handle, _) = registry.create(WINDOW_CLASS).unwrap();
+            let window = registry.windows.get_mut(&handle).unwrap();
+            if let Some(area) = area {
+                window
+                    .properties
+                    .insert(AREA_PROPERTY, PropertyValue::Rect(area));
+            }
+            window.procedures = !layouts.is_empty();
+            window.layouts = layouts;
+            handle
+        };
+        let panel = make(Some([10.0, 20.0, 206.0, 70.0]), Vec::new());
+        let icon = make(Some([-24.0, 11.0, 4.0, 39.0]), vec![LayoutProc::Simple(9)]);
+        let centred = make(Some([0.0, 0.0, 40.0, 10.0]), vec![LayoutProc::Center(0.25)]);
+        let hud = make(None, vec![LayoutProc::Other]);
+        let plain = make(None, Vec::new());
+        for child in [icon, centred, hud, plain] {
+            registry.insert_child(panel, child).unwrap();
+        }
+        // Detached windows are not placed yet.
+        assert_eq!(registry.windows[&icon].actual, None);
+        assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]), None);
+        let windows = Mutex::new(registry);
+        add_child(&windows, &|_| {}, layer, panel);
+        let mut registry = lock(&windows);
+        let actual = |registry: &WindowRegistry, handle| registry.windows[&handle].actual;
+        assert_eq!(actual(&registry, panel), Some([10.0, 20.0, 206.0, 70.0]));
+        assert_eq!(actual(&registry, icon), Some([172.0, 11.0, 200.0, 39.0]));
+        assert_eq!(actual(&registry, centred), Some([78.0, 10.0, 118.0, 20.0]));
+        assert_eq!(actual(&registry, hud), None);
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
+        assert_eq!(
+            registry.window_to_screen(icon, [1.0, 2.0]),
+            Some([183.0, 33.0])
+        );
+        assert_eq!(registry.window_to_screen(hud, [1.0, 2.0]), None);
+        assert_eq!(
+            registry.screen_to_window(icon, [183.0, 33.0]),
+            Some((true, [1.0, 2.0]))
+        );
+        assert_eq!(registry.screen_to_window(hud, [1.0, 2.0]), None);
+        // A moving effect leaves the transform unknown, a fading one not.
+        for (moves, known) in [(false, true), (true, false)] {
+            registry.windows.get_mut(&icon).unwrap().layouts = vec![
+                LayoutProc::Simple(9),
+                LayoutProc::Effect {
+                    moves,
+                    listed: true,
+                    handle: None,
+                },
+            ];
+            assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]).is_some(), known);
+            assert_eq!(registry.screen_to_window(icon, [1.0, 2.0]).is_some(), known);
+        }
+        registry.windows.get_mut(&icon).unwrap().layouts = vec![LayoutProc::Simple(9)];
+        // A resize places again the children with flag 0x800 or a layout.
+        // A child with an unknown procedure becomes unknown, the others
+        // keep their areas.
+        registry.windows.get_mut(&centred).unwrap().flags |= 0x800;
+        registry.windows.get_mut(&panel).unwrap().properties.insert(
+            AREA_PROPERTY,
+            PropertyValue::Rect([10.0, 20.0, 306.0, 70.0]),
+        );
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let mut registry = lock(&windows);
+        assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
+        assert_eq!(actual(&registry, icon), Some([272.0, 11.0, 300.0, 39.0]));
+        assert_eq!(actual(&registry, hud), None);
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
+        // A move without a resize leaves the children as they are.
+        registry.windows.get_mut(&centred).unwrap().actual = Some([1.0; 4]);
+        registry
+            .windows
+            .get_mut(&panel)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 296.0, 50.0]));
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let mut registry = lock(&windows);
+        assert_eq!(actual(&registry, panel), Some([0.0, 0.0, 296.0, 50.0]));
+        assert_eq!(actual(&registry, centred), Some([1.0; 4]));
+        // Below an ancestor with window flag 0x400 it places them again.
+        registry.windows.get_mut(&layer).unwrap().flags |= 0x400;
+        registry
+            .windows
+            .get_mut(&panel)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([5.0, 5.0, 301.0, 55.0]));
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let registry = lock(&windows);
+        assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
+        drop(registry);
+        assert_eq!(
+            window_screen_transform(u32::MAX, [0.0; 2], true),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn only_image_types_with_a_reader_load_images() {
+        assert_eq!(load_ui_image(1, 0, 0x1234_5678), Some(0));
+        assert_eq!(load_ui_image(1, 0, BUILT_IMAGE_TYPE), None);
+        assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0032), Some(0));
+        assert_eq!(load_ui_hit_mask(1, 0, u32::MAX), None);
+        // Without the game lookup the resource cannot be checked.
+        if crate::resources::installed_resource_exists(&oh_dbpf::Tgi {
+            type_id: 0x2f7d_0004,
+            group: 0,
+            instance: 1,
+        })
+        .is_none()
+        {
+            assert_eq!(load_ui_image(1, 0, 0x2f7d_0004), None);
+            assert_eq!(load_ui_image(1, 0, 0x0580_a2b5), None);
+            assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0000), None);
+        }
+    }
+
+    #[test]
+    fn children_are_indexed_from_the_head_and_reordered_around_leading_ones() {
+        let mut windows = WindowRegistry::new();
+        let (parent, _) = windows.create(0x0aa0_0002).unwrap();
+        let mut make = |leading: bool| {
+            let (child, _) = windows.create(0x0aa0_0002).unwrap();
+            if leading {
+                windows.windows.get_mut(&child).unwrap().flags |= LEADING_CHILD;
+            }
+            windows.insert_child(parent, child).unwrap();
+            child
+        };
+        let a = make(false);
+        let b = make(false);
+        let l = make(true);
+        let m = make(true);
+        let order = |windows: &WindowRegistry| windows.windows[&parent].children.clone();
+        // A child goes ahead of the first one without flag 0x40, so leading
+        // children keep their order and the others insert at their front.
+        assert_eq!(order(&windows), [l, m, b, a]);
+        assert_eq!(windows.child_at(parent, 0), Some(l));
+        assert_eq!(windows.child_at(parent, 3), Some(a));
+        assert_eq!(windows.child_at(parent, 4), None);
+        assert_eq!(windows.child_at(parent, u32::MAX), None);
+        windows.move_draw_order(a, true).unwrap();
+        assert_eq!(order(&windows), [l, m, a, b]);
+        windows.move_draw_order(a, false).unwrap();
+        assert_eq!(order(&windows), [l, m, b, a]);
+        windows.move_draw_order(m, true).unwrap();
+        assert_eq!(order(&windows), [m, l, b, a]);
+        windows.move_draw_order(m, false).unwrap();
+        assert_eq!(order(&windows), [l, m, b, a]);
+        assert!(windows.move_draw_order(parent, true).is_none());
+        assert_eq!(child_by_index(main_window(), 0), None);
+        assert_eq!(child_by_index(u32::MAX, 0), Some(0));
+    }
+
+    #[test]
+    fn cursors_keep_the_window_and_truncated_pick_point_by_id() {
+        register_window_cursor(0x7001, main_window(), [3.9, -2.7], true);
+        register_window_cursor(0x7002, u32::MAX, [1.0, 1.0], true);
+        {
+            let windows = lock(&WINDOWS);
+            assert_eq!(
+                windows.cursors.get(&0x7001),
+                Some(&(main_window(), [3, -2]))
+            );
+            assert!(!windows.cursors.contains_key(&0x7002));
+        }
+        register_window_cursor(0x7001, u32::MAX, [0.0, 0.0], false);
+        assert!(!lock(&WINDOWS).cursors.contains_key(&0x7001));
+        invalidate_cursor(main_window());
+    }
+
+    #[test]
+    fn the_headless_main_window_has_no_scene_window() {
+        assert_eq!(child_by_id(main_window(), 0x034B_248B, false), 0);
+        for id in [0x034B_248B, 0x0372_D500] {
+            assert_eq!(child_by_id(0, id, false), 0);
+            assert_eq!(child_by_id(u32::MAX, id, true), 0);
+        }
+    }
+
+    #[test]
+    fn factory_windows_keep_the_first_delegates_of_each_property() {
+        let mut windows = WindowRegistry::new();
+        windows.factories.insert(0x0aa0_0001);
+        let (factory, _) = windows.create(0x0aa0_0001).unwrap();
+        let (plain, _) = windows.create(0x0aa0_0002).unwrap();
+        let entry = |kind, get, set| CustomProperty { kind, get, set };
+        windows.register_delegates(factory, 7, entry(3, 16, 32));
+        windows.register_delegates(factory, 7, entry(4, 48, 64));
+        windows.register_delegates(factory, 8, entry(1, 80, 96));
+        windows.register_delegates(plain, 7, entry(3, 16, 32));
+        windows.register_delegates(u32::MAX, 7, entry(3, 16, 32));
+        // An unknown handle is ignored as TS3W ignores it.
+        register_custom_control_delegates(
+            u32::MAX,
+            7,
+            3,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let table = &windows.windows[&factory].custom_properties;
+        assert_eq!(
+            table[&7],
+            CustomProperty {
+                kind: 3,
+                get: 16,
+                set: 32
+            }
+        );
+        assert_eq!(table[&8].kind, 1);
+        assert!(windows.windows[&plain].custom_properties.is_empty());
+    }
+
+    fn hierarchy() -> WindowRegistry {
+        let mut windows = WindowRegistry::new();
+        for (parent, id, leading) in UI_HIERARCHY {
+            assert!(windows.add_native(parent, id, leading).is_some(), "{id:#x}");
+        }
+        windows
+    }
+
+    #[test]
+    fn the_ui_hierarchy_hangs_its_layers_under_the_top_window() {
+        let windows = hierarchy();
+        let top = windows.child(MAIN_WINDOW, 0x0372_D500, false).unwrap();
+        assert_eq!(windows.windows[&MAIN_WINDOW].children, [top]);
+        let map_tags = windows.child(top, 0x0372_D50C, false).unwrap();
+        assert_eq!(windows.child(MAIN_WINDOW, 0x0372_D50C, false), None);
+        assert_eq!(
+            windows.child(MAIN_WINDOW, 0x0372_D50C, true),
+            Some(map_tags)
+        );
+        let pair = windows.child(top, 0x0372_D502, false).unwrap();
+        assert_eq!(windows.child(top, 0x0372_D50B, false), None);
+        let ids = |handle: u32| -> Vec<u32> {
+            windows.windows[&handle]
+                .children
+                .iter()
+                .map(|child| windows.windows[child].id)
+                .collect()
+        };
+        // Each new child goes ahead of the first child without flag 0x40.
+        assert_eq!(ids(pair), [0x0372_D50B, 0x0372_D503]);
+        assert_eq!(
+            ids(top),
+            [
+                0x0372_D501,
+                0x0372_D508,
+                0x0372_D507,
+                0x0372_D512,
+                0x0372_D510,
+                0x0372_D50F,
+                0x0372_D50A,
+                0x0372_D506,
+                0x0372_D505,
+                0x0372_D504,
+                0x0372_D50E,
+                0x0372_D50D,
+                0x0372_D502,
+                0x0372_D511,
+                0x0372_D50C,
+            ]
+        );
+        assert_eq!(windows.windows[&map_tags].flags, 0x6013);
+        assert!(windows.windows[&map_tags].attached);
+        let leading = windows.child(top, 0x0372_D509, true).unwrap();
+        assert_eq!(windows.windows[&leading].flags, 0x6053);
+    }
+
+    #[test]
+    fn a_layer_under_a_missing_parent_is_not_created() {
+        let mut windows = WindowRegistry::new();
+        assert_eq!(windows.add_native(0x0372_D500, 0x0372_D50C, false), None);
+        assert!(windows.windows[&MAIN_WINDOW].children.is_empty());
+    }
+
+    const LAYOUT: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+        <graph class=\"Layout\" type=\"Layout\">\
+          <object cls=\"Sims3CustomWindow\" clsid=\"0x03aa4128\" id=\"0x00000001\">\
+            <prop name=\"Area\" propid=\"0xeec1b005\" type=\"rect\" value=\"0,0,1,1\" />\
+            <prop name=\"Comment\" propid=\"Comment\" type=\"string\" value=\"note\" />\
+            <prop name=\"Children\" propid=\"0xeec1b00b\" type=\"object\">\
+              <object cls=\"TabControl\" clsid=\"0xabe1d879\" id=\"0x00000002\">\
+                <prop name=\"ControlID\" propid=\"0xeec1b001\" type=\"uint32\" value=\"0x00000010\" />\
+                <prop name=\"FillDrawable\" propid=\"0xeec1b007\" type=\"object\">\
+                  <object cls=\"StdDrawable\" clsid=\"0xb03c196f\" />\
+                </prop>\
+              </object>\
+              <object cls=\"Sims3CustomWindow\" clsid=\"0x03aa4128\">\
+                <prop name=\"WindowFlags\" propid=\"0xeec1b000\" type=\"uint32\" value=\"0x00000013\" />\
+                <prop name=\"CustomControlID\" propid=\"0x03aa2000\" type=\"uint32\" value=\"0x47e97a4d\" />\
+                <prop name=\"Children\" propid=\"0xeec1b00b\" type=\"object\" />\
+              </object>\
+            </prop>\
+            <prop name=\"CustomControlID\" propid=\"0x03aa2000\" type=\"uint32\" value=\"0x6c70e821\" />\
+          </object>\
+          <object cls=\"Window\" clsid=\"0x4ec1b8d8\" id=\"0x00000002\" />\
+        </graph>";
+
+    #[test]
+    fn a_layout_reads_its_windows_in_document_order() -> Result<()> {
+        let graph = parse_layout(LAYOUT)?;
+        assert_eq!(graph.nodes, 4);
+        assert_eq!(graph.top, [0, 3]);
+        assert_eq!(
+            graph.steps,
+            [
+                LayoutStep::Create {
+                    node: 0,
+                    class: 0x03aa_4128
+                },
+                LayoutStep::Create {
+                    node: 1,
+                    class: 0xabe1_d879
+                },
+                LayoutStep::Property {
+                    node: 1,
+                    property: ID_PROPERTY,
+                    value: 0x10
+                },
+                LayoutStep::Field {
+                    node: 1,
+                    property: DRAWABLE_PROPERTY,
+                    value: PropertyValue::Drawable(None)
+                },
+                LayoutStep::Create {
+                    node: 2,
+                    class: 0x03aa_4128
+                },
+                LayoutStep::Property {
+                    node: 2,
+                    property: FLAGS_PROPERTY,
+                    value: 0x13
+                },
+                LayoutStep::Property {
+                    node: 2,
+                    property: CUSTOM_CONTROL_ID_PROPERTY,
+                    value: 0x47e9_7a4d
+                },
+                LayoutStep::Children {
+                    parent: 2,
+                    children: vec![]
+                },
+                LayoutStep::Children {
+                    parent: 0,
+                    children: vec![1, 2]
+                },
+                LayoutStep::Property {
+                    node: 0,
+                    property: CUSTOM_CONTROL_ID_PROPERTY,
+                    value: 0x6c70_e821
+                },
+                LayoutStep::Create {
+                    node: 3,
+                    class: WINDOW_CLASS
+                },
+            ]
+        );
+        // A later object replaces an earlier one with the same export id.
+        assert_eq!(graph.exports, BTreeMap::from([(1, 0), (2, 3)]));
+        assert!(parse_layout(b"<graph class=\"Layout\" type=\"Layout\">").is_err());
+        assert!(parse_layout(b"<graph class=\"Other\" type=\"Layout\"/>").is_err());
+        Ok(())
+    }
+
+    const FIELD_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<graph class="Layout" type="Layout">
+  <object cls="Button" clsid="0xeeefe2c3" id="0x00000001">
+    <prop name="WindowFlags" propid="0xeec1b000" type="uint32" value="0x00002012" />
+    <prop name="ControlID" propid="0xeec1b001" type="uint32" value="0x00000007" />
+    <prop name="Area" propid="0xeec1b005" type="rectf" value="3,1,71.5,99" />
+    <prop name="ShadeColor" propid="0xeec1b004" type="uint32" value="0xffffffff" />
+    <prop name="Caption" propid="0xeec1b00a" type="string" value="Play" />
+    <prop name="ButtonStateFlags" propid="0xeec1d001" type="uint32" value="0" />
+    <prop name="VisibleRange" propid="0xeec1c004" type="int32" value="-3" />
+    <prop name="DefaultRowHeight" propid="0xeec2b00d" type="float" value="24.5" />
+    <prop name="Gutters" propid="0xeec2b001" type="struct">
+      <struct cls="Borders" clsid="Borders">
+        <prop name="Left" propid="1" type="float" value="15" />
+        <prop name="Top" propid="2" type="float" value="10" />
+        <prop name="Right" propid="3" type="float" value="30" />
+        <prop name="Bottom" propid="4" type="float" value="12" />
+      </struct>
+    </prop>
+  </object>
+  <object cls="Window" clsid="0x4ec1b8d8" id="0x00000002">
+    <prop name="WindowFlags" propid="0xeec1b000" type="uint32" value="0x00002013" />
+    <prop name="Area" propid="0xeec1b005" type="rectf" value="0,0,10,10" />
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="1">
+      <object cls="SimpleLayout" clsid="0x2f418d72">
+        <prop name="Anchor" propid="0x1" type="uint32" value="5" />
+      </object>
+    </prop>
+  </object>
+</graph>"#;
+
+    #[test]
+    fn layout_fields_answer_the_property_getters_and_setters_as_ts3w_does() -> Result<()> {
+        let registry = hierarchy();
+        let layer = registry.child(MAIN_WINDOW, 0x0372_D50D, true).unwrap();
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let graph = parse_layout(FIELD_LAYOUT)?;
+        build_layout(&windows, &events, &graph, Some(layer)).unwrap();
+        let (button, anchored) = (21, 22);
+        {
+            let registry = lock(&windows);
+            let fields = &registry.windows[&button].properties;
+            assert_eq!(
+                fields[&AREA_PROPERTY],
+                PropertyValue::Rect([3.0, 1.0, 71.5, 99.0])
+            );
+            assert_eq!(fields[&0xeec1_c004].word(), Some(-3_i32 as u32));
+            assert_eq!(fields[&0xeec2_b00d], PropertyValue::Float(24.5));
+            assert_eq!(
+                fields[&0xeec2_b001],
+                PropertyValue::Rect([15.0, 10.0, 30.0, 12.0])
+            );
+            assert_eq!(fields[&0xeec1_b00a], PropertyValue::Text("Play".into()));
+            assert!(!registry.windows[&button].procedures);
+            assert!(registry.windows[&anchored].procedures);
+        }
+        for handle in [button, anchored] {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window
+                .events
+                .extend([ATTACHED_FOLLOW_UP_MESSAGE, STATE_MESSAGE, VISIBLE_MESSAGE]);
+        }
+        posted.borrow_mut().clear();
+        let set =
+            |handle, property, value| set_uint32_with(&windows, &events, handle, property, value);
+
+        // Flags change bit by bit, lowest first; flag 1 also sends 0x21.
+        assert!(set(button, FLAGS_PROPERTY, 0x2011));
+        let changed = |old: u32, new: u32| UiEvent {
+            second: old as i32,
+            third: new as i32,
+            ..window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+        };
+        assert_eq!(
+            *posted.borrow(),
+            [
+                window_event(button, VISIBLE_MESSAGE, 1),
+                changed(0x2012, 0x2013),
+                changed(0x2013, 0x2011),
+            ]
+        );
+        posted.borrow_mut().clear();
+
+        // A button state change sends 0x12 (new, old). The constructor
+        // already marked the button dirty, and the headless host never
+        // draws it clean, so flag 8 stays as the layout wrote it.
+        assert!(set(button, BUTTON_STATE_PROPERTY, 4));
+        assert!(set(button, BUTTON_STATE_PROPERTY, 4));
+        assert!(set(button, BUTTON_STATE_PROPERTY, 0));
+        let state = |new: i32, old: i32| UiEvent {
+            second: old,
+            ..window_event(button, STATE_MESSAGE, new)
+        };
+        assert_eq!(*posted.borrow(), [state(4, 0), state(0, 4)]);
+        posted.borrow_mut().clear();
+
+        // Shade colour redraws only; a `Window` field runs the `Window`
+        // hook on a button too and sends 0xE (-1).
+        assert!(set(button, SHADE_COLOR_PROPERTY, 0x8000_0000));
+        assert!(set(button, 0xeec1_b00e, 5));
+        assert!(set(button, 0xeec1_b003, 0x101));
+        assert_eq!(
+            *posted.borrow(),
+            [
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1),
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)
+            ]
+        );
+        assert!(!set(anchored, BUTTON_STATE_PROPERTY, 1));
+        assert!(!set(button, 0x1234_5678, 1));
+        // Scroll bar fields belong to scroll bars only.
+        assert!(!set(button, 0xeec1_c004, 5));
+        // Grid fields belong to grids only.
+        assert!(!set(button, 0xeec2_b000, 1));
+        assert!(!set(MAIN_WINDOW, FLAGS_PROPERTY, 1));
+
+        // The anchored window's area is left to its window procedures.
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&button].properties[&0xeec1_b00e].word(),
+            Some(5)
+        );
+        assert_eq!(
+            registry.windows[&button].properties[&0xeec1_b003],
+            PropertyValue::Signed(0x101)
+        );
+        assert!(registry.windows[&anchored].procedures);
+        Ok(())
+    }
+
+    #[test]
+    fn area_caption_and_grid_fields_change_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let parent = registry.add_native(0, 0x10, false).unwrap();
+        let (button, _) = registry.create(BUTTON_CLASS).unwrap();
+        let (grid, _) = registry.create(GRID_CLASS).unwrap();
+        let (anchored, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.windows.get_mut(&anchored).unwrap().procedures = true;
+        for handle in [button, grid, anchored] {
+            registry
+                .windows
+                .get_mut(&handle)
+                .unwrap()
+                .events
+                .extend([ATTACHED_FOLLOW_UP_MESSAGE, VISIBLE_MESSAGE]);
+        }
+        // The requested area of a window with procedures is readable.
+        registry
+            .windows
+            .get_mut(&anchored)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([-24.0, 11.0, 4.0, 39.0]));
+        assert_eq!(
+            registry.rect_field(anchored, AREA_PROPERTY),
+            Some([-24.0, 11.0, 4.0, 39.0])
+        );
+        assert_eq!(registry.rect_field(grid, AREA_PROPERTY), None);
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let area =
+            |handle, rect| set_rect_float_with(&windows, &events, handle, AREA_PROPERTY, rect);
+        let text = |handle, property, value: &str| {
+            set_string_with(&windows, &events, handle, property, value.to_owned())
+        };
+
+        // Detached: the area is stored; the first move of a button sets
+        // flag 8 without a message.
+        assert!(area(button, [1.0, 2.0, 3.0, 4.0]));
+        assert!(area(button, [1.0, 2.0, 3.0, 4.0]));
+        assert!(text(button, CAPTION_PROPERTY, ""));
+        assert!(text(button, CAPTION_PROPERTY, "Play"));
+        assert!(posted.borrow().is_empty());
+        assert_eq!(lock(&windows).windows[&button].flags, NEW_WINDOW_FLAGS | 8);
+
+        // Attached: a caption change sends 0xE (2), the tooltip 0xE (-1);
+        // the same caption sends nothing.
+        add_child(&windows, &events, parent, button);
+        posted.borrow_mut().clear();
+        assert!(text(button, CAPTION_PROPERTY, "Play"));
+        assert!(text(button, CAPTION_PROPERTY, "Stop"));
+        assert!(text(button, TOOLTIP_PROPERTY, "Tip"));
+        assert_eq!(
+            *posted.borrow(),
+            [
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, CAPTION_CHANGE),
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)
+            ]
+        );
+        posted.borrow_mut().clear();
+
+        // A grid starts dirty with flag 8. After a draw pass cleared both,
+        // as in TS3W, the first field change sets flag 8, then refreshes.
+        {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&grid).unwrap();
+            assert!(window.loaded_state);
+            assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8);
+            window.loaded_state = false;
+            window.flags = NEW_WINDOW_FLAGS;
+        }
+        add_child(&windows, &events, parent, grid);
+        posted.borrow_mut().clear();
+        assert!(set_uint32_with(&windows, &events, grid, 0xeec2_b000, 3));
+        assert!(set_uint32_with(&windows, &events, grid, 0xeec2_b00e, 1));
+        let refresh = window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, -1);
+        assert_eq!(
+            *posted.borrow(),
+            [
+                UiEvent {
+                    second: NEW_WINDOW_FLAGS as i32,
+                    third: (NEW_WINDOW_FLAGS | 8) as i32,
+                    ..window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+                },
+                refresh,
+                refresh
+            ]
+        );
+
+        // A grid moves with its own slot. A detached window only copies the
+        // area, and an attached window whose child has procedures that
+        // OpenHood does not model lays it out again.
+        assert!(!area(grid, [0.0; 4]));
+        assert!(area(anchored, [0.0; 4]));
+        add_child(&windows, &events, button, anchored);
+        assert!(!area(button, [0.0; 4]));
+        assert!(!text(grid, 0xeec1_b002, "x"));
+        assert!(!area(MAIN_WINDOW, [0.0; 4]));
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&button].properties[&AREA_PROPERTY],
+            PropertyValue::Rect([1.0, 2.0, 3.0, 4.0])
+        );
+        assert_eq!(
+            registry.windows[&button].properties[&CAPTION_PROPERTY],
+            PropertyValue::Text("Stop".into())
+        );
+    }
+
+    #[test]
+    fn scroll_bar_fields_clamp_the_target_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let (bar, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_: UiEvent| {};
+        let set = |property, value| set_uint32_with(&windows, &events, bar, property, value);
+        let field = |property| scrollbar_field(&lock(&windows).windows[&bar], property);
+        assert_eq!(field(SCROLLBAR_TOP), 0x100);
+        assert_eq!(field(SCROLLBAR_VISIBLE), 0x10);
+        // Fields that leave the target alone only refresh.
+        assert!(set(SCROLLBAR_TOP, 0));
+        assert!(set(SCROLLBAR_VISIBLE, 0));
+        assert!(set(SCROLLBAR_VALUE, 0));
+        assert!(set(SCROLLBAR_TARGET, 0));
+        // The target clamps to TopBoundValue - VisibleRange and MinValue;
+        // when it then equals Value no scroll starts.
+        assert!(set(SCROLLBAR_TOP, 40));
+        assert!(set(SCROLLBAR_VISIBLE, 10));
+        assert!(set(SCROLLBAR_VALUE, 30));
+        assert!(set(SCROLLBAR_TARGET, 99));
+        assert_eq!(field(SCROLLBAR_TARGET), 30);
+        assert_eq!(lock(&windows).windows[&bar].scroll_target, 30);
+        // Snapping rounds half up to the arrow step: 28 -> 30 with step 5.
+        assert!(set(SCROLLBAR_FLAGS, SCROLLBAR_SNAP));
+        assert!(set(SCROLLBAR_ARROW, 5));
+        assert!(set(SCROLLBAR_TARGET, 28));
+        assert_eq!(field(SCROLLBAR_TARGET), 30);
+        // A target away from Value starts the timed scroll.
+        assert!(!set(SCROLLBAR_TARGET, 10));
+        assert_eq!(field(SCROLLBAR_TARGET), 10);
+        // A step of 0 would divide by zero in TS3W.
+        assert!(set(SCROLLBAR_TARGET, 30));
+        assert!(set(SCROLLBAR_ARROW, 0));
+        assert!(!set(SCROLLBAR_TARGET, 31));
+    }
+
+    #[test]
+    fn the_scene_window_fills_the_display_as_ts3w_does() {
+        let registry = hierarchy();
+        let top = registry.windows[&MAIN_WINDOW].children[0];
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let scene = init_scene_with(&windows, &events, 1024, 768).unwrap();
+        assert_eq!(*posted.borrow(), [load_event(LOAD_EVENT, scene)]);
+        let registry = lock(&windows);
+        assert_eq!(registry.windows[&MAIN_WINDOW].children, [top, scene]);
+        let window = &registry.windows[&scene];
+        assert_eq!(window.id, SCENE_WINDOW_ID);
+        assert_eq!(window.custom, SCENE_CUSTOM_CONTROL);
+        assert_eq!(window.class, 0x03aa_4128);
+        assert!(window.attached);
+        assert_eq!(
+            window.properties[&AREA_PROPERTY],
+            PropertyValue::Rect([0.0, 0.0, 1024.0, 768.0])
+        );
+        assert_eq!(
+            registry.child(MAIN_WINDOW, SCENE_WINDOW_ID, false),
+            Some(scene)
+        );
+        assert_eq!(
+            display_size("[Options]\r\nresolution = 1024 768 0\r\nfullscreen = 0\r\n"),
+            Some((1024, 768))
+        );
+        assert_eq!(display_size("[Options]\nresolution = 1024\n"), None);
+        assert_eq!(display_size("[other]\nresolution = 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn moving_back_keeps_leading_children_first() {
+        let mut registry = WindowRegistry::new();
+        let lead = registry.add_native(0, 0x10, true).unwrap();
+        let first = registry.add_native(0, 0x11, false).unwrap();
+        let second = registry.add_native(0, 0x12, false).unwrap();
+        let order = |registry: &WindowRegistry| registry.windows[&MAIN_WINDOW].children.clone();
+        let before = order(&registry);
+        registry.move_draw_order(first, false).unwrap();
+        assert_eq!(*order(&registry).last().unwrap(), first);
+        registry.move_draw_order(lead, false).unwrap();
+        assert_eq!(order(&registry)[0], lead);
+        assert!(before.contains(&second));
+    }
+
+    #[test]
+    fn layouts_parents_and_children_follow_ts3w() -> Result<()> {
+        let registry = hierarchy();
+        let layer = registry.child(MAIN_WINDOW, 0x0372_D50D, true).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_: UiEvent| {};
+        let graph = parse_layout(FIELD_LAYOUT)?;
+        let layout = build_layout(&windows, &events, &graph, None).unwrap();
+        let (button, anchored) = (21, 22);
+        let mut registry = lock(&windows);
+        assert_eq!(registry.windows[&button].parent, None);
+        assert!(registry.insert_child(layer, button).is_some());
+        assert_eq!(registry.windows[&button].parent, Some(layer));
+        // The layout's last reference takes its unparented top windows.
+        assert!(registry.destroy_layout(layout));
+        assert!(!registry.destroy_layout(layout));
+        assert!(registry.windows.contains_key(&button));
+        assert!(!registry.windows.contains_key(&anchored));
+        Ok(())
+    }
+
+    #[test]
+    fn a_layout_posts_custom_control_events_as_ts3w_does() -> Result<()> {
+        let mut registry = hierarchy();
+        registry.factories.insert(0xabe1_d879);
+        let layer = registry.child(MAIN_WINDOW, 0x0372_D50D, true).unwrap();
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| {
+            posted.borrow_mut().push(event);
+            // `OnCustomControlLoad` adds an attach handler to the proxy.
+            if event.kind == LOAD_EVENT {
+                lock(&windows)
+                    .windows
+                    .get_mut(&event.source)
+                    .unwrap()
+                    .events
+                    .insert(ATTACH_MESSAGE);
+            }
+        };
+        let graph = parse_layout(LAYOUT)?;
+        let layout = build_layout(&windows, &events, &graph, Some(layer)).unwrap();
+        let (proxy, tab, inner, plain) = (21, 22, 23, 24);
+        assert_eq!(layout, 25);
+        let load = |kind, source| load_event(kind, source);
+        let attach = |handle| window_event(handle, ATTACH_MESSAGE, 0);
+        assert_eq!(
+            *posted.borrow(),
+            [
+                load(PRELOAD_EVENT, tab),
+                load(LOAD_EVENT, inner),
+                load(LOAD_EVENT, proxy),
+                load(LOAD_EVENT, tab),
+                attach(tab),
+                attach(inner),
+                attach(proxy),
+                load(LOAD_EVENT, proxy),
+            ]
+        );
+        let registry = lock(&windows);
+        assert_eq!(registry.windows[&proxy].children, [tab, inner]);
+        assert_eq!(registry.windows[&layer].children, [plain, proxy]);
+        assert_eq!(registry.windows[&proxy].custom, 0x6c70_e821);
+        assert_eq!(registry.windows[&inner].custom, 0x47e9_7a4d);
+        assert_eq!(registry.windows[&tab].custom, 0xabe1_d879);
+        assert_eq!(registry.windows[&tab].class, 0xabe1_d879);
+        assert_eq!(registry.windows[&plain].custom, 0);
+        assert_eq!(registry.child(MAIN_WINDOW, 0x10, true), Some(tab));
+        assert!([proxy, tab, inner, plain]
+            .iter()
+            .all(|handle| registry.windows[handle].attached));
+        assert_eq!(registry.exported_window(layout, 1), Some(proxy));
+        assert_eq!(registry.exported_window(layout, 2), Some(plain));
+        assert_eq!(registry.exported_window(layout, 3), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_factory_window_attached_again_posts_preload_first() {
+        let mut registry = WindowRegistry::new();
+        registry.factories.insert(0xabe1_d879);
+        let (tab, factory) = registry.create(0xabe1_d879).unwrap();
+        assert!(factory);
+        registry.windows.get_mut(&tab).unwrap().loaded = true;
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        attach(&windows, &|event| posted.borrow_mut().push(event), tab);
+        assert_eq!(
+            *posted.borrow(),
+            [load_event(PRELOAD_EVENT, tab), load_event(LOAD_EVENT, tab)]
+        );
     }
 }

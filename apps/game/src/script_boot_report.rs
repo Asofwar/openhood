@@ -5,7 +5,7 @@ use std::{
     env,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -18,8 +18,22 @@ const FIRST_CALLS: usize = 200;
 const TOP_FUNCTIONS: usize = 50;
 const DIAGNOSTIC_BYTES: u64 = 8192;
 
-pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>) -> Result<()> {
+pub(crate) struct Capture {
+    pub(crate) tracy: bool,
+    pub(crate) mono: bool,
+    pub(crate) saved: bool,
+    pub(crate) seed: Option<u32>,
+}
+
+pub(crate) fn run(
+    output: Option<&Path>,
+    timeout: Duration,
+    world: Option<&Path>,
+    save: Option<&Path>,
+    capture: Capture,
+) -> Result<()> {
     ensure!(!timeout.is_zero(), "script boot timeout must be positive");
+    let save = save.map(resolve_save_directory).transpose()?;
     let directory = if let Some(path) = output {
         fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
         path.to_path_buf()
@@ -30,8 +44,9 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
             .keep()
     };
     let trace_path = directory.join("native.jsonl");
-    let trace = File::create_new(&trace_path)
-        .with_context(|| format!("create {}", trace_path.display()))?;
+    let mono_profile = capture.mono || capture.saved;
+    let seed = capture.seed.or(capture.saved.then_some(1));
+    let trace_enabled = !capture.tracy && !mono_profile;
 
     let scratch = tempfile::Builder::new()
         .prefix("openhood-script-boot-scratch-")
@@ -41,17 +56,61 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
     let mut command = Command::new(env::current_exe().context("locate OpenHood executable")?);
     command
         .arg("--script-boot-child")
-        .env("OPENHOOD_NATIVE_TRACE", &trace_path)
         .env("OPENHOOD_BOOT_SCRATCH", scratch.path())
+        .env(
+            "OPENHOOD_BOOT_TIMEOUT_MS",
+            timeout.as_millis().clamp(1, i32::MAX as u128).to_string(),
+        )
         .env_remove("OPENHOOD_NATIVE_TRACE_CLASS")
         .env_remove("OPENHOOD_NATIVE_TRACE_FUNCTION")
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    if trace_enabled {
+        File::create_new(&trace_path)
+            .with_context(|| format!("create {}", trace_path.display()))?;
+        command.env("OPENHOOD_NATIVE_TRACE", &trace_path);
+    } else {
+        command.env_remove("OPENHOOD_NATIVE_TRACE");
+    }
+    if let Some(seed) = seed {
+        command.env("OPENHOOD_BOOT_RANDOM_SEED", seed.to_string());
+    } else {
+        command.env_remove("OPENHOOD_BOOT_RANDOM_SEED");
+    }
     if let Some(world) = world {
         command.env("OPENHOOD_BOOT_WORLD", world);
     } else {
         command.env_remove("OPENHOOD_BOOT_WORLD");
+    }
+    if let Some(save) = &save {
+        command.env("OPENHOOD_BOOT_SAVE", save);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_SAVE");
+    }
+    if capture.tracy {
+        command.env("OPENHOOD_BOOT_PROFILE", "1");
+    } else {
+        command.env_remove("OPENHOOD_BOOT_PROFILE");
+    }
+    let saved_profile_path = directory.join("saved-profile.json");
+    if capture.saved {
+        command.env("OPENHOOD_BOOT_SAVED_PROFILE", &saved_profile_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_SAVED_PROFILE");
+    }
+    let mono_profile_path = directory.join("mono-profile.json");
+    if mono_profile {
+        command.env("OPENHOOD_BOOT_MONO_PROFILE", &mono_profile_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_MONO_PROFILE");
+    }
+    let memory_path = directory.join("process-memory.json");
+    let memory_profile = cfg!(windows) && !trace_enabled;
+    if memory_profile {
+        command.env("OPENHOOD_BOOT_MEMORY_PROFILE", &memory_path);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_MEMORY_PROFILE");
     }
     #[cfg(windows)]
     {
@@ -75,7 +134,18 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
         Stop::Exited(status) => format!("Child failed with {status}"),
         Stop::TimedOut => format!("Child timed out after {:.3} seconds", timeout.as_secs_f64()),
     };
-    writeln!(report, "# Script boot trace\n\n{outcome}.")?;
+    let title = if capture.saved {
+        "Saved game profile"
+    } else {
+        "Script boot trace"
+    };
+    writeln!(report, "# {title}\n\n{outcome}.")?;
+    if capture.saved && !saved_profile_path.is_file() {
+        writeln!(report, "\nNo completed 50-hour profiling window.")?;
+    }
+    if let Some(seed) = seed {
+        writeln!(report, "\nSimulatorRandomSeed: {seed}")?;
+    }
     if let Some(stage) = &stage {
         writeln!(report, "\nLast stage\n\n    {}", stage.escape_debug())?;
     }
@@ -85,14 +155,17 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
             writeln!(report, "    {}", line.escape_debug())?;
         }
     }
-    // Reopen for reading so the writer and reader never share a file cursor.
-    drop(trace);
-    let summary = summarize(
-        BufReader::new(File::open(&trace_path)?),
-        &mut report,
-        matches!(stop, Stop::TimedOut),
-    )
-    .with_context(|| format!("summarize {}", trace_path.display()));
+    let summary = if trace_enabled {
+        summarize(
+            BufReader::new(File::open(&trace_path)?),
+            &mut report,
+            matches!(stop, Stop::TimedOut),
+        )
+        .with_context(|| format!("summarize {}", trace_path.display()))
+    } else {
+        writeln!(report, "\nNative argument tracing disabled for profiling.")?;
+        Ok(())
+    };
     if let Err(error) = &summary {
         writeln!(report, "\nTrace summary failed\n\n    {error:#}")?;
     }
@@ -101,8 +174,67 @@ pub(crate) fn run(output: Option<&Path>, timeout: Duration, world: Option<&Path>
         .with_context(|| format!("publish {}", report_path.display()))?;
     println!("{outcome}.");
     println!("Report: {}", report_path.display());
-    println!("Native trace: {}", trace_path.display());
-    summary
+    if trace_enabled {
+        println!("Native trace: {}", trace_path.display());
+    }
+    summary?;
+    if capture.saved {
+        if !matches!(stop, Stop::Exited(status) if status.success()) {
+            let detail = diagnostic
+                .lines()
+                .find(|line| line.starts_with("Could not restore the selected save: "))
+                .or_else(|| diagnostic.lines().find(|line| line.starts_with("Error: ")))
+                .unwrap_or(&outcome);
+            anyhow::bail!("{detail}\nReport: {}", report_path.display());
+        }
+        ensure!(
+            saved_profile_path.is_file(),
+            "50-hour saved profile was not written. See {}",
+            report_path.display()
+        );
+        println!("Saved profile: {}", saved_profile_path.display());
+    }
+    if mono_profile {
+        ensure!(
+            mono_profile_path.is_file(),
+            "Mono profile was not written. See {}",
+            report_path.display()
+        );
+        println!("Mono profile: {}", mono_profile_path.display());
+    }
+    if memory_profile && memory_path.is_file() {
+        println!("Process memory: {}", memory_path.display());
+    }
+    ensure!(
+        save.is_none() || matches!(stop, Stop::Exited(status) if status.success()),
+        "managed save boot failed. See {}",
+        report_path.display()
+    );
+    Ok(())
+}
+
+fn resolve_save_directory(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+        "pass an absolute path to a .sims3 directory"
+    );
+    let path = path
+        .canonicalize()
+        .context("resolve selected save directory")?;
+    ensure!(path.is_dir(), "selected save path is not a directory");
+    ensure!(
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+        "selected save path resolves outside a .sims3 directory"
+    );
+    ensure!(
+        path.to_str().is_some(),
+        "selected save directory is not valid Unicode"
+    );
+    Ok(path)
 }
 
 #[derive(Clone, Copy)]

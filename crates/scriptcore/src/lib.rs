@@ -9,7 +9,17 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod clock_frame;
 pub mod codegen;
+pub mod particle_frame;
+pub mod saved_camera;
+
+#[cfg(any(native_stubs, test))]
+mod random;
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod profile;
 
 /// Checks the syntax of a world selection before passing it to a resource resolver.
 pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
@@ -35,27 +45,149 @@ pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(native_stubs, test))]
+mod ambient_probes;
+#[cfg(any(native_stubs, test))]
+mod ambient_world;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod boot_events;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+mod catalog_products;
+#[cfg(any(native_stubs, test))]
+mod clip_ids;
+#[cfg(any(native_stubs, test))]
+mod clouds;
+#[cfg(any(native_stubs, test))]
+mod device_config;
+#[cfg(any(native_stubs, test))]
+mod display_levels;
+#[cfg(any(native_stubs, test))]
+mod footprints;
+#[cfg(native_stubs)]
+mod game_locale;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod game_time;
+mod graphics_rules;
+#[cfg(native_stubs)]
+mod key_search;
+#[cfg(any(native_stubs, test))]
+mod lunar_cycle;
+#[cfg(any(native_stubs, test))]
+mod name_guid_lookup;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 mod native;
+#[cfg(any(native_stubs, test))]
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+mod object_audio;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod object_factory;
+#[cfg(any(native_stubs, test))]
+mod pond_water;
+#[cfg(any(native_stubs, test))]
+mod rain_puddles;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod resources;
+#[cfg(any(native_stubs, test))]
+mod road_network;
+#[cfg(any(native_stubs, test))]
+mod roof_volumes;
+#[cfg(any(native_stubs, test))]
+mod room_markers;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod route_lock_bridge;
+#[cfg(any(native_stubs, test))]
+mod routing_obstacles;
+#[cfg(native_stubs)]
+mod save_handles;
+#[cfg(any(native_stubs, test))]
+mod save_resource_scope;
+mod save_slot;
+#[cfg(any(native_stubs, test))]
+mod weather;
+pub use save_slot::SavedLotSelection;
+#[cfg(any(native_stubs, test))]
+mod lot_walls;
+#[cfg(any(native_stubs, test))]
+mod roof_surface;
+#[cfg(any(native_stubs, test))]
+mod save_stream;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod save_stream_bridge;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_event_queues;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod saved_frames;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod saved_lot_detail;
+#[cfg(any(native_stubs, test))]
+mod saved_lot_groups;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod saved_menu_metadata;
+#[cfg(native_stubs)]
+mod saved_native_payloads;
+#[cfg(any(native_stubs, test))]
+mod saved_native_reader;
+#[cfg(any(native_stubs, test))]
+mod saved_routes;
+#[cfg(any(native_stubs, test))]
+mod saved_sacs;
+#[cfg(any(native_stubs, test))]
+mod saved_world_objects;
+#[cfg(native_stubs)]
+mod saved_world_routing;
+#[cfg(any(native_stubs, test))]
+mod scene_ray;
+#[cfg(native_stubs)]
+mod simulator_table;
+#[cfg(any(native_stubs, test))]
+mod sky_time;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod slots;
+#[cfg(any(native_stubs, test))]
+mod sound_arrays;
+#[cfg(any(native_stubs, test))]
+mod sound_callbacks;
+#[cfg(any(native_stubs, test))]
+mod sound_modifiers;
+#[cfg(any(native_stubs, test))]
+mod special_lot_placement;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod tasks;
 #[cfg(native_stubs)]
-mod windows;
+mod time_controller;
+mod travel_settings;
 #[cfg(native_stubs)]
+mod user_tools;
+#[cfg(native_stubs)]
+mod windows;
+// Platform-neutral, so its tests also run on CI hosts without generated stubs.
+#[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod world_load;
+#[cfg(any(native_stubs, test))]
+mod world_name;
 #[cfg(native_stubs)]
-pub(crate) use native::{ansi_argument, bstr_argument, record_native_call, wide_argument};
+pub(crate) use native::{
+    ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,
+};
+#[cfg(native_stubs)]
+pub use saved_native_reader::saved_time_bone_rotation;
 
 static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -99,9 +231,19 @@ impl<W: Write> TraceWriter<W> {
 
     /// Writes one complete JSON line. Returns whether the call passed the filters.
     pub fn append(&self, class: &str, function: &str, arguments: Vec<Value>) -> io::Result<bool> {
+        self.append_lazy(class, function, || arguments)
+    }
+
+    fn append_lazy(
+        &self,
+        class: &str,
+        function: &str,
+        arguments: impl FnOnce() -> Vec<Value>,
+    ) -> io::Result<bool> {
         if !self.matches(class, function) {
             return Ok(false);
         }
+        let arguments = arguments();
 
         // Sample time under the write lock so the file and timestamps share an order.
         let mut output = self
@@ -152,6 +294,7 @@ mod tests {
             let trace = TraceWriter::new(&mut output, filter);
             assert!(!trace.append("Objects", "World_Load", Vec::new())?);
             assert!(!trace.append("World", "World_Ready", Vec::new())?);
+            assert!(!trace.append_lazy("Other", "World_Load", || panic!("filtered arguments"))?);
             assert!(trace.append("World", "World_Load", arguments.clone())?);
         }
 

@@ -1,16 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::Arc,
 };
 
 use anyhow::{ensure, Result};
-use oh_dbpf::Tgi;
 use oh_render::preview::{
-    wgpu, CameraView, GpuImage, GpuMesh, Instance, InstanceBatch, InstanceBuffer, PreviewRenderer,
-    RenderTarget, SceneInstances,
+    wgpu, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch,
+    InstanceBuffer, MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
-use super::{BatchKey, ObjectFrame, ObjectGroup};
+use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame};
+use crate::viewer_data::ColorLod;
+use oh_render::preview::{Influence, Skinning, SkinningPipeline, Vertex};
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -30,8 +32,13 @@ pub struct LotObjectGpu {
     capacity: usize,
     buffer: InstanceBuffer,
     transforms: Vec<Instance>,
-    meshes: BTreeMap<BatchKey, (GpuMesh, u64)>,
-    images: BTreeMap<Tgi, (GpuImage, u64)>,
+    shadow_transforms: Vec<Instance>,
+    meshes: BTreeMap<BatchKey, (GpuMesh, u64, Option<Skinning>)>,
+    skinning: Option<SkinningPipeline>,
+    images: BTreeMap<TextureFrame, (GpuImage, u64)>,
+    reflection_probe: Option<(Arc<GpuCube>, u64)>,
+    mirror_mode: MirrorMode,
+    scene_probe_bytes: u64,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -45,19 +52,123 @@ pub struct PreparedObjectDraw<'a> {
 impl PreparedObjectDraw<'_> {
     /// Borrows the instance stream for drawing alongside structures and terrain.
     pub fn scene_instances(&self) -> SceneInstances<'_> {
+        self.scene_instances_with_individual_draws(false)
+    }
+
+    pub fn scene_instances_with_individual_draws(
+        &self,
+        individual_draws: bool,
+    ) -> SceneInstances<'_> {
         SceneInstances {
             buffer: self.buffer,
             transforms: self.transforms,
             batches: &self.batches,
+            individual_draws,
         }
     }
 }
 
+#[derive(Default)]
+struct DrawPlan {
+    batches: BTreeMap<BatchKey, Range<u32>>,
+    stats: ObjectDrawStats,
+}
+
+struct CachePlan<'a> {
+    meshes: BTreeMap<BatchKey, (&'a ColorLod, Option<&'a PosedClock>)>,
+    images: BTreeMap<TextureFrame, (u64, Option<&'a PreparedTexture>)>,
+    bytes: u64,
+}
+
+/// GPU bytes of object color images, including the mip levels generated on upload.
+fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
+    let parts = (0..lod.fullbright_parts.len()).filter_map(|index| key.fullbright_part(lod, index));
+    let vertex_bytes = if parts.clone().any(|part| part.tint_scale.is_some()) {
+        lod.mesh.vertices.len() as u64 * std::mem::size_of::<[f32; 3]>() as u64
+    } else {
+        0
+    };
+    // Each selected material uses the shared two-vec4 uniform layout.
+    lod.mesh.buffer_bytes() as u64
+        + vertex_bytes
+        + key.clock.map_or(0, |(_, _, joints)| {
+            lod.mesh.vertices.len() as u64 * (size_of::<Vertex>() + size_of::<Influence>()) as u64
+                + joints as u64 * 2 * size_of::<[f32; 16]>() as u64
+        })
+        + parts.count() as u64 * std::mem::size_of::<[f32; 8]>() as u64
+}
+
+impl<'a> CachePlan<'a> {
+    fn draw(
+        &mut self,
+        frame: &'a ObjectFrame,
+        (capacity, budget): (usize, u64),
+        transforms: &mut Vec<Instance>,
+    ) -> DrawPlan {
+        let mut plan = DrawPlan::default();
+        for group in &frame.groups {
+            let count = group.instances.len().min(capacity - transforms.len());
+            if count == 0 {
+                plan.stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            let model = &frame.models[&group.key];
+            let lod = &model.lods[group.lod_index];
+            let key = group.batch_key(model);
+            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
+            let mesh_bytes = if self.meshes.contains_key(&key) {
+                0
+            } else {
+                mesh_bytes(lod, &key)
+            };
+            let images_bytes: u64 = image_keys
+                .iter()
+                .filter(|key| !self.images.contains_key(*key))
+                .map(|&key| frame.planned_image(key).0)
+                .sum();
+            let bytes = self
+                .bytes
+                .saturating_add(mesh_bytes)
+                .saturating_add(images_bytes);
+            if bytes > budget {
+                plan.stats.omitted_by_budget += group.instances.len();
+                continue;
+            }
+            self.bytes = bytes;
+            self.meshes
+                .entry(key.clone())
+                .or_insert((lod, group.clock.as_ref()));
+            for image in image_keys {
+                self.images
+                    .entry(image)
+                    .or_insert_with(|| frame.planned_image(image));
+            }
+            let start = transforms.len() as u32;
+            transforms.extend(
+                group
+                    .instances
+                    .iter()
+                    .take(count)
+                    .map(|instance| instance.transform),
+            );
+            plan.batches.insert(key, start..transforms.len() as u32);
+            plan.stats.omitted_by_budget += group.instances.len() - count;
+        }
+        plan
+    }
+}
+
 impl LotObjectGpu {
+    pub(super) fn resident_static_image(&self, frame: TextureFrame) -> Option<u64> {
+        (frame.key.type_id != oh_formats::types::ANIM)
+            .then(|| self.images.get(&frame).map(|(_, bytes)| *bytes))
+            .flatten()
+    }
+
     /// Reserves instance space inside the given total GPU payload budget.
     pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
         let capacity = capacity as usize;
-        let bytes = capacity.max(1) as u64 * std::mem::size_of::<Instance>() as u64;
+        let bytes = InstanceBuffer::allocation_bytes(capacity, false)?;
         ensure!(
             bytes <= budget,
             "instance buffer exceeds the lot object budget"
@@ -68,9 +179,46 @@ impl LotObjectGpu {
             capacity,
             buffer,
             transforms: Vec::new(),
+            shadow_transforms: Vec::new(),
             meshes: BTreeMap::new(),
+            skinning: None,
             images: BTreeMap::new(),
+            reflection_probe: None,
+            mirror_mode: MirrorMode::Sharp,
+            scene_probe_bytes: 0,
         })
+    }
+
+    pub(in crate::lot_data) fn with_mirror_mode(mut self, mode: MirrorMode) -> Self {
+        self.mirror_mode = mode;
+        self
+    }
+
+    pub(in crate::lot_data) fn set_reflection_probe(
+        &mut self,
+        probe: Arc<GpuCube>,
+        bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.resident_bytes().saturating_add(bytes) <= self.budget,
+            "DefaultSpecProbe exceeds the lot object budget"
+        );
+        self.reflection_probe = Some((probe, bytes));
+        Ok(())
+    }
+
+    pub(in crate::lot_data) fn has_reflection_probe(&self) -> bool {
+        self.reflection_probe.is_some()
+    }
+
+    pub(in crate::lot_data) fn reserve_scene_probe(&mut self, bytes: u64) -> Result<()> {
+        let other_bytes = self.resident_bytes() - self.scene_probe_bytes;
+        ensure!(
+            other_bytes.saturating_add(bytes) <= self.budget,
+            "exterior reflection probe exceeds the lot object budget"
+        );
+        self.scene_probe_bytes = bytes;
+        Ok(())
     }
 
     /// Updates the working set within budget and draws visible groups in one pass.
@@ -102,74 +250,100 @@ impl LotObjectGpu {
         renderer: &PreviewRenderer,
         frame: &ObjectFrame,
     ) -> Result<PreparedObjectDraw<'_>> {
+        let (draw, _) = self.prepare_with_terrain_shadow(gpu, renderer, frame, None)?;
+        Ok(draw)
+    }
+
+    pub(in crate::lot_data) fn prepare_with_terrain_shadow(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        renderer: &PreviewRenderer,
+        frame: &ObjectFrame,
+        shadow: Option<&ObjectFrame>,
+    ) -> Result<(PreparedObjectDraw<'_>, Option<PreparedObjectDraw<'_>>)> {
         let (device, queue) = gpu;
-        let mut stats = ObjectDrawStats::default();
-        let mut plan = BTreeMap::<BatchKey, (Range<u32>, &ObjectGroup)>::new();
-        let mut chosen_images = BTreeSet::new();
-        let mut planned_bytes = self.buffer.bytes();
-        let mut new_bytes = 0;
+        let transform_bytes = InstanceBuffer::allocation_bytes(self.capacity, false)?;
+        let billboard_bytes =
+            InstanceBuffer::allocation_bytes(self.capacity, true)? - transform_bytes;
+        let mut shared = CachePlan {
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            bytes: self.fixed_bytes() - self.buffer.bytes() + transform_bytes,
+        };
         self.transforms.clear();
-        for group in &frame.groups {
-            let count = group
-                .instances
-                .len()
-                .min(self.capacity - self.transforms.len());
-            if count == 0 {
-                stats.omitted_by_budget += group.instances.len();
+        self.shadow_transforms.clear();
+        let limits = (self.capacity, self.budget);
+        let mut main = shared.draw(frame, limits, &mut self.transforms);
+        // Main-view atlas frames have priority over additional shadow casters.
+        let has_billboards = self.buffer.supports_billboards();
+        let fits_billboards = |bytes: u64| {
+            billboard_bytes <= device.limits().max_buffer_size
+                && bytes.saturating_add(billboard_bytes) <= self.budget
+        };
+        let main_billboards = (has_billboards
+            || self.transforms.iter().any(Instance::uses_billboard_frames))
+            && fits_billboards(shared.bytes);
+        if main_billboards {
+            shared.bytes += billboard_bytes;
+        }
+        let shadow = shadow.map(|frame| shared.draw(frame, limits, &mut self.shadow_transforms));
+        let need_billboards = main_billboards
+            || (self
+                .shadow_transforms
+                .iter()
+                .any(Instance::uses_billboard_frames)
+                && fits_billboards(shared.bytes));
+        if !need_billboards {
+            self.buffer.disable_billboards();
+        }
+        let new_buffer_bytes = if need_billboards && !has_billboards {
+            billboard_bytes
+        } else {
+            0
+        };
+        let new_mesh_bytes: u64 = shared
+            .meshes
+            .iter()
+            .filter(|(key, _)| !self.meshes.contains_key(*key))
+            .map(|(key, (lod, _))| mesh_bytes(lod, key))
+            .sum();
+        let new_image_bytes: u64 = shared
+            .images
+            .iter()
+            .filter(|(key, _)| !self.images.contains_key(*key))
+            .map(|(_, (bytes, _))| *bytes)
+            .sum();
+        if self
+            .resident_bytes()
+            .saturating_add(new_mesh_bytes)
+            .saturating_add(new_image_bytes)
+            .saturating_add(new_buffer_bytes)
+            > self.budget
+        {
+            self.meshes.retain(|key, _| shared.meshes.contains_key(key));
+            self.images.retain(|key, _| shared.images.contains_key(key));
+        }
+        if new_buffer_bytes > 0 {
+            self.buffer.enable_billboards(device)?;
+        }
+        for (key, (bytes, data)) in shared.images {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.images.entry(key) {
+                let data = data.ok_or_else(|| {
+                    anyhow::anyhow!("evicted texture still needed by the GPU draw plan")
+                })?;
+                main.stats.texture_uploads += 1;
+                entry.insert((renderer.upload_image(device, queue, data), bytes));
+            }
+        }
+        for (key, (lod, clock)) in shared.meshes {
+            if let Some((_, _, buffers)) = self.meshes.get(&key) {
+                if let (Some(clock), Some(buffers), Some(pipeline)) =
+                    (clock, buffers, &self.skinning)
+                {
+                    pipeline.dispatch(device, queue, buffers, &clock.palette)?;
+                }
                 continue;
             }
-            let model = &frame.models[&group.key];
-            let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
-            let mesh_bytes = model.lods[group.lod_index].mesh.buffer_bytes() as u64;
-            let images_bytes = image_keys
-                .difference(&chosen_images)
-                .map(|key| frame.images[key].data.len() as u64)
-                .sum::<u64>();
-            if planned_bytes + mesh_bytes + images_bytes > self.budget {
-                stats.omitted_by_budget += group.instances.len();
-                continue;
-            }
-            planned_bytes += mesh_bytes + images_bytes;
-            if !self.meshes.contains_key(&key) {
-                new_bytes += mesh_bytes;
-            }
-            new_bytes += image_keys
-                .difference(&chosen_images)
-                .filter(|key| !self.images.contains_key(key))
-                .map(|key| frame.images[key].data.len() as u64)
-                .sum::<u64>();
-            chosen_images.extend(image_keys);
-            let start = self.transforms.len() as u32;
-            self.transforms.extend(
-                group
-                    .instances
-                    .iter()
-                    .take(count)
-                    .map(|instance| instance.transform),
-            );
-            plan.insert(key, (start..self.transforms.len() as u32, group));
-            stats.omitted_by_budget += group.instances.len() - count;
-        }
-        if self.resident_bytes() + new_bytes > self.budget {
-            self.meshes.retain(|key, _| plan.contains_key(key));
-            self.images.retain(|key, _| chosen_images.contains(key));
-        }
-        for key in chosen_images {
-            self.images.entry(key).or_insert_with(|| {
-                let data = &frame.images[&key];
-                stats.texture_uploads += 1;
-                (
-                    renderer.upload_image(device, queue, data),
-                    data.data.len() as u64,
-                )
-            });
-        }
-        for (key, (_, group)) in &plan {
-            if self.meshes.contains_key(key) {
-                continue;
-            }
-            let lod = &frame.models[&group.key].lods[group.lod_index];
             let mut slots = Vec::new();
             let mut indices = BTreeMap::new();
             let assignments: Vec<_> = key
@@ -185,32 +359,585 @@ impl LotObjectGpu {
                 })
                 .collect();
             let materials = renderer.bind_images(slots);
-            let mesh = renderer.upload(device, &lod.mesh, &materials, &assignments)?;
-            self.meshes
-                .insert(key.clone(), (mesh, lod.mesh.buffer_bytes() as u64));
-            stats.mesh_uploads += 1;
+            let (mut mesh, skin) = if let Some(clock) = clock {
+                if self.skinning.is_none() {
+                    self.skinning = Some(SkinningPipeline::new(device)?);
+                }
+                let pipeline = self
+                    .skinning
+                    .as_ref()
+                    .expect("skinning pipeline initialized");
+                let (mesh, buffers) = pipeline.upload(
+                    device,
+                    renderer,
+                    &lod.mesh,
+                    (&materials, &assignments),
+                    &clock.weights()?,
+                    clock.palette.len(),
+                )?;
+                pipeline.dispatch(device, queue, &buffers, &clock.palette)?;
+                (mesh, Some(buffers))
+            } else {
+                (
+                    renderer.upload(device, &lod.mesh, &materials, &assignments)?,
+                    None,
+                )
+            };
+            let parts =
+                (0..lod.fullbright_parts.len()).map(|index| key.fullbright_part(lod, index));
+            if parts
+                .clone()
+                .flatten()
+                .any(|part| part.tint_scale.is_some())
+            {
+                let materials: Vec<_> = parts
+                    .clone()
+                    .map(|part| {
+                        let part = part?;
+                        Some(FullBrightPart {
+                            tint_scale: part.tint_scale?,
+                            bloom_factor: part.bloom_factor,
+                            alpha_threshold: part.alpha_threshold,
+                        })
+                    })
+                    .collect();
+                renderer.set_mesh_fullbright(device, &mut mesh, &lod.vertex_colors, &materials)?;
+            }
+            if parts
+                .clone()
+                .flatten()
+                .any(|part| part.tint_scale.is_none())
+            {
+                let factors: Vec<_> = parts
+                    .map(|part| {
+                        let part = part?;
+                        part.tint_scale.is_none().then_some(part.bloom_factor)
+                    })
+                    .collect();
+                renderer.set_mesh_bloom_factors(device, &mut mesh, &factors)?;
+            }
+            if !lod.mirror_parts.is_empty() {
+                mesh.set_mirror_parts_with_mode(
+                    &lod.mirror_parts,
+                    self.reflection_probe
+                        .as_ref()
+                        .map(|(probe, _)| Arc::clone(probe)),
+                    self.mirror_mode,
+                )?;
+            }
+            let bytes = mesh_bytes(lod, &key);
+            self.meshes.insert(key, (mesh, bytes, skin));
+            main.stats.mesh_uploads += 1;
         }
-        let batches: Vec<_> = plan
+        Ok((
+            self.finish_draw(main, &self.transforms),
+            shadow.map(|plan| self.finish_draw(plan, &self.shadow_transforms)),
+        ))
+    }
+
+    fn finish_draw<'a>(
+        &'a self,
+        plan: DrawPlan,
+        transforms: &'a [Instance],
+    ) -> PreparedObjectDraw<'a> {
+        let DrawPlan { batches, mut stats } = plan;
+        let batches: Vec<_> = batches
             .into_iter()
-            .map(|(key, (instances, _))| InstanceBatch {
+            .map(|(key, instances)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
             })
             .collect();
-        stats.instances = self.transforms.len();
+        stats.instances = transforms.len();
         stats.batches = batches.len();
         stats.resident_bytes = self.resident_bytes();
-        Ok(PreparedObjectDraw {
+        PreparedObjectDraw {
             buffer: &self.buffer,
-            transforms: &self.transforms,
+            transforms,
             batches,
             stats,
-        })
+        }
     }
 
     fn resident_bytes(&self) -> u64 {
-        self.buffer.bytes()
-            + self.meshes.values().map(|(_, bytes)| bytes).sum::<u64>()
+        self.fixed_bytes()
+            + self.meshes.values().map(|(_, bytes, _)| bytes).sum::<u64>()
             + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
+    }
+
+    fn fixed_bytes(&self) -> u64 {
+        self.buffer.bytes()
+            + self.scene_probe_bytes
+            + self
+                .reflection_probe
+                .as_ref()
+                .map_or(0, |(_, bytes)| *bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use oh_assets::AssetServer;
+    use oh_dbpf::Tgi;
+    use oh_formats::types;
+    use oh_vfs::Vfs;
+
+    use super::*;
+    use crate::{
+        lot_data::{
+            demo,
+            objects::{LotObjects, ObjectGroup, ObjectModel},
+        },
+        viewer_data::{PartFullBright, TextureOptions},
+    };
+
+    #[test]
+    fn plans_a_gpu_resident_texture_without_a_cpu_payload() {
+        let key = TextureFrame {
+            key: Tgi {
+                type_id: types::DDS,
+                group: 0,
+                instance: 1,
+            },
+            index: 0,
+        };
+        let mut frame = ObjectFrame::default();
+        frame.resident_images.insert(key, 16);
+        let (bytes, upload) = frame.planned_image(key);
+        assert_eq!(bytes, 16);
+        assert!(upload.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the installed game, Aurora save, and a wgpu adapter"]
+    fn streams_the_aurora_family_lot_within_its_cpu_budget() -> Result<()> {
+        use crate::lot_data::{
+            structures::{BuildingView, RoofVisibility},
+            viewer::{open_lot_with_install, LotFrameOptions},
+        };
+        use anyhow::Context;
+        use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
+        use std::path::Path;
+
+        let package =
+            std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let spec = format!("world:{package}#D063545B:00000000:AE66005049690AF0");
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::PRIMARY;
+        let gpu = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                ..Default::default()
+            }))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, [640, 360]);
+        let budget = 256 << 20;
+        let started = Instant::now();
+        let mut lot = open_lot_with_install(
+            &spec,
+            &[],
+            (Some(Path::new(&game)), None),
+            0,
+            budget,
+            (&device, &queue),
+            &preview,
+        )?;
+        let camera = lot.start.view(target.size)?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let mut cpu_peak = 0;
+        let mut gpu_peak = 0;
+        let mut checkpoint = Instant::now();
+        loop {
+            let (status, _) = lot.draw(
+                (&device, &queue),
+                &preview,
+                &renderer,
+                &target,
+                &camera,
+                &options,
+            )?;
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            cpu_peak = cpu_peak.max(status.cpu_cache_bytes);
+            gpu_peak = gpu_peak.max(status.object_gpu_bytes);
+            assert!(cpu_peak <= budget);
+            if checkpoint.elapsed() >= Duration::from_secs(45) {
+                eprintln!(
+                    "Aurora assets after {:.1}s: {} drawn, {} loading, {} pending, CPU {} resident, GPU {} resident, {} over GPU budget",
+                    started.elapsed().as_secs_f64(), status.drawn, status.loading, status.pending_resources,
+                    status.cpu_cache_bytes, status.object_gpu_bytes, status.over_budget,
+                );
+                checkpoint = Instant::now();
+            }
+            if status.loading == 0 && status.pending_resources == 0 {
+                let budget_failures = status
+                    .issues
+                    .iter()
+                    .filter(|issue| issue.contains("resident asset budget exceeded"))
+                    .count();
+                println!(
+                    "Aurora asset stream {:.2}s, CPU resident peak={cpu_peak}, GPU peak={gpu_peak}, draws={}, placements={}, loads={}, issues={}, over GPU budget={}, resident budget failures={budget_failures}",
+                    started.elapsed().as_secs_f64(),
+                    status.drawn,
+                    status.placed,
+                    status.resource_loads,
+                    status.issues.len(),
+                    status.over_budget,
+                );
+                assert!(status.drawn > 0);
+                assert_eq!(budget_failures, 0);
+                let stable_loads = status.resource_loads;
+                for _ in 0..3 {
+                    let (steady, _) = lot.draw(
+                        (&device, &queue),
+                        &preview,
+                        &renderer,
+                        &target,
+                        &camera,
+                        &options,
+                    )?;
+                    device.poll(wgpu::PollType::wait_indefinitely())?;
+                    assert_eq!(
+                        steady.resource_loads, stable_loads,
+                        "resident GPU textures must not decode again"
+                    );
+                }
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(550),
+                "object assets did not settle ({} loading, {} pending, CPU peak={cpu_peak})",
+                status.loading,
+                status.pending_resources
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fullbright_budget_and_batch_identity_follow_the_selected_diffuse() -> Result<()> {
+        let mesh = demo::courtyard().objects[0].model.0;
+        let mut model = ObjectModel {
+            lods: demo::model(mesh)?.expect("demo model"),
+            radius: 0.,
+        };
+        let texture = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let authored = texture(types::ANIM, 1);
+        let fallback = texture(types::DDS, 2);
+        let mut group = ObjectGroup {
+            clock: None,
+            key: mesh,
+            lod: 0,
+            instances: Vec::new(),
+            lod_index: 0,
+            distance: 0.,
+            diffuse: None,
+            colors: vec![Some(TextureFrame {
+                key: authored,
+                index: 1,
+            })],
+        };
+        let tint_scale = [0.25, 0.5, 0.75];
+        model.lods[0].fullbright_parts = vec![Some(PartFullBright {
+            texture: authored,
+            tint_scale: Some(tint_scale),
+            bloom_factor: 0.,
+            alpha_threshold: Some(1.),
+        })]
+        .into();
+        model.lods[0].placement_diffuse[0] = true;
+        let animated = group.batch_key(&model);
+        let geometry = model.lods[0].mesh.buffer_bytes() as u64;
+        let vertex_bytes = model.lods[0].mesh.vertices.len() as u64 * 12;
+        assert_eq!(
+            animated
+                .fullbright_part(&model.lods[0], 0)
+                .map(|part| (part.tint_scale, part.alpha_threshold)),
+            Some((Some(tint_scale), Some(1.)))
+        );
+        assert_eq!(
+            mesh_bytes(&model.lods[0], &animated),
+            geometry + 32 + vertex_bytes
+        );
+        let legacy_part = model.lods[0].fullbright_parts[0].as_mut().unwrap();
+        legacy_part.tint_scale = None;
+        legacy_part.bloom_factor = 0.5;
+        assert_eq!(mesh_bytes(&model.lods[0], &animated), geometry + 32);
+
+        group.colors[0] = Some(TextureFrame {
+            key: fallback,
+            index: 0,
+        });
+        assert!(group
+            .batch_key(&model)
+            .fullbright_part(&model.lods[0], 0)
+            .is_none());
+        group.diffuse = Some(fallback);
+        assert!(group
+            .batch_key(&model)
+            .fullbright_part(&model.lods[0], 0)
+            .is_none());
+
+        model.lods[0].fullbright_parts[0].as_mut().unwrap().texture = texture(types::TXTC, 3);
+        let replacement = group.batch_key(&model);
+        group.diffuse = None;
+        let unrelated = group.batch_key(&model);
+        assert!(replacement != unrelated);
+        assert_eq!(
+            replacement
+                .fullbright_part(&model.lods[0], 0)
+                .map(|part| part.bloom_factor),
+            Some(0.5)
+        );
+        assert_eq!(mesh_bytes(&model.lods[0], &unrelated), geometry);
+
+        model.lods[0].fullbright_parts[0] = None;
+        assert!(replacement.fullbright_part(&model.lods[0], 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn camera_budget_reuses_shared_casters_and_skips_additional_meshes() -> Result<()> {
+        let assets = demo::open_assets(
+            Vfs::new(Vec::new())?,
+            1,
+            8 * 1024 * 1024,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 64,
+            },
+        )?;
+        let camera = CameraView::look_at([5., 3., 12.], [5., 3., 5.], 1., [0.1, 40.])?;
+        let load_frame = |model| -> Result<ObjectFrame> {
+            let mut lot = demo::courtyard();
+            lot.objects
+                .retain(|object| object.model.0.instance == model);
+            lot.objects.truncate(1);
+            lot.objects[0].position = [5., 0., 5.];
+            wait_for_draw(&assets, LotObjects::new(&lot, 32.)?, &camera)
+        };
+        let main_frame = load_frame(1)?;
+        let extra_caster = load_frame(2)?;
+        let mut cache = CachePlan {
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            bytes: 0,
+        };
+        let mut camera_transforms = Vec::new();
+        let main = cache.draw(&main_frame, (1, u64::MAX), &mut camera_transforms);
+        let budget = cache.bytes;
+        let mut caster_transforms = Vec::new();
+        let shared = cache.draw(&main_frame, (1, budget), &mut caster_transforms);
+        assert_eq!(shared.stats.omitted_by_budget, 0);
+        assert_eq!(caster_transforms.len(), 1);
+        caster_transforms.clear();
+        let shadow = cache.draw(&extra_caster, (1, budget), &mut caster_transforms);
+        assert_eq!(shadow.stats.omitted_by_budget, 1);
+        assert!(caster_transforms.is_empty());
+        assert_eq!(camera_transforms.len(), 1);
+        assert_eq!(main.stats.omitted_by_budget, 0);
+        assert_eq!(cache.meshes.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed P01 packages, the saved Aurora Skies world and a GPU"]
+    fn saved_alarm_clock_updates_only_its_own_gpu_vertices() -> Result<()> {
+        use crate::lot_data::{
+            installed,
+            objects::{open_assets, ClockPose},
+        };
+        use anyhow::Context;
+        use glam::{Quat, Vec3};
+        use oh_vfs::{GameInstall, Source};
+        use std::path::PathBuf;
+
+        let world = PathBuf::from(
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved world")?,
+        );
+        let game =
+            PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("missing installation")?);
+        let mut sources = GameInstall::discover_with_user_content(&game, None)?
+            .sources()
+            .to_vec();
+        sources.push(Source::new(&world, 0));
+        let vfs = Vfs::new(sources)?;
+        let mut lot = installed::read_lot(&world, "D063545B:00000000:AE660050496909A0".parse()?)?;
+        let _ = lot.catalog.attachments.apply(&mut lot.spec, &vfs);
+        let guid = 0xae66_0050_4bbb_9fe0;
+        let other = guid ^ (1u64 << 48);
+        let mut ids = lot.catalog.object_appearance.native_ids;
+        let id = *ids
+            .iter()
+            .find(|(_, value)| **value == guid)
+            .context("missing saved GUID")?
+            .0;
+        lot.spec.objects.retain(|object| object.id == id);
+        let saved = lot
+            .spec
+            .objects
+            .first()
+            .context("missing rendered clock placement")?;
+        assert_eq!(saved.model.0.instance, 0x518);
+        let mut control = saved.clone();
+        control.id = u32::MAX;
+        ids.insert(control.id, other);
+        lot.spec.objects.push(control);
+        let mut objects = LotObjects::new(&lot.spec, 32.)?;
+        objects.bind_native_ids(&ids);
+        let center = objects.placements[0].position;
+        let camera = CameraView::look_at(
+            (center + Vec3::Z * 2.).to_array(),
+            center.to_array(),
+            1.,
+            [0.01, 30.],
+        )?;
+        let assets = open_assets(
+            vfs,
+            2,
+            128 << 20,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 2048,
+            },
+        )?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let renderer = PreviewRenderer::new(&device, &queue);
+        let mut gpu = LotObjectGpu::new(&device, 2, 128 << 20)?;
+        for (n, world_seconds) in [0.0_f32, 900.0, 44_148.8].into_iter().enumerate() {
+            let angle = |period_minutes: f32| {
+                -std::f32::consts::TAU * ((world_seconds / (period_minutes * 60.0)) % 1.0)
+            };
+            let rig = "8EAF13DE:00000000:47FE78D410D24705".parse()?;
+            objects.set_clock_poses(&[ClockPose {
+                guid,
+                rig,
+                rotations: vec![
+                    (0x257e78e0, Quat::from_rotation_z(angle(60.)).to_array()),
+                    (0x4ee4847a, Quat::from_rotation_z(angle(720.)).to_array()),
+                ],
+            }]);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let frame = loop {
+                let frame = objects.update(&assets, &camera);
+                if frame.groups.len() == 2 {
+                    break frame;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "clock failed to load: {:?}",
+                    frame.objects
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let group = frame.groups.iter().find(|g| g.clock.is_some()).unwrap();
+            let model = &frame.models[&group.key];
+            let lod = &model.lods[group.lod_index];
+            let key = group.batch_key(model);
+            let clock = group.clock.as_ref().unwrap();
+            let prepared = gpu.prepare((&device, &queue), &renderer, &frame)?;
+            assert_eq!(prepared.stats.instances, 2);
+            assert_eq!(prepared.stats.batches, 2);
+            assert_eq!(prepared.stats.mesh_uploads, if n == 0 { 2 } else { 0 });
+            let buffers = gpu.meshes[&key].2.as_ref().unwrap();
+            assert_eq!(
+                gpu.meshes
+                    .values()
+                    .filter(|(_, _, skin)| skin.is_some())
+                    .count(),
+                1
+            );
+            let size = size_of_val(lod.mesh.vertices.as_slice()) as u64;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("P01 clock readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(buffers.vertices(), 0, &readback, 0, size);
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let bytes = slice.get_mapped_range()?;
+            let actual: &[Vertex] = bytemuck::cast_slice(&bytes);
+            let mut moved = 0;
+            for ((vertex, bind), (bones, weights)) in actual
+                .iter()
+                .zip(&lod.mesh.vertices)
+                .zip(clock.skin.influences())
+            {
+                let pos = Vec3::from_array(bind.position);
+                let normal = Vec3::from_array(bind.normal);
+                let mut expected = pos;
+                let mut expected_normal = normal;
+                if weights.iter().any(|&w| w > 0.) {
+                    expected = Vec3::ZERO;
+                    expected_normal = Vec3::ZERO;
+                    for (&bone, &weight) in bones.iter().zip(weights) {
+                        let matrix = clock.palette[bone as usize];
+                        expected += matrix.transform_point3(pos) * weight;
+                        expected_normal +=
+                            matrix.inverse().transpose().transform_vector3(normal) * weight;
+                    }
+                    expected_normal = expected_normal.normalize_or_zero();
+                }
+                assert!(Vec3::from_array(vertex.position).abs_diff_eq(expected, 1e-5));
+                assert!(Vec3::from_array(vertex.normal).abs_diff_eq(expected_normal, 1e-5));
+                assert_eq!(vertex.uv, bind.uv);
+                moved += usize::from(!Vec3::from_array(vertex.position).abs_diff_eq(pos, 1e-5));
+            }
+            eprintln!(
+                "{} at {world_seconds}s: {moved}/{} vertices moved",
+                adapter.get_info().name,
+                actual.len()
+            );
+            if n == 0 {
+                assert_eq!(moved, 0);
+            } else {
+                assert!((30..=38).contains(&moved), "{moved} moved clock vertices");
+            }
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
+        Ok(())
+    }
+
+    fn wait_for_draw(
+        assets: &AssetServer,
+        mut objects: LotObjects,
+        camera: &CameraView,
+    ) -> Result<ObjectFrame> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = objects.update(assets, camera);
+            if !frame.groups.is_empty() {
+                return Ok(frame);
+            }
+            ensure!(Instant::now() < deadline, "demo object did not load");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

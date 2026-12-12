@@ -2,7 +2,9 @@ use std::ops::Range;
 
 use oh_dbpf::Tgi;
 
-use super::{ibuf, material::Material, mlod, modl::Lod, vbuf, vrtf, Error, Rcol};
+use super::{
+    ibuf, material::Material, mlod, modl::Lod, vbuf, vrtf, Error, Rcol, FULL_BRIGHT_SHADER,
+};
 
 /// A named texture parameter pointing at a package resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,21 @@ pub struct MeshPart {
     pub textures: Vec<TextureBinding>,
 }
 
+/// Parameters from the selected FullBright MATD and its vertex declaration.
+#[derive(Debug)]
+pub struct FullBrightMaterial {
+    /// Authored BloomFactor when usable.
+    pub bloom_factor: Option<f32>,
+    /// First diffuse texture referenced by this MATD.
+    pub diffuse: Option<Tgi>,
+    /// Whether the VRTF declares COLOR0, including unsupported declarations.
+    pub has_color: bool,
+    /// Authored VertexColorScale when the part has a supported COLOR0 declaration.
+    pub vertex_color_scale: Option<[f32; 3]>,
+    /// Authored AlphaMaskThreshold, independent of runtime alpha test state.
+    pub alpha_threshold: Option<f32>,
+}
+
 /// Neutral triangle geometry in the source coordinate system.
 #[derive(Debug, Default)]
 pub struct Mesh {
@@ -37,6 +54,9 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     /// Primary UV channel per vertex, zero if the layout omits UVs.
     pub uvs: Vec<[f32; 2]>,
+    /// FullBright COLOR0 values aligned to the positions, white for other vertices.
+    /// Empty when the mesh has no supported FullBright colors.
+    pub vertex_colors: Vec<[f32; 3]>,
     /// Triangle-list indices into all vertex arrays.
     pub indices: Vec<u32>,
     /// Distinct material references.
@@ -45,8 +65,59 @@ pub struct Mesh {
     pub texture_refs: Vec<Tgi>,
     /// Mesh groups with their index ranges and material bindings.
     pub parts: Vec<MeshPart>,
+    /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
+    pub part_shaders: Vec<Option<u32>>,
+    /// Selected FullBright materials by part ordinal, with trailing absences omitted.
+    pub part_full_bright: Vec<Option<FullBrightMaterial>>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
+}
+
+impl Mesh {
+    /// Returns the default MATD shader for a decoded part when available.
+    pub fn part_shader(&self, index: usize) -> Option<u32> {
+        self.part_shaders.get(index).copied().flatten()
+    }
+
+    /// Returns the default FullBright material's authored BloomFactor for a decoded part.
+    pub fn part_bloom_factor(&self, index: usize) -> Option<f32> {
+        self.part_full_bright.get(index)?.as_ref()?.bloom_factor
+    }
+
+    /// Returns the diffuse key from the same MATD that supplied the part's BloomFactor.
+    pub fn part_bloom_texture(&self, index: usize) -> Option<Tgi> {
+        let material = self.part_full_bright.get(index)?.as_ref()?;
+        material.bloom_factor?;
+        material.diffuse
+    }
+
+    /// Returns the first valid diffuse key from the selected FullBright MATD.
+    pub fn part_full_bright_texture(&self, index: usize) -> Option<Tgi> {
+        self.part_full_bright.get(index)?.as_ref()?.diffuse
+    }
+
+    /// Returns the selected FullBright MATD's authored AlphaMaskThreshold.
+    pub fn part_full_bright_alpha_threshold(&self, index: usize) -> Option<f32> {
+        self.part_full_bright.get(index)?.as_ref()?.alpha_threshold
+    }
+
+    /// Returns the authored FullBright VertexColorScale for a part with supported COLOR0.
+    pub fn part_vertex_color_scale(&self, index: usize) -> Option<[f32; 3]> {
+        self.part_full_bright
+            .get(index)?
+            .as_ref()?
+            .vertex_color_scale
+    }
+
+    /// Returns the FullBright tint scale, white for parts without a COLOR0 declaration.
+    pub fn part_full_bright_tint(&self, index: usize) -> Option<[f32; 3]> {
+        let material = self.part_full_bright.get(index)?.as_ref()?;
+        if material.has_color {
+            material.vertex_color_scale
+        } else {
+            Some([1.0; 3])
+        }
+    }
 }
 
 pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
@@ -71,6 +142,12 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         let source_indices = index.read(group.start_index, count)?;
         let bias = rebasing_offset(&source_indices, &group)?;
         let material = Material::load(graph, group.material, group.scale_material)?;
+        let full_bright = material.surface.shader == Some(FULL_BRIGHT_SHADER);
+        let (has_color, color) = if full_bright {
+            format.color0()
+        } else {
+            (false, None)
+        };
 
         let vertex_bytes = group
             .vertex_count
@@ -87,7 +164,14 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             u32::try_from(group.vertex_count).map_err(|_| Error::Invalid("vertex count"))?;
         base.checked_add(count)
             .ok_or(Error::Invalid("vertex count"))?;
-        append_vertices(&mut mesh, &format, stream, &material, group.vertex_count)?;
+        append_vertices(
+            &mut mesh,
+            &format,
+            stream,
+            &material,
+            color,
+            group.vertex_count,
+        )?;
 
         let start = mesh.indices.len();
         let to_local = |index| base + (index - bias);
@@ -122,6 +206,17 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.materials.iter().copied());
         mesh.texture_refs
             .extend(material.textures.iter().map(|binding| binding.texture));
+        mesh.part_shaders.push(material.surface.shader);
+        if full_bright {
+            mesh.part_full_bright.resize_with(mesh.parts.len(), || None);
+            mesh.part_full_bright.push(Some(FullBrightMaterial {
+                bloom_factor: material.surface.bloom_factor,
+                diffuse: material.surface.diffuse,
+                has_color,
+                vertex_color_scale: color.and(material.surface.vertex_color_scale),
+                alpha_threshold: material.surface.alpha_threshold,
+            }));
+        }
         mesh.parts.push(MeshPart {
             name: group.name,
             flags: group.flags,
@@ -146,7 +241,7 @@ fn index_count(primitive: u8, count: usize) -> Result<usize, Error> {
     .ok_or(Error::Invalid("primitive count"))
 }
 
-fn rebasing_offset(indices: &[u32], group: &mlod::Group) -> Result<u32, Error> {
+pub(super) fn rebasing_offset(indices: &[u32], group: &mlod::Group) -> Result<u32, Error> {
     let count = group.vertex_count;
     let min = indices.iter().copied().min().unwrap_or(0) as usize;
     let max = indices.iter().copied().max().unwrap_or(0) as usize;
@@ -163,6 +258,7 @@ fn append_vertices(
     format: &vrtf::Layout,
     stream: &[u8],
     material: &Material,
+    color: Option<&vrtf::Element>,
     count: usize,
 ) -> Result<(), Error> {
     let position = format.channel(0).ok_or(Error::Invalid("VRTF position"))?;
@@ -171,6 +267,14 @@ fn append_vertices(
     mesh.positions.try_reserve(count)?;
     mesh.normals.try_reserve(count)?;
     mesh.uvs.try_reserve(count)?;
+    if color.is_some() && mesh.vertex_colors.is_empty() {
+        mesh.vertex_colors.try_reserve(mesh.positions.len())?;
+        mesh.vertex_colors.resize(mesh.positions.len(), [1.0; 3]);
+    }
+    let retain_colors = color.is_some() || !mesh.vertex_colors.is_empty();
+    if retain_colors {
+        mesh.vertex_colors.try_reserve(count)?;
+    }
     for vertex in stream.chunks_exact(format.stride) {
         let [x, y, z, _] = position.decode(vertex, material.packed_uv_scale)?;
         let [nx, ny, nz, _] = normal
@@ -188,6 +292,100 @@ fn append_vertices(
         mesh.uvs.push(std::array::from_fn(|i| {
             [u, v][i] * material.uv_scale[i] + material.uv_offset[i]
         }));
+        if retain_colors {
+            let rgb = color
+                .map(|entry| entry.decode_color(vertex))
+                .transpose()?
+                .unwrap_or([1.0; 3]);
+            mesh.vertex_colors.push(rgb);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_bright_colors_are_bgra_and_other_vertices_remain_white() -> Result<(), Error> {
+        let mut mesh = Mesh::default();
+        let mut layout = vrtf::Layout {
+            stride: 16,
+            elements: vec![
+                vrtf::Element {
+                    usage: 0,
+                    index: 0,
+                    format: 2,
+                    offset: 0,
+                },
+                vrtf::Element {
+                    usage: 6,
+                    index: 1,
+                    format: 5,
+                    offset: 12,
+                },
+                vrtf::Element {
+                    usage: 6,
+                    index: 0,
+                    format: 5,
+                    offset: 12,
+                },
+            ],
+        };
+        let mut vertex = [0; 16];
+        vertex[12..].copy_from_slice(&[17, 61, 207, 87]);
+        let material = Material::default();
+        append_vertices(&mut mesh, &layout, &vertex, &material, None, 1)?;
+        assert!(mesh.vertex_colors.is_empty());
+        let (has_color, color) = layout.color0();
+        assert!(has_color);
+        let color = color.expect("COLOR0");
+        assert_eq!(color.index, 0);
+        assert!(color.decode_color(&vertex[..15]).is_err());
+        append_vertices(&mut mesh, &layout, &vertex, &material, Some(color), 1)?;
+        append_vertices(&mut mesh, &layout, &vertex, &material, None, 1)?;
+        assert_eq!(mesh.vertex_colors.len(), mesh.positions.len());
+        assert_eq!(
+            mesh.vertex_colors,
+            [[1.0; 3], [207., 61., 17.].map(|c| c / 255.), [1.0; 3]]
+        );
+
+        layout.elements[2].offset = 13;
+        let (has_color, color) = layout.color0();
+        assert!(has_color);
+        assert!(color.is_none());
+        append_vertices(&mut mesh, &layout, &vertex, &material, color, 1)?;
+        assert_eq!(mesh.vertex_colors.len(), mesh.positions.len());
+        assert_eq!(mesh.vertex_colors[3], [1.0; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_missing_vertex_colors_from_unusable_authored_scale() {
+        let full_bright = |has_color, vertex_color_scale| {
+            Some(FullBrightMaterial {
+                bloom_factor: None,
+                diffuse: None,
+                has_color,
+                vertex_color_scale,
+                alpha_threshold: None,
+            })
+        };
+        let mesh = Mesh {
+            part_full_bright: vec![
+                None,
+                full_bright(false, None),
+                full_bright(true, None),
+                full_bright(true, Some([0.0; 3])),
+            ],
+            ..Mesh::default()
+        };
+        assert_eq!(mesh.part_full_bright_tint(0), None);
+        assert_eq!(mesh.part_full_bright_tint(1), Some([1.0; 3]));
+        assert_eq!(mesh.part_vertex_color_scale(1), None);
+        assert_eq!(mesh.part_full_bright_tint(2), None);
+        assert_eq!(mesh.part_full_bright_tint(3), Some([0.0; 3]));
+        assert_eq!(mesh.part_vertex_color_scale(3), Some([0.0; 3]));
+    }
 }

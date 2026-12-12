@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -11,16 +12,28 @@ namespace OpenHood.Compat
     /// <summary>Runs managed actions on threads that cooperate with the native scheduler.</summary>
     public static class ManagedTaskBridge
     {
-        private const int DriveTimeoutMillis = 5000;
         private static readonly object dispatchSync = new object();
         private static readonly object traceSync = new object();
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
+        private static readonly TickPublisher tickPublisher = PublishSimClockTick;
+        private static FieldInfo simClockTick;
+        private static Func<float?> sampleCalendar;
+        private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
+        [ThreadStatic] private static ulong restoringBeforeFirstPermit;
+
+        internal static bool IsInitialRestore(ulong id)
+        {
+            return id != 0 && restoringBeforeFirstPermit == id;
+        }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int LegacyRegistration(IntPtr proxy, ulong id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int TickPublisher(ulong tick);
 
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
         public static bool EnableLegacyRegistration()
@@ -30,21 +43,115 @@ namespace OpenHood.Compat
             return true;
         }
 
+        internal static void EnableSimClock(Type simClockType)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
+            FieldInfo field = simClockType.GetField("sSimTickCnt", flags);
+            if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
+                throw new MissingFieldException(simClockType.FullName, "sSimTickCnt");
+
+            var sample = BindCalendar(simClockType);
+
+            // Finish initialization before reflection can run under the native scheduler lock.
+            RuntimeHelpers.RunClassConstructor(simClockType.TypeHandle);
+            IntPtr callback = Marshal.GetFunctionPointerForDelegate(tickPublisher);
+            lock (dispatchSync)
+            {
+                if (simClockTick != null)
+                    throw new InvalidOperationException("The managed simulation clock is already bound.");
+                Volatile.Write(ref simClockTick, field);
+                try
+                {
+                    RequireSuccess(Native.SetTickPublisher(callback), "bind managed simulation clock");
+                    Volatile.Write(ref sampleCalendar, sample);
+                }
+                catch
+                {
+                    Volatile.Write(ref simClockTick, null);
+                    throw;
+                }
+            }
+        }
+
+        private static int PublishSimClockTick(ulong tick)
+        {
+            try
+            {
+                Volatile.Read(ref simClockTick).SetValue(null, checked((long)tick));
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref firstClockFailure, error, null);
+                return -1;
+            }
+        }
+
+        private static Func<float?> BindCalendar(Type clock)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static;
+            var property = clock.GetProperty("CurrentTicks", flags | BindingFlags.Public,
+                null, typeof(long), Type.EmptyTypes, null);
+            if (property == null || property.GetGetMethod(true) == null)
+                throw new MissingMemberException(clock.FullName, "CurrentTicks");
+            var ticks = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), property.GetGetMethod(true));
+            var owner = clock.Assembly.GetType("Sims3.Gameplay.Utilities.SimClockUtils", true);
+            var singleton = owner.GetField("sSingleton", flags | BindingFlags.NonPublic);
+            if (singleton == null || singleton.FieldType != owner)
+                throw new MissingFieldException(owner.FullName, "sSingleton");
+            return () => singleton.GetValue(null) == null ? (float?)null : SecondsOfDay(ticks());
+        }
+
+        // The original world clock takes the signed day remainder before rounding to float.
+        internal static float SecondsOfDay(long currentTicks)
+        {
+            return (currentTicks % 54000L) * 1.6f;
+        }
+
+        private static float? SampleWorldSeconds()
+        {
+            var sample = Volatile.Read(ref sampleCalendar);
+            return sample == null ? null : sample();
+        }
+
+        internal static float WorldSecondsOfDay()
+        {
+            var seconds = SampleWorldSeconds();
+            if (!seconds.HasValue)
+                throw new InvalidOperationException("The managed calendar clock is unavailable.");
+            return seconds.Value;
+        }
+
+        internal static void VerifySimClock()
+        {
+            FieldInfo field = Volatile.Read(ref simClockTick);
+            if (field == null || (long)field.GetValue(null) != Now())
+                throw new InvalidOperationException("The managed simulation clock differs from the scheduler.");
+        }
+
         /// <summary>Registers an action and starts a worker that waits for its first permit.</summary>
         public static void Start(ulong id, Action action)
         {
+            StartParked(id, action);
+        }
+
+        internal static Thread StartParked(ulong id, Action action)
+        {
             if (id == 0)
                 throw new ArgumentOutOfRangeException("id");
-            StartCore(id, action, null);
+            Thread worker;
+            StartCore(id, action, null, out worker);
+            return worker;
         }
 
         /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
         public static ulong StartManaged(Action action)
         {
-            return StartCore(0, action, null);
+            Thread worker;
+            return StartCore(0, action, null, out worker);
         }
 
-        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId)
+        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker)
         {
             if (action == null)
                 throw new ArgumentNullException("action");
@@ -69,8 +176,7 @@ namespace OpenHood.Compat
                 {
                     if (assignId != null)
                         assignId(id);
-                    var worker = new Thread(() => Run(id, action)) { IsBackground = true };
-                    worker.Start();
+                    worker = StartWorker(id, action);
                     return id;
                 }
                 catch
@@ -81,26 +187,145 @@ namespace OpenHood.Compat
             }
         }
 
+        private static Thread StartWorker(ulong id, Action action)
+        {
+            var worker = new Thread(() => Run(id, action)) { IsBackground = true };
+            worker.Start();
+            return worker;
+        }
+
+        internal static void RunInitialization(ulong id, Action callback)
+        {
+            var worker = new System.Threading.Tasks.Task(() => Run(id, callback));
+            lock (dispatchSync)
+            {
+                RequireSuccess(Native.RegisterInitialization(id), "grant initialization permit");
+                try
+                {
+                    worker.Start(System.Threading.Tasks.TaskScheduler.Default);
+                }
+                catch
+                {
+                    Native.Abandon(id);
+                    throw;
+                }
+            }
+            int timeout = StartupTimeoutMillis();
+            if (Native.WaitUntilIdle((uint)timeout) != 1)
+                throw new TimeoutException("The PostLoad worker did not release its permit.");
+            int suspended = Native.Cancel(id);
+            if (!worker.Wait(timeout))
+                throw new TimeoutException("The PostLoad worker did not finish after its permit ended.");
+            CheckFailures();
+            if (suspended != 0)
+                throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
+        }
+
+        internal static Thread RestoreBeforeFirstPermit(ulong id, Action action, Func<bool> restore)
+        {
+            lock (dispatchSync)
+            {
+                if (id == 0 || restoringBeforeFirstPermit != 0)
+                    throw new InvalidOperationException("Invalid initial task restore.");
+                RequireSuccess(Native.RegisterWaiting(id), "reserve saved worker");
+                restoringBeforeFirstPermit = id;
+                try
+                {
+                    // A rejected stack starts its worker from the entry, as an object without a saved stack.
+                    if ((!restore() || !SavedTaskResume.IsScheduled(id)) && !SavedTaskResume.StartFresh(id))
+                        throw new InvalidOperationException("The rejected saved task cannot start: " + id + ".");
+                    return StartWorker(id, action);
+                }
+                catch
+                {
+                    SavedTaskResume.Discard(id);
+                    Native.Abandon(id);
+                    throw;
+                }
+                finally
+                {
+                    restoringBeforeFirstPermit = 0;
+                }
+            }
+        }
+
+        internal static void RetireParked(ulong id, Thread worker)
+        {
+            if (worker.IsAlive)
+            {
+                if (Native.Cancel(id) < 0 || !worker.Join(StartupTimeoutMillis()))
+                    throw new InvalidOperationException("A saved worker could not be retired: " + id + ".");
+            }
+            SavedTaskResume.Discard(id);
+        }
+
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
         public static int AdvanceTo(long through)
         {
-            return AdvanceAtMost(through, int.MaxValue);
+            return Advance("live", through, int.MaxValue, TaskPassBudget.LivePassMillis(), TaskPassBudget.HangMillis(), null);
         }
 
-        internal static int AdvanceAtMost(long through, int dispatchLimit)
+        /// <summary>Summarizes the durations of the dispatch passes so far.</summary>
+        public static string PassProfile()
+        {
+            return TaskPassProfile.Shared.Summary();
+        }
+
+        /// <summary>Budget for world load, initialization and activation passes.</summary>
+        internal static int StartupTimeoutMillis()
+        {
+            return TaskPassBudget.LoadPassMillis();
+        }
+
+        /// <summary>Runs a load pass with at most <paramref name="dispatchLimit"/> permits.</summary>
+        internal static int AdvanceAtMost(long through, int dispatchLimit, int timeoutMillis)
+        {
+            return Advance("load", through, dispatchLimit, timeoutMillis, timeoutMillis, null);
+        }
+
+        internal static int AdvanceSavedActivation(long through, int dispatchLimit, int timeoutMillis, Func<bool> enteredLiveState)
+        {
+            if (enteredLiveState == null)
+                throw new ArgumentNullException("enteredLiveState");
+            if (!BootTrace.HasPendingSavedActivation())
+                throw new InvalidOperationException("The saved scene is not awaiting activation.");
+            return Advance("activation", through, dispatchLimit, timeoutMillis, timeoutMillis, enteredLiveState);
+        }
+
+        private static int Advance(string kind, long through, int dispatchLimit, int timeoutMillis, int hangMillis,
+            Func<bool> enteredLiveState)
         {
             if (through < 0)
                 throw new ArgumentOutOfRangeException("through");
+            if (enteredLiveState == null && BootTrace.HasPreparedSave())
+                throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
-            while (count < dispatchLimit)
+            try
+            {
+                return DispatchPass(through, dispatchLimit, timeoutMillis, hangMillis, enteredLiveState, timer, ref count);
+            }
+            finally
+            {
+                TaskPassProfile.Shared.Record(kind, through, count, timer.ElapsedMilliseconds);
+            }
+        }
+
+        // Load and activation passes may run one long world-loading task, so
+        // their worker wait is the pass budget. Live passes cap each worker by
+        // the hang limit to report a deadlock without waiting for the budget.
+        private static int DispatchPass(long through, int dispatchLimit, int timeoutMillis, int hang,
+            Func<bool> enteredLiveState, Stopwatch timer, ref int count)
+        {
+            while (count < dispatchLimit && (enteredLiveState == null || !enteredLiveState()))
             {
                 CheckFailures();
-                long remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
+                long remaining = timeoutMillis - timer.ElapsedMilliseconds;
                 if (remaining <= 0)
-                    throw new TimeoutException("Managed schedule did not reach the requested tick.");
+                    throw new TimeoutException("Managed schedule did not reach tick " + through
+                        + " within its " + timeoutMillis + " ms pass budget.");
 
                 ulong id;
                 lock (dispatchSync)
@@ -108,12 +333,17 @@ namespace OpenHood.Compat
                 if (id == 0)
                     return count;
                 if (id == ulong.MaxValue)
+                {
+                    CheckFailures();
                     throw new InvalidOperationException("Native scheduler rejected dispatch.");
+                }
 
-                remaining = DriveTimeoutMillis - timer.ElapsedMilliseconds;
-                int idle = Native.WaitUntilIdle((uint)Math.Max(0, remaining));
+                remaining = timeoutMillis - timer.ElapsedMilliseconds;
+                uint wait = TaskPassBudget.WorkerWait(remaining, hang);
+                int idle = Native.WaitUntilIdle(wait);
                 if (idle == 0)
-                    throw new TimeoutException("Managed task did not release its permit.");
+                    throw new TimeoutException("Managed task " + id + " did not release its permit within "
+                        + wait + " ms" + (hang < timeoutMillis && wait >= hang ? " (hang limit)." : " (pass budget)."));
                 RequireSuccess(idle, "wait for worker");
                 count = checked(count + 1);
             }
@@ -142,6 +372,56 @@ namespace OpenHood.Compat
             if (status == 0 && CurrentTask() == 0)
                 throw new TaskCancelled();
             RequireSuccess(status, "sleep");
+        }
+
+        /// <summary>Reports the original task's frame result after its selected lot has rendered.</summary>
+        public static void WaitForFrameEvaluation(Delegate callback)
+        {
+            WaitForSelectedFrame(callback, BootTrace.SavedHouseholdLot());
+        }
+
+        private static void WaitForSelectedFrame(Delegate callback, ulong lotId)
+        {
+            ulong id = CurrentTask();
+            var seconds = SampleWorldSeconds();
+            int result = seconds.HasValue ? Native.WaitTimedSavedFrame(lotId, seconds.Value)
+                : Native.WaitSavedFrame(lotId);
+            if (result == -1)
+                throw new TaskCancelled();
+            if (result < 0)
+                throw new InvalidOperationException("The registered renderer did not complete the saved-lot frame.");
+            callback.DynamicInvoke(id, result == 1, 4, false);
+        }
+
+        /// <summary>Delivers the lot monitor's Boolean to the original waiting task.</summary>
+        public static void WaitForDetailedLots(Delegate callback, ulong lotId, uint flags)
+        {
+            ulong id = CurrentTask();
+            int result = Native.WaitDetailedLots(lotId, flags);
+            if (result == -1)
+                throw new TaskCancelled();
+            if (result == -3)
+                throw new NotSupportedException("Unverified detailed-lot state for lot "
+                    + lotId.ToString("X16") + ", flags " + flags.ToString("X8") + ".");
+            if (result < 0)
+                throw new InvalidOperationException("The world cannot evaluate the requested detailed lots.");
+            callback.DynamicInvoke(id, result == 1, 4, false);
+        }
+
+        /// <summary>Delivers scene readiness for the masked objects to the original waiting task.</summary>
+        public static void WaitForSceneReadiness(uint mask, Delegate callback)
+        {
+            const uint SimMask = 0x00200000;
+            ulong id = CurrentTask();
+            // TS3W waits for scene nodes of the masked types whose model is still building.
+            // OpenHood builds no Sim models, so every restored Sim stays in that state.
+            uint pending = mask == uint.MaxValue || (mask & SimMask) != 0 ? BootTrace.SavedSimObjects() : 0;
+            int result = Native.WaitSceneReadiness(pending);
+            if (result == -1)
+                throw new TaskCancelled();
+            if (result != 1)
+                throw new InvalidOperationException("The world cannot evaluate scene readiness.");
+            callback.DynamicInvoke(id, true, 4, false);
         }
 
         /// <summary>Queues a suspended worker at the current tick.</summary>
@@ -236,11 +516,12 @@ namespace OpenHood.Compat
                     object previous = objectId.GetValue(task, null);
                     try
                     {
+                        Thread worker;
                         StartCore(0, action, assigned =>
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
-                        });
+                        }, out worker);
                     }
                     catch
                     {
@@ -284,6 +565,7 @@ namespace OpenHood.Compat
                 {
                     try
                     {
+                        SavedTaskResume.Discard(id);
                         int status = Native.Finish();
                         if (status != 0)
                             RequireSuccess(status, "finish");
@@ -304,6 +586,9 @@ namespace OpenHood.Compat
 
         internal static void CheckFailures()
         {
+            Exception clockError = Volatile.Read(ref firstClockFailure);
+            if (clockError != null)
+                throw new InvalidOperationException("Could not update the managed simulation clock.", clockError);
             lock (traceSync)
             {
                 if (firstFailure != null)
@@ -344,6 +629,15 @@ namespace OpenHood.Compat
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
 
+            [DllImport(Module, EntryPoint = "oh_task_register_waiting", ExactSpelling = true)]
+            internal static extern int RegisterWaiting(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_register_initialization", ExactSpelling = true)]
+            internal static extern int RegisterInitialization(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_cancel", ExactSpelling = true)]
+            internal static extern int Cancel(ulong id);
+
             [DllImport(Module, EntryPoint = "oh_task_enter", ExactSpelling = true)]
             internal static extern int Enter(ulong id);
 
@@ -365,12 +659,26 @@ namespace OpenHood.Compat
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_registration", ExactSpelling = true)]
             internal static extern int SetLegacyRegistration(IntPtr callback);
 
+            [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
+            internal static extern int SetTickPublisher(IntPtr callback);
+
             [DllImport(Module, EntryPoint = "oh_task_finish", ExactSpelling = true)]
             internal static extern int Finish();
 
             [DllImport(Module, EntryPoint = "oh_task_sleep", ExactSpelling = true)]
             internal static extern sbyte Sleep(uint ticks);
 
+            [DllImport(Module, EntryPoint = "oh_task_wait_saved_frame", ExactSpelling = true)]
+            internal static extern sbyte WaitSavedFrame(ulong lotId);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_timed_saved_frame", ExactSpelling = true)]
+            internal static extern sbyte WaitTimedSavedFrame(ulong lotId, float worldSeconds);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_scene_readiness", ExactSpelling = true)]
+            internal static extern sbyte WaitSceneReadiness(uint pendingNodes);
+
+            [DllImport(Module, EntryPoint = "oh_task_wait_detailed_lots", ExactSpelling = true)]
+            internal static extern sbyte WaitDetailedLots(ulong lotId, uint flags);
             [DllImport(Module, EntryPoint = "oh_task_wake", ExactSpelling = true)]
             internal static extern sbyte Wake(ulong id, sbyte assertIfNotSleeping);
 

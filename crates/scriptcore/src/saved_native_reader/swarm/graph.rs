@@ -1,0 +1,782 @@
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use oh_assets::swarm::LoadedParticleEffect;
+use oh_audio::ObjectSounds;
+use oh_formats::swarm::{CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand};
+use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
+
+use super::{emitter, meta, sequence};
+use crate::object_audio::{prepare_swarm_sound, PreparedSwarmSound, SwarmSoundInstance};
+
+/// What a visual graph needs from the scene that owns it.
+pub(super) trait Host {
+    /// The named visual, or `None` when the library has no such name.
+    fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>>;
+    /// Marks a named visual as checked; `false` if it already was or is being checked.
+    fn begin_check(&mut self, name: &str) -> bool;
+    /// Forgets a check that failed so the error is reported again.
+    fn fail_check(&mut self, name: &str);
+    /// Whether a world point lies on a lot, where building levels can exist.
+    fn on_lot(&self, position: [f32; 3]) -> Result<bool>;
+}
+
+/// Resolves a visual started by name (`0x91AC60`). An empty or unknown name
+/// gives no visual, as in TS3W. Each name's graph is built once up front so a
+/// visual the runtime cannot reproduce fails when its parent starts.
+pub(super) fn resolve(
+    host: &mut dyn Host,
+    name: &str,
+) -> Result<Option<Arc<LoadedParticleEffect>>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let Some(source) = host.effect(name)? else {
+        return Ok(None);
+    };
+    if host.begin_check(name) {
+        if let Err(error) = Graph::new(source.clone(), host) {
+            host.fail_check(name);
+            return Err(error.context(format!("Swarm visual {name}")));
+        }
+    }
+    Ok(Some(source))
+}
+
+pub(super) const IDENTITY: ParticlePose = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+
+#[derive(Clone, Copy)]
+pub(super) struct View {
+    pub(super) eye: [f32; 3],
+    pub(super) forward: [f32; 3],
+}
+
+enum Child {
+    Particles(Box<emitter::Emitter>),
+    Sound {
+        prepared: Box<PreparedSwarmSound>,
+        voice: Option<SwarmSoundInstance>,
+    },
+    Meta(Box<meta::Meta>),
+    Sequence(Box<sequence::Sequence>),
+}
+
+struct Occurrence {
+    parent: ParticlePose,
+    force_hard_stop: bool,
+    gates: Vec<Gate>,
+    selected: bool,
+    /// The LOD multipliers of the last selected frame.
+    scales: [f32; 3],
+    /// The emitter that continues this emitter's dead particles.
+    link: Option<usize>,
+    child: Child,
+}
+
+/// LOD bounds that the effect manager supplies to a visual whose own list is
+/// empty. TS3W Steam 1.67.2 fills this list once when it builds the manager
+/// and no later write to it is known: level 1 below 100, level 2 from 100 on.
+const MANAGER_LOD_DISTANCES: [f32; 3] = [0., 100., 200.];
+
+/// The LOD bounds a visual uses: its own list, or the effect manager's table
+/// when the list is empty (the butterflies).
+fn lod_distances(own: &[f32]) -> &[f32] {
+    if own.is_empty() {
+        &MANAGER_LOD_DISTANCES
+    } else {
+        own
+    }
+}
+
+#[derive(Clone)]
+struct Gate {
+    parent: ParticlePose,
+    distances: Arc<[f32]>,
+    range: [u8; 2],
+    scales: Vec<[f32; 3]>,
+}
+
+impl Gate {
+    fn sample(&self, owner: ParticlePose, eye: [f32; 3]) -> Option<[f32; 3]> {
+        let origin = compose(owner, self.parent).map(|row| row[3]);
+        let distance = origin
+            .into_iter()
+            .zip(eye)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        let last = self.distances.len().saturating_sub(1);
+        let mut lod = 1;
+        while lod < last && distance >= self.distances[lod] {
+            lod += 1
+        }
+        let [lo, hi] = self.range.map(usize::from);
+        if !(lo..hi).contains(&lod) {
+            return None;
+        }
+        let weight = ((distance - self.distances[lod - 1])
+            / (self.distances[lod] - self.distances[lod - 1]))
+            .clamp(0., 1.);
+        match self.scales.as_slice() {
+            [] => Some([1.; 3]),
+            [one] => Some(*one),
+            table => {
+                let a = table[lod - lo];
+                let b = table[lod - lo + 1];
+                Some(std::array::from_fn(|i| a[i] + weight * (b[i] - a[i])))
+            }
+        }
+    }
+}
+
+/// The native child array is traversed in authored order. A referenced visual
+/// is an occurrence, so two references never share a particle clock or a voice.
+pub(super) struct Graph {
+    source: Arc<LoadedParticleEffect>,
+    occurrences: Vec<Occurrence>,
+    started: bool,
+    quality: Option<u8>,
+    /// Colour and alpha multipliers set by a parent metaparticle (parameters 6 and 5).
+    tint: [f32; 4],
+}
+
+impl Graph {
+    pub(super) fn new(source: Arc<LoadedParticleEffect>, host: &mut dyn Host) -> Result<Self> {
+        let effect = source.effect.clone();
+        ensure!(
+            effect.flags & (1 << 20) == 0,
+            "unsupported Swarm distance mode"
+        );
+        let mut result = Self {
+            source,
+            occurrences: Vec::new(),
+            started: false,
+            quality: crate::object_audio::player_quality(b"visualeffects")
+                .and_then(|q| u8::try_from(q).ok()),
+            tint: [1.; 4],
+        };
+        result.append(
+            host,
+            &effect,
+            &effect.commands,
+            IDENTITY,
+            effect.flags & 0x40 != 0,
+            &[],
+            &effect.lod_distances,
+        )?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &mut self,
+        host: &mut dyn Host,
+        effect: &Arc<ParticleEffect>,
+        commands: &[VisualCommand],
+        parent: ParticlePose,
+        force_hard_stop: bool,
+        parents: &[Gate],
+        distances: &[f32],
+    ) -> Result<()> {
+        let distances = lod_distances(distances);
+        ensure!(
+            distances.len() != 1
+                && distances.iter().all(|v| v.is_finite())
+                && distances.windows(2).all(|pair| pair[0] < pair[1]),
+            "unsupported visual LOD thresholds"
+        );
+        let distances: Arc<[f32]> = distances.into();
+        // The emitter whose deaths the next linked emitter receives.
+        let mut chain: Option<usize> = None;
+        for command in commands {
+            let placement = &command.placement;
+            let [min, max] = placement.options;
+            match self.quality {
+                Some(quality) if !(min..=max).contains(&quality) => continue,
+                None if min > 1 || max < 3 => anyhow::bail!("unresolved Swarm graphics quality"),
+                _ => {}
+            }
+            if !matches!(command.target, CommandTarget::Particle(_)) {
+                chain = None;
+            }
+            let mut gates = parents.to_vec();
+            let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
+            ensure!(
+                placement.lod_scales.len() <= 1 || placement.lod_scales.len() > width,
+                "incomplete Swarm LOD scales"
+            );
+            gates.push(Gate {
+                parent,
+                distances: distances.clone(),
+                range: placement.lod,
+                scales: placement.lod_scales.clone(),
+            });
+            let frame;
+            let child = match command.target {
+                CommandTarget::Particle(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    let linked = placement.flags & emitter::LINK != 0;
+                    let this = self.occurrences.len();
+                    let child = emitter::Emitter::new(effect.clone(), index, placement, host)
+                        .with_context(|| format!("Swarm particle emitter {index}"))?;
+                    if linked {
+                        if let Some(previous) = chain {
+                            let source = &mut self.occurrences[previous];
+                            source.link = Some(this);
+                            if let Child::Particles(source) = &mut source.child {
+                                source.set_linked();
+                            }
+                        }
+                    }
+                    chain = (linked && placement.flags & emitter::LINK_END == 0).then_some(this);
+                    Child::Particles(Box::new(child))
+                }
+                CommandTarget::Visual(index) => {
+                    ensure_neutral_modifiers(placement)?;
+                    let node = effect
+                        .subvisuals
+                        .get(index)
+                        .context("invalid nested visual reference")?;
+                    ensure!(node.seed == 0, "unsupported nested visual random seed");
+                    ensure!(
+                        node.flags & (1 << 20) == 0,
+                        "unsupported nested Swarm distance mode"
+                    );
+                    self.append(
+                        host,
+                        effect,
+                        &node.commands,
+                        compose(parent, local_frame(placement)),
+                        force_hard_stop || node.flags & 0x40 != 0,
+                        &gates,
+                        &node.lod_distances,
+                    )?;
+                    continue;
+                }
+                CommandTarget::Sound(index) => {
+                    ensure_neutral_modifiers(placement)?;
+                    let sound = effect
+                        .sounds
+                        .get(index)
+                        .context("invalid sound reference")?;
+                    ensure!(
+                        sound.play_time == 0. && sound.volume == 0.,
+                        "unsupported Swarm sound timing or volume"
+                    );
+                    frame = compose(parent, local_frame(placement));
+                    let prepared = prepare_swarm_sound(
+                        crate::resources::player_vfs()?,
+                        sound.sound_id,
+                        sound.location_update_delta,
+                    )?;
+                    Child::Sound {
+                        prepared: Box::new(prepared),
+                        voice: None,
+                    }
+                }
+                CommandTarget::Metaparticle(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    Child::Meta(Box::new(
+                        meta::Meta::new(effect.clone(), index, placement, host)
+                            .with_context(|| format!("Swarm metaparticle {index}"))?,
+                    ))
+                }
+                CommandTarget::Sequence(index) => {
+                    ensure!(
+                        placement.flags == 0
+                            && placement.app_flags_mask == 0
+                            && placement.selection_group == 0
+                            && placement.time_scale == 1.,
+                        "unsupported sequence placement modifiers"
+                    );
+                    frame = compose(parent, local_frame(placement));
+                    Child::Sequence(Box::new(
+                        sequence::Sequence::new(effect.clone(), index, host)
+                            .with_context(|| format!("Swarm sequence {index}"))?,
+                    ))
+                }
+            };
+            self.occurrences.push(Occurrence {
+                parent: frame,
+                force_hard_stop,
+                gates,
+                selected: false,
+                scales: [1.; 3],
+                link: None,
+                child,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn start(
+        &mut self,
+        mixer: &mut ObjectSounds,
+        pose: Option<ParticlePose>,
+        rng: &mut ParticleRandom,
+    ) -> Result<()> {
+        if let Err(error) = self
+            .occurrences
+            .iter_mut()
+            .filter(|o| o.selected)
+            .try_for_each(|o| o.start(mixer, pose, rng))
+        {
+            self.stop(true, mixer);
+            return Err(error);
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
+        self.started = false;
+        for index in 0..self.occurrences.len() {
+            self.occurrences[index].stop(hard, mixer);
+            self.pass_on(index, None);
+        }
+    }
+
+    /// Moves particles an emitter passed on, and its wind-down, to the
+    /// emitter it is linked to (`0x8FD1B0`).
+    fn pass_on(&mut self, index: usize, rng: Option<&mut ParticleRandom>) {
+        let Some(target) = self.occurrences[index].link else {
+            return;
+        };
+        let (handoff, release) = match &mut self.occurrences[index].child {
+            Child::Particles(source) => (
+                std::mem::take(&mut source.handoff),
+                std::mem::take(&mut source.release_link),
+            ),
+            _ => return,
+        };
+        if let Child::Particles(next) = &mut self.occurrences[target].child {
+            match rng {
+                Some(rng) => next.receive(handoff, rng),
+                // A hard stop only passes on particles that already lived
+                // out their lives; a receiver stopped with it drops them.
+                None => drop(handoff),
+            }
+            if release {
+                next.stop(false);
+            }
+        }
+    }
+
+    /// Whether any occurrence still emits, plays or shows something.
+    pub(super) fn is_live(&self) -> bool {
+        self.occurrences.iter().any(|o| match &o.child {
+            Child::Particles(emitter) => emitter.is_active(),
+            Child::Sound { voice, .. } => voice.is_some(),
+            Child::Meta(meta) => meta.is_active(),
+            Child::Sequence(sequence) => sequence.is_active(),
+        })
+    }
+
+    /// Live particles of each emitter occurrence, in authored order.
+    #[cfg(test)]
+    pub(super) fn particle_counts(&self) -> Vec<usize> {
+        self.occurrences
+            .iter()
+            .filter_map(|o| match &o.child {
+                Child::Particles(emitter) => Some(emitter.len()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn set_tint(&mut self, tint: [f32; 4]) {
+        self.tint = tint;
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        seconds: f32,
+        pose: ParticlePose,
+        view: View,
+        random: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        for index in 0..self.occurrences.len() {
+            let occurrence = &mut self.occurrences[index];
+            let scales = occurrence.gates.iter().try_fold([1.; 3], |factor, gate| {
+                let child = gate.sample(pose, view.eye)?;
+                Some(std::array::from_fn(|i| factor[i] * child[i]))
+            });
+            if self.started {
+                match (scales, occurrence.selected) {
+                    (Some(_), false) => occurrence.start(mixer, Some(pose), random)?,
+                    (None, true) => occurrence.stop(false, mixer),
+                    _ => {}
+                }
+                occurrence.selected = scales.is_some();
+            }
+            if let Some(scales) = scales {
+                occurrence.scales = scales;
+            }
+            let world = compose(pose, occurrence.parent);
+            match &mut occurrence.child {
+                Child::Particles(emitter) => {
+                    let frame = meta::Frame {
+                        pose,
+                        local: from_swarm(occurrence.parent),
+                        lod: occurrence.scales,
+                    };
+                    emitter.advance(seconds, &frame, view, random, mixer, host)?;
+                }
+                Child::Sound {
+                    voice: Some(instance),
+                    ..
+                } => instance.update(mixer, seconds, world.map(|row| row[3])),
+                Child::Sound { voice: None, .. } => {}
+                Child::Meta(meta) => {
+                    let frame = meta::Frame {
+                        pose,
+                        local: from_swarm(occurrence.parent),
+                        lod: occurrence.scales,
+                    };
+                    meta.advance(seconds, &frame, view, random, mixer, host)?;
+                }
+                Child::Sequence(sequence) => {
+                    sequence.advance(seconds, world, view, random, mixer, host)?;
+                }
+            }
+            self.pass_on(index, Some(random));
+        }
+        Ok(())
+    }
+
+    /// Visits every sprite of this graph and the visuals it started, each
+    /// with the source that holds its texture.
+    pub(super) fn visit<'a>(
+        &'a self,
+        tint: [f32; 4],
+        visit: &mut dyn FnMut(&'a Arc<LoadedParticleEffect>, ParticleDrawable<'a>),
+    ) {
+        let tint: [f32; 4] = std::array::from_fn(|i| tint[i] * self.tint[i]);
+        for occurrence in &self.occurrences {
+            match &occurrence.child {
+                Child::Particles(emitter) => emitter.visit(&self.source, tint, visit),
+                Child::Sound { .. } => {}
+                Child::Meta(meta) => meta.visit(tint, visit),
+                Child::Sequence(sequence) => sequence.visit(tint, visit),
+            }
+        }
+    }
+}
+
+impl Occurrence {
+    fn start(
+        &mut self,
+        mixer: &mut ObjectSounds,
+        pose: Option<ParticlePose>,
+        rng: &mut ParticleRandom,
+    ) -> Result<()> {
+        match &mut self.child {
+            Child::Particles(emitter) => emitter.start(rng),
+            Child::Meta(meta) => meta.start(rng),
+            Child::Sequence(sequence) => sequence.start(),
+            Child::Sound { prepared, voice } if voice.is_none() => {
+                let world = compose(pose.context("unresolved Swarm sound pose")?, self.parent);
+                *voice = Some(
+                    prepared
+                        .start(mixer, world.map(|row| row[3]))
+                        .context("cannot start Swarm sound voice")?,
+                );
+            }
+            Child::Sound { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
+        let mode = hard || self.force_hard_stop;
+        match &mut self.child {
+            Child::Particles(emitter) => {
+                emitter.stop(mode);
+                if mode {
+                    emitter.stop_lingering(mixer);
+                }
+            }
+            Child::Sound { voice, .. } => {
+                if let Some(live) = voice.take() {
+                    live.stop(mixer, mode);
+                }
+            }
+            Child::Meta(meta) => meta.stop(mode, mixer),
+            Child::Sequence(sequence) => sequence.stop(mode, mixer),
+        }
+    }
+}
+
+/// Placement bit 0 is stored with the child (`0x91AF45`, `0x91AF5B`,
+/// `0x91AF76`) but neither the graph nor a component reads it: TS3W Steam
+/// 1.67.2 tests the child flags only for bits 1, 2, 5, 6, 9 and 11, and the
+/// command flags for bits 1 to 4.
+const PLACEMENT_UNREAD: u32 = 1;
+
+fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
+    ensure!(
+        p.flags & !PLACEMENT_UNREAD == 0
+            && p.app_flags_mask == 0
+            && p.selection_group == 0
+            && p.time_scale == 1.
+            && p.emit_scale == [1.; 2]
+            && p.alpha_scale == [1.; 2]
+            && p.size_scale == [1.; 2]
+            && p.lod_scales.iter().all(|v| *v == [1.; 3]),
+        "unsupported nested visual or sound modifiers"
+    );
+    Ok(())
+}
+
+// Change Swarm basis (-x,z,y) on both sides of a nested transform. Leaf particle
+// evaluation performs the final change of basis for points once.
+fn local_frame(p: &ComponentPlacement) -> ParticlePose {
+    from_swarm(std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            if column == 3 {
+                p.position[row]
+            } else {
+                p.orientation[column][row] * p.scale
+            }
+        })
+    }))
+}
+
+/// Conjugates an affine transform by the Swarm basis change (-x,z,y). The
+/// change is its own inverse, so the same map converts in both directions.
+pub(super) fn from_swarm(m: ParticlePose) -> ParticlePose {
+    let axis = [0, 2, 1];
+    let sign = [-1., 1., 1.];
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            if column == 3 {
+                sign[row] * m[axis[row]][3]
+            } else {
+                sign[row] * sign[column] * m[axis[row]][axis[column]]
+            }
+        })
+    })
+}
+
+pub(super) fn compose(a: ParticlePose, b: ParticlePose) -> ParticlePose {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            let value = (0..3).map(|k| a[row][k] * b[k][column]).sum::<f32>();
+            if column == 3 {
+                value + a[row][3]
+            } else {
+                value
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// Named visuals for synthetic graphs; every point is off lot.
+    #[derive(Default)]
+    pub(in super::super) struct TestHost {
+        pub(in super::super) effects: HashMap<String, Arc<LoadedParticleEffect>>,
+        checked: HashSet<String>,
+        /// Loads names missing from `effects` from the installed library.
+        installed: bool,
+    }
+
+    impl Host for TestHost {
+        fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>> {
+            if let Some(effect) = self.effects.get(name) {
+                return Ok(Some(effect.clone()));
+            }
+            if !self.installed {
+                return Ok(None);
+            }
+            let loaded =
+                oh_assets::swarm::load_particle_effect(crate::resources::player_vfs()?, name)?
+                    .map(Arc::new);
+            if let Some(effect) = &loaded {
+                self.effects.insert(name.to_owned(), effect.clone());
+            }
+            Ok(loaded)
+        }
+        fn begin_check(&mut self, name: &str) -> bool {
+            self.checked.insert(name.to_owned())
+        }
+        fn fail_check(&mut self, name: &str) {
+            self.checked.remove(name);
+        }
+        fn on_lot(&self, _: [f32; 3]) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// The texture instance of every sprite the graph would draw.
+    pub(in super::super) fn drawables(graph: &Graph) -> Vec<u64> {
+        let mut out = Vec::new();
+        graph.visit([1.; 4], &mut |_, d| out.push(d.texture.instance));
+        out
+    }
+
+    #[test]
+    fn lod_end_is_exclusive_and_scales_interpolate_inside_each_distance_band() {
+        let gate = Gate {
+            parent: IDENTITY,
+            distances: Arc::from([10., 40., 120., 200.]),
+            range: [1, 3],
+            scales: vec![[1.; 3], [0.5, 1., 1.5], [0., 1., 2.]],
+        };
+        assert_eq!(gate.sample(IDENTITY, [25., 0., 0.]), Some([0.75, 1., 1.25]));
+        assert_eq!(gate.sample(IDENTITY, [40., 0., 0.]), Some([0.5, 1., 1.5]));
+        assert_eq!(gate.sample(IDENTITY, [120., 0., 0.]), None);
+    }
+
+    #[test]
+    fn a_visual_without_own_bounds_uses_the_manager_table() {
+        assert_eq!(lod_distances(&[]), [0., 100., 200.]);
+        assert_eq!(lod_distances(&[10., 40.]), [10., 40.]);
+        let gate = Gate {
+            parent: IDENTITY,
+            distances: Arc::from(MANAGER_LOD_DISTANCES),
+            range: [1, 2],
+            scales: vec![[1.; 3], [0.; 3]],
+        };
+        assert_eq!(gate.sample(IDENTITY, [50., 0., 0.]), Some([0.5; 3]));
+        assert!(gate.sample(IDENTITY, [99.9, 0., 0.]).is_some());
+        assert_eq!(gate.sample(IDENTITY, [100., 0., 0.]), None);
+        let far = Gate {
+            range: [2, 3],
+            scales: vec![[2.; 3]],
+            ..gate
+        };
+        assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
+    }
+
+    #[test]
+    #[ignore = "requires the installed Seasons and Island Paradise Swarm library and sound"]
+    fn installed_waterfall_starts_children_on_scene_update_and_stops_its_own_voice() -> Result<()> {
+        let source = oh_assets::swarm::load_particle_effect(
+            crate::resources::player_vfs()?,
+            "ep10PoolWaterfallModern",
+        )?
+        .context("waterfall effect")?;
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(Arc::new(source), &mut host)?;
+        assert_eq!(graph.occurrences.len(), 11);
+        assert!(matches!(graph.occurrences[0].child, Child::Sound { .. }));
+        // The first emitter of the nested visual: its own placement
+        // (-0.55, -0.085, 0.225) after the visual's (0, 0.7712, -0.0939).
+        let nested = graph.occurrences[3].parent;
+        assert!((nested[0][3] - 0.55).abs() < 0.0001);
+        assert!((nested[1][3] - 0.1311).abs() < 0.0001);
+        assert!((nested[2][3] - 0.6862).abs() < 0.0001);
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(1);
+        graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+        let mut audio = [[0.; 2]; 1024];
+        mixer.render(&mut audio);
+        assert!(audio.iter().flatten().all(|&v| v == 0.));
+        for _ in 0..60 {
+            graph.advance(
+                1. / 60.,
+                IDENTITY,
+                View {
+                    eye: [0.; 3],
+                    forward: [0., 0., 1.],
+                },
+                &mut random,
+                &mut mixer,
+                &mut host,
+            )?;
+        }
+        mixer.render(&mut audio);
+        assert!(audio.iter().flatten().any(|&v| v != 0.));
+        {
+            let particles = drawables(&graph);
+            assert!(!particles.is_empty());
+            assert!(particles.iter().all(|&t| t == 0x258d44d0573757ff));
+        }
+        graph.stop(true, &mut mixer);
+        audio.fill([0.; 2]);
+        mixer.render(&mut audio);
+        assert!(audio.iter().flatten().all(|&v| v == 0.));
+        assert!(drawables(&graph).is_empty());
+        for (distance, expected_sound, expected_nested) in
+            [(41., false, true), (151., false, false)]
+        {
+            // Use a fresh instance so a sound released at a previous LOD
+            // cannot contribute to this frame.
+            let mut instance = Graph::new(graph.source.clone(), &mut host)?;
+            instance.start(&mut mixer, Some(IDENTITY), &mut random)?;
+            instance.advance(
+                1. / 60.,
+                IDENTITY,
+                View {
+                    eye: [distance, 0., 0.],
+                    forward: [-1., 0., 0.],
+                },
+                &mut random,
+                &mut mixer,
+                &mut host,
+            )?;
+            assert_eq!(instance.occurrences[0].selected, expected_sound);
+            assert_eq!(instance.occurrences[3].selected, expected_nested);
+            instance.stop(true, &mut mixer);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed base game Swarm library"]
+    fn installed_butterflies_fly_as_child_visuals_of_one_metaparticle() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let source = host
+            .effect("butterflyMonarchFree")?
+            .context("butterfly effect")?;
+        let mut graph = Graph::new(source, &mut host)?;
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(1);
+        graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+        let view = View {
+            eye: [0., 1., -5.],
+            forward: [0., 0., 1.],
+        };
+        let mut seen = 0;
+        for _ in 0..1200 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+            seen = seen.max(drawables(&graph).len());
+        }
+        // A quarter of a birth per second over forty seconds, each a
+        // butterfly of four sprites that lives fifteen seconds.
+        assert!(seen >= 4, "{seen}");
+        graph.stop(false, &mut mixer);
+        for _ in 0..600 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+        }
+        assert!(!graph.is_live());
+        assert!(drawables(&graph).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn placement_bit_zero_does_not_change_a_nested_visual_or_sound() {
+        let mut placement = super::super::meta::tests::placement();
+        placement.flags = PLACEMENT_UNREAD;
+        assert!(ensure_neutral_modifiers(&placement).is_ok());
+        for flags in [1 << 1, 1 << 3, 1 << 5] {
+            placement.flags = flags;
+            assert!(ensure_neutral_modifiers(&placement).is_err(), "{flags:#x}");
+        }
+        placement.flags = PLACEMENT_UNREAD;
+        placement.time_scale = 2.;
+        assert!(ensure_neutral_modifiers(&placement).is_err());
+    }
+}

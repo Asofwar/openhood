@@ -32,7 +32,7 @@
 
 ```powershell
 $env:OPENHOOD_GAME_DIR = 'D:\OpenHood\The Sims 3'
-rtk proxy cargo test --release --locked -p oh-tools --test installed_geom -- --ignored --nocapture
+cargo test --release --locked -p oh-tools --test installed_geom -- --ignored --nocapture
 ```
 
 ## Источники

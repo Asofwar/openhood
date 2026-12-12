@@ -1,8 +1,12 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace OpenHood.Compat
 {
@@ -14,6 +18,87 @@ namespace OpenHood.Compat
         private const int StartupTicks = 8;
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
+        private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static readonly ReleaseSavedObjectReader releaseSavedObjectReader = ReleaseSavedObjects;
+        private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
+        private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
+        private static readonly LookupSavedQueryCount savedQueryCountLookup = CountSavedQuery;
+        private static readonly CreateObjectProxy createObjectProxy = CreateSavedObjectProxy;
+        private static readonly RemoveObjectProxy removeObjectProxy = RemoveSavedObjectProxy;
+        private static readonly UTF8Encoding objectClassEncoding = new UTF8Encoding(false, true);
+        private static MethodInfo beginLoadObjects;
+        private static MethodInfo endLoadObjects;
+        private static Exception savedObjectReadFailure;
+        private static SavedProxyScope postLoadProxyScope;
+        private static int readingSavedWorld;
+        private const int SavedWorldPrepared = 3;
+
+        private sealed class SavedProxyScope
+        {
+            internal readonly Dictionary<ulong, object> Proxies;
+            internal readonly HashSet<ulong> RemovedSaved = new HashSet<ulong>();
+            internal readonly PropertyInfo Target;
+            internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
+            internal readonly List<ulong> CreatedOrder = new List<ulong>();
+            internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
+            internal WorldReadyBarrier Readiness;
+            internal readonly SavedWorldActivation Activation = new SavedWorldActivation();
+            internal object Household;
+            internal uint Reader;
+            internal bool Prepared;
+            internal Dictionary<ulong, object> Promoted;
+            // PendingAdds inserts these into the simulator's object table in this order.
+            internal readonly List<ulong> Published = new List<ulong>();
+            internal Exception LookupFailure;
+            internal bool InitializingSavedObjects;
+            internal int QueriesWaitingForSavedPostLoad;
+            internal int QueriesWaitingForCreatedProxy;
+            internal int QueriesWaitingForPlacement;
+            internal string FirstSavedPostLoadQuery;
+
+            internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
+            {
+                Proxies = proxies;
+                Target = target;
+            }
+        }
+
+        private sealed class CreatedProxy
+        {
+            internal readonly object Proxy;
+            internal bool Ready;
+
+            internal CreatedProxy(object proxy)
+            {
+                Proxy = proxy;
+            }
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
+            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
+            IntPtr scriptBindings, int bindingCount, ulong globalGroup, IntPtr savedLots, int savedLotCount,
+            int deferredCatalogChanges);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LookupSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate uint LookupSavedQueryCount(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int CreateObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int RemoveObjectProxy(ulong guid);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_boot_take_events", ExactSpelling = true)]
         private static extern byte TakeNativeEvents();
@@ -21,70 +106,112 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_status", ExactSpelling = true)]
         private static extern int WorldLoadStatus();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_CreateLoadSaveFileInfo_Impl",
+            CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CreateLoadSaveFileInfo([MarshalAs(UnmanagedType.LPWStr)] string slot);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_LoadGame_Impl",
+            ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool LoadGame(uint handle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_ReleaseLoadSaveFileInfoHandle_Impl",
+            ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool ReleaseLoadSaveFileInfo(uint handle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_reader_v2", ExactSpelling = true)]
+        private static extern int EnableSavedObjectReader(IntPtr read, IntPtr release);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_proxy_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedProxyLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedQueryLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_count_lookup", ExactSpelling = true)]
+        private static extern int EnableSavedQueryCountLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create_enable", ExactSpelling = true)]
+        private static extern int EnableObjectFactory(IntPtr create, IntPtr remove);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create", ExactSpelling = true)]
+        private static extern ulong CreateObject(ulong instance, uint group, uint type, IntPtr bytes, UIntPtr length);
+
+        /// <summary>Forwards the original creation arguments with the live managed buffer length.</summary>
+        public static ulong CreateNativeObject(ulong instance, uint group, uint type, byte[] overrides)
+        {
+            if (overrides == null || overrides.Length == 0)
+                return CreateObject(instance, group, type, IntPtr.Zero, UIntPtr.Zero);
+            GCHandle pinned = GCHandle.Alloc(overrides, GCHandleType.Pinned);
+            try
+            {
+                return CreateObject(instance, group, type, pinned.AddrOfPinnedObject(), (UIntPtr)(uint)overrides.Length);
+            }
+            finally { pinned.Free(); }
+        }
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_human_spatial", ExactSpelling = true)]
+        private static extern int SetSavedHumanSpatial(ulong guid);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_little_dog_spatial", ExactSpelling = true)]
+        private static extern int SetSavedLittleDogSpatial(ulong guid, uint rawFlags);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_can_post_load", ExactSpelling = true)]
+        private static extern int CanPostLoad(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_begin_initialization", ExactSpelling = true)]
+        private static extern int BeginSavedInitialization(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_begin_pending_adds", ExactSpelling = true)]
+        private static extern int BeginSavedPendingAdds(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_publication_order", ExactSpelling = true)]
+        private static extern int SetSavedPublicationOrder(uint nativeReaderHandle, ulong[] guids, int count);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_completion_payload", ExactSpelling = true)]
+        private static extern long SaveCompletionPayload(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_has_frame_producer", ExactSpelling = true)]
+        private static extern int HasSavedFrameProducer();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
+        private static extern ulong UpdateSavedSacs();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_has_pending_sacs", ExactSpelling = true)]
+        private static extern int HasPendingSavedSacs();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_start", ExactSpelling = true)]
+        private static extern int StartProfile();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_connected", ExactSpelling = true)]
+        private static extern int ProfileConnected();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_profile_workload", ExactSpelling = true)]
+        private static extern void ProfileWorkload(byte active);
+
         public static byte[] Run()
         {
             try
             {
-                Stage("mount installed resources for managed lookups");
-                ResourceBridge.Enable();
-                Stage("bind managed task registration");
-                ManagedTaskBridge.EnableLegacyRegistration();
+                bool profile = UsesTracy() && string.IsNullOrEmpty(
+                    Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE"));
+                if (!profile)
+                    return RunStartup();
 
-                Assembly scriptCore = Assembly.Load("ScriptCore");
-                Construct(scriptCore, "ScriptCore.Simulator");
-                Construct(scriptCore, "ScriptCore.NameGuidMapService");
-                Construct(scriptCore, "ScriptCore.GameUtils");
-                Construct(scriptCore, "ScriptCore.CameraController");
-                Construct(scriptCore, "ScriptCore.LoadSaveManager");
-                Construct(scriptCore, "ScriptCore.OnlineFeatures");
-                Construct(scriptCore, "ScriptCore.SocialFeatures");
-                Construct(scriptCore, "ScriptCore.UIManager");
-                Construct(scriptCore, "ScriptCore.World");
-                Construct(scriptCore, "ScriptCore.CASUtils");
-                Construct(scriptCore, "ScriptCore.DeviceConfig");
-                Construct(scriptCore, "ScriptCore.Audio");
-                Construct(scriptCore, "ScriptCore.VideoRecorder");
-                Stage("ScriptCore.StopWatch factory");
-                RuntimeHelpers.RunClassConstructor(
-                    scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
-                Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
-                Construct(gameplay, "Sims3.Gameplay.Gameflow");
-
-                Assembly simInterface = Assembly.Load("SimIFace");
-                Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
-                bool startupSent = false;
-                for (long tick = 0; tick < StartupTicks; ++tick)
+                WaitForProfile();
+                ProfileWorkload(1);
+                byte[] report;
+                try
                 {
-                    Stage("dispatch startup tasks at game tick " + tick);
-                    int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit);
-                    ResourceBridge.CheckFailures();
-                    int worldStatus = WorldLoadStatus();
-                    if (worldStatus == 1)
-                        return new byte[0];
-                    if (worldStatus < 0)
-                        throw new InvalidOperationException("Unable to open the requested world package.");
-                    if (dispatched == InitialTickDispatchLimit)
-                    {
-                        return Encoding.UTF8.GetBytes(
-                            "Startup dispatch limit reached at game tick " + tick + " ("
-                            + InitialTickDispatchLimit + " worker permits). See the native trace.");
-                    }
-                    byte events = TakeNativeEvents();
-                    if ((events & StartupComplete) != 0 && !startupSent)
-                    {
-                        Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
-                        startupSent = true;
-                    }
-                    if ((events & EnterNotInWorld) != 0)
-                        Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
+                    report = RunStartup();
                 }
-
-                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
+                finally
                 {
-                    return Encoding.UTF8.GetBytes(
-                        "The selected world was not requested within the startup trace horizon.");
+                    ProfileWorkload(0);
                 }
-                return new byte[0];
+                FinishProfile();
+                return report;
             }
             catch (Exception error)
             {
@@ -97,6 +224,1672 @@ namespace OpenHood.Compat
                     report += "\n" + stack;
                 return Encoding.UTF8.GetBytes(report);
             }
+        }
+
+        /// <summary>Verifies the live save and returns the profiling target in game ticks.</summary>
+        public static long PrepareSavedProfile()
+        {
+            var target = SavedProfileWorkload.Prepare();
+            if (UsesTracy())
+                WaitForProfile();
+            return target;
+        }
+
+        /// <summary>Measures ordinary live frames and returns the observed game tick delta.</summary>
+        public static long RunSavedProfile()
+        {
+            bool tracy = UsesTracy();
+            if (tracy)
+                ProfileWorkload(1);
+            try
+            {
+                return SavedProfileWorkload.Run();
+            }
+            finally
+            {
+                if (tracy)
+                    ProfileWorkload(0);
+            }
+        }
+
+        /// <summary>Allows the optional Tracy collector to finish its capture.</summary>
+        public static void FinishSavedProfile()
+        {
+            if (UsesTracy())
+                FinishProfile();
+        }
+
+        private static bool UsesTracy()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
+        }
+
+        private static byte[] RunStartup()
+        {
+            Stage("mount installed resources for managed lookups");
+            ResourceBridge.Enable();
+            Stage("bind script window events");
+            UiEventBridge.Enable();
+            Stage("bind sound finished callbacks");
+            AudioCallbackBridge.Enable();
+            Stage("bind sound event modifiers");
+            AudioModifierBridge.Enable();
+            Stage("bind managed task registration");
+            ManagedTaskBridge.EnableLegacyRegistration();
+
+            Assembly scriptCore = Assembly.Load("ScriptCore");
+            Construct(scriptCore, "ScriptCore.Simulator");
+            Construct(scriptCore, "ScriptCore.LocalizedStringService");
+            Construct(scriptCore, "ScriptCore.NameGuidMapService");
+            Construct(scriptCore, "ScriptCore.GameUtils");
+            Construct(scriptCore, "ScriptCore.CameraController");
+            Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (SavedTaskResume.Enabled)
+                Construct(scriptCore, "ScriptCore.CacheManager");
+            if (SavedTaskResume.Enabled)
+                Construct(scriptCore, "ScriptCore.SACS");
+            Construct(scriptCore, "ScriptCore.OnlineFeatures");
+            Construct(scriptCore, "ScriptCore.SocialFeatures");
+            Construct(scriptCore, "ScriptCore.UIManager");
+            Construct(scriptCore, "ScriptCore.World");
+            Construct(scriptCore, "ScriptCore.CASUtils");
+            Construct(scriptCore, "ScriptCore.DeviceConfig");
+            Construct(scriptCore, "ScriptCore.Audio");
+            Construct(scriptCore, "ScriptCore.VideoRecorder");
+            Construct(scriptCore, "ScriptCore.UserToolUtils");
+            Construct(scriptCore, "ScriptCore.Slots");
+            Construct(scriptCore, "ScriptCore.Animation");
+            if (SavedTaskResume.Enabled)
+            {
+                Stage("ScriptCore.RouteManager providers");
+                RuntimeHelpers.RunClassConstructor(
+                    scriptCore.GetType("ScriptCore.RouteManager", true).TypeHandle);
+            }
+            Stage("ScriptCore.StopWatch factory");
+            RuntimeHelpers.RunClassConstructor(
+                scriptCore.GetType("ScriptCore.StopWatch", true).TypeHandle);
+            Stage("ScriptCore.Swarm visual effect factory");
+            RuntimeHelpers.RunClassConstructor(
+                scriptCore.GetType("ScriptCore.Swarm", true).TypeHandle);
+            Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
+            if (SavedTaskResume.Enabled)
+            {
+                Construct(scriptCore, "ScriptCore.Objects");
+                Construct(scriptCore, "ScriptCore.Queries");
+            }
+            Construct(gameplay, "Sims3.Gameplay.Gameflow");
+
+            Assembly simInterface = Assembly.Load("SimIFace");
+            Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
+            string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
+            Stage("bind the managed simulation clock to scheduler ticks");
+            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
+            bool startupSent = false;
+            int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
+            for (long tick = 0; tick < StartupTicks; ++tick)
+            {
+                Stage("dispatch startup tasks at game tick " + tick);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, startupTimeout);
+                ManagedTaskBridge.VerifySimClock();
+                ResourceBridge.CheckFailures();
+                int worldStatus = WorldLoadStatus();
+                if (worldStatus == 1)
+                    return new byte[0];
+                if (worldStatus == 2)
+                {
+                    Stage("queued selected save through original world transition");
+                    return CheckSelectedSave(scriptCore, selectedSave);
+                }
+                if (worldStatus < 0)
+                    throw new InvalidOperationException("Unable to open the requested world package.");
+                if (dispatched == InitialTickDispatchLimit)
+                {
+                    return Encoding.UTF8.GetBytes(
+                        "Startup dispatch limit reached at game tick " + tick + " ("
+                        + InitialTickDispatchLimit + " worker permits). See the native trace.");
+                }
+                byte events = TakeNativeEvents();
+                if ((events & StartupComplete) != 0 && !startupSent)
+                {
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
+                    startupSent = true;
+                }
+                if ((events & EnterNotInWorld) != 0)
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
+            }
+
+            if (!string.IsNullOrEmpty(selectedSave)
+                || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD")))
+            {
+                return Encoding.UTF8.GetBytes(
+                    "The selected world was not requested within the startup trace horizon.");
+            }
+            return new byte[0];
+        }
+
+        private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
+        {
+            Construct(scriptCore, "ScriptCore.StreamHost");
+            Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
+            beginLoadObjects = manager.GetMethod("BeginLoadObjects",
+                BindingFlags.Static | BindingFlags.NonPublic, null,
+                new[] { typeof(uint), typeof(uint) }, null);
+            if (beginLoadObjects == null || beginLoadObjects.ReturnType != typeof(void))
+                throw new MissingMethodException(manager.FullName, "BeginLoadObjects(uint, uint)");
+            endLoadObjects = manager.GetMethod("EndLoadObjects",
+                BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+            if (endLoadObjects == null || endLoadObjects.ReturnType != typeof(void))
+                throw new MissingMethodException(manager.FullName, "EndLoadObjects()");
+            if (EnableSavedProxyLookup(Marshal.GetFunctionPointerForDelegate(savedProxyLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved proxy lookup.");
+            if (EnableSavedQueryLookup(Marshal.GetFunctionPointerForDelegate(savedQueryLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved query lookup.");
+            if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
+            if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
+                Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
+                throw new InvalidOperationException("Unable to initialize the object factory.");
+            if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader),
+                Marshal.GetFunctionPointerForDelegate(releaseSavedObjectReader)) != 1)
+                throw new InvalidOperationException("Unable to initialize the saved object reader.");
+
+            Stage("open selected save through LoadSaveManager");
+            uint handle = CreateLoadSaveFileInfo(selectedSave);
+            if (handle == 0)
+                return Encoding.UTF8.GetBytes("LoadSaveManager could not open the selected save.");
+
+            try
+            {
+                if (LoadGame(handle))
+                {
+                    RegisterLiveSavedProfile();
+                    return new byte[0];
+                }
+                if (savedObjectReadFailure != null)
+                    throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
+                if (HasPreparedSave())
+                {
+                    if (TryActivatePreparedSave(Volatile.Read(ref postLoadProxyScope)))
+                    {
+                        RegisterLiveSavedProfile();
+                        return new byte[0];
+                    }
+                    return Encoding.UTF8.GetBytes("The saved world is prepared and awaits native save completion and scene readiness.");
+                }
+                return Encoding.UTF8.GetBytes("LoadGame did not finish save activation.");
+            }
+            finally
+            {
+                if (!ReleaseLoadSaveFileInfo(handle))
+                    throw new InvalidOperationException("LoadSaveManager could not release the selected save.");
+            }
+        }
+
+        private static void RegisterLiveSavedProfile()
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE")))
+                return;
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                throw new InvalidOperationException("The selected save has no active restored household.");
+            var gameplay = scope.Household.GetType().Assembly;
+            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            var lotId = (ulong)ReadField(scope.Household, "mLotId");
+            SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
+                lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                    && !Volatile.Read(ref scope.Prepared) && isLive());
+        }
+
+        private static void VerifySavedWorldNotifications(Type world)
+        {
+            SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) });
+            SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes);
+        }
+
+        private static MethodInfo SavedWorldNotification(Type world, string name, Type[] arguments)
+        {
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic
+                | BindingFlags.DeclaredOnly | BindingFlags.ExactBinding;
+            var method = world.GetMethod(name, flags, null, arguments, null);
+            if (method == null || !method.IsPrivate || method.ContainsGenericParameters || method.ReturnType != typeof(void))
+                throw new InvalidOperationException("The original World." + name + " handler is unavailable.");
+            return method;
+        }
+
+        private static bool TryActivatePreparedSave(SavedProxyScope scope)
+        {
+            Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
+            VerifySavedWorldNotifications(world);
+            Stage("verified original saved-world notification signatures");
+            bool producer;
+            try { producer = HasSavedFrameProducer() == 1; }
+            catch (EntryPointNotFoundException) { return false; }
+            if (!producer || scope == null || !ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                || !Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                return false;
+
+            Type gameStates = scope.Household.GetType().Assembly.GetType("Sims3.Gameplay.GameStates", true);
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+            var liveProperty = gameStates.GetProperty("IsLiveState", flags);
+            var householdProperty = scope.Household.GetType().GetProperty("ActiveHousehold", flags);
+            if (liveProperty == null || liveProperty.PropertyType != typeof(bool) || liveProperty.GetGetMethod() == null
+                || householdProperty == null || householdProperty.GetGetMethod() == null)
+                throw new InvalidOperationException("The original live household state is unavailable.");
+            var isLive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), liveProperty.GetGetMethod());
+            if (isLive())
+                throw new InvalidOperationException("The original live state was entered before saved-world activation.");
+
+            long payload = SaveCompletionPayload(scope.Reader);
+            if (!scope.Activation.Notify(scope.Readiness, payload, producer,
+                count =>
+                {
+                    SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count });
+                    CheckSavedActivationCallbacks(scope);
+                    Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
+                },
+                () =>
+                {
+                    SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null);
+                    CheckSavedActivationCallbacks(scope);
+                    Stage("delivered original World.OnWorldLoadFinished");
+                }))
+                return false;
+
+            int timeout = ManagedTaskBridge.StartupTimeoutMillis();
+            var stopwatch = Stopwatch.StartNew();
+            long loadingTick = ManagedTaskBridge.Now();
+            while (stopwatch.ElapsedMilliseconds < timeout)
+            {
+                int remaining = timeout - (int)stopwatch.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    break;
+                int dispatched = ManagedTaskBridge.AdvanceSavedActivation(loadingTick, InitialTickDispatchLimit, remaining, isLive);
+                ManagedTaskBridge.VerifySimClock();
+                CheckSavedActivationCallbacks(scope);
+                bool live = isLive();
+                if (scope.Activation.ConfirmLive(live, scope.Household, live ? householdProperty.GetValue(null, null) : null))
+                {
+                    Volatile.Write(ref scope.Prepared, false);
+                    Stage("entered original InWorld live state with the restored active household");
+                    Stage(ManagedTaskBridge.PassProfile());
+                    return true;
+                }
+                // Loading waits on frame and scene events. Future simulation ticks
+                // are driven after the original live state has started.
+                if (dispatched == 0)
+                    Thread.Sleep(1);
+            }
+            return false;
+        }
+
+        private static void CheckSavedActivationCallbacks(SavedProxyScope scope)
+        {
+            CheckSavedLookupFailure(scope);
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            if (CanPostLoad(scope.Reader) != 1)
+                throw new InvalidOperationException("Saved world activation requested an unsupported native operation.");
+        }
+
+        private static void TraceRestoredCalendar(Assembly gameplay)
+        {
+            try
+            {
+                var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                var current = (long)clock.GetProperty("CurrentTicks", flags).GetValue(null, null);
+                var start = (long)clock.GetProperty("StartTicks", flags).GetValue(null, null);
+                var advanced = (long)clock.GetProperty("TicksAdvanced", flags).GetValue(null, null);
+                Stage(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "saved calendar current={0} start={1} advanced={2} scheduler={3}",
+                    current, start, advanced, ManagedTaskBridge.Now()));
+            }
+            catch (Exception error)
+            {
+                Stage("saved calendar snapshot unavailable (" + error.GetType().Name + ")");
+            }
+        }
+
+        private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
+            ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
+            ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges)
+        {
+            if (Interlocked.CompareExchange(ref readingSavedWorld, 1, 0) != 0)
+                return 0;
+            try
+            {
+                if (Volatile.Read(ref postLoadProxyScope) != null)
+                    return 0;
+                savedObjectReadFailure = null;
+                var readiness = new WorldReadyBarrier();
+                Assembly simInterface = Assembly.Load("SimIFace");
+                Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
+                if (nativeReaderHandle != 0)
+                {
+                    Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
+                    readiness.Block();
+                    readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
+                    Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
+                }
+                Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
+                beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
+                if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") == "1")
+                    TraceRestoredCalendar(gameplay);
+                MethodInfo item;
+                int count;
+                object reader = GetSavedObjectReader(out item, out count);
+                object household = VerifyHousehold(reader, item, count, householdRecord,
+                    householdId, lotId, memberIds, memberCount);
+                object invalidContext;
+                Array taskContexts = ReadSavedTaskState(out invalidContext);
+                if (nativeReaderHandle != 0)
+                {
+                    Stage("bind staged script proxies to the saved managed graph");
+                    var taskStacks = new Dictionary<int, object>();
+                    ulong[] boundOrder;
+                    Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
+                        bindingCount, taskStacks, taskContexts, invalidContext, readiness, out boundOrder);
+                    Stage("bound staged script proxies (" + proxies.Count + ")");
+                    ulong[] initializationOrder = GetSavedInitializationOrder(boundOrder);
+                    if (initializationOrder.Length != 0)
+                        Stage("InitObjects order for host binding sequence (" + initializationOrder.Length
+                            + "), first GUID " + initializationOrder[0].ToString("X16"));
+                    object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
+                    bool prepared = RunSavedObjectsPostLoad(proxies, taskStacks, boundOrder, initializationOrder,
+                        nativeReaderHandle, globalAlarm, gameplay, household, readiness);
+                    return prepared ? SavedWorldPrepared : 2;
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                savedObjectReadFailure = error;
+                return 0;
+            }
+            finally
+            {
+                Volatile.Write(ref readingSavedWorld, 0);
+            }
+        }
+
+        private static void PrepareSavedLots(Assembly simInterface, Assembly gameplay, ulong globalGroup,
+            IntPtr rows, int count)
+        {
+            const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
+            const string worldName = "Sims3.SimIFace.World";
+            const string lotManagerName = "Sims3.Gameplay.Core.LotManager";
+            if (globalGroup == 0 || globalGroup == ulong.MaxValue || count < 0
+                || count > int.MaxValue / lotRowSize || (count != 0 && rows == IntPtr.Zero))
+                throw new InvalidOperationException("Invalid saved lot table.");
+
+            var lotIds = new HashSet<ulong>();
+            var lots = new KeyValuePair<ulong, bool>[count];
+            for (int index = 0; index < count; ++index)
+            {
+                int offset = index * lotRowSize;
+                ulong lotId = unchecked((ulong)Marshal.ReadInt64(rows, offset));
+                int editable = Marshal.ReadInt32(rows, offset + sizeof(ulong));
+                int reserved = Marshal.ReadInt32(rows, offset + sizeof(ulong) + sizeof(int));
+                if (lotId == 0 || lotId == ulong.MaxValue || lotId == globalGroup || !lotIds.Add(lotId)
+                    || (editable != 0 && editable != 1) || reserved != 0)
+                    throw new InvalidOperationException("Invalid saved lot entry.");
+                lots[index] = new KeyValuePair<ulong, bool>(lotId, editable == 1);
+            }
+
+            Type world = simInterface.GetType(worldName, true);
+            Type manager = gameplay.GetType(lotManagerName, true);
+            var globalId = world.GetProperty("GlobalObjectManagerId", BindingFlags.Public | BindingFlags.Static);
+            var lotAdded = world.GetMethod("OnLotAdded", BindingFlags.NonPublic | BindingFlags.Static,
+                null, new[] { typeof(ulong), typeof(bool) }, null);
+            var getLot = manager.GetMethod("GetLot", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(ulong) }, null);
+            if (globalId == null || lotAdded == null || lotAdded.ReturnType != typeof(void) || getLot == null)
+                throw new InvalidOperationException("The saved lot startup contract is unavailable.");
+
+            object id = globalId.GetValue(null, null);
+            if (!Equals(ReadField(id, "mValue"), globalGroup))
+                throw new InvalidOperationException("The world returned a different saved global object group.");
+
+            // The normal world transition has already registered the world lot and its callbacks.
+            VerifyRegisteredLot(getLot, ulong.MaxValue, false);
+            foreach (var lot in lots)
+            {
+                lotAdded.Invoke(null, new object[] { lot.Key, lot.Value });
+                VerifyRegisteredLot(getLot, lot.Key, lot.Value);
+            }
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            Stage("registered saved lots through original callbacks (" + count + " lots and world lot)");
+        }
+
+        private static void VerifyRegisteredLot(MethodInfo getLot, ulong lotId, bool editable)
+        {
+            object lot = getLot.Invoke(null, new object[] { lotId });
+            if (lot == null || !Equals(ReadField(lot, "mLotId"), lotId)
+                || !Equals(ReadField(lot, "mIsEditable"), editable))
+                throw new InvalidOperationException("The original callbacks did not register a saved lot.");
+        }
+
+        private static object GetSavedGlobalAlarm(Assembly simInterface, Assembly gameplay, ulong globalGroup)
+        {
+            Type manager = simInterface.GetType("Sims3.SimIFace.LoadSaveManager", true);
+            Type savedLotData = gameplay.GetType("Sims3.Gameplay.Core.Lot+SavedData", true);
+            var getGlobalGroup = manager.GetMethod("GetGlobalObjectGroup", Type.EmptyTypes);
+            object group = getGlobalGroup == null ? null : getGlobalGroup.Invoke(null, null);
+            if (group == null || !Equals(ReadField(group, "mId"), globalGroup))
+                throw new InvalidOperationException("The original reader did not restore the saved global object group.");
+
+            var find = group.GetType().GetMethod("FindAttachedObject", new[] { typeof(Type) });
+            object data = find == null ? null : find.Invoke(group, new object[] { savedLotData });
+            object alarm = ReadField(data, "mAlarmManager");
+            if (alarm == null)
+                throw new InvalidOperationException("The saved world lot has no alarm manager.");
+            Stage("verified saved world alarm in the original global object group");
+            return alarm;
+        }
+
+        private static Array ReadSavedTaskState(out object invalidContext)
+        {
+            invalidContext = null;
+            var manager = beginLoadObjects.DeclaringType;
+            const BindingFlags statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            var taskStateField = manager.GetField("sTaskStates", statics);
+            if (taskStateField == null)
+                throw new MissingFieldException(manager.FullName, "sTaskStates");
+            object tasks = taskStateField.GetValue(null);
+            if (tasks == null)
+                return null;
+            var methods = ReadField(tasks, "mMethodList") as IList;
+            var contexts = ReadField(tasks, "mSavedTaskContexts") as Array;
+            var invalidField = tasks.GetType().GetField("InvalidSavedTaskContext", statics);
+            if (methods == null || contexts == null || invalidField == null)
+                throw new InvalidOperationException("The saved task-state tables cannot be inspected.");
+            invalidContext = invalidField.GetValue(null);
+            if (invalidContext == null)
+                throw new InvalidOperationException("The saved task-state rejection sentinel is missing.");
+            int validMethods = 0;
+            foreach (object method in methods)
+            {
+                var handle = (RuntimeMethodHandle)ReadField(method, "handle");
+                if (handle.Value != IntPtr.Zero)
+                    ++validMethods;
+            }
+            int retained = 0;
+            int rejected = 0;
+            foreach (object context in contexts)
+            {
+                if (context == null)
+                    continue;
+                if (ReferenceEquals(context, invalidContext))
+                    ++rejected;
+                else
+                    ++retained;
+            }
+            Stage("read saved task contexts (" + validMethods + " validated methods, "
+                + retained + " retained contexts, " + rejected + " rejected contexts)");
+            return contexts;
+        }
+
+        private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
+            Dictionary<int, object> taskStacks, ulong[] boundOrder, ulong[] initializationOrder,
+            uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household,
+            WorldReadyBarrier readiness)
+        {
+            var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
+            var target = proxyType.GetProperty("Target");
+            if (target == null || !target.CanRead)
+                throw new InvalidOperationException("The original script proxy target is unavailable.");
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household };
+            if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
+                throw new InvalidOperationException("A saved proxy lookup is already in scope.");
+            bool retained = false;
+            try
+            {
+                RegisterSavedSpatialTargets(gameplay, scope, SetSavedHumanSpatial, SetSavedLittleDogSpatial);
+                VerifySavedProxyLookup(proxies);
+                Stage("verified original pre-initialization proxy lookup");
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("The staged native world is incomplete for post-load.");
+                Stage("finish saved script objects through LoadSaveManager.EndLoadObjects");
+                endLoadObjects.Invoke(null, null);
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("EndLoadObjects requires unsupported native services.");
+                Stage("completed original EndLoadObjects");
+                readiness.Unblock();
+                Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
+                var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
+                if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
+                    throw new InvalidOperationException("The original post-load did not publish the saved world alarm.");
+                Stage("verified original post-load published the saved world alarm");
+                if (CanPostLoad(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("OnObjectGroupsPostLoad requires unsupported native services.");
+                CheckSavedLookupFailure(scope);
+                ManagedTaskBridge.CheckFailures();
+                ResourceBridge.CheckFailures();
+                Stage("completed managed post-load callbacks");
+                if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") != "1")
+                {
+                    InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle);
+                    CompleteSavedPendingAdds(scope, boundOrder, nativeReaderHandle);
+                    Volatile.Write(ref scope.Prepared, true);
+                    retained = true;
+                    return true;
+                }
+                var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
+                PublishSavedProxies(scope, new[] { marker });
+                if (SavedTaskResume.Enabled)
+                    ProbeSavedTaskContinuations(scope, taskStacks);
+                CheckSavedLookupFailure(scope);
+                ManagedTaskBridge.CheckFailures();
+                ResourceBridge.CheckFailures();
+                return false;
+            }
+            finally
+            {
+                if (!retained && ReleaseSavedObjects(nativeReaderHandle) != 1)
+                    throw new InvalidOperationException("Could not release the saved world registry.");
+                int saved = Volatile.Read(ref scope.QueriesWaitingForSavedPostLoad);
+                int created = Volatile.Read(ref scope.QueriesWaitingForCreatedProxy);
+                int placement = Volatile.Read(ref scope.QueriesWaitingForPlacement);
+                if (saved != 0 || created != 0 || placement != 0)
+                    Stage("saved queries awaiting InitObjects (" + saved + "), created proxy publication ("
+                        + created + "), placement (" + placement + "); first awaiting InitObjects: "
+                        + (Volatile.Read(ref scope.FirstSavedPostLoadQuery) ?? "none"));
+            }
+        }
+
+        private static int ReleaseSavedObjects(uint nativeReaderHandle)
+        {
+            return TryReleaseSavedObjects(nativeReaderHandle, ManagedTaskBridge.RetireParked);
+        }
+
+        /// <summary>Counts the restored Sim objects; OpenHood builds no Sim scene models yet.</summary>
+        internal static uint SavedSimObjects()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return 0;
+            uint count = 0;
+            foreach (var entry in scope.Proxies)
+            {
+                object target = scope.Target.GetValue(entry.Value, null);
+                if (target != null && target.GetType().FullName == "Sims3.Gameplay.Actors.Sim")
+                    ++count;
+            }
+            return count;
+        }
+
+        internal static ulong SavedHouseholdLot()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            return scope == null || scope.Household == null ? 0 : (ulong)ReadField(scope.Household, "mLotId");
+        }
+
+        internal static bool HasPreparedSave()
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            return scope != null && Volatile.Read(ref scope.Prepared);
+        }
+
+        internal static bool HasPendingSavedActivation()
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            return scope != null && Volatile.Read(ref scope.Prepared) && scope.Activation.ScenePending;
+        }
+
+        private static int TryReleaseSavedObjects(uint nativeReaderHandle, Action<ulong, Thread> retire)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || nativeReaderHandle == 0 || scope.Reader != nativeReaderHandle)
+                return 0;
+            lock (scope.Workers)
+            {
+                if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope))
+                    return 0;
+                try
+                {
+                    foreach (var worker in scope.Workers)
+                        retire(worker.Key, worker.Value);
+                    if (Interlocked.CompareExchange(ref postLoadProxyScope, null, scope) != scope)
+                        return 0;
+                    if (scope.Readiness != null)
+                        scope.Readiness.Rollback();
+                    return 1;
+                }
+                catch (Exception error)
+                {
+                    Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                    return 0;
+                }
+            }
+        }
+
+        private static void RegisterSavedSpatialTargets(Assembly gameplay, SavedProxyScope scope,
+            Func<ulong, int> registerHuman, Func<ulong, uint, int> registerLittleDog)
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var simType = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
+            var descriptionField = simType.GetField("mSimDescription", fields);
+            var flagsField = descriptionField == null ? null : descriptionField.FieldType.GetField("mSimFlags", fields);
+            if (flagsField == null || !flagsField.FieldType.IsEnum)
+                throw new InvalidOperationException("The original saved Sim species field is unavailable.");
+            uint speciesMask = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "SpeciesMask"));
+            uint human = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "Human"));
+            uint littleDog = Convert.ToUInt32(Enum.Parse(flagsField.FieldType, "LittleDog"));
+
+            int markedHumans = 0;
+            int markedLittleDogs = 0;
+            foreach (var entry in scope.Proxies)
+            {
+                object target = scope.Target.GetValue(entry.Value, null);
+                if (target == null || target.GetType() != simType)
+                    continue;
+                object description = descriptionField.GetValue(target);
+                if (description == null)
+                    continue;
+
+                uint rawFlags = Convert.ToUInt32(flagsField.GetValue(description));
+                uint species = rawFlags & speciesMask;
+                int status;
+                if (species == human)
+                {
+                    status = registerHuman(entry.Key);
+                    if (status == 1)
+                        ++markedHumans;
+                }
+                else if (species == littleDog)
+                {
+                    status = registerLittleDog(entry.Key, rawFlags);
+                    if (status == 1)
+                        ++markedLittleDogs;
+                }
+                else
+                    continue;
+
+                if (status != 0 && status != 1)
+                    throw new InvalidOperationException("Unable to register the saved Sim spatial shape.");
+            }
+            Stage("registered saved human spatial shapes (" + markedHumans + ")");
+            Stage("registered saved little dog spatial shapes (" + markedLittleDogs + ")");
+        }
+
+        private sealed class SavedStackLoader
+        {
+            private readonly Array contexts;
+            private readonly object invalidContext;
+            private readonly MethodInfo loadStack;
+            private readonly FieldInfo savedContext, resetSavedObject;
+            private int attached, rejected, empty;
+
+            internal SavedStackLoader(Type manager, Type proxyType, Array contexts, object invalidContext)
+            {
+                if (contexts == null)
+                    throw new InvalidOperationException("Saved script bindings reference a missing task-state table.");
+                this.contexts = contexts;
+                this.invalidContext = invalidContext;
+                const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                const BindingFlags statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                loadStack = manager.GetMethod("LoadObjectStack", statics, null, new[] { proxyType, typeof(int) }, null);
+                savedContext = proxyType.GetField("mSavedTaskContext", instance);
+                resetSavedObject = proxyType.GetField("mResetSavedObject", instance);
+                if (loadStack == null || loadStack.ReturnType != typeof(bool) || savedContext == null
+                    || savedContext.FieldType != contexts.GetType().GetElementType()
+                    || resetSavedObject == null || resetSavedObject.FieldType != typeof(bool))
+                    throw new InvalidOperationException("The original ScriptProxy task-stack attachment is unavailable.");
+            }
+
+            internal void Attach(int slot, object proxy)
+            {
+                if (slot >= contexts.Length)
+                    throw new InvalidOperationException("A saved script binding references an invalid task-stack slot.");
+                object expected = contexts.GetValue(slot);
+                if (savedContext.GetValue(proxy) != null)
+                    throw new InvalidOperationException("The proxy already owns a saved task context.");
+                bool loaded = (bool)loadStack.Invoke(null, new[] { proxy, (object)slot });
+                object actual = savedContext.GetValue(proxy);
+                if (contexts.GetValue(slot) != null)
+                    throw new InvalidOperationException("The original loader left the saved context in its slot.");
+                if (expected == null)
+                {
+                    if (actual != null || (!loaded && !(bool)resetSavedObject.GetValue(proxy)))
+                        throw new InvalidOperationException("Unexpected attachment for an empty saved task slot.");
+                    ++empty;
+                    return;
+                }
+                if (ReferenceEquals(expected, invalidContext))
+                {
+                    if (loaded || actual != null || !(bool)resetSavedObject.GetValue(proxy))
+                        throw new InvalidOperationException("The original loader did not mark the rejected context for reset.");
+                    ++rejected;
+                    return;
+                }
+                if (!loaded || !ReferenceEquals(actual, expected))
+                    throw new InvalidOperationException("The saved context did not transfer to its original proxy.");
+                ++attached;
+            }
+            internal void Report()
+            {
+                Stage("attached saved task contexts during binding (" + attached + " attached, "
+                    + rejected + " rejected and marked for reset, " + empty + " empty slots)");
+            }
+        }
+
+        private static MethodInfo GetObjectStackRestore()
+        {
+            var manager = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.LoadSaveManager", true);
+            var restore = manager.GetMethod("RestoreObjectStack", BindingFlags.NonPublic | BindingFlags.Static,
+                null, new Type[] { typeof(ulong) }, null);
+            if (restore == null || restore.ReturnType != typeof(bool))
+                throw new MissingMethodException(manager.FullName, "RestoreObjectStack");
+            return restore;
+        }
+
+        private static void RestoreInitialStack(SavedProxyScope scope, MethodInfo restore, ulong id, object proxy)
+        {
+            if (ReadField(proxy, "mSavedTaskContext") == null)
+            {
+                if ((bool)restore.Invoke(null, new object[] { id }))
+                    throw new InvalidOperationException("An empty saved stack unexpectedly restored.");
+                return;
+            }
+            var type = proxy.GetType();
+            var simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy,
+                type.GetMethod("Simulate", Type.EmptyTypes));
+            Thread worker = ManagedTaskBridge.RestoreBeforeFirstPermit(id,
+                () => SavedTaskResume.RunInitial(id, simulate),
+                () => (bool)restore.Invoke(null, new object[] { id })
+                    && ReadField(proxy, "mSavedTaskContext") == null);
+            lock (scope.Workers)
+                scope.Workers.Add(id, worker);
+        }
+
+        private static void InitializeSavedObjects(SavedProxyScope scope, ulong[] order, uint nativeReaderHandle)
+        {
+            if (BeginSavedInitialization(nativeReaderHandle) != 1)
+                throw new InvalidOperationException("The saved native reader cannot enter initialization.");
+            Volatile.Write(ref scope.InitializingSavedObjects, true);
+            var restore = GetObjectStackRestore();
+            int completed = 0;
+            for (int index = 0; index < order.Length; ++index)
+            {
+                ulong id = order[index];
+                object proxy;
+                lock (scope.Proxies)
+                {
+                    if (scope.RemovedSaved.Contains(id))
+                        continue;
+                    proxy = scope.Proxies[id];
+                }
+                object target = scope.Target.GetValue(proxy, null);
+                string context = "InitObjects " + (index + 1) + "/" + order.Length + " GUID "
+                    + id.ToString("X16") + " " + (target == null ? "<null>" : target.GetType().FullName);
+                try
+                {
+                    ManagedTaskBridge.RunInitialization(id, () =>
+                    {
+                        if (ManagedTaskBridge.CurrentTask() != id)
+                            throw new InvalidOperationException("The PostLoad task identity differs from its object.");
+                        new ScriptErrorObserver(proxy).PostLoad();
+                    });
+                    CheckSavedLookupFailure(scope);
+                    ResourceBridge.CheckFailures();
+                    if (CanPostLoad(nativeReaderHandle) != 1)
+                        throw new InvalidOperationException("PostLoad requested an unsupported native operation.");
+                    if (FindBoundSavedProxy(scope, id) != null)
+                        RestoreInitialStack(scope, restore, id, proxy);
+                    if (CanPostLoad(nativeReaderHandle) != 1)
+                        throw new InvalidOperationException("RestoreObjectStack requested an unsupported native operation.");
+                    ++completed;
+                }
+                catch (Exception error)
+                {
+                    Stage(context + " stopped: " + error.GetBaseException().Message);
+                    StageSavedStacks();
+                    throw new InvalidOperationException(context, error);
+                }
+            }
+            Volatile.Write(ref scope.InitializingSavedObjects, false);
+            Stage("completed original InitObjects callbacks (" + completed + ")");
+            StageSavedStacks();
+        }
+
+        private static void StageSavedStacks()
+        {
+            if (!SavedTaskResume.Enabled)
+                return;
+            Stage("restored saved task stacks (" + SavedTaskResume.Accepted + " accepted, "
+                + SavedTaskResume.Rejected + " started from their entry)");
+            foreach (string reason in SavedTaskResume.Rejections())
+                Stage("saved task stack rejected: " + reason);
+        }
+
+        private static void CompleteSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
+            uint nativeReaderHandle)
+        {
+            Type proxyType = scope.Target.DeclaringType;
+            var executeType = proxyType.GetProperty("ExecuteType");
+            var simulate = proxyType.GetMethod("Simulate", Type.EmptyTypes);
+            if (executeType == null || simulate == null)
+                throw new InvalidOperationException("The stock PendingAdds task registration contract is unavailable.");
+            if (BeginSavedPendingAdds(nativeReaderHandle) != 1)
+                throw new InvalidOperationException("The saved native reader cannot enter PendingAdds.");
+
+            int parked = 0;
+            int created = PublishSavedPendingAdds(scope, boundOrder, (id, proxy) =>
+            {
+                if (SavedTaskResume.IsScheduled(id))
+                    return;
+                int type = Convert.ToInt32(executeType.GetValue(proxy, null));
+                if (type >= 2 && type <= 4)
+                {
+                    Thread worker = ManagedTaskBridge.StartParked(id,
+                        (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
+                    lock (scope.Workers)
+                        scope.Workers.Add(id, worker);
+                    ++parked;
+                }
+            });
+            CheckSavedLookupFailure(scope);
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            if (CanPostLoad(nativeReaderHandle) != 1)
+                throw new InvalidOperationException("PendingAdds requested an unsupported native operation.");
+            ulong[] published = scope.Published.ToArray();
+            if (SetSavedPublicationOrder(nativeReaderHandle, published, published.Length) != 1)
+                throw new InvalidOperationException("The saved native reader rejected the PendingAdds publication order.");
+            scope.Readiness.CompletePublished(boundOrder);
+            Stage("completed saved PendingAdds (" + scope.Promoted.Count + " saved proxies, "
+                + created + " existing created proxies, " + parked + " new parked workers)");
+            Stage("tracked saved startup barrier counter " + scope.Readiness.Pending);
+        }
+
+        private static int PublishSavedPendingAdds(SavedProxyScope scope, ulong[] boundOrder,
+            Action<ulong, object> register)
+        {
+            // Factory rows registered during InitObjects precede the saved promotions in PendingAdds.
+            ulong[] createdOrder;
+            lock (scope.Created)
+                createdOrder = scope.CreatedOrder.ToArray();
+            var insertionOrder = new ulong[checked(createdOrder.Length + boundOrder.Length)];
+            Array.Copy(createdOrder, insertionOrder, createdOrder.Length);
+            Array.Copy(boundOrder, 0, insertionOrder, createdOrder.Length, boundOrder.Length);
+            lock (scope.Proxies)
+            {
+                if (scope.Promoted != null)
+                    throw new InvalidOperationException("Saved PendingAdds has already started.");
+                scope.Promoted = new Dictionary<ulong, object>(boundOrder.Length);
+            }
+
+            int created = 0;
+            foreach (ulong id in GetSavedInitializationOrder(insertionOrder))
+            {
+                object proxy;
+                if (!scope.Proxies.TryGetValue(id, out proxy))
+                {
+                    bool ready;
+                    proxy = FindCreatedProxy(scope, id, out ready);
+                    if (!ready || proxy == null || scope.Target.GetValue(proxy, null) == null)
+                        throw new InvalidOperationException("Created proxy is unavailable in PendingAdds: " + id.ToString("X16") + ".");
+                    scope.Published.Add(id);
+                    ++created;
+                    continue;
+                }
+                lock (scope.Proxies)
+                    if (scope.RemovedSaved.Contains(id))
+                        continue;
+
+                // The native pass captures Target before inserting the ITask into ObjectMap.
+                scope.Target.GetValue(proxy, null);
+                lock (scope.Proxies)
+                    scope.Promoted.Add(id, proxy);
+                scope.Published.Add(id);
+                register(id, proxy);
+            }
+            return created;
+        }
+
+        private static void ProbeSavedTaskContinuations(SavedProxyScope scope,
+            Dictionary<int, object> taskStacks)
+        {
+            const int maxProbeTicks = 256;
+            var promoted = new Dictionary<ulong, object>();
+            foreach (object proxy in taskStacks.Values)
+            {
+                object saved = ReadField(proxy, "mSavedTaskContext");
+                if (saved == null)
+                    continue;
+                // The probe waits only for stacks that resume on their own within its window.
+                object ticks = ReadField(ReadField(saved, "mTaskContext"), "mSleepTicks");
+                if (!(ticks is int) || (int)ticks < -1 || (int)ticks >= maxProbeTicks)
+                    continue;
+
+                Type type = proxy.GetType();
+                var id = (ulong)ReadField(type.GetProperty("ObjectId").GetValue(proxy, null), "mValue");
+                object bound;
+                if (!scope.Proxies.TryGetValue(id, out bound) || !ReferenceEquals(bound, proxy))
+                    throw new InvalidOperationException("The saved task is not a bound proxy.");
+                promoted.Add(id, proxy);
+            }
+
+            if (promoted.Count == 0)
+                throw new InvalidOperationException("No saved stacks resume within the diagnostic window.");
+            var restore = GetObjectStackRestore();
+            foreach (var entry in promoted)
+            {
+                object proxy = entry.Value;
+                Type type = proxy.GetType();
+                new ScriptErrorObserver(proxy).PostLoad();
+                object execution = type.GetProperty("ExecuteType").GetValue(proxy, null);
+                int kind = Convert.ToInt32(execution);
+                if (kind < 2 || kind > 4)
+                    throw new InvalidOperationException("The saved proxy is not a runnable task: " + execution + ".");
+
+                RestoreInitialStack(scope, restore, entry.Key, proxy);
+            }
+            Stage("restored scoped object stacks before first dispatch (" + promoted.Count + ")");
+            PublishSavedProxies(scope, promoted);
+            int expected = SavedTaskResume.Accepted;
+            StageSavedStacks();
+
+            const int maxProbePermits = 8192;
+            int remainingPermits = maxProbePermits;
+            long first = ManagedTaskBridge.Now();
+            int probeTimeout = ManagedTaskBridge.StartupTimeoutMillis();
+            for (long elapsed = 0; elapsed <= maxProbeTicks && remainingPermits > 0; ++elapsed)
+            {
+                // Original initialization can queue PostLoad work without an
+                // animation phase. Its requests reach SACS on a later advancing
+                // step. This probe drives only the saved continuation dispatcher.
+                if (elapsed > 0)
+                    AdvanceSavedSacsFrame();
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(first + elapsed, remainingPermits, probeTimeout);
+                remainingPermits -= dispatched;
+                ManagedTaskBridge.VerifySimClock();
+                ResourceBridge.CheckFailures();
+                if (SavedTaskResume.Continued == expected && HasPendingSavedSacs() == 0)
+                {
+                    Stage(ManagedTaskBridge.PassProfile());
+                    Stage("entered saved stack continuations on their deadlines (" + expected + ")");
+                    return;
+                }
+            }
+            throw new InvalidOperationException("Saved continuations reached their deadlines: "
+                + SavedTaskResume.Continued + "/" + expected + "."
+                + (HasPendingSavedSacs() != 0 ? " SACS transitions remain queued." : ""));
+        }
+
+        private static void AdvanceSavedSacsFrame()
+        {
+            ulong transitions = UpdateSavedSacs();
+            if (transitions != 0)
+                Stage("applied scoped SACS frame transitions (" + transitions + ")");
+        }
+
+        private sealed class ScriptErrorObserver
+        {
+            private readonly object proxy;
+            private Exception firstError;
+
+            internal ScriptErrorObserver(object proxy)
+            {
+                this.proxy = proxy;
+            }
+
+            public void Capture(object source, Exception error)
+            {
+                if (ReferenceEquals(proxy, source) && firstError == null)
+                    firstError = error;
+            }
+
+            internal void PostLoad()
+            {
+                Type type = proxy.GetType();
+                var trap = type.Assembly.GetType("ScriptCore.ExceptionTrap", true);
+                var field = trap.GetField("OnScriptError", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                var capture = typeof(ScriptErrorObserver).GetMethod("Capture");
+                var listener = Delegate.CreateDelegate(field.FieldType, this, capture);
+                var previous = (Delegate)field.GetValue(null);
+                field.SetValue(null, Delegate.Combine(previous, listener));
+                try { type.GetMethod("PostLoad", Type.EmptyTypes).Invoke(proxy, null); }
+                finally { field.SetValue(null, previous); }
+                if (firstError != null)
+                    throw new InvalidOperationException("Original saved proxy PostLoad reported a script error.", firstError);
+            }
+        }
+
+        private static void VerifySavedProxyLookup(Dictionary<ulong, object> proxies)
+        {
+            Assembly scriptCore = endLoadObjects.DeclaringType.Assembly;
+            var simulator = scriptCore.GetType("ScriptCore.Simulator", true);
+            var getTask = simulator.GetMethod("Simulator_GetTaskImpl",
+                BindingFlags.Static | BindingFlags.NonPublic, null,
+                new[] { typeof(ulong), typeof(bool) }, null);
+            if (getTask == null)
+                throw new MissingMethodException(simulator.FullName, "Simulator_GetTaskImpl");
+            foreach (var entry in proxies)
+            {
+                if (!ReferenceEquals(entry.Value, getTask.Invoke(null, new object[] { entry.Key, true }))
+                    || getTask.Invoke(null, new object[] { entry.Key, false }) != null)
+                    throw new InvalidOperationException("The staged proxy lookup did not preserve identity and visibility.");
+                return;
+            }
+            throw new InvalidOperationException("No script proxies were bound for the saved world.");
+        }
+
+        private static void CheckSavedLookupFailure(SavedProxyScope scope)
+        {
+            Exception failure = Volatile.Read(ref scope.LookupFailure);
+            if (failure != null)
+                throw new InvalidOperationException("Unable to resolve an object in the saved proxy registry.", failure);
+        }
+
+        private static void PublishSavedProxies(SavedProxyScope scope, IEnumerable<KeyValuePair<ulong, object>> entries)
+        {
+            lock (scope.Proxies)
+            {
+                var snapshot = scope.Promoted == null ? new Dictionary<ulong, object>()
+                    : new Dictionary<ulong, object>(scope.Promoted);
+                foreach (var entry in entries)
+                    snapshot.Add(entry.Key, entry.Value);
+                scope.Promoted = snapshot;
+            }
+        }
+
+        private static object FindPublishedSavedProxy(SavedProxyScope scope, ulong id)
+        {
+            lock (scope.Proxies)
+            {
+                object proxy;
+                return scope.Promoted != null && scope.Promoted.TryGetValue(id, out proxy) ? proxy : null;
+            }
+        }
+
+        private static object FindBoundSavedProxy(SavedProxyScope scope, ulong id)
+        {
+            lock (scope.Proxies)
+            {
+                object proxy;
+                return !scope.RemovedSaved.Contains(id) && scope.Proxies.TryGetValue(id, out proxy) ? proxy : null;
+            }
+        }
+
+        private static int CreateSavedObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            ulong length = classLength.ToUInt64();
+            if (scope == null || guid == 0 || guid == ulong.MaxValue
+                || classBytes == IntPtr.Zero || length == 0 || length > int.MaxValue)
+                return 0;
+
+            CreatedProxy entry = null;
+            bool published = false;
+            try
+            {
+                var name = new byte[(int)length];
+                Marshal.Copy(classBytes, name, 0, name.Length);
+                string className = objectClassEncoding.GetString(name);
+                Type proxyType = scope.Target.DeclaringType;
+                const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                var constructor = proxyType.GetConstructor(instance, null, Type.EmptyTypes, null);
+                var objectId = proxyType.GetProperty("ObjectId", instance);
+                var createLogic = proxyType.GetMethod("CreateLogic", instance, null, new[] { typeof(string) }, null);
+                var executeType = proxyType.GetProperty("ExecuteType", instance);
+                var targetProxy = scope.Target.PropertyType.GetProperty("Proxy");
+                Type gameObject = Assembly.Load("Sims3GameplaySystems")
+                    .GetType("Sims3.Gameplay.Interfaces.IGameObject", true);
+                if (constructor == null || objectId == null || !objectId.CanRead || !objectId.CanWrite
+                    || objectId.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid"
+                    || createLogic == null || createLogic.ReturnType != typeof(bool)
+                    || executeType == null || targetProxy == null)
+                    throw new InvalidOperationException("The original ScriptProxy creation contract is unavailable.");
+                var guidConstructor = objectId.PropertyType.GetConstructor(new[] { typeof(ulong) });
+                if (guidConstructor == null)
+                    throw new MissingMethodException(objectId.PropertyType.FullName, ".ctor(ulong)");
+
+                object proxy = constructor.Invoke(null);
+                object identity = guidConstructor.Invoke(new object[] { guid });
+                objectId.SetValue(proxy, identity, null);
+                lock (scope.Created)
+                {
+                    if (scope.Proxies.ContainsKey(guid) || scope.Created.ContainsKey(guid))
+                        return 0;
+                    entry = new CreatedProxy(proxy);
+                    scope.Created.Add(guid, entry);
+                }
+
+                // Init(false) can look up its own staged native identity and can create another object.
+                if (!(bool)createLogic.Invoke(proxy, new object[] { className }))
+                    return 0;
+                object target = scope.Target.GetValue(proxy, null);
+                if (!gameObject.IsInstanceOfType(target)
+                    || !ReferenceEquals(targetProxy.GetValue(target, null), proxy)
+                    || !Equals(objectId.GetValue(proxy, null), identity))
+                    throw new InvalidOperationException("Stock object creation did not bind the new script proxy.");
+                if (Convert.ToInt32(executeType.GetValue(proxy, null)) != 1)
+                    throw new InvalidOperationException("This created script requires a task registration.");
+
+                lock (scope.Created)
+                {
+                    CreatedProxy current;
+                    if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                        || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
+                        return 0;
+                    entry.Ready = true;
+                    // This factory executes CreateLogic synchronously. The deferred native
+                    // creation path is a separate source of startup work.
+                    if (scope.Readiness != null)
+                        scope.Readiness.AddCreated(guid, false);
+                    if (Volatile.Read(ref scope.InitializingSavedObjects))
+                        scope.CreatedOrder.Add(guid);
+                    published = true;
+                    return 1;
+                }
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+            finally
+            {
+                if (!published && entry != null)
+                {
+                    lock (scope.Created)
+                    {
+                        CreatedProxy current;
+                        if (scope.Created.TryGetValue(guid, out current) && ReferenceEquals(current, entry))
+                            scope.Created.Remove(guid);
+                    }
+                }
+            }
+        }
+
+        private static int RemoveSavedObjectProxy(ulong guid)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return 0;
+            lock (scope.Created)
+            {
+                if (scope.Created.Remove(guid))
+                {
+                    scope.CreatedOrder.Remove(guid);
+                    if (scope.Readiness != null)
+                        scope.Readiness.Remove(guid);
+                    return 1;
+                }
+            }
+            return RemoveBoundSavedProxy(scope, guid);
+        }
+
+        private static int RemoveBoundSavedProxy(SavedProxyScope scope, ulong guid)
+        {
+            try
+            {
+                lock (scope.Workers)
+                {
+                    Thread worker;
+                    scope.Workers.TryGetValue(guid, out worker);
+                    if (worker == Thread.CurrentThread)
+                        return 0;
+                    lock (scope.Proxies)
+                    {
+                        if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                            return 0;
+                        // A published object leaves the registry when it is destroyed (0x938CA0).
+                        if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
+                        {
+                            var snapshot = new Dictionary<ulong, object>(scope.Promoted);
+                            snapshot.Remove(guid);
+                            scope.Promoted = snapshot;
+                        }
+                    }
+                    if (worker != null)
+                    {
+                        ManagedTaskBridge.RetireParked(guid, worker);
+                        scope.Workers.Remove(guid);
+                    }
+                    else
+                        SavedTaskResume.Discard(guid);
+                    if (scope.Readiness != null)
+                        scope.Readiness.Remove(guid);
+                    return 1;
+                }
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+        }
+
+        private static object FindCreatedProxy(SavedProxyScope scope, ulong guid, out bool ready)
+        {
+            lock (scope.Created)
+            {
+                CreatedProxy entry;
+                bool exists = scope.Created.TryGetValue(guid, out entry);
+                ready = exists && entry.Ready;
+                return exists ? entry.Proxy : null;
+            }
+        }
+
+        private static IntPtr FindSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount, out int status)
+        {
+            IntPtr result;
+            ReadSavedQuery(typeToken, ids, count, confirmedCount, true, out result, out status);
+            return result;
+        }
+
+        private static uint CountSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            out int status)
+        {
+            IntPtr ignored;
+            return ReadSavedQuery(typeToken, ids, count, confirmedCount, false, out ignored, out status);
+        }
+
+        private static uint ReadSavedQuery(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
+            bool collect, out IntPtr result, out int status)
+        {
+            result = IntPtr.Zero;
+            status = -1;
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return 0;
+            try
+            {
+                if (count < 0 || count > int.MaxValue / sizeof(ulong) || (count != 0 && ids == IntPtr.Zero)
+                    || confirmedCount < 0 || confirmedCount > count)
+                    throw new InvalidOperationException("Invalid saved query candidate buffer.");
+                if (typeToken == IntPtr.Zero)
+                {
+                    status = 0;
+                    return 0;
+                }
+                var requestedType = OpaqueReferenceMarshaler.GetInstance(null)
+                    .MarshalNativeToManaged(typeToken) as Type;
+                if (requestedType == null)
+                    throw new InvalidOperationException("Invalid saved query type token.");
+
+                List<object> matches = null;
+                uint matched = 0;
+                ulong? firstSavedGuid = null;
+                bool awaitingCreatedProxy = false;
+                bool awaitingPlacement = false;
+                for (int index = 0; index < count; ++index)
+                {
+                    ulong guid = unchecked((ulong)Marshal.ReadInt64(ids, index * sizeof(ulong)));
+                    object proxy = FindPublishedSavedProxy(scope, guid);
+                    bool registered = proxy != null;
+                    if (!registered)
+                        proxy = FindBoundSavedProxy(scope, guid);
+                    bool staged = !registered && proxy != null;
+                    if (!registered && !staged)
+                    {
+                        proxy = FindCreatedProxy(scope, guid, out registered);
+                        if (proxy == null)
+                            continue;
+                    }
+                    object target = scope.Target.GetValue(proxy, null);
+                    if (!requestedType.IsInstanceOfType(target))
+                        continue;
+                    if (!registered)
+                    {
+                        if (staged && Volatile.Read(ref scope.InitializingSavedObjects))
+                            continue;
+                        if (staged)
+                            firstSavedGuid = firstSavedGuid ?? guid;
+                        else
+                            awaitingCreatedProxy = true;
+                        continue;
+                    }
+                    if (index >= confirmedCount)
+                    {
+                        awaitingPlacement = true;
+                        continue;
+                    }
+                    ++matched;
+                    if (collect)
+                    {
+                        if (matches == null)
+                            matches = new List<object>();
+                        matches.Add(target);
+                    }
+                }
+
+                if (matches != null)
+                {
+                    Array array = Array.CreateInstance(requestedType, matches.Count);
+                    for (int index = 0; index < matches.Count; ++index)
+                        array.SetValue(matches[index], index);
+                    result = OpaqueReferenceMarshaler.TransferResult(array);
+                }
+                if (firstSavedGuid.HasValue)
+                {
+                    if (Volatile.Read(ref scope.FirstSavedPostLoadQuery) == null)
+                        Interlocked.CompareExchange(ref scope.FirstSavedPostLoadQuery,
+                            (requestedType.FullName ?? requestedType.Name) + " GUID "
+                            + firstSavedGuid.Value.ToString("X16"), null);
+                    Interlocked.Increment(ref scope.QueriesWaitingForSavedPostLoad);
+                }
+                if (awaitingCreatedProxy)
+                    Interlocked.Increment(ref scope.QueriesWaitingForCreatedProxy);
+                if (awaitingPlacement)
+                    Interlocked.Increment(ref scope.QueriesWaitingForPlacement);
+                status = firstSavedGuid.HasValue || awaitingCreatedProxy || awaitingPlacement ? 1 : 0;
+                return matched;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+        }
+
+        private static IntPtr FindSavedProxy(ulong guid, int preInit)
+        {
+            SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null)
+                return IntPtr.Zero;
+            try
+            {
+                object proxy = preInit != 0
+                    ? FindBoundSavedProxy(scope, guid) : FindPublishedSavedProxy(scope, guid);
+                if (proxy != null)
+                    return OpaqueReferenceMarshaler.TransferResult(proxy);
+                bool ready;
+                proxy = FindCreatedProxy(scope, guid, out ready);
+                return proxy != null && (ready || preInit != 0)
+                    ? OpaqueReferenceMarshaler.TransferResult(proxy) : IntPtr.Zero;
+            }
+            catch (Exception error)
+            {
+                Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return IntPtr.Zero;
+            }
+        }
+
+        private static object GetSavedObjectReader(out MethodInfo item, out int count)
+        {
+            var readerField = beginLoadObjects.DeclaringType.GetField("mObjectGroupReader",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (readerField == null)
+                throw new MissingFieldException("ScriptCore.LoadSaveManager", "mObjectGroupReader");
+            object reader = readerField.GetValue(null);
+            if (reader == null)
+                throw new InvalidOperationException("The saved object graph is unavailable.");
+            Type type = reader.GetType();
+            var countProperty = type.GetProperty("Count", typeof(int));
+            item = type.GetMethod("get_Item", new[] { typeof(int) });
+            if (countProperty == null || item == null)
+                throw new InvalidOperationException("The saved object graph cannot be indexed.");
+            count = (int)countProperty.GetValue(reader, null);
+            return reader;
+        }
+
+        private static object VerifyHousehold(object reader, MethodInfo item, int count, int record,
+            ulong householdId, ulong lotId, IntPtr memberIds, int memberCount)
+        {
+            if (record < 0 || record >= count)
+                throw new InvalidOperationException("The saved household record is unavailable in the managed reader.");
+
+            object household = item.Invoke(reader, new object[] { record });
+            if (household == null || household.GetType().FullName != "Sims3.Gameplay.CAS.Household"
+                || !Equals(ReadField(household, "mHouseholdId"), householdId)
+                || !Equals(ReadField(household, "mLotId"), lotId))
+                throw new InvalidOperationException("The managed household identity does not match the selected save.");
+
+            object holder = ReadField(household, "mMembers");
+            IList members = ReadField(holder, "mAllSimDescriptions") as IList;
+            if (members == null || members.Count != memberCount)
+                throw new InvalidOperationException("The managed household member count does not match the selected save.");
+            var expected = new HashSet<ulong>();
+            for (int index = 0; index < memberCount; ++index)
+                expected.Add(unchecked((ulong)Marshal.ReadInt64(memberIds, checked(index * sizeof(ulong)))));
+            foreach (object member in members)
+            {
+                object identity = ReadField(member, "mSimDescriptionId");
+                if (!(identity is ulong) || !expected.Remove((ulong)identity)
+                    || !ReferenceEquals(ReadField(member, "mHousehold"), household))
+                    throw new InvalidOperationException("The managed household member links do not match the selected save.");
+            }
+            Stage("verified the saved household and members in the managed object graph");
+            return household;
+        }
+
+        private static KeyValuePair<ulong, object> ProbeSavedFamilySelection(Assembly scriptCore, Assembly gameplay,
+            Dictionary<ulong, object> proxies, object household)
+        {
+            Type markerType = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
+            Type actorType = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
+            Type proxyType = scriptCore.GetType("ScriptCore.ScriptProxy", true);
+            var target = proxyType.GetProperty("Target");
+            var postLoad = proxyType.GetMethod("PostLoad", Type.EmptyTypes);
+            var execution = proxyType.GetProperty("ExecuteType");
+            var selectedActor = markerType.GetProperty("SelectedActor", BindingFlags.Public | BindingFlags.Static);
+            var activeActor = actorType.GetProperty("ActiveActor", BindingFlags.Public | BindingFlags.Static);
+            var activeHousehold = household.GetType().GetProperty("ActiveHousehold", BindingFlags.Public | BindingFlags.Static);
+            var singleton = markerType.GetField("sSingleton", BindingFlags.NonPublic | BindingFlags.Static);
+            if (target == null || postLoad == null || postLoad.ReturnType != typeof(void)
+                || execution == null || !execution.PropertyType.IsEnum || selectedActor == null
+                || activeActor == null || activeHousehold == null || singleton == null)
+                throw new InvalidOperationException("The stock saved actor selection contract is unavailable.");
+
+            object markerProxy = null;
+            object marker = null;
+            ulong markerId = 0;
+            foreach (var entry in proxies)
+            {
+                object logic = target.GetValue(entry.Value, null);
+                if (logic == null || logic.GetType() != markerType)
+                    continue;
+                if (markerProxy != null)
+                    throw new InvalidOperationException("Multiple saved actor selection markers.");
+                markerProxy = entry.Value;
+                markerId = entry.Key;
+                marker = logic;
+            }
+            if (marker == null)
+                throw new InvalidOperationException("The save has no actor selection marker.");
+            object actor = ReadField(marker, "mSelectedActor");
+            if (actor == null)
+                throw new InvalidOperationException("The saved actor selection marker has no selected actor.");
+            object description = ReadField(actor, "mSimDescription");
+            var members = ReadField(ReadField(household, "mMembers"), "mAllSimDescriptions") as IList;
+            bool isMember = false;
+            if (members != null)
+            {
+                foreach (object member in members)
+                    isMember |= ReferenceEquals(member, description);
+            }
+            if (description == null || !ReferenceEquals(ReadField(description, "mSim"), actor)
+                || !ReferenceEquals(ReadField(description, "mHousehold"), household)
+                || !isMember)
+                throw new InvalidOperationException("The selected saved actor is outside the verified household.");
+
+            object currentMarker = singleton.GetValue(null);
+            if (currentMarker != null && !ReferenceEquals(currentMarker, marker))
+                throw new InvalidOperationException("The active actor marker differs from the saved instance.");
+            Stage("verified the saved actor selection belongs to the restored household");
+            // The save probe can exercise this callback without dispatching saved task stacks.
+            if (currentMarker == null)
+                postLoad.Invoke(markerProxy, null);
+            string kind = Enum.GetName(execution.PropertyType, execution.GetValue(markerProxy, null));
+            bool markerPublished = ReferenceEquals(singleton.GetValue(null), marker);
+            bool actorSelected = ReferenceEquals(selectedActor.GetValue(null, null), actor)
+                && ReferenceEquals(activeActor.GetValue(null, null), actor);
+            bool familyActive = ReferenceEquals(activeHousehold.GetValue(null, null), household);
+            if (kind != "None" || !markerPublished || !actorSelected || !familyActive)
+                throw new InvalidOperationException("Stock proxy startup did not publish the saved selection (execute type "
+                    + kind + ", marker " + markerPublished + ", actor " + actorSelected + ", family " + familyActive + ").");
+            Stage("verified original proxy post-load published the saved actor and household");
+            return new KeyValuePair<ulong, object>(markerId, markerProxy);
+        }
+
+        private static Dictionary<ulong, object> BindSavedProxies(object reader, MethodInfo item, int count,
+            IntPtr scriptBindings, int bindingCount, Dictionary<int, object> taskStacks,
+            Array contexts, object invalidContext, WorldReadyBarrier readiness, out ulong[] boundOrder)
+        {
+            const int bindingSize = sizeof(ulong) + sizeof(uint) + sizeof(int);
+            if (bindingCount < 0 || bindingCount > count || bindingCount > int.MaxValue / bindingSize
+                || (bindingCount != 0 && scriptBindings == IntPtr.Zero))
+                throw new InvalidOperationException("Invalid saved script binding table.");
+
+            Type manager = beginLoadObjects.DeclaringType;
+            Type proxyType = manager.Assembly.GetType("ScriptCore.ScriptProxy", true);
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var proxyConstructor = proxyType.GetConstructor(instance, null, Type.EmptyTypes, null);
+            var objectId = proxyType.GetProperty("ObjectId", instance);
+            if (proxyConstructor == null || objectId == null || !objectId.CanRead || !objectId.CanWrite
+                || objectId.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid")
+                throw new InvalidOperationException("The stock ScriptProxy identity contract is unavailable.");
+            var guidConstructor = objectId.PropertyType.GetConstructor(new[] { typeof(ulong) });
+            var bind = manager.GetMethod("BindLoadedObject", BindingFlags.Static | BindingFlags.NonPublic,
+                null, new[] { proxyType, typeof(uint) }, null);
+            if (guidConstructor == null || bind == null || bind.ReturnType != typeof(bool))
+                throw new MissingMethodException(manager.FullName, "BindLoadedObject(ScriptProxy, uint)");
+
+            var proxies = new Dictionary<ulong, object>(bindingCount);
+            SavedStackLoader stacks = null;
+            boundOrder = new ulong[bindingCount];
+            for (int index = 0; index < bindingCount; ++index)
+            {
+                int offset = index * bindingSize;
+                ulong guid = unchecked((ulong)Marshal.ReadInt64(scriptBindings, offset));
+                uint record = unchecked((uint)Marshal.ReadInt32(scriptBindings, offset + sizeof(ulong)));
+                int taskStack = Marshal.ReadInt32(scriptBindings, offset + sizeof(ulong) + sizeof(uint));
+                if (guid == 0 || record >= (uint)count || taskStack < -1 || proxies.ContainsKey(guid)
+                    || (taskStack >= 0 && taskStacks.ContainsKey(taskStack)))
+                    throw new InvalidOperationException("An invalid script reference occurred after " + index + " bindings.");
+                try
+                {
+                    if (item.Invoke(reader, new object[] { (int)record }) == null)
+                        throw new InvalidOperationException("A saved script object is missing after " + index + " bindings.");
+                    object proxy = proxyConstructor.Invoke(null);
+                    object identity = guidConstructor.Invoke(new object[] { guid });
+                    objectId.SetValue(proxy, identity, null);
+                    if (!(bool)bind.Invoke(null, new object[] { proxy, record })
+                        || !Equals(objectId.GetValue(proxy, null), identity))
+                        throw new InvalidOperationException("Stock script binding failed after " + index + " bindings.");
+                    proxies.Add(guid, proxy);
+                    readiness.AddSaved(guid);
+                    boundOrder[index] = guid;
+                    if (taskStack >= 0)
+                    {
+                        if (stacks == null)
+                            stacks = new SavedStackLoader(manager, proxyType, contexts, invalidContext);
+                        stacks.Attach(taskStack, proxy);
+                        taskStacks.Add(taskStack, proxy);
+                    }
+                }
+                catch (TargetInvocationException error)
+                {
+                    throw new InvalidOperationException("Stock script binding threw for " + guid.ToString("X16")
+                        + " after " + index + " bindings.", error.InnerException ?? error);
+                }
+            }
+            if (stacks != null)
+                stacks.Report();
+            return proxies;
+        }
+
+        private static ulong[] GetSavedInitializationOrder(ulong[] boundOrder)
+        {
+            // Growth thresholds observed for the Steam 1.67.2 initialization table.
+            // The final threshold exceeds the maximum number of rows in our binding buffer.
+            int[] capacities = { 1, 2, 5, 11, 23, 47, 97, 199, 409, 823, 1741, 3739, 7517, 15173,
+                30727, 62233, 126271, 256279, 520241, 1056323, 2144977, 4355707, 8844859,
+                17961079, 36473443, 74066549, 150406843 };
+            int capacity = 0;
+            int[] heads = new int[capacities[capacity]];
+            int[] next = new int[boundOrder.Length];
+            for (int index = 0; index < boundOrder.Length; ++index)
+            {
+                if (index == heads.Length)
+                {
+                    var grown = new int[capacities[++capacity]];
+                    foreach (int head in heads)
+                    {
+                        int row = head;
+                        while (row != 0)
+                        {
+                            int following = next[row - 1];
+                            PrependSavedInitializationRow(boundOrder, grown, next, row);
+                            row = following;
+                        }
+                    }
+                    heads = grown;
+                }
+                PrependSavedInitializationRow(boundOrder, heads, next, index + 1);
+            }
+            var result = new ulong[boundOrder.Length];
+            int output = 0;
+            foreach (int head in heads)
+                for (int row = head; row != 0; row = next[row - 1])
+                    result[output++] = boundOrder[row - 1];
+            return result;
+        }
+
+        private static void PrependSavedInitializationRow(ulong[] guids, int[] heads, int[] next, int row)
+        {
+            uint lowGuid = unchecked((uint)guids[row - 1]);
+            int bucket = (int)(lowGuid % (uint)heads.Length);
+            next[row - 1] = heads[bucket];
+            heads[bucket] = row;
+        }
+
+        internal static object ReadField(object owner, string name)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
+                | BindingFlags.Public | BindingFlags.NonPublic;
+            for (Type type = owner == null ? null : owner.GetType(); type != null; type = type.BaseType)
+            {
+                FieldInfo field = type.GetField(name, flags);
+                if (field != null)
+                    return field.GetValue(owner);
+            }
+            throw new InvalidOperationException("A required managed field is unavailable: " + name);
+        }
+
+        private static void WaitForProfile()
+        {
+            Stage("wait for Tracy capture");
+            try
+            {
+                if (StartProfile() != 1)
+                    throw new InvalidOperationException("Rebuild the generated native DLL with -p oh-scriptcore --features tracy.");
+
+                Stopwatch timeout = Stopwatch.StartNew();
+                while (timeout.ElapsedMilliseconds < 10000)
+                {
+                    if (ProfileConnected() == 1)
+                    {
+                        Stage("Tracy capture connected");
+                        return;
+                    }
+                    Thread.Sleep(25);
+                }
+                throw new TimeoutException("No Tracy capture connected within 10 seconds.");
+            }
+            catch (EntryPointNotFoundException)
+            {
+                throw new EntryPointNotFoundException(
+                    "The profiling entry points are missing. Build the native bridge with -p oh-scriptcore --features tracy.");
+            }
+        }
+
+        private static void FinishProfile()
+        {
+            if (ProfileConnected() != 1)
+                throw new InvalidOperationException("Tracy disconnected before startup finished.");
+
+            // Give the collector time to disconnect normally and drain the native queue.
+            Stopwatch timeout = Stopwatch.StartNew();
+            while (ProfileConnected() == 1 && timeout.ElapsedMilliseconds < 10000)
+                Thread.Sleep(25);
+            if (ProfileConnected() == 1)
+                throw new TimeoutException("Tracy did not finish within 10 seconds of startup.");
         }
 
         private static void Construct(Assembly assembly, string name)
