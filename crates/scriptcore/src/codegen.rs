@@ -958,6 +958,11 @@ fn native_forwarder(
         ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffixEP") => {
             (Pointer, &[], "crate::game_locale::localized_logo_suffix(true)")
         }
+        ("ScriptCore.EAText", "EAText_Compare") => (
+            Scalar("i32"),
+            &[AbiKind::WideString, AbiKind::WideString],
+            "unsafe { crate::ea_text::compare(_arg0, _arg1) }",
+        ),
         ("ScriptCore.EAText", "EAText_GetMoneyString") => {
             (Pointer, &[Scalar("i64")], "crate::ea_text::money_string(_arg0)")
         }
@@ -1465,7 +1470,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_GridGenericImpl") => (
             Scalar("i8"),
             &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer],
-            "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
+            "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
         ),
         ("ScriptCore.UIManager", "UIManager_LoadUIImageImpl") => (
             Scalar("u32"),
@@ -2581,6 +2586,24 @@ mod tests {
     }
 
     #[test]
+    fn binds_the_collator_compare() {
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "EAText_Compare", "i32");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.EAText");
+        declaration["arguments"] = json!([
+            {"name": "s1", "kind": "wstr"},
+            {"name": "s2", "kind": "wstr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("unsafe { crate::ea_text::compare(_arg0, _arg1) }"));
+        assert!(!generated
+            .rust_source
+            .contains("record_initialization_stub(\"EAText_Compare\")"));
+    }
+
+    #[test]
     fn binds_the_text_formatting_natives() {
         for (entry, call, arguments) in [
             (
@@ -2897,7 +2920,7 @@ mod tests {
                     {"name": "c", "kind": "ptr"},
                     {"name": "d", "kind": "ptr"}
                 ]),
-                "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
+                "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
             ),
             (
                 "UIManager_LoadUIImageImpl",

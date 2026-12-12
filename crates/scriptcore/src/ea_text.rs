@@ -500,6 +500,145 @@ pub(crate) fn time_string(
     managed(&time(current_country(), hour, minute, second, twelve))
 }
 
+/// The collator's locale table (`0x1147D60`, 43 entries): a locale name and,
+/// after its terminator, the language identifier in hexadecimal. The first
+/// entry maps `en-us` to the user's default locale.
+const COLLATION_LOCALES: [(&str, u32); 43] = [
+    ("en-us", 0x0400),
+    ("sq-al", 0x041c),
+    ("ar-sa", 0x0401),
+    ("zh-tw", 0x0404),
+    ("zh-cn", 0x0804),
+    ("zh-hk", 0x0c04),
+    ("zh-sg", 0x1004),
+    ("cs-cz", 0x0405),
+    ("da-dk", 0x0406),
+    ("nl-nl", 0x0413),
+    ("nl-be", 0x0813),
+    ("en-us", 0x0409),
+    ("en-gb", 0x0809),
+    ("fi-fi", 0x040b),
+    ("fr-fr", 0x040c),
+    ("fr-be", 0x080c),
+    ("fr-ca", 0x0c0c),
+    ("de-de", 0x0407),
+    ("de-ch", 0x0807),
+    ("el-gr", 0x0408),
+    ("iw-il", 0x040d),
+    ("hi-in", 0x0439),
+    ("hu-hu", 0x040e),
+    ("is-is", 0x040f),
+    ("it-it", 0x0410),
+    ("it-ch", 0x0810),
+    ("ja-jp", 0x0411),
+    ("ko-kp", 0x0412),
+    ("ko-kr", 0x0412),
+    ("no-no", 0x0414),
+    ("pl-pl", 0x0415),
+    ("pt-br", 0x0416),
+    ("pt-pt", 0x0816),
+    ("ro-ro", 0x0418),
+    ("ru-ru", 0x0419),
+    ("sk-sk", 0x041b),
+    ("es-es", 0x0c0a),
+    ("es-mx", 0x080a),
+    ("es-es", 0x040a),
+    ("sv-se", 0x041d),
+    ("sv-fi", 0x081d),
+    ("th-th", 0x041e),
+    ("tr-tr", 0x041f),
+];
+
+/// `LOCALE_USER_DEFAULT`, which the collator keeps when no entry matches.
+const DEFAULT_COLLATION_LOCALE: u32 = 0x0400;
+
+/// `0x470B10`: ASCII letters compared without case, at most `limit`
+/// characters, stopping after a common terminator.
+fn same_ignoring_case(left: &[u8], right: &[u8], limit: usize) -> bool {
+    let at = |text: &[u8], index: usize| text.get(index).copied().unwrap_or(0);
+    for index in 0..limit {
+        let (a, b) = (at(left, index), at(right, index));
+        if !a.eq_ignore_ascii_case(&b) {
+            return false;
+        }
+        if a == 0 {
+            return true;
+        }
+    }
+    true
+}
+
+/// The collator (`0x452F40`) takes the language of its name: the first entry
+/// equal to the name without case (`0x470A60`), otherwise the first entry
+/// whose first two characters match (`0x470B10`), otherwise the user's
+/// default locale. The name is the string service locale in UTF-8, or
+/// `en-us` (`0x1000EB8`) without the service (`0x7418E0`).
+fn collation_locale(name: &[u8]) -> u32 {
+    COLLATION_LOCALES
+        .iter()
+        .find(|(locale, _)| same_ignoring_case(name, locale.as_bytes(), usize::MAX))
+        .or_else(|| {
+            COLLATION_LOCALES
+                .iter()
+                .find(|(locale, _)| same_ignoring_case(name, locale.as_bytes(), 2))
+        })
+        .map_or(DEFAULT_COLLATION_LOCALE, |&(_, language)| language)
+}
+
+#[cfg(native_stubs)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CompareStringW(
+        locale: u32,
+        flags: u32,
+        left: *const u16,
+        left_length: i32,
+        right: *const u16,
+        right_length: i32,
+    ) -> i32;
+}
+
+/// `EAText_Compare` (`0x741820` -> `0x452FE0`): `CompareStringW` with the
+/// collator's language, no flags and both lengths counted to the
+/// terminator, minus 2. A null string compares as an empty one.
+///
+/// # Safety
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn compare(left: *const u16, right: *const u16) -> i32 {
+    static LOCALE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let locale = *LOCALE.get_or_init(|| {
+        let name = crate::game_locale::service_locale(&crate::game_locale::configured());
+        // `0x4F38C0` converts the service's locale to UTF-8.
+        collation_locale(String::from_utf16_lossy(&name).as_bytes())
+    });
+    let length = |text: *const u16| {
+        if text.is_null() {
+            return 0;
+        }
+        let mut count = 0usize;
+        while unsafe { text.add(count).read() } != 0 {
+            count += 1;
+        }
+        i32::try_from(count).unwrap_or(i32::MAX)
+    };
+    let empty = [0u16];
+    let pick = |text: *const u16| if text.is_null() { empty.as_ptr() } else { text };
+    let (left_length, right_length) = (length(left), length(right));
+    unsafe {
+        CompareStringW(
+            locale,
+            0,
+            pick(left),
+            left_length,
+            pick(right),
+            right_length,
+        ) - 2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +719,34 @@ mod tests {
         assert_eq!((token.width, token.precision), (2, 3));
         assert_eq!((token.start, token.end), (1, 8));
         assert!(parse(&units("%02"), 16).is_none());
+    }
+
+    #[test]
+    fn the_collator_takes_the_exact_then_the_language_entry() {
+        assert_eq!(collation_locale(b"en-us"), 0x0400);
+        assert_eq!(collation_locale(b"EN-US"), 0x0400);
+        assert_eq!(collation_locale(b"ru-ru"), 0x0419);
+        assert_eq!(collation_locale(b"es-es"), 0x0c0a);
+        assert_eq!(collation_locale(b"en-au"), 0x0400);
+        assert_eq!(collation_locale(b"de-at"), 0x0407);
+        assert_eq!(collation_locale(b"pt-xx"), 0x0416);
+        assert_eq!(collation_locale(b"xx-yy"), 0x0400);
+        assert_eq!(collation_locale(b""), 0x0400);
+        assert_eq!(collation_locale(b"e"), 0x0400);
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn compare_answers_the_collation_order_minus_two() {
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (a, b, upper) = (wide("apple"), wide("banana"), wide("Apple"));
+        unsafe {
+            assert_eq!(compare(a.as_ptr(), b.as_ptr()), -1);
+            assert_eq!(compare(b.as_ptr(), a.as_ptr()), 1);
+            assert_eq!(compare(a.as_ptr(), a.as_ptr()), 0);
+            assert_eq!(compare(a.as_ptr(), upper.as_ptr()), -1);
+            assert_eq!(compare(std::ptr::null(), wide("").as_ptr()), 0);
+        }
     }
 }
