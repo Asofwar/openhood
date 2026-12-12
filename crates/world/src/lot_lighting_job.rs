@@ -92,6 +92,8 @@ struct LevelJob {
     /// The solver's own directional light maps, made the first time a
     /// room is solved while the solver is active.
     basis: Option<BasisMaps>,
+    /// Bumped each time a room solve writes this level's textures or maps.
+    generation: u64,
 }
 
 /// The lot's lighting job; one per installed lot.
@@ -196,6 +198,7 @@ impl LotLightingJob {
                     dark_lot: self.dark_lot,
                 };
                 self.levels[l].solve(r, detail, self.active, state);
+                self.levels[l].generation += 1;
                 self.messages.push((l, r, detail));
                 let (level, shown, active) = (self.levels[l].input.level, self.shown, self.active);
                 let room = &mut self.levels[l].rooms[r];
@@ -282,6 +285,35 @@ impl LotLightingJob {
             .iter()
             .filter_map(|r| r.applied)
             .max()
+    }
+
+    /// Number of solved levels; level indices run `0..level_count()`.
+    pub fn level_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// The lot level (`LevelInput::level`) of solver index `index`.
+    pub fn lot_level(&self, index: usize) -> Option<i32> {
+        self.levels.get(index).map(|job| job.input.level)
+    }
+
+    /// The solver index of lot level `level`.
+    pub fn level_index(&self, level: i32) -> Option<usize> {
+        self.levels.iter().position(|job| job.input.level == level)
+    }
+
+    /// Lot-to-world matrix of solver `index` (three axes, then the
+    /// translation). Wall part starts and directions are already in world
+    /// space through it; floor texels are in lot cells.
+    pub fn lot_to_world(&self, index: usize) -> Option<[V3; 4]> {
+        self.levels.get(index).map(|job| job.input.matrix)
+    }
+
+    /// Change counter of solver `index`: it grows each time a room solve
+    /// rewrites the level's lightmaps or directional maps, so a renderer can
+    /// re-upload when it differs from the value it last saw.
+    pub fn generation(&self, index: usize) -> Option<u64> {
+        self.levels.get(index).map(|job| job.generation)
     }
 
     /// Ambient colour of room `room` on `level` (the interior ambient the
@@ -374,6 +406,7 @@ impl LevelJob {
             floor,
             textures,
             basis: None,
+            generation: 0,
         }
     }
 
@@ -770,6 +803,28 @@ mod tests {
         empty.cells = vec![None; 4];
         let job = LotLightingJob::new(vec![empty, level(2, [5; 4])], &sunny, 0, false, 0);
         assert_eq!(job.readiness(), Status::Complete);
+    }
+
+    #[test]
+    fn level_accessors_map_lot_levels_and_count_solves() {
+        let sunny = BTreeSet::new();
+        let mut job = LotLightingJob::new(
+            vec![level(0, [3; 4]), level(1, [4; 4])],
+            &sunny,
+            0,
+            true,
+            crate::lot_lighting::GLOBAL_DETAIL,
+        );
+        assert_eq!(job.level_count(), 2);
+        assert_eq!(job.lot_level(1), Some(1));
+        assert_eq!(job.level_index(1), Some(1));
+        assert_eq!(job.level_index(7), None);
+        assert!(job.lot_to_world(0).is_some());
+        assert_eq!(job.generation(0), Some(0));
+        while job.readiness() != Status::Complete {
+            job.frame(Duration::MAX);
+        }
+        assert!(job.generation(0).unwrap() > 0);
     }
 
     #[test]
