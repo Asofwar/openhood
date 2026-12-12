@@ -109,6 +109,7 @@ namespace OpenHood.Compat
                 bool footprintRedirected = FootprintBridge.Redirect(module);
                 bool puddlesRedirected = PuddleBridge.Redirect(module);
                 bool pondsRedirected = PondBridge.Redirect(module);
+                bool roadPlacesRedirected = RoadPlacesBridge.Redirect(module);
                 bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
                 bool soundModifiersRedirected = AudioModifierBridge.Redirect(module);
                 bool soundArraysRedirected = SoundArrayBridge.Redirect(module);
@@ -123,7 +124,7 @@ namespace OpenHood.Compat
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
+                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
                     && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected)
                     return image;
 

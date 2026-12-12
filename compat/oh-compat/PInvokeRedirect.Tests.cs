@@ -84,6 +84,7 @@ internal static class PInvokeRedirectTests
         CheckFloatArrayResult();
         CheckPuddleBuffer();
         CheckPondIdBuffer();
+        CheckRoadPlacesBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -190,6 +191,28 @@ internal static class PInvokeRedirectTests
         uint[] ids = kept;
         Require(PondBridge.TakeIds(buffer, ref ids) && ids.Length == 2 && ids[0] == 7 && ids[1] == 9,
             "pond ids replace the array");
+    }
+
+    private static void CheckRoadPlacesBuffer()
+    {
+        float[] positions;
+        float[] rotations;
+        Require(!RoadPlacesBridge.Take(IntPtr.Zero, out positions, out rotations) && positions == null
+            && rotations == null, "an unsupported search gives no places");
+        IntPtr few = Marshal.AllocCoTaskMem(3 * sizeof(int));
+        Marshal.WriteInt32(few, 2);
+        Marshal.WriteInt32(few, sizeof(int), 0);
+        Marshal.WriteInt32(few, 2 * sizeof(int), 0);
+        Require(!RoadPlacesBridge.Take(few, out positions, out rotations) && positions == null,
+            "too few places answer false");
+        IntPtr buffer = Marshal.AllocCoTaskMem((3 + 7) * sizeof(int));
+        Marshal.WriteInt32(buffer, 9);
+        Marshal.WriteInt32(buffer, sizeof(int), 1);
+        Marshal.WriteInt32(buffer, 2 * sizeof(int), 1);
+        Marshal.Copy(new[] { 1f, 2f, 3f, 0f, 0.5f, 0f, 0.75f }, 0, IntPtr.Add(buffer, 3 * sizeof(int)), 7);
+        Require(RoadPlacesBridge.Take(buffer, out positions, out rotations) && positions.Length == 3
+            && positions[2] == 3f && rotations.Length == 4 && rotations[1] == 0.5f && rotations[3] == 0.75f,
+            "a place splits into its position and rotation");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)
