@@ -7,6 +7,7 @@
 //! no change.
 
 use glam::{Mat3, Vec2, Vec3};
+use oh_world::lot_detail::Status;
 use oh_world::lot_lighting::{WallPart, POOL_SIZES};
 use oh_world::lot_lighting_job::{texels_per_cell, LotLightingJob};
 
@@ -55,6 +56,12 @@ pub(super) mod mirror {
             side: WallSide,
         ) -> Option<WallBlock>;
         fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]>;
+        /// Change counter of the level's maps; the renderer uploads them again when it moves.
+        fn generation(&self, level: u32) -> Option<u64>;
+        /// Whether the maps reached the state a still capture should show.
+        fn ready(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -91,11 +98,6 @@ impl<'a> SolverLightmaps<'a> {
     fn detail(&self, level: u32) -> Option<(usize, usize)> {
         let index = self.index(level)?;
         Some((index, self.job.level_detail(index)?))
-    }
-
-    /// Change counter of `level`'s maps; the renderer re-uploads when it moves.
-    pub(super) fn generation(&self, level: u32) -> Option<u64> {
-        self.job.generation(self.index(level)?)
     }
 }
 
@@ -231,6 +233,16 @@ impl LightmapSource for SolverLightmaps<'_> {
     fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]> {
         self.job.room_ambient(self.index(level)?, room)
     }
+
+    fn generation(&self, level: u32) -> Option<u64> {
+        self.job.generation(self.index(level)?)
+    }
+
+    /// The solver's own readiness. It completes before rooms reach their highest detail,
+    /// so a capture may still show lower-detail maps.
+    fn ready(&self) -> bool {
+        self.job.readiness() == Status::Complete
+    }
 }
 
 #[cfg(test)]
@@ -238,7 +250,6 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
-    use oh_world::lot_detail::Status;
     use oh_world::lot_lighting::{LightingCell, GLOBAL_DETAIL};
     use oh_world::lot_lighting_job::LevelInput;
 
@@ -282,6 +293,7 @@ mod tests {
         assert_eq!(maps.index(2), None);
         assert!(maps.generation(0).is_some_and(|value| value > 0));
         assert_eq!(maps.generation(2), None);
+        assert!(maps.ready());
         // A room without light sources gets the engine's default ambient color.
         assert!(maps.room_ambient(0, 3).is_some());
         assert_eq!(maps.room_ambient(0, 4), None);
