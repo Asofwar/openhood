@@ -1105,3 +1105,32 @@ fn muting_fades_a_voice_and_stopping_a_group_completes_its_voices() {
     assert!(!sounds.is_active(id));
     assert_eq!(sounds.take_finished(), vec![(id, None)]);
 }
+
+#[test]
+fn a_muted_object_silences_its_sounds_and_starts_new_ones_silent() {
+    let mut sounds = ObjectSounds::default();
+    let first = sounds.reserve(7, "hum");
+    assert!(sounds.play_resident(7, first, constant_loop(), 1.));
+    assert!(settled(&mut sounds)[0] > 0.);
+    sounds.mute_owner(7, true);
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize + 1];
+    sounds.render(&mut frames);
+    assert_eq!(frames.last().unwrap()[0], 0.);
+
+    let second = sounds.reserve(7, "buzz");
+    assert!(sounds.start_muted(7, second));
+    assert!(sounds.play_resident(7, second, constant_loop(), 1.));
+    let mut frames = vec![[0f32; 2]; 4];
+    sounds.render(&mut frames);
+    assert_eq!(frames[0][0], 0.);
+
+    // Other objects are not affected; unmuting brings both voices back.
+    let other = sounds.reserve(8, "hum");
+    assert!(!sounds.start_muted(8, other));
+    sounds.mute_owner(7, false);
+    let third = sounds.reserve(7, "late");
+    assert!(!sounds.start_muted(7, third));
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize + 1];
+    sounds.render(&mut frames);
+    assert!(frames.last().unwrap()[0] > 0.);
+}
