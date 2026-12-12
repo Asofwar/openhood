@@ -933,6 +933,15 @@ fn native_forwarder(
                 &[Scalar("f32")],
                 "crate::travel_settings::set_minimum_boat_distance(_arg0);",
             ),
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocale") => {
+            (Pointer, &[], "crate::game_locale::locale()")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffix") => {
+            (Pointer, &[], "crate::game_locale::localized_logo_suffix(false)")
+        }
+        ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedLogoSuffixEP") => {
+            (Pointer, &[], "crate::game_locale::localized_logo_suffix(true)")
+        }
         ("ScriptCore.GameUtils", "GameUtils_GetCommandLineSwitch") => (
             Pointer,
             &[AbiKind::WideString],
@@ -2494,6 +2503,31 @@ mod tests {
             declaration["assembly"] = json!("ScriptCore");
             declaration["class"] = json!("ScriptCore.CASUtils");
             declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_locale_and_logo_suffixes() {
+        for (entry, call) in [
+            (
+                "LocalizedStringService_GetLocale",
+                "crate::game_locale::locale()",
+            ),
+            (
+                "LocalizedStringService_GetLocalizedLogoSuffix",
+                "crate::game_locale::localized_logo_suffix(false)",
+            ),
+            (
+                "LocalizedStringService_GetLocalizedLogoSuffixEP",
+                "crate::game_locale::localized_logo_suffix(true)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.LocalizedStringService");
+            declaration["arguments"] = json!([]);
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
         }

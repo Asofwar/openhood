@@ -73,3 +73,109 @@ pub(crate) fn configured() -> String {
     .filter(|value| !value.is_empty())
     .unwrap_or_else(|| "en-US".to_owned())
 }
+
+/// The locale string service keeps (`0x59C430`): ASCII letters lowered and
+/// at most five UTF-16 units, as `LocalizedStringService_GetLocale`
+/// (`0x59C890`) returns it.
+pub(crate) fn service_locale(configured: &str) -> Vec<u16> {
+    configured
+        .encode_utf16()
+        .take(5)
+        .map(|unit| {
+            u8::try_from(unit)
+                .map(|byte| u16::from(byte.to_ascii_lowercase()))
+                .unwrap_or(unit)
+        })
+        .collect()
+}
+
+/// The logo suffix of a service locale: `0x59B390` for the base game and
+/// `0x59B860` for expansion logos. An unlisted locale falls back to `en_us`.
+pub(crate) fn logo_suffix(locale: &str, expansion: bool) -> &'static str {
+    match locale {
+        "zh-cn" | "zh-sg" => "zh_cn",
+        "zh-hk" | "zh-tw" => "zh_tw",
+        "ja-jp" => "ja_jp",
+        "th-th" => "th_th",
+        "nl-nl" | "nl-be" => "nl_nl",
+        "de-de" | "de-at" | "de-ch" => "de_de",
+        "fr-fr" | "fr-be" | "fr-ca" | "fr-ch" => "fr_fr",
+        "es-es" => "es_es",
+        "pt-pt" if !expansion => "pt_br",
+        _ if !expansion => "en_us",
+        "it-it" | "it-ch" => "it_it",
+        "sv-se" | "sv-fi" => "sv_se",
+        "da-dk" => "da_dk",
+        "no-no" => "no_no",
+        "fi-fi" => "fi_fi",
+        "hu-hu" => "hu_hu",
+        "cs-cz" => "cs_cz",
+        "el-gr" => "el_gr",
+        "pt-br" => "pt_br",
+        "es-mx" => "es_mx",
+        "pt-pt" => "pt_pt",
+        "ko-kr" => "ko_kr",
+        "ru-ru" => "ru_ru",
+        "pl-pl" => "pl_pl",
+        _ => "en_us",
+    }
+}
+
+fn managed(units: &[u16]) -> *mut std::ffi::c_void {
+    crate::resources::task_string(units, 0u16).map_or(std::ptr::null_mut(), |value| value.cast())
+}
+
+/// `LocalizedStringService_GetLocale`.
+pub(crate) fn locale() -> *mut std::ffi::c_void {
+    managed(&service_locale(&configured()))
+}
+
+/// `LocalizedStringService_GetLocalizedLogoSuffix` and its `EP` variant.
+pub(crate) fn localized_logo_suffix(expansion: bool) -> *mut std::ffi::c_void {
+    let locale = String::from_utf16_lossy(&service_locale(&configured()));
+    let suffix = logo_suffix(&locale, expansion);
+    managed(&suffix.encode_utf16().collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{logo_suffix, service_locale};
+
+    #[test]
+    fn the_service_keeps_five_lowered_units_of_the_locale() {
+        assert_eq!(String::from_utf16_lossy(&service_locale("ru-RU")), "ru-ru");
+        assert_eq!(
+            String::from_utf16_lossy(&service_locale("EN-US-x")),
+            "en-us"
+        );
+        assert_eq!(String::from_utf16_lossy(&service_locale("Ñb")), "Ñb");
+    }
+
+    #[test]
+    fn logo_suffixes_follow_the_two_tables() {
+        for (locale, base, expansion) in [
+            ("en-us", "en_us", "en_us"),
+            ("en-gb", "en_us", "en_us"),
+            ("is-is", "en_us", "en_us"),
+            ("ru-ru", "en_us", "ru_ru"),
+            ("ko-kr", "en_us", "ko_kr"),
+            ("it-ch", "en_us", "it_it"),
+            ("sv-fi", "en_us", "sv_se"),
+            ("pt-pt", "pt_br", "pt_pt"),
+            ("pt-br", "en_us", "pt_br"),
+            ("es-mx", "en_us", "es_mx"),
+            ("zh-sg", "zh_cn", "zh_cn"),
+            ("zh-hk", "zh_tw", "zh_tw"),
+            ("fr-ca", "fr_fr", "fr_fr"),
+            ("de-at", "de_de", "de_de"),
+            ("nl-be", "nl_nl", "nl_nl"),
+            ("ja-jp", "ja_jp", "ja_jp"),
+            ("th-th", "th_th", "th_th"),
+            ("es-es", "es_es", "es_es"),
+            ("tr-tr", "en_us", "en_us"),
+        ] {
+            assert_eq!(logo_suffix(locale, false), base, "{locale}");
+            assert_eq!(logo_suffix(locale, true), expansion, "{locale}");
+        }
+    }
+}
