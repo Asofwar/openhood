@@ -1674,6 +1674,114 @@ pub(super) fn snow_on_lot(
     Ok(lot.snow_open(part))
 }
 
+/// The lot wall edge attribute table read with the physics wall graph.
+const WALL_ATTRIBUTE_GROUP: u32 = 0x002f_dacf;
+/// Catalog wall flag of walls that collide.
+const WALL_COLLIDES: u32 = 0x800;
+
+impl PuddleLot {
+    /// The boxes of the lot's walls in the lot frame: every edge of the
+    /// wall graph the physics reads whose catalog product is a colliding
+    /// wall (fences are other products). `modes` caches the height rule
+    /// per catalog key, `None` for products that are no such wall.
+    pub(super) fn wall_boxes(
+        &self,
+        modes: &mut HashMap<Tgi, Option<u32>>,
+    ) -> Result<Vec<crate::scene_ray::WallBox>> {
+        use crate::lot_walls::{wall_box, WallSegment};
+        use oh_formats::catalog_wall;
+
+        let package = &*self.package;
+        let lot_key = |type_id, group| Tgi {
+            type_id,
+            group,
+            instance: self.lot_id,
+        };
+        let graph = lot::parse_walls(&read_lot_resource(
+            package,
+            lot_key(types::LOT_WALL, WALL_QUERY_GRAPH_GROUP),
+        )?)?;
+        let attributes = lot::parse_wall_edge_attributes(&read_lot_resource(
+            package,
+            lot_key(types::LOT_WALL_ATTRIBUTES, WALL_ATTRIBUTE_GROUP),
+        )?)?;
+        let key_bytes = read_lot_resource(package, lot_key(types::LOT_KEYS, 0))?;
+        let keys = lot::parse_key_table(&key_bytes)?;
+        let vfs = resources::player_vfs().ok();
+        let mut mode_of = |key: Tgi| -> Option<u32> {
+            if key.type_id != catalog_wall::TYPE {
+                return None;
+            }
+            *modes.entry(key).or_insert_with(|| {
+                let saved = package
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.tgi == key)
+                    .and_then(|entry| package.read(entry).ok().map(|bytes| bytes.into_owned()));
+                let bytes = saved.or_else(|| {
+                    let vfs = vfs?;
+                    let entry = vfs.get(&key)?;
+                    vfs.read(&entry).ok().map(|bytes| bytes.into_owned())
+                })?;
+                let wall = catalog_wall::parse(&bytes).ok()?;
+                (wall.field_8c == 0 && wall.flags & WALL_COLLIDES != 0).then_some(wall.shape)
+            })
+        };
+        let mut boxes = Vec::new();
+        for edge in &graph.edges {
+            let Some(mode) = attributes
+                .get(&edge.id)
+                .and_then(|row| keys.keys.get(&row.metadata))
+                .and_then(|&key| mode_of(key))
+            else {
+                continue;
+            };
+            let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);
+            let segment = WallSegment {
+                ends: [first.position, second.position],
+                levels: [first.floor, second.floor],
+                mode,
+            };
+            boxes.extend(wall_box(segment, self));
+        }
+        Ok(boxes)
+    }
+}
+
+impl crate::lot_walls::WallFloors for PuddleLot {
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
+        let heights = self.heights()?;
+        crate::lot_walls::extended_floor(self.level_range, level, |level| {
+            heights.height(point, self.layer(level)?).map(|h| h as f32)
+        })
+    }
+
+    fn roof(&self, level: i32, point: [f32; 2]) -> crate::lot_walls::Roof {
+        use crate::lot_walls::Roof;
+        if level < 0 {
+            return Roof::None;
+        }
+        let roof_key = Tgi {
+            type_id: types::LOT_ROOF,
+            group: 0,
+            instance: self.lot_id,
+        };
+        if !self
+            .package
+            .entries()
+            .iter()
+            .any(|entry| entry.tgi == roof_key)
+        {
+            return Roof::None;
+        }
+        match crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, point, level)
+        {
+            Ok(Some(false)) => Roof::None,
+            _ => Roof::Unresolved,
+        }
+    }
+}
+
 impl crate::scene_ray::FloorLot for PuddleLot {
     fn dimensions(&self) -> [u32; 2] {
         self.dimensions

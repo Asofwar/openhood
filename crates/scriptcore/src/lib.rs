@@ -111,6 +111,8 @@ mod save_slot;
 mod weather;
 pub use save_slot::SavedLotSelection;
 #[cfg(any(native_stubs, test))]
+mod lot_walls;
+#[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

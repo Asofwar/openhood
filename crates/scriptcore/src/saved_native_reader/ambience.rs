@@ -53,7 +53,7 @@ pub(crate) struct World {
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
     /// Floors of the saved lots for the scene ray, loaded on first use.
-    floor_lots: Option<Vec<(u64, crate::save_handles::PuddleLot)>>,
+    floor_lots: Option<Vec<SceneLot>>,
     /// The last scene ray.
     scene: Option<Scene>,
 }
@@ -254,7 +254,7 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
 /// cast again only when the camera moves; otherwise the last hit holds.
 fn scene_hit(
     scene: &mut Option<Scene>,
-    floor_lots: &mut Option<Vec<(u64, crate::save_handles::PuddleLot)>>,
+    floor_lots: &mut Option<Vec<SceneLot>>,
     package: Option<Arc<Package>>,
     probe: &Probe<'_>,
     view: View,
@@ -266,20 +266,22 @@ fn scene_hit(
             return Vec::new();
         };
         let sea = probe.routing.and_then(|routing| routing.sea_level);
+        let mut modes = HashMap::new();
         probe
             .lots
             .iter()
             .filter(|&&lot| lot != probe.global)
             .filter_map(|&lot| {
                 let floors = crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()??;
-                Some((lot, floors))
+                let walls = floors.wall_boxes(&mut modes).unwrap_or_default();
+                Some((lot, floors, walls))
             })
             .collect()
     });
     // Each lot's floors above its shown level are switched off.
     let shown: Vec<Shown<'_>> = lots
         .iter()
-        .map(|(lot, floors)| Shown {
+        .map(|(lot, floors, _)| Shown {
             floors,
             top: probe.package.and_then(|package| {
                 crate::display_levels::with_lot(
@@ -290,14 +292,16 @@ fn scene_hit(
             }),
         })
         .collect();
-    // The ray is cast again when the camera moves or a lot changes the
-    // level it shows.
+    // The ray is cast again when the camera moves, a lot changes the level
+    // it shows or the walls go up or down.
     let tops: Vec<Option<i32>> = shown.iter().map(|lot| lot.top).collect();
+    let walls_up = LIVE_TOOL.load(Ordering::Acquire);
     let moved = |a: [f32; 3], b: [f32; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > MOVE_TOLERANCE);
     if let Some(last) = scene.as_ref() {
         if !moved(last.view.eye, view.eye)
             && !moved(last.view.target, view.target)
             && last.tops == tops
+            && last.walls_up == walls_up
         {
             return last.hit;
         }
@@ -306,15 +310,51 @@ fn scene_hit(
         let terrain = probe.routing.map(|routing| &routing.heightmap);
         scene_ray::cast(ray, terrain, shown.iter()).map(|t| ray.at(t))
     });
-    *scene = Some(Scene { view, tops, hit });
+    // With the walls up, the first wall between the eye and that point
+    // (or the target, when the ray met nothing) takes its place.
+    let hit = if walls_up {
+        let end = hit.unwrap_or(view.target);
+        let walls: Vec<scene_ray::WallLot<'_>> = lots
+            .iter()
+            .zip(&tops)
+            .map(|((_, floors, walls), &top)| scene_ray::WallLot {
+                frame: scene_ray::FloorLot::frame(floors),
+                walls,
+                top,
+            })
+            .collect();
+        if moved(view.eye, end) {
+            scene_ray::wall_hit(view.eye, end, walls.iter())
+                .map(|t| std::array::from_fn(|i| view.eye[i] + (end[i] - view.eye[i]) * t))
+                .or(hit)
+        } else {
+            hit
+        }
+    } else {
+        hit
+    };
+    *scene = Some(Scene {
+        view,
+        tops,
+        walls_up,
+        hit,
+    });
     hit
 }
+
+/// A lot's floors and wall boxes for the scene ray.
+type SceneLot = (
+    u64,
+    crate::save_handles::PuddleLot,
+    Vec<crate::scene_ray::WallBox>,
+);
 
 /// The camera and shown levels of the last scene ray, and where it met the
 /// ground.
 pub(crate) struct Scene {
     view: View,
     tops: Vec<Option<i32>>,
+    walls_up: bool,
     hit: Option<[f32; 3]>,
 }
 
