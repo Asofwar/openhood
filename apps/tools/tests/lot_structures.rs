@@ -75,14 +75,14 @@ fn camera_hides_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()
             .map(|&index| &building.parts()[index])
             .collect();
         assert!(parts.iter().all(|part| part.level == 8));
-        assert_eq!(
-            parts
-                .iter()
-                .filter(|part| part.kind == StructureKind::Wall)
-                .map(|part| part.id)
-                .collect::<Vec<_>>(),
-            expected
-        );
+        // A wall draws its sides and its top cap as separate parts.
+        let mut walls: Vec<_> = parts
+            .iter()
+            .filter(|part| part.kind == StructureKind::Wall)
+            .map(|part| part.id)
+            .collect();
+        walls.dedup();
+        assert_eq!(walls, expected);
         assert!(parts
             .iter()
             .any(|part| part.kind == StructureKind::Floor && part.id == 30));
@@ -187,7 +187,8 @@ fn gpu_orbit_opens_the_lower_floor_and_restores_the_building() -> anyhow::Result
             RoofVisibility::ExteriorOnly,
             &mut visible,
         )?;
-        let walls: Vec<_> = visible
+        // Each wall draws its sides and its top cap as separate parts.
+        let walls: std::collections::BTreeSet<_> = visible
             .iter()
             .filter_map(|&part| {
                 let part = &building.parts()[part];

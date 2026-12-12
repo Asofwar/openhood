@@ -9,6 +9,10 @@ use oh_render::preview::{
 };
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
+mod walls;
+
+use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
+
 use super::{load_lot_images, TextureErrors};
 
 /// Surface type associated with an authored structure and one mesh draw range.
@@ -358,7 +362,25 @@ pub(super) fn prepare_structures_with_details(
     };
     let mut mesh = Mesh::default();
     let mut parts = Vec::new();
-    for wall in &lot.walls {
+    let mut materials = lot.materials.clone();
+    let cap_material = materials
+        .iter()
+        .map(|material| material.id + 1)
+        .max()
+        .unwrap_or(0);
+    materials.push(MaterialSpec {
+        id: cap_material,
+        color: WALL_TOP_COLOR,
+        texture: None,
+    });
+    let wall_elevation = |wall: &WallSpec| {
+        wall_elevations
+            .get(&wall.id)
+            .copied()
+            .unwrap_or(elevations[&wall.level])
+    };
+    let joins = wall_joins(&lot.walls, lot.cell_size, wall_elevation);
+    for (wall, ends) in lot.walls.iter().zip(&joins) {
         let from = grid_point(wall.from, lot.cell_size);
         let to = grid_point(wall.to, lot.cell_size);
         let inside = center(
@@ -380,18 +402,22 @@ pub(super) fn prepare_structures_with_details(
                 (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
             }
         };
-        let elevation = wall_elevations
-            .get(&wall.id)
-            .copied()
-            .unwrap_or(elevations[&wall.level]);
-        let mut face = |material, facing, back, stub| {
+        let elevation = wall_elevation(wall);
+        let geometry = WallGeometry {
+            wall,
+            from,
+            to,
+            elevation,
+            ends,
+        };
+        let mut face = |material, facing, sides: &[WallSide], top, stub| {
             let first = mesh.indices.len();
-            let top = if stub {
-                WALLS_DOWN_HEIGHT.min(wall.height)
-            } else {
-                wall.height
-            };
-            wall_faces(&mut mesh, wall, from, to, elevation, top, back);
+            for &face_side in sides {
+                geometry.side_faces(&mut mesh, face_side, top);
+            }
+            if sides.is_empty() {
+                geometry.cap(&mut mesh, top);
+            }
             push_part(
                 &mut mesh,
                 &mut parts,
@@ -408,13 +434,37 @@ pub(super) fn prepare_structures_with_details(
             );
         };
         for stub in [false, true] {
+            let top = if stub {
+                WALLS_DOWN_HEIGHT.min(wall.height)
+            } else {
+                wall.height
+            };
             match wall_finishes.get(&wall.id) {
                 Some(&[front, back]) => {
-                    face(front, Some((from, side, true)), false, stub);
-                    face(back, Some((from, side, false)), true, stub);
+                    face(
+                        front,
+                        Some((from, side, true)),
+                        &[WallSide::Front],
+                        top,
+                        stub,
+                    );
+                    face(
+                        back,
+                        Some((from, side, false)),
+                        &[WallSide::Back],
+                        top,
+                        stub,
+                    );
                 }
-                None => face(wall.material, None, false, stub),
+                None => face(
+                    wall.material,
+                    None,
+                    &[WallSide::Front, WallSide::Back],
+                    top,
+                    stub,
+                ),
             }
+            face(cap_material, None, &[], top, stub);
         }
     }
     for floor in &lot.floors {
@@ -513,7 +563,7 @@ pub(super) fn prepare_structures_with_details(
         return Ok(None);
     }
     Ok(Some(Structures {
-        materials: lot.materials.clone(),
+        materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
         elevations,
@@ -544,64 +594,6 @@ fn push_part(mesh: &mut Mesh, parts: &mut Vec<StructurePart>, first: usize, part
             textures: Vec::new(),
         });
         parts.push(part);
-    }
-}
-
-fn wall_faces(
-    mesh: &mut Mesh,
-    wall: &WallSpec,
-    from: Vec2,
-    to: Vec2,
-    elevation: f32,
-    top: f32,
-    reverse_winding: bool,
-) {
-    let mut columns = vec![0., 1.];
-    for opening in &wall.openings {
-        columns.extend(opening.along);
-    }
-    columns.sort_by(f32::total_cmp);
-    columns.dedup();
-    let mut openings: Vec<_> = wall.openings.iter().collect();
-    openings.sort_by(|a, b| a.vertical[0].total_cmp(&b.vertical[0]));
-    for column in columns.windows(2) {
-        let [left, right] = [column[0], column[1]];
-        let gaps = openings
-            .iter()
-            .filter(|opening| opening.along[0] <= left && opening.along[1] >= right)
-            .map(|opening| opening.vertical);
-        let front = from.lerp(to, left);
-        let back = from.lerp(to, right);
-        let mut bottom = 0.;
-        for [gap_bottom, next] in gaps.chain([[wall.height, wall.height]]) {
-            let face_top = gap_bottom.min(top);
-            if face_top > bottom {
-                let top = face_top;
-                let mut positions = [
-                    xyz(front, elevation + bottom),
-                    xyz(back, elevation + bottom),
-                    xyz(back, elevation + top),
-                    xyz(front, elevation + top),
-                ];
-                let v_bottom = 1. - bottom / wall.height;
-                let v_top = 1. - top / wall.height;
-                let mut uv = [
-                    [left, v_bottom],
-                    [right, v_bottom],
-                    [right, v_top],
-                    [left, v_top],
-                ];
-                if reverse_winding {
-                    positions.swap(1, 3);
-                    uv.swap(1, 3);
-                }
-                push_face(mesh, &positions, &uv);
-            }
-            bottom = bottom.max(next);
-            if bottom >= top {
-                break;
-            }
-        }
     }
 }
 
@@ -940,6 +932,8 @@ mod tests {
         let start = grid_point(wall.from, lot.cell_size);
         let end = grid_point(wall.to, lot.cell_size);
         let normal = (end - start).perp().normalize();
+        let cap = structures.materials.last().unwrap();
+        assert_eq!(cap.color, WALL_TOP_COLOR);
         let mut visible = Vec::new();
         for (offset, material) in [normal, -normal].into_iter().zip(materials) {
             let p = (start + end) * 0.5 + offset;
@@ -955,7 +949,8 @@ mod tests {
                 .filter(|part| part.kind == StructureKind::Wall && part.id == wall.id)
                 .map(|part| part.material)
                 .collect();
-            assert_eq!(drawn, [material]);
+            // The textureless top cap is drawn from both sides.
+            assert_eq!(drawn, [material, cap.id]);
         }
         Ok(())
     }
