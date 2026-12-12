@@ -17,6 +17,9 @@ pub enum StructureKind {
     Wall,
     Floor,
     Roof,
+    /// Gable end walls under a roof. They are upper-level wall edges in the lot wall
+    /// graph, so walls up keeps them when the roof slopes are hidden.
+    Gable,
 }
 
 /// Stable attribution for a structure draw range.
@@ -190,6 +193,13 @@ impl Structures {
                     RoofVisibility::ExteriorOnly if selected.is_none() => Some(index),
                     _ => None,
                 };
+            }
+            if part.kind == StructureKind::Gable {
+                let shown = match roofs {
+                    RoofVisibility::Always => true,
+                    RoofVisibility::ExteriorOnly | RoofVisibility::Hidden => selected.is_none(),
+                };
+                return shown.then_some(index);
             }
             // Only walls have lowered copies; floors are shared by every view.
             if part.kind == StructureKind::Wall && part.stub != walls_down {
@@ -488,7 +498,7 @@ pub(super) fn prepare_structures_with_details(
                 &mut parts,
                 first,
                 StructurePart {
-                    kind: StructureKind::Roof,
+                    kind: StructureKind::Gable,
                     id: roof.id,
                     level: roof.level,
                     material: walls.material,
@@ -851,6 +861,51 @@ mod tests {
             assert_eq!(mesh.uvs[index], expected.map(|texel| texel / 512.));
             assert!(mesh.normals[index][1] > 0.);
         }
+    }
+
+    #[test]
+    fn walls_up_keeps_gable_ends_without_the_roof_slopes() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let roof = &lot.roofs[0];
+        let gables = [RoofWalls {
+            roof_id: roof.id,
+            material: roof.material,
+            faces: vec![(
+                [[6., 3.12, 4.], [6., 3.12, 14.], [6., 4.37, 9.]],
+                [[0.; 2]; 3],
+            )],
+        }];
+        let structures = prepare_structures_with_details(
+            &lot,
+            &gables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        )?
+        .unwrap();
+        let kinds = |view, roofs| -> Result<Vec<StructureKind>> {
+            let mut visible = Vec::new();
+            structures.visible_parts([0., 30., 0.], view, roofs, &mut visible)?;
+            Ok(visible
+                .into_iter()
+                .map(|index| structures.parts[index].kind)
+                .filter(|kind| matches!(kind, StructureKind::Roof | StructureKind::Gable))
+                .collect())
+        };
+        use StructureKind::{Gable, Roof};
+        assert_eq!(
+            kinds(BuildingView::Exterior, RoofVisibility::Always)?,
+            [Roof, Gable]
+        );
+        assert_eq!(
+            kinds(BuildingView::Exterior, RoofVisibility::Hidden)?,
+            [Gable]
+        );
+        assert!(kinds(BuildingView::Cutaway(1), RoofVisibility::ExteriorOnly)?.is_empty());
+        assert!(kinds(BuildingView::WallsDown(1), RoofVisibility::Hidden)?.is_empty());
+        Ok(())
     }
 
     #[test]
