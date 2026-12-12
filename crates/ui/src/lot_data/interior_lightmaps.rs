@@ -74,6 +74,12 @@ pub(super) trait LightmapSource {
     ) -> Option<WallBlock>;
     /// The room's `InteriorBuildingAmbientColor`; `None` falls back to [`DEFAULT_AMBIENT`].
     fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]>;
+    /// Change counter of the level's maps; the renderer uploads them again when it moves.
+    fn generation(&self, level: u32) -> Option<u64>;
+    /// Whether the maps reached the state a still capture should show.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// Stand-in for the solver: one texel per level atlas with no source light and an ambient
@@ -117,6 +123,43 @@ impl LightmapSource for AmbientOnly {
 
     fn room_ambient(&self, _level: u32, _room: u32) -> Option<[f32; 3]> {
         None
+    }
+
+    fn generation(&self, _level: u32) -> Option<u64> {
+        Some(0)
+    }
+}
+
+/// Light-map state of an uploaded lot: its rooms and the map generations on the GPU.
+#[derive(Debug, Default)]
+pub(super) struct UploadedLightmaps {
+    pub(super) rooms: LightmapRooms,
+    generations: BTreeMap<u32, Option<u64>>,
+}
+
+impl UploadedLightmaps {
+    pub(super) fn new(rooms: LightmapRooms) -> Self {
+        Self {
+            rooms,
+            generations: BTreeMap::new(),
+        }
+    }
+
+    /// Records the generations of `levels` in `source` and tells whether any differs from
+    /// the ones last recorded, so the maps need another upload.
+    pub(super) fn update(
+        &mut self,
+        levels: impl IntoIterator<Item = u32>,
+        source: &dyn LightmapSource,
+    ) -> bool {
+        let mut changed = false;
+        for level in levels {
+            let generation = source.generation(level);
+            if self.generations.insert(level, generation) != Some(generation) {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -485,6 +528,10 @@ mod tests {
         fn room_ambient(&self, _level: u32, room: u32) -> Option<[f32; 3]> {
             (room == 3).then_some([0.2, 0.25, 0.3])
         }
+
+        fn generation(&self, level: u32) -> Option<u64> {
+            (level == 0).then_some(1)
+        }
     }
 
     fn grid() -> Grid {
@@ -633,6 +680,18 @@ mod tests {
         );
         assert_eq!(LightmapRooms::default().floor(0, [0., 0.]), None);
         assert_eq!(AmbientOnly.room_ambient(0, 3), None);
+    }
+
+    #[test]
+    fn maps_upload_again_only_when_a_level_generation_moves() {
+        let mut uploaded = UploadedLightmaps::default();
+        assert!(uploaded.update([0, 1], &grid()));
+        assert!(!uploaded.update([0, 1], &grid()));
+        assert!(uploaded.update([0], &AmbientOnly));
+        assert!(!uploaded.update([0], &AmbientOnly));
+        // A level the source does not know yet stays unknown until it appears.
+        assert!(uploaded.update([2], &AmbientOnly));
+        assert!(AmbientOnly.ready());
     }
 
     #[test]
