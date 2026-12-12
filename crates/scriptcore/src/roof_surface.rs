@@ -26,6 +26,11 @@ const GABLE: u32 = 1;
 const GABLE_ACROSS: u32 = 2;
 const SHED: u32 = 3;
 const HALF_HIP: u32 = 6;
+/// Overhang of the diagonal roof kinds.
+const DIAGONAL_OVERHANG: f32 = 1.;
+/// Overhang of the pagoda roof kinds.
+const PAGODA_OVERHANG: f32 = 1.5;
+const PAGODA_KINDS: [u32; 4] = [18, 19, 20, 25];
 /// Kinds the under-roof walls test; others never cover a wall.
 const UNDER_ROOF_KINDS: [u32; 14] = [1, 2, 3, 6, 10, 11, 12, 14, 18, 19, 20, 23, 24, 25];
 
@@ -58,7 +63,22 @@ pub(crate) fn surface(shape: RoofShape, base: f32, lot: [f32; 2], point: [f32; 2
         return Surface::Outside;
     }
     if !matches!(shape.kind, GABLE | GABLE_ACROSS | SHED | HALF_HIP) {
-        return Surface::Unsupported;
+        // Only a point within the piece's outline and widest overhang can
+        // lie under it.
+        let reach = if PAGODA_KINDS.contains(&shape.kind) {
+            PAGODA_OVERHANG
+        } else {
+            DIAGONAL_OVERHANG
+        };
+        let near = (0..2).all(|axis| {
+            let (a, b) = (shape.start[axis], shape.end[axis]);
+            a.min(b) - reach <= point[axis] && point[axis] <= a.max(b) + reach
+        });
+        return if near {
+            Surface::Unsupported
+        } else {
+            Surface::Outside
+        };
     }
     let [dx, dz] = [shape.end[0] - shape.start[0], shape.end[1] - shape.start[1]];
     // The ridge (or the eave line of a shed) runs along x when the piece is
