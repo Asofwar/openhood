@@ -247,6 +247,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         }
     };
     let mount = save_resource_scope::mount_saved_world(package, world_identity, sky_times)?;
+    save_resource_scope::set_file_name(slot.active_world_file_name());
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.

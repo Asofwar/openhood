@@ -564,6 +564,10 @@ fn native_forwarder(
                 AbiKind::Aggregate(64), &[Scalar("u64")],
                 "NativeAggregate64(crate::saved_native_reader::component_queries::world_to_lot_transform(_arg0))",
             ),
+            ("ScriptCore.World", "World_GetLotSaveFileName") => (
+                Pointer, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
             ("ScriptCore.World", "World_GetResidentialLotSubType") => (
                 Scalar("u32"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::ResidentialSubtype)",
@@ -1849,6 +1853,13 @@ mod tests {
                 "aggregate:64",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "world_to_lot_transform(_arg0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotSaveFileName",
+                "ptr",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "lot_save_file_name(_arg0).cast_mut().cast()",
             ),
             (
                 "ScriptCore.World",

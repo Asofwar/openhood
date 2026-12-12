@@ -540,6 +540,43 @@ pub(crate) fn world_to_lot_transform(lot: u64) -> [u8; 64] {
     bytes
 }
 
+/// `World_GetLotSaveFileName` (`0x789620`): the part after the last backslash
+/// of the lot's `SaveFilePath` (`ObjectGroup+0x60`), as a wide string that
+/// stays owned by the native side. TS3W sets that path when it loads the lot
+/// descriptor (`0xACF6A4`, through `0xC713C0`) to the file of the first mounted
+/// package holding it; for a saved lot that is the save's `.nhd`. An unknown
+/// lot gives null, which the managed side turns into an empty string.
+#[cfg(native_stubs)]
+pub(crate) fn lot_save_file_name(lot: u64) -> *const u16 {
+    static NAMES: std::sync::Mutex<BTreeMap<String, Box<[u16]>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let known = READERS
+        .lock()
+        .ok()
+        .and_then(|readers| {
+            readers
+                .active
+                .as_ref()
+                .map(|reader| reader.lot_ids.contains(&lot))
+        })
+        .unwrap_or(false);
+    if !known {
+        return std::ptr::null();
+    }
+    let Some(name) = crate::save_resource_scope::file_name() else {
+        record_unimplemented("World_GetLotSaveFileName");
+        return std::ptr::null();
+    };
+    let Ok(mut names) = NAMES.lock() else {
+        record_unimplemented("World_GetLotSaveFileName");
+        return std::ptr::null();
+    };
+    names
+        .entry(name)
+        .or_insert_with_key(|name| name.encode_utf16().chain([0]).collect())
+        .as_ptr()
+}
+
 /// Looks a key up in the game's locale; `None` when the tables cannot be loaded.
 fn localized(key: u64) -> Option<Option<String>> {
     static STRINGS: OnceLock<Option<oh_assets::catalog::Localization>> = OnceLock::new();

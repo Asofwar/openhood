@@ -163,6 +163,18 @@ impl IndexedSaveSlot {
             .then_some(name)
     }
 
+    /// File name of the active `.nhd`, without its directory.
+    #[cfg(native_stubs)]
+    pub(crate) fn active_world_file_name(&self) -> Option<String> {
+        Some(
+            self.worlds[self.active_world]
+                .path
+                .file_name()?
+                .to_str()?
+                .to_owned(),
+        )
+    }
+
     #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_package(&self) -> Arc<Package> {
         Arc::clone(&self.worlds[self.active_world].package)

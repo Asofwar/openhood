@@ -13,6 +13,10 @@ struct SavedWorld {
     entries: HashMap<Tgi, usize>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
+    /// File name of the package the world was read from, as TS3W's resource
+    /// manager names it (`Package::vt+0x28` without its directory).
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    file_name: Option<String>,
 }
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
@@ -51,9 +55,30 @@ pub(crate) fn mount_saved_world(
             entries,
             identity,
             sky_times,
+            file_name: None,
         });
     }
     Ok(SavedWorldMount { _guard: () })
+}
+
+/// Records the file name of the mounted world package.
+#[cfg(native_stubs)]
+pub(crate) fn set_file_name(name: Option<String>) {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(world) = mounted.as_mut() {
+        world.file_name = name;
+    }
+}
+
+/// The file name of the mounted world package, if known.
+#[cfg(native_stubs)]
+pub(crate) fn file_name() -> Option<String> {
+    SAVED_WORLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .file_name
+        .clone()
 }
 
 /// Returns Undefined before activation or after unmount, or None for an unreadable active world.
