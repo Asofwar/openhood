@@ -1,6 +1,10 @@
 //! Renders an installed lot off-screen at fixed lot-local camera poses and, where an
 //! original-client capture of the same pose exists, compares the two frames.
 //!
+//! With a save (`--save` or the views file's `save`), the lot is read from the save's
+//! neighborhood file instead of the installed world, so it matches captures taken in
+//! that save. The save is only read.
+//!
 //! Output folder per run: `<view>/openhood.png`, and with a capture also
 //! `original.png`, `side-by-side.png`, `heatmap.png`; plus `report.json` and
 //! `summary.md` for the whole run.
@@ -39,6 +43,10 @@ struct Args {
     /// Run folder to create, for example compare/runs/20261211-120000.
     #[arg(long)]
     out: PathBuf,
+    /// Save to read the lot from: a `.sims3` folder or its `.nhd`. Overrides the
+    /// views file's `save`.
+    #[arg(long)]
+    save: Option<PathBuf>,
     /// Lot GPU budget in MiB.
     #[arg(long, default_value_t = 256)]
     budget_mib: usize,
@@ -49,8 +57,12 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let set = ViewSet::read(&args.views)?;
-    let preset = preset(&set.lot)?;
+    let mut set = ViewSet::read(&args.views)?;
+    if args.save.is_some() {
+        set.save.clone_from(&args.save);
+    }
+    let (preset, sources) = lot_source(&set)?;
+    println!("lot source: {preset}");
     std::fs::create_dir_all(&args.out)?;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -61,7 +73,7 @@ fn main() -> Result<()> {
     let target = RenderTarget::new(&device, set.resolution);
     let mut lot = open_lot(
         &preset,
-        &[],
+        &sources,
         0,
         args.budget_mib * MIB,
         (&device, &queue),
@@ -98,14 +110,27 @@ fn main() -> Result<()> {
                 &camera,
                 &options,
             )?;
-            if status.pending_resources == 0 && status.loading == 0 {
+            // Every building view is lit by the captured diffuse probe; the installed
+            // fallback probe only bridges the frames before the first capture.
+            let probe_ready =
+                building == BuildingView::SavedExterior || lot.has_captured_exterior_diffuse();
+            let loaded = status.pending_resources == 0 && status.loading == 0;
+            let lightmaps_ready = lot.interior_lightmaps_ready();
+            if loaded && probe_ready && lightmaps_ready {
                 break status.issues;
             }
-            ensure!(
-                Instant::now() < deadline,
-                "view {} did not finish loading",
-                view.name
-            );
+            let expired = Instant::now() >= deadline;
+            if loaded && expired {
+                let mut issues = status.issues;
+                if !probe_ready {
+                    issues.push("Exterior diffuse probe was not captured in time".to_owned());
+                }
+                if !lightmaps_ready {
+                    issues.push("Room light maps were not ready in time".to_owned());
+                }
+                break issues;
+            }
+            ensure!(!expired, "view {} did not finish loading", view.name);
             std::thread::sleep(Duration::from_millis(5));
         };
         let render = read_rgb(&device, &queue, target.color.texture(), set.resolution)?;
@@ -146,6 +171,8 @@ fn main() -> Result<()> {
     let report = json!({
         "views_file": args.views,
         "lot": set.lot,
+        "save": set.save,
+        "source": preset,
         "resolution": set.resolution,
         "horizontal_fov_degrees": 45,
         "views": entries.iter().map(|(view, original, metrics, issues)| json!({
@@ -175,10 +202,18 @@ type Entry<'a> = (
 
 fn summary(set: &ViewSet, entries: &[Entry<'_>], out: &Path) -> String {
     let mut text = format!(
-        "# Lot comparison\n\nLot `{}`, {}x{}, 45° horizontal field of view.\n\n\
+        "# Lot comparison\n\nLot `{}` from {}, {}x{}, 45° horizontal field of view.\n\n\
          | View | SSIM | Mean abs diff | Histogram R/G/B | Mean RGB original → OpenHood |\n\
          |---|---|---|---|---|\n",
-        set.lot, set.resolution[0], set.resolution[1]
+        set.lot,
+        set.save
+            .as_deref()
+            .map_or("the installed world".to_owned(), |save| format!(
+                "save `{}`",
+                save.display()
+            )),
+        set.resolution[0],
+        set.resolution[1]
     );
     for (view, _, metrics, _) in entries {
         let _ = match metrics {
@@ -209,9 +244,12 @@ fn summary(set: &ViewSet, entries: &[Entry<'_>], out: &Path) -> String {
     text
 }
 
-/// Resolves `<world file name>#<lot key>` under `OPENHOOD_GAME_DIR`.
-fn preset(lot: &str) -> Result<String> {
-    let (world, key) = lot
+/// Resolves `<world file name>#<lot key>` under `OPENHOOD_GAME_DIR` to a viewer lot
+/// preset and its extra sources. A saved lot reads the save's neighborhood file and
+/// takes the installed world as its base world for terrain and ground context.
+fn lot_source(set: &ViewSet) -> Result<(String, Vec<PathBuf>)> {
+    let (world_name, key) = set
+        .lot
         .split_once('#')
         .context("lot must be <world file name>#<lot key>")?;
     let root = std::env::var_os("OPENHOOD_GAME_DIR")
@@ -219,9 +257,19 @@ fn preset(lot: &str) -> Result<String> {
         .context("set OPENHOOD_GAME_DIR to the local game installation")?;
     let world = PathBuf::from(root)
         .join("GameData/Shared/NonPackaged/Worlds")
-        .join(world);
-    let world = world.to_str().context("world path must be valid UTF-8")?;
-    Ok(format!("world:{world}#{key}"))
+        .join(world_name);
+    let (lot_file, sources) = match &set.save {
+        Some(save) => {
+            ensure!(world.is_file(), "missing base world {}", world.display());
+            (
+                frame_compare::save_neighborhood(save, world_name)?,
+                vec![world],
+            )
+        }
+        None => (world, Vec::new()),
+    };
+    let lot_file = lot_file.to_str().context("lot path must be valid UTF-8")?;
+    Ok((format!("world:{lot_file}#{key}"), sources))
 }
 
 fn read_rgb(

@@ -114,6 +114,8 @@ fn candidate(position: [f32; 3]) -> GoalCandidate {
     GoalCandidate {
         position,
         direction: [0.0; 3],
+        weight: 1.0,
+        level: 0,
         slot_hash: 0x51,
         tag: 4,
     }

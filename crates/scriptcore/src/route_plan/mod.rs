@@ -92,6 +92,10 @@ pub(crate) struct GoalCandidate {
     pub(crate) position: [f32; 3],
     /// `+0x10`, facing at the goal; zero means none.
     pub(crate) direction: [f32; 3],
+    /// `+0x20`, the candidate weight; the planner job picks the goal by it.
+    pub(crate) weight: f32,
+    /// `+0x24`, routing level of the goal.
+    pub(crate) level: i32,
     /// `+0x28`, written to `mDestSlotNameHash`.
     pub(crate) slot_hash: u32,
     /// `+0x2C`, written to `mDestinationTag`.

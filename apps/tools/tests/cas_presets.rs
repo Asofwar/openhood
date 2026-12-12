@@ -55,6 +55,8 @@ fn audits_complete_missing_and_unsupported_preset_graphs() -> anyhow::Result<()>
     ));
 
     let result = Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"))
+        .env_remove("OPENHOOD_GAME_DIR")
+        .env_remove("OPENHOOD_USER_DIR")
         .arg("cas-presets")
         .arg(root.path())
         .arg("--cache")

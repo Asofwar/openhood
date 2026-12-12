@@ -17,7 +17,7 @@ const ALPHA_CUTOFF: u8 = 77;
 
 /// Cuts door and window openings into the lot's walls, at the saved Location of
 /// objects that have one. Returns the issues and the
-/// objects that hang on a wall or fill a wall opening (see [`objd::Object::on_wall`]).
+/// objects hidden with lowered walls (see [`objd::Object::hidden_by_lowered_walls`]).
 pub(in crate::lot_data) fn apply(
     lot: &mut LotSpec,
     vfs: &Vfs,
@@ -94,7 +94,7 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<DirectedWallCutout>, bool)> 
         .get(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
     let object = objd::parse(&vfs.read(&entry)?)?;
-    let on_wall = object.on_wall();
+    let on_wall = object.hidden_by_lowered_walls();
     Ok((object.wall_cutouts, on_wall))
 }
 
@@ -343,7 +343,7 @@ mod tests {
                 &crate::lot_data::structures::RoofDetails::default(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                &BTreeMap::new(),
+                &crate::lot_data::structures::RoomSurfaces::default(),
                 &installed.catalog.wall_heights,
             )?
             .context("witness wall has no drawable geometry")

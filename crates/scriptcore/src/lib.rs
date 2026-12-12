@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub mod clock_frame;
 pub mod codegen;
+pub mod parallel;
 pub mod particle_frame;
 pub mod saved_camera;
 
@@ -120,6 +121,8 @@ mod lot_walls;
 mod roof_surface;
 #[cfg(any(native_stubs, test))]
 mod route_plan;
+#[cfg(any(native_stubs, test))]
+mod route_search;
 #[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]

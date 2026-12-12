@@ -5,7 +5,7 @@
 //! They rank how far two frames of the same camera pose differ; they are not
 //! perceptual scores across different poses.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage};
@@ -22,6 +22,10 @@ const STRIDE: u32 = 4;
 pub struct ViewSet {
     /// `<world file name>#<lot key>`, resolved under the installed worlds folder.
     pub lot: String,
+    /// Optional save (`.sims3` folder or its `.nhd`) to read the lot from instead of
+    /// the installed world. A relative path is resolved against the views file folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<PathBuf>,
     /// Render size, which must match the original client area.
     pub resolution: [u32; 2],
     pub views: Vec<View>,
@@ -45,7 +49,7 @@ pub struct View {
 pub enum Building {
     /// Walls up with roofs.
     Roof,
-    /// Walls up without roofs.
+    /// Walls up and roof gable ends without the roof slopes.
     WallsUp,
     /// Ground-floor cutaway: walls facing the camera are cut away.
     Cutaway,
@@ -56,8 +60,11 @@ pub enum Building {
 impl ViewSet {
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        let set: Self = serde_json::from_slice(&bytes)
+        let mut set: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse views {}", path.display()))?;
+        if let (Some(save), Some(folder)) = (&mut set.save, path.parent()) {
+            *save = folder.join(&*save);
+        }
         ensure!(
             set.resolution.iter().all(|&side| side > 0),
             "resolution must be positive"
@@ -65,6 +72,61 @@ impl ViewSet {
         ensure!(!set.views.is_empty(), "no views");
         Ok(set)
     }
+}
+
+/// Finds the neighborhood file of `world` (an installed world file name such as
+/// `Sunset Valley.world`) in a save: either the `.nhd` itself or a `.sims3` folder
+/// holding exactly one `<world>_0x<8 hex digits>.nhd`.
+pub fn save_neighborhood(save: &Path, world: &str) -> Result<PathBuf> {
+    if !save.is_dir() {
+        ensure!(
+            save.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nhd"))
+                && save.is_file(),
+            "save {} is neither a .sims3 folder nor an .nhd file",
+            save.display()
+        );
+        return Ok(save.to_owned());
+    }
+    let stem = Path::new(world)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("world file name must be valid UTF-8")?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(save).with_context(|| format!("read {}", save.display()))? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_neighborhood_of(name, stem))
+        {
+            found.push(path);
+        }
+    }
+    ensure!(
+        found.len() == 1,
+        "expected one {stem}_0x<id>.nhd in {}, found {}",
+        save.display(),
+        found.len()
+    );
+    Ok(found.remove(0))
+}
+
+/// Whether `name` is `<world stem>_0x<8 hex digits>.nhd`, case-insensitively.
+pub fn is_neighborhood_of(name: &str, world_stem: &str) -> bool {
+    let Some(stem) = name
+        .len()
+        .checked_sub(4)
+        .filter(|&dot| name.is_char_boundary(dot) && name[dot..].eq_ignore_ascii_case(".nhd"))
+        .map(|dot| &name[..dot])
+    else {
+        return false;
+    };
+    stem.rsplit_once("_0x").is_some_and(|(world, id)| {
+        world.eq_ignore_ascii_case(world_stem)
+            && id.len() == 8
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// Metrics for one pair of equally sized frames.

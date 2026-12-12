@@ -83,6 +83,20 @@ pub(in crate::lot_data) fn clear_noon_probe_dome(root: &Path) -> Result<Option<[
         .with_context(|| format!("parse {}", path.display()))
 }
 
+/// Reads the normalized RGB of the noon directional light from `Sky_ClearLight.ini`.
+/// The `SunMoonLight` track drives both sun and moon; values above 255 brighten the light.
+pub(in crate::lot_data) fn clear_noon_sun_color(root: &Path) -> Result<[f32; 3]> {
+    let path = root.join("GameData/Shared/NonPackaged/Ini/Sky_ClearLight.ini");
+    let source =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    noon_sun_color(&source).with_context(|| format!("parse {}", path.display()))
+}
+
+fn noon_sun_color(source: &str) -> Result<[f32; 3]> {
+    let color = noon_track::<u16>(source, "SunMoonLight", ["red", "green", "blue"], |_| true)?;
+    Ok(color.map(|channel| f32::from(channel) / 255.))
+}
+
 fn has_lighting_override(ini: &Path) -> Result<bool> {
     let lighting = ini.join("LightingCommon.ini");
     lighting
@@ -387,6 +401,17 @@ mod tests {
         );
         assert!(noon_probe_dome(&source.replacen("blue = 60", "blue = 61", 1)).is_err());
         assert!(noon_probe_dome(&source.replace("blue = 30", "blue = 256")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_noon_sun_color_including_overbright_channels() -> Result<()> {
+        let source = "[SunMoonLight5]\nred = 255\ngreen = 255\nblue = 180\ntimeOfDay = 7\n\
+                      [SunMoonLight6]\nred = 300\ngreen = 255\nblue = 51\n\
+                      ;;red = 1\ntimeOfDay = 12\n\
+                      [SunMoonLight7]\nred = 255\ngreen = 245\nblue = 235\ntimeOfDay = 17";
+        assert_eq!(noon_sun_color(source)?, [300. / 255., 1., 0.2]);
+        assert!(noon_sun_color(&source.replace("timeOfDay = 12", "timeOfDay = 13")).is_err());
         Ok(())
     }
 
