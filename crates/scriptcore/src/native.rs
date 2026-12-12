@@ -117,6 +117,18 @@ pub(super) unsafe fn wide_path(pointer: *const u16) -> Option<OsString> {
     (units.len() < 32_767).then(|| OsString::from_wide(&units))
 }
 
+/// `UIManager_SetStringPropertyImpl`; TS3W ignores a null string (`0x77BB03`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *const u16) {
+    let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
+        return;
+    };
+    if !crate::windows::set_string_property(handle, property, String::from_utf16_lossy(&units)) {
+        crate::saved_native_reader::record_initialization_stub("UIManager_SetStringPropertyImpl");
+    }
+}
+
 /// Records the two event names passed to native car locomotion.
 ///
 /// Non-null pointers must reference NUL-terminated UTF-16 strings owned by Mono.

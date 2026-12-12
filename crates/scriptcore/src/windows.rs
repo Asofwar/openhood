@@ -41,6 +41,42 @@ const BUTTON_STATE_FLAG: u32 = 8;
 const STATE_MESSAGE: u32 = 0x12;
 /// Sent by `0x5147D0` when window flag 1 changes: whether it is now set.
 const VISIBLE_MESSAGE: u32 = 0x21;
+/// `Tooltip` (`0xEEC1B00F`).
+const TOOLTIP_PROPERTY: u32 = 0xeec1_b00f;
+/// `Caption` (`0xEEC1B00A`).
+const CAPTION_PROPERTY: u32 = 0xeec1_b00a;
+/// The argument of message 0xE after a caption change (`0x515810`).
+const CAPTION_CHANGE: i32 = 2;
+const BUTTON_CLASS: u32 = 0xeeef_e2c3;
+const TEXT_CLASS: u32 = 0x6f15_f51b;
+const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
+const GRID_CLASS: u32 = 0x6f1f_1aa6;
+const SCROLLBAR_CLASS: u32 = 0x8ef3_7d6d;
+/// `Value`.
+const SCROLLBAR_VALUE: u32 = 0xeec1_c001;
+/// The script's target value (`+0x25C`), which has no layout name.
+const SCROLLBAR_TARGET: u32 = 0xeec1_c00a;
+const SCROLLBAR_MIN: u32 = 0xeec1_c002;
+const SCROLLBAR_TOP: u32 = 0xeec1_c003;
+const SCROLLBAR_VISIBLE: u32 = 0xeec1_c004;
+const SCROLLBAR_ARROW: u32 = 0xeec1_c006;
+const SCROLLBAR_ORIENTATION: u32 = 0xeec1_c007;
+const SCROLLBAR_FLAGS: u32 = 0xeec1_c009;
+/// `ScrollbarFlags` bit 2: the target snaps to the arrow step (`0x535D3D`).
+const SCROLLBAR_SNAP: u32 = 2;
+/// The signed fields the scroll bar constructor (`0x538BD0`) sets:
+/// `Value`, `MinValue`, `TopBoundValue` 0x100, `VisibleRange` 0x10,
+/// `PageOverlap` 1, `ArrowDelta` 1, `MinThumbSize` 8 and the target.
+const SCROLLBAR_DEFAULTS: [(u32, i32); 8] = [
+    (SCROLLBAR_VALUE, 0),
+    (SCROLLBAR_MIN, 0),
+    (SCROLLBAR_TOP, 0x100),
+    (SCROLLBAR_VISIBLE, 0x10),
+    (0xeec1_c005, 1),
+    (SCROLLBAR_ARROW, 1),
+    (0xeec1_c008, 8),
+    (SCROLLBAR_TARGET, 0),
+];
 /// Flags the window constructor (`0x515C80`) stores at `+0x70`.
 const NEW_WINDOW_FLAGS: u32 = 0x2003;
 /// A child with this flag stays ahead of children added after it.
@@ -154,8 +190,15 @@ struct Window {
     /// The layout gave the window procedures (`WinProcs`), such as anchoring
     /// layouts, which move the window when its parent's area changes.
     procedures: bool,
-    /// `+0x254` of a button: its state changed once (`0x518390`).
+    /// The layout dirty byte of a button (`+0x254`), grid (`+0x258`) or
+    /// scroll bar (`+0x28C`). The constructor sets it with window flag 8;
+    /// TS3W's draw pass (`0x51A450` for a button) clears both, and a later
+    /// change sets them again. The headless host draws nothing, so the
+    /// byte stays set.
     loaded_state: bool,
+    /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
+    /// (`0x538BD0`).
+    scroll_target: i32,
 }
 
 /// A scalar window field as the layout writes it.
@@ -192,9 +235,27 @@ struct CustomProperty {
 
 impl Window {
     fn new(class: u32) -> Self {
+        // `0x51A2F0`, `0x52B7C0`, `0x538BD0`: these constructors mark the
+        // layout dirty and set window flag 8.
+        let dirty = matches!(
+            class,
+            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS
+        );
+        let properties = if class == SCROLLBAR_CLASS {
+            SCROLLBAR_DEFAULTS
+                .iter()
+                .map(|&(property, value)| (property, PropertyValue::Signed(value)))
+                .chain([
+                    (SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(2)),
+                    (SCROLLBAR_FLAGS, PropertyValue::Unsigned(0)),
+                ])
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Self {
             id: 0,
-            flags: NEW_WINDOW_FLAGS,
+            flags: NEW_WINDOW_FLAGS | if dirty { BUTTON_STATE_FLAG } else { 0 },
             class,
             custom: 0,
             factory: false,
@@ -203,17 +264,26 @@ impl Window {
             children: Vec::new(),
             events: BTreeSet::new(),
             custom_properties: BTreeMap::new(),
-            properties: BTreeMap::new(),
+            properties,
             parent: None,
             procedures: false,
-            loaded_state: false,
+            loaded_state: dirty,
+            scroll_target: 0,
         }
     }
 }
 
+/// A read layout: its exported windows and the windows directly under its
+/// graph, which it holds (`+0xB0`).
+#[derive(Default)]
+struct Layout {
+    exports: BTreeMap<i32, u32>,
+    top: Vec<u32>,
+}
+
 struct WindowRegistry {
     next: u32,
-    layouts: BTreeMap<u32, BTreeMap<i32, u32>>,
+    layouts: BTreeMap<u32, Layout>,
     windows: BTreeMap<u32, Window>,
     /// Class ids registered by `UIManager_RegisterCustomControlFactoryImpl`.
     factories: BTreeSet<u32>,
@@ -334,14 +404,39 @@ impl WindowRegistry {
         }
     }
 
-    fn add_layout(&mut self, exports: BTreeMap<i32, u32>) -> Option<u32> {
+    fn add_layout(&mut self, exports: BTreeMap<i32, u32>, top: Vec<u32>) -> Option<u32> {
         let layout = self.allocate()?;
-        self.layouts.insert(layout, exports);
+        self.layouts.insert(layout, Layout { exports, top });
         Some(layout)
     }
 
+    /// `UIManager_DestroyLayoutImpl` (`0x77A570`): the layout's last
+    /// reference goes, and its destructor (`0x7E8CB0`) releases the graph.
+    /// A top window that no parent holds goes with its subtree. Returns
+    /// false for a handle without a layout.
+    fn destroy_layout(&mut self, layout: u32) -> bool {
+        let Some(layout) = self.layouts.remove(&layout) else {
+            return false;
+        };
+        let mut doomed: Vec<u32> = layout
+            .top
+            .into_iter()
+            .filter(|handle| {
+                self.windows
+                    .get(handle)
+                    .is_some_and(|window| window.parent.is_none())
+            })
+            .collect();
+        while let Some(handle) = doomed.pop() {
+            if let Some(window) = self.windows.remove(&handle) {
+                doomed.extend(window.children);
+            }
+        }
+        true
+    }
+
     fn exported_window(&self, layout: u32, export_id: i32) -> Option<u32> {
-        self.layouts.get(&layout)?.get(&export_id).copied()
+        self.layouts.get(&layout)?.exports.get(&export_id).copied()
     }
 
     fn proxy(&self, handle: u32) -> bool {
@@ -804,7 +899,8 @@ fn build_layout(
         .iter()
         .map(|(&id, &node)| (id, handles[node]))
         .collect();
-    let layout = lock(windows).add_layout(exports)?;
+    let top = graph.top.iter().map(|&node| handles[node]).collect();
+    let layout = lock(windows).add_layout(exports, top)?;
     for &node in &graph.top {
         if lock(windows).proxy(handles[node]) {
             events(load_event(LOAD_EVENT, handles[node]));
@@ -977,6 +1073,184 @@ pub(crate) unsafe fn write_rect(out: *mut core::ffi::c_void, rect: [f32; 4]) {
     }
 }
 
+/// How a class finishes the property setters. The interface tables of
+/// `Window`, `Text`, `TextEdit` and the custom window proxy, and the
+/// factory window (`0x101B648`), move the area with `0x514950`; a button and
+/// the custom button proxy first set flag 8 once (`0x518050`). Their
+/// caption setter is `0x515810`, except `TextEdit` (`0x541F90`). The other
+/// classes override these slots and stay unsupported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Window,
+    TextEdit,
+    Button,
+    Grid,
+    Scrollbar,
+    Text,
+    Other,
+}
+
+fn family(window: &Window) -> Family {
+    if window.factory {
+        return Family::Window;
+    }
+    match window.class {
+        WINDOW_CLASS | 0x03aa_4128 => Family::Window,
+        TEXT_CLASS => Family::Text,
+        TEXT_EDIT_CLASS => Family::TextEdit,
+        BUTTON_CLASS | 0x03aa_4138 => Family::Button,
+        GRID_CLASS => Family::Grid,
+        SCROLLBAR_CLASS => Family::Scrollbar,
+        _ => Family::Other,
+    }
+}
+
+/// A plain field of the class tables (`0xFBAA54` `Window`, `0xFBCD58`
+/// `Grid`, `0xFBE950` scroll bar, `0xFBF8E4` `Text`): an unsigned (type 9)
+/// or signed (type 5) 32-bit integer, with no accessor of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Word,
+    Signed,
+}
+
+/// The class that owns a generic field: the setter calls that class's
+/// change hook (descriptor `+0x1C`), not the hook of the window's class.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// `0x77EA70`: refresh (`0x514340`).
+    Window,
+    /// `0x539350` -> `0x5241D0`: flag 8 once (`+0x258`), then refresh.
+    Grid,
+    /// `0x539350` -> `0x535C10`: a changed target goes through `0x535D30`,
+    /// then flag 8 once (`0x536470`) and refresh.
+    Scrollbar,
+}
+
+fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
+    use FieldKind::{Signed, Word};
+    let family = family(window);
+    Some(match property {
+        0xeec1_b001 | 0xeec1_b002 | 0xeec1_b006 | 0xeec1_b00e | 0xeec1_b010 => {
+            (Owner::Window, Word)
+        }
+        0xeec1_b003 => (Owner::Window, Signed),
+        0x6f43_fccd if family == Family::Text => (Owner::Window, Word),
+        0xeec2_b000 | 0xeec2_b009 | 0xeec2_b00a | 0xeec2_b00b if family == Family::Grid => {
+            (Owner::Grid, Word)
+        }
+        0xeec2_b00e | 0xeec2_b00f if family == Family::Grid => (Owner::Grid, Signed),
+        SCROLLBAR_ORIENTATION | SCROLLBAR_FLAGS if family == Family::Scrollbar => {
+            (Owner::Scrollbar, Word)
+        }
+        0xeec1_c001..=0xeec1_c00a if family == Family::Scrollbar => (Owner::Scrollbar, Signed),
+        _ => return None,
+    })
+}
+
+/// The change hook of a generic field's owner. Returns false when it starts
+/// an effect that is not modelled.
+fn field_changed(window: &mut Window, handle: u32, owner: Owner, sent: &mut Vec<UiEvent>) -> bool {
+    match owner {
+        Owner::Window => {}
+        Owner::Grid => first_change_flag(window, handle, sent),
+        Owner::Scrollbar => {
+            let target = scrollbar_field(window, SCROLLBAR_TARGET);
+            if target != window.scroll_target && !scroll_to(window, target) {
+                return false;
+            }
+            first_change_flag(window, handle, sent);
+        }
+    }
+    if window.attached {
+        sent.push(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
+    }
+    true
+}
+
+fn scrollbar_field(window: &Window, property: u32) -> i32 {
+    window
+        .properties
+        .get(&property)
+        .and_then(PropertyValue::word)
+        .unwrap_or_default() as i32
+}
+
+/// `0x535D30`: snaps the target to the arrow step when asked, clamps it to
+/// `TopBoundValue - VisibleRange` and then to `MinValue`, and stores it in
+/// `+0x258` and `+0x25C`. A target that differs from `Value` starts the
+/// timed scroll (`+0x260`, `+0x298`), which OpenHood does not run; that
+/// case returns false.
+fn scroll_to(window: &mut Window, target: i32) -> bool {
+    let mut value = target;
+    if scrollbar_field(window, SCROLLBAR_FLAGS) as u32 & SCROLLBAR_SNAP != 0 {
+        let step = scrollbar_field(window, SCROLLBAR_ARROW);
+        // TS3W divides by the step without a check.
+        if step == 0 {
+            return false;
+        }
+        let (quotient, remainder) = (value.wrapping_div(step), value.wrapping_rem(step));
+        let round_up = i32::from(remainder.wrapping_mul(2) >= step);
+        value = quotient.wrapping_add(round_up).wrapping_mul(step);
+    }
+    let top = scrollbar_field(window, SCROLLBAR_TOP)
+        .wrapping_sub(scrollbar_field(window, SCROLLBAR_VISIBLE));
+    value = value.min(top).max(scrollbar_field(window, SCROLLBAR_MIN));
+    window.scroll_target = value;
+    window
+        .properties
+        .insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
+    value == scrollbar_field(window, SCROLLBAR_VALUE)
+}
+
+/// `0x518050`, `0x518270`, `0x5241D0`: the first change of a button or
+/// grid sets window flag 8.
+fn first_change_flag(window: &mut Window, handle: u32, sent: &mut Vec<UiEvent>) {
+    if !window.loaded_state {
+        window.loaded_state = true;
+        set_flag(window, handle, BUTTON_STATE_FLAG, true, sent);
+    }
+}
+
+/// Sends the collected messages that the window's script registered, after
+/// the lock is dropped.
+fn deliver(
+    registry: std::sync::MutexGuard<'_, WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    sent: Vec<UiEvent>,
+) {
+    let sent: Vec<_> = sent
+        .into_iter()
+        .filter(|event| registry.registered(handle, event.kind))
+        .collect();
+    drop(registry);
+    for event in sent {
+        events(event);
+    }
+}
+
+/// # Safety
+///
+/// A non-null `rect` must be readable for four `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_rect_float_from(
+    handle: u32,
+    property: u32,
+    rect: *const core::ffi::c_void,
+) {
+    // `0x77B6C5`: TS3W ignores a null rectangle.
+    if rect.is_null() {
+        return;
+    }
+    let rect = unsafe { rect.cast::<[f32; 4]>().read_unaligned() };
+    if !set_rect_float_property(handle, property, rect) {
+        crate::saved_native_reader::record_initialization_stub(
+            "UIManager_SetRectFloatPropertyImpl",
+        );
+    }
+}
+
 /// `UIManager_SetUInt32PropertyImpl` (`0x77D570`). Returns false when the
 /// window or property is not modelled.
 pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
@@ -1035,42 +1309,149 @@ fn set_uint32_with(
                     ..window_event(handle, STATE_MESSAGE, value as i32)
                 });
                 // The first change sets window flag 8 (`+0x254`).
-                if !window.loaded_state {
-                    window.loaded_state = true;
-                    set_flag(window, handle, BUTTON_STATE_FLAG, true, &mut sent);
-                }
+                first_change_flag(window, handle, &mut sent);
             }
         }
         _ => {
-            // The generic setter (`0x511950`) writes the field and then
-            // refreshes the window (`0x514340`), which sends message 0xE
-            // (-1) to an attached window.
-            match window.properties.get(&property) {
-                Some(PropertyValue::Unsigned(_)) => {
-                    window
-                        .properties
-                        .insert(property, PropertyValue::Unsigned(value));
-                }
-                Some(PropertyValue::Signed(_)) => {
-                    window
-                        .properties
-                        .insert(property, PropertyValue::Signed(value as i32));
-                }
-                _ => return false,
-            }
-            if window.attached {
-                sent.push(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
+            // The generic setter (`0x511950`) writes the field in its own
+            // type and then runs the owner's change hook. The refresh (`0x514340`) sends message
+            // 0xE (-1) to an attached window.
+            let Some((owner, kind)) = plain_field(window, property) else {
+                return false;
+            };
+            let stored = match kind {
+                FieldKind::Word => PropertyValue::Unsigned(value),
+                FieldKind::Signed => PropertyValue::Signed(value as i32),
+            };
+            window.properties.insert(property, stored);
+            if !field_changed(window, handle, owner, &mut sent) {
+                return false;
             }
         }
     }
-    let sent: Vec<_> = sent
-        .into_iter()
-        .filter(|event| registry.registered(handle, event.kind))
-        .collect();
-    drop(registry);
-    for event in sent {
-        events(event);
+    deliver(registry, events, handle, sent);
+    true
+}
+
+/// Whether moving the window could reach a window procedure or a script
+/// handler of the area change (message 0xF): `0x514950` sends it through
+/// `0x50CA50` and relays out the children of an attached window.
+fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    window.procedures
+        || window.events.contains(&AREA_CHANGE_MESSAGE)
+        || window
+            .children
+            .iter()
+            .any(|&child| area_reaches_procedures(registry, child))
+}
+
+/// `UIManager_SetRectFloatPropertyImpl` (`0x77B6A0`). Only `Area` is
+/// modelled: `0x513A90` stores a changed area and calls slot `0x94`.
+/// Returns false when the window, class or effect is not modelled.
+pub(crate) fn set_rect_float_property(handle: u32, property: u32, rect: [f32; 4]) -> bool {
+    set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect)
+}
+
+fn set_rect_float_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    rect: [f32; 4],
+) -> bool {
+    if handle == MAIN_WINDOW || property != AREA_PROPERTY {
+        return false;
     }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    let button = match family(window) {
+        Family::Window | Family::Text | Family::TextEdit => false,
+        Family::Button => true,
+        Family::Grid | Family::Scrollbar | Family::Other => return false,
+    };
+    // The area of a window with procedures is not known, and an attached
+    // window's move reaches procedures and handlers that OpenHood does not
+    // lay out.
+    if window.procedures || (window.attached && area_reaches_procedures(&registry, handle)) {
+        return false;
+    }
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    if window.properties.get(&AREA_PROPERTY) == Some(&PropertyValue::Rect(rect)) {
+        return true;
+    }
+    window
+        .properties
+        .insert(AREA_PROPERTY, PropertyValue::Rect(rect));
+    let mut sent = Vec::new();
+    if button {
+        first_change_flag(window, handle, &mut sent);
+    }
+    deliver(registry, events, handle, sent);
+    true
+}
+
+/// `UIManager_SetStringPropertyImpl` (`0x77BAE0`). A changed caption is
+/// stored by `0x515810`, which sends message 0xE (2) to an attached window;
+/// `Tooltip` (`0xEEC1B00F`) takes the generic path and the `Window` refresh.
+/// Returns false when the window, class or property is not modelled.
+pub(crate) fn set_string_property(handle: u32, property: u32, text: String) -> bool {
+    set_string_with(&WINDOWS, &send_to_script, handle, property, text)
+}
+
+fn set_string_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    text: String,
+) -> bool {
+    if handle == MAIN_WINDOW {
+        return false;
+    }
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    let mut sent = Vec::new();
+    match property {
+        CAPTION_PROPERTY => {
+            if matches!(family(window), Family::TextEdit | Family::Other) {
+                return false;
+            }
+            // A new window's caption is empty.
+            let old = match window.properties.get(&property) {
+                Some(PropertyValue::Text(old)) => old.as_str(),
+                _ => "",
+            };
+            if old != text {
+                window
+                    .properties
+                    .insert(property, PropertyValue::Text(text));
+                if window.attached {
+                    sent.push(window_event(
+                        handle,
+                        ATTACHED_FOLLOW_UP_MESSAGE,
+                        CAPTION_CHANGE,
+                    ));
+                }
+            }
+        }
+        TOOLTIP_PROPERTY => {
+            window
+                .properties
+                .insert(property, PropertyValue::Text(text));
+            field_changed(window, handle, Owner::Window, &mut sent);
+        }
+        _ => return false,
+    }
+    deliver(registry, events, handle, sent);
     true
 }
 
@@ -1167,6 +1548,40 @@ pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: 
 
 /// `UIManager_GetWindowByExportIDImpl` (`0x77F500`): the object the
 /// layout exported under the id.
+/// `UIManager_DestroyLayoutImpl` (`0x77A570`); TS3W ignores a handle
+/// without a layout.
+pub(crate) fn destroy_layout(layout: u32) {
+    lock(&WINDOWS).destroy_layout(layout);
+}
+
+/// `UIManager_GetParentWindowImpl` (`0x77A760`): the parent (`+0x2C`),
+/// 0 for a window without one.
+pub(crate) fn parent_window(handle: u32) -> u32 {
+    lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .and_then(|window| window.parent)
+        .unwrap_or(0)
+}
+
+/// `UIManager_AddChildImpl` (`0x77AA80`) calls the parent's `0x514FA0`,
+/// like a layout does. It does not unlink a child that has a parent;
+/// OpenHood leaves that case unsupported. Returns false then.
+pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
+    {
+        let registry = lock(&WINDOWS);
+        let (Some(_), Some(window)) = (registry.windows.get(&parent), registry.windows.get(&child))
+        else {
+            return true;
+        };
+        if window.parent.is_some() {
+            return false;
+        }
+    }
+    add_child(&WINDOWS, &send_to_script, parent, child);
+    true
+}
+
 pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
     lock(&WINDOWS)
         .exported_window(layout, export_id)
@@ -1475,8 +1890,9 @@ mod tests {
         );
         posted.borrow_mut().clear();
 
-        // A button state change sends 0x12 (new, old) and, the first time,
-        // sets flag 8.
+        // A button state change sends 0x12 (new, old). The constructor
+        // already marked the button dirty, and the headless host never
+        // draws it clean, so flag 8 stays as the layout wrote it.
         assert!(set(button, BUTTON_STATE_PROPERTY, 4));
         assert!(set(button, BUTTON_STATE_PROPERTY, 4));
         assert!(set(button, BUTTON_STATE_PROPERTY, 0));
@@ -1484,30 +1900,195 @@ mod tests {
             second: old,
             ..window_event(button, STATE_MESSAGE, new)
         };
-        assert_eq!(
-            *posted.borrow(),
-            [state(4, 0), changed(0x2011, 0x2019), state(0, 4)]
-        );
+        assert_eq!(*posted.borrow(), [state(4, 0), state(0, 4)]);
         posted.borrow_mut().clear();
 
-        // Shade colour redraws only; a generic field sends 0xE (-1).
+        // Shade colour redraws only; a `Window` field runs the `Window`
+        // hook on a button too and sends 0xE (-1).
         assert!(set(button, SHADE_COLOR_PROPERTY, 0x8000_0000));
-        assert!(set(button, 0xeec1_c004, 5));
+        assert!(set(button, 0xeec1_b00e, 5));
+        assert!(set(button, 0xeec1_b003, 0x101));
         assert_eq!(
             *posted.borrow(),
-            [window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+            [
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1),
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)
+            ]
         );
         assert!(!set(anchored, BUTTON_STATE_PROPERTY, 1));
         assert!(!set(button, 0x1234_5678, 1));
+        // Scroll bar fields belong to scroll bars only.
+        assert!(!set(button, 0xeec1_c004, 5));
+        // Grid fields belong to grids only.
+        assert!(!set(button, 0xeec2_b000, 1));
         assert!(!set(MAIN_WINDOW, FLAGS_PROPERTY, 1));
 
         // The anchored window's area is left to its window procedures.
         let registry = lock(&windows);
         assert_eq!(
-            registry.windows[&button].properties[&0xeec1_c004].word(),
+            registry.windows[&button].properties[&0xeec1_b00e].word(),
             Some(5)
         );
+        assert_eq!(
+            registry.windows[&button].properties[&0xeec1_b003],
+            PropertyValue::Signed(0x101)
+        );
         assert!(registry.windows[&anchored].procedures);
+        Ok(())
+    }
+
+    #[test]
+    fn area_caption_and_grid_fields_change_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let parent = registry.add_native(0, 0x10, false).unwrap();
+        let (button, _) = registry.create(BUTTON_CLASS).unwrap();
+        let (grid, _) = registry.create(GRID_CLASS).unwrap();
+        let (anchored, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.windows.get_mut(&anchored).unwrap().procedures = true;
+        for handle in [button, grid, anchored] {
+            registry
+                .windows
+                .get_mut(&handle)
+                .unwrap()
+                .events
+                .extend([ATTACHED_FOLLOW_UP_MESSAGE, VISIBLE_MESSAGE]);
+        }
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let area =
+            |handle, rect| set_rect_float_with(&windows, &events, handle, AREA_PROPERTY, rect);
+        let text = |handle, property, value: &str| {
+            set_string_with(&windows, &events, handle, property, value.to_owned())
+        };
+
+        // Detached: the area is stored; the first move of a button sets
+        // flag 8 without a message.
+        assert!(area(button, [1.0, 2.0, 3.0, 4.0]));
+        assert!(area(button, [1.0, 2.0, 3.0, 4.0]));
+        assert!(text(button, CAPTION_PROPERTY, ""));
+        assert!(text(button, CAPTION_PROPERTY, "Play"));
+        assert!(posted.borrow().is_empty());
+        assert_eq!(lock(&windows).windows[&button].flags, NEW_WINDOW_FLAGS | 8);
+
+        // Attached: a caption change sends 0xE (2), the tooltip 0xE (-1);
+        // the same caption sends nothing.
+        add_child(&windows, &events, parent, button);
+        posted.borrow_mut().clear();
+        assert!(text(button, CAPTION_PROPERTY, "Play"));
+        assert!(text(button, CAPTION_PROPERTY, "Stop"));
+        assert!(text(button, TOOLTIP_PROPERTY, "Tip"));
+        assert_eq!(
+            *posted.borrow(),
+            [
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, CAPTION_CHANGE),
+                window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)
+            ]
+        );
+        posted.borrow_mut().clear();
+
+        // A grid starts dirty with flag 8. After a draw pass cleared both,
+        // as in TS3W, the first field change sets flag 8, then refreshes.
+        {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&grid).unwrap();
+            assert!(window.loaded_state);
+            assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8);
+            window.loaded_state = false;
+            window.flags = NEW_WINDOW_FLAGS;
+        }
+        add_child(&windows, &events, parent, grid);
+        posted.borrow_mut().clear();
+        assert!(set_uint32_with(&windows, &events, grid, 0xeec2_b000, 3));
+        assert!(set_uint32_with(&windows, &events, grid, 0xeec2_b00e, 1));
+        let refresh = window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, -1);
+        assert_eq!(
+            *posted.borrow(),
+            [
+                UiEvent {
+                    second: NEW_WINDOW_FLAGS as i32,
+                    third: (NEW_WINDOW_FLAGS | 8) as i32,
+                    ..window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+                },
+                refresh,
+                refresh
+            ]
+        );
+
+        // A grid moves with its own slot, a window with procedures by them,
+        // and an attached window whose child has procedures relays it out.
+        assert!(!area(grid, [0.0; 4]));
+        assert!(!area(anchored, [0.0; 4]));
+        add_child(&windows, &events, button, anchored);
+        assert!(!area(button, [0.0; 4]));
+        assert!(!text(grid, 0xeec1_b002, "x"));
+        assert!(!area(MAIN_WINDOW, [0.0; 4]));
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&button].properties[&AREA_PROPERTY],
+            PropertyValue::Rect([1.0, 2.0, 3.0, 4.0])
+        );
+        assert_eq!(
+            registry.windows[&button].properties[&CAPTION_PROPERTY],
+            PropertyValue::Text("Stop".into())
+        );
+    }
+
+    #[test]
+    fn scroll_bar_fields_clamp_the_target_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let (bar, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_: UiEvent| {};
+        let set = |property, value| set_uint32_with(&windows, &events, bar, property, value);
+        let field = |property| scrollbar_field(&lock(&windows).windows[&bar], property);
+        assert_eq!(field(SCROLLBAR_TOP), 0x100);
+        assert_eq!(field(SCROLLBAR_VISIBLE), 0x10);
+        // Fields that leave the target alone only refresh.
+        assert!(set(SCROLLBAR_TOP, 0));
+        assert!(set(SCROLLBAR_VISIBLE, 0));
+        assert!(set(SCROLLBAR_VALUE, 0));
+        assert!(set(SCROLLBAR_TARGET, 0));
+        // The target clamps to TopBoundValue - VisibleRange and MinValue;
+        // when it then equals Value no scroll starts.
+        assert!(set(SCROLLBAR_TOP, 40));
+        assert!(set(SCROLLBAR_VISIBLE, 10));
+        assert!(set(SCROLLBAR_VALUE, 30));
+        assert!(set(SCROLLBAR_TARGET, 99));
+        assert_eq!(field(SCROLLBAR_TARGET), 30);
+        assert_eq!(lock(&windows).windows[&bar].scroll_target, 30);
+        // Snapping rounds half up to the arrow step: 28 -> 30 with step 5.
+        assert!(set(SCROLLBAR_FLAGS, SCROLLBAR_SNAP));
+        assert!(set(SCROLLBAR_ARROW, 5));
+        assert!(set(SCROLLBAR_TARGET, 28));
+        assert_eq!(field(SCROLLBAR_TARGET), 30);
+        // A target away from Value starts the timed scroll.
+        assert!(!set(SCROLLBAR_TARGET, 10));
+        assert_eq!(field(SCROLLBAR_TARGET), 10);
+        // A step of 0 would divide by zero in TS3W.
+        assert!(set(SCROLLBAR_TARGET, 30));
+        assert!(set(SCROLLBAR_ARROW, 0));
+        assert!(!set(SCROLLBAR_TARGET, 31));
+    }
+
+    #[test]
+    fn layouts_parents_and_children_follow_ts3w() -> Result<()> {
+        let registry = hierarchy();
+        let layer = registry.child(MAIN_WINDOW, 0x0372_D50D, true).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_: UiEvent| {};
+        let graph = parse_layout(FIELD_LAYOUT)?;
+        let layout = build_layout(&windows, &events, &graph, None).unwrap();
+        let (button, anchored) = (21, 22);
+        let mut registry = lock(&windows);
+        assert_eq!(registry.windows[&button].parent, None);
+        assert!(registry.insert_child(layer, button).is_some());
+        assert_eq!(registry.windows[&button].parent, Some(layer));
+        // The layout's last reference takes its unparented top windows.
+        assert!(registry.destroy_layout(layout));
+        assert!(!registry.destroy_layout(layout));
+        assert!(registry.windows.contains_key(&button));
+        assert!(!registry.windows.contains_key(&anchored));
         Ok(())
     }
 

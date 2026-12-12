@@ -1294,6 +1294,31 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
             "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
         ),
+        ("ScriptCore.UIManager", "UIManager_SetRectFloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "unsafe { crate::windows::set_rect_float_from(_arg0, _arg1, _arg2.cast_const()) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetStringPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), AbiKind::WideString],
+            "unsafe { crate::native::set_window_string(_arg0, _arg1, _arg2) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DestroyLayoutImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::destroy_layout(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetParentWindowImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::parent_window(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_AddChildImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::add_child_window(_arg0, _arg1) { crate::saved_native_reader::record_initialization_stub(\"UIManager_AddChildImpl\"); }",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetFloatPropertyImpl") => (
             Scalar("f32"),
             &[Scalar("u32"), Scalar("u32")],
@@ -2217,6 +2242,24 @@ mod tests {
                 "crate::windows::init_ui_hierarchy();",
             ),
             (
+                "UIManager_DestroyLayoutImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_layout(_arg0);",
+            ),
+            (
+                "UIManager_GetParentWindowImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::parent_window(_arg0)",
+            ),
+            (
+                "UIManager_AddChildImpl",
+                "void",
+                json!([{"name": "p", "kind": "u32"}, {"name": "c", "kind": "u32"}]),
+                "crate::windows::add_child_window(_arg0, _arg1)",
+            ),
+            (
                 "UIManager_GetFloatPropertyImpl",
                 "f32",
                 json!([{"name": "h", "kind": "u32"}, {"name": "p", "kind": "u32"}]),
@@ -2231,6 +2274,26 @@ mod tests {
                     {"name": "value", "kind": "ptr"}
                 ]),
                 "crate::windows::write_rect(_arg2, rect)",
+            ),
+            (
+                "UIManager_SetRectFloatPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "ptr"}
+                ]),
+                "crate::windows::set_rect_float_from(_arg0, _arg1, _arg2.cast_const())",
+            ),
+            (
+                "UIManager_SetStringPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "wstr"}
+                ]),
+                "crate::native::set_window_string(_arg0, _arg1, _arg2)",
             ),
             (
                 "UIManager_RegisterCustomControlDelegatesImpl",
