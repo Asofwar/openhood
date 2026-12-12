@@ -238,12 +238,19 @@ fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
         if !window.attached || window.flags & 1 == 0 && !registry.effects.transitioning(handle) {
             continue;
         }
+        if registry
+            .anchors
+            .get(&handle)
+            .is_some_and(map_tags::Anchors::waiting_for_origin)
+        {
+            continue;
+        }
         let Some([l, t, r, b]) = window.actual else {
             continue;
         };
         ancestors.truncate(depth);
         let parent = ancestors.last();
-        let local = registry.local_transform(window, [l, t, r, b]);
+        let local = registry.local_transform(handle, window, [l, t, r, b], parent.map(|p| p.world));
         let mut world = local;
         let mut color = window.word_or(SHADE_COLOR_PROPERTY, u32::MAX);
         if let Some(parent) = parent {

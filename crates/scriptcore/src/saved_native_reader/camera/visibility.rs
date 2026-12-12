@@ -96,6 +96,13 @@ pub(in crate::saved_native_reader) struct Visibility {
     manual: Option<ScreenCameraPlanes>,
 }
 
+/// The map-tag controller reads the distant pair from the world's graphics profile.
+pub(crate) fn distant_clip_planes() -> Option<[f32; 2]> {
+    let readers = super::READERS.lock().ok()?;
+    let camera = &readers.active.as_ref()?.camera_visibility;
+    Some(camera.projection?.profile.distant_clipping_planes())
+}
+
 impl Visibility {
     pub(in crate::saved_native_reader) fn load() -> Self {
         Self {

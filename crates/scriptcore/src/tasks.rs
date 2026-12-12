@@ -263,6 +263,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
         if pass.is_ok() {
             crate::saved_native_reader::process_sound_completions();
             #[cfg(native_stubs)]
+            crate::windows::map_tags::advance_simulation();
+            #[cfg(native_stubs)]
             crate::windows::process_thumbnails();
         }
         if pass.is_ok() {
