@@ -33,7 +33,7 @@ use super::{
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
     },
-    interior_lightmaps,
+    interior_lightmap_solver, interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{
@@ -415,6 +415,8 @@ pub struct OpenLot {
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
+    /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
+    lot_lighting_lowest_level: i32,
     /// Room light maps on the structure mesh and the generations they came from.
     interior_lightmaps: interior_lightmaps::UploadedLightmaps,
     objects: LotObjects,
@@ -639,6 +641,7 @@ fn prepare_open_lot(
     let mut wall_heights = BTreeMap::new();
     let mut wall_geometry = LotDetailStatus::Unknown;
     let mut lot_lighting = None;
+    let mut lot_lighting_lowest_level = 0;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
@@ -695,6 +698,7 @@ fn prepare_open_lot(
                 true,
                 oh_world::lot_lighting::GLOBAL_DETAIL,
             ));
+            lot_lighting_lowest_level = parts.lowest_level;
             room_surfaces = rooms.surfaces;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
@@ -1366,6 +1370,7 @@ fn prepare_open_lot(
         structures,
         wall_geometry,
         lot_lighting,
+        lot_lighting_lowest_level,
         interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&room_surfaces),
         ),
@@ -2157,8 +2162,14 @@ impl OpenLot {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         preview: &PreviewRenderer,
     ) -> Result<()> {
-        // The room light solver is not wired in yet: rooms get ambient-only light maps.
-        let source: &dyn interior_lightmaps::LightmapSource = &interior_lightmaps::AmbientOnly;
+        // Without a room light solver (no room data) rooms get ambient-only light maps.
+        let solver = self.lot_lighting.as_ref().map(|job| {
+            interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
+        });
+        let source: &dyn interior_lightmaps::LightmapSource = match &solver {
+            Some(solver) => solver,
+            None => &interior_lightmaps::AmbientOnly,
+        };
         let Some((structures, mesh)) = &mut self.structures else {
             return Ok(());
         };
@@ -2175,7 +2186,15 @@ impl OpenLot {
 
     /// Whether the room light maps reached the state a still capture should show.
     pub fn interior_lightmaps_ready(&self) -> bool {
-        interior_lightmaps::LightmapSource::ready(&interior_lightmaps::AmbientOnly)
+        match &self.lot_lighting {
+            Some(job) => interior_lightmaps::LightmapSource::ready(
+                &interior_lightmap_solver::SolverLightmaps::new(
+                    job,
+                    self.lot_lighting_lowest_level,
+                ),
+            ),
+            None => interior_lightmaps::LightmapSource::ready(&interior_lightmaps::AmbientOnly),
+        }
     }
 
     pub fn draw(

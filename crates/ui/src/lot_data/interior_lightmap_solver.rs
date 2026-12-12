@@ -1,69 +1,16 @@
 //! Room light solver adapter for the interior light-map renderer.
 //!
-//! The renderer reads room light maps through `LightmapSource` in
-//! `lot_data::interior_lightmaps`, which lives on the main line and is not in this branch
-//! yet. [`mirror`] repeats that trait's signatures verbatim, so wiring after the merge is
-//! deleting the mirror module and importing the real trait: [`SolverLightmaps`] then needs
-//! no change.
+//! The renderer reads room light maps through
+//! [`LightmapSource`](super::interior_lightmaps::LightmapSource);
+//! [`SolverLightmaps`] implements it over a [`LotLightingJob`].
 
 use glam::{Mat3, Vec2, Vec3};
 use oh_world::lot_detail::Status;
 use oh_world::lot_lighting::{WallPart, POOL_SIZES};
 use oh_world::lot_lighting_job::{texels_per_cell, LotLightingJob};
 
+use super::interior_lightmaps::{LightmapAtlas, LightmapSource, LightmapSurface, WallBlock};
 use super::structures::WallSide;
-use mirror::{LightmapAtlas, LightmapSource, LightmapSurface, WallBlock};
-
-/// Signatures of the renderer's `LightmapSource` and its data types.
-pub(super) mod mirror {
-    use super::WallSide;
-
-    /// Surface atlas of one level.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub(in crate::lot_data) enum LightmapSurface {
-        Walls,
-        Floors,
-    }
-
-    /// One level atlas: ARGB texels (alpha in the top byte), row stride in texels and size.
-    #[derive(Clone, Copy, Debug)]
-    pub(in crate::lot_data) struct LightmapAtlas<'a> {
-        pub(in crate::lot_data) texels: &'a [u32],
-        pub(in crate::lot_data) stride: usize,
-        pub(in crate::lot_data) size: [u32; 2],
-    }
-
-    /// Block of one wall side in the level's wall pool.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub(in crate::lot_data) struct WallBlock {
-        pub(in crate::lot_data) origin: [u32; 2],
-        pub(in crate::lot_data) size: [u32; 2],
-        /// Ends of the wall run the block covers, in lot cells.
-        pub(in crate::lot_data) start: [f32; 2],
-        pub(in crate::lot_data) end: [f32; 2],
-    }
-
-    pub(in crate::lot_data) trait LightmapSource {
-        fn atlas(&self, level: u32, surface: LightmapSurface) -> Option<LightmapAtlas<'_>>;
-        fn texels_per_cell(&self, level: u32) -> u32;
-        /// First texel of each floor triangle of a cell (toward −Z, +X, +Z and −X).
-        fn floor_texels(&self, level: u32, cell: [u32; 2]) -> Option<[[u32; 2]; 4]>;
-        fn wall_block(
-            &self,
-            level: u32,
-            point: [f32; 2],
-            direction: [f32; 2],
-            side: WallSide,
-        ) -> Option<WallBlock>;
-        fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]>;
-        /// Change counter of the level's maps; the renderer uploads them again when it moves.
-        fn generation(&self, level: u32) -> Option<u64>;
-        /// Whether the maps reached the state a still capture should show.
-        fn ready(&self) -> bool {
-            true
-        }
-    }
-}
 
 /// Wall pool texture `k` of the solver.
 const WALLS: usize = 0;
