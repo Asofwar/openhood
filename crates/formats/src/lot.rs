@@ -7,14 +7,31 @@ use crate::{
     types,
 };
 
+/// Elevation samples and level selection for ordinary lots.
+pub mod floors;
+pub mod managers;
 mod placements;
+/// Ponds dug on ordinary lots.
+pub mod ponds;
 pub mod room_grid;
+pub mod rooms;
+mod slots;
+mod stairs;
 pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
-    parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementPrefix,
-    PlacementTransform, Placements,
+    parse_placement_prefix, parse_placements, ParentSlot, Placement, PlacementFootprint,
+    PlacementLocation, PlacementPrefix, PlacementScript, PlacementTransform, Placements,
+    PlantGroup, PlantInstance, SACS_COMPONENT,
+};
+pub use stairs::{
+    parse_modular_stairs, ModularStairPlacement, ModularStairPoint, MODULAR_STAIRS_TYPE,
+};
+
+pub use slots::{
+    parse_containment_slot_names, parse_routing_slots, parse_slot_table, SlotTable, StaticSlot,
+    RSLT_TYPE,
 };
 
 /// A malformed or unconfirmed lot payload.
@@ -55,8 +72,20 @@ pub struct Description<'a> {
     pub origin: [f32; 3],
     pub heading: f32,
     pub dimensions: [u32; 2],
+    /// Minimum and maximum levels, inclusive.
+    pub level_range: [i32; 2],
+    /// Level the lot was shown at when saved (the display level), as stored:
+    /// not clamped to `level_range`.
+    pub display_level: i32,
     pub class: u32,
+    /// Residential or commercial subtype, as TS3W keeps it: a lot saved before
+    /// version 62 with a residential subtype above 4 is a houseboat of subtype 0.
     pub subtype: Option<u32>,
+    /// Whether build and buy modes are allowed on the lot (true before version 34).
+    pub build_buy_enabled: bool,
+    pub houseboat: bool,
+    /// Localization keys of the lot name, description and street address, in that order.
+    pub text_keys: [String; 3],
     /// Version-specific bytes after the common valuation fields.
     pub tail: &'a [u8],
 }
@@ -79,31 +108,61 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
     if version >= 32 {
         reader.skip(8)?;
     }
-    let mut coordinate = || finite_float(&mut reader, "LDES coordinate or heading");
-    let [x, y, z, heading] = [coordinate()?, coordinate()?, coordinate()?, coordinate()?];
+    let [x, y, z, heading] = [
+        float(&mut reader)?,
+        float(&mut reader)?,
+        float(&mut reader)?,
+        float(&mut reader)?,
+    ];
     let dimensions = [reader.word()?, reader.word()?];
     if dimensions.contains(&0) {
         return Err(Error::Invalid("LDES dimensions"));
     }
-    reader.skip(24)?;
-    for _ in 0..3 {
-        skip_utf16(&mut reader)?;
-    }
+    let level_range = [
+        i32::from_le_bytes(reader.array()?),
+        i32::from_le_bytes(reader.array()?),
+    ];
+    reader.skip(8)?;
+    let display_level = i32::from_le_bytes(reader.array()?);
+    reader.skip(4)?;
+    let text_keys = [
+        read_utf16(&mut reader)?,
+        read_utf16(&mut reader)?,
+        read_utf16(&mut reader)?,
+    ];
     let class = reader.word()?;
-    let subtype = if version >= 43 {
+    let mut subtype = if version >= 35 {
         Some(reader.word()?)
     } else {
         None
     };
     reader.skip(12)?;
+    let tail = reader.remaining();
+    let mut flags = Reader::new(tail, "LDES lot flags");
+    let build_buy_enabled = version < 34 || flags.take(1)?[0] != 0;
+    flags.skip(if version >= 43 { 8 } else { 0 })?;
+    flags.skip(usize::from(version >= 58) + if version >= 60 { 4 } else { 0 })?;
+    let houseboat = if version >= 62 {
+        flags.take(1)?[0] != 0
+    } else if class == 0 && subtype.is_some_and(|value| value > 4) {
+        subtype = Some(0);
+        true
+    } else {
+        false
+    };
     Ok(Description {
         version,
         origin: [x, y, z],
         heading,
         dimensions,
+        level_range,
+        display_level,
         class,
         subtype,
-        tail: reader.remaining(),
+        build_buy_enabled,
+        houseboat,
+        text_keys,
+        tail,
     })
 }
 
@@ -111,6 +170,25 @@ fn skip_utf16(reader: &mut Reader<'_>) -> Result<(), Error> {
     let count = reader.count()?;
     reader.skip_items(count, 2)?;
     Ok(())
+}
+
+fn read_utf16(reader: &mut Reader<'_>) -> Result<String, Error> {
+    let count = reader.count()?;
+    let bytes = reader.take(
+        count
+            .checked_mul(2)
+            .ok_or(Error::Invalid("LDES text length"))?,
+    )?;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| Error::Invalid("LDES text"))
+}
+
+fn float(reader: &mut Reader<'_>) -> Result<f32, Error> {
+    finite_float(reader, "LDES coordinate or heading")
 }
 
 fn finite_float(reader: &mut Reader<'_>, field: &'static str) -> Result<f32, Error> {
@@ -225,7 +303,9 @@ pub struct WallEdge {
 /// The three stored attributes of a wall edge in a companion edge table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WallEdgeAttributes {
+    /// Ordinal of the edge's catalog wall key in the lot key table.
     pub metadata: u16,
+    /// Finish records of the first and second side.
     pub sides: [u16; 2],
 }
 

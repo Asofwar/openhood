@@ -14,6 +14,13 @@ pub struct Lod {
     pub(super) reference: u32,
 }
 
+impl Lod {
+    /// Whether this LOD points to an external package resource.
+    pub fn is_external(&self) -> bool {
+        matches!(self.reference >> 28, 2 | 3)
+    }
+}
+
 /// An unresolved entry from a MODL block.
 #[derive(Debug)]
 pub struct LodLink {

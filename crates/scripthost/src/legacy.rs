@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::{clr, s3sa::ScriptAssembly};
+use oh_formats::{clr, s3sa, s3sa::ScriptAssembly, types};
+use oh_vfs::{GameInstall, Source, Vfs};
 
 use crate::{ManagedValue, ScriptHost};
 
@@ -14,6 +16,64 @@ const MARKED_METHODS: &str = "OpenHood.Compat.MarkedMethods";
 const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
 const REPLACEMENT_REPLAY: &str = "OpenHood.Compat.ReplacementReplay";
 const REPLACEMENT_BENCH: &str = "OpenHood.Compat.ReplacementBench";
+
+/// Reads winning S3SA images from Game/Bin and an explicitly configured overlay package.
+/// Use the same OPENHOOD_SCRIPT_OVERLAY value for native stub generation and boot.
+pub fn read_legacy_install(root: &Path, cache: Option<&Path>) -> Result<Vec<ScriptAssembly>> {
+    let root = root.canonicalize()?;
+    let bin = root.join("Game").join("Bin");
+    let install = GameInstall::discover(&root)?;
+    let mut sources: Vec<_> = install
+        .sources()
+        .iter()
+        .filter(|source| source.path().parent() == Some(bin.as_path()))
+        .cloned()
+        .collect();
+    ensure!(
+        !sources.is_empty(),
+        "no package sources in {}",
+        bin.display()
+    );
+
+    let overlay = std::env::var_os("OPENHOOD_SCRIPT_OVERLAY")
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            PathBuf::from(path)
+                .canonicalize()
+                .context("resolve OPENHOOD_SCRIPT_OVERLAY")
+        })
+        .transpose()?;
+    if let Some(path) = &overlay {
+        ensure!(path.is_file(), "script overlay must be a package file");
+        sources.push(Source::new(path, i32::MAX));
+    }
+    let vfs = match cache {
+        Some(path) => Vfs::with_cache(sources, path)?,
+        None => Vfs::new(sources)?,
+    };
+    let mut images = Vec::new();
+    let mut overlay_images = 0;
+    for resource in vfs.iter_type(types::S3SA) {
+        let key = resource.tgi();
+        if vfs.source(&resource).map(|(path, _)| path) == overlay.as_deref() && overlay.is_some() {
+            overlay_images += 1;
+        }
+        let bytes = vfs
+            .read(&resource)
+            .with_context(|| format!("read S3SA {key}"))?;
+        images.push(s3sa::parse(&bytes).with_context(|| format!("decode S3SA {key}"))?);
+    }
+    ensure!(
+        !images.is_empty(),
+        "no S3SA resources found in {}",
+        bin.display()
+    );
+    ensure!(
+        overlay.is_none() || overlay_images != 0,
+        "script overlay contains no S3SA images"
+    );
+    Ok(images)
+}
 
 /// In-memory bootstrap and resolution counts for a group of legacy CLI images.
 #[derive(Debug)]
@@ -208,11 +268,12 @@ impl ScriptHost {
                 "duplicate legacy assembly {key}"
             );
         }
+        let mut framework_images = Vec::with_capacity(FRAMEWORK.len());
         for framework in FRAMEWORK {
-            ensure!(
-                images.remove(framework).is_some(),
-                "missing source framework assembly {framework}"
-            );
+            let image = images
+                .remove(framework)
+                .with_context(|| format!("missing source framework assembly {framework}"))?;
+            framework_images.push(image.bytes);
         }
         let order = dependency_order(&images)?;
         for name in FRAMEWORK {
@@ -225,6 +286,12 @@ impl ScriptHost {
             .context("load Mono.Cecil")?;
         self.load_assembly_from_memory(compatibility)
             .context("load oh-compat")?;
+        // Game code parses tuning numbers with the original runtime's invariant culture.
+        ensure!(
+            self.invoke_static("OpenHood.Compat.HostCulture", "Apply", &[])?
+                == ManagedValue::Bool(true),
+            "oh-compat did not apply the invariant culture"
+        );
 
         let redirect_imports = aliases.is_some();
         if let Some(aliases) = aliases {
@@ -236,6 +303,28 @@ impl ScriptHost {
                 )? == ManagedValue::Bool(true),
                 "oh-compat rejected the native alias manifest"
             );
+        }
+        // Saved task stacks continue unless OPENHOOD_RESTORE_SAVED_TASKS=0 turns them off.
+        let restore_saved_tasks = redirect_imports
+            && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
+            && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").map_or(true, |value| value != "0");
+        if restore_saved_tasks {
+            ensure!(
+                self.invoke_static(REWRITER, "EnableSavedTaskContinuations", &[])?
+                    == ManagedValue::Bool(true),
+                "oh-compat rejected saved task continuations"
+            );
+            // The original translator laid out saved frames against the legacy framework bodies.
+            for image in framework_images {
+                ensure!(
+                    self.invoke_static(
+                        REWRITER,
+                        "RegisterLayoutImage",
+                        &[ManagedValue::Bytes(image)]
+                    )? == ManagedValue::Bool(true),
+                    "oh-compat rejected a legacy framework layout image"
+                );
+            }
         }
         let plan = match self.method_replacements.clone() {
             Some(configuration) => Some(self.plan_method_replacements(configuration)?),
@@ -330,10 +419,11 @@ impl ScriptHost {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
-            image.metadata.library_references.iter().any(|reference| {
-                reference.assembly == "System"
-                    && reference.class == "Sims3.Collections.PriorityQueue"
-            })
+            (redirect_imports && image.metadata.name == "ScriptCore")
+                || image.metadata.library_references.iter().any(|reference| {
+                    reference.assembly == "System"
+                        && reference.class == "Sims3.Collections.PriorityQueue"
+                })
         };
         if redirect_imports || replacements.is_some() || images.values().any(needs_rewrite) {
             for image in images.values() {
@@ -432,15 +522,37 @@ fn dependency_order(images: &BTreeMap<String, Image>) -> Result<Vec<String>> {
     while order.len() < images.len() {
         let next = images.iter().find(|(name, image)| {
             !available.contains(name.as_str())
-                && image
-                    .metadata
-                    .references
-                    .iter()
-                    .all(|name| available.contains(name.as_str()))
+                && image.metadata.references.iter().all(|dependency| {
+                    dependency == *name || available.contains(dependency.as_str())
+                })
         });
         let (name, _) = next.context("legacy assembly references contain a cycle")?;
         available.insert(name);
         order.push(name.clone());
     }
     Ok(order)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_self_reference_does_not_block_its_load() {
+        let images = [(
+            "ScriptCore".into(),
+            Image {
+                bytes: Vec::new(),
+                metadata: clr::Assembly {
+                    name: "ScriptCore".into(),
+                    module: "ScriptCore.dll".into(),
+                    references: vec!["ScriptCore".into(), "System".into()],
+                    declared_types: Vec::new(),
+                    native_methods: Vec::new(),
+                    library_references: Vec::new(),
+                },
+            },
+        )]
+        .into();
+        assert_eq!(dependency_order(&images).unwrap(), ["ScriptCore"]);
+    }
 }

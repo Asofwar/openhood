@@ -19,6 +19,8 @@ pub mod demo;
 pub mod household_demo;
 /// Import of locally installed world packages.
 pub mod installed;
+/// Room light solver adapter for the interior light-map renderer.
+mod interior_lightmap_solver;
 /// Light maps of room floors and wall sides on the minimum shader level.
 mod interior_lightmaps;
 /// Shared loading, visibility and instanced drawing for lot objects.

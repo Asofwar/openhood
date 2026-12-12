@@ -7,15 +7,25 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+tracy = ["dep:tracy-client", "oh-scripthost/tracy"]
+
 [dependencies]
 anyhow = "1"
+oh-assets = { path = "../assets" }
+oh-audio = { path = "../audio" }
 oh-dbpf = { path = "../dbpf" }
 oh-formats = { path = "../formats" }
 oh-scripthost = { path = "../scripthost" }
 oh-vfs = { path = "../vfs" }
+oh-world = { path = "../world" }
 quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = ["enable", "manual-lifetime", "only-localhost", "ondemand"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@ use glam::{Vec2, Vec3};
 use oh_formats::rcol::Mesh;
 use oh_world::lot::WallSpec;
 
-use super::{grid_point, push_face, xyz, WallSide};
+use super::{grid_point, push_face, xyz, WallHeights, WallSide};
 
 /// Full thickness of a lot wall, in meters, centered on its grid line.
 ///
@@ -42,14 +42,15 @@ pub(in crate::lot_data) struct WallEnds {
 
 /// Computes the mitered ends of every wall where it meets other walls of its floor.
 ///
-/// Walls join when they share a grid endpoint, a level and a bottom elevation. Each
+/// Walls join when they share a grid endpoint, a level and a bottom elevation at that
+/// endpoint (`elevation` gives a wall's bottom at its `from` and `to` ends). Each
 /// side is cut where it meets the nearest side of the neighboring wall around that
 /// endpoint, so L corners close, T junctions butt into the through wall and straight
 /// runs continue unchanged.
 pub(in crate::lot_data) fn wall_joins(
     walls: &[WallSpec],
     cell: f32,
-    elevation: impl Fn(&WallSpec) -> f32,
+    elevation: impl Fn(&WallSpec) -> [f32; 2],
 ) -> Vec<WallEnds> {
     let half = WALL_THICKNESS * 0.5;
     let mut nodes: BTreeMap<JoinNode, Vec<(usize, Vec2)>> = BTreeMap::new();
@@ -58,8 +59,10 @@ pub(in crate::lot_data) fn wall_joins(
         if along == Vec2::ZERO {
             continue;
         }
-        let bottom = elevation(wall).to_bits();
-        for (point, outgoing) in [(wall.from, along), (wall.to, -along)] {
+        let bottom = elevation(wall).map(f32::to_bits);
+        for (point, outgoing, bottom) in
+            [(wall.from, along, bottom[0]), (wall.to, -along, bottom[1])]
+        {
             nodes
                 .entry((wall.level, bottom, point))
                 .or_default()
@@ -130,11 +133,21 @@ pub(in crate::lot_data) struct WallGeometry<'a> {
     pub wall: &'a WallSpec,
     pub from: Vec2,
     pub to: Vec2,
-    pub elevation: f32,
+    /// Bottom and top elevations at the `from` and `to` ends; the wall's
+    /// heights scale between them along its length.
+    pub heights: WallHeights,
     pub ends: &'a WallEnds,
 }
 
 impl WallGeometry<'_> {
+    /// Elevation of the point `height` meters up a wall of `wall.height` at a
+    /// wall length fraction, which may reach past the ends at a join.
+    pub(super) fn y(&self, along: f32, height: f32) -> f32 {
+        let lerp = |[start, end]: [f32; 2]| start + (end - start) * along;
+        let (bottom, top) = (lerp(self.heights.bottom), lerp(self.heights.top));
+        bottom + height * ((top - bottom) / self.wall.height)
+    }
+
     /// Split positions along the wall: its ends and every opening edge, as fractions.
     fn columns(&self) -> Vec<f32> {
         let mut columns = vec![0., 1.];
@@ -212,10 +225,10 @@ impl WallGeometry<'_> {
                 push_oriented(
                     mesh,
                     [
-                        xyz(a, self.elevation + bottom),
-                        xyz(b, self.elevation + bottom),
-                        xyz(b, self.elevation + span_top),
-                        xyz(a, self.elevation + span_top),
+                        xyz(a, self.y(u0, bottom)),
+                        xyz(b, self.y(u1, bottom)),
+                        xyz(b, self.y(u1, span_top)),
+                        xyz(a, self.y(u0, span_top)),
                     ],
                     [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
                     xyz(normal, 0.),
@@ -230,15 +243,16 @@ impl WallGeometry<'_> {
                     continue;
                 }
                 let (front, back) = (self.point(fraction, 0), self.point(fraction, 1));
+                let (u_front, u_back) = (self.reach(fraction, 0), self.reach(fraction, 1));
                 for &[bottom, span_top] in &spans {
                     let (v0, v1) = (1. - bottom / height, 1. - span_top / height);
                     push_oriented(
                         mesh,
                         [
-                            xyz(front, self.elevation + bottom),
-                            xyz(back, self.elevation + bottom),
-                            xyz(back, self.elevation + span_top),
-                            xyz(front, self.elevation + span_top),
+                            xyz(front, self.y(u_front, bottom)),
+                            xyz(back, self.y(u_back, bottom)),
+                            xyz(back, self.y(u_back, span_top)),
+                            xyz(front, self.y(u_front, span_top)),
                         ],
                         [[0., v0], [0.075, v0], [0.075, v1], [0., v1]],
                         xyz(outward, 0.),
@@ -264,8 +278,13 @@ impl WallGeometry<'_> {
             if !closed {
                 continue;
             }
-            let y = self.elevation + top;
-            let middle = |fraction| (self.point(fraction, 0) + self.point(fraction, 1)) * 0.5;
+            let corner = |fraction, side| {
+                xyz(
+                    self.point(fraction, side),
+                    self.y(self.reach(fraction, side), top),
+                )
+            };
+            let middle = |fraction| (corner(fraction, 0) + corner(fraction, 1)) * 0.5;
             let center = self.from + (self.to - self.from) * ((left + right) * 0.5);
             for (side, probe) in [(0, outward), (1, -outward)] {
                 if !keep(center + probe) {
@@ -274,10 +293,10 @@ impl WallGeometry<'_> {
                 push_oriented(
                     mesh,
                     [
-                        xyz(self.point(left, side), y),
-                        xyz(self.point(right, side), y),
-                        xyz(middle(right), y),
-                        xyz(middle(left), y),
+                        corner(left, side),
+                        corner(right, side),
+                        middle(right),
+                        middle(left),
                     ],
                     [[0., 0.], [1., 0.], [1., 0.5], [0., 0.5]],
                     Vec3::Y,
@@ -319,8 +338,15 @@ mod tests {
         }
     }
 
+    fn flat(elevation: f32, height: f32) -> WallHeights {
+        WallHeights {
+            bottom: [elevation; 2],
+            top: [elevation + height; 2],
+        }
+    }
+
     fn joins(walls: &[WallSpec]) -> Vec<WallEnds> {
-        wall_joins(walls, 1., |_| 0.)
+        wall_joins(walls, 1., |_| [0.; 2])
     }
 
     const HALF: f32 = WALL_THICKNESS * 0.5;
@@ -355,7 +381,7 @@ mod tests {
             wall: &walls[0],
             from,
             to,
-            elevation: 0.,
+            heights: flat(0., 3.),
             ends: &ends[0],
         };
         let (from, to) = geometry(1, &walls);
@@ -363,7 +389,7 @@ mod tests {
             wall: &walls[1],
             from,
             to,
-            elevation: 0.,
+            heights: flat(0., 3.),
             ends: &ends[1],
         };
         // Both inner sides meet at one point, both outer sides at another.
@@ -399,7 +425,7 @@ mod tests {
         let ends = joins(&[wall(0, [0, 0], [2, 0]), upper]);
         assert_eq!(ends[0].free, [true, true]);
         let walls = [wall(0, [0, 0], [2, 0]), wall(1, [2, 0], [2, 2])];
-        let ends = wall_joins(&walls, 1., |wall| wall.id as f32);
+        let ends = wall_joins(&walls, 1., |wall| [wall.id as f32; 2]);
         assert_eq!(ends[0].free, [true, true]);
     }
 
@@ -432,7 +458,7 @@ mod tests {
             wall: &solid,
             from: Vec2::ZERO,
             to: Vec2::new(4., 0.),
-            elevation: 1.,
+            heights: flat(1., 3.),
             ends: &ends,
         };
         let cap_area = |top| {
@@ -458,5 +484,35 @@ mod tests {
             .iter()
             .zip(&sides.normals)
             .all(|(p, n)| (p[2] == HALF && n[2] > 0.99) || (p[0].abs() < 1e-6 || p[0] == 4.)));
+    }
+
+    #[test]
+    fn a_wall_with_sloped_ends_follows_them_on_both_sides_and_the_cap() {
+        let solid = wall(0, [0, 0], [4, 0]);
+        let ends = WallEnds {
+            free: [true, true],
+            ..Default::default()
+        };
+        let geometry = WallGeometry {
+            wall: &solid,
+            from: Vec2::ZERO,
+            to: Vec2::new(4., 0.),
+            heights: WallHeights {
+                bottom: [0., 1.],
+                top: [3., 4.],
+            },
+            ends: &ends,
+        };
+        let mut mesh = Mesh::default();
+        geometry.side_faces(&mut mesh, WallSide::Front, 3.);
+        geometry.cap(&mut mesh, 3., |_| true);
+        for p in &mesh.positions {
+            let base = p[0] / 4.;
+            assert!(
+                (p[1] - base).abs() < 1e-5 || (p[1] - base - 3.).abs() < 1e-5,
+                "{p:?}"
+            );
+        }
+        assert!(mesh.positions.iter().any(|p| p[0] == 4. && p[1] == 4.));
     }
 }

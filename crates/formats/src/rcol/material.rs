@@ -1,7 +1,8 @@
 use oh_dbpf::Tgi;
 
 use super::{
-    mesh::TextureBinding, reader::Reader, Error, Rcol, Target, DIFFUSE_MAP, FULL_BRIGHT_SHADER,
+    mesh::TextureBinding, reader::Reader, Chunk, Error, Rcol, Target, DIFFUSE_MAP,
+    FULL_BRIGHT_SHADER,
 };
 
 const UV_SCALES: u32 = 0x4205_20e9;
@@ -20,6 +21,66 @@ pub(super) struct Surface {
     pub(super) diffuse: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
+}
+
+/// A named material for one group of an internal MLOD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialVariant {
+    pub lod: Tgi,
+    pub group: usize,
+    pub name: u32,
+    pub material: Tgi,
+    pub textures: Vec<TextureBinding>,
+}
+
+impl Rcol<'_> {
+    /// Resolves named material states of the first MLOD block.
+    pub fn material_variants(&self) -> Result<Vec<MaterialVariant>, Error> {
+        self.material_variants_from(self.mlod_chunk(None)?)
+    }
+
+    /// Resolves named material states of the MLOD with this internal key.
+    pub fn material_variants_for(&self, key: Tgi) -> Result<Vec<MaterialVariant>, Error> {
+        self.material_variants_from(self.mlod_chunk(Some(key))?)
+    }
+
+    fn material_variants_from(&self, lod: &Chunk<'_>) -> Result<Vec<MaterialVariant>, Error> {
+        let mut variants = Vec::new();
+        for (group, mesh) in super::mlod::parse(lod.data)?.into_iter().enumerate() {
+            let Some(Target::Chunk(index)) = self.resolve(mesh.material) else {
+                continue;
+            };
+            let data = self.chunks[index].data;
+            if !data.starts_with(b"MTST") {
+                continue;
+            }
+            let mut set = Reader::tagged(data, b"MTST", "MTST")?;
+            let version = set.word()?;
+            if version != 0x200 {
+                return Err(Error::Version(version));
+            }
+            set.skip(8)?;
+            let count = set.count()?;
+            if count > set.remaining().len() / 8 {
+                return Err(Error::Truncated("MTST entries"));
+            }
+            for _ in 0..count {
+                let reference = set.word()?;
+                let name = set.word()?;
+                let matd = self.chunk(reference, b"MATD", "MTST material")?;
+                let mut material = Material::default();
+                material.read_material(self, matd.data)?;
+                variants.push(MaterialVariant {
+                    lod: lod.tgi,
+                    group,
+                    name,
+                    material: matd.tgi,
+                    textures: material.textures,
+                });
+            }
+        }
+        Ok(variants)
+    }
 }
 
 pub(super) struct Material {

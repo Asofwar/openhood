@@ -1,0 +1,269 @@
+//! Device options declared by the graphics rules and stored in the user's profile.
+//!
+//! The rules are described in `docs/scriptcore/DeviceConfig.md`.
+
+/// Option names declared by `option <Name>` lines, in file order.
+pub(crate) fn declared_options(rules: &str) -> Vec<&str> {
+    rules
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("option"))
+                .then(|| words.next())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Outcome of reading one option.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum OptionValue {
+    /// The rules do not declare the name.
+    Undeclared,
+    /// The stored profile value.
+    Value(u32),
+    /// The value would come from the rules' defaults, which are not evaluated.
+    Unresolved,
+}
+
+/// The single `[options]` entry of `Options.ini` whose key matches without regard to case.
+fn profile_value(profile: &str, name: &str) -> Result<Option<u32>, ()> {
+    let profile = profile.strip_prefix('\u{feff}').unwrap_or(profile);
+    let mut in_options = false;
+    let mut value = None;
+    for line in profile.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_options = line.eq_ignore_ascii_case("[options]");
+            continue;
+        }
+        let Some((key, text)) = line.split_once('=') else {
+            continue;
+        };
+        if !in_options || !key.trim().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let parsed = text.trim().parse::<i64>().map_err(|_| ())?;
+        let parsed = u32::try_from(parsed)
+            .or_else(|_| i32::try_from(parsed).map(|signed| signed as u32))
+            .map_err(|_| ())?;
+        if value.replace(parsed).is_some() {
+            return Err(());
+        }
+    }
+    Ok(value)
+}
+
+/// Looks up an option by its exact declared name.
+pub(crate) fn option_value(rules: &str, profile: Option<&str>, name: &str) -> OptionValue {
+    if !declared_options(rules).contains(&name) {
+        return OptionValue::Undeclared;
+    }
+    match profile.map(|profile| profile_value(profile, name)) {
+        Some(Ok(Some(value))) => OptionValue::Value(value),
+        _ => OptionValue::Unresolved,
+    }
+}
+
+/// `Game/Bin/GraphicsRules.sgr` of `OPENHOOD_GAME_DIR`, read once.
+#[cfg(native_stubs)]
+fn rules() -> Option<&'static str> {
+    use std::sync::OnceLock;
+
+    static RULES: OnceLock<Option<String>> = OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            let game = std::env::var_os("OPENHOOD_GAME_DIR")?;
+            let path = std::path::Path::new(&game).join("Game/Bin/GraphicsRules.sgr");
+            let bytes = std::fs::read(path).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .as_deref()
+}
+
+/// The machine description TS3W gives the processor rules (`0x613890`,
+/// `0x613B10`, `0x590330`).
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+fn processor() -> Option<crate::graphics_rules::Processor> {
+    #[repr(C)]
+    struct SystemInfo {
+        architecture: u32,
+        page_size: u32,
+        minimum_address: usize,
+        maximum_address: usize,
+        active_mask: usize,
+        processors: u32,
+        processor_type: u32,
+        granularity: u32,
+        level: u16,
+        revision: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemInfo(info: *mut SystemInfo);
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u16,
+            bytes: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+
+    let (subkey, value) = (
+        wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+        wide("~MHz"),
+    );
+    let mut speed = 0u32;
+    let mut bytes = 4u32;
+    // SAFETY: the strings are NUL-terminated and the output is one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut speed).cast::<u16>(),
+            &mut bytes,
+        )
+    };
+    // `0x6138F1`: only a positive speed replaces the measured one.
+    if status != 0 || speed == 0 {
+        return None;
+    }
+    // SAFETY: GetSystemInfo fills the whole structure.
+    let processors = unsafe {
+        let mut info = std::mem::zeroed::<SystemInfo>();
+        GetSystemInfo(&mut info);
+        info.processors
+    };
+    let vendor_leaf = std::arch::x86_64::__cpuid(0);
+    let vendor = [vendor_leaf.ebx, vendor_leaf.edx, vendor_leaf.ecx]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .map(char::from)
+        .collect();
+    let signature = std::arch::x86_64::__cpuid(1).eax;
+    Some(crate::graphics_rules::Processor {
+        vendor,
+        speed: i64::from(speed),
+        // A 32-bit process sees at most 32 processors.
+        count: i64::from(processors.min(32)),
+        family: i64::from((signature >> 8) & 0xF),
+        model: i64::from((signature >> 4) & 0xF),
+        // Without a compatibility manifest Windows 8 and later report 6.2.
+        os_major: 6,
+    })
+}
+
+/// `DeviceConfig_GetProcessorLevel` (`0x741130`): `cpuLevel` of the rules.
+#[cfg(native_stubs)]
+pub(crate) fn processor_level() -> i32 {
+    use std::sync::OnceLock;
+
+    static LEVEL: OnceLock<Option<i32>> = OnceLock::new();
+    let level = *LEVEL.get_or_init(|| {
+        crate::graphics_rules::processor_level(rules()?, &processor()?)
+            .ok()
+            .flatten()
+    });
+    level.unwrap_or_else(|| {
+        crate::saved_native_reader::record_unimplemented("DeviceConfig_GetProcessorLevel");
+        0
+    })
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn get_option(
+    name: Option<std::ffi::OsString>,
+    value: *mut core::ffi::c_void,
+) -> i8 {
+    const ENTRY: &str = "DeviceConfig_GetOption";
+    let (Some(rules), Some(name)) = (rules(), name.and_then(|n| n.into_string().ok())) else {
+        crate::saved_native_reader::record_unimplemented(ENTRY);
+        return 0;
+    };
+    let profile = std::env::var_os("OPENHOOD_USER_DIR")
+        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    match option_value(rules, profile.as_deref(), &name) {
+        OptionValue::Undeclared => 0,
+        OptionValue::Value(stored) => {
+            if let Some(out) = unsafe { value.cast::<u32>().as_mut() } {
+                *out = stored;
+            }
+            1
+        }
+        OptionValue::Unresolved => {
+            crate::saved_native_reader::record_unimplemented(ENTRY);
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: &str = "seti cardLevel 1\noption SimQuality\n  setOption x 1\n\toption   SnowEnabled \n# option Hidden\n";
+
+    #[test]
+    fn reads_declared_names_only_from_option_lines() {
+        assert_eq!(declared_options(RULES), ["SimQuality", "SnowEnabled"]);
+    }
+
+    #[test]
+    fn returns_the_profile_value_of_an_exactly_declared_name() {
+        let profile =
+            "\u{feff}[video]\nsimquality = 9\n[options]\nsimquality = 3\nsnowenabled = -1\n";
+        assert_eq!(
+            option_value(RULES, Some(profile), "SimQuality"),
+            OptionValue::Value(3)
+        );
+        assert_eq!(
+            option_value(RULES, Some(profile), "SnowEnabled"),
+            OptionValue::Value(u32::MAX)
+        );
+        assert_eq!(
+            option_value(RULES, Some(profile), "simquality"),
+            OptionValue::Undeclared
+        );
+        assert_eq!(
+            option_value(RULES, Some(profile), "Missing"),
+            OptionValue::Undeclared
+        );
+    }
+
+    #[test]
+    fn leaves_absent_or_ambiguous_values_unresolved() {
+        assert_eq!(
+            option_value(RULES, None, "SimQuality"),
+            OptionValue::Unresolved
+        );
+        assert_eq!(
+            option_value(RULES, Some("[options]\nsnowenabled = 1\n"), "SimQuality"),
+            OptionValue::Unresolved
+        );
+        let twice = "[options]\nsimquality = 1\nSimQuality = 2\n";
+        assert_eq!(
+            option_value(RULES, Some(twice), "SimQuality"),
+            OptionValue::Unresolved
+        );
+        let text = "[options]\nsimquality = high\n";
+        assert_eq!(
+            option_value(RULES, Some(text), "SimQuality"),
+            OptionValue::Unresolved
+        );
+    }
+}

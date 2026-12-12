@@ -7,12 +7,16 @@ license.workspace = true
 repository.workspace = true
 rust-version = "1.95"
 
+[features]
+tracy = ["dep:tracy-client"]
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 oh-dbpf = { path = "../dbpf" }
 oh-formats = { path = "../formats" }
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = ["enable", "manual-lifetime", "only-localhost", "ondemand"] }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
 [dev-dependencies]

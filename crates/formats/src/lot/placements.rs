@@ -10,6 +10,15 @@ use crate::{
 
 mod animation;
 
+const SCRIPT_COMPONENT: u32 = 0x2317_7498;
+const LOCATION_COMPONENT: u32 = 0x4619_22c8;
+const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
+const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
+const PHYSICS_COMPONENT: u32 = 0x1a8f_eb14;
+const SIM_COMPONENT: u32 = 0x2270_6efa;
+/// Component tag for an object's native SACS animation owner.
+pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
+
 /// A version-twenty placement container with an opaque record region.
 #[derive(Debug)]
 pub struct Placements<'a> {
@@ -20,7 +29,8 @@ pub struct Placements<'a> {
     pub component_versions: BTreeMap<u32, u16>,
     /// Object records followed by the region's final word.
     pub records: &'a [u8],
-    model_metadata: &'a [u8],
+    /// Raw model component metadata following its version word.
+    pub model_metadata: &'a [u8],
 }
 
 /// Common object fields that precede all serialized component data.
@@ -41,8 +51,17 @@ pub struct PlacementTransform {
     pub parent: Option<ParentSlot>,
 }
 
+/// Saved Location fields. Lot and room identifiers are runtime values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementLocation {
+    pub flags: u32,
+    pub x: f32,
+    pub z: f32,
+    pub level: i32,
+}
+
 /// A parent object and the named attachment slot stored with the child.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParentSlot {
     pub object_id: u64,
     pub slot_hash: u32,
@@ -69,10 +88,57 @@ pub struct PlantInstance {
     pub instance_factor: f32,
 }
 
+/// Saved state of the version 3 Footprint component.
+///
+/// Each state list runs parallel to the polygon list of the referenced
+/// footprint resource and holds the current per-polygon flag word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementFootprint {
+    /// Component flags byte (bit 0 marks a footprint registered for routing).
+    pub flags: u8,
+    /// Lot key ordinal of the primary footprint resource.
+    pub primary_ref: u16,
+    /// Current flag words of the primary resource's polygons.
+    pub primary_states: Vec<u32>,
+    /// Lot key ordinal of the secondary footprint resource.
+    pub secondary_ref: u16,
+    /// Current flag words of the secondary resource's polygons.
+    pub secondary_states: Vec<u32>,
+    /// Trailing options byte.
+    pub options: u8,
+    /// Trailing scalar field.
+    pub value: f32,
+}
+
+/// The saved link between a native placement and the managed object graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlacementScript<'a> {
+    /// Name of the managed class stored in this component.
+    pub class_name: &'a str,
+    /// The stored script flag.
+    pub flag: u8,
+    /// Zero-based managed object record in OBJS.
+    pub managed_record: u32,
+    /// Saved task-stack slot, or -1 when the object has no slot.
+    pub task_stack_index: i32,
+}
+
+/// Decoded data and original bytes of one placement record.
 #[derive(Debug)]
 pub struct Placement<'a> {
     pub prefix: PlacementPrefix,
     pub transform: Option<PlacementTransform>,
+    /// Saved Location component, when present.
+    pub location: Option<PlacementLocation>,
+    /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
+    pub physics_visible_for_los: Option<bool>,
+    /// Saved dimmer from the version 2 Lighting component.
+    pub lighting_dimmer: Option<f32>,
+    /// Lot key ordinal of the Lighting component's resource.
+    pub lighting_ref: Option<u16>,
+    /// Colour the version 2 Lighting component stores after the dimmer;
+    /// negative channels mean the resource's own colours.
+    pub lighting_color: Option<[f32; 3]>,
     /// Whole-plant transforms from the legacy SpeedTree component, when available.
     pub plants: Option<PlantGroup>,
     /// Key ordinal of the attachment-slot resource referenced by this object.
@@ -81,6 +147,31 @@ pub struct Placement<'a> {
     pub texture_recipes: Vec<(Tgi, &'a [u8])>,
     /// Inline design preset from the model component, with references into the object key table.
     pub model_preset: Option<CompositorPreset<'a>>,
+    /// Selected Model material-state hash, including zero when explicitly stored.
+    pub model_material: Option<u32>,
+    /// Model component resource ordinals loaded into native +8, +0x18 and +0x28.
+    pub model_keys: Option<[u16; 3]>,
+    /// Resource ordinal stored by the native Animation component.
+    pub animation_ref: Option<u16>,
+    /// Saved controller slots in the Animation component's version 1 table.
+    pub animation_controller_count: usize,
+    /// Track priorities of the saved slots whose root controller is non-null.
+    pub animation_tracks: Vec<u32>,
+    /// NOBJ indices of the drivers listed by the SACS component (`0x94EBC0`).
+    pub sacs_drivers: Vec<i32>,
+    /// Key ordinals stored by the Sim component: the current outfit and a second key.
+    pub sim_outfit_refs: Option<[u16; 2]>,
+    /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
+    pub visual_state: Option<(u32, u32)>,
+    /// The leading flag word of the version 8 VisualState component. Bit 0
+    /// admits the object's shapes to native spatial queries.
+    pub visual_state_flags: Option<u16>,
+    /// Version-six script metadata if this placement has a verified managed link.
+    pub script: Option<PlacementScript<'a>>,
+    /// Saved per-polygon state of the Footprint component, when present.
+    pub footprint: Option<PlacementFootprint>,
+    /// Original record bytes, including its common prefix and all components.
+    pub record_bytes: &'a [u8],
 }
 
 impl Placement<'_> {
@@ -226,6 +317,8 @@ impl<'a> Placements<'a> {
 
     /// Reads the records in order. Component boundaries depend on the version
     /// table and the types of keys referenced by the model component.
+    /// Reads the records in order. Component boundaries depend on the version
+    /// table and the types of keys referenced by the model component.
     pub fn read_records(
         &self,
         keys: &KeyTable<'_>,
@@ -236,10 +329,26 @@ impl<'a> Placements<'a> {
             let (prefix, components) = parse_placement_prefix(records)?;
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
+            let mut location = None;
+            let mut physics_visible_for_los = None;
+            let mut lighting_dimmer = None;
+            let mut lighting_ref = None;
+            let mut lighting_color = None;
             let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
+            let mut model_material = None;
+            let mut model_keys = None;
+            let mut animation_ref = None;
+            let mut animation_controller_count = 0;
+            let mut animation_tracks = Vec::new();
+            let mut sacs_drivers = Vec::new();
+            let mut sim_outfit_refs = None;
+            let mut visual_state = None;
+            let mut visual_state_flags = None;
+            let mut script = None;
+            let mut footprint = None;
             for hash in &prefix.components {
                 let version = self
                     .component_versions
@@ -257,11 +366,82 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (0x2954_e734, 14 | 16) => {
-                        read_model(&mut reader, version, keys, &mut texture_recipes)
-                            .map(|preset| model_preset = preset)
+                        read_model(&mut reader, version, keys, &mut texture_recipes).map(
+                            |(preset, material, keys)| {
+                                model_preset = preset;
+                                model_material = Some(material);
+                                model_keys = Some(keys);
+                            },
+                        )
+                    }
+                    (0x50b3_d17c, 8) => reader
+                        .array::<10>()
+                        .map(|body| {
+                            visual_state_flags = Some(u16::from_le_bytes([body[0], body[1]]));
+                            visual_state = Some((
+                                u32::from_le_bytes(body[2..6].try_into().unwrap()),
+                                u32::from_le_bytes(body[6..10].try_into().unwrap()),
+                            ));
+                        })
+                        .map_err(Error::from),
+                    (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
+                        animation_ref = Some(component.rig);
+                        animation_controller_count = component.tracks.len();
+                        animation_tracks = component
+                            .tracks
+                            .into_iter()
+                            .filter_map(|(priority, present)| present.then_some(priority))
+                            .collect();
+                    }),
+                    (SIM_COMPONENT, _) => reader
+                        .array::<4>()
+                        .map(|body| {
+                            sim_outfit_refs = Some([
+                                u16::from_le_bytes([body[0], body[1]]),
+                                u16::from_le_bytes([body[2], body[3]]),
+                            ]);
+                        })
+                        .map_err(Error::from),
+                    (FOOTPRINT_COMPONENT, 3) => {
+                        read_footprint(&mut reader).map(|value| footprint = Some(value))
+                    }
+                    (SCRIPT_COMPONENT, _) => read_script(&mut reader).map(|value| script = value),
+                    (PHYSICS_COMPONENT, 0) => {
+                        physics_visible_for_los = Some(true);
+                        Ok(())
+                    }
+                    (PHYSICS_COMPONENT, 1) => reader
+                        .array()
+                        .map(|[value]| {
+                            physics_visible_for_los = Some(value != 0);
+                        })
+                        .map_err(Error::from),
+                    (LIGHTING_COMPONENT, 2) => reader
+                        .array::<18>()
+                        .map(|body| {
+                            // The key ordinal occupies two bytes, followed by dimmer and RGB.
+                            lighting_ref = Some(u16::from_le_bytes([body[0], body[1]]));
+                            lighting_dimmer =
+                                Some(f32::from_le_bytes([body[2], body[3], body[4], body[5]]));
+                            let channel = |at: usize| {
+                                f32::from_le_bytes([
+                                    body[at],
+                                    body[at + 1],
+                                    body[at + 2],
+                                    body[at + 3],
+                                ])
+                            };
+                            lighting_color = Some([channel(6), channel(10), channel(14)]);
+                        })
+                        .map_err(Error::from),
+                    (LOCATION_COMPONENT, 3 | 4) => {
+                        read_location(&mut reader, version).map(|value| location = Some(value))
                     }
                     (0xc602_cd31, 0) => {
                         read_plant_group(&mut reader, keys).map(|value| plants = value)
+                    }
+                    (SACS_COMPONENT, 0x101) => {
+                        read_sacs(&mut reader).map(|value| sacs_drivers = value)
                     }
                     _ => skip_component(&mut reader, *hash, version),
                 };
@@ -275,10 +455,27 @@ impl<'a> Placements<'a> {
             visit(Placement {
                 prefix,
                 transform,
+                location,
+                physics_visible_for_los,
+                lighting_dimmer,
+                lighting_ref,
+                lighting_color,
                 plants,
                 slots_ref,
                 texture_recipes,
                 model_preset,
+                model_material,
+                model_keys,
+                animation_ref,
+                animation_controller_count,
+                animation_tracks,
+                sacs_drivers,
+                sim_outfit_refs,
+                visual_state,
+                visual_state_flags,
+                script,
+                footprint,
+                record_bytes: &records[..records.len() - reader.remaining().len()],
             });
             records = reader.remaining();
         }
@@ -372,8 +569,13 @@ pub fn parse_placement_prefix(bytes: &[u8]) -> Result<(PlacementPrefix, &[u8]), 
     }
     let mut hashes = table(&mut reader, 4, "lot object component list")?;
     let mut components = Vec::with_capacity(hashes.remaining().len() / 4);
+    let mut seen = BTreeSet::new();
     while !hashes.remaining().is_empty() {
-        components.push(hashes.word()?);
+        let hash = hashes.word()?;
+        if !seen.insert(hash) {
+            return Err(Error::Invalid("duplicate lot object record component"));
+        }
+        components.push(hash);
     }
     let prefix = PlacementPrefix {
         id,
@@ -444,49 +646,98 @@ fn read_plant_group(
     }))
 }
 
+fn read_script<'a>(reader: &mut Reader<'a>) -> Result<Option<PlacementScript<'a>>, Error> {
+    let layout = reader.word()?;
+    if (3..=5).contains(&layout) {
+        let tail = if layout == 3 { 4 } else { 8 };
+        let length = usize::from(reader.array::<1>()?[0]);
+        reader.skip(length + tail)?;
+        return Ok(None);
+    }
+    if layout != 6 {
+        return Err(Error::Version {
+            kind: "lot object script metadata",
+            version: layout,
+        });
+    }
+
+    let length = reader.count()?;
+    let class_name = std::str::from_utf8(reader.take(length)?)
+        .map_err(|_| Error::Invalid("lot object script class name"))?;
+    let [flag] = reader.array()?;
+    if flag > 1 {
+        return Err(Error::Invalid("lot object script flag"));
+    }
+    Ok(Some(PlacementScript {
+        class_name,
+        flag,
+        managed_record: reader.word()?,
+        task_stack_index: i32::from_le_bytes(reader.array()?),
+    }))
+}
+
+fn read_footprint(reader: &mut Reader<'_>) -> Result<PlacementFootprint, Error> {
+    let states = |reader: &mut Reader<'_>| -> Result<Vec<u32>, Error> {
+        let mut rows = table(reader, 4, "lot object footprint list")?;
+        let mut values = Vec::with_capacity(rows.remaining().len() / 4);
+        while !rows.remaining().is_empty() {
+            values.push(rows.word()?);
+        }
+        Ok(values)
+    };
+    let [flags] = reader.array()?;
+    let primary_ref = u16::from_le_bytes(reader.array()?);
+    let primary_states = states(reader)?;
+    let secondary_ref = u16::from_le_bytes(reader.array()?);
+    let secondary_states = states(reader)?;
+    let [options] = reader.array()?;
+    Ok(PlacementFootprint {
+        flags,
+        primary_ref,
+        primary_states,
+        secondary_ref,
+        secondary_states,
+        options,
+        value: f32::from_le_bytes(reader.array()?),
+    })
+}
+
+fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocation, Error> {
+    let location = PlacementLocation {
+        flags: u32::from_le_bytes(reader.array()?),
+        x: f32::from_le_bytes(reader.array()?),
+        z: f32::from_le_bytes(reader.array()?),
+        level: i32::from_le_bytes(reader.array()?),
+    };
+    // The trailing float fields are retained in Placement::record_bytes.
+    reader.take(if version == 4 { 8 } else { 4 })?;
+    Ok(location)
+}
+
+/// `0x94EBC0`: each row holds `columns` words the loader discards and then
+/// the NOBJ index of a driver it adds to the component's list.
+fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
+    reader.skip(2)?;
+    let marker = reader.array::<1>()?[0];
+    let (columns, rows) = if marker == u8::MAX {
+        (reader.array::<1>()?[0], reader.count()?)
+    } else {
+        (marker, usize::from(reader.array::<1>()?[0]))
+    };
+    rows.checked_mul((usize::from(columns) + 1) * 4)
+        .filter(|size| *size <= reader.remaining().len())
+        .ok_or(Error::Invalid("lot object SACS array size"))?;
+    (0..rows)
+        .map(|_| {
+            reader.skip(usize::from(columns) * 4)?;
+            Ok(i32::from_le_bytes(reader.array()?))
+        })
+        .collect()
+}
+
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
-        (0xee17_c6ad, 7) => return animation::read_component(reader),
-        (0x2317_7498, _) => {
-            let layout = reader.word()?;
-            let (length, tail) = match layout {
-                3 => (usize::from(reader.array::<1>()?[0]), 4),
-                4 | 5 => (usize::from(reader.array::<1>()?[0]), 8),
-                6 => (reader.count()?, 9),
-                _ => {
-                    return Err(Error::Version {
-                        kind: "lot object script metadata",
-                        version: layout,
-                    });
-                }
-            };
-            reader.skip(length)?;
-            tail
-        }
-        (0x1a8f_eb14, 1) => 1,
-        (0x3ae9_a8e7, 0x101) => {
-            reader.skip(2)?;
-            let marker = reader.array::<1>()?[0];
-            let (columns, rows) = if marker == u8::MAX {
-                (reader.array::<1>()?[0], reader.count()?)
-            } else {
-                (marker, usize::from(reader.array::<1>()?[0]))
-            };
-            rows.checked_mul((usize::from(columns) + 1) * 4)
-                .ok_or(Error::Invalid("lot object SACS array size"))?
-        }
-        (0xda6c_50fd, 2) => 18,
-        (0x50b3_d17c, 8) => 10,
-        (0xc807_312a, 3) => {
-            reader.skip(3)?;
-            table(reader, 4, "lot object footprint list")?;
-            reader.skip(2)?;
-            table(reader, 4, "lot object footprint list")?;
-            5
-        }
         (0x3fc4_0859, 2) => 0,
-        (0x4619_22c8, 3) => 20,
-        (0x4619_22c8, 4) => 24,
         (0x80d9_1e9e, 3) => {
             reader.skip(2)?;
             u32::from_be_bytes(reader.array()?) as usize
@@ -496,7 +747,7 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             table(reader, 68, "lot object tree instances")?;
             0
         }
-        (0x2270_6efa, _) | (0x61bd_317c, 1) => 4,
+        (0x61bd_317c, 1) => 4,
         (0x61bd_317c, 2) => {
             reader.skip(4)?;
             usize::from(reader.array::<1>()?[0] != 0) * 28
@@ -516,9 +767,13 @@ fn read_model<'a>(
     version: u16,
     keys: &KeyTable<'_>,
     texture_recipes: &mut Vec<(Tgi, &'a [u8])>,
-) -> Result<Option<CompositorPreset<'a>>, Error> {
+) -> Result<(Option<CompositorPreset<'a>>, u32, [u16; 3]), Error> {
     let key_type = |index| keys.keys.get(&index).map_or(0, |key| key.type_id);
-    reader.skip(6)?;
+    let model_keys = [
+        u16::from_le_bytes(reader.array()?),
+        u16::from_le_bytes(reader.array()?),
+        u16::from_le_bytes(reader.array()?),
+    ];
     let count = reader.count()?;
     for _ in 0..count {
         let index = u16::from_le_bytes(reader.array()?);
@@ -547,13 +802,244 @@ fn read_model<'a>(
         .then(|| read_inline_preset(reader, preset, None))
         .transpose()?
         .filter(|preset| !preset.material.is_empty());
-    reader.skip(if version == 14 { 36 } else { 37 })?;
-    Ok(model_preset)
+    reader.skip(4)?;
+    let material = reader.word()?;
+    reader.skip(if version == 14 { 28 } else { 29 })?;
+    Ok((model_preset, material, model_keys))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    const STEERING_COMPONENT: u32 = 0x61bd_317c;
+
+    fn record(id: u64, components: &[u32]) -> Vec<u8> {
+        let mut bytes = id.to_le_bytes().to_vec();
+        bytes.extend(10u32.to_le_bytes());
+        bytes.extend((components.len() as u32).to_le_bytes());
+        for &component in components {
+            bytes.extend(component.to_le_bytes());
+        }
+        bytes.extend([0; 6]);
+        bytes
+    }
+
+    fn without_trailer(records: &[u8], count: u32, components: &[(u32, u16)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([0; 16]); // Origin and heading.
+        for word in [0, 0, 13, records.len() as u32, count] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(records);
+        for &(component, version) in components {
+            bytes.extend(component.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(version.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn reads_the_saved_lighting_dimmer_only_for_objects_with_lighting() {
+        let mut first = record(42, &[LIGHTING_COMPONENT]);
+        first.extend(21u16.to_le_bytes());
+        for v in [1.5_f32, 1.0, 0.812, 0.565] {
+            first.extend(v.to_le_bytes());
+        }
+        let second = record(43, &[]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(&records, 2, &[(LIGHTING_COMPONENT, 2)]);
+        let placements = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut dimmers = Vec::new();
+        placements
+            .read_records(&keys, |p| {
+                dimmers.push((p.prefix.id, p.lighting_ref, p.lighting_dimmer))
+            })
+            .unwrap();
+        assert_eq!(dimmers, [(42, Some(21), Some(1.5)), (43, None, None)]);
+    }
+
+    #[test]
+    fn reads_both_footprint_state_lists_without_consuming_the_next_record() {
+        let mut first = record(42, &[FOOTPRINT_COMPONENT]);
+        first.push(1);
+        first.extend(7u16.to_le_bytes());
+        first.extend(2u32.to_le_bytes());
+        first.extend([0x6u32, 0x2].iter().flat_map(|word| word.to_le_bytes()));
+        first.extend(9u16.to_le_bytes());
+        first.extend(1u32.to_le_bytes());
+        first.extend(0x4u32.to_le_bytes());
+        first.push(3);
+        first.extend(0.5f32.to_le_bytes());
+        let second = record(43, &[]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(&records, 2, &[(FOOTPRINT_COMPONENT, 3)]);
+        let placements = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut found = Vec::new();
+        placements
+            .read_records(&keys, |row| found.push(row))
+            .unwrap();
+        assert_eq!(
+            found[0].footprint,
+            Some(PlacementFootprint {
+                flags: 1,
+                primary_ref: 7,
+                primary_states: vec![0x6, 0x2],
+                secondary_ref: 9,
+                secondary_states: vec![0x4],
+                options: 3,
+                value: 0.5,
+            })
+        );
+        assert_eq!(found[0].record_bytes, first);
+        assert_eq!(found[1].prefix.id, 43);
+        assert!(found[1].footprint.is_none());
+    }
+
+    #[test]
+    fn reads_location_versions_without_consuming_the_next_record() {
+        for version in [3, 4] {
+            let mut first = record(42, &[LOCATION_COMPONENT]);
+            first.extend(32_u32.to_le_bytes());
+            first.extend(12.5_f32.to_le_bytes());
+            first.extend((-6.25_f32).to_le_bytes());
+            first.extend((-2_i32).to_le_bytes());
+            first.extend(1.25_f32.to_le_bytes());
+            if version == 4 {
+                first.extend(0.001_f32.to_le_bytes());
+            }
+            let second = record(43, &[]);
+            let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+            let data = without_trailer(&records, 2, &[(LOCATION_COMPONENT, version)]);
+            let placements = parse_placements(&data).unwrap();
+            let keys = KeyTable {
+                keys: BTreeMap::new(),
+                tail: &[],
+            };
+            let mut found = Vec::new();
+            placements
+                .read_records(&keys, |row| found.push(row))
+                .unwrap();
+            let location = found[0].location.unwrap();
+            assert_eq!(
+                (location.flags, location.x, location.z, location.level),
+                (32, 12.5, -6.25, -2)
+            );
+            assert_eq!(found[0].record_bytes, first);
+            assert_eq!(found[1].prefix.id, 43);
+            assert_eq!(found[1].record_bytes, second);
+            assert!(found[1].location.is_none());
+        }
+    }
+
+    #[test]
+    fn reads_saved_script_links_and_both_steering_pose_shapes() {
+        let id = 0xaabb_ccdd_1122_3344;
+        let mut first = record(id, &[STEERING_COMPONENT, SCRIPT_COMPONENT]);
+        first.extend([0; 12]);
+        first.push(1);
+        first.extend([0; 40]);
+        let name = b"Fixture.SimpleObject";
+        first.extend(6u32.to_le_bytes());
+        first.extend((name.len() as u32).to_le_bytes());
+        first.extend(name);
+        first.push(1);
+        first.extend(14u32.to_le_bytes());
+        first.extend(9u32.to_le_bytes());
+
+        let mut second = record(id + 1, &[STEERING_COMPONENT]);
+        second.extend([0; 25]);
+        let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
+        let data = without_trailer(
+            &records,
+            2,
+            &[(STEERING_COMPONENT, 6), (SCRIPT_COMPONENT, 1)],
+        );
+        let parsed = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        let mut found = Vec::new();
+        parsed
+            .read_records(&keys, |placement| found.push(placement))
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].prefix.id, id);
+        assert_eq!(found[0].record_bytes, first);
+        assert_eq!(
+            found[0].script,
+            Some(PlacementScript {
+                class_name: "Fixture.SimpleObject",
+                flag: 1,
+                managed_record: 14,
+                task_stack_index: 9,
+            })
+        );
+        assert_eq!(found[1].prefix.id, id + 1);
+        assert_eq!(found[1].record_bytes, second);
+        assert_eq!(found[1].script, None);
+    }
+
+    #[test]
+    fn reports_an_unconfirmed_component_without_scanning_for_the_next_record() {
+        let animator = 0xee17_c6ad;
+        let mut records = record(42, &[animator]);
+        records.extend([0, 0, 1]);
+        for word in [1u32, 1, 0, 1, 0x1234_abcd] {
+            records.extend(word.to_le_bytes());
+        }
+        records.extend(record(43, &[]));
+        records.extend([0; 4]);
+        let data = without_trailer(&records, 2, &[(animator, 7)]);
+        let parsed = parse_placements(&data).unwrap();
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        assert!(matches!(
+            parsed.read_records(&keys, |_| panic!("visited an unsupported record")),
+            Err(Error::Component { record: 0, hash, version: 7, .. }) if hash == animator
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_record_component_tags() {
+        let data = record(42, &[SCRIPT_COMPONENT, SCRIPT_COMPONENT]);
+        assert!(matches!(
+            parse_placement_prefix(&data),
+            Err(Error::Invalid("duplicate lot object record component"))
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn parsing_arbitrary_placement_and_companion_bytes_does_not_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse_placement_prefix(&data);
+            if let Ok(placements) = parse_placements(&data) {
+                let keys = KeyTable {
+                    keys: BTreeMap::new(),
+                    tail: &[],
+                };
+                let _ = placements.read_records(&keys, |_| {});
+            }
+            let _ = super::super::parse_key_table(&data);
+        }
+    }
 
     #[test]
     fn skips_saved_steering_with_or_without_a_pose() {
@@ -567,6 +1053,29 @@ mod tests {
             let mut truncated = Reader::new(&data[..length - 1], "saved steering");
             assert!(skip_component(&mut truncated, 0x61bd_317c, 6).is_err());
         }
+    }
+
+    #[test]
+    fn reads_the_driver_index_at_the_end_of_each_sacs_row() {
+        // Short form: two skipped bytes, one column, two rows.
+        let mut data = vec![0, 0, 1, 2];
+        for word in [0x1111_1111_u32, 7, 0x2222_2222, u32::MAX] {
+            data.extend(word.to_le_bytes());
+        }
+        data.push(0xa7);
+        let mut reader = Reader::new(&data, "saved SACS");
+        assert_eq!(read_sacs(&mut reader).unwrap(), [7, -1]);
+        assert_eq!(reader.remaining(), [0xa7]);
+        assert!(read_sacs(&mut Reader::new(&data[..data.len() - 2], "saved SACS")).is_err());
+
+        // Long form: marker 0xFF, the column count and a 32-bit row count.
+        let mut data = vec![0, 0, 0xff, 0];
+        data.extend(1_u32.to_le_bytes());
+        data.extend(3_u32.to_le_bytes());
+        assert_eq!(
+            read_sacs(&mut Reader::new(&data, "saved SACS")).unwrap(),
+            [3]
+        );
     }
 
     #[test]
@@ -667,8 +1176,25 @@ mod tests {
             transform: None,
             plants: None,
             slots_ref: None,
+            location: None,
+            physics_visible_for_los: None,
+            lighting_dimmer: None,
+            lighting_ref: None,
+            lighting_color: None,
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
             model_preset: None,
+            model_material: None,
+            model_keys: None,
+            animation_ref: None,
+            animation_controller_count: 0,
+            animation_tracks: Vec::new(),
+            sacs_drivers: Vec::new(),
+            sim_outfit_refs: None,
+            visual_state: None,
+            visual_state_flags: None,
+            script: None,
+            footprint: None,
+            record_bytes: &[],
         };
         let (key, recipe) = placement.diffuse_recipe(&rules).unwrap().unwrap();
         assert_eq!(key, diffuse);
@@ -718,6 +1244,7 @@ mod tests {
         let mut found = Vec::new();
         assert!(read_model(&mut reader, 16, &keys, &mut found)
             .unwrap()
+            .0
             .is_none());
         assert_eq!(found, [(recipe, &data[start..end])]);
         assert_eq!(reader.remaining(), [0xff]);
@@ -772,6 +1299,36 @@ mod tests {
                 assert_eq!(placement.texture_recipes, [(recipe, &data[start..end])]);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn empty_model_design_envelope_leaves_the_next_field_in_place() {
+        let keys = KeyTable {
+            keys: BTreeMap::from([(
+                1,
+                Tgi {
+                    type_id: 0x044a_e110,
+                    group: 0,
+                    instance: 3,
+                },
+            )]),
+            tail: &[],
+        };
+        let mut data = vec![0; 6];
+        data.extend(0u32.to_le_bytes()); // No inline texture files.
+        data.extend(1u16.to_le_bytes());
+        for word in [2u32, 2, 0] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend([0x7f; 37]);
+        data.push(0xcb);
+        let mut reader = Reader::new(&data, "test empty model design envelope");
+        // An empty design preset is consumed and then dropped, as the viewer has no material for it.
+        assert!(read_model(&mut reader, 16, &keys, &mut Vec::new())
+            .unwrap()
+            .0
+            .is_none());
+        assert_eq!(reader.remaining(), [0xcb]);
     }
 
     #[test]

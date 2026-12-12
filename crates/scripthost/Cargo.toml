@@ -7,10 +7,22 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+tracy = ["dep:tracy-client"]
+
 [dependencies]
 anyhow = "1"
+crossbeam-queue = "=0.3.12"
 libloading = "0.8"
 oh-formats = { path = "../formats" }
+oh-vfs = { path = "../vfs" }
+serde = { version = "1", features = ["derive"] }
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = [
+    "enable",
+    "manual-lifetime",
+    "only-localhost",
+    "ondemand",
+] }
 
 [dev-dependencies]
 oh-dbpf = { path = "../dbpf" }

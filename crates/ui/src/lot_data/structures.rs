@@ -322,12 +322,11 @@ impl Structures {
 pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     prepare_structures_with_details(
         lot,
-        (&[], &[]),
+        &RoofDetails::default(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &RoomSurfaces::default(),
         &BTreeMap::new(),
-        None,
     )
 }
 
@@ -335,6 +334,14 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
 pub(super) enum WallSide {
     Front,
     Back,
+}
+
+/// Bottom and top elevations of a wall at its `from` and `to` ends, for walls whose
+/// ends stand at different heights (saved walls under a sloped floor or roof).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct WallHeights {
+    pub bottom: [f32; 2],
+    pub top: [f32; 2],
 }
 
 /// Room data that decides how building surfaces are cut away and lit.
@@ -380,6 +387,27 @@ pub(super) struct RoofWalls {
     /// Point on the end plane, its outward normal, and whether these faces are the outer
     /// copy. Each copy is drawn only while the eye is on its side of the plane.
     pub facing: Option<(Vec2, Vec2, bool)>,
+}
+
+pub(super) struct RoofSurface {
+    pub id: u32,
+    pub level: u32,
+    pub material: u32,
+    pub faces: Vec<RoofWallFace>,
+}
+
+#[derive(Default)]
+pub(super) struct RoofDetails {
+    pub surfaces: Vec<RoofSurface>,
+    pub walls: Vec<RoofWalls>,
+    /// Near gable ends drawn as finished walls with a sloped cap.
+    pub near: Vec<GableWall>,
+    pub atlas_gable: Option<u32>,
+    /// Stored distance-model atlas of the saved roof surfaces.
+    pub atlas: Option<(Tgi, Vec<u8>)>,
+    /// The same atlas with its background padded around the gable triangles; it takes
+    /// precedence over [`Self::atlas`] when present.
+    pub gable_atlas: Option<(Tgi, oh_render::preview::PreparedTexture)>,
 }
 
 #[derive(Default)]
@@ -448,12 +476,11 @@ pub(super) fn floor_covered_terrain_cells(
 
 pub(super) fn prepare_structures_with_details(
     lot: &LotSpec,
-    (roof_walls, gable_walls): (&[RoofWalls], &[GableWall]),
+    roofs: &RoofDetails,
     wall_finishes: &BTreeMap<u32, [u32; 2]>,
     floor_details: &BTreeMap<u32, FloorDetail>,
     room_surfaces: &RoomSurfaces,
-    wall_elevations: &BTreeMap<u32, f32>,
-    atlas_gable: Option<u32>,
+    wall_heights: &BTreeMap<u32, WallHeights>,
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -495,13 +522,16 @@ pub(super) fn prepare_structures_with_details(
         color: WALL_TOP_COLOR,
         texture: None,
     });
-    let wall_elevation = |wall: &WallSpec| {
-        wall_elevations
-            .get(&wall.id)
-            .copied()
-            .unwrap_or(elevations[&wall.level])
+    let wall_heights = |wall: &WallSpec| {
+        wall_heights.get(&wall.id).copied().unwrap_or_else(|| {
+            let elevation = elevations[&wall.level];
+            WallHeights {
+                bottom: [elevation; 2],
+                top: [elevation + wall.height; 2],
+            }
+        })
     };
-    let joins = wall_joins(&lot.walls, lot.cell_size, wall_elevation);
+    let joins = wall_joins(&lot.walls, lot.cell_size, |wall| wall_heights(wall).bottom);
     // Flat floors as (level, plane height, min corner, max corner), for wall caps.
     let flat_floors: Vec<_> = lot
         .floors
@@ -550,12 +580,11 @@ pub(super) fn prepare_structures_with_details(
                 (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
             }
         };
-        let elevation = wall_elevation(wall);
         let geometry = WallGeometry {
             wall,
             from,
             to,
-            elevation,
+            heights: wall_heights(wall),
             ends,
         };
         let interior_sides = room_surfaces
@@ -582,8 +611,11 @@ pub(super) fn prepare_structures_with_details(
                 geometry.side_faces(&mut mesh, face_side, top);
             }
             if sides.is_empty() {
-                let y = elevation + top;
-                geometry.cap(&mut mesh, top, |point| covering(point, y) == under);
+                // The cap's height where the probe point projects onto the wall line.
+                let y = |point: Vec2| {
+                    geometry.y((point - from).dot(along) / along.length_squared(), top)
+                };
+                geometry.cap(&mut mesh, top, |point| covering(point, y(point)) == under);
             }
             push_part(
                 &mut mesh,
@@ -708,7 +740,7 @@ pub(super) fn prepare_structures_with_details(
     for roof in &lot.roofs {
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        if atlas_gable == Some(roof.id) {
+        if roofs.atlas_gable == Some(roof.id) {
             atlas_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         } else {
             horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
@@ -730,7 +762,7 @@ pub(super) fn prepare_structures_with_details(
             },
         );
         // Near gable ends are wall graph edges with their own finishes and a sloped cap.
-        for wall in gable_walls.iter().filter(|wall| wall.roof_id == roof.id) {
+        for wall in roofs.near.iter().filter(|wall| wall.roof_id == roof.id) {
             let (from, to) = (
                 grid_point(wall.from, lot.cell_size),
                 grid_point(wall.to, lot.cell_size),
@@ -776,7 +808,7 @@ pub(super) fn prepare_structures_with_details(
                 },
             );
         }
-        for walls in roof_walls.iter().filter(|walls| walls.roof_id == roof.id) {
+        for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
             baked.insert(walls.material);
             let first = mesh.indices.len();
             for (positions, uv) in &walls.faces {
@@ -800,10 +832,35 @@ pub(super) fn prepare_structures_with_details(
             );
         }
     }
+    for roof in &roofs.surfaces {
+        let first = mesh.indices.len();
+        for (positions, uv) in &roof.faces {
+            push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
+        }
+        push_part(
+            &mut mesh,
+            &mut parts,
+            first,
+            StructurePart {
+                kind: StructureKind::Roof,
+                id: roof.id,
+                level: roof.level,
+                material: roof.material,
+                cut_plane: None,
+                facing: None,
+                stub: false,
+                under: None,
+                lighting: PartLighting::Exterior,
+            },
+        );
+    }
     if parts.is_empty() {
         return Ok(None);
     }
-    let lightmap_anchors = lightmap_anchors(lot, &mesh, &parts, wall_elevation);
+    let lightmap_anchors = lightmap_anchors(lot, &mesh, &parts, |wall| {
+        let [start, end] = wall_heights(wall).bottom;
+        start.min(end)
+    });
     Ok(Some(Structures {
         materials,
         mesh: prepare_mesh(&mesh)?,
@@ -1156,23 +1213,25 @@ mod tests {
     fn walls_up_keeps_gable_ends_without_the_roof_slopes() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let roof = &lot.roofs[0];
-        let gables = [RoofWalls {
-            roof_id: roof.id,
-            material: roof.material,
-            faces: vec![(
-                [[6., 3.12, 4.], [6., 3.12, 14.], [6., 4.37, 9.]],
-                [[0.; 2]; 3],
-            )],
-            facing: None,
-        }];
+        let gables = RoofDetails {
+            walls: vec![RoofWalls {
+                roof_id: roof.id,
+                material: roof.material,
+                faces: vec![(
+                    [[6., 3.12, 4.], [6., 3.12, 14.], [6., 4.37, 9.]],
+                    [[0.; 2]; 3],
+                )],
+                facing: None,
+            }],
+            ..RoofDetails::default()
+        };
         let structures = prepare_structures_with_details(
             &lot,
-            (&gables, &[]),
+            &gables,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &RoomSurfaces::default(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let kinds = |view, roofs| -> Result<Vec<StructureKind>> {
@@ -1217,12 +1276,14 @@ mod tests {
         let finishes = BTreeMap::from([(900, [11, 12])]);
         let structures = prepare_structures_with_details(
             &lot,
-            (&[], &[wall]),
+            &RoofDetails {
+                near: vec![wall],
+                ..RoofDetails::default()
+            },
             &finishes,
             &BTreeMap::new(),
             &RoomSurfaces::default(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         // Finished sides are regular textures, not the distance-model atlas.
@@ -1278,12 +1339,14 @@ mod tests {
         };
         let structures = prepare_structures_with_details(
             &lot,
-            (&[gable(outer, true), gable(inner, false)], &[]),
+            &RoofDetails {
+                walls: vec![gable(outer, true), gable(inner, false)],
+                ..RoofDetails::default()
+            },
             &BTreeMap::new(),
             &BTreeMap::new(),
             &RoomSurfaces::default(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let mesh = structures.mesh();
@@ -1332,12 +1395,11 @@ mod tests {
         let materials = [lot.materials[0].id, lot.materials[1].id];
         let structures = prepare_structures_with_details(
             &lot,
-            (&[], &[]),
+            &RoofDetails::default(),
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &RoomSurfaces::default(),
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let start = grid_point(wall.from, lot.cell_size);
@@ -1394,12 +1456,11 @@ mod tests {
         assert!(!rooms.interior_floor(floor.level + 1, floor.bounds));
         let structures = prepare_structures_with_details(
             &lot,
-            (&[], &[]),
+            &RoofDetails::default(),
             &BTreeMap::from([(wall.id, materials)]),
             &BTreeMap::new(),
             &rooms,
             &BTreeMap::new(),
-            None,
         )?
         .unwrap();
         let (mut sides, mut caps) = (0, 0);
@@ -1616,12 +1677,17 @@ mod tests {
         let (id, level) = (wall.id, wall.level);
         let structures = prepare_structures_with_details(
             &lot,
-            (&[], &[]),
+            &RoofDetails::default(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &RoomSurfaces::default(),
-            &BTreeMap::from([(id, 0.75)]),
-            None,
+            &BTreeMap::from([(
+                id,
+                WallHeights {
+                    bottom: [0.75; 2],
+                    top: [0.75 + lot.walls[0].height; 2],
+                },
+            )]),
         )?
         .unwrap();
         let (ordinal, part) = structures
@@ -1653,7 +1719,7 @@ mod tests {
         ] {
             let structures = prepare_structures_with_details(
                 &lot,
-                (&[], &[]),
+                &RoofDetails::default(),
                 &BTreeMap::new(),
                 &BTreeMap::from([(
                     floor.id,
@@ -1665,7 +1731,6 @@ mod tests {
                 )]),
                 &RoomSurfaces::default(),
                 &BTreeMap::new(),
-                None,
             )?
             .unwrap();
             let floor_parts: Vec<_> = structures

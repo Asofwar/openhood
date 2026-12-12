@@ -199,8 +199,8 @@ mod tests {
             ],
             [0, 1, 0]
         );
-        assert_eq!(first.image(first_key).size, [1, 1]);
-        assert_eq!(next.image(next_key).size, [4, 4]);
+        assert_eq!(first.planned_image(first_key).1.unwrap().size, [1, 1]);
+        assert_eq!(next.planned_image(next_key).1.unwrap().size, [4, 4]);
         Ok(())
     }
 }

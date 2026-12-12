@@ -5,6 +5,8 @@
 //! The runtime library and domain stay resident until process exit. The host
 //! creates and uses this wrapper on a single dedicated thread.
 
+mod ffi_profiler;
+
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     marker::PhantomData,
@@ -12,13 +14,16 @@ use std::{
     ptr::{copy_nonoverlapping, null, null_mut, NonNull},
     rc::Rc,
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
 
-use crate::ManagedValue;
+use crate::{profiler::Profiler, ManagedValue};
 
 enum MonoDomain {}
 enum MonoImage {}
@@ -127,8 +132,43 @@ pub(crate) struct Runtime {
     _thread: PhantomData<Rc<()>>,
 }
 
+pub(crate) struct ManagedProfileBridge {
+    _library: Library,
+    mark: unsafe extern "system" fn(u8),
+}
+
+impl ManagedProfileBridge {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let path = std::fs::canonicalize(path).context("locate managed profiling bridge")?;
+        ensure!(path.is_file(), "managed profiling bridge must be a file");
+        let path = path
+            .to_str()
+            .context("managed profiling bridge path must be UTF-8")?;
+        let path = normalize_loader_path(path);
+        // This is the same trusted OpenHood DLL selected for Mono's native imports.
+        let library = unsafe { Library::new(&*path) }
+            .with_context(|| format!("load managed profiling bridge at {path}"))?;
+        let mark = *unsafe { library.get(b"oh_profile_managed_frame\0") }
+            .context("native bridge is missing oh_profile_managed_frame")?;
+        Ok(Self {
+            _library: library,
+            mark,
+        })
+    }
+
+    pub(crate) fn mark(&self, phase: u8) {
+        // The owning handle keeps the OpenHood export valid during each callback.
+        unsafe { (self.mark)(phase) };
+    }
+}
+
 impl Runtime {
-    pub(crate) fn new(library: &Path, assemblies: &Path, config: &Path) -> Result<Self> {
+    pub(crate) fn new(
+        library: &Path,
+        assemblies: &Path,
+        config: &Path,
+        profiler: Option<Arc<Profiler>>,
+    ) -> Result<Self> {
         ensure!(library.is_absolute(), "Mono library path must be absolute");
         ensure!(
             assemblies.join("mono/4.5/mscorlib.dll").is_file(),
@@ -145,6 +185,11 @@ impl Runtime {
         // The caller selects an installed native runtime. Its exported entry
         // points are matched against the classic Mono API before initialization.
         let api = unsafe { Api::load(library)? };
+        let profiler = profiler
+            .map(|collector| {
+                ffi_profiler::ProfilerApi::load(&api._library).map(|api| (api, collector))
+            })
+            .transpose()?;
         ensure!(
             !INITIALIZED.swap(true, Ordering::AcqRel),
             "Mono already initialized in this process"
@@ -152,11 +197,16 @@ impl Runtime {
         // Mono's background threads can keep executing DLL code after this
         // wrapper returns or errors. Keep the DLL loaded for process lifetime.
         let api = Box::leak(Box::new(api));
-        let domain = unsafe {
+        unsafe {
             (api.mono_set_dirs)(assemblies.as_ptr(), config.as_ptr());
             (api.mono_config_parse)(null());
-            (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr())
-        };
+        }
+        if let Some((profiler_api, collector)) = profiler {
+            // Allocator instrumentation must be enabled before Mono starts.
+            profiler_api.install(api, collector)?;
+        }
+        let domain =
+            unsafe { (api.mono_jit_init_version)(c"OpenHood".as_ptr(), c"v4.0.30319".as_ptr()) };
         Ok(Self {
             api,
             domain: NonNull::new(domain).context("Mono could not initialize the root domain")?,

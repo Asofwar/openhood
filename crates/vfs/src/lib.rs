@@ -232,6 +232,59 @@ impl Vfs {
             .take_while(move |row| row.tgi.type_id == type_id)
     }
 
+    /// Winning resources of a type and instance in any group, ordered as a
+    /// search through the mounted packages would meet them: from the
+    /// highest-priority package down, and in index order within a package.
+    pub fn instance_matches(&self, type_id: u32, instance: u64) -> Vec<ResourceRef> {
+        let mut matches: Vec<_> = self
+            .iter_type(type_id)
+            .filter(|row| row.tgi.instance == instance)
+            .collect();
+        matches.sort_unstable_by_key(|row| (Reverse(row.package), row.entry));
+        matches
+    }
+
+    /// Winning resources of a type in the order a search through the
+    /// mounted packages meets their keys: from the highest-priority package
+    /// down, and in index order within a package.
+    pub fn type_by_precedence(&self, type_id: u32) -> Vec<ResourceRef> {
+        let mut matches: Vec<_> = self.iter_type(type_id).collect();
+        matches.sort_unstable_by_key(|row| (Reverse(row.package), row.entry));
+        matches
+    }
+
+    /// Visits every mounted copy of a resource type, including shadowed keys.
+    ///
+    /// The visitor receives the source priority, the exact key and bytes or a
+    /// resource read error. An unopened package is held only during its visit.
+    pub fn visit_physical_type(
+        &self,
+        type_id: u32,
+        mut visit: impl FnMut(i32, Tgi, Result<Cow<'_, [u8]>>),
+    ) -> Result<()> {
+        for file in &self.files {
+            let opened;
+            let package = if let Some(package) = file.package.get() {
+                package
+            } else {
+                opened = file.open()?;
+                &opened
+            };
+            for entry in package
+                .entries()
+                .iter()
+                .filter(|entry| entry.tgi.type_id == type_id)
+            {
+                visit(
+                    file.priority,
+                    entry.tgi,
+                    package.read(entry).map_err(Into::into),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the number of unique keys.
     pub fn len(&self) -> usize {
         self.rows.len()

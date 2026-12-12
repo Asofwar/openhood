@@ -40,6 +40,8 @@ fn installed_rigs_report_bone_table_coverage_and_adult_skin_binding() -> Result<
                     continue;
                 }
                 Err(rig::Error::LegacyGranny) => "legacy Granny container",
+                Err(rig::Error::GrannyData(_)) => "invalid Granny rig data",
+                Err(rig::Error::GrannyCompression(_)) => "unsupported Granny compression",
                 Err(rig::Error::LegacyWrapper) => "legacy rig wrapper",
                 Err(rig::Error::Version(_)) => "unsupported major version",
                 Err(rig::Error::Minor { .. }) => "unsupported minor version",

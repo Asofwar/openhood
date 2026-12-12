@@ -187,10 +187,10 @@ impl GameCharacter {
 
 fn outfit_rig_key(species: u32, age: u32) -> Option<Tgi> {
     let name = match (species, age) {
-        (0x10000, 0x02) => "puRig",
-        (0x10000, 0x04) => "cuRig",
-        (0x10000, 0x08 | 0x10 | 0x20 | 0x40) => "auRig",
-        (0x100, 0x20) => "auRig",
+        // Older outfits store the human species as 0x10000, version 21 as 0x100.
+        (0x100 | 0x10000, 0x02) => "puRig",
+        (0x100 | 0x10000, 0x04) => "cuRig",
+        (0x100 | 0x10000, 0x08 | 0x10 | 0x20 | 0x40) => "auRig",
         (0x200, 0x20 | 0x40) => "ahRig",
         (0x300, 0x20 | 0x40) => "acRig",
         (0x400, 0x20 | 0x40) => "adRig",
@@ -223,6 +223,15 @@ pub fn load(vfs: &Vfs, preset: Tgi) -> Result<GameCharacter> {
     let bytes = read(vfs, outfit_key)?;
     let outfit =
         sim_presets::parse_simo(&bytes).with_context(|| format!("read outfit {outfit_key}"))?;
+    from_outfit(vfs, outfit_key, outfit)
+}
+
+/// Resolves an outfit read elsewhere, such as from a saved world, against the installed parts.
+pub fn from_outfit(
+    vfs: &Vfs,
+    outfit_key: Tgi,
+    outfit: sim_presets::Outfit,
+) -> Result<GameCharacter> {
     let mut geometry_aliases = BTreeMap::new();
     let mut parts = Vec::new();
     let mut materials: BTreeMap<Tgi, Vec<Complate>> = BTreeMap::new();
@@ -381,6 +390,8 @@ mod tests {
         let adult = outfit_rig_key(0x10000, 0x20).unwrap();
         assert_eq!(adult, "8EAF13DE:00000000:D057FCC534C1BCBB".parse().unwrap());
         assert_eq!(outfit_rig_key(0x100, 0x20), Some(adult));
+        assert_eq!(outfit_rig_key(0x100, 0x40), Some(adult));
+        assert_eq!(outfit_rig_key(0x100, 0x04), outfit_rig_key(0x10000, 0x04));
         assert_ne!(outfit_rig_key(0x10000, 0x04), Some(adult));
         assert_ne!(outfit_rig_key(0x400, 0x40), outfit_rig_key(0x500, 0x40));
         assert_eq!(outfit_rig_key(0, 0x20), None);

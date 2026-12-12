@@ -1,0 +1,273 @@
+//! Kind 4 Swarm components: named visuals started one after another.
+//!
+//! The runtime follows the TS3W 1.67.2 sequence instance (vtable
+//! `0x1040810`); `docs/formats/swarm.md` describes the behaviour in prose.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use oh_assets::swarm::LoadedParticleEffect;
+use oh_audio::ObjectSounds;
+use oh_formats::swarm::ParticleEffect;
+use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
+
+use super::graph::{Graph, Host, View};
+
+const LOOP: u32 = 1;
+const HARD_STOP_CHILDREN: u32 = 4;
+const KEEP_RUNNING_CHILDREN: u32 = 8;
+
+struct Child {
+    graph: Graph,
+    pose: ParticlePose,
+}
+
+pub(super) struct Sequence {
+    effect: Arc<ParticleEffect>,
+    index: usize,
+    /// Each element's visual, `None` for an empty or unknown name.
+    visuals: Vec<Option<Arc<LoadedParticleEffect>>>,
+    running: bool,
+    time: f32,
+    element: usize,
+    switch: f32,
+    waiting: bool,
+    current: Option<Child>,
+    lingering: Vec<Child>,
+}
+
+impl Sequence {
+    pub(super) fn new(
+        effect: Arc<ParticleEffect>,
+        index: usize,
+        host: &mut dyn Host,
+    ) -> Result<Self> {
+        let sequence = effect
+            .sequences
+            .get(index)
+            .context("invalid sequence reference")?;
+        let visuals = sequence
+            .elements
+            .iter()
+            .map(|element| super::graph::resolve(host, &element.effect))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            effect,
+            index,
+            visuals,
+            running: false,
+            time: 0.,
+            element: 0,
+            switch: 0.,
+            waiting: false,
+            current: None,
+            lingering: Vec::new(),
+        })
+    }
+
+    fn flags(&self) -> u32 {
+        self.effect.sequences[self.index].flags
+    }
+
+    /// `0x9103A0` with a zero argument: every start begins at the first element.
+    pub(super) fn start(&mut self) {
+        if self.visuals.is_empty() {
+            self.running = false;
+            return;
+        }
+        self.running = true;
+        self.time = 0.;
+        self.element = 0;
+        self.switch = 0.;
+        self.waiting = false;
+    }
+
+    /// `0x910840`.
+    pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
+        if let Some(mut child) = self.current.take() {
+            child.graph.stop(hard, mixer);
+            if child.graph.is_live() && self.flags() & HARD_STOP_CHILDREN == 0 {
+                self.lingering.push(child);
+            }
+        }
+        self.lingering.retain(|child| child.graph.is_live());
+        if hard {
+            for mut child in self.lingering.drain(..) {
+                child.graph.stop(true, mixer);
+            }
+        }
+        self.running = false;
+    }
+
+    /// `0x9103E0`.
+    pub(super) fn is_active(&self) -> bool {
+        self.running || !self.lingering.is_empty()
+    }
+
+    /// Hands the current element over when the sequence moves on.
+    fn retire(&mut self, mixer: &mut ObjectSounds) {
+        let Some(mut child) = self.current.take() else {
+            return;
+        };
+        let flags = self.flags();
+        if flags & KEEP_RUNNING_CHILDREN != 0 {
+            self.lingering.push(child);
+            return;
+        }
+        let hard = flags & HARD_STOP_CHILDREN != 0;
+        child.graph.stop(hard, mixer);
+        if !hard {
+            self.lingering.push(child);
+        }
+        self.lingering.retain(|child| child.graph.is_live());
+    }
+
+    /// `0x910900`, followed by the update every started visual receives.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance(
+        &mut self,
+        dt: f32,
+        pose: ParticlePose,
+        view: View,
+        rng: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        if self.running {
+            self.step(dt, pose, rng, mixer, host)?;
+        }
+        if let Some(child) = self.current.as_mut() {
+            child.pose = pose;
+            child.graph.advance(dt, pose, view, rng, mixer, host)?;
+        }
+        for child in &mut self.lingering {
+            child
+                .graph
+                .advance(dt, child.pose, view, rng, mixer, host)?;
+        }
+        self.lingering.retain(|child| child.graph.is_live());
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        dt: f32,
+        pose: ParticlePose,
+        rng: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        self.time += dt;
+        if self.waiting {
+            if self.current.as_ref().is_some_and(|c| c.graph.is_live()) {
+                return Ok(());
+            }
+            self.switch = self.time;
+        } else if self.time < self.switch {
+            return Ok(());
+        }
+        if self.switch > 0. {
+            self.element += 1;
+        }
+        let flags = self.flags();
+        if self.element >= self.visuals.len() {
+            if flags & LOOP == 0 {
+                self.retire(mixer);
+                self.stop(flags & HARD_STOP_CHILDREN != 0, mixer);
+                return Ok(());
+            }
+            self.element = 0;
+        }
+        self.retire(mixer);
+        let effect = self.effect.clone();
+        let element = &effect.sequences[self.index].elements[self.element];
+        if element.time_range[0] >= 0. {
+            self.switch += rng.uniform(element.time_range);
+            self.waiting = false;
+        } else {
+            self.waiting = true;
+        }
+        if let Some(source) = &self.visuals[self.element] {
+            // Flag bit 2 asks the new visual to resume its clock; a newly
+            // created visual has none, so both starts behave the same.
+            let mut graph = Graph::new(source.clone(), host)?;
+            graph.start(mixer, Some(pose), rng)?;
+            self.current = Some(Child { graph, pose });
+        }
+        Ok(())
+    }
+
+    pub(super) fn visit<'a>(
+        &'a self,
+        tint: [f32; 4],
+        visit: &mut dyn FnMut(&'a Arc<LoadedParticleEffect>, ParticleDrawable<'a>),
+    ) {
+        for child in self.current.iter().chain(&self.lingering) {
+            child.graph.visit(tint, visit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::{tests::TestHost, IDENTITY};
+    use super::super::meta::tests::{effect_with, empty_visual};
+    use super::*;
+    use oh_formats::swarm::{Sequence as Row, SequenceElement};
+
+    const VIEW: View = View {
+        eye: [0.; 3],
+        forward: [0., 0., 1.],
+    };
+
+    fn run(flags: u32, steps: &[f32]) -> Result<Vec<(usize, bool, bool)>> {
+        let mut host = TestHost::default();
+        host.effects.insert("a".into(), empty_visual());
+        host.effects.insert("b".into(), empty_visual());
+        let elements = vec![
+            SequenceElement {
+                time_range: [1., 1.],
+                effect: "a".into(),
+            },
+            SequenceElement {
+                time_range: [-1., -1.],
+                effect: "b".into(),
+            },
+        ];
+        let effect = Arc::new(effect_with(Vec::new(), vec![Row { elements, flags }]));
+        let mut sequence = Sequence::new(effect, 0, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        sequence.start();
+        let mut seen = Vec::new();
+        for &dt in steps {
+            sequence.advance(dt, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            seen.push((sequence.element, sequence.waiting, sequence.is_active()));
+        }
+        Ok(seen)
+    }
+
+    #[test]
+    fn timed_elements_wait_their_window_and_open_ones_wait_for_the_visual() -> Result<()> {
+        // Element 0 holds one second; element 1 waits for its visual, which
+        // has nothing to show, so the next update moves on and loops.
+        assert_eq!(
+            run(LOOP, &[0.01, 0.5, 0.5, 0.01])?,
+            [
+                (0, false, true),
+                (0, false, true),
+                (1, true, true),
+                (0, false, true)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sequence_without_the_loop_flag_stops_after_its_last_element() -> Result<()> {
+        assert_eq!(
+            run(0, &[0.01, 1., 0.01])?,
+            [(0, false, true), (1, true, true), (2, true, false)]
+        );
+        Ok(())
+    }
+}

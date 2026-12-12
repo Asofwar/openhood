@@ -80,5 +80,6 @@ resource_types! {
     LDES = 0xD063_545B => "LDES",
     RSLT = 0xD304_4521 => "Routing and containment slots",
     LOT_THUMBNAIL = 0xD84E_7FC6 => "Lot thumbnail medium",
+    NGMP = 0xF3A3_8370 => "NGMP",
     ROOF_PATTERN = 0xF1ED_BD86 => "Catalog roof pattern",
 }

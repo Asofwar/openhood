@@ -1,0 +1,63 @@
+//! Catalog deck foundation products (`316C78F2`) as far as TS3W reads
+//! their kind (`0xC93FF0`).
+//!
+//! See `docs/formats/catalog-foundation.md`.
+
+use thiserror::Error;
+
+/// Resource type of catalog deck foundations.
+pub const TYPE: u32 = 0x316C_78F2;
+
+/// Foundation kind (`+0x88`) of a fountain.
+pub const FOUNTAIN: u32 = 5;
+
+/// Failure to read the kind of a catalog foundation.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    /// The record ends before the kind.
+    #[error("truncated catalog foundation")]
+    Truncated,
+    /// A version 2 or later record has no reference table (`0x99ED50`).
+    #[error("catalog foundation without a reference table")]
+    NoReferences,
+    /// Versions below 4 store the kind after the common product block.
+    #[error("unsupported catalog foundation version {0}")]
+    Version(u32),
+}
+
+/// Reads the foundation kind (`+0x88`): the word after the version and the
+/// reference table header from version 4 on.
+pub fn kind(bytes: &[u8]) -> Result<u32, Error> {
+    let word = |index: usize| {
+        bytes
+            .get(index * 4..index * 4 + 4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .ok_or(Error::Truncated)
+    };
+    let version = word(0)?;
+    if version < 4 {
+        return Err(Error::Version(version));
+    }
+    if word(1)? == 0 {
+        return Err(Error::NoReferences);
+    }
+    word(2)?;
+    word(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn kind_follows_the_reference_table_header_from_version_four() {
+        assert_eq!(kind(&record(&[4, 182, 52, 5, 12])), Ok(FOUNTAIN));
+        assert_eq!(kind(&record(&[4, 0, 52, 5])), Err(Error::NoReferences));
+        assert_eq!(kind(&record(&[2, 252, 52, 12])), Err(Error::Version(2)));
+        assert_eq!(kind(&record(&[4, 182, 52])), Err(Error::Truncated));
+    }
+}

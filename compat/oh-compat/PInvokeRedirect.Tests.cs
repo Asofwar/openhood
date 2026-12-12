@@ -29,7 +29,7 @@ internal static class PInvokeRedirectTests
         byte[] original = File.ReadAllBytes(typeof(PInvokeRedirectTests).Assembly.Location);
         using (var input = AssemblyDefinition.ReadAssembly(new MemoryStream(original)))
         {
-            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(Row(input, "Aliased", "oh_alias")
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(Row(input, "Aliased", "oh_alias\t\tSims3Common\tShared")
                 + Row(input, "Opaque", "\t0,1,3")));
             byte[] rewritten = PInvokeRedirect.Rewrite(original);
             Require(PInvokeRedirect.Clear(), "all adjustments applied");
@@ -58,6 +58,8 @@ internal static class PInvokeRedirectTests
             RejectRewrite(input, original, "Opaque", "\t2");
             RejectRewrite(input, original, "Opaque", "\t4");
             RejectRewrite(input, original, "Unrelated", "oh_denied");
+            RejectRewrite(input, original, "Aliased", "oh_alias\t\tSims3Common\tWrong");
+            RejectRewrite(input, original, "Aliased", "oh_alias\t\tUTFConnector\tShared");
             Require(Throws<FormatException>(() => PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(
                 Row(input, "Opaque", "\t1,1")))), "duplicate positions rejected");
             Require(Throws<FormatException>(() => PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(
@@ -76,6 +78,13 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckSlotNamesResult();
+        CheckRoomIdsResult();
+        CheckFloatArrayArgument();
+        CheckFloatArrayResult();
+        CheckPuddleBuffer();
+        CheckPondIdBuffer();
+        CheckRoadPlacesBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -101,6 +110,109 @@ internal static class PInvokeRedirectTests
             "late cleanup cannot release a later result");
         IntPtr rejected = ParseXml(parse, Encoding.UTF8.GetBytes("<!DOCTYPE root [<!ENTITY x 'value'>]><root>&x;</root>"));
         Require(rejected == IntPtr.Zero, "DTD resource is rejected");
+    }
+
+    private static void CheckSlotNamesResult()
+    {
+        var marshaler = SlotNamesMarshaler.GetInstance(string.Empty);
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "empty slot result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(uint) * 4);
+        Marshal.WriteInt32(buffer, 3);
+        Marshal.WriteInt32(buffer, sizeof(uint), -1);
+        Marshal.WriteInt32(buffer, sizeof(uint) * 2, 0);
+        Marshal.WriteInt32(buffer, sizeof(uint) * 3, 14);
+        var names = (uint[])marshaler.MarshalNativeToManaged(buffer);
+        Require(names.Length == 3 && names[0] == uint.MaxValue && names[1] == 0 && names[2] == 14,
+            "slot result preserves order and unsigned values");
+    }
+
+    private static void CheckRoomIdsResult()
+    {
+        var marshaler = SlotNamesMarshaler.GetInstance("room-ids");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "empty door result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) * 4);
+        Marshal.Copy(new[] { 3, -1, 0, 5 }, 0, buffer, 4);
+        var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
+        Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
+            "door results preserve direction and signed IDs");
+    }
+
+    private static void CheckFloatArrayArgument()
+    {
+        var marshaler = FloatArrayMarshaler.GetInstance(string.Empty);
+        Require(marshaler.MarshalManagedToNative(null) == IntPtr.Zero, "null float array");
+        IntPtr buffer = marshaler.MarshalManagedToNative(new[] { 0f, 1f });
+        var values = new float[2];
+        Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), values, 0, 2);
+        Require(Marshal.ReadInt32(buffer) == 2 && values[0] == 0f && values[1] == 1f,
+            "float array argument carries its count and values");
+        marshaler.CleanUpNativeData(buffer);
+    }
+
+    private static void CheckFloatArrayResult()
+    {
+        var marshaler = FloatArrayMarshaler.GetInstance("result");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "null float result");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) + 2 * sizeof(float));
+        Marshal.WriteInt32(buffer, 2);
+        Marshal.Copy(new[] { 0.5f, -1f }, 0, IntPtr.Add(buffer, sizeof(int)), 2);
+        var values = (float[])marshaler.MarshalNativeToManaged(buffer);
+        Require(values.Length == 2 && values[0] == 0.5f && values[1] == -1f,
+            "float result carries its count and values");
+        marshaler.CleanUpNativeData(buffer);
+    }
+
+    private static void CheckPuddleBuffer()
+    {
+        var kept = new float[3];
+        Require(!PuddleBridge.Take(IntPtr.Zero, ref kept) && kept.Length == 3, "no puddles keep the array");
+        IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) + 6 * sizeof(float));
+        Marshal.WriteInt32(buffer, 6);
+        Marshal.Copy(new[] { 1f, 2f, 3f, 4f, 5f, 6f }, 0, IntPtr.Add(buffer, sizeof(int)), 6);
+        float[] positions = kept;
+        Require(PuddleBridge.Take(buffer, ref positions) && positions.Length == 6 && positions[5] == 6f,
+            "puddle triples replace the array");
+    }
+
+    private static void CheckPondIdBuffer()
+    {
+        var kept = new uint[2];
+        Require(!PondBridge.TakeIds(IntPtr.Zero, ref kept) && kept.Length == 2, "an unknown lot keeps the array");
+        IntPtr empty = Marshal.AllocCoTaskMem(2 * sizeof(int));
+        Marshal.WriteInt32(empty, 1);
+        Marshal.WriteInt32(empty, sizeof(int), 0);
+        uint[] none = kept;
+        Require(PondBridge.TakeIds(empty, ref none) && none.Length == 0, "a lot without ponds gives an empty array");
+        IntPtr buffer = Marshal.AllocCoTaskMem(4 * sizeof(int));
+        Marshal.WriteInt32(buffer, 3);
+        Marshal.WriteInt32(buffer, sizeof(int), 2);
+        Marshal.WriteInt32(buffer, 2 * sizeof(int), 7);
+        Marshal.WriteInt32(buffer, 3 * sizeof(int), 9);
+        uint[] ids = kept;
+        Require(PondBridge.TakeIds(buffer, ref ids) && ids.Length == 2 && ids[0] == 7 && ids[1] == 9,
+            "pond ids replace the array");
+    }
+
+    private static void CheckRoadPlacesBuffer()
+    {
+        float[] positions;
+        float[] rotations;
+        Require(!RoadPlacesBridge.Take(IntPtr.Zero, out positions, out rotations) && positions == null
+            && rotations == null, "an unsupported search gives no places");
+        IntPtr few = Marshal.AllocCoTaskMem(3 * sizeof(int));
+        Marshal.WriteInt32(few, 2);
+        Marshal.WriteInt32(few, sizeof(int), 0);
+        Marshal.WriteInt32(few, 2 * sizeof(int), 0);
+        Require(!RoadPlacesBridge.Take(few, out positions, out rotations) && positions == null,
+            "too few places answer false");
+        IntPtr buffer = Marshal.AllocCoTaskMem((3 + 7) * sizeof(int));
+        Marshal.WriteInt32(buffer, 9);
+        Marshal.WriteInt32(buffer, sizeof(int), 1);
+        Marshal.WriteInt32(buffer, 2 * sizeof(int), 1);
+        Marshal.Copy(new[] { 1f, 2f, 3f, 0f, 0.5f, 0f, 0.75f }, 0, IntPtr.Add(buffer, 3 * sizeof(int)), 7);
+        Require(RoadPlacesBridge.Take(buffer, out positions, out rotations) && positions.Length == 3
+            && positions[2] == 3f && rotations.Length == 4 && rotations[1] == 0.5f && rotations[3] == 0.75f,
+            "a place splits into its position and rotation");
     }
 
     private static IntPtr ParseXml(MethodInfo parse, byte[] bytes)

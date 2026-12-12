@@ -1,0 +1,1697 @@
+//! Resolution of resident object samples in the player's mounted packages.
+use anyhow::{Context, Result};
+use oh_audio::ResidentPcm;
+use oh_dbpf::{DbpfError, Tgi};
+use oh_formats::{audio_snr, audio_tuning, types::AUDIO_SNR};
+use oh_vfs::{ResourceRef, Vfs};
+use std::sync::{Arc, Mutex};
+
+const PROPERTY_SET: u32 = 0x02B9_F662;
+
+pub(super) enum EventStream {
+    Deleted,
+    Present(ResourceRef),
+    Unsupported,
+}
+
+#[derive(Clone)]
+pub(super) enum Source {
+    Deleted,
+    QualityRejected,
+    Resident(Resident),
+    Unsupported,
+}
+
+/// A playable event: its decoded samples, level and distance response.
+/// Clones share one sample deck, as the event's voices do in TS3W.
+#[derive(Clone)]
+pub(crate) struct Resident {
+    samples: Arc<Samples>,
+    pub(crate) gain: f32,
+    /// `None` for a voice that is not placed in the world.
+    pub(crate) spatial: Option<oh_audio::Spatial>,
+    /// The event's voice limit, applied when a voice starts.
+    pub(crate) polyphony: oh_audio::Polyphony,
+    /// Chance that a play produces a voice.
+    pub(crate) probability: f32,
+    /// Range of the random gain factor rolled per play, when it spans one.
+    pub(crate) random_gain: Option<[f32; 2]>,
+    /// The event plays its samples one after another until stopped.
+    pub(crate) playlist: bool,
+    /// Curves of game inputs that scale the voice gain while it plays.
+    pub(crate) primitives: Vec<oh_audio::GainPrimitive>,
+    /// Fade out before the sample ends, crossfading a playlist.
+    pub(crate) early_fade: Option<oh_audio::EarlyFade>,
+    /// Fade-in of every voice and fade-out of a script stop.
+    pub(crate) envelope: oh_audio::Envelope,
+}
+
+struct Samples {
+    clips: Vec<ResidentPcm>,
+    deck: Mutex<Deck>,
+    /// Mix groups whose gain, pause and stop reach the event's voices.
+    groups: Vec<u32>,
+    /// The event's playback rate ratio.
+    pitch: f32,
+    /// Low-pass cutoff of a mummy's voice.
+    mummy_lowpass: Option<f32>,
+    /// The event is a `vox` voice, whose template has the ring modulator
+    /// and the delay.
+    vox: bool,
+    /// Pitch shift by the sim's voice pitch plus the age correction
+    /// (`401B5E99`), and the age correction by age (`C238095F`).
+    shift_curve: Option<oh_audio::ResponseCurve>,
+    age_curve: Option<oh_audio::ResponseCurve>,
+}
+
+/// Curve keys of the sim voice shift.
+const SHIFT_CURVE: u32 = 0x401B_5E99;
+const AGE_CURVE: u32 = 0xC238_095F;
+
+/// The sim voice's pitch shift: the shift curve at the voice pitch plus
+/// the age correction, clamped to `0..=1`. `None` without a shift curve.
+pub(crate) fn sim_shift(
+    shift_curve: Option<&oh_audio::ResponseCurve>,
+    age_curve: Option<&oh_audio::ResponseCurve>,
+    voice_pitch: f32,
+    age: f32,
+) -> Option<f32> {
+    let correction = age_curve.map_or(0., |curve| curve.evaluate(age));
+    let x = (voice_pitch + correction).clamp(0., 1.);
+    shift_curve.map(|curve| curve.evaluate(x))
+}
+
+/// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
+/// a new order never starts with the sample played last.
+struct Deck {
+    order: Vec<usize>,
+    cursor: usize,
+    remaining: usize,
+    last: Option<usize>,
+    random: u32,
+}
+
+impl Deck {
+    fn new(count: usize, seed: u64) -> Self {
+        Self {
+            order: (0..count).collect(),
+            cursor: 0,
+            remaining: 0,
+            last: None,
+            random: (seed as u32 ^ (seed >> 32) as u32) | 1,
+        }
+    }
+
+    /// The mixer's own generator: a 32-bit LCG whose bits 16..48 of the
+    /// 64-bit product scale the bound.
+    fn below(&mut self, bound: usize) -> usize {
+        let product = u64::from(self.random) * 0x41C6_4E6D + 0x3039;
+        self.random = product as u32;
+        let high = (product >> 16) as u32;
+        ((u64::from(high) * bound as u64) >> 32) as usize
+    }
+
+    fn draw(&mut self) -> usize {
+        let count = self.order.len();
+        if self.remaining == 0 {
+            for i in 1..count {
+                let j = self.below(i + 1);
+                self.order.swap(i, j);
+            }
+            self.cursor = 0;
+            self.remaining = if count == 1 { usize::MAX } else { count - 1 };
+            if count > 1 && self.last == Some(self.order[0]) {
+                self.cursor = 1;
+            }
+        } else {
+            self.remaining -= 1;
+            self.cursor = (self.cursor + 1) % count;
+        }
+        let index = self.order[self.cursor];
+        self.last = Some(index);
+        index
+    }
+}
+
+/// The C runtime generator the voice rolls `probability` and `randomgain`
+/// with, as a value in 0..=1.
+fn runtime_random() -> f32 {
+    static STATE: Mutex<u32> = Mutex::new(1);
+    let Ok(mut state) = STATE.lock() else {
+        return 0.;
+    };
+    *state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+    ((*state >> 16) & 0x7FFF) as f32 * (1. / 32767.)
+}
+
+impl Resident {
+    /// Declare the event's voice limit, playlist flag and gain primitives
+    /// on a reserved sound before its play is submitted.
+    pub(crate) fn declare(
+        &self,
+        sounds: &mut oh_audio::ObjectSounds,
+        owner: Option<u64>,
+        handle: u32,
+    ) {
+        sounds.limit_voices(owner, handle, self.polyphony);
+        if self.playlist {
+            sounds.set_playlist(owner, handle);
+        }
+        if !self.primitives.is_empty() {
+            sounds.set_primitives(owner, handle, self.primitives.clone());
+        }
+        if let Some(fade) = self.early_fade {
+            sounds.set_early_fade(owner, handle, fade);
+        }
+        sounds.set_envelope(owner, handle, self.envelope);
+        if !self.samples.groups.is_empty() {
+            sounds.set_groups(owner, handle, self.samples.groups.clone());
+        }
+        if self.samples.pitch != 1. {
+            sounds.set_event_pitch(owner, handle, self.samples.pitch);
+        }
+    }
+
+    /// Give an object sound what the sim modifier reported: the effects of
+    /// the sim's creature flags and, from mixer quality 2, the pitch shift
+    /// of the sim's voice pitch and age.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn declare_sim(
+        &self,
+        sounds: &mut oh_audio::ObjectSounds,
+        owner: u64,
+        handle: u32,
+        sim: crate::sound_modifiers::SimVoice,
+    ) {
+        if sim.flags != 0 {
+            let effects = crate::sound_modifiers::creature_effects(
+                sim.flags,
+                self.samples.vox,
+                self.samples.mummy_lowpass,
+            );
+            sounds.set_effects(Some(owner), handle, effects);
+        }
+        if mixer_quality().map_or(true, |quality| quality >= 2) {
+            if let Some(shift) = sim_shift(
+                self.samples.shift_curve.as_ref(),
+                self.samples.age_curve.as_ref(),
+                sim.pitch,
+                sim.age,
+            ) {
+                sounds.set_shift(Some(owner), handle, shift);
+            }
+        }
+    }
+
+    /// Rolls a play of the event: `None` when its probability refuses the
+    /// voice, otherwise the gain of the voice with the random gain factor.
+    pub(crate) fn roll(&self) -> Option<f32> {
+        roll(
+            self.probability,
+            self.random_gain,
+            self.gain,
+            runtime_random,
+        )
+    }
+
+    /// The sample for a new voice of this event.
+    pub(crate) fn next_clip(&self) -> ResidentPcm {
+        let index = match self.samples.deck.lock() {
+            Ok(mut deck) => deck.draw(),
+            Err(_) => 0,
+        };
+        self.samples.clips[index].clone()
+    }
+}
+
+/// A play sounds when the roll is at most the probability; the gain then
+/// takes `min + r * (max - min)` of a random gain range.
+fn roll(
+    probability: f32,
+    random_gain: Option<[f32; 2]>,
+    gain: f32,
+    mut random: impl FnMut() -> f32,
+) -> Option<f32> {
+    if random() > probability {
+        return None;
+    }
+    Some(match random_gain {
+        Some([min, max]) => gain * (min + random() * (max - min)),
+        None => gain,
+    })
+}
+
+fn suppressed(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<DbpfError>(),
+        Some(DbpfError::NoResourceStream(_))
+    )
+}
+
+pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
+    let event = audio_tuning::event_key(name);
+    // A separately supplied property set replaces the event. Name
+    // modifiers have already rewritten an object sound's name.
+    if !vfs
+        .instance_matches(PROPERTY_SET, event.instance)
+        .is_empty()
+    {
+        return Ok(EventStream::Unsupported);
+    }
+    Ok(match catalog_record(vfs, event)? {
+        CatalogRecord::Present(resource, _) => EventStream::Present(resource),
+        CatalogRecord::Deleted => EventStream::Deleted,
+        CatalogRecord::Missing => EventStream::Unsupported,
+    })
+}
+
+/// The audio `modifiers` table, found like an event record; `None` when no
+/// copy loads.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn modifiers_table(vfs: &Vfs) -> Result<Option<audio_tuning::Modifiers>> {
+    Ok(
+        match catalog_search(vfs, audio_tuning::event_key("modifiers"), |bytes| {
+            audio_tuning::Modifiers::parse(bytes).ok()
+        })? {
+            CatalogRecord::Present(_, table) => Some(table),
+            CatalogRecord::Deleted | CatalogRecord::Missing => None,
+        },
+    )
+}
+
+/// An audio record found by the catalog search.
+pub(super) enum CatalogRecord<T = audio_tuning::Tuning> {
+    Present(ResourceRef, T),
+    /// Every copy of the record was removed by a suppression marker.
+    Deleted,
+    Missing,
+}
+
+/// The tuning record of an event or parent; see [`catalog_search`].
+pub(super) fn catalog_record(vfs: &Vfs, key: Tgi) -> Result<CatalogRecord> {
+    catalog_search(vfs, key, |bytes| audio_tuning::parse(bytes).ok())
+}
+
+/// The audio catalog finds a record by type and instance in any group, so
+/// an expansion's copy (the audio group with the pack's own high byte) is
+/// found as well as the base one. Packages are searched from the highest
+/// priority down and the first record that loads wins; a removed copy or
+/// one that `load` rejects hands the search to the next package.
+fn catalog_search<T>(
+    vfs: &Vfs,
+    key: Tgi,
+    load: impl Fn(&[u8]) -> Option<T>,
+) -> Result<CatalogRecord<T>> {
+    let (mut deleted, mut unreadable) = (false, false);
+    for resource in vfs.instance_matches(key.type_id, key.instance) {
+        match vfs.read(&resource) {
+            Ok(bytes) => match load(&bytes) {
+                Some(record) => return Ok(CatalogRecord::Present(resource, record)),
+                None => unreadable = true,
+            },
+            Err(error) if suppressed(&error) => deleted = true,
+            Err(error) => return Err(error),
+        }
+    }
+    // A record that no copy could load is not modelled as a silent event.
+    Ok(if deleted && !unreadable {
+        CatalogRecord::Deleted
+    } else {
+        CatalogRecord::Missing
+    })
+}
+
+/// Listener curves from the mixer's `listener` record; curves it lacks, or
+/// a record no package supplies, rise from (0, 0) to (1, 1).
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn listener_curves(vfs: &Vfs) -> Result<crate::ambient_probes::ListenerCurves> {
+    use oh_formats::audio_layers::{
+        float_arrays, LISTENER_FOCUS_SHIFT, LISTENER_FORWARD, LISTENER_HEIGHT,
+    };
+    let found = catalog_search(vfs, audio_tuning::event_key("listener"), |bytes| {
+        float_arrays(bytes).ok()
+    })?;
+    let arrays = match found {
+        CatalogRecord::Present(_, arrays) => arrays,
+        _ => Default::default(),
+    };
+    let curve = |key| {
+        arrays
+            .get(&key)
+            .and_then(|values| oh_audio::ResponseCurve::new(values))
+            .unwrap_or_else(crate::ambient_probes::unit_curve)
+    };
+    Ok(crate::ambient_probes::ListenerCurves {
+        forward: curve(LISTENER_FORWARD),
+        height: curve(LISTENER_HEIGHT),
+        focus_shift: curve(LISTENER_FOCUS_SHIFT),
+    })
+}
+
+/// The mixer's area probe record of this name (`water` or `pond`), its
+/// missing settings taken from `installed`; `None` where no package
+/// supplies a readable record.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn area_probe(
+    vfs: &Vfs,
+    name: &str,
+    installed: crate::ambient_probes::Area,
+) -> Option<crate::ambient_probes::Area> {
+    let found = catalog_search(vfs, audio_tuning::event_key(name), |bytes| {
+        oh_formats::audio_layers::parse_area_probe(bytes).ok()
+    })
+    .ok()?;
+    match found {
+        CatalogRecord::Present(_, record) => {
+            Some(crate::ambient_probes::Area::from_record(record, installed))
+        }
+        _ => None,
+    }
+}
+
+/// The original profile option is the numeric GraphicsRules setting (1-3).
+/// Absent or ambiguous input needs the hardware-based graphics rules selection.
+pub(super) fn mixer_quality() -> Option<i32> {
+    player_quality(b"audioquality")
+}
+
+pub(crate) fn player_quality(name: &[u8]) -> Option<i32> {
+    profile_option(name, 1..=3)
+}
+
+/// The mixer layout from the profile's `AudioOutputMode`, read with default
+/// 1; 0..=3 select mono, stereo, quad and 5.1 and anything else stereo. A missing or ambiguous entry keeps
+/// the default.
+pub(crate) fn output_mode() -> oh_audio::OutputMode {
+    profile_option(b"audiooutputmode", i32::MIN..=i32::MAX).map_or(
+        oh_audio::OutputMode::Stereo,
+        oh_audio::OutputMode::from_option,
+    )
+}
+
+/// Mix groups the mixer creates at start, by name hash: `sfx`, `vox`,
+/// `music`, `ambience`, `gamepause` and two unnamed ones.
+pub(crate) const SYSTEM_GROUPS: [u32; 7] = [
+    0x1770_5D3E,
+    0x2068_1CD4,
+    0xEDF0_36D6,
+    0x0517_4939,
+    0x280A_A52F,
+    0x57A4_661E,
+    0x5C77_0DB7,
+];
+
+/// The volume sliders of the options screen and the groups each one sets.
+const SLIDERS: [(&[u8], &[u8], &[u32]); 4] = [
+    (b"voicelevel", b"voicemute", &[0x2068_1CD4]),
+    (b"soundfxlevel", b"soundfxmute", &[0x1770_5D3E, 0x57A4_661E]),
+    (b"musiclevel", b"musicmute", &[0xEDF0_36D6]),
+    (b"ambientlevel", b"ambientmute", &[0x0517_4939]),
+];
+
+/// Create the system groups and give each slider group its gain from the
+/// profile: zero when muted, otherwise the level clamped to 0..=255 over
+/// 255. A missing level leaves the group at full gain.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn apply_volume_options(sounds: &mut oh_audio::ObjectSounds) {
+    for group in SYSTEM_GROUPS {
+        sounds.add_group(group);
+    }
+    for (level, mute, groups) in SLIDERS {
+        let gain = slider_gain(
+            profile_option(level, i32::MIN..=i32::MAX),
+            profile_option(mute, i32::MIN..=i32::MAX),
+        );
+        for &group in groups {
+            sounds.set_property(group, oh_audio::property::GAIN, gain);
+        }
+    }
+}
+
+fn slider_gain(level: Option<i32>, mute: Option<i32>) -> f32 {
+    if mute.is_some_and(|m| m != 0) {
+        return 0.;
+    }
+    level.map_or(1., |level| level.clamp(0, 255) as f32 / 255.)
+}
+
+/// A unique integer entry of the `[Options]` section of `Options.ini`
+/// within `valid`.
+fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i32> {
+    let profile = std::env::var_os("OPENHOOD_USER_DIR")?;
+    let data = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    let mut in_options = false;
+    let mut quality = None;
+    for line in data.split(|b| *b == b'\n') {
+        let line = line.trim_ascii();
+        if line.starts_with(b"[") {
+            in_options = line.eq_ignore_ascii_case(b"[options]");
+            continue;
+        }
+        let Some(split) = line.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        if !in_options || !line[..split].trim_ascii().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let value = std::str::from_utf8(line[split + 1..].trim_ascii())
+            .ok()?
+            .parse()
+            .ok()?;
+        if !valid.contains(&value) || quality.replace(value).is_some() {
+            return None;
+        }
+    }
+    quality
+}
+
+pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Source> {
+    let descriptor = match event_stream(vfs, name)? {
+        EventStream::Deleted => return Ok(Source::Deleted),
+        EventStream::Unsupported => return Ok(Source::Unsupported),
+        EventStream::Present(resource) => resource,
+    };
+    resolve_descriptor(vfs, descriptor.tgi(), quality)
+}
+
+/// An event named only by its catalog instance, as an ambient layer names
+/// the event it starts; there is no name for the modifier table to match.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -> Result<Source> {
+    if !vfs.instance_matches(PROPERTY_SET, instance).is_empty() {
+        return Ok(Source::Unsupported);
+    }
+    let key = Tgi {
+        instance,
+        ..audio_tuning::event_key("")
+    };
+    match catalog_record(vfs, key)? {
+        CatalogRecord::Present(resource, _) => resolve_descriptor(vfs, resource.tgi(), quality),
+        CatalogRecord::Deleted => Ok(Source::Deleted),
+        CatalogRecord::Missing => Ok(Source::Unsupported),
+    }
+}
+
+fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Result<Source> {
+    let Some(tuning) = inherited(vfs, descriptor)? else {
+        return Ok(Source::Unsupported);
+    };
+    if let Some(required) = tuning.minimum_quality {
+        let Some(current) = quality else {
+            return Ok(Source::Unsupported);
+        };
+        if current < required {
+            return Ok(Source::QualityRejected);
+        }
+    }
+    resident_source(vfs, descriptor, &tuning)
+}
+
+/// An event's properties with absent ones taken from its parents, as the
+/// native lookup (0x8A8160) falls back to the parent record. `None` when a
+/// parent is a separately supplied property set.
+pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
+    let CatalogRecord::Present(_, mut tuning) = catalog_record(vfs, key)? else {
+        anyhow::bail!("missing audio tuning");
+    };
+    let mut visited = std::collections::HashSet::from([key.instance]);
+    while let Some(next) = tuning.parent {
+        // In the audio catalog the default parent key refers to another AUDT,
+        // found by instance like the event itself.
+        if next.type_id != PROPERTY_SET
+            || !vfs.instance_matches(PROPERTY_SET, next.instance).is_empty()
+        {
+            return Ok(None);
+        }
+        anyhow::ensure!(visited.insert(next.instance), "cyclic audio tuning");
+        let parent = Tgi {
+            type_id: key.type_id,
+            ..next
+        };
+        // A parent record that fails to load leaves the event without a
+        // parent: absent properties then keep their defaults.
+        match catalog_record(vfs, parent)? {
+            CatalogRecord::Present(_, parent) => tuning.inherit(parent),
+            CatalogRecord::Deleted | CatalogRecord::Missing => tuning.parent = None,
+        }
+    }
+    Ok(Some(tuning))
+}
+
+/// 0x8B7BBA..0x8B7C9C: a positional voice needs both distance limits.
+/// Distance filters run from mixer quality 2 (0x8AD188); an invalid curve
+/// keeps the stage open, as a failed curve load does.
+fn spatial(
+    tuning: &audio_tuning::Tuning,
+    quality: Option<i32>,
+) -> Option<Option<oh_audio::Spatial>> {
+    if !tuning.positional.unwrap_or(false) {
+        return Some(None);
+    }
+    let (min_distance, max_distance) = tuning.min_distance.zip(tuning.max_distance)?;
+    let curve =
+        |values: &Option<Vec<f32>>| values.as_deref().and_then(oh_audio::ResponseCurve::new);
+    let filtered = quality.is_some_and(|q| q >= 2);
+    let filter = |values| if filtered { curve(values) } else { None };
+    Some(Some(oh_audio::Spatial {
+        lowpass: filter(&tuning.lowpass_curve),
+        highpass: filter(&tuning.highpass_curve),
+        priority: curve(&tuning.priority_curve),
+        ..oh_audio::Spatial::new(
+            min_distance,
+            max_distance,
+            tuning.rolloff.unwrap_or(1.),
+            tuning.out_of_range.unwrap_or(false) || tuning.out_of_range_fallback.unwrap_or(false),
+        )
+    }))
+}
+
+/// The event primitives that act on a voice: those with target `gain`.
+/// The other targets events carry change nothing audible: `isenabled` is
+/// read by ambient layers only, and the `atmospherichipass` value goes to a
+/// voice parameter no filter reads (the distance high-pass is its own
+/// curve). A primitive whose curve is not a valid curve is dropped.
+fn gain_primitives(tuning: &audio_tuning::Tuning) -> Vec<oh_audio::GainPrimitive> {
+    let gain = oh_formats::audio_layers::name_hash("gain");
+    tuning
+        .resolved_primitives()
+        .into_iter()
+        .filter(|primitive| primitive.target == gain)
+        .filter_map(|primitive| {
+            let curve = match primitive.curve {
+                Some(points) => Some(oh_audio::ResponseCurve::new(&points)?),
+                None => None,
+            };
+            Some(oh_audio::GainPrimitive {
+                input: primitive.input,
+                curve,
+            })
+        })
+        .collect()
+}
+
+/// The group of a sample's audio resources. TS3W keeps the sample group's
+/// top bits, which name an expansion, over the audio group `0x1407EC`
+/// (`0x8B7E71`, `0x8B7E82`): an EP6 sample in group `0x58000000` resolves in
+/// `0x581407EC`.
+fn sample_group(group: u32) -> u32 {
+    (group & 0xF814_07EC) | 0x0014_07EC
+}
+
+fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
+    let Some(samples) = tuning.samples.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(Source::Unsupported);
+    };
+    let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
+        return Ok(Source::Unsupported);
+    };
+    let Some(spatial) = spatial(tuning, mixer_quality()) else {
+        return Ok(Source::Unsupported);
+    };
+    let mut clips = Vec::with_capacity(samples.len());
+    for sample in samples {
+        if sample.instance == 0 || sample.type_id != u32::MAX {
+            return Ok(Source::Unsupported);
+        }
+        // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
+        let key = Tgi {
+            type_id: AUDIO_SNR,
+            group: sample_group(sample.group),
+            instance: sample.instance,
+        };
+        if vfs
+            .get(&Tgi {
+                type_id: 0x0305_5F61,
+                ..key
+            })
+            .is_some()
+        {
+            return Ok(Source::Unsupported);
+        }
+        let resource = vfs.get(&key).context("missing resident object sound")?;
+        // The sample's own loop flag decides between a loop and a one-shot
+        // voice; a one-shot completes the event when its last frame plays.
+        let audio = audio_snr::decode(&vfs.read(&resource)?)?;
+        clips.push(
+            ResidentPcm::interleaved(
+                audio.samples.into(),
+                audio.channels,
+                audio.sample_rate,
+                audio.loop_start,
+            )
+            .context("invalid resident PCM")?,
+        );
+    }
+    Ok(Source::Resident(Resident {
+        samples: Arc::new(Samples {
+            deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
+            clips,
+            groups: tuning.groups.clone().unwrap_or_default(),
+            pitch: tuning.pitch.unwrap_or(1.),
+            mummy_lowpass: tuning.mummy_lowpass,
+            vox: tuning.sound_type == Some(audio_tuning::SOUND_TYPES[6]),
+            shift_curve: tuning
+                .curves
+                .get(&SHIFT_CURVE)
+                .and_then(|values| oh_audio::ResponseCurve::new(values)),
+            age_curve: tuning
+                .curves
+                .get(&AGE_CURVE)
+                .and_then(|values| oh_audio::ResponseCurve::new(values)),
+        }),
+        gain,
+        spatial,
+        polyphony: polyphony(tuning, type_limit(vfs, tuning, mixer_quality())?),
+        probability: tuning.probability.unwrap_or(1.),
+        random_gain: match tuning.random_gain.as_deref() {
+            Some(&[min, max, ..]) if max > min => Some([min, max]),
+            _ => None,
+        },
+        playlist: tuning.out_of_range_fallback.unwrap_or(false),
+        primitives: gain_primitives(tuning),
+        envelope: oh_audio::Envelope {
+            attack: fade_frames(tuning.attack.unwrap_or(0.)),
+            release: tuning.release.map(fade_frames),
+        },
+        early_fade: match tuning.early_fade {
+            Some(true) => Some(oh_audio::EarlyFade {
+                attack: envelope_frames(tuning.attack)?,
+                release: envelope_frames(tuning.release)?,
+            }),
+            _ => None,
+        },
+    }))
+}
+
+/// The mixer's limit for the event's voice type, read from the `polyphony`
+/// record in the column of the mixer quality. Without a known quality or
+/// a loaded entry the type is not limited.
+fn type_limit(vfs: &Vfs, tuning: &audio_tuning::Tuning, quality: Option<i32>) -> Result<u32> {
+    let Some(column) = quality.and_then(|q| usize::try_from(q - 1).ok()) else {
+        return Ok(u32::MAX);
+    };
+    let table = catalog_search(vfs, audio_tuning::event_key("polyphony"), |bytes| {
+        audio_tuning::sound_type_limits(bytes).ok()
+    })?;
+    let CatalogRecord::Present(_, limits) = table else {
+        return Ok(u32::MAX);
+    };
+    Ok(limits[audio_tuning::sound_type_index(tuning.sound_type)]
+        .and_then(|row| row.get(column).copied())
+        .unwrap_or(u32::MAX))
+}
+
+/// The voice limit as the voice reads it: two voices and blocking unless
+/// the tuning says otherwise; every mode other than blocking steals.
+fn polyphony(tuning: &audio_tuning::Tuning, type_limit: u32) -> oh_audio::Polyphony {
+    let defaults = oh_audio::Polyphony::default();
+    oh_audio::Polyphony {
+        sound_type: audio_tuning::sound_type_index(tuning.sound_type),
+        type_limit,
+        limit: tuning.polyphony.unwrap_or(defaults.limit),
+        steal: tuning
+            .polyphony_mode
+            .is_some_and(|mode| mode != audio_tuning::POLYPHONY_BLOCK),
+        virtual_voice: tuning.is_virtual.unwrap_or(defaults.virtual_voice),
+    }
+}
+
+/// The ambient layers of a world, from the `ambiencemanager` record's list
+/// for the world (see `layer_world_name`) and the installed `suffixes`, such
+/// as `_pets` and `_seasons`. Names whose record is missing, deleted or not
+/// a layer are skipped, as the mixer creates no layer for them.
+pub(crate) fn ambient_layers(
+    vfs: &Vfs,
+    world: Option<&str>,
+    suffixes: &[&str],
+) -> Result<Vec<oh_audio::ambience::Layer>> {
+    use oh_audio::ambience::{Layer, Placement, Switch, Target};
+    use oh_formats::audio_layers;
+    let names = audio_layers::layer_list_names(world, suffixes);
+    let manager = catalog_search(vfs, audio_tuning::event_key("ambiencemanager"), |bytes| {
+        audio_layers::layer_list(bytes, &names).ok()
+    })?;
+    let CatalogRecord::Present(_, Some(list)) = manager else {
+        return Ok(Vec::new());
+    };
+    let mut layers = Vec::new();
+    for name in list {
+        let key = audio_tuning::event_key(&name);
+        let found = catalog_search(vfs, key, |bytes| audio_layers::parse_layer(bytes).ok())?;
+        let CatalogRecord::Present(_, Some(layer)) = found else {
+            continue;
+        };
+        let switches = layer
+            .primitives
+            .iter()
+            .filter_map(|primitive| {
+                let target = match primitive.target {
+                    audio_layers::IS_ENABLED => Target::Enabled,
+                    audio_layers::POLYPHONY_TARGET => Target::Polyphony,
+                    _ => return None,
+                };
+                let curve = match &primitive.curve {
+                    Some(values) => Some(oh_audio::ResponseCurve::new(values)?),
+                    None => None,
+                };
+                Some(Switch {
+                    target,
+                    input: primitive.input.clone(),
+                    curve,
+                })
+            })
+            .collect();
+        layers.push(Layer {
+            placement: match layer.kind {
+                audio_layers::LayerKind::Global => Placement::Global,
+                audio_layers::LayerKind::Distributed { emitter, radius } => {
+                    Placement::Distributed { emitter, radius }
+                }
+            },
+            event: layer.sound,
+            delay: layer.delay,
+            polyphony: layer.polyphony,
+            stop_when_disabled: layer.stop_when_disabled,
+            switches,
+        });
+    }
+    Ok(layers)
+}
+
+/// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
+#[derive(Clone)]
+pub(crate) struct PreparedSwarmSound {
+    voice: Option<Resident>,
+    interval: f32,
+    attack_frames: u64,
+    release_frames: u64,
+}
+
+impl std::fmt::Debug for PreparedSwarmSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSwarmSound")
+            .field("gain", &self.voice.as_ref().map(|v| v.gain))
+            .finish()
+    }
+}
+
+impl PreparedSwarmSound {
+    pub(crate) fn start(
+        &self,
+        mixer: &mut oh_audio::ObjectSounds,
+        position: [f32; 3],
+    ) -> Option<SwarmSoundInstance> {
+        if !position.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let source = audio_position(position);
+        let handle = match &self.voice {
+            Some(voice)
+                if !voice
+                    .spatial
+                    .as_ref()
+                    .is_some_and(|spatial| mixer.culls(spatial, source)) =>
+            {
+                Some(mixer.play_effect(
+                    voice.next_clip(),
+                    voice.gain,
+                    self.attack_frames,
+                    source,
+                    voice.spatial.clone(),
+                )?)
+            }
+            _ => None,
+        };
+        Some(SwarmSoundInstance {
+            handle,
+            interval: self.interval,
+            release_frames: self.release_frames,
+            elapsed: 0.,
+            next_update: 0.,
+            position,
+        })
+    }
+}
+
+/// World space (Y up) to the native audio coordinate system.
+pub(crate) fn audio_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-x, z, y]
+}
+
+/// One occurrence of a sound component in an effect graph.
+#[derive(Debug)]
+pub(crate) struct SwarmSoundInstance {
+    handle: Option<u32>,
+    release_frames: u64,
+    interval: f32,
+    elapsed: f32,
+    next_update: f32,
+    position: [f32; 3],
+}
+
+impl SwarmSoundInstance {
+    pub(crate) fn update(
+        &mut self,
+        mixer: &mut oh_audio::ObjectSounds,
+        dt: f32,
+        position: [f32; 3],
+    ) {
+        self.elapsed += dt;
+        if self.interval <= 0. || self.elapsed <= self.next_update {
+            return;
+        }
+        self.next_update = self.elapsed + self.interval;
+        // TS3W 0x912228 compares each coordinate to 2^-16.
+        if position
+            .into_iter()
+            .zip(self.position)
+            .any(|(new, old)| (new - old).abs() > 1. / 65536.)
+        {
+            if let Some(handle) = self.handle {
+                mixer.move_effect(handle, audio_position(position));
+            }
+            self.position = position;
+        }
+    }
+
+    pub(crate) fn stop(self, mixer: &mut oh_audio::ObjectSounds, hard: bool) {
+        if let Some(handle) = self.handle {
+            mixer.stop_effect(handle, if hard { 0 } else { self.release_frames });
+        }
+    }
+}
+
+/// The flags of a Swarm sound row do not change its voice. TS3W Steam 1.67.2
+/// copies only bits 0 and 1 into the play message (`0x912483`): bit 0 is not
+/// sent, and bit 1 becomes property `0x0347538C`, which no reader in TS3W.exe
+/// or TSLHost.dll looks up. The source position is always sent.
+/// The length of a Swarm voice's attack or release ramp. Without its property
+/// the attack keeps the voice's cleared length 0 (`0x8B08F5`, read at
+/// `0x8ABC99`), and the release ramp is skipped, so the voice stops at once
+/// (`0x8AC531` to `0x8AC5A3`).
+/// Output frames of an object voice's fade-in or fade-out; a negative or
+/// invalid length is no fade.
+fn fade_frames(seconds: f32) -> u64 {
+    if seconds > 0. && seconds.is_finite() {
+        (f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64
+    } else {
+        0
+    }
+}
+
+fn envelope_frames(seconds: Option<f32>) -> Result<u64> {
+    let seconds = seconds.unwrap_or(0.);
+    anyhow::ensure!(seconds >= 0., "unsupported Swarm sound envelope");
+    Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
+}
+
+pub(crate) fn prepare_swarm_sound(
+    vfs: &Vfs,
+    event: u64,
+    location_update_delta: f32,
+) -> Result<PreparedSwarmSound> {
+    anyhow::ensure!(
+        location_update_delta.is_finite(),
+        "invalid Swarm location update interval"
+    );
+    let key = Tgi {
+        instance: event,
+        ..audio_tuning::event_key("")
+    };
+    let tuning = inherited(vfs, key)?.context("unsupported Swarm property set")?;
+    let required = tuning.minimum_quality;
+    // The native comparison (0x8B9EA5) only runs after a successful lookup.
+    if let Some(required) = required {
+        if mixer_quality().context("unknown profile audio quality")? < required {
+            return Ok(PreparedSwarmSound {
+                voice: None,
+                interval: location_update_delta,
+                attack_frames: 0,
+                release_frames: 0,
+            });
+        }
+    }
+    let Source::Resident(voice) = resident_source(vfs, key, &tuning)? else {
+        anyhow::bail!("unsupported Swarm resident sound {event:016X}");
+    };
+    Ok(PreparedSwarmSound {
+        voice: Some(voice),
+        interval: location_update_delta,
+        attack_frames: envelope_frames(tuning.attack)?,
+        release_frames: envelope_frames(tuning.release)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sim_shift_follows_voice_pitch_and_age() {
+        let shift = oh_audio::ResponseCurve::new(&[0., 0.8, 1., 1.2]).unwrap();
+        let age = oh_audio::ResponseCurve::new(&[4., 0., 5., -0.1, 6., -0.2]).unwrap();
+        let at = |pitch, years| sim_shift(Some(&shift), Some(&age), pitch, years).unwrap();
+        assert!((at(0.5, 2.) - 1.0).abs() < 1e-6);
+        assert!((at(0.5, 6.) - 0.92).abs() < 1e-6);
+        assert!((at(0.1, 6.) - 0.8).abs() < 1e-6);
+        assert!((at(2., 0.) - 1.2).abs() < 1e-6);
+        assert_eq!(sim_shift(None, Some(&age), 0.5, 2.), None);
+        assert!((sim_shift(Some(&shift), None, 0.25, 6.).unwrap() - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn volume_sliders_scale_their_groups() {
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        for (index, group) in ["sfx", "vox", "music", "ambience", "gamepause"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(SYSTEM_GROUPS[index], name(group));
+        }
+        assert_eq!(slider_gain(None, None), 1.);
+        assert_eq!(slider_gain(Some(51), None), 0.2);
+        assert_eq!(slider_gain(Some(400), Some(0)), 1.);
+        assert_eq!(slider_gain(Some(-3), None), 0.);
+        assert_eq!(slider_gain(Some(255), Some(1)), 0.);
+    }
+    use oh_audio::ObjectSounds;
+    use oh_dbpf::PackageWriter;
+    use oh_vfs::{GameInstall, Source as PackageSource};
+
+    #[test]
+    fn undecodable_samples_never_start_a_voice() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("motor_test_lp");
+        let sample = Tgi {
+            type_id: AUDIO_SNR,
+            group: event.group,
+            instance: 99,
+        };
+        for count in [1u32, 2] {
+            let mut bytes = 3u32.to_be_bytes().to_vec();
+            bytes.extend([0xB2, 0x55, 0x09, 0x53, 0, 9, 0, 0, 0, 0, 0, 3]);
+            bytes.extend([0x25, 0xDF, 1, 8, 0, 0x0D, 0, 0]);
+            bytes.extend(1f32.to_be_bytes());
+            bytes.extend([0x70, 0x1E, 0xD9, 0x1E, 3, 0xE8, 0, 0x9C]);
+            bytes.extend(count.to_be_bytes());
+            bytes.extend(16u32.to_be_bytes());
+            for _ in 0..count {
+                bytes.extend(sample.instance.to_le_bytes());
+                bytes.extend(u32::MAX.to_le_bytes());
+                bytes.extend(0u32.to_le_bytes());
+            }
+            let mut package = PackageWriter::new();
+            package.add(event, &bytes, false)?;
+            package.add(sample, b"unsupported audio container", false)?;
+            let file = scratch.path().join(format!("{count}.package"));
+            std::fs::write(&file, package.finish()?)?;
+            let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+            assert!(matches!(
+                resolve(&vfs, "motor_test_lp", Some(1))?,
+                Source::QualityRejected
+            ));
+            assert!(resolve(&vfs, "motor_test_lp", Some(3)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed EP10 waterfall audio"]
+    fn installed_swarm_sound_instances_mix_and_stop_independently() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = Vfs::new(game.sources().to_vec())?;
+        let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 0.25)?;
+        assert_eq!(sound.voice.as_ref().unwrap().gain, 0.3);
+        let mut mixer = ObjectSounds::default();
+        let mut reference = ObjectSounds::default();
+        let mut first = sound.start(&mut mixer, [0.; 3]).unwrap();
+        let second = sound.start(&mut mixer, [0.; 3]).unwrap();
+        assert_ne!(first.handle, second.handle);
+        assert_eq!(mixer.reserve(99, "ordinary"), 1);
+        first.update(&mut mixer, 0.125, [1., 2., 3.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-1., 3., 2.])
+        );
+        first.update(&mut mixer, 0.25, [4., 5., 6.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-1., 3., 2.])
+        );
+        first.update(&mut mixer, 0.125, [4., 5., 6.]);
+        assert_eq!(
+            mixer.effect_position(first.handle.unwrap()),
+            Some([-4., 6., 5.])
+        );
+        sound.start(&mut reference, [0.; 3]).unwrap();
+        let mut both = [[0.; 2]; 128];
+        let mut one = [[0.; 2]; 128];
+        mixer.render(&mut both);
+        reference.render(&mut one);
+        assert!(one.iter().any(|frame| frame[0] != 0.));
+        assert!(both
+            .iter()
+            .zip(one)
+            .all(|(two, single)| two[0] == single[0] * 2.));
+        assert_eq!(
+            (sound.attack_frames, sound.release_frames),
+            (28_800, 36_000)
+        );
+        // Let both resident voices finish their linear attack before checking the tail.
+        mixer.advance_frames(sound.attack_frames);
+        reference.advance_frames(sound.attack_frames);
+        first.stop(&mut mixer, false);
+        let mut early = [[0.; 2]; 64];
+        let mut solo = [[0.; 2]; 64];
+        mixer.render(&mut early);
+        reference.render(&mut solo);
+        for (n, (actual, base)) in early.iter().zip(solo).enumerate() {
+            let expected = base[0] * (2. - n as f32 / sound.release_frames as f32);
+            assert!((actual[0] - expected).abs() < 0.000001);
+        }
+        mixer.advance_frames(sound.release_frames - 64);
+        reference.advance_frames(sound.release_frames - 64);
+        let mut remaining = [[0.; 2]; 128];
+        let mut expected = [[0.; 2]; 128];
+        mixer.render(&mut remaining);
+        reference.render(&mut expected);
+        assert_eq!(remaining, expected);
+        second.stop(&mut mixer, true);
+        let mut stopped = [[0.; 2]; 128];
+        mixer.render(&mut stopped);
+        assert_eq!(stopped, [[0.; 2]; 128]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Steam audio packages and the P01 profile"]
+    fn installed_fridge_obeys_quality_and_plays_the_resident_loop() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
+        let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
+        let vfs = Vfs::new(game.sources().to_vec())?;
+        let name = "fridge_running_norm_lp";
+        // The profile's own setting only has to be a valid level; both
+        // sides of the event's threshold are checked explicitly.
+        assert!(mixer_quality().is_some_and(|q| (1..=3).contains(&q)));
+        assert!(matches!(
+            resolve(&vfs, name, Some(1))?,
+            Source::QualityRejected
+        ));
+        let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
+            anyhow::bail!("expected the installed resident voice at high quality")
+        };
+        assert_eq!(voice.gain, 0.15);
+        let mut mixer = ObjectSounds::default();
+        let handle = mixer.reserve_event(7, name, true);
+        assert!(mixer.play_resident(7, handle, voice.next_clip(), voice.gain));
+        let mut start = [[0.; 2]; 1024];
+        mixer.render(&mut start);
+        assert!(start.iter().any(|frame| frame[0] != 0.));
+        // Two complete 57,567-frame loops are exactly 172,701 mixer frames.
+        mixer.advance_frames(172_701 - start.len() as u64);
+        let mut repeated = [[0.; 2]; 1024];
+        mixer.render(&mut repeated);
+        assert_eq!(repeated, start);
+        Ok(())
+    }
+
+    fn tuning_record(properties: &[(u32, u16, u16, &[u8])]) -> Vec<u8> {
+        let mut bytes = (properties.len() as u32).to_be_bytes().to_vec();
+        for (key, kind, flags, value) in properties {
+            bytes.extend(key.to_be_bytes());
+            bytes.extend(kind.to_be_bytes());
+            bytes.extend(flags.to_be_bytes());
+            bytes.extend(*value);
+        }
+        bytes
+    }
+
+    fn parent_value(instance: u64) -> Vec<u8> {
+        let mut value = instance.to_le_bytes().to_vec();
+        value.extend(u32::MAX.to_le_bytes());
+        value.extend(0u32.to_le_bytes());
+        value
+    }
+
+    #[test]
+    fn one_shot_samples_play_once_and_complete_the_event() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("door_test_close");
+        let sample = Tgi {
+            type_id: AUDIO_SNR,
+            group: event.group,
+            instance: 0x77,
+        };
+        let mut samples = 1u32.to_be_bytes().to_vec();
+        samples.extend(16u32.to_be_bytes());
+        samples.extend(sample.instance.to_le_bytes());
+        samples.extend(u32::MAX.to_le_bytes());
+        samples.extend(0u32.to_le_bytes());
+        let record = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.5f32.to_be_bytes()),
+            (0x701E_D91E, 0x03E8, 0x009C, &samples),
+        ]);
+        // Mono XAS at 48 kHz without the loop flag: 100 frames, one packet.
+        let mut snr = Vec::new();
+        for word in [0x0400_bb80u32, 100, 84, 100] {
+            snr.extend(word.to_be_bytes());
+        }
+        snr.resize(92, 0);
+        snr[17] = 0x40;
+        let mut package = PackageWriter::new();
+        package.add(event, &record, false)?;
+        package.add(sample, &snr, false)?;
+        let file = scratch.path().join("one_shot.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let Source::Resident(voice) = resolve(&vfs, "door_test_close", Some(1))? else {
+            panic!("a one-shot sample resolves to a resident voice");
+        };
+        assert_eq!(voice.gain, 0.5);
+        // Without voice-limit properties the event keeps the defaults.
+        assert_eq!(voice.polyphony, oh_audio::Polyphony::default());
+        let mut sounds = ObjectSounds::default();
+        let handle = sounds.reserve_event(7, "door_test_close", false);
+        assert!(sounds.play_resident(7, handle, voice.next_clip(), voice.gain));
+        let mut frames = vec![[0f32; 2]; 120];
+        sounds.render(&mut frames);
+        // The first frame carries the sample; after 100 frames the voice is
+        // gone and its handle is free again.
+        assert!(frames[0][0] != 0.);
+        assert!(frames[100..].iter().all(|f| *f == [0., 0.]));
+        assert_eq!(sounds.reserve(8, "next"), handle + 1);
+        sounds.advance_frames(1);
+        assert!(!sounds.stop_handle(handle));
+        Ok(())
+    }
+
+    fn strings(texts: &[&str]) -> Vec<u8> {
+        let mut value = (texts.len() as u32).to_be_bytes().to_vec();
+        value.extend(16u32.to_be_bytes());
+        for text in texts {
+            value.extend((text.len() as u32).to_be_bytes());
+            value.extend(text.as_bytes());
+        }
+        value
+    }
+
+    #[test]
+    fn ambient_layers_follow_the_world_list() -> Result<()> {
+        use oh_audio::ambience::{Placement, Target};
+        use oh_formats::audio_layers::name_hash;
+        let scratch = tempfile::tempdir()?;
+        let manager = tuning_record(&[
+            (
+                name_hash("layers"),
+                0x12,
+                0x009C,
+                &strings(&["layer_plain"]),
+            ),
+            (
+                name_hash("layers_IslaParadiso_seasons"),
+                0x12,
+                0x009C,
+                &strings(&["layer_rain", "layer_missing", "layer_plain"]),
+            ),
+        ]);
+        let mut sound = 1u32.to_be_bytes().to_vec();
+        sound.extend(16u32.to_be_bytes());
+        sound.extend(parent_value(0xC0FFEE));
+        let curve = {
+            let mut v = 4u32.to_be_bytes().to_vec();
+            v.extend(4u32.to_be_bytes());
+            for x in [0f32, 1., 1., 0.] {
+                v.extend(x.to_be_bytes());
+            }
+            v
+        };
+        let rain = tuning_record(&[
+            (
+                name_hash("type"),
+                0x0A,
+                0,
+                &name_hash("global").to_be_bytes(),
+            ),
+            (name_hash("sound"), 0x03E8, 0x001C, &sound),
+            (name_hash("delay"), 0x0D, 0, &1f32.to_be_bytes()),
+            (name_hash("polyphony"), 0x0D, 0, &1f32.to_be_bytes()),
+            (
+                name_hash("primitives"),
+                0x12,
+                0x009C,
+                &strings(&["isenabled:israin", "isenabled:undersea:underseacurve"]),
+            ),
+            (name_hash("underseacurve"), 0x0D, 0x009C, &curve),
+        ]);
+        let plain = tuning_record(&[(name_hash("gain"), 0x0D, 0, &1f32.to_be_bytes())]);
+        let mut package = PackageWriter::new();
+        package.add(audio_tuning::event_key("ambiencemanager"), &manager, false)?;
+        package.add(audio_tuning::event_key("layer_rain"), &rain, false)?;
+        package.add(audio_tuning::event_key("layer_plain"), &plain, false)?;
+        let file = scratch.path().join("ambience.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let layers = ambient_layers(&vfs, Some("IslaParadiso"), &["_seasons"])?;
+        // The missing name and the record that is not a layer are skipped.
+        assert_eq!(layers.len(), 1);
+        let layer = &layers[0];
+        assert_eq!(layer.placement, Placement::Global);
+        assert_eq!(
+            (layer.event, layer.delay, layer.polyphony),
+            (0xC0FFEE, 1., 1)
+        );
+        assert_eq!(layer.switches.len(), 2);
+        assert!(layer.switches.iter().all(|s| s.target == Target::Enabled));
+        assert!(layer.switches[0].curve.is_none());
+        assert_eq!(
+            layer.switches[1].curve.as_ref().map(|c| c.evaluate(1.)),
+            Some(0.)
+        );
+        // Another world falls back to the plain list.
+        assert!(ambient_layers(&vfs, Some("Riverview"), &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_copies_are_found_by_instance_in_package_priority() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("stove_test");
+        let pack = Tgi {
+            group: 0x7800_0000 | event.group,
+            ..event
+        };
+        let parent = Tgi {
+            instance: 0x91,
+            ..pack
+        };
+        let gain = |value: f32| (0x25DF_0108u32, 0x0Du16, 0u16, value.to_be_bytes().to_vec());
+        let encode = |r: &[(u32, u16, u16, Vec<u8>)]| {
+            tuning_record(
+                &r.iter()
+                    .map(|(k, t, f, v)| (*k, *t, *f, v.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let parent_ref = (0x5F63_17D5u32, 0x03E8u16, 0x001Cu16, {
+            let mut v = 1u32.to_be_bytes().to_vec();
+            v.extend(16u32.to_be_bytes());
+            v.extend(parent_value(parent.instance));
+            v
+        });
+        let write = |name: &str, entries: &[(Tgi, Vec<u8>)]| -> Result<std::path::PathBuf> {
+            let mut package = PackageWriter::new();
+            for (key, bytes) in entries {
+                package.add(*key, bytes, false)?;
+            }
+            let file = scratch.path().join(name);
+            std::fs::write(&file, package.finish()?)?;
+            Ok(file)
+        };
+        let base = write("base.package", &[(event, encode(&[gain(0.5)]))])?;
+        // The pack's copy lives in its own group and inherits its gain from
+        // a parent that only the pack carries; an unreadable copy in an
+        // even higher package is passed over.
+        let addon = write(
+            "addon.package",
+            &[
+                (pack, encode(std::slice::from_ref(&parent_ref))),
+                (parent, encode(&[gain(0.25)])),
+            ],
+        )?;
+        let broken = write(
+            "broken.package",
+            &[(
+                Tgi {
+                    group: 0x0800_0000 | event.group,
+                    ..event
+                },
+                vec![0, 0, 0, 9],
+            )],
+        )?;
+        let vfs = Vfs::new(vec![
+            PackageSource::new(&base, 0),
+            PackageSource::new(&addon, 10),
+            PackageSource::new(&broken, 20),
+        ])?;
+        let EventStream::Present(found) = event_stream(&vfs, "stove_test")? else {
+            panic!("the pack's copy is found");
+        };
+        assert_eq!(found.tgi(), pack);
+        let tuning = inherited(&vfs, event)?.context("parent in the pack's group")?;
+        assert_eq!(tuning.gain, Some(0.25));
+        // Without the pack the base copy is the event again.
+        let vfs = Vfs::new(vec![PackageSource::new(&base, 0)])?;
+        let tuning = inherited(&vfs, pack)?.context("base copy by instance")?;
+        assert_eq!(tuning.gain, Some(0.5));
+        Ok(())
+    }
+
+    #[test]
+    fn a_parent_that_no_package_supplies_ends_the_chain() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("orphan_test");
+        let mut parent = 1u32.to_be_bytes().to_vec();
+        parent.extend(16u32.to_be_bytes());
+        parent.extend(parent_value(0x5150));
+        let record = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.75f32.to_be_bytes()),
+            (0x5F63_17D5, 0x03E8, 0x001C, &parent),
+        ]);
+        let mut package = PackageWriter::new();
+        package.add(event, &record, false)?;
+        let file = scratch.path().join("orphan.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let tuning = inherited(&vfs, event)?.context("own properties remain")?;
+        assert_eq!(tuning.gain, Some(0.75));
+        assert_eq!(tuning.parent, None);
+        assert_eq!(tuning.max_distance, None);
+        Ok(())
+    }
+
+    /// Every installed audio record in the audio group of any pack is
+    /// looked up by instance; prints only counts.
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_events_resolve_across_expansion_groups() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        let base = audio_tuning::event_key("");
+        let instances: std::collections::BTreeSet<u64> = vfs
+            .iter_type(base.type_id)
+            .filter(|r| r.tgi().group & 0x00FF_FFFF == base.group)
+            .map(|r| r.tgi().instance)
+            .collect();
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let mut broken = std::collections::BTreeMap::<String, (usize, u64)>::new();
+        for &instance in &instances {
+            let key = Tgi { instance, ..base };
+            let exact_only = vfs.instance_matches(base.type_id, instance).len() == 1
+                && vfs.get(&key).is_some_and(|r| vfs.read(&r).is_ok());
+            *counts.entry("exact key only").or_default() += usize::from(exact_only);
+            let found = match catalog_record(&vfs, key)? {
+                CatalogRecord::Deleted => "deleted",
+                CatalogRecord::Missing => "missing",
+                CatalogRecord::Present(resource, _) => {
+                    if resource.tgi().group != base.group {
+                        *counts.entry("pack copy wins").or_default() += 1;
+                    }
+                    match inherited(&vfs, resource.tgi()) {
+                        Ok(Some(tuning)) => match tuning.samples.as_deref() {
+                            Some(samples) if !samples.is_empty() => {
+                                let at = |group| {
+                                    samples.iter().all(|sample| {
+                                        vfs.get(&Tgi {
+                                            type_id: AUDIO_SNR,
+                                            group,
+                                            instance: sample.instance,
+                                        })
+                                        .is_some()
+                                    })
+                                };
+                                let elsewhere = || {
+                                    samples.iter().all(|sample| {
+                                        !vfs.instance_matches(AUDIO_SNR, sample.instance).is_empty()
+                                    })
+                                };
+                                if at(resource.tgi().group) {
+                                    "samples in record group"
+                                } else if at(base.group) {
+                                    "samples only in base group"
+                                } else if elsewhere() {
+                                    "samples in another group"
+                                } else {
+                                    "samples missing"
+                                }
+                            }
+                            _ => "no samples",
+                        },
+                        Ok(None) => "property set parent",
+                        Err(error) => {
+                            let reason = format!("{error:#}");
+                            let seen = broken.entry(reason).or_insert((0, instance));
+                            seen.0 += 1;
+                            "broken parent chain"
+                        }
+                    }
+                }
+            };
+            *counts.entry(found).or_default() += 1;
+        }
+        println!("{} instances: {counts:?}", instances.len());
+        for (reason, (count, first)) in &broken {
+            println!("broken chain: {count} x {reason} (first {first:016X})");
+        }
+        assert!(broken.is_empty());
+        Ok(())
+    }
+
+    /// Every installed world list resolves; prints only counts.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn installed_listener_curves_load() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        let curves = listener_curves(&vfs)?;
+        let unit = crate::ambient_probes::unit_curve();
+        let authored = [&curves.forward, &curves.height, &curves.focus_shift]
+            .into_iter()
+            .filter(|curve| (curve.evaluate(3.) - unit.evaluate(3.)).abs() > 1e-6)
+            .count();
+        println!("{authored} of 3 listener curves authored");
+        assert_eq!(authored, 3);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_ambient_layers_parse() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        for world in [
+            None,
+            Some("Bridgeport"),
+            Some("France"),
+            Some("China"),
+            Some("Egypt"),
+            Some("IslaParadiso"),
+            Some("OasisLanding"),
+        ] {
+            let layers = ambient_layers(&vfs, world, &["_pets", "_seasons"])?;
+            let distributed = layers
+                .iter()
+                .filter(|l| {
+                    matches!(
+                        l.placement,
+                        oh_audio::ambience::Placement::Distributed { .. }
+                    )
+                })
+                .count();
+            let switches: usize = layers.iter().map(|l| l.switches.len()).sum();
+            println!(
+                "{world:?}: {} layers, {distributed} distributed, {switches} switches",
+                layers.len()
+            );
+            assert!(!layers.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn voice_limits_follow_the_tuning() {
+        let tuning = |polyphony, mode, is_virtual| audio_tuning::Tuning {
+            polyphony,
+            polyphony_mode: mode,
+            is_virtual,
+            ..Default::default()
+        };
+        let limit = |limit, steal, virtual_voice| oh_audio::Polyphony {
+            limit,
+            steal,
+            virtual_voice,
+            ..Default::default()
+        };
+        let polyphony = |tuning: &audio_tuning::Tuning| polyphony(tuning, u32::MAX);
+        assert_eq!(polyphony(&tuning(None, None, None)), limit(2, false, false));
+        assert_eq!(
+            polyphony(&tuning(Some(4), Some(audio_tuning::POLYPHONY_STEAL), None)),
+            limit(4, true, false)
+        );
+        assert_eq!(
+            polyphony(&tuning(
+                Some(1),
+                Some(audio_tuning::POLYPHONY_BLOCK),
+                Some(true)
+            )),
+            limit(1, false, true)
+        );
+        // Any mode other than blocking steals.
+        assert!(polyphony(&tuning(None, Some(0x1234), Some(false))).steal);
+    }
+
+    #[test]
+    fn the_type_limit_comes_from_the_polyphony_record_by_quality() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let footstep = audio_tuning::SOUND_TYPES[2];
+        let mut row = 3u32.to_be_bytes().to_vec();
+        row.extend(4u32.to_be_bytes());
+        for value in [2u32, 4, 10] {
+            row.extend(value.to_be_bytes());
+        }
+        let table = tuning_record(&[(footstep, 0x000A, 0x009C, &row)]);
+        let mut package = PackageWriter::new();
+        package.add(audio_tuning::event_key("polyphony"), &table, false)?;
+        let file = scratch.path().join("polyphony.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let steps = audio_tuning::Tuning {
+            sound_type: Some(footstep),
+            ..Default::default()
+        };
+        assert_eq!(type_limit(&vfs, &steps, Some(1))?, 2);
+        assert_eq!(type_limit(&vfs, &steps, Some(3))?, 10);
+        assert_eq!(type_limit(&vfs, &steps, None)?, u32::MAX);
+        // The default type has no entry in this table.
+        let plain = audio_tuning::Tuning::default();
+        assert_eq!(type_limit(&vfs, &plain, Some(2))?, u32::MAX);
+        let limits = polyphony(&steps, 4);
+        assert_eq!((limits.sound_type, limits.type_limit), (2, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn child_properties_override_inherited_ones_through_the_parent_chain() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("fountain_test");
+        let middle = Tgi {
+            instance: 0x35,
+            ..event
+        };
+        let root = Tgi {
+            instance: 0x83,
+            ..event
+        };
+        let float = |key: u32, value: f32| (key, 0x0D, 0, value.to_be_bytes().to_vec());
+        let child = [
+            float(0x0359_3710, 40.),
+            (0x5F63_17D5, 0x03E8, 0x001C, {
+                let mut v = 1u32.to_be_bytes().to_vec();
+                v.extend(16u32.to_be_bytes());
+                v.extend(parent_value(middle.instance));
+                v
+            }),
+            (0x6DD0_8218, 1, 0, vec![1]),
+        ];
+        let middle_record = [
+            float(0x25DF_0108, 0.065),
+            float(0x0359_3710, 30.),
+            (0x5F63_17D5, 0x03E8, 0x001C, {
+                let mut v = 1u32.to_be_bytes().to_vec();
+                v.extend(16u32.to_be_bytes());
+                v.extend(parent_value(root.instance));
+                v
+            }),
+        ];
+        let root_record = [
+            float(0x25DF_0108, 1.),
+            float(0x0F61_6B72, 2.),
+            float(0x2406_A047, 1.),
+            (0x12D2_A4D4, 1, 0, vec![1]),
+        ];
+        let encode = |r: &[(u32, u16, u16, Vec<u8>)]| {
+            tuning_record(
+                &r.iter()
+                    .map(|(k, t, f, v)| (*k, *t, *f, v.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut package = PackageWriter::new();
+        package.add(event, &encode(&child), false)?;
+        package.add(middle, &encode(&middle_record), false)?;
+        package.add(root, &encode(&root_record), false)?;
+        let file = scratch.path().join("chain.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let tuning = inherited(&vfs, event)?.context("chain resolves")?;
+        assert_eq!(tuning.gain, Some(0.065));
+        assert_eq!(tuning.max_distance, Some(40.));
+        assert_eq!(tuning.min_distance, Some(2.));
+        assert_eq!(
+            spatial(&tuning, Some(1)),
+            Some(Some(oh_audio::Spatial::new(2., 40., 1., true)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plays_roll_their_probability_then_their_random_gain() {
+        let rolls = |values: &'static [f32]| {
+            let mut values = values.iter().copied();
+            move || values.next().unwrap()
+        };
+        assert_eq!(roll(1., None, 0.5, rolls(&[1.])), Some(0.5));
+        assert_eq!(roll(0.6, None, 0.5, rolls(&[0.6])), Some(0.5));
+        assert_eq!(roll(0.6, None, 0.5, rolls(&[0.61])), None);
+        let gain = roll(1., Some([0.5, 1.5]), 2., rolls(&[0., 0.25])).unwrap();
+        assert!((gain - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deck_plays_every_sample_once_per_order_without_an_immediate_repeat() {
+        let mut deck = Deck::new(3, 0x7275_DE18_2177_B72A);
+        let mut previous = None;
+        for _ in 0..40 {
+            let mut round = Vec::new();
+            for _ in 0..3 {
+                let index = deck.draw();
+                assert_ne!(Some(index), previous);
+                previous = Some(index);
+                round.push(index);
+            }
+            // Each order wraps from its starting entry, so it plays all three.
+            round.sort_unstable();
+            assert_eq!(round, [0, 1, 2]);
+        }
+        let mut single = Deck::new(1, 5);
+        assert!((0..5).all(|_| single.draw() == 0));
+    }
+
+    #[test]
+    fn a_sample_resolves_in_its_expansion_audio_group() {
+        assert_eq!(sample_group(0), 0x0014_07EC);
+        assert_eq!(sample_group(0x5800_0000), 0x5814_07EC);
+        // Bits outside the expansion field and the audio group are dropped.
+        assert_eq!(sample_group(0x0000_0013), 0x0014_07EC);
+        assert_eq!(sample_group(0xFFFF_FFFF), 0xF814_07EC);
+    }
+
+    #[test]
+    fn a_missing_swarm_envelope_property_is_an_instant_ramp() -> Result<()> {
+        assert_eq!(envelope_frames(None)?, 0);
+        assert_eq!(
+            envelope_frames(Some(0.5))?,
+            u64::from(oh_audio::SAMPLE_RATE) / 2
+        );
+        assert!(envelope_frames(Some(-1.)).is_err());
+        assert!(envelope_frames(Some(f32::NAN)).is_err());
+        Ok(())
+    }
+}

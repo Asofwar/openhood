@@ -66,6 +66,20 @@ fn sample(flags: u32) -> Vec<u8> {
 }
 
 #[test]
+fn suppression_marker_preserves_metadata_and_raw_storage() {
+    let mut bytes = sample(0);
+    // Second row's expanded size, after the index flags and first eight-word row.
+    put_word(&mut bytes, 99 + 4 * (1 + 8 + 6), u32::MAX);
+    let package = Package::from_bytes(bytes).unwrap();
+    let entry = &package.entries()[1];
+    assert!(!entry.has_stream());
+    assert_eq!(package.raw(entry).unwrap(), &[0xc3]);
+    assert!(
+        matches!(package.read(entry), Err(DbpfError::NoResourceStream(key)) if key == entry.tgi)
+    );
+}
+
+#[test]
 fn reads_each_shared_key_layout() {
     for flags in 0..8 {
         let package = Package::from_bytes(sample(flags)).unwrap();

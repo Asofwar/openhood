@@ -1,5 +1,7 @@
 //! Read-only world package indexing for the managed bootstrap.
 
+#[cfg(native_stubs)]
+use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};
 use std::panic::catch_unwind;
@@ -11,23 +13,44 @@ use oh_dbpf::Package;
 use oh_formats::{lot, types};
 use oh_vfs::GameInstall;
 
+#[cfg(native_stubs)]
+use crate::save_slot::IndexedSaveSlot;
+
 struct IndexedWorld {
     path: PathBuf,
     entries: usize,
-    lot_locations: usize,
-    lot_descriptions: usize,
+    lots: WorldLots,
+}
+
+pub(crate) struct WorldLots {
+    pub(crate) lot_locations: usize,
+    pub(crate) lot_descriptions: usize,
+}
+
+enum LoadRequest {
+    InstalledWorld,
+    SelectedSave,
 }
 
 /// The outcome of the most recent world request. Each request replaces it,
-/// so a later transition (travel, returning to the menu) indexes its own world.
-static WORLD_LOAD: Mutex<Option<Result<IndexedWorld>>> = Mutex::new(None);
+/// so a later transition (travel, returning to the menu) resolves its own world.
+static WORLD_LOAD: Mutex<Option<Result<LoadRequest>>> = Mutex::new(None);
 
-/// Resolves an installed world request and indexes the selected package.
-pub(crate) fn request(name: &str) {
+/// Resolves a world transition: the configured save slot, or an installed
+/// world whose package is indexed.
+pub(crate) fn request(name: &std::ffi::OsStr) {
     // Clear the previous outcome first so status polling never reports a
-    // finished stale world while this request is still indexing.
+    // finished stale world while this request is still resolving.
     store(None);
-    let outcome = catch_unwind(|| index_world(name))
+    #[cfg(native_stubs)]
+    let selected_save = crate::save_handles::configured_slot_matches(name);
+    #[cfg(not(native_stubs))]
+    let selected_save = false;
+    if selected_save {
+        store(Some(Ok(LoadRequest::SelectedSave)));
+        return;
+    }
+    let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("world indexing panicked")));
     match &outcome {
         Ok(world) => {
@@ -37,8 +60,8 @@ pub(crate) fn request(name: &str) {
                 "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
                 name.to_string_lossy(),
                 world.entries,
-                world.lot_locations,
-                world.lot_descriptions
+                world.lots.lot_locations,
+                world.lots.lot_descriptions
             );
         }
         Err(error) => {
@@ -48,22 +71,25 @@ pub(crate) fn request(name: &str) {
             );
         }
     }
-    store(Some(outcome));
+    store(Some(outcome.map(|_| LoadRequest::InstalledWorld)));
 }
 
-fn store(outcome: Option<Result<IndexedWorld>>) {
+fn store(outcome: Option<Result<LoadRequest>>) {
     // A poisoned lock only means an earlier writer panicked; the slot is
     // overwritten wholesale, so its previous contents are irrelevant.
     *WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
 }
 
 /// Returns 0 while no request has finished, 1 when the latest request indexed
-/// its package, or -1 when it failed.
+/// an installed world, 2 for the selected save, or -1 when it failed.
 #[no_mangle]
 pub extern "system" fn oh_world_load_status() -> i32 {
+    #[cfg(feature = "tracy")]
+    let _profile = crate::profile::native_call("oh-scriptcore::oh_world_load_status");
     match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
         None => 0,
-        Some(Ok(_)) => 1,
+        Some(Ok(LoadRequest::InstalledWorld)) => 1,
+        Some(Ok(LoadRequest::SelectedSave)) => 2,
         Some(Err(_)) => -1,
     }
 }
@@ -82,6 +108,64 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
     );
     let package =
         Package::open(&path).with_context(|| format!("open world package {}", path.display()))?;
+    let lots = index_lots(&package)?;
+    Ok(IndexedWorld {
+        path,
+        entries: package.entries().len(),
+        lots,
+    })
+}
+
+/// Opens the installed counterpart of a save after confirming shared lot keys.
+#[cfg(native_stubs)]
+pub(crate) fn open_saved_world_base(slot: &IndexedSaveSlot) -> Result<Package> {
+    let name = slot
+        .active_world_name()
+        .context("save world file has no installed-world name")?;
+    let root = env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|path| !path.is_empty())
+        .context("set OPENHOOD_GAME_DIR")?;
+    let root = PathBuf::from(root).canonicalize()?;
+    let user_dir = env::var_os("OPENHOOD_USER_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).canonicalize())
+        .transpose()?;
+    let user_worlds = user_dir.as_ref().map(|path| path.join("InstalledWorlds"));
+    let install = GameInstall::discover_with_user_content(&root, user_dir.as_deref())?;
+    let paths = install.sources().iter().map(|source| source.path());
+    let path = select_world(
+        name,
+        paths.filter(|path| {
+            path.starts_with(&root)
+                || user_worlds
+                    .as_ref()
+                    .is_some_and(|dir| path.starts_with(dir))
+        }),
+    )?
+    .canonicalize()?;
+    ensure!(
+        path.starts_with(&root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
+        "saved world source is outside the configured world directories"
+    );
+    let package = Package::open(&path).context("open the save's installed world")?;
+    let installed: HashSet<_> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .map(|entry| entry.tgi)
+        .collect();
+    ensure!(
+        slot.active_world()
+            .entries()
+            .iter()
+            .any(|entry| installed.contains(&entry.tgi)),
+        "the save and installed world share no lot descriptors"
+    );
+    Ok(package)
+}
+
+/// Counts lot locations and validates each lot descriptor in a world package.
+pub(crate) fn index_lots(package: &Package) -> Result<WorldLots> {
     let mut lot_locations = 0;
     let mut lot_descriptions = 0;
     for entry in package.entries() {
@@ -98,9 +182,7 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
             _ => {}
         }
     }
-    Ok(IndexedWorld {
-        path,
-        entries: package.entries().len(),
+    Ok(WorldLots {
         lot_locations,
         lot_descriptions,
     })
@@ -145,15 +227,12 @@ mod tests {
 
     #[test]
     fn a_later_request_replaces_the_previous_outcome() {
-        store(Some(Ok(IndexedWorld {
-            path: PathBuf::from("Earlier.world"),
-            entries: 1,
-            lot_locations: 0,
-            lot_descriptions: 0,
-        })));
+        store(Some(Ok(LoadRequest::InstalledWorld)));
         assert_eq!(oh_world_load_status(), 1);
+        store(Some(Ok(LoadRequest::SelectedSave)));
+        assert_eq!(oh_world_load_status(), 2);
         // An invalid selection fails before any filesystem access.
-        request("");
+        request(std::ffi::OsStr::new(""));
         assert_eq!(oh_world_load_status(), -1);
         store(None);
         assert_eq!(oh_world_load_status(), 0);

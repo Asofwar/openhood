@@ -24,19 +24,35 @@ pub struct Material {
 pub struct Object {
     pub name_key: u64,
     pub internal_name: String,
+    /// The version 0x16 instance name, read before the common block; empty
+    /// in older records. TS3W keeps it apart from the internal name.
+    pub instance_name: String,
     pub price: f32,
     pub show_in_catalog: bool,
+    /// First word of the placement block: the object's placement flags.
+    pub object_flags: u32,
+    /// Secondary OBJD flags introduced in version 0x1A, including snow exclusion.
+    pub secondary_flags: u32,
     pub function_categories: u32,
     pub room_categories: u32,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
+    /// Building surface affected when the object leaves or reaches a spatial configuration.
+    pub cutout: Option<Cutout>,
+    /// Name hash of the ambient emitter type the object registers with the
+    /// world sound ambience (such as `tree`); zero for none. The word follows
+    /// the wall cutout rows, the script flag and the diagonal model index.
+    pub ambience: u32,
     /// The sole nonzero SpeedTree key in the catalog record, if present.
     pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
-    pub wall_cutouts: Vec<WallCutout>,
+    pub wall_cutouts: Vec<DirectedWallCutout>,
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
     pub wall_placement: u32,
+    /// The last of the 64-bit masks before the build categories, which the
+    /// lot placement test reads with the word after the extended keys.
+    pub placement_masks: u64,
 }
 
 /// OnWall (`0x4000`), WallAtMinZEdge (`0x0002`) and CanBeMovedUpDownOnWall (`0x20000`), as
@@ -47,11 +63,24 @@ pub const LOWERED_WITH_WALL: u32 = 0x0002_4002;
 /// Observed on every fence gate and on no door or window.
 pub const FENCE_GATE: u32 = 0x1000;
 
-/// One wall mask and the four placement coordinates stored with it.
-#[derive(Debug, Clone, Copy)]
-pub struct WallCutout {
-    pub bounds: [f32; 4],
-    pub level_offset: i32,
+/// Catalog-controlled opening in a building surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutout {
+    Wall,
+    Floor,
+}
+
+/// One directed wall cutout segment in catalog coordinates.
+///
+/// TS3W reads the fifth word as a mode, not as a level offset: the cutout applies on
+/// the object's own level. Every row in the installed catalogs has mode 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectedWallCutout {
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub mode: u32,
+    pub mask_key_index: u32,
+    /// The wall mask resolved from the key index, if it names a resource.
     pub mask: Option<Tgi>,
 }
 
@@ -71,11 +100,49 @@ impl Object {
 
 /// Reads catalog fields, the object key and material presets from a PC OBJD.
 pub fn parse(data: &[u8]) -> Result<Object, Error> {
+    parse_catalog(data, true)
+}
+
+/// Reads an OBJD's indexed model link without decoding its material presets.
+pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    Ok(parse_catalog(data, false)?.model_link)
+}
+
+/// Reads the spatial cutout selector without decoding material presets.
+pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
+    Ok(parse_catalog(data, false)?.cutout)
+}
+
+/// Reads the directed cutout rows in their serialized order.
+pub fn wall_cutouts(data: &[u8]) -> Result<Vec<DirectedWallCutout>, Error> {
+    Ok(parse_catalog(data, false)?.wall_cutouts)
+}
+
+/// Reads the ambient emitter type without decoding material presets.
+pub fn ambience(data: &[u8]) -> Result<u32, Error> {
+    Ok(parse_catalog(data, false)?.ambience)
+}
+
+/// VisualState uses bit thirteen of the secondary catalog flags when restoring snow.
+pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 13) != 0)
+}
+
+/// TS3W builds a lot's greenhouse around an object whose catalog entry has
+/// bit 17 of the secondary flags (`0xB01FC0`).
+pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
+}
+
+fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
     for _ in 0..material_count {
-        materials.push(parse_material(&mut body)?);
+        let preset = material_preset(&mut body)?;
+        if decode_presets {
+            materials.push(parse_material(preset)?);
+        }
     }
     let instance_name = if version >= 0x16 {
         body.catalog_string()?
@@ -87,7 +154,7 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
     body.skip(8)?; // Description key.
     let mut internal_name = body.catalog_string()?;
     if internal_name.is_empty() {
-        internal_name = instance_name;
+        internal_name = instance_name.clone();
     }
     body.catalog_bytes()?; // Description.
     let price = f32::from_bits(body.word()?);
@@ -104,25 +171,43 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
 
     let model_link = lookup(&keys, body.count()?)?;
     let placement = body.take(if version >= 0x1a { 24 } else { 20 })?;
+    let object_flags = u32::from_le_bytes(std::array::from_fn(|i| placement[i]));
+    let secondary_flags = if version >= 0x1a {
+        u32::from_le_bytes(std::array::from_fn(|i| placement[4 + i]))
+    } else {
+        0
+    };
     let wall_placement =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let cutouts = usize::from(body.byte()?);
-    let mut wall_cutouts = Vec::with_capacity(cutouts);
-    for _ in 0..cutouts {
-        let mut float = || body.word().map(f32::from_bits);
-        let bounds = [float()?, float()?, float()?, float()?];
-        let level_offset = body.word()? as i32;
-        let index = body.count()?;
-        wall_cutouts.push(WallCutout {
-            bounds,
-            level_offset,
-            mask: lookup(&keys, index).ok().flatten(),
-        });
-    }
-    body.skip(9)?; // Script flag, diagonal key and ambience.
+    let wall_cutouts = body
+        .take(cutouts * 24)?
+        .chunks_exact(24)
+        .map(|row| {
+            let mut row = Reader(row);
+            let mut point = || Ok([f32::from_bits(row.word()?), f32::from_bits(row.word()?)]);
+            let start = point()?;
+            let end = point()?;
+            if !start.into_iter().chain(end).all(f32::is_finite) {
+                return Err(Error::Invalid("wall cutout coordinates"));
+            }
+            let mode = row.word()?;
+            let mask_key_index = row.word()?;
+            Ok(DirectedWallCutout {
+                start,
+                end,
+                mode,
+                mask_key_index,
+                mask: lookup(&keys, mask_key_index as usize).ok().flatten(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    body.skip(5)?; // Script flag and diagonal model index.
+    let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
-    body.skip(if version >= 0x1c { 24 } else { 16 })?;
+    body.skip(if version >= 0x1c { 16 } else { 8 })?;
+    let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
     let build_categories = body.word()?;
     let mut plants = keys
         .into_iter()
@@ -133,16 +218,28 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
     Ok(Object {
         name_key,
         internal_name,
+        instance_name,
         price,
         show_in_catalog,
+        object_flags,
+        secondary_flags,
         function_categories,
         room_categories,
         build_categories,
         model_link,
+        cutout: if cutouts > 0 {
+            Some(Cutout::Wall)
+        } else if object_flags & (1 << 25) != 0 {
+            Some(Cutout::Floor)
+        } else {
+            None
+        },
+        ambience,
         speedtree,
         materials,
         wall_cutouts,
         wall_placement,
+        placement_masks,
     })
 }
 
@@ -200,30 +297,144 @@ fn catalog_tail(body: Reader<'_>, length: usize) -> Result<Reader<'_>, Error> {
 
 /// Reads the modelKey property of a version 7 OBJK without executing its script.
 pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let mut model = None;
+    read_objk(data, |name, property, keys| {
+        if let (b"modelKey", ObjkProperty::Reference(index)) = (name, property) {
+            model = lookup(keys, index)?;
+        }
+        Ok(())
+    })?;
+    Ok(model)
+}
+
+/// Name hashes of the two Footprint resource properties of an OBJK.
+///
+/// TS3W looks the properties up by the FNV-1 32-bit hash of the lowercased
+/// name (`0x945E90`): `footprintKey` gives the placement resource. No shipped
+/// OBJK names the second, slot resource, so it is matched by hash alone.
+pub const OBJK_FOOTPRINT_PROPERTIES: [u32; 2] = [0xff0f_8907, 0x389c_ed06];
+
+/// Reads the Footprint resources a version 7 OBJK names, placement first.
+pub fn parse_objk_footprint_keys(data: &[u8]) -> Result<[Option<Tgi>; 2], Error> {
+    let mut found = [None, None];
+    read_objk(data, |name, property, keys| {
+        let hash = name.iter().fold(0x811c_9dc5u32, |hash, byte| {
+            hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+        });
+        let Some(slot) = OBJK_FOOTPRINT_PROPERTIES
+            .iter()
+            .position(|&property| property == hash)
+        else {
+            return Ok(());
+        };
+        let ObjkProperty::Reference(index) = property else {
+            return Err(Error::Invalid("OBJK footprint key type"));
+        };
+        found[slot] = lookup(keys, index)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Reads the explicitly declared Slot resource of a version 7 OBJK.
+///
+/// An absent property permits a reference from VPXY. An explicit null reference
+/// is retained as `Some(None)`.
+pub fn parse_objk_slot_key(data: &[u8]) -> Result<Option<Option<Tgi>>, Error> {
+    let mut slot_key = None;
+    read_objk(data, |name, property, keys| {
+        if name.eq_ignore_ascii_case(b"slotKey") {
+            let ObjkProperty::Reference(index) = property else {
+                return Err(Error::Invalid("OBJK slot key type"));
+            };
+            if slot_key.replace(lookup(keys, index)?).is_some() {
+                return Err(Error::Invalid("duplicate OBJK slot key"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(slot_key)
+}
+
+/// Reads the catalog ScriptProxy class name from version 7 OBJK properties.
+pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
+    let mut class = None;
+    read_objk(data, |name, property, _| {
+        if name == b"scriptClass" {
+            let ObjkProperty::Text(value) = property else {
+                return Err(Error::Invalid("OBJK script class type"));
+            };
+            let value =
+                std::str::from_utf8(value).map_err(|_| Error::Invalid("OBJK UTF-8 string"))?;
+            if value.contains('\0') || class.replace(value).is_some() {
+                return Err(Error::Invalid("OBJK script class"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(class.filter(|value| !value.is_empty()))
+}
+
+enum ObjkProperty<'a> {
+    Text(&'a [u8]),
+    Reference(usize),
+    Number,
+}
+
+/// Tests whether the catalog object declares the component with this name hash.
+pub fn objk_has_component(data: &[u8], component: u32) -> Result<bool, Error> {
+    let (components, _, _) = objk_sections(data)?;
+    Ok(components
+        .chunks_exact(4)
+        .any(|id| id == component.to_le_bytes()))
+}
+
+/// Reads the byte that follows the OBJK properties. TS3W keeps it in the
+/// Model component: 1 marks the model `0x80000000` and 2 marks it
+/// `0x40000000`, which limits the physics box of terrain objects.
+pub fn parse_objk_visibility(data: &[u8]) -> Result<u8, Error> {
+    let mut tail = None;
+    read_objk_tail(data, |_, _, _| Ok(()), &mut tail)?;
+    tail.ok_or(Error::Truncated)
+}
+
+fn objk_sections(data: &[u8]) -> Result<(&[u8], Reader<'_>, Vec<Tgi>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     if version != 7 {
         return Err(Error::Invalid("OBJK version"));
     }
-    let components = usize::from(body.byte()?);
-    body.skip(components * 4)?;
-    let mut model = None;
+    let count = usize::from(body.byte()?);
+    Ok((body.take(count * 4)?, body, keys))
+}
+
+fn read_objk<'a>(
+    data: &'a [u8],
+    visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    read_objk_tail(data, visit, &mut None)
+}
+
+fn read_objk_tail<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], ObjkProperty<'a>, &[Tgi]) -> Result<(), Error>,
+    tail: &mut Option<u8>,
+) -> Result<(), Error> {
+    let (_, mut body, keys) = objk_sections(data)?;
     for _ in 0..body.byte()? {
         let name = body.objk_string()?;
-        match body.byte()? {
-            0 | 3 => {
-                body.objk_string()?;
+        let property = match body.byte()? {
+            0 | 3 => ObjkProperty::Text(body.objk_string()?),
+            1 | 2 => ObjkProperty::Reference(body.count()?),
+            4 => {
+                body.skip(4)?;
+                ObjkProperty::Number
             }
-            1 | 2 => {
-                let index = body.count()?;
-                if name == b"modelKey" {
-                    model = lookup(&keys, index)?;
-                }
-            }
-            4 => body.skip(4)?,
             _ => return Err(Error::Invalid("OBJK property type")),
-        }
+        };
+        visit(name, property, &keys)?;
     }
-    Ok(model)
+    *tail = body.byte().ok();
+    Ok(())
 }
 
 /// Reads model references in a VPXY payload or its RCOL container.
@@ -248,12 +459,29 @@ pub struct VisualReference {
 
 /// Reads indexed visual resources without filtering their types.
 pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error> {
-    let graph;
+    read_vpxy(data).map(|(references, _)| references)
+}
+
+/// Reads the model-space bounding box of a VPXY as its minimum and maximum
+/// corners. TS3W sizes an object's physics box from it.
+pub fn parse_vpxy_bounds(data: &[u8]) -> Result<[[f32; 3]; 2], Error> {
+    let (_, mut tail) = read_vpxy(data)?;
+    if tail.byte()? != 2 {
+        return Err(Error::Invalid("VPXY bounds tag"));
+    }
+    let mut bounds = [[0.0; 3]; 2];
+    for value in bounds.as_flattened_mut() {
+        *value = f32::from_le_bytes(tail.array()?);
+    }
+    Ok(bounds)
+}
+
+fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     let data = if data.starts_with(b"VPXY") {
         data
     } else {
-        graph = rcol::parse(data).map_err(|_| Error::Invalid("VPXY RCOL"))?;
-        graph
+        rcol::parse(data)
+            .map_err(|_| Error::Invalid("VPXY RCOL"))?
             .chunks
             .iter()
             .find(|chunk| chunk.data.starts_with(b"VPXY"))
@@ -283,16 +511,20 @@ pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error>
             _ => return Err(Error::Invalid("VPXY entry type")),
         }
     }
-    Ok(references)
+    Ok((references, body))
 }
 
-fn parse_material(body: &mut Reader<'_>) -> Result<Material, Error> {
+fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {
     if body.byte()? != 1 {
         body.skip(4)?;
     }
     let size = body.count()?;
-    let mut preset = Reader(body.take(size)?);
+    let preset = Reader(body.take(size)?);
     body.skip(4)?; // Preset trailer.
+    Ok(preset)
+}
+
+fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
     preset.skip(2)?;
     let (block, keys) = key_section(preset, false)?;
     parse_complate(block, &keys, false)
@@ -390,7 +622,6 @@ fn is_diffuse_input(name: ComplateString<'_>) -> bool {
         .any(|name| bytes.eq_ignore_ascii_case(name)),
     }
 }
-
 fn lookup(keys: &[Tgi], index: usize) -> Result<Option<Tgi>, Error> {
     if index == u32::MAX as usize || (index == 0 && keys.is_empty()) {
         return Ok(None);

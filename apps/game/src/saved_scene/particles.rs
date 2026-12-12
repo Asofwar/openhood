@@ -1,0 +1,397 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    io::{self, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_render::preview::{
+    wgpu, CameraView, ParticlePass, ParticleSprite, PixelLayout, PreparedTexture,
+};
+use oh_scriptcore::particle_frame::{
+    ParticlePacketV1, ParticlePacketV2, SetParticleViewV1, VisitParticleFrameV1,
+    VisitParticleFrameV2, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
+};
+use oh_ui::lot_data::viewer::OpenLot;
+
+#[derive(Clone, Copy)]
+pub(super) struct Source {
+    reader: Reader,
+    set_view: Option<SetParticleViewV1>,
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    V1(VisitParticleFrameV1),
+    V2(VisitParticleFrameV2),
+}
+
+impl Source {
+    pub(super) fn load(library: &libloading::Library) -> Result<Self> {
+        // SAFETY: the ScriptCore DLL defines these versioned function signatures.
+        unsafe {
+            let reader = match library.get::<VisitParticleFrameV2>(SYMBOL_V2) {
+                Ok(visitor) => Reader::V2(*visitor),
+                Err(_) => Reader::V1(
+                    *library
+                        .get::<VisitParticleFrameV1>(SYMBOL_V1)
+                        .context("find the live particle frame visitor")?,
+                ),
+            };
+            let set_view = library
+                .get::<SetParticleViewV1>(SET_VIEW_SYMBOL_V1)
+                .ok()
+                .map(|f| *f);
+            Ok(Self { reader, set_view })
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SceneParticles {
+    gpu: Option<ParticlePass>,
+    telemetry: FrameTelemetry,
+    reported_states: BTreeSet<(bool, bool, bool, bool)>,
+}
+
+#[derive(Default)]
+struct FrameTelemetry {
+    available: bool,
+    submitted: usize,
+    unsupported: usize,
+    unresolved: bool,
+}
+
+impl SceneParticles {
+    pub(super) fn prepare(
+        &mut self,
+        source: Source,
+        lot_id: u64,
+        lot: &OpenLot,
+        camera: &CameraView,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+    ) -> Result<Option<&ParticlePass>> {
+        if let (Some(set_view), Some(([x, y, z], [dx, dy, dz]))) =
+            (source.set_view, lot.camera_world_view(camera))
+        {
+            // The next simulation update selects its LOD using this world-space eye.
+            set_view(x, y, z, dx, dy, dz);
+        }
+        let Some(frame) = Frame::read(source.reader, lot_id, &|world, require_inside| {
+            lot.particle_position(world, require_inside)
+        })?
+        else {
+            self.telemetry = FrameTelemetry::default();
+            return Ok(None);
+        };
+        self.telemetry = FrameTelemetry {
+            available: true,
+            submitted: frame.sprites.len(),
+            unsupported: frame.unsupported,
+            unresolved: frame.unresolved_emitters,
+        };
+        if frame.sprites.is_empty() {
+            return Ok(None);
+        }
+        let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
+        gpu.prepare(device, queue, camera, &frame.sprites, &frame.images)?;
+        Ok(Some(gpu))
+    }
+
+    pub(super) fn report_completed(&mut self, lot_id: u64) {
+        let FrameTelemetry {
+            available,
+            submitted,
+            unsupported,
+            unresolved,
+        } = self.telemetry;
+        if self
+            .reported_states
+            .insert((available, submitted != 0, unsupported != 0, unresolved))
+        {
+            let _ = writeln!(io::stdout().lock(), "BOOT_STAGE\tSaved particle frame (lot {lot_id:016X}, available {available}, GPU submitted {submitted}, unsupported {unsupported}, unresolved emitters {unresolved})");
+        }
+    }
+}
+
+/// Owned image data and live particles for one published scene frame.
+#[derive(Default)]
+struct Frame {
+    sprites: Vec<ParticleSprite>,
+    images: BTreeMap<(u32, u32, u64), PreparedTexture>,
+    unsupported: usize,
+    unresolved_emitters: bool,
+}
+
+struct Collector<'a> {
+    lot_id: u64,
+    frame: Frame,
+    error: Option<anyhow::Error>,
+    visited: usize,
+    local_position: &'a dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
+}
+
+impl Frame {
+    fn read(
+        reader: Reader,
+        lot_id: u64,
+        local_position: &dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
+    ) -> Result<Option<Self>> {
+        let mut collector = Collector {
+            lot_id,
+            frame: Self::default(),
+            error: None,
+            visited: 0,
+            local_position,
+        };
+        let context = (&mut collector as *mut Collector<'_>).cast();
+        let count = match reader {
+            Reader::V1(read) => read(Some(visit), context),
+            Reader::V2(read) => read(Some(visit_v2), context),
+        };
+        if let Some(error) = collector.error {
+            return Err(error);
+        }
+        if count == -1 && collector.visited == 0 {
+            return Ok(None);
+        }
+        if count == -2 {
+            collector.frame.unresolved_emitters = true;
+            return Ok(Some(collector.frame));
+        }
+        ensure!(
+            usize::try_from(count).ok() == Some(collector.visited),
+            "incomplete native particle visit"
+        );
+        Ok(Some(collector.frame))
+    }
+}
+
+extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V1 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(packet)
+    });
+}
+
+extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V2 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(&packet.base)
+    });
+}
+
+fn receive(context: *mut c_void, push: impl FnOnce(&mut Collector<'_>) -> Result<()>) {
+    // SAFETY: our reader makes synchronous calls with the collector supplied by Frame::read.
+    let state = unsafe { &mut *context.cast::<Collector<'_>>() };
+    state.visited += 1;
+    if state.error.is_some() {
+        return;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| push(state)));
+    state.error = match result {
+        Ok(result) => result.err(),
+        Err(_) => Some(anyhow::anyhow!("particle packet visitor panicked")),
+    };
+}
+
+impl Collector<'_> {
+    fn push(&mut self, packet: &ParticlePacketV1) -> Result<()> {
+        if packet.lot_id != 0 && self.lot_id != packet.lot_id {
+            return Ok(());
+        }
+        let Some(position) = (self.local_position)(packet.position, packet.lot_id == 0) else {
+            return Ok(());
+        };
+        // Only the installed JunkPileTwinkleSmall draw row has been validated in this pass.
+        if packet.primary != 0x7944_5694_8d5d_8ef7
+            || packet.texture_type != oh_formats::types::DDS
+            || packet.texture_group != 0
+            || packet.format != 0
+            || packet.mode != 0xc4
+            || packet.flags != 1
+            || packet.layer != 0
+            || packet.buffer != 0
+            || packet.mode_word != 0
+            || packet.mode_byte != 0
+            || packet.sort_offset != 0.
+            || packet.secondary != u64::MAX
+        {
+            self.frame.unsupported += 1;
+            return Ok(());
+        }
+        let key = (packet.texture_type, packet.texture_group, packet.primary);
+        ensure!(
+            packet
+                .color
+                .into_iter()
+                .chain(packet.size)
+                .chain(packet.uv)
+                .chain([packet.rotation])
+                .all(f32::is_finite),
+            "nonfinite native particle appearance"
+        );
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.frame.images.entry(key) {
+            let row_pitch = packet
+                .width
+                .checked_mul(4)
+                .context("particle texture pitch overflow")?;
+            let bytes = usize::try_from(u64::from(row_pitch) * u64::from(packet.height))?;
+            ensure!(
+                bytes > 0
+                    && bytes <= isize::MAX as usize
+                    && bytes == packet.pixel_bytes
+                    && !packet.pixels.is_null(),
+                "invalid native RGBA particle texture"
+            );
+            // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
+            let data = unsafe { std::slice::from_raw_parts(packet.pixels, bytes) }.to_vec();
+            entry.insert(PreparedTexture {
+                data,
+                size: [packet.width, packet.height],
+                row_pitch,
+                layout: PixelLayout::Rgba8,
+            });
+        }
+        self.frame.sprites.push(ParticleSprite {
+            key,
+            position,
+            size: packet.size,
+            rotation: packet.rotation,
+            velocity_basis: None,
+            uv: packet.uv,
+            color: packet.color,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_scriptcore::particle_frame::ParticleVisitorV1;
+
+    extern "C" fn partial_frame(visitor: Option<ParticleVisitorV1>, context: *mut c_void) -> isize {
+        let pixels = [200, 100, 50, 150];
+        let mut packet = ParticlePacketV1 {
+            owner: 9,
+            lot_id: 1,
+            primary: 0x7944_5694_8d5d_8ef7,
+            secondary: u64::MAX,
+            texture_group: 0,
+            texture_type: oh_formats::types::DDS,
+            position: [1., 2., 3.],
+            color: [1., 0.7, 0.4, 0.5],
+            size: [0.1; 2],
+            rotation: 0.,
+            uv: [0., 0., 1., 1.],
+            sort_offset: 0.,
+            mode_word: 0,
+            mode_byte: 0,
+            flags: 1,
+            layer: 0,
+            format: 0,
+            mode: 0xc4,
+            buffer: 0,
+            width: 1,
+            height: 1,
+            pixels: pixels.as_ptr(),
+            pixel_bytes: 4,
+        };
+        let visit = visitor.expect("test visitor");
+        visit(context, &packet);
+        packet.lot_id = 2;
+        visit(context, &packet);
+        packet.lot_id = 0;
+        visit(context, &packet);
+        -2
+    }
+
+    #[test]
+    fn retains_resolved_particles_and_pixels_after_a_partial_visit() -> Result<()> {
+        let frame = Frame::read(Reader::V1(partial_frame), 1, &|world, require_inside| {
+            (!require_inside).then_some([world[0] - 1., world[1], world[2]])
+        })?
+        .context("expected a partial frame")?;
+        assert!(frame.unresolved_emitters);
+        assert_eq!(frame.sprites.len(), 1);
+        let sprite = &frame.sprites[0];
+        assert_eq!(sprite.position, [0., 2., 3.]);
+        assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed content, the saved Aurora Skies slot, a matching ScriptCore DLL and GPU"]
+    fn publishes_actual_object_draws_in_the_selected_saved_lot() -> Result<()> {
+        use crate::saved_scene::{LiveSceneSources, SavedSceneRenderer};
+        use oh_scriptcore::SavedLotSelection;
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        let game = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing game installation")?,
+        );
+        let save =
+            PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?);
+        let dll = std::env::var_os("OPENHOOD_NATIVE_LIBRARY").context("missing native DLL")?;
+        // SAFETY: the fixture specifies the locally built ABI-compatible ScriptCore DLL.
+        let library = unsafe { libloading::Library::new(dll) }?;
+        let live = LiveSceneSources::load(&library)?;
+        let selected = SavedLotSelection::open(&save)?;
+        let mut gpu = SavedSceneRenderer::open()?;
+        let started = Instant::now();
+        loop {
+            let frame = gpu.draw(&game, &selected, 0, Some((live, None)))?;
+            let status = &frame.status;
+            if status.drawn > 0 && status.object_draw_calls > 0 {
+                let (_, lot) = &gpu.lots[&selected.key.instance];
+                // Original Camera.PersistedData in this Aurora slot.
+                let saved_eye = [965.0207, 25.39973, 1720.4142];
+                let saved_target = [971.1907, 12.642595, 1720.2191];
+                let camera = lot.view_from_world_pose(saved_eye, saved_target, gpu.target.size)?;
+                let (eye, forward) = lot
+                    .camera_world_view(&camera)
+                    .context("missing saved world origin")?;
+                ensure!(glam::Vec3::from_array(eye)
+                    .abs_diff_eq(glam::Vec3::from_array(saved_eye), 0.001));
+                let expected_forward = (glam::Vec3::from_array(saved_target)
+                    - glam::Vec3::from_array(saved_eye))
+                .normalize();
+                ensure!(glam::Vec3::from_array(forward).abs_diff_eq(expected_forward, 0.0001));
+                let local = lot
+                    .particle_position(eye, false)
+                    .context("invalid restored camera")?;
+                for (actual, expected) in local.into_iter().zip(camera.eye()) {
+                    ensure!(
+                        (actual - expected).abs() < 0.001,
+                        "world-space camera did not round-trip"
+                    );
+                }
+                let local_forward = lot.world_vector_to_lot(glam::Vec3::from_array(forward));
+                let expected = (glam::Vec3::from_array(camera.target())
+                    - glam::Vec3::from_array(camera.eye()))
+                .normalize();
+                ensure!(
+                    local_forward.abs_diff_eq(expected, 0.0001),
+                    "world-space forward did not round-trip"
+                );
+                eprintln!("Saved lot {:016X}, completed frame {}, {} rendered instances in {} object draws, {} assets pending, particle reader available {}", selected.key.instance, frame.number, status.drawn, status.object_draw_calls, status.pending_resources, gpu.particles.telemetry.available);
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(180),
+                "saved object draw timeout: {} drawn, {} draw calls, {} loading, {} pending",
+                status.drawn,
+                status.object_draw_calls,
+                status.loading,
+                status.pending_resources
+            );
+        }
+    }
+}

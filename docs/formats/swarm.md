@@ -1,0 +1,419 @@
+# Swarm visual effects
+
+The PC Swarm binary in the Steam 1.67.2 installation has key
+`EA5118B0:0051185B:AE1859FADE0A9056`. The VFS resolves the current
+variant from DeltaBuild0. It contains an ordered sequence of effect
+sections, resource sections, a visual record table, a numeric ID table
+and a name table. Each effect or resource section starts with its
+16-bit kind and version and a 32-bit row count. A kind of `FFFF` ends
+each sequence. The visual table starts with its own version and row
+count. Both lookup tables end with a 32-bit all-ones index.
+
+Visual names are NUL-terminated and map to zero-based visual rows.
+Visual v2 rows specify LOD distances, weights, a seed and a list of
+components. Each component contains a kind and an index into the
+corresponding effect section, plus its local transform, LOD range,
+per-LOD scales, selection controls and time scale. The command
+sequence may reference one emitter multiple times. Integer fields and
+scalar curves use big-endian byte order. Serialized vectors, orientation
+axes and RGB triples use little-endian floats.
+
+Particle v5 records begin with the emitter flags, timing and source
+geometry. Counted rate, size, aspect, rotation, alpha and RGB curves
+follow. The draw reference gives resource instances, format, mode,
+draw flags and layer. Mode bits `0x80` and `0x40` add a 32-bit word
+and an 8-bit field before the draw flags. At the end of the particle row,
+environment, surface, random-walk, attractor and path data determine
+its end offset. This reader traverses those fields to locate later rows.
+
+In the installed data, `ep2JunkPileTwinkleSmall` is visual row 3702.
+Its five commands have different local transforms and share particle
+row 4778. The emitter references the original image
+`00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
+decodes that image through the normal DDS path and retains its alpha
+and the original draw flags. The visual graph reader resolves particle,
+sound, nested visual, metaparticle and sequence commands. Rows of every
+other section are typed by the component reader below, but the graph
+does not use them yet.
+Non-image draw formats require further support.
+
+The structure was checked against the installed resource and an
+independent parser.
+[Swarm binary format](https://modthesims.info/wiki.php?title=Sims_3%3A0xEA5118B0) ·
+[S3PI effect reader](https://github.com/ChaosMageX/s3pi-wrappers/tree/master/s3piwrappers.EffectResource)
+
+## Pool waterfall
+
+`ep10PoolWaterfallModern` is visual row 19293 in the same library.
+Its v2 command list contains a sound, two instances of particle row
+11773, and an instance of child visual row 19290. Kind 0 indexes the
+visual table. The child's local transforms are relative to its parent
+command. Authored orientation is stored as the three local basis
+columns, followed by the local position. The runtime uses this frame
+when composing the child commands.
+
+The child visual contains eight particle commands. The full graph
+therefore uses seven distinct particle records across ten commands.
+The emitters share `00B2D882:00000000:258D44D0573757FF` from
+DeltaBuild2, a four-column, two-row atlas. Particle records specify
+the selected tile and alignment mode individually. Texture resolution
+uses each emitter's original DDS reference.
+
+Sound kind 5 v1 rows occupy 24 bytes. In order they contain the
+32-bit flags, 64-bit event instance, and three 32-bit floats for
+location update interval, play time and volume. The waterfall
+references v1 sound row 1671 with event instance `7C97319A25C39CDA`.
+Playback resolves that event through the audio system. The row flags do
+not change the voice. When the component starts (`0x9123E0`), TS3W Steam
+1.67.2 copies bits 0 and 1 into the play message (`0x912483`). Bit 0 is
+not sent on. Bit 1 becomes property `0x0347538C`, which is written in three
+places and read nowhere in TS3W.exe or TSLHost.dll. The message always
+carries the source position. The waterfall row has flags 2, the
+`ep6bubblecolumn_main` row has flags 8, and both play the same way.
+
+The Swarm library uses a half-open component LOD range. TS3W Steam
+1.67.2.024037 selects a component when its stored start is at most the
+current ordinal and its stored end is larger (VA `0x91B545`).
+The regular world update computes the distance from the view position
+to the effect position (VA `0x91BC22`). It starts the ordinal at 1 and
+increments it while the distance reaches the threshold at that ordinal
+and another distance bound remains (VA `0x91BDE3`). The waterfall's
+bounds `[10, 40, 120, 200]` select ordinals 1, 2 and 3 at the thresholds
+40 and 120. The bounds at consecutive indices determine the clamped
+interpolation factor. A component with multiple scale triples selects
+the entries at `ordinal - start` and the following index (VA
+`0x919AD0`).
+
+A visual whose own LOD bound list is empty uses a list owned by the
+effect manager instead. When TS3W attaches a visual descriptor to an
+instance it records whether the descriptor has any bounds of its own; the
+world update reads the descriptor's list when it has, and the manager's
+list otherwise. The manager fills its list with three bounds
+`[0, 100, 200]` when it is built, and no later change to that list was
+found, so it is treated as fixed. With these bounds a visual stays at
+ordinal 1 below 100 and uses ordinal 2 from 100 onwards; the
+interpolation factor runs from 0 to 1 over `[0, 100)` and over
+`[100, 200]`, and stays at 1 beyond 200. The installed butterflies
+(`butterflyMonarchFree` and its child visuals) take this path.
+
+## Runtime input and output
+
+The installed sparkle uses stationary particles from a toroidal source
+volume. The effect has no authored seed, no forces, and no animated
+texture tiles. Both delay fields carry negative sentinels. Its flat
+emission curve repeats, while the size and opacity curves describe the
+appearance over each particle's lifetime. Runtime instances retain the
+five component transforms independently and sample the original DDS
+with the authored draw settings. A render snapshot carries the source
+key and draw mode verbatim.
+
+Steam 1.67.2 uses `(-x, z, y)` when moving between the world and Swarm
+coordinate bases. The runtime applies this change of basis to the
+assembled component and emitter offsets before the parent world pose.
+
+The original shares one random state among its unseeded emitters. At
+first use, a zero state is initialized from the low word of the processor
+timestamp counter. Subsequent samples use the game's 32-bit multiplicative
+generator. OpenHood supplies the configured P01 seed for reproducible
+captures, and uses the same timestamp-counter source on x86-64 for
+ordinary execution. The effect-time input comes from the active frame.
+
+The saved-lot renderer reads versioned particle packets from the ScriptCore
+DLL on published frames. The validated junk-pile row uses camera-aligned
+quads with the sampled size as full width and height. Its shader multiplies
+the original DDS RGBA by vertex RGBA. The forward pass uses SRCALPHA + ONE,
+RGBA writes, LESSEQUAL depth testing, no depth writes and no alpha test.
+The particles share the lot depth attachment and run before postprocessing.
+The GPU test samples the installed atlas and checks surface occlusion and
+overlapping particles on a readback target.
+
+The frame trace reports submitted particles, unsupported rows and active
+emitters lacking a resolved parent pose. A standalone scene renderer with
+no mounted managed world reports the native visitor as unavailable. Version
+one supplies the decoded base image level.
+
+## Metaparticles and sequences
+
+Kind 2 and kind 4 commands start visuals by name. The visual graph resolves
+each name once when its parent starts. An empty name, or a name the library
+does not define, gives no visual. The original treats it the same way. A
+name whose graph contains a feature OpenHood does not reproduce is an
+error. The check follows nested names and stops at cycles.
+
+A metaparticle (TS3W 1.67.2 instance vtable `0x103E150`) is a particle
+system in which each particle owns a running child visual.
+
+- **Start (`0x8E5050`).** Start resets the cycle clock and emission credit.
+  It draws the start delay, or the retrigger interval when there is no
+  delay. The first update after a start adds the preroll once. If the
+  child visual is missing, start does nothing and the component stays
+  inactive.
+- **Emission.** There are three modes:
+  - Continuous (`0x8EAE10`) works in steps of at most 1/15 s. Each step
+    adds the rate curve, sampled at the cycle phase, to a fractional
+    credit. The whole births spread evenly over the step, and each new
+    particle is advanced by its share of the step.
+  - Burst (`0x8EB190`) starts `ceil(rate * emit scale)` particles each
+    time the phase crosses a cycle boundary. It skips a burst whose
+    particles would already have died.
+  - Maintain (`0x8EAC40`) tops the population up to the rate.
+
+  Cycle counts, retrigger gaps, cycle kills and the "hold last cycle"
+  flag follow the same boundary logic in both timed modes. When the last
+  cycle ends, the component stops softly. Flag bit 31 instead keeps the
+  frame time inside the current cycle.
+- **Particle setup (`0x8E9400`).** Setup draws, in order:
+  1. the lifetime;
+  2. the source point (torus, inscribed ellipsoid by rejection, or box);
+  3. the direction box and the speed;
+  4. the size, alpha and colour variations.
+
+  Setup then applies the radial impulse and moves the point and velocity
+  through the component transform. Flag bit 11 scales the size by the
+  transform scale. For alignment 0, the heading is taken from the
+  transform with the game's polynomial arctangent (`0x8E4700`). With flag
+  bit 20, setup also starts both random walks.
+- **Motion (`0x8E8680`).** Rows without collision, walks, attractor or
+  heavy drag use one trapezoidal step. Other rows use substeps of at most
+  1/15 s: position, walks (re-drawn when their timers run out), global
+  force, attractor pull from the strength curve, and drag. The attractor
+  kills a particle inside its kill range.
+- **Child visuals (`0x8E7600`, `0x8E5DC0`).** Each child is placed at its
+  particle position. It is scaled by the size curve, the particle
+  variation and the size parameter. Alignment 0 turns it about local up
+  by the heading. Alignments 2 to 4 point local X, Y or Z along the
+  velocity. The alpha curve and the clamped colour curve tint everything
+  the child draws.
+- **Death (`0x8EA860`).** When a particle dies, its child is stopped and
+  kept until it finishes. The death visual starts at the particle
+  position.
+- **Collision.** Surfaces act only in detailed motion, after each
+  substep's velocity update (`0x8FC411`), and only when the row sets
+  flag bit 12. Two world surfaces collide with building levels: the floor
+  and ceiling collider `0x058B6F45` (collide `0x9278B0`) and the level
+  floor `0x058B9734` (collide `0x927DB0`, used by `fishLobsterInactive`),
+  whose first point's X raises the floor (`0x928837`). On its first update
+  each registers the emitter's point with the building manager
+  (`0x6AD210`). That picks a level only for a point inside a building
+  between the level's height and the next. Off lots there is no level, so
+  both never collide. OpenHood reports an error for such an emitter on a
+  lot, because building levels are not modelled yet.
+- **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
+  edges. On the emitter's first update (`0x929630`) the corners go
+  through the component placement as particles are born, and the normal
+  is the edges' normalized cross product turned by the placement. A
+  substep hits the plane when it moves against the normal and a sphere
+  moving from the previous position touches the plane inside the quad
+  (`0x928CB0`). A sphere that already overlaps the plane from the front
+  is pushed back to touching it. The sphere's radius is the surface radius
+  times the owner's world scale and the particle's drawn size
+  (`0x8F3DDA`). The inside test takes the sphere's touching point, drops
+  the normal's largest axis and counts edge crossings. A hit particle
+  stops with its centre where the sphere touches (`0x92B680`). Death
+  probability 1 then kills it, and the surface's death visual starts at
+  that point under the owner's pose (`0x92B510`). TS3W hands the visual
+  to the world, so OpenHood keeps it with the emitter until it finishes
+  and ends it only on a hard stop. Otherwise the normal
+  part of its velocity is reversed and scaled by the bounce, and the
+  tangential part is scaled by the slide, both as `v - n(1 + bounce) -
+  t(1 - slide)`. `ep6bubblecolumn_main` caps its column with such a plane,
+  so the bubbles vanish at the top. The fishing spot effects such as
+  `fishanchovyactive` let jumping fish fall back through a water plane
+  with a radius of 0.05, and each one starts a splash.
+
+A sequence (vtable `0x1040810`) starts its elements' visuals one at a
+time. Each start begins at the first element.
+
+- **Element windows.** An element with a non-negative time range holds
+  for a random time in that range. An element with a negative range holds
+  until its visual is no longer live.
+- **Advancing.** The sequence moves at most one element per update.
+  After the last element, it loops if flag bit 0 is set and otherwise
+  stops.
+- **The previous visual.** By default it stops softly and lingers until
+  it finishes. Flag bit 2 stops it hard, and also makes the sequence's
+  own stop hard. Flag bit 3 leaves it running.
+- **Parameters.** Placement emit, size and alpha parameters do not reach
+  sequences.
+
+## Particle emitters
+
+A kind 1 command runs a particle emitter (TS3W 1.67.2 vtable `0x103EDD0`).
+Particles live in the Swarm basis of the effect after the command's own
+placement, and the owner's pose maps them to the world when they are drawn.
+
+- **Start (`0x8F40C0`).** Script starts pass a zero argument, so an emitter
+  never prerolls. Start clears the cycle phase, the emission credit and the
+  wiggle clock. It draws the start delay, or the retrigger gap when no delay
+  is authored. With flag bit 19 it also starts the emitter random walk, which
+  bends the directional force until its timer runs out and is redrawn.
+- **Emission.** Continuous emission (`0x8FE3B0`) uses steps of at most
+  1/100 s. Each step adds the rate curve at the cycle phase to a fractional
+  credit. Flag bits 8, 9 and 10 multiply the rate by the transform scale, its
+  square or its cube. Burst (`0x8FEAB0`) and maintain (`0x8FE010`) work as in
+  metaparticles. Flag bit 27 kills all particles at each cycle boundary, bit 2
+  holds the last cycle, and bit 28 clamps the frame to the current cycle.
+- **Particle setup (`0x8FC540`).** Setup draws, in order:
+  1. the lifetime;
+  2. the start frame of an animated atlas;
+  3. the source point and the velocity, as for metaparticles;
+  4. the size, aspect, alpha and colour variations;
+  5. the rotation variation;
+  6. the per-axis offsets of the model rotation axis.
+
+  With flag bit 31 a path whose first point has time zero replaces steps 3,
+  and a timed last point replaces the lifetime (`0x921F20`). Flag bit 3
+  moves a stretched sprite half its projected length ahead.
+- **Motion.** Physics type 2 follows the path (`0x9228A0`). The particle
+  position is a cubic Hermite curve between the path points around its age,
+  with the volume centre and mean direction as the implicit start point.
+  Type 1, and type 0 with heavy drag, use substeps of 1/100 s with the
+  directional force, the attractor (bits 23 and 24) and drag. Other rows use
+  one trapezoidal step.
+- **Placement flag 1.** TS3W Steam 1.67.2 copies the placement flags into
+  each child (`0x91AF45`, `0x91AF5B`, `0x91AF76`). The visual graph reads
+  bits 1 to 4 of the command and bits 1, 2, 5, 6, 9 and 11 of the child.
+  No code there tests bit 0, and the sound component start (`0x9123E0`)
+  reads only its own row. A nested visual or a sound with only this bit set
+  therefore plays as one without it, as in `ep6bubblecolumn_main`.
+- **Linked emitters (`0x91AF0E`, `0x8FD250`).** Placement flag 2 chains
+  emitters in command order, and placement flag 4 ends a chain. A particle
+  of a linked emitter that lives out its life, or is killed by a cycle,
+  continues in the next emitter. It starts again from age zero with a new
+  lifetime, and the receiver starts if it was idle. When a linked emitter
+  finishes, the receiver stops softly too.
+- **Size and alpha.** Without flag bit 25 the size scale applies at birth.
+  With bit 25 it applies to every draw. Bit 11 also applies the transform
+  scale at birth.
+- **Sprites.** Tiled textures step through their atlas cells by age and
+  frame speed. The screw rate turns a particle about the vertical axis
+  through the emitter, by its height or, with bit 29, by its horizontal
+  distance. Wiggles add sine offsets driven by the emitter clock.
+- **Model particles (flag bit 21, `0x8F7790`).** The draw resource is a
+  model instance in group 1. Alignments 2 to 4 point the model along the
+  velocity; other alignments keep its own axes. The extra float delays the
+  heading change, so the model eases towards a new heading over frames. A
+  quarter turn stands the Y-up model in the Z-up Swarm basis. The model then
+  spins about the authored axis curve plus its variation, and is scaled by
+  the size curve.
+- **Missing resources.** A sprite whose image is missing draws the
+  `birch_leaf` texture (DDS `290777A5194EC6FC`). A sprite whose draw mode
+  uses a material draws the material's diffuse map. A model particle always
+  keeps its model key, and a model missing from the resources draws nothing.
+- **Not reproduced.** OpenHood rejects rows with world gravity or wind,
+  surfaces other than the two building-level colliders and planes, death
+  probabilities between 0 and 1, hit effects, floor death effects, loop
+  boxes, terrain maps,
+  and the placement selection and time-scale modifiers. Placement flag 8 has
+  no known effect on the emitter and is accepted.
+
+## Component records
+
+`component_sections` reads every effect section of the binary and types
+each row. Row boundaries come from the same layout walker that the visual
+reader uses, and each typed row must consume exactly its bytes. In the
+Steam 1.67.2 library all 30 669 rows of the 14 sections are read this way:
+
+| Kind | Name | Version | Rows |
+|---:|---|---:|---:|
+| 1 | Particle | 5 | 14 502 |
+| 2 | Metaparticle | 1 | 3 733 |
+| 3 | Decal | 2 | 31 |
+| 4 | Sequence | 1 | 10 246 |
+| 5 | Sound | 1 | 2 015 |
+| 6 | Shake | 1 | 1 |
+| 7 | Camera | 1 | 2 |
+| 8 | Model | 1 | 6 |
+| 9 | Screen | 1 | 3 |
+| 11 | Game | 1 | 0 |
+| 12 | Fast particle | 1 | 0 |
+| 13 | Distribute | 1 | 1 |
+| 14 | Ribbon | 2 | 120 |
+| 15 | Sprite | 2 | 9 |
+
+Kind 10 does not occur. Byte order follows the general rule: integers,
+scalars and scalar curves are big-endian; vectors, ranges, bounding boxes,
+orientation rows and RGB values are little-endian floats. A curve is a
+32-bit count followed by its keys. Strings are NUL-terminated.
+
+Shared blocks:
+
+- Emission parameters: lifetime range, preroll, delay range, retrigger
+  range, direction box (two vectors), speed range, source volume box (two
+  vectors) and, except in fast particles, a torus width.
+- Environment (particles and metaparticles): wiggles (rate, rate direction,
+  wiggle direction), four screen-bloom bytes, loop-box color and alpha
+  curves, surfaces, six terrain-map repulsion values, a death probability,
+  an altitude range and the force, emit-rate and emit-color map IDs.
+- Surface: flags, 64-bit ID, bounce, slide, collision radius, death
+  probability, pin offset, two effect names (on hit and on death) and a
+  list of points.
+- Random walk: time and strength ranges, turn range, turn offset, mix,
+  a curve of turn offsets and a loop type byte.
+- Attractor: strength curve, range and kill range. Path points hold a
+  position, a velocity and a time.
+- Draw reference: the layout already described for particles.
+
+Kind-specific content:
+
+- Particle (1): after the emitter fields used by the runtime come the
+  environment, one random walk, the attractor origin and attractor, the
+  path, and the version 2–5 additions: an unnamed vector with a point list,
+  a byte, a float and one scale applied to all axes.
+- Metaparticle (2): a 64-bit flag word, emission parameters, rate curve
+  with its period and cycle count (here a float), size, pitch, roll and
+  heading curves with their variations and offsets, color and alpha with
+  variations. Then the name of the visual started for each particle and
+  the name of the visual started at its death, align mode, directional and
+  global forces, wind, gravity, radial force and its location, drag, screw
+  rate, the environment, two random walks, a preferred direction, align
+  damping, bank amount and restore, attractor origin and attractor, the
+  path and a tractor reset speed. `butterflyMonarchFree` uses row 35,
+  which starts `butterflyMonarch` for each particle and has no death visual.
+- Decal (3): flags, texture instance, three fields of unestablished meaning
+  (byte, word, byte), lifetime, rotation, size, alpha, color and aspect
+  curves, three variations, texture repeat and offset, emit-color map and a
+  final byte present from version 2.
+- Sequence (4): a list of elements, each a time range and a visual name,
+  then a flag word.
+- Sound (5): described above.
+- Shake (6): lifetime, fade time, strength and frequency curves, aspect
+  ratio, base table byte and falloff.
+- Camera (7): flags, 16-bit view flags, lifetime, seven curves (heading,
+  pitch, roll, distance, field of view, near and far clip), camera ID and a
+  16-bit cubemap reference.
+- Model (8): flags, model instance, size, color, alpha, a list of animated
+  channels (length range, curve, curve variation, speed scale, channel and
+  mode bytes), material instance and override set.
+- Screen (9): mode, flags, color, strength and distance curves, lifetime,
+  delay, falloff, distance base, texture, filter passes (kind, destination,
+  source and a byte parameter list), temporary buffers (screen ratio and
+  size), and parameter lists of floats, 3-vectors, 2-vectors and 32-bit
+  resource references.
+- Game (11): flags, message ID, four data words, a message string and a
+  lifetime.
+- Fast particle (12): flags, emission parameters without torus width,
+  rate curve with period, 16-bit cycles and speed scale, size, color and
+  alpha curves, draw reference, align mode and the basic forces. The
+  installation has no rows of this kind, so its layout is not confirmed by
+  data; the walker now uses the published layout, which is eight bytes
+  longer at the start than the earlier assumption.
+- Distribute (13): flags, density, the name of the scattered visual,
+  start, source type and size, a local transform (16-bit flags, scale,
+  three orientation rows and a position), size and orientation curves with
+  variations and offsets, color and alpha, surfaces, emit, color and pin map
+  IDs, altitude range, draw reference, override set and a message ID.
+- Ribbon (14): flags, lifetime range, offset and width curves, taper,
+  fade, alpha decay, color and alpha curves over time, length and edge,
+  start- and end-edge alpha, segment count and length, draw reference, UV
+  tiling, two slip speeds, UV repeat (version 2; one before), directional
+  force, wind, gravity, emit-color and force map IDs and map repulsion.
+- Sprite (15): field meanings are not established. The row holds flags,
+  two words, a float, a 16-bit value, a scalar, color and second scalar
+  curve, three floats, two vectors, sixteen floats, a draw reference and a
+  final byte. OpenHood keeps them under neutral names.
+
+Field names and order were checked against the independent parser cited
+above and against the installed library. Synthetic tests cover every kind,
+the agreement of each typed row with the layout walker and every
+truncation.

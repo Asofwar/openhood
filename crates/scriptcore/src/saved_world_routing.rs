@@ -1,0 +1,506 @@
+//! Routing resources inherited by an active saved world from its installed world.
+
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{
+    lot_routing, types, world_bounds, world_heightmap, world_pond, world_roads, world_routing,
+    world_water,
+};
+
+use crate::save_slot::IndexedSaveSlot;
+
+mod blocker;
+mod shape_spaces;
+mod stairs;
+mod walk;
+use shape_spaces::LotShapeSpaces;
+
+pub(crate) struct SavedWorldRouting {
+    pub(crate) graph: world_routing::Graph,
+    pub(crate) bounds: world_bounds::WorldBounds,
+    pub(crate) heightmap: world_heightmap::WorldHeightmap,
+    /// World X/Z extents (`World+0xB4..+0xC0`): min X, min Z, max X, max Z.
+    pub(crate) extents: Option<[f32; 4]>,
+    /// The sea surface height, when the world has a water resource.
+    pub(crate) sea_level: Option<f32>,
+    /// The world's ponds; a saved pond replaces the installed one of its instance.
+    pub(crate) ponds: Vec<world_pond::WorldPond>,
+    /// The world's road network, when it has one.
+    pub(crate) roads: Option<crate::road_network::Roads>,
+    pub(crate) lots: Vec<lot_routing::LotPlacement>,
+    portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
+    /// Portal lock flag of each lot routing record (`LotRouting+0x8F`).
+    portal_locks: HashMap<u64, bool>,
+    shape_spaces: HashMap<u64, LotShapeSpaces>,
+    stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
+    /// Owners whose footprint flags differ from those their saved shapes were built from.
+    stale_shapes: HashSet<u64>,
+    /// Owners whose shapes left the navigation spaces with their object manager.
+    removed_owners: HashSet<u64>,
+    /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
+    outlines: HashMap<(u64, u32), Outline>,
+}
+
+/// Closed polygons in lot XZ coordinates.
+type Outline = Vec<Vec<[f32; 2]>>;
+
+/// Largest per-axis distance at which a saved outline vertex matches a rebuilt one.
+///
+/// Saved outline vertices differ from the transformed FTPT vertices by up to
+/// about 0.005 m in P01.
+pub(crate) const OUTLINE_TOLERANCE: f32 = 0.02;
+
+impl SavedWorldRouting {
+    /// The owner's flags equal the saved ones again, so its saved shapes apply.
+    pub(crate) fn restore_saved_shapes(&mut self, owner: u64) {
+        self.mark_shapes_stale(owner);
+        self.stale_shapes.remove(&owner);
+    }
+
+    /// The owner's saved shapes no longer describe its footprint and cannot be rebuilt.
+    pub(crate) fn mark_shapes_stale(&mut self, owner: u64) {
+        self.stale_shapes.insert(owner);
+        let shape_spaces = &self.shape_spaces;
+        self.outlines.retain(|&(lot, index), _| {
+            shape_spaces
+                .get(&lot)
+                .and_then(|spaces| spaces.geometry.owner(index))
+                != Some(owner)
+        });
+    }
+
+    /// Replaces the first-group outline of the owner's only object shape.
+    ///
+    /// `saved` and `current` are world XZ outlines built from the saved and
+    /// the current footprint flags. The replacement is accepted only when the
+    /// saved outlines reproduce the cached group; otherwise the owner's saved
+    /// shapes stay unusable until its flags return to the saved ones.
+    pub(crate) fn replace_owner_outline(
+        &mut self,
+        owner: u64,
+        saved: &[Vec<[f32; 2]>],
+        current: &[Vec<[f32; 2]>],
+    ) -> bool {
+        let replaced = self.rebuilt_outline(owner, saved, current);
+        self.mark_shapes_stale(owner);
+        let Some((key, outline)) = replaced else {
+            return false;
+        };
+        self.outlines.insert(key, outline);
+        self.stale_shapes.remove(&owner);
+        true
+    }
+
+    fn rebuilt_outline(
+        &self,
+        owner: u64,
+        saved: &[Vec<[f32; 2]>],
+        current: &[Vec<[f32; 2]>],
+    ) -> Option<((u64, u32), Outline)> {
+        let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
+            spaces
+                .geometry
+                .object_shapes()
+                .filter(move |shape| shape.owner == owner)
+                .map(move |shape| (lot, shape))
+        });
+        let (lot_id, shape) = shapes.next()?;
+        if shapes.next().is_some() {
+            return None;
+        }
+        let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
+        let local = |outlines: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
+            outlines
+                .iter()
+                .map(|outline| {
+                    outline
+                        .iter()
+                        .map(|&[x, z]| {
+                            let [x, _, z] = lot.world_to_local([x, 0.0, z]);
+                            [x, z]
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let group = shape.groups.first().filter(|group| group.cached)?;
+        same_outlines(&group.contours, &local(saved))
+            .then(|| ((lot_id, shape.index), local(current)))
+    }
+
+    /// The owner's registered type-4 shapes put it on another level, or disagree.
+    ///
+    /// An owner without registered shapes contradicts no level.
+    pub(super) fn contradicts_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
+        self.shape_spaces
+            .get(&lot)
+            .is_some_and(|space| space.contradicts_placement_level(owner, level))
+    }
+
+    /// The owner still has routing shapes, portals or a stair on some lot.
+    pub(super) fn has_owner(&self, owner: u64) -> bool {
+        (!self.removed_owners.contains(&owner)
+            && self.shape_spaces.values().any(|spaces| {
+                spaces
+                    .geometry
+                    .object_shapes()
+                    .any(|shape| shape.owner == owner)
+            }))
+            || self
+                .portals
+                .values()
+                .flatten()
+                .any(|portal| portal.owner == owner)
+            || self.stairs.keys().any(|&(_, stair)| stair == owner)
+    }
+
+    /// Footprint event `0x0A` (`0x946F70` -> `0x82D280` -> `0x82B450`):
+    /// a lot manager drops the owner's shapes from every navigation space.
+    ///
+    /// Owners with portals or a stair are refused: their teardown is not
+    /// reconstructed yet.
+    pub(super) fn remove_owner_shapes(&mut self, owner: u64) -> bool {
+        if owner == 0
+            || self
+                .portals
+                .values()
+                .flatten()
+                .any(|portal| portal.owner == owner)
+            || self.stairs.keys().any(|&(_, stair)| stair == owner)
+        {
+            return false;
+        }
+        self.mark_shapes_stale(owner);
+        self.stale_shapes.remove(&owner);
+        self.removed_owners.insert(owner);
+        true
+    }
+
+    /// The owner's shapes left the navigation spaces.
+    pub(super) fn owner_removed(&self, owner: u64) -> bool {
+        self.removed_owners.contains(&owner)
+    }
+
+    pub(super) fn modular_stair(
+        &self,
+        lot: u64,
+        owner: u64,
+    ) -> Option<&oh_formats::lot::ModularStairPlacement> {
+        self.stairs.get(&(lot, owner))
+    }
+
+    pub(super) fn portals_for_owner(
+        &self,
+        lot: u64,
+        owner: u64,
+    ) -> impl Iterator<Item = &lot_routing::PortalCost> {
+        self.portals
+            .get(&lot)
+            .into_iter()
+            .flatten()
+            .filter(move |portal| portal.owner == owner)
+    }
+
+    /// World X/Z and level (raised to 0) of the lot's main entrance portal start.
+    pub(crate) fn main_entrance(&self, lot: u64) -> Option<([f32; 2], i32)> {
+        let placement = self.lots.iter().find(|placement| placement.id() == lot)?;
+        entrance_point(
+            placement.main_entrance(),
+            |local| placement.local_to_world(local),
+            self.portals.get(&lot).map_or(&[][..], Vec::as_slice),
+        )
+    }
+
+    /// `0x757E10`: adds the owner's portal to the lot unless the owner already
+    /// has one between the same lot-local endpoints, in this direction (`0x82A2B0`).
+    pub(super) fn add_portal(&mut self, lot: u64, portal: lot_routing::PortalCost) -> bool {
+        add_new_portal(self.portals.entry(lot).or_default(), portal)
+    }
+
+    pub(super) fn stair_portals_unchanged(&self, lot: u64, owner: u64) -> bool {
+        self.modular_stair(lot, owner)
+            .is_some_and(|stair| stairs::unchanged(stair, self.portals_for_owner(lot, owner)))
+    }
+
+    pub(super) fn update_saved_footprint_lock(
+        &mut self,
+        lot: u64,
+        owner: u64,
+        created: bool,
+    ) -> bool {
+        self.shape_spaces
+            .get_mut(&lot)
+            .is_some_and(|spaces| spaces.update_lock(owner, created))
+    }
+
+    /// `0x62FB60`: sets the portal lock of a lot that has a routing record.
+    pub(super) fn set_portal_lock(&mut self, lot: u64, locked: bool) -> bool {
+        self.portal_locks
+            .get_mut(&lot)
+            .map(|lock| *lock = locked)
+            .is_some()
+    }
+
+    pub(super) fn set_portal_cost(&mut self, lot: u64, owner: u64, cost: f32) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let mut changed = false;
+        for portal in portals.iter_mut().filter(|portal| portal.owner == owner) {
+            portal.cost = cost;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn remove_portals(&mut self, lot: u64, owner: u64) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let before = portals.len();
+        let mut index = 0;
+        while index < portals.len() {
+            if portals[index].owner == owner {
+                portals.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        portals.len() != before
+    }
+
+    pub(super) fn plan_walk(
+        &self,
+        start: [f32; 3],
+        goal: &oh_formats::save_native::route::RouteGoal,
+    ) -> Option<walk::WalkPlan> {
+        walk::plan(self, start, goal)
+    }
+
+    pub(crate) fn open(slot: &IndexedSaveSlot) -> Result<Self> {
+        let installed = slot.installed_base()?;
+        let load = |type_id| resource(slot.active_world(), installed, type_id);
+        let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
+        let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
+        let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
+        let extents = load(WORLD_DESCRIPTION)
+            .ok()
+            .and_then(|bytes| world_extents(&bytes, heightmap.spacing()));
+        let sea_level = match load(world_water::TYPE_ID) {
+            Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
+            Err(_) => None,
+        };
+        let ponds = ponds(slot.active_world(), installed)?;
+        let roads = match load(world_roads::TYPE_ID) {
+            Ok(bytes) => Some(crate::road_network::Roads::new(world_roads::parse(&bytes)?)),
+            Err(_) => None,
+        };
+        ensure!(
+            graph.dimensions.map(|tiles| tiles as usize * 32) == bounds.dimensions()
+                && heightmap.dimensions() == bounds.dimensions().map(|size| size + 1)
+                && heightmap.spacing() == 1.0,
+            "unsupported alignment of saved world routing resources"
+        );
+        let saved = slot.active_world();
+        let mut lot_ids: HashSet<_> = saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+            .map(|entry| entry.tgi.instance)
+            .collect();
+        let mut lots = Vec::with_capacity(lot_ids.len());
+        let mut portals = HashMap::with_capacity(lot_ids.len());
+        let mut shape_spaces = HashMap::with_capacity(lot_ids.len());
+        for entry in saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+        {
+            let bytes = saved.read(entry)?;
+            let routing = lot_routing::parse(&bytes)
+                .with_context(|| format!("read saved lot routing {}", entry.tgi))?;
+            let lot = routing.placement();
+            ensure!(
+                lot.id() == entry.tgi.instance && lot_ids.remove(&lot.id()),
+                "unexpected or duplicate routing lot {}",
+                entry.tgi
+            );
+            lots.push(lot);
+            match LotShapeSpaces::read(&routing) {
+                Ok(spaces) => {
+                    shape_spaces.insert(lot.id(), spaces);
+                }
+                Err(error) => eprintln!(
+                    "Saved lot {} routing shapes unavailable: {error:#}",
+                    entry.tgi
+                ),
+            }
+            portals.insert(
+                lot.id(),
+                routing
+                    .portal_costs()
+                    .with_context(|| format!("read saved portals {}", entry.tgi))?,
+            );
+        }
+        let portal_locks = lots.iter().map(|lot| (lot.id(), false)).collect();
+        ensure!(
+            lot_ids.is_empty(),
+            "saved lots are missing routing locations"
+        );
+        Ok(Self {
+            stairs: stairs::read(saved),
+            graph,
+            bounds,
+            heightmap,
+            extents,
+            sea_level,
+            ponds,
+            roads,
+            lots,
+            portals,
+            portal_locks,
+            shape_spaces,
+            stale_shapes: HashSet::new(),
+            removed_owners: HashSet::new(),
+            outlines: HashMap::new(),
+        })
+    }
+}
+
+/// The installed world's description stream, `90624C1B:00000000:1`.
+const WORLD_DESCRIPTION: u32 = 0x9062_4c1b;
+
+/// The world extents as `0xC65E00` reads and `0xC62684` completes them: after
+/// a `u16` version (and a skipped `u32` for versions 2–12) come the origin X
+/// and Z (`f32`) and the size in X and Z (`u32`). The far edges add the size
+/// times the terrain's integer sample step to the origin in x87 precision.
+/// OpenHood takes that step from the heightmap, which TS3W worlds keep at 1.
+fn world_extents(bytes: &[u8], spacing: f32) -> Option<[f32; 4]> {
+    let version = u16::from_le_bytes(*bytes.first_chunk()?);
+    let start = if version.wrapping_sub(2) <= 10 { 6 } else { 2 };
+    let word =
+        |offset: usize| -> Option<[u8; 4]> { bytes.get(start + offset..)?.first_chunk().copied() };
+    let [min_x, min_z] = [0, 4].map(|offset| word(offset).map(f32::from_le_bytes));
+    let [width, depth] = [8, 12].map(|offset| word(offset).map(u32::from_le_bytes));
+    let (min_x, min_z, width, depth) = (min_x?, min_z?, width?, depth?);
+    if spacing != 1.0 {
+        return None;
+    }
+    let edge = |origin: f32, size: u32| (f64::from(size) + f64::from(origin)) as f32;
+    Some([min_x, min_z, edge(min_x, width), edge(min_z, depth)])
+}
+
+/// Every pond resource of the world, by instance.
+fn ponds(saved: &Package, installed: &Package) -> Result<Vec<world_pond::WorldPond>> {
+    let mut ponds = std::collections::BTreeMap::new();
+    for package in [installed, saved] {
+        for entry in package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == world_pond::TYPE_ID && entry.tgi.group == 0)
+        {
+            let bytes = package
+                .read(entry)
+                .with_context(|| format!("read {}", entry.tgi))?;
+            let pond = world_pond::parse(&bytes).with_context(|| format!("parse {}", entry.tgi))?;
+            ponds.insert(entry.tgi.instance, pond);
+        }
+    }
+    Ok(ponds.into_values().collect())
+}
+
+fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {
+    let key = Tgi {
+        type_id,
+        group: 0,
+        instance: 1,
+    };
+    for package in [saved, installed] {
+        let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
+        if let Some(entry) = entries.next() {
+            ensure!(entries.next().is_none(), "duplicate routing resource {key}");
+            return package.read(entry).with_context(|| format!("read {key}"));
+        }
+    }
+    anyhow::bail!("missing routing resource {key}")
+}
+
+/// Each saved contour has a rebuilt outline with the same vertices in any order.
+fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
+    let close = |a: &[f32; 2], b: &[f32; 2]| {
+        (a[0] - b[0]).abs() <= OUTLINE_TOLERANCE && (a[1] - b[1]).abs() <= OUTLINE_TOLERANCE
+    };
+    let matches = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+        a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| close(p, q)))
+    };
+    let mut unused: Vec<_> = rebuilt.iter().collect();
+    saved.len() == rebuilt.len()
+        && saved.iter().all(|contour| {
+            unused
+                .iter()
+                .position(|outline| matches(contour, outline))
+                .map(|index| unused.swap_remove(index))
+                .is_some()
+        })
+}
+
+/// `0x631720`: the first portal owned by `index << 16 | 0x1205`
+/// (`0x7CFA30(2, 0x12, index)`, `0x62F760`), its start taken to the world by
+/// the lot matrix with Y 0 (`0x62EB40`) and its level raised to 0 (`0x62F3B0`).
+fn entrance_point(
+    index: i32,
+    to_world: impl Fn([f32; 3]) -> [f32; 3],
+    portals: &[lot_routing::PortalCost],
+) -> Option<([f32; 2], i32)> {
+    let owner = u64::from(u32::try_from(index).ok()?) << 16 | 0x1205;
+    let start = portals.iter().find(|portal| portal.owner == owner)?.start;
+    let [x, _, z] = to_world([start.x, 0.0, start.z]);
+    Some(([x, z], start.level.max(0)))
+}
+
+fn add_new_portal(
+    portals: &mut Vec<lot_routing::PortalCost>,
+    portal: lot_routing::PortalCost,
+) -> bool {
+    let exists = portals.iter().any(|saved| {
+        saved.owner == portal.owner
+            && stairs::close(portal.start, saved.start)
+            && stairs::close(portal.end, saved.end)
+    });
+    if !exists {
+        portals.push(portal);
+    }
+    !exists
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_outlines;
+
+    #[test]
+    fn matches_outlines_by_vertex_sets_within_tolerance() {
+        let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let rotated = vec![[1.004, 1.0], [0.0, 0.996], [0.0, 0.0], [1.0, 0.0]];
+        let other = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
+        assert!(same_outlines(
+            &[square.clone(), other.clone()],
+            &[other.clone(), rotated]
+        ));
+        assert!(!same_outlines(
+            std::slice::from_ref(&square),
+            &[square.clone(), other.clone()]
+        ));
+        assert!(!same_outlines(
+            &[square.clone(), square.clone()],
+            &[square.clone(), other]
+        ));
+        let shifted = vec![[0.05, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert!(!same_outlines(&[square], &[shifted]));
+        assert!(same_outlines(&[], &[]));
+    }
+}

@@ -96,6 +96,13 @@ pub struct Catalog<'a> {
 #[derive(Clone)]
 pub struct Localization(Arc<HashMap<u64, String>>);
 
+impl Localization {
+    /// The string stored under a key, as loaded for the table's locale.
+    pub fn text(&self, key: u64) -> Option<&str> {
+        self.0.get(&key).map(String::as_str)
+    }
+}
+
 impl<'a> Catalog<'a> {
     /// Loads the STBL for a locale, preferring tables in game order.
     pub fn new(vfs: &'a Vfs, locale: u8) -> Result<Self> {

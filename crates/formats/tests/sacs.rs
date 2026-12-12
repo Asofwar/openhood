@@ -1,0 +1,352 @@
+use oh_formats::save_native::{sacs, NativePayload};
+use proptest::prelude::*;
+
+fn put_words(bytes: &mut Vec<u8>, words: &[u32]) {
+    bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+}
+
+fn driver_fixture() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    put_words(&mut bytes, &[sacs::GRAPH_TYPE, 7, 42, 0]);
+    bytes.extend([0, 0, 1, 1]);
+    put_words(&mut bytes, &[0, 17, 1]);
+    bytes.extend([0, 0, 1, 1]);
+    bytes.extend(0x1020_3040_5060_7080u64.to_le_bytes());
+    bytes.extend([1, 0, 0, 0]);
+    put_words(&mut bytes, &[3, 0, 0, 0, 0, 8, 4, 15, 3, 12]);
+    put_words(&mut bytes, &[3, 13, u32::MAX]);
+    bytes.extend([0, 1, 0, 1]);
+    bytes.extend(0x0102_0304_0506_0708u64.to_le_bytes());
+    put_words(&mut bytes, &[24]);
+    bytes.extend([2, 0, 0, 1]);
+    put_words(&mut bytes, &[25, 1, 31, 1]);
+    bytes.extend([0, 0, 1, 1]);
+    put_words(&mut bytes, &[2, 100, 2, 2]);
+    bytes.extend([b'a', 0, b'b', 0]);
+    bytes
+}
+
+fn driver_payload(bytes: &[u8]) -> NativePayload<'_> {
+    NativePayload {
+        type_id: sacs::DRIVER_TYPE,
+        bytes,
+    }
+}
+
+#[test]
+fn parses_driver_with_bound_actor_states_tracks_and_parameters() {
+    let bytes = driver_fixture();
+    let state = sacs::parse_driver(driver_payload(&bytes)).unwrap();
+    assert_eq!(state.graph.instance, 42);
+    assert_eq!(state.priority, Some(17));
+    assert_eq!(state.selected_actor, 1);
+    assert_eq!(state.parameters, [(2, 100)]);
+    assert_eq!(state.text_parameters, [(2, vec![97, 98])]);
+
+    let actor = &state.actors[0];
+    assert_eq!(actor.object, 0x1020_3040_5060_7080);
+    assert_eq!(actor.states, [3, 0, 0, 0, 0, 4]);
+    assert_eq!(actor.queued_states, [(3, 12)]);
+    assert_eq!(actor.operations[0].driver, -1);
+    assert_eq!(actor.track.counter, 31);
+    assert_eq!(actor.track.layers[0].bindings, [(1, 25)]);
+
+    for n in 0..bytes.len() {
+        assert!(sacs::parse_driver(driver_payload(&bytes[..n])).is_err());
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(matches!(
+        sacs::parse_driver(driver_payload(&trailing)),
+        Err(sacs::Error::DriverTail)
+    ));
+}
+
+fn graph_fixture(actor_reference: u32) -> Vec<u8> {
+    graph_with_decision(actor_reference, 0, Vec::new())
+}
+
+fn graph_with_decision(
+    actor_reference: u32,
+    decision_reference: u32,
+    decision: Vec<u8>,
+) -> Vec<u8> {
+    const TYPES: [u32; 5] = [
+        sacs::GRAPH_TYPE,
+        0x02ee_db2f,
+        0x02ee_db46,
+        0x02ee_dafe,
+        0x02ee_db18,
+    ];
+    let mut root = b"S_SM".to_vec();
+    put_words(
+        &mut root,
+        &[
+            0x202,
+            9,
+            1,
+            actor_reference,
+            1,
+            0x1000_0002,
+            1,
+            0x1000_0003,
+            0,
+            0xdead_beef,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut actor = b"S_AD".to_vec();
+    put_words(&mut actor, &[0x100, 1, 0]);
+    let mut parameter = b"S_PD".to_vec();
+    put_words(&mut parameter, &[0x100, 2, 77]);
+    let mut state = b"S_St".to_vec();
+    put_words(
+        &mut state,
+        &[0x101, 3, 0, decision_reference, 1, 0x1000_0003, 6],
+    );
+
+    let mut rcol = Vec::new();
+    put_words(&mut rcol, &[3, 1, 0, 0, 5]);
+    for type_id in TYPES {
+        put_words(&mut rcol, &[0, 0, type_id, 0]);
+    }
+    let chunks = [root, actor, parameter, state, decision];
+    let mut start = rcol.len() as u32 + chunks.len() as u32 * 8;
+    for chunk in &chunks {
+        put_words(&mut rcol, &[start, chunk.len() as u32]);
+        start += chunk.len() as u32;
+    }
+    rcol.extend(chunks.into_iter().flatten());
+    rcol
+}
+
+#[test]
+fn resolves_only_declared_jazz_definitions_through_rcol() {
+    let graph = sacs::parse_graph_definitions(&graph_fixture(0x1000_0001)).unwrap();
+    assert_eq!(graph.name, 9);
+    assert_eq!(graph.actors.into_iter().collect::<Vec<_>>(), [1]);
+    assert_eq!(graph.parameters.get(&2), Some(&77));
+    assert_eq!(graph.states.into_iter().collect::<Vec<_>>(), [3]);
+    assert!(graph.empty_states.is_empty());
+    assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0002)).is_err());
+    assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0011)).is_err());
+}
+
+#[test]
+fn identifies_states_with_a_link_to_an_empty_decision_graph() {
+    let mut decision = b"S_DG".to_vec();
+    put_words(&mut decision, &[0x101, 0, 0, 0, 0xdead_beef]);
+    let graph =
+        sacs::parse_graph_definitions(&graph_with_decision(0x1000_0001, 0x1000_0004, decision))
+            .unwrap();
+    assert_eq!(graph.empty_states.into_iter().collect::<Vec<_>>(), [3]);
+}
+
+#[test]
+fn retains_state_declarations_when_emptiness_is_unproven() {
+    let decision = |words| {
+        let mut decision = b"S_DG".to_vec();
+        put_words(&mut decision, words);
+        decision
+    };
+    let empty = &[0x101, 0, 0, 0, 0xdead_beef];
+    let cases = [
+        (0x1000_0002, decision(empty)),
+        (0x1000_0005, decision(empty)),
+        (0x2000_0001, decision(empty)),
+        (0x1000_0004, decision(&[0x102, 0, 0, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 1, 0, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 1, 0, 0xdead_beef])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0, 0])),
+        (0x1000_0004, decision(&[0x101, 0, 0, 0, 0xdead_beef, 0])),
+    ];
+    for (link, chunk) in cases {
+        let graph =
+            sacs::parse_graph_definitions(&graph_with_decision(0x1000_0001, link, chunk)).unwrap();
+        assert!(graph.states.contains(&3));
+        assert!(graph.empty_states.is_empty());
+    }
+}
+
+fn play_graph(state_flags: u32, play_words: &[u32], tail: &[u8]) -> Vec<u8> {
+    const TYPES: [u32; 6] = [
+        sacs::GRAPH_TYPE,
+        0x02ee_db2f,
+        0x02ee_db46,
+        0x02ee_dafe,
+        0x02ee_db18,
+        0x02ee_db5f,
+    ];
+    let mut root = b"S_SM".to_vec();
+    put_words(
+        &mut root,
+        &[
+            0x202,
+            9,
+            1,
+            0x1000_0001,
+            1,
+            0x1000_0002,
+            1,
+            0x1000_0003,
+            0,
+            0xdead_beef,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut actor = b"S_AD".to_vec();
+    put_words(&mut actor, &[0x100, 0xf94f_d9b6, 0]);
+    let mut parameter = b"S_PD".to_vec();
+    put_words(&mut parameter, &[0x100, 2, 77]);
+    let mut state = b"S_St".to_vec();
+    put_words(
+        &mut state,
+        &[0x101, 0x60e2_831a, state_flags, 0x1000_0004, 0, 6],
+    );
+    let mut decision = b"S_DG".to_vec();
+    put_words(
+        &mut decision,
+        &[0x101, 0, 1, 0x1000_0005, 1, 0x1000_0005, 0xdead_beef],
+    );
+    let mut play = b"Play".to_vec();
+    put_words(&mut play, play_words);
+    play.extend(tail);
+
+    let mut rcol = Vec::new();
+    put_words(&mut rcol, &[3, 1, 0, 0, 6]);
+    for type_id in TYPES {
+        put_words(&mut rcol, &[0, 0, type_id, 0]);
+    }
+    let chunks = [root, actor, parameter, state, decision, play];
+    let mut start = rcol.len() as u32 + chunks.len() as u32 * 8;
+    for chunk in &chunks {
+        put_words(&mut rcol, &[start, chunk.len() as u32]);
+        start += chunk.len() as u32;
+    }
+    rcol.extend(chunks.into_iter().flatten());
+    rcol
+}
+
+fn play_words(actor: u32, successors: u32) -> Vec<u32> {
+    let mut words = vec![0x105, 0xd614_6e2e, 0x5505_54d6, 0x6b20_c4f3, 0];
+    words.extend([0; 9]);
+    words.push(0xdead_beef);
+    words.extend([0; 6]);
+    words.push(0xdead_beef);
+    words.extend([0x20e7, 0x1770, 0, 0, 0, 0, 0x3f80_0000, actor]);
+    words.extend([0x2710, 0x10, 0, 0, 0, 0, 0, 0xdead_beef, successors]);
+    words
+}
+
+#[test]
+fn reads_the_clips_an_entry_state_starts() {
+    let graph =
+        sacs::parse_graph_definitions(&play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGN"))
+            .unwrap();
+    assert_eq!(
+        graph.play_states.get(&0x60e2_831a),
+        Some(&vec![sacs::PlayNode {
+            clip: oh_dbpf::Tgi {
+                type_id: 0x6b20_c4f3,
+                group: 0,
+                instance: 0x5505_54d6_d614_6e2e,
+            },
+            actor: 0xf94f_d9b6,
+            flags: 0x20e7,
+        }])
+    );
+    // Not an entry state, an actor reference to another chunk type, a node
+    // with successors or a different tail is not a proven clip start.
+    for bytes in [
+        play_graph(0x101, &play_words(0x1000_0001, 0), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0002, 0), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0001, 1), b"/DGN"),
+        play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGX"),
+    ] {
+        let graph = sacs::parse_graph_definitions(&bytes).unwrap();
+        assert!(graph.states.contains(&0x60e2_831a));
+        assert!(graph.play_states.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires the locally installed JAZZ package"]
+fn installed_stuffed_animal_pose_plays_one_clip() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let key = oh_dbpf::Tgi {
+        type_id: sacs::GRAPH_TYPE,
+        group: 0,
+        instance: 0xc05b_85f5_33cd_5ba3,
+    };
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .ok_or("missing installed stuffedanimalcarry graph")?;
+    let graph = sacs::parse_graph_definitions(&package.read(entry)?)?;
+    let pose = graph
+        .play_states
+        .get(&0x60e2_831a)
+        .ok_or("Pose is not a play state")?;
+    assert_eq!(pose.len(), 1);
+    assert_eq!(pose[0].clip.instance, 0x5505_54d6_d614_6e2e);
+    assert_eq!(pose[0].actor, 0xf94f_d9b6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the locally installed JAZZ package"]
+fn installed_facial_idle_declares_an_empty_enter_state() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let key = oh_dbpf::Tgi {
+        type_id: sacs::GRAPH_TYPE,
+        group: 0,
+        instance: 0xf145_7201_34d0_738e,
+    };
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == key)
+        .ok_or("missing installed facial_idle graph")?;
+    let graph = sacs::parse_graph_definitions(&package.read(entry)?)?;
+    assert!(graph.empty_states.contains(&0x8d31_b469));
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn malformed_sacs_and_jazz_data_do_not_panic(
+        data in prop::collection::vec(any::<u8>(), 0..256),
+        edits in prop::collection::vec((any::<usize>(), any::<u8>()), 0..16),
+    ) {
+        let _ = sacs::parse_driver(driver_payload(&data));
+        let _ = sacs::parse_graph_definitions(&data);
+        let mut driver = driver_fixture();
+        let mut graph = graph_fixture(0x1000_0001);
+        for (slot, value) in edits {
+            let driver_slot = slot % driver.len();
+            driver[driver_slot] = value;
+            let graph_slot = slot % graph.len();
+            graph[graph_slot] = value;
+        }
+        let _ = sacs::parse_driver(driver_payload(&driver));
+        let _ = sacs::parse_graph_definitions(&graph);
+    }
+}

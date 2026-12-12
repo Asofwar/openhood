@@ -2,6 +2,9 @@
 
 mod app;
 mod city;
+mod process_memory;
+#[allow(unsafe_code)]
+mod saved_scene;
 mod script_boot;
 mod script_boot_report;
 
@@ -31,20 +34,54 @@ struct Args {
     /// Store Cedar Landing lot edits in this directory.
     #[arg(long, requires = "city", value_name = "DIRECTORY")]
     city_edits: Option<PathBuf>,
+    /// Enable local Tracy capture of CPU scene submission.
+    #[arg(long, conflicts_with_all = ["script_boot_trace", "script_boot_child"])]
+    render_profile: bool,
     /// Run the local managed boot trace without opening a game window.
     #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
     script_boot_trace: bool,
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
-    /// Maximum duration of the managed boot process, in seconds.
-    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=300))]
+    /// Maximum run time in seconds (default: 30 for startup, 3600 for a saved profile).
+    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
     #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
     script_boot_world: Option<PathBuf>,
+    /// Open a local .sims3 slot at the managed save-loading boundary.
+    #[arg(
+        long,
+        requires = "script_boot_trace",
+        conflicts_with = "script_boot_world",
+        value_name = "DIRECTORY"
+    )]
+    script_boot_save: Option<PathBuf>,
+    /// Fix the original script host's SimulatorRandomSeed for repeatable runs.
+    #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u32).range(1..=4_294_967_294))]
+    script_boot_seed: Option<u32>,
+    /// Wait up to 10 seconds for Tracy before the selected profiling window.
+    #[arg(long, requires = "script_boot_trace")]
+    script_boot_profile: bool,
+    /// Write managed method, allocation and garbage collection statistics.
+    #[arg(long, requires = "script_boot_trace")]
+    script_boot_mono_profile: bool,
+    /// Profile 50 game hours after the selected save reaches live simulation.
+    #[arg(long, requires = "script_boot_save")]
+    script_boot_saved_profile: bool,
     #[arg(long, hide = true)]
     script_boot_child: bool,
+}
+
+impl Args {
+    fn boot_timeout(&self) -> Duration {
+        let default = if self.script_boot_saved_profile {
+            3600
+        } else {
+            30
+        };
+        Duration::from_secs(self.script_boot_seconds.unwrap_or(default))
+    }
 }
 
 fn main() -> Result<()> {
@@ -59,13 +96,25 @@ fn main() -> Result<()> {
         }
         return script_boot_report::run(
             args.script_boot_output.as_deref(),
-            Duration::from_secs(args.script_boot_seconds.unwrap_or(30)),
+            args.boot_timeout(),
             args.script_boot_world.as_deref(),
+            args.script_boot_save.as_deref(),
+            script_boot_report::Capture {
+                tracy: args.script_boot_profile,
+                mono: args.script_boot_mono_profile,
+                saved: args.script_boot_saved_profile,
+                seed: args.script_boot_seed,
+            },
         );
     }
     if args.script_boot_child {
         return script_boot::run();
     }
+    #[cfg(not(feature = "render-tracy"))]
+    ensure!(
+        !args.render_profile,
+        "rebuild openhood with --features render-tracy"
+    );
     let tuning = args
         .tuning_install
         .as_deref()
@@ -93,6 +142,10 @@ fn main() -> Result<()> {
     } else {
         "OpenHood · Courtyard Studio"
     };
+    #[cfg(feature = "render-tracy")]
+    if args.render_profile {
+        oh_render::profiling::start();
+    }
     eframe::run_native(
         title,
         options,
@@ -108,4 +161,24 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|error| anyhow!("cannot open the game window: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_profile_allows_time_for_fifty_game_hours() {
+        let mut args = vec!["openhood", "--script-boot-trace"];
+        let parse = |args: &[&str]| Args::try_parse_from(args).unwrap().boot_timeout().as_secs();
+        assert_eq!(parse(&args), 30);
+        args.extend([
+            "--script-boot-save",
+            "Aurora.sims3",
+            "--script-boot-saved-profile",
+        ]);
+        assert_eq!(parse(&args), 3600);
+        args.extend(["--script-boot-seconds", "7200"]);
+        assert_eq!(parse(&args), 7200);
+    }
 }

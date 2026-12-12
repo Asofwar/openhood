@@ -1,0 +1,791 @@
+use bevy_ecs::component::Component;
+
+use super::NativeObjects;
+
+pub(super) struct SceneMessage {
+    entity: bevy_ecs::entity::Entity,
+    action: SceneAction,
+}
+
+enum SceneAction {
+    Blend {
+        target: f32,
+        duration: f32,
+        reset: bool,
+    },
+    Material(u32),
+    Geometry(u32),
+    Opacity(OpacityMessage),
+}
+
+/// VisualState opacity message `048A2325` (`0x95F580`, posted by `0x960870`):
+/// the fade duration, the force flag, the start colour (the RGB with the
+/// alpha of the third argument, which `World_ObjectSetOpacity` passes as 0)
+/// and the target colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpacityMessage {
+    pub duration: f32,
+    pub force: bool,
+    pub start_argb: u32,
+    pub target_argb: u32,
+}
+
+/// Render-facing material weight after scene updates, indexed by the full saved GUID.
+/// A revision change invalidates each drawable bound to this model.
+#[derive(Component, Debug, Default)]
+pub struct ModelDrawState {
+    pub propagate_fade: bool,
+    /// Scene model flag `0x20` (`0x6FD430`): the model keeps full opacity instead of fading.
+    pub never_fade: bool,
+    /// Named shader property switches and visual override effects of the scene model.
+    pub shader_switches: std::collections::BTreeMap<u32, bool>,
+    pub visual_overrides: std::collections::BTreeMap<u32, Vec<f32>>,
+    /// Whether the stored tan fixup uses the female (kind 10) coloration.
+    pub tan_fixup_female: bool,
+    pub blend_weight: Option<f32>,
+    /// The last opacity message delivered to the scene model. How the scene
+    /// interpolates it is not reproduced yet.
+    pub opacity: Option<OpacityMessage>,
+    pub revision: u64,
+    /// Per-group shader inputs selected from the model's MTST.
+    pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
+    pub bound_geometry: Vec<oh_formats::rcol::mlod::GeometryVariant>,
+}
+
+pub const ALIEN_FIXUP: u32 = 0x0cd3_7d4a;
+pub const TAN_FIXUP: u32 = 0x2463_ae7d;
+/// Frosted glass of a vehicle (`eVisualOverrideTypes.FrostedGlass`).
+pub const FROSTED_GLASS: u32 = 0x0d64_6e03;
+
+#[derive(Component)]
+struct SnowSceneExcluded;
+
+/// VisualState fade bits carried by scene message `07A02860`.
+#[derive(Clone, Copy)]
+enum FadeFlag {
+    Propagate,
+    Never,
+}
+
+#[derive(Component, Clone)]
+pub struct CatalogMaterials {
+    pub base_geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
+    pub materials: std::sync::Arc<[oh_formats::rcol::MaterialVariant]>,
+    pub geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
+}
+
+/// Restored Model and VisualState fields, owned by the object's ECS entity.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Appearance {
+    pub model_source: Option<oh_dbpf::Tgi>,
+    /// The VPXY whose bounds the Model component last loaded into `+0x60`
+    /// when `World_ObjectSetModel` changed its key (`0x94A7E0`). `None`
+    /// keeps the bounds of the object's own visual proxy.
+    pub bounds_source: Option<oh_dbpf::Tgi>,
+    pub material: Option<u32>,
+    pub visual: Option<VisualState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VisualState {
+    pub propagate_fade: bool,
+    /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
+    pub never_fade: bool,
+    /// VisualState bit `0x40`: the object lies on the world's active lot.
+    /// The loader clears it; the lot object walks set it (`0x960F90`).
+    pub on_active_lot: bool,
+    /// The ghost look last requested: its type, then the Sim's age, gender
+    /// and species. A type above zero sets the ghost flag (`0x10000`).
+    pub ghost: [u32; 2],
+    snow_blockers: u32,
+    pub geometry: u32,
+    pub argb: u32,
+    pub material_target: f32,
+}
+
+/// Scene-side interpolation established by a VisualState material-blend message.
+#[derive(Component, Debug)]
+pub struct MaterialBlend {
+    pub weight: f32,
+    start: f32,
+    target: f32,
+    duration: f32,
+    elapsed: f32,
+}
+
+impl MaterialBlend {
+    fn new(target: f32, duration: f32, reset: bool, current: f32) -> Self {
+        let start = if reset { 0. } else { current };
+        Self {
+            weight: start,
+            start,
+            target: target.clamp(0., 1.),
+            duration: duration.max(0.01),
+            elapsed: 0.,
+        }
+    }
+
+    fn advance(&mut self, seconds: f32) {
+        self.elapsed = (self.elapsed + seconds).clamp(0., self.duration);
+        let t = self.elapsed / self.duration;
+        self.weight = if t >= 0.98 {
+            self.target
+        } else {
+            (1. - t) * self.start + t * self.target
+        };
+    }
+}
+
+impl Appearance {
+    /// Defaults installed by the Model and VisualState component constructors.
+    pub fn from_catalog(has_model: bool, has_visual_state: bool) -> Self {
+        Self::from_saved(
+            has_model.then_some(0),
+            has_visual_state.then_some((0, u32::MAX)),
+        )
+    }
+
+    pub fn from_saved(material: Option<u32>, visual: Option<(u32, u32)>) -> Self {
+        Self {
+            model_source: None,
+            bounds_source: None,
+            material,
+            visual: visual.map(|(geometry, argb)| VisualState {
+                propagate_fade: false,
+                never_fade: false,
+                on_active_lot: false,
+                ghost: [0; 2],
+                snow_blockers: 0,
+                geometry,
+                argb,
+                material_target: 1.,
+            }),
+        }
+    }
+
+    /// Publish the native component changes and identify any downstream scene work.
+    pub fn apply(&mut self, command: Command) -> Changes {
+        let mut dirty = Changes::default();
+        match command {
+            Command::Material {
+                name,
+                duration,
+                transition,
+            } => {
+                if let Some(material) = self.material.as_mut() {
+                    if let Some(visual) = self.visual.as_mut() {
+                        let target = if transition { 1. } else { 0. };
+                        if visual.material_target != target || transition {
+                            visual.material_target = target;
+                            dirty.blend = Some((target, duration, transition));
+                        }
+                    }
+                    if *material != name {
+                        *material = name;
+                        dirty.material = true;
+                    }
+                }
+            }
+            Command::Geometry(name) => {
+                if let Some(visual) = self.visual.as_mut() {
+                    if name != 0 && visual.geometry != name {
+                        visual.geometry = name;
+                        dirty.geometry = true;
+                    }
+                }
+            }
+            Command::Opacity { target, duration } => {
+                if let Some(visual) = self.visual.as_mut() {
+                    // 0x95F580 rounds to even at the f32 exponent used by the native
+                    // quantizer. Retain the three existing color channels.
+                    let packed = (target * 0.99609375 + 49152.)
+                        .to_bits()
+                        .wrapping_sub(0x47400000) as i32;
+                    let argb = (visual.argb & 0x00ff_ffff) | ((packed.clamp(0, 255) as u32) << 24);
+                    if visual.argb != argb {
+                        visual.argb = argb;
+                        dirty.opacity = Some(duration);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+}
+
+pub enum Command {
+    Material {
+        name: u32,
+        duration: f32,
+        transition: bool,
+    },
+    Geometry(u32),
+    Opacity {
+        target: f32,
+        duration: f32,
+    },
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Changes {
+    pub material: bool,
+    pub geometry: bool,
+    pub opacity: Option<f32>,
+    pub blend: Option<(f32, f32, bool)>,
+}
+
+impl NativeObjects {
+    /// Native snow notifications skip owners with the Sim or Effect component.
+    pub fn exclude_snow_scene(&mut self, guid: u64) {
+        if let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            self.world.entity_mut(entity).insert(SnowSceneExcluded);
+        }
+    }
+    pub fn has_visual_state(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+            .and_then(|e| self.world.get::<Appearance>(e))
+            .is_some_and(|a| a.visual.is_some())
+    }
+
+    /// `World_ObjectSetGhostState` (`0x78D0F0` -> `0x95F6E0`): stores the
+    /// ghost look in VisualState. The original also sends it to the scene
+    /// as message `0x22`. Returns `false` without a VisualState.
+    pub fn set_ghost_state(
+        &mut self,
+        owner: u64,
+        ghost_type: u32,
+        age_gender_species: u32,
+    ) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        visual.ghost = [ghost_type, age_gender_species];
+        true
+    }
+
+    /// The version-eight loader clears the propagate-fade bit before PostLoad.
+    pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
+        self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
+    }
+
+    /// `World_ObjectSetNeverFade` (`0x78CD20`, `0x95F4D0`) toggles VisualState bit
+    /// `0x200`, which the loader also clears. The scene stores it as model flag `0x20`.
+    /// `0x960F90`: stores VisualState bit `0x40`. A change resends the
+    /// object's visibility state to the scene (`0x9601D0`). `None` without
+    /// a VisualState, otherwise whether the bit changed.
+    pub fn set_on_active_lot(&mut self, owner: u64, on: bool) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
+        if visual.on_active_lot == on {
+            return Some(false);
+        }
+        visual.on_active_lot = on;
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        Some(true)
+    }
+
+    /// VisualState bit `0x40`, or `None` without a VisualState.
+    pub fn on_active_lot(&self, owner: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.on_active_lot)
+    }
+
+    pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {
+        self.set_fade_flag(owner, enabled, FadeFlag::Never)
+    }
+
+    fn set_fade_flag(&mut self, owner: u64, enabled: bool, flag: FadeFlag) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        let stored = match flag {
+            FadeFlag::Propagate => &mut visual.propagate_fade,
+            FadeFlag::Never => &mut visual.never_fade,
+        };
+        if *stored == enabled {
+            return false;
+        }
+        *stored = enabled;
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            match flag {
+                FadeFlag::Propagate => draw.propagate_fade = enabled,
+                FadeFlag::Never => draw.never_fade = enabled,
+            }
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Scene branches of message `0x24` that store a fixup effect on a
+    /// model: `0x6FF5D8` turns on `Renderer/AlienFixupLOD` (`0x0CD37D4A`)
+    /// without values; `0x6FF641` replaces `Renderer/TanFixupLOD`
+    /// (`0x2463AE7D`) with nine coloration values and the female flag;
+    /// `0x6FF6C4` replaces the frosted glass property (`0x0D646E03`) when
+    /// no values are given.
+    pub fn set_visual_fixup(
+        &mut self,
+        owner: u64,
+        property: u32,
+        values: Vec<f32>,
+        female: bool,
+    ) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self.has_visual_state(owner) {
+            return false;
+        }
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            if property == TAN_FIXUP {
+                draw.tan_fixup_female = female;
+            }
+            draw.visual_overrides.insert(property, values);
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    pub fn remove_visual_override(&mut self, owner: u64, kind: u16) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        if !self.has_visual_state(owner) {
+            return false;
+        }
+        let property = match kind {
+            1 => 0x0954_9326,
+            2 => 0x09ff_7876,
+            3 => 0x0a8a_2eb5,
+            4 => 0x0c92_9e36,
+            6 => 0x0cd3_7d4a,
+            7 | 10 => 0x2463_ae7d,
+            8 => 0x0d64_6e03,
+            _ => return true,
+        };
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.visual_overrides.remove(&property);
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// A script changes reason 2. Catalog reason 3 survives every script toggle.
+    /// The scene's two independent snow switches use the aggregate mask.
+    pub fn restore_snow_reasons(&mut self, owner: u64, catalog: bool, parent: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        visual.snow_blockers &= !0x140000;
+        visual.snow_blockers |= (u32::from(catalog) << 20) | (u32::from(parent) << 18);
+        visual.snow_blockers != 0
+    }
+
+    /// Sets the script reason and returns whether attached children must follow.
+    ///
+    /// A changed aggregate also reaches the children of an owner without the
+    /// Sim or Effect component: their parent reason takes the new aggregate.
+    pub fn set_leaf_snow(&mut self, owner: u64, enabled: bool, seasons: bool) -> Option<bool> {
+        self.change_snow(owner, seasons, |blockers| {
+            if enabled {
+                blockers & !(1 << 19)
+            } else {
+                blockers | 1 << 19
+            }
+        })
+    }
+
+    /// Takes the parent's aggregate as reason 1, restoring the catalog reason when given.
+    ///
+    /// Returns, like [`Self::set_leaf_snow`], whether this child's children must follow.
+    pub fn inherit_parent_snow(
+        &mut self,
+        owner: u64,
+        catalog: Option<bool>,
+        parent_blocked: bool,
+        seasons: bool,
+    ) -> Option<bool> {
+        self.change_snow(owner, seasons, |blockers| {
+            let blockers = match catalog {
+                Some(catalog) => (blockers & !(1 << 20)) | u32::from(catalog) << 20,
+                None => blockers,
+            };
+            (blockers & !(1 << 18)) | u32::from(parent_blocked) << 18
+        })
+    }
+
+    /// The aggregate snow block of a VisualState owner.
+    pub fn snow_blocked(&self, owner: u64) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let visual = self.world.get::<Appearance>(entity)?.visual.as_ref()?;
+        Some(visual.snow_blockers & 0x1e0000 != 0)
+    }
+
+    fn change_snow(
+        &mut self,
+        owner: u64,
+        seasons: bool,
+        change: impl FnOnce(u32) -> u32,
+    ) -> Option<bool> {
+        let entity = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
+        let before = visual.snow_blockers;
+        visual.snow_blockers = change(before);
+        let after = visual.snow_blockers;
+        // Native notifications skip owners with the Sim or Effect component entirely.
+        if self.world.get::<SnowSceneExcluded>(entity).is_some() || self.effect(owner).is_some() {
+            return Some(false);
+        }
+        let changed = (before & 0x1e0000 == 0) != (after & 0x1e0000 == 0);
+        if seasons {
+            if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+                // Restore the catalog exclusion when the scene first binds to the model.
+                if changed || (before != 0 && !draw.shader_switches.contains_key(&0x7bfe_f7db)) {
+                    draw.shader_switches
+                        .insert(0x7bfe_f7db, after & 0x1e0000 != 0);
+                    draw.shader_switches
+                        .insert(0x38dd_71a4, after & 0x1c0000 != 0);
+                    draw.revision = draw.revision.wrapping_add(1);
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
+        if let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            if appearance.material.is_some() {
+                self.world
+                    .entity_mut(entity)
+                    .insert(ModelDrawState::default());
+            }
+            self.world.entity_mut(entity).insert(appearance);
+        }
+    }
+
+    pub fn update_appearance(&mut self, owner: u64, command: Command) -> Changes {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return Changes::default();
+        };
+        let Some(mut state) = self.world.get_mut::<Appearance>(entity) else {
+            return Changes::default();
+        };
+        let changes = state.apply(command);
+        let material = state.material;
+        if let (Some(visual), Some(duration)) = (state.visual, changes.opacity) {
+            let rgb = visual.argb & 0x00ff_ffff;
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Opacity(OpacityMessage {
+                    duration,
+                    force: false,
+                    start_argb: rgb,
+                    target_argb: visual.argb,
+                }),
+            });
+        }
+        if let Some(visual) = state.visual.filter(|_| changes.geometry) {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Geometry(visual.geometry),
+            });
+        }
+        if let Some((target, duration, reset)) = changes.blend {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Blend {
+                    target,
+                    duration,
+                    reset,
+                },
+            });
+        }
+        if let Some(name) = material.filter(|_| changes.material) {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Material(name),
+            });
+        }
+        changes
+    }
+
+    pub fn bind_catalog_materials(&mut self, owner: u64, bindings: CatalogMaterials) {
+        if let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+        {
+            self.world.entity_mut(entity).insert(bindings);
+        }
+    }
+
+    pub fn can_bind_material(
+        &self,
+        owner: u64,
+        name: u32,
+        mut has_texture: impl FnMut(oh_dbpf::Tgi) -> bool,
+    ) -> bool {
+        let Some(bindings) = self.catalog_bindings(owner) else {
+            return false;
+        };
+        let mut selected = bindings
+            .materials
+            .iter()
+            .filter(|v| v.name == name)
+            .peekable();
+        selected.peek().is_some()
+            && selected.all(|v| v.textures.iter().all(|t| has_texture(t.texture)))
+    }
+
+    pub fn can_bind_geometry(&self, owner: u64, name: u32) -> bool {
+        self.catalog_bindings(owner)
+            .is_some_and(|m| name != 0 && !m.base_geometry.is_empty())
+    }
+
+    pub fn catalog_bindings(&self, owner: u64) -> Option<&CatalogMaterials> {
+        self.world
+            .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
+    }
+
+    pub fn saved_model_source(&self, owner: u64) -> Option<oh_dbpf::Tgi> {
+        self.world
+            .get::<Appearance>(self.entity_for_handle(self.handle_for_guid(owner)?)?)?
+            .model_source
+    }
+
+    /// The Model component's key at `+8`, as `World_ObjectSetModel` compares
+    /// it (`0x78C8C7`). `None` when the object has no Model component,
+    /// `Some(false)` when the key is already the current one.
+    pub fn set_model_source(
+        &mut self,
+        owner: u64,
+        key: oh_dbpf::Tgi,
+        bounds: Option<oh_dbpf::Tgi>,
+    ) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        appearance.material?;
+        let current = appearance.model_source.unwrap_or(oh_dbpf::Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        });
+        if current == key {
+            return Some(false);
+        }
+        appearance.model_source = Some(key);
+        // Bounds that cannot be read leave the previous ones in place.
+        if bounds.is_some() {
+            appearance.bounds_source = bounds;
+        }
+        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.revision = draw.revision.wrapping_add(1);
+        }
+        Some(true)
+    }
+
+    /// The VPXY a model change took the Model component's bounds from.
+    pub fn model_bounds_source(&self, owner: u64) -> Option<oh_dbpf::Tgi> {
+        self.world
+            .get::<Appearance>(self.entity_for_handle(self.handle_for_guid(owner)?)?)?
+            .bounds_source
+    }
+
+    pub fn model_draw_state(&self, owner: u64) -> Option<&ModelDrawState> {
+        self.world
+            .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
+    }
+
+    /// Deliver FIFO scene messages before advancing the current frame's weights.
+    pub fn advance_material_blends(&mut self, seconds: f32) {
+        while let Some(message) = self.material_messages.pop_front() {
+            let SceneAction::Blend {
+                target,
+                duration,
+                reset,
+            } = message.action
+            else {
+                if let SceneAction::Opacity(opacity) = message.action {
+                    if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
+                        draw.opacity = Some(opacity);
+                        draw.revision = draw.revision.wrapping_add(1);
+                    }
+                    continue;
+                }
+                let mut drawables = self
+                    .world
+                    .query::<(&CatalogMaterials, &mut ModelDrawState)>();
+                let Ok((variants, mut draw)) = drawables.get_mut(&mut self.world, message.entity)
+                else {
+                    continue;
+                };
+                match message.action {
+                    SceneAction::Material(name) => {
+                        let groups: Vec<_> = variants
+                            .materials
+                            .iter()
+                            .filter(|v| v.name == name)
+                            .cloned()
+                            .collect();
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        draw.bound_materials = groups;
+                    }
+                    SceneAction::Geometry(name) => {
+                        let groups: Vec<_> = variants
+                            .base_geometry
+                            .iter()
+                            .map(|base| {
+                                variants
+                                    .geometry
+                                    .iter()
+                                    .find(|v| {
+                                        v.name == name && v.group == base.group && v.lod == base.lod
+                                    })
+                                    .unwrap_or(base)
+                                    .clone()
+                            })
+                            .collect();
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        draw.bound_geometry = groups;
+                    }
+                    SceneAction::Blend { .. } | SceneAction::Opacity(_) => unreachable!(),
+                }
+                draw.revision = draw.revision.wrapping_add(1);
+                continue;
+            };
+            let Some(draw) = self.world.get::<ModelDrawState>(message.entity) else {
+                continue;
+            };
+            let current = self
+                .world
+                .get::<MaterialBlend>(message.entity)
+                .map(|blend| blend.weight)
+                .or(draw.blend_weight);
+            if let Some(current) = current.or(reset.then_some(0.)) {
+                self.world
+                    .entity_mut(message.entity)
+                    .insert(MaterialBlend::new(target, duration, reset, current));
+            }
+        }
+        let mut completed = Vec::new();
+        for (entity, mut blend, mut draw) in self
+            .world
+            .query::<(
+                bevy_ecs::entity::Entity,
+                &mut MaterialBlend,
+                &mut ModelDrawState,
+            )>()
+            .iter_mut(&mut self.world)
+        {
+            blend.advance(seconds);
+            draw.blend_weight = Some(blend.weight);
+            draw.revision = draw.revision.wrapping_add(1);
+            if blend.elapsed / blend.duration >= 0.98 {
+                completed.push(entity);
+            }
+        }
+        for entity in completed {
+            self.world.entity_mut(entity).remove::<MaterialBlend>();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_default_material_still_restarts_the_city_hall_blend() {
+        let default = 0x2ea8fb98;
+        let mut state = Appearance::from_saved(Some(default), Some((0, u32::MAX)));
+        let change = state.apply(Command::Material {
+            name: default,
+            duration: 0.,
+            transition: true,
+        });
+        assert!(!change.material);
+        assert_eq!(change.blend, Some((1., 0., true)));
+        let mut blend = MaterialBlend::new(1., 0., true, 1.);
+        assert_eq!(blend.weight, 0.);
+        blend.advance(0.005);
+        assert_eq!(blend.weight, 0.5);
+        blend.advance(0.0049);
+        assert_eq!(blend.weight, 1.);
+    }
+
+    #[test]
+    fn geometry_and_opacity_publish_only_changes_to_the_existing_component() {
+        let mut state = Appearance::from_saved(None, Some((0, 0xff123456)));
+        assert!(state.apply(Command::Geometry(77)).geometry);
+        assert!(!state.apply(Command::Geometry(77)).geometry);
+        assert!(!state.apply(Command::Geometry(0)).geometry);
+        assert_eq!(
+            state
+                .apply(Command::Opacity {
+                    target: 0.5,
+                    duration: 2.
+                })
+                .opacity,
+            Some(2.)
+        );
+        assert_eq!(state.visual.unwrap().argb, 0x80123456);
+        assert_eq!(
+            state.apply(Command::Opacity {
+                target: 0.5,
+                duration: 3.
+            }),
+            Changes::default()
+        );
+    }
+}
