@@ -1294,6 +1294,16 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
             "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetFloatPropertyImpl") => (
+            Scalar("f32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::float_property(_arg0, _arg1).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetFloatPropertyImpl\"); 0.0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetRectFloatPropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer],
+            "match crate::windows::rect_float_property(_arg0, _arg1) { Some(rect) => unsafe { crate::windows::write_rect(_arg2, rect) }, None => crate::saved_native_reader::record_initialization_stub(\"UIManager_GetRectFloatPropertyImpl\") }",
+        ),
         ("ScriptCore.UIManager", "UIManager_RegisterEventImpl") => (
             Void,
             &[Scalar("u32"), Scalar("u32")],
@@ -2205,6 +2215,22 @@ mod tests {
                 "void",
                 json!([]),
                 "crate::windows::init_ui_hierarchy();",
+            ),
+            (
+                "UIManager_GetFloatPropertyImpl",
+                "f32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "p", "kind": "u32"}]),
+                "crate::windows::float_property(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_GetRectFloatPropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "value", "kind": "ptr"}
+                ]),
+                "crate::windows::write_rect(_arg2, rect)",
             ),
             (
                 "UIManager_RegisterCustomControlDelegatesImpl",

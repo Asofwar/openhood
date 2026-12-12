@@ -25,6 +25,22 @@ const CHILDREN_PROPERTY: u32 = 0xeec1_b00b;
 /// The custom control id of a layout proxy window (`+0x254` in
 /// `Sims3CustomWindow`, descriptor `0x100E288`).
 const CUSTOM_CONTROL_ID_PROPERTY: u32 = 0x03aa_2000;
+/// `WinProcs`: window procedures, among them the anchoring layouts.
+const PROCEDURES_PROPERTY: u32 = 0xeec1_b00c;
+/// `Area` (`+0x50`), relative to the parent.
+const AREA_PROPERTY: u32 = 0xeec1_b005;
+/// `ShadeColor` (`+0x1FC`), set through `0x513A10`.
+const SHADE_COLOR_PROPERTY: u32 = 0xeec1_b004;
+/// `+0x74`, set through `0x513BB0`.
+const B009_PROPERTY: u32 = 0xeec1_b009;
+/// `ButtonStateFlags`: the window state `+0x78` of a button (`0x518390`).
+const BUTTON_STATE_PROPERTY: u32 = 0xeec1_d001;
+/// The window flag a button sets once its state first changes (`0x518390`).
+const BUTTON_STATE_FLAG: u32 = 8;
+/// The state message `0x5139B0` sends: new state, then the old one.
+const STATE_MESSAGE: u32 = 0x12;
+/// Sent by `0x5147D0` when window flag 1 changes: whether it is now set.
+const VISIBLE_MESSAGE: u32 = 0x21;
 /// Flags the window constructor (`0x515C80`) stores at `+0x70`.
 const NEW_WINDOW_FLAGS: u32 = 0x2003;
 /// A child with this flag stays ahead of children added after it.
@@ -96,6 +112,8 @@ struct UiEvent {
     source: u32,
     destination: u32,
     argument: i32,
+    second: i32,
+    third: i32,
 }
 
 fn send_to_script(event: UiEvent) {
@@ -106,8 +124,8 @@ fn send_to_script(event: UiEvent) {
             event.source,
             event.destination,
             event.argument,
-            0,
-            0,
+            event.second,
+            event.third,
         );
     }
 }
@@ -130,6 +148,38 @@ struct Window {
     /// Script properties of a factory window (`+0x258`): property id to
     /// value type and the getter and setter delegates (`0x7E2FB0`).
     custom_properties: BTreeMap<u32, CustomProperty>,
+    /// Scalar fields that the layout gave (`0x54B290`), by property id.
+    properties: BTreeMap<u32, PropertyValue>,
+    parent: Option<u32>,
+    /// The layout gave the window procedures (`WinProcs`), such as anchoring
+    /// layouts, which move the window when its parent's area changes.
+    procedures: bool,
+    /// `+0x254` of a button: its state changed once (`0x518390`).
+    loaded_state: bool,
+}
+
+/// A scalar window field as the layout writes it.
+#[derive(Clone, Debug, PartialEq)]
+enum PropertyValue {
+    Unsigned(u32),
+    Signed(i32),
+    Float(f32),
+    Rect([f32; 4]),
+    Point([f32; 2]),
+    Bool(bool),
+    Text(String),
+}
+
+impl PropertyValue {
+    /// The four bytes `UIManager_GetUInt32PropertyImpl` reads from the
+    /// start of a 32-bit integer field.
+    fn word(&self) -> Option<u32> {
+        match *self {
+            Self::Unsigned(value) => Some(value),
+            Self::Signed(value) => Some(value as u32),
+            _ => None,
+        }
+    }
 }
 
 /// One entry of a factory window's script property table.
@@ -153,6 +203,10 @@ impl Window {
             children: Vec::new(),
             events: BTreeSet::new(),
             custom_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            parent: None,
+            procedures: false,
+            loaded_state: false,
         }
     }
 }
@@ -199,6 +253,9 @@ impl WindowRegistry {
             .get_mut(&parent)?
             .children
             .insert(position, child);
+        if let Some(window) = self.windows.get_mut(&child) {
+            window.parent = Some(parent);
+        }
         Some(())
     }
 
@@ -315,6 +372,8 @@ fn load_event(kind: u32, source: u32) -> UiEvent {
         source,
         destination: 0,
         argument: 0,
+        second: 0,
+        third: 0,
     }
 }
 
@@ -325,6 +384,8 @@ fn window_event(handle: u32, kind: u32, argument: i32) -> UiEvent {
         source: handle,
         destination: handle,
         argument,
+        second: 0,
+        third: 0,
     }
 }
 
@@ -403,7 +464,7 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
 }
 
 /// One step of the layout reader (`0x54BA10`, `0x54B290`) in document order.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum LayoutStep {
     Create {
         node: usize,
@@ -413,6 +474,16 @@ enum LayoutStep {
         node: usize,
         property: u32,
         value: u32,
+    },
+    /// A nonempty `WinProcs` list (`0xEEC1B00C`).
+    Procedures {
+        node: usize,
+    },
+    /// Any other scalar field.
+    Field {
+        node: usize,
+        property: u32,
+        value: PropertyValue,
     },
     /// The children property (`0x5145A0`) once its list is read.
     Children {
@@ -433,7 +504,18 @@ struct LayoutGraph {
 enum Frame {
     Graph,
     Window(usize),
-    Children { parent: usize, children: Vec<usize> },
+    Children {
+        parent: usize,
+        children: Vec<usize>,
+    },
+    /// A `Borders` structure field: left, top, right and bottom.
+    Borders {
+        node: usize,
+        property: u32,
+        sides: [Option<f32>; 4],
+    },
+    /// The `struct` element inside a `Borders` field.
+    BordersBody,
     Skip,
 }
 
@@ -490,6 +572,28 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                     Some(Frame::Window(node)) if tag.name().as_ref() == b"prop" => {
                         window_property(&mut graph, *node, tag, open)?
                     }
+                    Some(Frame::Borders { .. }) if tag.name().as_ref() == b"struct" => {
+                        if attribute(tag, b"cls")?.as_deref() == Some(b"Borders".as_slice()) {
+                            Frame::BordersBody
+                        } else {
+                            Frame::Skip
+                        }
+                    }
+                    Some(Frame::BordersBody) if tag.name().as_ref() == b"prop" => {
+                        let side = attribute(tag, b"propid")?
+                            .as_deref()
+                            .and_then(number)
+                            .filter(|side| (1..=4).contains(side));
+                        let value = attribute(tag, b"value")?
+                            .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok());
+                        let depth = frames.len();
+                        if let (Some(side), Some(value)) = (side, value) {
+                            if let Some(Frame::Borders { sides, .. }) = frames.get_mut(depth - 2) {
+                                sides[side as usize - 1] = Some(value);
+                            }
+                        }
+                        Frame::Skip
+                    }
                     Some(_) => Frame::Skip,
                 };
                 if open {
@@ -500,6 +604,15 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
                 }
+                Some(Frame::Borders {
+                    node,
+                    property,
+                    sides: [Some(left), Some(top), Some(right), Some(bottom)],
+                }) => graph.steps.push(LayoutStep::Field {
+                    node,
+                    property,
+                    value: PropertyValue::Rect([left, top, right, bottom]),
+                }),
                 Some(_) => {}
                 None => bail!("unexpected layout closing tag"),
             },
@@ -549,6 +662,59 @@ fn window_property(
             .and_then(number)
             .context("unreadable window property")?;
         graph.steps.push(LayoutStep::Property {
+            node,
+            property,
+            value,
+        });
+        return Ok(Frame::Skip);
+    }
+    let kind = attribute(tag, b"type")?;
+    if property == PROCEDURES_PROPERTY {
+        let count = attribute(tag, b"count")?.as_deref().and_then(number);
+        if count.is_some_and(|count| count > 0) {
+            graph.steps.push(LayoutStep::Procedures { node });
+        }
+        return Ok(Frame::Skip);
+    }
+    if open && kind.as_deref() == Some(b"struct".as_slice()) {
+        return Ok(Frame::Borders {
+            node,
+            property,
+            sides: [None; 4],
+        });
+    }
+    let text = attribute(tag, b"value")?;
+    let floats = |text: &[u8]| -> Option<Vec<f32>> {
+        std::str::from_utf8(text)
+            .ok()?
+            .split(',')
+            .map(|part| part.trim().parse().ok())
+            .collect()
+    };
+    let value = match (kind.as_deref(), text.as_deref()) {
+        (Some(b"uint32"), Some(text)) => number(text).map(PropertyValue::Unsigned),
+        (Some(b"int32"), Some(text)) => std::str::from_utf8(text)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .map(PropertyValue::Signed),
+        (Some(b"float"), Some(text)) => floats(text)
+            .filter(|values| values.len() == 1)
+            .map(|values| PropertyValue::Float(values[0])),
+        (Some(b"rectf"), Some(text)) => floats(text)
+            .and_then(|values| <[f32; 4]>::try_from(values).ok())
+            .map(PropertyValue::Rect),
+        (Some(b"pointf"), Some(text)) => floats(text)
+            .and_then(|values| <[f32; 2]>::try_from(values).ok())
+            .map(PropertyValue::Point),
+        (Some(b"bool"), Some(b"true")) => Some(PropertyValue::Bool(true)),
+        (Some(b"bool"), Some(b"false")) => Some(PropertyValue::Bool(false)),
+        (Some(b"string"), text) if !open => Some(PropertyValue::Text(
+            String::from_utf8_lossy(text.unwrap_or_default()).into_owned(),
+        )),
+        _ => None,
+    };
+    if let Some(value) = value {
+        graph.steps.push(LayoutStep::Field {
             node,
             property,
             value,
@@ -612,6 +778,20 @@ fn build_layout(
                 property,
                 value,
             } => lock(windows).set_layout_property(handles[*node], *property, *value),
+            LayoutStep::Procedures { node } => {
+                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
+                    window.procedures = true;
+                }
+            }
+            LayoutStep::Field {
+                node,
+                property,
+                value,
+            } => {
+                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
+                    window.properties.insert(*property, value.clone());
+                }
+            }
             LayoutStep::Children { parent, children } => {
                 for child in children.iter().rev() {
                     add_child(windows, events, handles[*parent], handles[*child]);
@@ -744,9 +924,11 @@ pub(crate) fn deregister_event(handle: u32, kind: u32) {
     }
 }
 
-/// `UIManager_GetUInt32PropertyImpl` (`0x77B3C0`) for the flags and id of
-/// a window. Other properties and the main window are not modelled and
-/// give `None`.
+/// `UIManager_GetUInt32PropertyImpl` (`0x77B3C0`) reads the first four
+/// bytes of the field through the class property table (`0x5118B0`,
+/// `0x5116B0`). OpenHood knows the flags and id of every window and the
+/// 32-bit integer fields the layout gave; anything else, and every field of
+/// the main window but these, gives `None`.
 pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
     if handle == MAIN_WINDOW {
         return None;
@@ -756,24 +938,164 @@ pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
     match property {
         FLAGS_PROPERTY => Some(window.flags),
         ID_PROPERTY => Some(window.id),
+        _ => window.properties.get(&property)?.word(),
+    }
+}
+
+/// `UIManager_GetFloatPropertyImpl` (`0x77B5B0`): a float field that the
+/// layout gave.
+pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
+    let windows = lock(&WINDOWS);
+    match windows.windows.get(&handle)?.properties.get(&property)? {
+        PropertyValue::Float(value) => Some(*value),
         _ => None,
     }
 }
 
-/// `UIManager_SetUInt32PropertyImpl` (`0x77D570`) sets the flags of a
-/// window bit by bit through `0x5147D0`. Its side effects reach the
-/// renderer and layout only, which the headless host does not have.
-/// Returns false when the window or property is not modelled.
+/// `UIManager_GetRectFloatPropertyImpl` (`0x77B810`): a rectangle or
+/// `Borders` field that the layout gave. The area of a window with window
+/// procedures is not known: anchoring layouts move it.
+pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<[f32; 4]> {
+    let windows = lock(&WINDOWS);
+    let window = windows.windows.get(&handle)?;
+    if property == AREA_PROPERTY && window.procedures {
+        return None;
+    }
+    match window.properties.get(&property)? {
+        PropertyValue::Rect(rect) => Some(*rect),
+        _ => None,
+    }
+}
+
+/// # Safety
+///
+/// A non-null `out` must be writable for four `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn write_rect(out: *mut core::ffi::c_void, rect: [f32; 4]) {
+    if !out.is_null() {
+        unsafe { out.cast::<[f32; 4]>().write_unaligned(rect) };
+    }
+}
+
+/// `UIManager_SetUInt32PropertyImpl` (`0x77D570`). Returns false when the
+/// window or property is not modelled.
 pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
-    if property != FLAGS_PROPERTY || handle == MAIN_WINDOW {
+    set_uint32_with(&WINDOWS, &send_to_script, handle, property, value)
+}
+
+fn set_uint32_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    property: u32,
+    value: u32,
+) -> bool {
+    if handle == MAIN_WINDOW {
         return false;
     }
-    let mut windows = lock(&WINDOWS);
-    let Some(window) = windows.windows.get_mut(&handle) else {
+    let mut registry = lock(windows);
+    let Some(window) = registry.windows.get_mut(&handle) else {
         return false;
     };
-    window.flags = value;
+    let mut sent = Vec::new();
+    match property {
+        // `0x77D5A4`: each changed bit through `0x5147D0`, lowest first.
+        FLAGS_PROPERTY => {
+            let mut changed = window.flags ^ value;
+            while changed != 0 {
+                let bit = changed & changed.wrapping_neg();
+                changed &= !bit;
+                set_flag(window, handle, bit, value & bit != 0, &mut sent);
+            }
+        }
+        // `0x513A10` and `0x513BB0` only store and redraw.
+        SHADE_COLOR_PROPERTY | B009_PROPERTY => {
+            window
+                .properties
+                .insert(property, PropertyValue::Unsigned(value));
+        }
+        // `0x77D678`: only a button (`0x779DC0`, interface `0x8ED27E7A`)
+        // has the state field; the generic path finds none elsewhere.
+        BUTTON_STATE_PROPERTY => {
+            let Some(old) = window
+                .properties
+                .get(&property)
+                .and_then(PropertyValue::word)
+            else {
+                return false;
+            };
+            // `0x518390` -> `0x5139B0`: a changed state is stored and sent
+            // to the window itself as message 0x12 (new, old).
+            if old != value {
+                window
+                    .properties
+                    .insert(property, PropertyValue::Unsigned(value));
+                sent.push(UiEvent {
+                    second: old as i32,
+                    ..window_event(handle, STATE_MESSAGE, value as i32)
+                });
+                // The first change sets window flag 8 (`+0x254`).
+                if !window.loaded_state {
+                    window.loaded_state = true;
+                    set_flag(window, handle, BUTTON_STATE_FLAG, true, &mut sent);
+                }
+            }
+        }
+        _ => {
+            // The generic setter (`0x511950`) writes the field and then
+            // refreshes the window (`0x514340`), which sends message 0xE
+            // (-1) to an attached window.
+            match window.properties.get(&property) {
+                Some(PropertyValue::Unsigned(_)) => {
+                    window
+                        .properties
+                        .insert(property, PropertyValue::Unsigned(value));
+                }
+                Some(PropertyValue::Signed(_)) => {
+                    window
+                        .properties
+                        .insert(property, PropertyValue::Signed(value as i32));
+                }
+                _ => return false,
+            }
+            if window.attached {
+                sent.push(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
+            }
+        }
+    }
+    let sent: Vec<_> = sent
+        .into_iter()
+        .filter(|event| registry.registered(handle, event.kind))
+        .collect();
+    drop(registry);
+    for event in sent {
+        events(event);
+    }
     true
+}
+
+/// `0x5147D0`: sets or clears one window flag. A change on an attached
+/// window sends message 0x21 (visible) for flag 1 and then message 0xE
+/// (1, old flags, new flags). The other effects reach drawing and the
+/// pointer slots, which the headless host leaves empty.
+fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec<UiEvent>) {
+    let old = window.flags;
+    let new = if on { old | bit } else { old & !bit };
+    if new == old {
+        return;
+    }
+    window.flags = new;
+    if !window.attached {
+        return;
+    }
+    if bit == 1 {
+        sent.push(window_event(handle, VISIBLE_MESSAGE, i32::from(on)));
+    }
+    sent.push(UiEvent {
+        second: old as i32,
+        third: new as i32,
+        ..window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+    });
 }
 
 /// The headless host has no pointer device. Its cursor rests at the screen
@@ -1064,6 +1386,128 @@ mod tests {
         assert_eq!(graph.exports, BTreeMap::from([(1, 0), (2, 3)]));
         assert!(parse_layout(b"<graph class=\"Layout\" type=\"Layout\">").is_err());
         assert!(parse_layout(b"<graph class=\"Other\" type=\"Layout\"/>").is_err());
+        Ok(())
+    }
+
+    const FIELD_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<graph class="Layout" type="Layout">
+  <object cls="Button" clsid="0xeeefe2c3" id="0x00000001">
+    <prop name="WindowFlags" propid="0xeec1b000" type="uint32" value="0x00002012" />
+    <prop name="ControlID" propid="0xeec1b001" type="uint32" value="0x00000007" />
+    <prop name="Area" propid="0xeec1b005" type="rectf" value="3,1,71.5,99" />
+    <prop name="ShadeColor" propid="0xeec1b004" type="uint32" value="0xffffffff" />
+    <prop name="Caption" propid="0xeec1b00a" type="string" value="Play" />
+    <prop name="ButtonStateFlags" propid="0xeec1d001" type="uint32" value="0" />
+    <prop name="VisibleRange" propid="0xeec1c004" type="int32" value="-3" />
+    <prop name="DefaultRowHeight" propid="0xeec2b00d" type="float" value="24.5" />
+    <prop name="Gutters" propid="0xeec2b001" type="struct">
+      <struct cls="Borders" clsid="Borders">
+        <prop name="Left" propid="1" type="float" value="15" />
+        <prop name="Top" propid="2" type="float" value="10" />
+        <prop name="Right" propid="3" type="float" value="30" />
+        <prop name="Bottom" propid="4" type="float" value="12" />
+      </struct>
+    </prop>
+  </object>
+  <object cls="Window" clsid="0x4ec1b8d8" id="0x00000002">
+    <prop name="WindowFlags" propid="0xeec1b000" type="uint32" value="0x00002013" />
+    <prop name="Area" propid="0xeec1b005" type="rectf" value="0,0,10,10" />
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="1">
+      <object cls="SimpleLayout" clsid="0x2f418d72">
+        <prop name="Anchor" propid="0x1" type="uint32" value="5" />
+      </object>
+    </prop>
+  </object>
+</graph>"#;
+
+    #[test]
+    fn layout_fields_answer_the_property_getters_and_setters_as_ts3w_does() -> Result<()> {
+        let registry = hierarchy();
+        let layer = registry.child(MAIN_WINDOW, 0x0372_D50D, true).unwrap();
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let graph = parse_layout(FIELD_LAYOUT)?;
+        build_layout(&windows, &events, &graph, Some(layer)).unwrap();
+        let (button, anchored) = (21, 22);
+        {
+            let registry = lock(&windows);
+            let fields = &registry.windows[&button].properties;
+            assert_eq!(
+                fields[&AREA_PROPERTY],
+                PropertyValue::Rect([3.0, 1.0, 71.5, 99.0])
+            );
+            assert_eq!(fields[&0xeec1_c004].word(), Some(-3_i32 as u32));
+            assert_eq!(fields[&0xeec2_b00d], PropertyValue::Float(24.5));
+            assert_eq!(
+                fields[&0xeec2_b001],
+                PropertyValue::Rect([15.0, 10.0, 30.0, 12.0])
+            );
+            assert_eq!(fields[&0xeec1_b00a], PropertyValue::Text("Play".into()));
+            assert!(!registry.windows[&button].procedures);
+            assert!(registry.windows[&anchored].procedures);
+        }
+        for handle in [button, anchored] {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window
+                .events
+                .extend([ATTACHED_FOLLOW_UP_MESSAGE, STATE_MESSAGE, VISIBLE_MESSAGE]);
+        }
+        posted.borrow_mut().clear();
+        let set =
+            |handle, property, value| set_uint32_with(&windows, &events, handle, property, value);
+
+        // Flags change bit by bit, lowest first; flag 1 also sends 0x21.
+        assert!(set(button, FLAGS_PROPERTY, 0x2011));
+        let changed = |old: u32, new: u32| UiEvent {
+            second: old as i32,
+            third: new as i32,
+            ..window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+        };
+        assert_eq!(
+            *posted.borrow(),
+            [
+                window_event(button, VISIBLE_MESSAGE, 1),
+                changed(0x2012, 0x2013),
+                changed(0x2013, 0x2011),
+            ]
+        );
+        posted.borrow_mut().clear();
+
+        // A button state change sends 0x12 (new, old) and, the first time,
+        // sets flag 8.
+        assert!(set(button, BUTTON_STATE_PROPERTY, 4));
+        assert!(set(button, BUTTON_STATE_PROPERTY, 4));
+        assert!(set(button, BUTTON_STATE_PROPERTY, 0));
+        let state = |new: i32, old: i32| UiEvent {
+            second: old,
+            ..window_event(button, STATE_MESSAGE, new)
+        };
+        assert_eq!(
+            *posted.borrow(),
+            [state(4, 0), changed(0x2011, 0x2019), state(0, 4)]
+        );
+        posted.borrow_mut().clear();
+
+        // Shade colour redraws only; a generic field sends 0xE (-1).
+        assert!(set(button, SHADE_COLOR_PROPERTY, 0x8000_0000));
+        assert!(set(button, 0xeec1_c004, 5));
+        assert_eq!(
+            *posted.borrow(),
+            [window_event(button, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+        );
+        assert!(!set(anchored, BUTTON_STATE_PROPERTY, 1));
+        assert!(!set(button, 0x1234_5678, 1));
+        assert!(!set(MAIN_WINDOW, FLAGS_PROPERTY, 1));
+
+        // The anchored window's area is left to its window procedures.
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&button].properties[&0xeec1_c004].word(),
+            Some(5)
+        );
+        assert!(registry.windows[&anchored].procedures);
         Ok(())
     }
 
