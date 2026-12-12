@@ -288,7 +288,12 @@ impl WallGeometry<'_> {
 }
 
 /// Pushes a quad whose winding gives a normal on the side of `facing`.
-fn push_oriented(mesh: &mut Mesh, mut positions: [Vec3; 4], mut uv: [[f32; 2]; 4], facing: Vec3) {
+pub(super) fn push_oriented(
+    mesh: &mut Mesh,
+    mut positions: [Vec3; 4],
+    mut uv: [[f32; 2]; 4],
+    facing: Vec3,
+) {
     let normal = (positions[1] - positions[0]).cross(positions[2] - positions[0]);
     if normal.dot(facing) < 0. {
         positions.swap(1, 3);

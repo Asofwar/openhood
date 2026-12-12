@@ -227,7 +227,8 @@ pub(super) fn read_lot_with_ground_context(
         }
     };
     ground_floors.elevations.append(&mut elevated_floor_heights);
-    let finishes = match finishes::inspect(&package, key, &spec) {
+    let upper_ids: Vec<_> = upper_edges.iter().map(|edge| edge.id).collect();
+    let finishes = match finishes::inspect(&package, key, &spec, &upper_ids) {
         Ok(bindings) => {
             issues.push(format!(
                 "Lot finish programs identified for {} wall sides and {} floor cells",
@@ -374,16 +375,21 @@ pub(super) fn apply_surface_finishes(
             );
         }
     }
-    for wall in &spec.walls {
-        if let Some(sides) = bindings.walls.get(&wall.id) {
-            appearance.walls.insert(
-                wall.id,
-                sides.map(|side| {
-                    side.and_then(|id| materials.get(&id).copied())
-                        .unwrap_or(wall.material)
-                }),
-            );
-        }
+    // Upper-level gable edges have finishes too but no wall of their own; they fall back
+    // to the default material like a wall without one.
+    for (&id, sides) in &bindings.walls {
+        let fallback = spec
+            .walls
+            .iter()
+            .find(|wall| wall.id == id)
+            .map_or(0, |wall| wall.material);
+        appearance.walls.insert(
+            id,
+            sides.map(|side| {
+                side.and_then(|id| materials.get(&id).copied())
+                    .unwrap_or(fallback)
+            }),
+        );
     }
     appearance
 }
@@ -450,6 +456,7 @@ fn read_walls(
         let [Some(top_a), Some(top_b)] = [a, b].map(|[x, z]| heights.sample(next, x, z)) else {
             if level > 0 && level_elevation.elevation == bottom_a {
                 upper_edges.push(roofs::UpperEdge {
+                    id: edge.id,
                     level,
                     points: [a, b],
                 });
@@ -951,7 +958,8 @@ mod tests {
         let roof = lot.catalog.roof.take().context("missing roof")?;
         let (roof_issues, _) = roof.apply(&mut lot.spec, &vfs);
         assert!(roof_issues.is_empty(), "{roof_issues:?}");
-        let gables = roof.gable_walls(&mut lot.spec, &lot.catalog.upper_edges)?;
+        // Without wall finishes the gable ends fall back to the distance model.
+        let gables = roof.gable_walls(&mut lot.spec, &lot.catalog.upper_edges, &BTreeMap::new())?;
         assert!(!gables.walls.is_empty());
         assert!(gables.atlas.is_some());
         Ok(())
