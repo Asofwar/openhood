@@ -1,6 +1,7 @@
 use image::{Rgb, RgbImage};
 use oh_tools::frame_compare::{
-    compare, fit, heatmap, histograms, side_by_side, ssim, Building, ViewSet, BINS,
+    compare, fit, heatmap, histograms, is_neighborhood_of, save_neighborhood, side_by_side, ssim,
+    Building, ViewSet, BINS,
 };
 
 fn checker(size: u32, cell: u32) -> RgbImage {
@@ -79,9 +80,84 @@ fn reads_the_repository_view_set() -> anyhow::Result<()> {
         .iter()
         .any(|view| view.building == Building::WallsDown));
     assert!(set.views.iter().all(|view| view.original.is_some()));
+    assert!(set.save.is_none());
     let dir = tempfile::tempdir()?;
     let bad = dir.path().join("bad.json");
     std::fs::write(&bad, r#"{"lot":"a#b","resolution":[0,1],"views":[]}"#)?;
     assert!(ViewSet::read(&bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn views_file_save_resolves_against_its_folder() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let views = dir.path().join("views.json");
+    let pose = r#""views":[{"name":"a","eye":[0,1,0],"target":[1,0,1],"building":"walls-down"}]"#;
+    std::fs::write(
+        &views,
+        format!(r#"{{"lot":"W.world#k","save":"Fixture.sims3","resolution":[4,3],{pose}}}"#),
+    )?;
+    let set = ViewSet::read(&views)?;
+    assert_eq!(set.save, Some(dir.path().join("Fixture.sims3")));
+    assert_eq!(set.views[0].building, Building::WallsDown);
+    let absolute = dir.path().join("elsewhere").join("Other.sims3");
+    let json = serde_json::json!({
+        "lot": "W.world#k",
+        "save": absolute,
+        "resolution": [4, 3],
+        "views": [{"name": "a", "eye": [0, 1, 0], "target": [1, 0, 1], "building": "roof"}],
+    });
+    std::fs::write(&views, serde_json::to_vec(&json)?)?;
+    assert_eq!(ViewSet::read(&views)?.save, Some(absolute));
+    std::fs::write(
+        &views,
+        format!(r#"{{"lot":"W.world#k","resolution":[4,3],{pose}}}"#),
+    )?;
+    assert_eq!(ViewSet::read(&views)?.save, None);
+    Ok(())
+}
+
+#[test]
+fn save_folder_selects_the_neighborhood_of_the_lot_world() -> anyhow::Result<()> {
+    assert!(is_neighborhood_of(
+        "Sunset Valley_0x0859db3c.nhd",
+        "Sunset Valley"
+    ));
+    assert!(is_neighborhood_of(
+        "sunset valley_0x0859DB3C.NHD",
+        "Sunset Valley"
+    ));
+    assert!(!is_neighborhood_of(
+        "Sunset Valley_0x0859db3cExportDB.package",
+        "Sunset Valley"
+    ));
+    assert!(!is_neighborhood_of(
+        "Sunset Valley_0x0859db3.nhd",
+        "Sunset Valley"
+    ));
+    assert!(!is_neighborhood_of(
+        "Riverview_0x0859db3c.nhd",
+        "Sunset Valley"
+    ));
+    assert!(!is_neighborhood_of(".nhd", "Sunset Valley"));
+
+    let dir = tempfile::tempdir()?;
+    let save = dir.path().join("Fixture.sims3");
+    std::fs::create_dir(&save)?;
+    assert!(save_neighborhood(&save, "Sunset Valley.world").is_err());
+    let nhd = save.join("Sunset Valley_0x0859db3c.nhd");
+    for name in [
+        "Sunset Valley_0x0859db3c.nhd",
+        "Sunset Valley_0x0859db3cExportDB.package",
+        "Riverview_0x00000001.nhd",
+        "TravelDB.package",
+    ] {
+        std::fs::write(save.join(name), b"")?;
+    }
+    assert_eq!(save_neighborhood(&save, "Sunset Valley.world")?, nhd);
+    assert_eq!(save_neighborhood(&nhd, "Sunset Valley.world")?, nhd);
+    std::fs::write(save.join("Sunset Valley_0x00000002.nhd"), b"")?;
+    assert!(save_neighborhood(&save, "Sunset Valley.world").is_err());
+    assert!(save_neighborhood(&save.join("TravelDB.package"), "Sunset Valley.world").is_err());
     Ok(())
 }

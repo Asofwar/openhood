@@ -376,7 +376,8 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
-    world_source: Option<PathBuf>,
+    /// Installed world for lighting and surroundings; a saved lot's base world.
+    context_world: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
     terrain_elevation: Option<TerrainElevation>,
     scene: LotScene,
@@ -1043,7 +1044,13 @@ fn prepare_open_lot(
     let mut sea = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
-    if let Some(((world, ground), origin_y)) = world_source
+    // A saved neighborhood holds the lot, not the world around it: the ground's
+    // package is the installed world for both installed and saved lots.
+    let context_world = world_ground
+        .as_ref()
+        .map(|ground| ground.world.clone())
+        .or_else(|| world_source.clone());
+    if let Some(((world, ground), origin_y)) = context_world
         .as_deref()
         .zip(world_ground.as_ref())
         .zip(world_origin_y)
@@ -1242,7 +1249,7 @@ fn prepare_open_lot(
             resolution: settings.shadow_map_resolution(),
         });
     Ok(OpenLot {
-        world_source,
+        context_world,
         world_origin,
         terrain_elevation,
         title,
@@ -1817,7 +1824,7 @@ impl OpenLot {
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
     pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         installed::clear_noon_direction(world, self.probe_yaw)
@@ -1826,7 +1833,7 @@ impl OpenLot {
     /// Enables the installed clear-noon terrain atmosphere and returns the sun direction.
     pub fn configure_clear_noon_lighting(&mut self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
