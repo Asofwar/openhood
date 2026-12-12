@@ -505,6 +505,29 @@ pub fn parse_floor_flags(bytes: &[u8]) -> Result<FloorFlags<'_>, Error> {
     })
 }
 
+/// Puddle coverage accompanying the state byte for a floor cell.
+pub struct PuddleMask<'a> {
+    size: [u32; 2],
+    levels: u32,
+    bytes: &'a [u8],
+}
+
+impl<'a> PuddleMask<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (size, levels, bytes) = grid(bytes, 2, "lot puddle masks")?;
+        Ok(Self {
+            size,
+            levels,
+            bytes,
+        })
+    }
+
+    pub fn sample(&self, level: u32, x: u32, z: u32) -> Option<u16> {
+        let index = grid_index(self.size, self.levels, level, x, z)?.checked_mul(2)?;
+        Some(u16::from_le_bytes(*self.bytes.get(index..)?.first_chunk()?))
+    }
+}
+
 /// Four stored finish indices per vertex in the floor pattern grid.
 #[derive(Debug)]
 pub struct FloorPatterns<'a> {

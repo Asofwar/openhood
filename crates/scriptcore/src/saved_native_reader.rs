@@ -288,6 +288,8 @@ mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
 #[cfg(native_stubs)]
+pub(crate) mod rooms;
+#[cfg(native_stubs)]
 mod route_animation;
 #[cfg(native_stubs)]
 mod routes;

@@ -146,7 +146,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
-                        AdjustDoorRoomsReturn(method, import);
+                        AdjustRoomIdsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -214,19 +214,24 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
-        private static void AdjustDoorRoomsReturn(MethodDefinition method, PInvokeInfo import)
+        private static void AdjustRoomIdsReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
             if (module.Assembly.Name.Name != "ScriptCore"
                 || method.DeclaringType.FullName != "ScriptCore.World"
-                || import.EntryPoint != "World_GetDoorRoomsImpl"
                 || !IsEngineImportModule(import.Module.Name))
+                return;
+            bool door = import.EntryPoint == "World_GetDoorRoomsImpl";
+            bool connected = import.EntryPoint == "World_GetConnectedRoomsImpl";
+            if (!door && !connected && import.EntryPoint != "World_GetInsideRoomsAtLevelImpl")
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != 2
+            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != (door ? 2 : 3)
                 || method.Parameters[0].ParameterType.FullName != "System.UInt64"
-                || method.Parameters[1].ParameterType.FullName != "Sims3.SimIFace.eRoomDefinition"
+                || (!door && method.Parameters[1].ParameterType.FullName != "System.Int32")
+                || method.Parameters[door ? 1 : 2].ParameterType.FullName
+                    != (connected ? "System.Int32" : "Sims3.SimIFace.eRoomDefinition")
                 || array == null || array.ElementType != VariantType.I4)
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
             result.MarshalInfo = new CustomMarshalInfo

@@ -48,7 +48,7 @@ pub(crate) struct LotView {
     mask: Option<Vec<u8>>,
     basement: Result<Option<Vec<u8>>, Unsupported>,
     patterns: Option<Vec<u8>>,
-    pub(super) deck: super::height::foundation::Deck,
+    pub(crate) deck: super::height::foundation::Deck,
 }
 
 /// A lot-local point: X and Z in lot space, Y above the lot origin.

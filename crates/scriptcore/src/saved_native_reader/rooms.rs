@@ -1,0 +1,275 @@
+//! Queries on a mounted lot's portal tables and room grids.
+
+mod finishes;
+mod information;
+#[cfg(test)]
+mod tests;
+
+use std::{borrow::Cow, collections::BTreeMap, ffi::c_void};
+
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{
+    lot::{self, floors, room_grid::RoomGrid},
+    types,
+};
+
+use super::{ground_height, record_unimplemented, Reader, READERS};
+use crate::{
+    route_search::{
+        world::{RouteFilter, SavedSearchWorld},
+        world_candidate::WorldSources,
+        world_portals::LotPortalWorld,
+        SearchWorld,
+    },
+    simulator_table::ObjectTable,
+};
+
+/// Missing lots have no rooms. A malformed resource on an existing lot
+/// must still be reported to the activation barrier.
+fn query<T: Default>(
+    name: &'static str,
+    lot: u64,
+    f: impl FnOnce(&Reader, &Package) -> Result<T>,
+) -> T {
+    let run = || -> Result<T> {
+        let package = crate::save_resource_scope::active_package()?;
+        let readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("saved reader lock poisoned"))?;
+        let Some(reader) = readers.active.as_ref().filter(|r| r.lot_ids.contains(&lot)) else {
+            return Ok(T::default());
+        };
+        f(reader, package.as_deref().context("missing lot resources")?)
+    };
+    run().unwrap_or_else(|_| {
+        record_unimplemented(name);
+        T::default()
+    })
+}
+
+fn portals<T: Default>(
+    reader: &Reader,
+    package: &Package,
+    lot: u64,
+    f: impl FnOnce(&LotPortalWorld<'_>) -> Result<T>,
+) -> Result<T> {
+    let Some(routing) = reader.routing.as_ref() else {
+        return Ok(T::default());
+    };
+    if !routing.lots.iter().any(|p| p.id() == lot) {
+        return Ok(T::default());
+    }
+    let ground = |x, z| ground_height(reader, package, x, z);
+    let world = SavedSearchWorld::from_routing(
+        reader,
+        package,
+        &reader.routes.cache,
+        &ground,
+        WorldSources::default(),
+        RouteFilter::default(),
+        None,
+    )
+    .context("missing lot routing")?;
+    ensure!(world.world_failure().is_ok(), "invalid portal updates");
+    let map = world
+        .lot_portals(lot, None)
+        .context("missing portal table")?;
+    f(&map)
+}
+
+pub(crate) fn front_door(lot: u64, mode: u32) -> u64 {
+    query("World_GetLotFrontDoorImpl", lot, |reader, package| {
+        portals(reader, package, lot, |map| Ok(map.lot.front_door(mode)))
+    })
+}
+
+fn routing_area(room: i32, level: i32) -> u16 {
+    match room as i16 {
+        1.. => room as u16 + 16,
+        0 => (level as u16).wrapping_add(4),
+        _ => u16::MAX,
+    }
+}
+
+pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
+    query("World_GetConnectedRoomsImpl", lot, |reader, package| {
+        let area = routing_area(room, level);
+        portals(reader, package, lot, |map| {
+            if usize::from(area) >= map.lot.connectivity.areas.len() {
+                return Ok(std::ptr::null_mut());
+            }
+            let table = map
+                .prepared(area)
+                .map_err(|_| anyhow!("cannot refresh room links"))?;
+            let rooms = table.adjacent_rooms(area).context("lost room area")?;
+            crate::slots::allocate_words(&rooms)
+        })
+    })
+}
+
+struct Lot<'a> {
+    package: &'a Package,
+    id: u64,
+    dimensions: [u32; 2],
+    levels: [i32; 2],
+}
+
+impl<'a> Lot<'a> {
+    fn read(package: &'a Package, id: u64) -> Result<Self> {
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: id,
+        };
+        let bytes = resource(package, key)?.context("missing lot description")?;
+        let desc = lot::parse_description(&bytes)?;
+        Ok(Self {
+            package,
+            id,
+            dimensions: desc.dimensions,
+            levels: desc.level_range,
+        })
+    }
+
+    fn grid(&self, definition: i32) -> Result<Cow<'a, [u8]>> {
+        ensure!((0..4).contains(&definition), "invalid room definition");
+        let bytes = resource(
+            self.package,
+            lot::rooms::definition_key(self.id, definition),
+        )?
+        .context("missing room grid")?;
+        let grid = lot::room_grid::parse(&bytes)?;
+        ensure!(
+            grid.size == self.dimensions
+                && i64::from(grid.levels)
+                    == i64::from(self.levels[1]) - i64::from(self.levels[0]) + 1,
+            "incompatible room grid"
+        );
+        Ok(bytes)
+    }
+}
+
+fn resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+    package
+        .entries()
+        .iter()
+        .find(|e| e.tgi == key)
+        .map(|e| package.read(e))
+        .transpose()
+        .map_err(Into::into)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Tile {
+    xz: [i32; 2],
+    layer: u32,
+    mask: u8,
+}
+
+fn sectors(labels: [u16; 4], room: i16) -> u8 {
+    labels.iter().enumerate().fold(0, |mask, (i, &id)| {
+        mask | (u8::from(id as i16 == room) << i)
+    })
+}
+
+/// Build the room index in storage order. Its hash uses the signed room's
+/// low word extended to 32 bits. Iteration within a room runs by level, Z, X.
+fn inside_ids(
+    grid: &RoomGrid<'_>,
+    lowest: i32,
+    level: i32,
+    basement: Option<&floors::FloorMask<'_>>,
+) -> Result<Vec<u32>> {
+    let mut order = ObjectTable::default();
+    let mut first = BTreeMap::new();
+    let [width, depth] = grid.size;
+    for layer in 0..grid.levels {
+        for x in 0..width {
+            for z in 0..depth {
+                let labels = grid.cell(layer, x, z).context("incomplete room grid")?;
+                let mut ids = labels.map(|n| n as i16);
+                ids.sort_unstable();
+                for (i, &id) in ids.iter().enumerate() {
+                    if i != 0 && ids[i - 1] == id {
+                        continue;
+                    }
+                    let key = id as u32;
+                    if order
+                        .insert(u64::from(key))
+                        .context("room index too large")?
+                        || first.get(&key).is_some_and(|t: &Tile| {
+                            (layer, z, x) < (t.layer, t.xz[1] as u32, t.xz[0] as u32)
+                        })
+                    {
+                        first.insert(
+                            key,
+                            Tile {
+                                xz: [x as i32, z as i32],
+                                layer,
+                                mask: sectors(labels, id),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut rooms = Vec::new();
+    for key in order
+        .iter()
+        .map(|v| v as u32)
+        .filter(|&id| id != 0 && id != u32::MAX)
+    {
+        let tile = first[&key];
+        if i64::from(tile.layer) + i64::from(lowest) != i64::from(level) {
+            continue;
+        }
+        if level < 0 {
+            let Some(mask) = basement else { continue };
+            let layer = (-1 - level) as u32;
+            if layer >= mask.dimensions()[2] {
+                continue;
+            }
+            if mask
+                .sectors(tile.xz, layer)
+                .context("incompatible basement dimensions")?
+                & tile.mask
+                == 0
+            {
+                continue;
+            }
+        }
+        rooms.push(key);
+    }
+    Ok(rooms)
+}
+
+pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
+    query("World_GetInsideRoomsAtLevelImpl", id, |_, package| {
+        let lot = Lot::read(package, id)?;
+        let bytes = lot.grid(definition)?;
+        let basement = if level < 0 {
+            resource(package, floors::basement_mask_key(id))?
+        } else {
+            None
+        };
+        let mask = basement
+            .as_deref()
+            .map(floors::FloorMask::parse_basement)
+            .transpose()?;
+        let ids = inside_ids(
+            &lot::room_grid::parse(&bytes)?,
+            lot.levels[0],
+            level,
+            mask.as_ref(),
+        )?;
+        crate::slots::allocate_words(&ids)
+    })
+}
+
+pub(crate) fn information(id: u64, room: i32, definition: i32) -> [u8; 24] {
+    query("World_GetInformationAboutRoomImpl", id, |_, package| {
+        information::read(&Lot::read(package, id)?, room as i16, definition)
+    })
+}

@@ -45,6 +45,10 @@ pub enum Error {
     /// A string is not valid UTF-16.
     #[error("invalid catalog wall string")]
     Text,
+    #[error("unsupported catalog finish version {0}")]
+    FinishVersion(u32),
+    #[error("unexpected catalog finish length")]
+    FinishLength,
 }
 
 struct Reader<'a> {
@@ -110,6 +114,27 @@ pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
         r.u32()?;
     }
     let build = r.u32()?;
+    let name = common_product(&mut r)?;
+    let kind = r.u32()?;
+    let field_8c = r.u32()?;
+    let mut flags = r.u32()?;
+    if build < 2 {
+        flags |= 0xE000;
+    }
+    let shape = r.u32()?;
+    let tail = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+    Ok(CatalogWall {
+        version,
+        name,
+        kind,
+        field_8c,
+        flags,
+        shape,
+        tail,
+    })
+}
+
+fn common_product(r: &mut Reader<'_>) -> Result<String, Error> {
     let p = r.u32()?;
     if p >= 10 {
         r.skip(16)?;
@@ -135,22 +160,66 @@ pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
             r.skip(size)?;
         }
     }
-    let kind = r.u32()?;
-    let field_8c = r.u32()?;
-    let mut flags = r.u32()?;
-    if build < 2 {
-        flags |= 0xE000;
+    Ok(name)
+}
+
+/// Wall and floor finish product, separate from the structural wall.
+pub const FINISH_TYPE: u32 = 0x515C_A4CD;
+
+/// Material selection fields of an installed finish product.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finish {
+    pub kind: u32,
+    pub category: u32,
+    pub material: String,
+    pub surface: u32,
+}
+
+/// Read the material after the inline presets and common catalog data.
+pub fn parse_finish(bytes: &[u8]) -> Result<Finish, Error> {
+    let mut r = Reader { bytes };
+    let version = r.u32()?;
+    if !(12..=13).contains(&version) {
+        return Err(Error::FinishVersion(version));
     }
-    let shape = r.u32()?;
-    let tail = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
-    Ok(CatalogWall {
-        version,
-        name,
+    let offset = (r.u32()? as usize).checked_add(8).ok_or(Error::Truncated)?;
+    let length = r.u32()? as usize;
+    let mut table = Reader {
+        bytes: bytes
+            .get(offset..)
+            .and_then(|s| s.get(..length))
+            .ok_or(Error::Truncated)?,
+    };
+    let entries = table.u32()?;
+    if (entries as usize).checked_mul(16) != Some(table.bytes.len()) {
+        return Err(Error::NoReferences);
+    }
+    r.bytes = bytes.get(12..offset).ok_or(Error::Truncated)?;
+    for _ in 0..r.u32()? {
+        let unit = if r.u8()? == 0 { 2 } else { 1 };
+        let size = (r.u32()? as usize)
+            .checked_mul(unit)
+            .ok_or(Error::Truncated)?;
+        r.skip(size)?;
+        r.skip(16)?;
+    }
+    common_product(&mut r)?;
+    let kind = r.u32()?;
+    if r.u32()? >= entries {
+        return Err(Error::NoReferences);
+    }
+    let category = r.u32()?;
+    let material = r.text()?;
+    let surface = r.u32()?;
+    r.u32()?;
+    if !r.bytes.is_empty() {
+        return Err(Error::FinishLength);
+    }
+    Ok(Finish {
         kind,
-        field_8c,
-        flags,
-        shape,
-        tail,
+        category,
+        material,
+        surface: if version >= 13 { surface } else { 0 },
     })
 }
 
@@ -214,6 +283,32 @@ mod tests {
         let mut empty = bytes.clone();
         empty[4] = 0;
         assert_eq!(parse(&empty), Err(Error::NoReferences));
+    }
+
+    #[test]
+    fn a_floor_finish_skips_inline_presets_and_reads_the_surface_from_version_thirteen() {
+        let prefix = wall(2, 15);
+        let mut bytes = [13u32, 0, 20, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        bytes.extend([1, 2, 0, 0, 0, 12, 34]);
+        bytes.extend([0; 16]);
+        bytes.extend(&prefix[16..prefix.len() - 32]);
+        bytes.extend([1u32, 0, 2].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(text("test"));
+        bytes.extend([6u32, 0].into_iter().flat_map(u32::to_le_bytes));
+        let offset = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend([0; 16]);
+        let product = parse_finish(&bytes).unwrap();
+        assert_eq!((product.kind, product.category, product.surface), (1, 2, 6));
+        assert_eq!(product.material, "test");
+        bytes[0] = 12;
+        assert_eq!(parse_finish(&bytes).unwrap().surface, 0);
+        bytes.pop();
+        assert!(parse_finish(&bytes).is_err());
     }
 
     #[test]

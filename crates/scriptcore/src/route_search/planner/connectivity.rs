@@ -63,6 +63,8 @@ pub(crate) struct LotConnectivity {
     pub(crate) exits_refreshed: bool,
     /// Entrance among the exterior portals, or -1 if no entrance was selected.
     pub(crate) main_entrance: i32,
+    /// Calculated and overridden front door indices in the lot-wide portal list.
+    pub(crate) front_doors: [i32; 2],
     /// `+0x40`: level of the first quadtree (−1).
     pub(crate) base_level: i32,
     /// The lot-wide order can differ from the serialized object table order.
@@ -103,6 +105,7 @@ impl Default for LotConnectivity {
             edge_flags: BTreeMap::new(),
             exits_refreshed: false,
             main_entrance: -1,
+            front_doors: [-1; 2],
             base_level: -1,
             portal_list: Vec::new(),
             footprints: Vec::new(),
