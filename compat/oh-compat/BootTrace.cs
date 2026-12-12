@@ -272,6 +272,8 @@ namespace OpenHood.Compat
             UiEventBridge.Enable();
             Stage("bind sound finished callbacks");
             AudioCallbackBridge.Enable();
+            Stage("bind sound event modifiers");
+            AudioModifierBridge.Enable();
             Stage("bind managed task registration");
             ManagedTaskBridge.EnableLegacyRegistration();
 
