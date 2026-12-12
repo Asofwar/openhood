@@ -24,9 +24,11 @@ pub(crate) const ENABLE_UNCHANGED: i32 = 1;
 /// Status of an enable request: a flag changed and the managed event is due.
 pub(crate) const ENABLE_CHANGED: i32 = 2;
 
-/// Lazily resolved footprint state of one saved object.
+/// Lazily resolved footprint state of one saved or created object.
 pub(crate) enum ObjectFootprint {
     Saved(SavedFootprint),
+    /// A component created with its object, with the OBJK resource keys.
+    Created([Option<oh_dbpf::Tgi>; 2]),
     Loaded(FootprintState),
     Unavailable,
 }
@@ -58,14 +60,31 @@ impl SavedNativeReader {
     }
 }
 
+/// Gives a created object the Footprint component its OBJK lists.
+pub(crate) fn set_created(object: super::StagedObject, resources: [Option<oh_dbpf::Tgi>; 2]) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+    {
+        reader
+            .footprints
+            .insert(object.guid, ObjectFootprint::Created(resources));
+    }
+}
+
 /// Runs `apply` on the object's footprint state, reading its resources on first use.
 ///
 /// The resources are read without the reader lock. `apply` also receives
-/// the saved routing so it can mark the owner's shapes.
+/// the saved routing so it can mark the owner's shapes, and answers `None`
+/// for a request OpenHood cannot model.
 fn with_footprint<R>(
     guid: u64,
     entry: &'static str,
-    apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> R,
+    apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Lookup<R> {
     let pending = {
         let Ok(mut readers) = READERS.lock() else {
@@ -74,30 +93,37 @@ fn with_footprint<R>(
         let Some(reader) = readers.active.as_mut() else {
             return Lookup::Absent;
         };
-        if reader.dynamic.contains_key(&guid) {
-            *reader.unimplemented.entry(entry).or_default() += 1;
-            return Lookup::Unknown;
-        }
-        let has_component = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle))
-            .is_some_and(|object| object.spatial.footprint);
+        let created = reader.dynamic.contains_key(&guid);
+        let has_component = created
+            || reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle))
+                .is_some_and(|object| object.spatial.footprint);
         if !has_component {
             return Lookup::Absent;
         }
         match reader.footprints.get(&guid) {
-            Some(ObjectFootprint::Saved(saved)) => Some(saved.clone()),
+            Some(ObjectFootprint::Saved(saved)) => Some(Err(saved.clone())),
+            Some(ObjectFootprint::Created(keys)) => Some(Ok(*keys)),
             Some(ObjectFootprint::Loaded(_)) => None,
+            // Every created object records its OBJK component, if any.
+            None if created => return Lookup::Absent,
             Some(ObjectFootprint::Unavailable) | None => {
                 *reader.unimplemented.entry(entry).or_default() += 1;
                 return Lookup::Unknown;
             }
         }
     };
-    let loaded = pending.map(|saved| match footprints::load(saved) {
-        Ok(Some(state)) => ObjectFootprint::Loaded(state),
-        Ok(None) | Err(_) => ObjectFootprint::Unavailable,
+    let loaded = pending.map(|pending| {
+        let state = match pending {
+            Err(saved) => footprints::load(saved),
+            Ok(keys) => footprints::load_created(keys),
+        };
+        match state {
+            Ok(Some(state)) => ObjectFootprint::Loaded(state),
+            Ok(None) | Err(_) => ObjectFootprint::Unavailable,
+        }
     });
     let Ok(mut readers) = READERS.lock() else {
         return Lookup::Absent;
@@ -109,15 +135,21 @@ fn with_footprint<R>(
         reader.footprints.insert(guid, loaded);
     }
     let pose = reader.world.world_pose(guid);
-    match reader.footprints.get_mut(&guid) {
-        Some(ObjectFootprint::Loaded(state)) => Lookup::Known(apply(
+    let created = reader.dynamic.contains_key(&guid);
+    let answer = match reader.footprints.get_mut(&guid) {
+        Some(ObjectFootprint::Loaded(state)) => apply(
             state,
             ShapeContext {
                 routing: reader.routing.as_mut(),
                 pose,
+                created,
             },
-        )),
-        _ => {
+        ),
+        _ => None,
+    };
+    match answer {
+        Some(answer) => Lookup::Known(answer),
+        None => {
             *reader.unimplemented.entry(entry).or_default() += 1;
             Lookup::Unknown
         }
@@ -128,6 +160,10 @@ fn with_footprint<R>(
 struct ShapeContext<'a> {
     routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
     pose: Option<NativeWorldPose>,
+    /// The owner was created by the scripts. A change to its flags would
+    /// reach routing through `0x833560`, which OpenHood does not model for
+    /// created objects.
+    created: bool,
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.
@@ -171,11 +207,14 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
     let lookup = with_footprint(guid, ENABLE, |state, context| {
+        if context.created && state.enable_changes(name, enable) {
+            return None;
+        }
         let changed = state.enable(name, enable);
         if changed {
             mark_shapes(guid, state, context);
         }
-        changed
+        Some(changed)
     });
     match lookup {
         Lookup::Absent => ENABLE_ABSENT,
@@ -194,7 +233,7 @@ pub(crate) fn enable_import(guid: u64, name: u32, enable_area: bool) -> i8 {
 }
 
 pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
-    match with_footprint(guid, IS_ENABLED, |state, _| state.is_enabled(name)) {
+    match with_footprint(guid, IS_ENABLED, |state, _| Some(state.is_enabled(name))) {
         Lookup::Known(enabled) => i8::from(enabled),
         Lookup::Absent | Lookup::Unknown => 0,
     }
@@ -202,9 +241,13 @@ pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
 
 pub(crate) fn reset(guid: u64) -> i8 {
     let lookup = with_footprint(guid, RESET, |state, context| {
+        if context.created && state.reset_changes() {
+            return None;
+        }
         if state.reset() {
             mark_shapes(guid, state, context);
         }
+        Some(())
     });
     i8::from(!matches!(lookup, Lookup::Absent))
 }

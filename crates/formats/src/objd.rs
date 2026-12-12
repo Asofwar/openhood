@@ -298,6 +298,35 @@ pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
     Ok(model)
 }
 
+/// Name hashes of the two Footprint resource properties of an OBJK.
+///
+/// TS3W looks the properties up by the FNV-1 32-bit hash of the lowercased
+/// name (`0x945E90`): `footprintKey` gives the placement resource. No shipped
+/// OBJK names the second, slot resource, so it is matched by hash alone.
+pub const OBJK_FOOTPRINT_PROPERTIES: [u32; 2] = [0xff0f_8907, 0x389c_ed06];
+
+/// Reads the Footprint resources a version 7 OBJK names, placement first.
+pub fn parse_objk_footprint_keys(data: &[u8]) -> Result<[Option<Tgi>; 2], Error> {
+    let mut found = [None, None];
+    read_objk(data, |name, property, keys| {
+        let hash = name.iter().fold(0x811c_9dc5u32, |hash, byte| {
+            hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+        });
+        let Some(slot) = OBJK_FOOTPRINT_PROPERTIES
+            .iter()
+            .position(|&property| property == hash)
+        else {
+            return Ok(());
+        };
+        let ObjkProperty::Reference(index) = property else {
+            return Err(Error::Invalid("OBJK footprint key type"));
+        };
+        found[slot] = lookup(keys, index)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Reads the explicitly declared Slot resource of a version 7 OBJK.
 ///
 /// An absent property permits a reference from VPXY. An explicit null reference

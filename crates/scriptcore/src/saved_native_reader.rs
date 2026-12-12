@@ -1758,6 +1758,8 @@ pub(super) fn rollback_object(object: StagedObject) {
             {
                 #[cfg(native_stubs)]
                 reader.time_controllers.remove(&object.guid);
+                #[cfg(native_stubs)]
+                reader.footprints.remove(&object.guid);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
             }
@@ -1782,6 +1784,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
+    reader.footprints.remove(&guid);
     reader.dynamic.remove(&guid);
     reader.unmanaged.remove(&guid);
     Some(remove_proxy)

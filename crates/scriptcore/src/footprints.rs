@@ -72,6 +72,33 @@ impl FootprintState {
         Some(Self { lists, saved: kept })
     }
 
+    /// State of a component created with its object (`0x948E20`): the
+    /// placement list takes the authored flags of the areas, and the slot
+    /// list is resized from empty, so its words are 0.
+    pub(crate) fn created(
+        resources: [Option<Tgi>; 2],
+        footprints: [Option<&Footprint>; 2],
+    ) -> Option<Self> {
+        let [placement, slots] = footprints;
+        let states = [
+            placement.map_or_else(Vec::new, |resource| {
+                resource.areas.iter().map(|area| area.flags).collect()
+            }),
+            slots.map_or_else(Vec::new, |resource| vec![0; resource.slots.len()]),
+        ];
+        Self::new(SavedFootprint { resources, states }, footprints)
+    }
+
+    /// Whether an enable request would change a flag word.
+    pub(crate) fn enable_changes(&self, name: u32, enable: bool) -> bool {
+        self.clone().enable(name, enable)
+    }
+
+    /// Whether a reset would change a flag word.
+    pub(crate) fn reset_changes(&self) -> bool {
+        self.lists.iter().any(|list| list.states != list.authored)
+    }
+
     /// Sets or clears the enabled bit of every area with the name.
     ///
     /// The slot list is searched only when no placement area has the name.
@@ -148,6 +175,25 @@ impl FootprintState {
 /// `Ok(None)` means a resource does not match the saved lists.
 #[cfg(native_stubs)]
 pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = read_resources(saved.resources)?;
+    Ok(FootprintState::new(
+        saved,
+        [placement.as_ref(), slots.as_ref()],
+    ))
+}
+
+/// Builds the state of a component created with an object from its OBJK keys.
+#[cfg(native_stubs)]
+pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = read_resources(resources)?;
+    Ok(FootprintState::created(
+        resources,
+        [placement.as_ref(), slots.as_ref()],
+    ))
+}
+
+#[cfg(native_stubs)]
+fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
     use crate::{resources, save_resource_scope};
     use anyhow::{ensure, Context};
 
@@ -168,16 +214,12 @@ pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintStat
             .transpose()
     };
     let mut loaded: [Option<Footprint>; 2] = Default::default();
-    for (slot, key) in loaded.iter_mut().zip(saved.resources) {
+    for (slot, key) in loaded.iter_mut().zip(keys) {
         if let Some(key) = key {
             *slot = read(key)?;
         }
     }
-    let [placement, slots] = &loaded;
-    Ok(FootprintState::new(
-        saved,
-        [placement.as_ref(), slots.as_ref()],
-    ))
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -292,6 +334,22 @@ mod tests {
         let placement = resource(vec![area(1, 0x6)], vec![]);
         assert!(FootprintState::new(saved(vec![], vec![]), [Some(&placement), None]).is_none());
         assert!(FootprintState::new(saved(vec![], vec![]), [None, None]).is_some());
+    }
+
+    #[test]
+    fn a_created_component_takes_authored_placement_flags_and_zero_slot_flags() {
+        let placement = resource(vec![area(1, 0x6), area(2, 0x2)], vec![]);
+        let slots = resource(vec![], vec![area(7, 0x4)]);
+        let state =
+            FootprintState::created([None, None], [Some(&placement), Some(&slots)]).expect("lists");
+        assert_eq!(state.lists[0].states, [0x6, 0x2]);
+        assert_eq!(state.lists[1].states, [0]);
+        assert!(state.is_enabled(1) && !state.is_enabled(7));
+        assert!(state.enable_changes(1, false));
+        assert!(!state.enable_changes(2, false));
+        assert!(state.reset_changes());
+        assert!(FootprintState::created([None, None], [None, None])
+            .is_some_and(|state| !state.reset_changes()));
     }
 
     #[test]

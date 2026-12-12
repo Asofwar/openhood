@@ -364,6 +364,35 @@ fn distinguishes_explicit_objk_slot_keys_from_a_vpxy_fallback() {
 }
 
 #[test]
+fn reads_the_footprint_key_by_its_lowercased_name_hash() {
+    let placement = Tgi {
+        type_id: 0xd382_bf57,
+        group: 0,
+        instance: 9,
+    };
+    let mut body = vec![0, 2];
+    for (name, index) in [("FootprintKEY", 1u32), ("modelKey", 0)] {
+        body.extend((name.len() as u32).to_le_bytes());
+        body.extend(name.as_bytes());
+        body.push(1);
+        body.extend(index.to_le_bytes());
+    }
+    body.push(0);
+    assert_eq!(
+        objd::parse_objk_footprint_keys(&keyed_resource(7, body, &[OBJK, placement])),
+        Ok([Some(placement), None])
+    );
+    assert_eq!(
+        objd::parse_objk_footprint_keys(&keyed_resource(7, vec![0, 0, 0], &[])),
+        Ok([None, None])
+    );
+    let mut text = vec![0, 1];
+    objk_text(&mut text, "footprintKey", "x");
+    text.push(0);
+    assert!(objd::parse_objk_footprint_keys(&keyed_resource(7, text, &[])).is_err());
+}
+
+#[test]
 fn reads_the_objk_script_class_independently_of_its_model() {
     let mut body = vec![1]; // One component.
     body.extend(0x1234_5678u32.to_le_bytes());
