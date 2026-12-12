@@ -415,12 +415,15 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_detailed_lots", || {
         vec![lot_id.into(), flags.into()]
     });
+    let mut after = 0;
     loop {
         // TS3W registers a monitor and suspends before the manager is queried.
         if suspend(RunningTask::yield_until_next_pass) != 1 {
             return -1;
         }
-        let result = crate::saved_lot_detail::status(lot_id, flags);
+        let poll = crate::saved_lot_detail::status(lot_id, flags, after);
+        after = poll.after;
+        let result = poll.status;
         if result == Status::Absent as i32 {
             return 0;
         }

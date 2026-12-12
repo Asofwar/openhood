@@ -123,6 +123,23 @@ pub const READY: u32 = 1;
 pub const FAILED: u32 = 2;
 pub const UNPLACED: u32 = 3;
 
+/// Scene readiness derived from the same assembly status sent to the lot renderer.
+pub fn model_node(status: u32) -> oh_world::lot_detail::ModelNode {
+    use oh_world::lot_detail::{ModelNode, PrimaryModel};
+
+    ModelNode {
+        primary: match status {
+            BUILDING => Some(PrimaryModel::Loading),
+            READY | UNPLACED => Some(PrimaryModel::Assigned {
+                geometry_ready: true,
+            }),
+            // A failed Sim assembly has no assigned primary resource.
+            _ => None,
+        },
+        ..ModelNode::default()
+    }
+}
+
 /// A snapshot of the authoritative native placement and current animation tracks.
 #[repr(C)]
 pub struct SimActorV2 {

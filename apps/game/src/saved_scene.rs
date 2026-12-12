@@ -27,7 +27,9 @@ use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
     viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
 };
-use oh_world::lot_detail::{Components, Registry as LotDetails, Request as DetailRequest, Status};
+use oh_world::lot_detail::{
+    Components, Poll, Registry as LotDetails, Request as DetailRequest, Status, OBJECT, SIM,
+};
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
@@ -172,6 +174,8 @@ type ProduceFrame = extern "system" fn(u64) -> u64;
 type SetFrameProducer = extern "system" fn(Option<extern "system" fn(u64, f32) -> u64>) -> i32;
 type LotDetailCallback = extern "system" fn(u64, u32) -> i32;
 type SetLotDetailCallback = extern "system" fn(Option<LotDetailCallback>) -> i32;
+type SceneMonitor = extern "system" fn(u64, u32, u64) -> Poll;
+type SetSceneMonitor = extern "system" fn(Option<SceneMonitor>) -> i32;
 type LotSpatialReadiness = extern "system" fn(u64) -> i32;
 
 static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
@@ -179,7 +183,7 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
-    detail_status_setter: SetLotDetailCallback,
+    detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
     _worker: SavedSceneWorker,
     // Join the worker before releasing its native function pointers.
@@ -214,9 +218,10 @@ impl SavedSceneBinding {
         let setter =
             *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_timed_frame_producer") }
                 .context("find the saved frame registration export")?;
-        // SAFETY: both exports carry the LotDetailCallback ABI defined by oh-scriptcore.
+        // SAFETY: the V2 callback returns a by-value C Poll and takes a scan number.
+        // The priority callback retains its separate lot and priority ABI.
         let detail_status_setter =
-            *unsafe { library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_status") }
+            *unsafe { library.get::<SetSceneMonitor>(b"oh_saved_set_lot_detail_status_v2") }
                 .context("find the saved lot detail status registration export")?;
         let detail_priority_setter = *unsafe {
             library.get::<SetLotDetailCallback>(b"oh_saved_set_lot_detail_priority_sink")
@@ -306,20 +311,30 @@ extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
     .unwrap_or(0)
 }
 
-extern "system" fn lot_detail_status(lot: u64, selector: u32) -> i32 {
+extern "system" fn lot_detail_status(lot: u64, selector: u32, after: u64) -> Poll {
     catch_unwind(|| {
         let Some(requests) = REQUESTS.lock().ok().and_then(|active| active.clone()) else {
-            return Status::Unknown as i32;
+            return Poll::base(Status::Absent);
         };
         let Ok(mut details) = requests.details.lock() else {
-            return Status::Failed as i32;
+            return Poll::base(Status::Failed);
         };
-        if details.status(lot, selector) == Status::Pending {
-            requests.queue_detail_frame(&mut details, lot);
+        let result = details.poll(lot, selector, after);
+        if result.status == Status::Pending as i32 {
+            if result.after == 0 {
+                if !requests.queue_detail_frame(&mut details, lot) {
+                    return Poll::base(Status::Failed);
+                }
+            } else if let Some(request) = details.queue_scan(lot) {
+                if requests.sender.send(SceneRequest::Nodes(request)).is_err() {
+                    details.fail_scan(request);
+                    return Poll::base(Status::Failed);
+                }
+            }
         }
-        details.status(lot, selector) as i32
+        result
     })
-    .unwrap_or(Status::Failed as i32)
+    .unwrap_or(Poll::base(Status::Failed))
 }
 
 extern "system" fn set_lot_detail_priority(lot: u64, priority: u32) -> i32 {
@@ -349,6 +364,7 @@ struct CompletedSavedFrame {
     number: u64,
     lot_id: u64,
     status: LotFrameStatus,
+    pending_nodes: u32,
     wall_geometry: Status,
     room_lighting: Status,
 }
@@ -367,6 +383,7 @@ enum SceneRequest {
         Sender<Result<LiveWindow>>,
     ),
     Detail(DetailRequest),
+    Nodes(DetailRequest),
     Evict(u64),
 }
 
@@ -454,13 +471,20 @@ impl SavedSceneWorker {
                                     detail_request = details.next_frame(request.lot_id);
                                     revision
                                 };
-                                draw_lot(
+                                let frame = draw_lot(
                                     &mut renderer,
                                     &game,
                                     selection,
                                     revision,
                                     live.map(|sources| (sources, request.world_seconds)),
-                                )
+                                )?;
+                                worker_details.lock().map_err(|_| {
+                                    anyhow::anyhow!("saved lot detail lock poisoned")
+                                })?.publish_nodes(
+                                    DetailRequest { lot: request.lot_id, revision },
+                                    frame.pending_nodes,
+                                );
+                                Ok(frame)
                             })();
                             if let Some(detail_request) = detail_request {
                                 complete_detail_frame(
@@ -491,6 +515,38 @@ impl SavedSceneWorker {
                                     &result,
                                     spatial_readiness,
                                 );
+                            }
+                        }
+                        SceneRequest::Nodes(request) => {
+                            let Ok(guard) = worker_details.lock() else {
+                                break;
+                            };
+                            if !guard.scan_requested(request) {
+                                continue;
+                            }
+                            // The next interactive frame examines this lot using its real
+                            // camera. An offscreen draw would change the requested LOD.
+                            if renderer.as_ref().is_some_and(|r| {
+                                matches!(r, Ok(renderer) if renderer.window.as_ref().is_some_and(|surface| surface.lot == request.lot))
+                            }) {
+                                continue;
+                            }
+                            drop(guard);
+                            let result = draw_lot(
+                                &mut renderer,
+                                &game,
+                                &selections[&request.lot],
+                                request.revision,
+                                live.map(|sources| (sources, None)),
+                            );
+                            if let Ok(mut details) = worker_details.lock() {
+                                match result {
+                                    Ok(frame) => details.publish_nodes(request, frame.pending_nodes),
+                                    Err(error) => {
+                                        eprintln!("Could not scan saved lot {:016X}: {error:#}", request.lot);
+                                        details.fail_scan(request);
+                                    }
+                                }
                             }
                         }
                         SceneRequest::Evict(lot) => {
@@ -535,6 +591,16 @@ fn request_frame(
     frame
         .recv()
         .context("receive the completed saved-lot frame")?
+}
+
+fn pending_nodes(status: &LotFrameStatus, sim_building: bool) -> u32 {
+    let sims = if sim_building { SIM } else { 0 };
+    let objects = if status.object_nodes_pending {
+        OBJECT
+    } else {
+        0
+    };
+    sims | objects
 }
 
 fn complete_detail_frame(
@@ -793,6 +859,7 @@ impl SavedSceneRenderer {
         let frame = CompletedSavedFrame {
             number: self.frames,
             lot_id,
+            pending_nodes: pending_nodes(&status, sims.nodes_pending()),
             status,
             wall_geometry: lot.wall_geometry_readiness(),
             room_lighting: lot.lot_lighting_readiness(),
@@ -862,6 +929,21 @@ mod tests {
     }
 
     #[test]
+    fn only_the_selected_scene_nodes_can_extend_a_masked_wait() {
+        let mut frame = LotFrameStatus {
+            pending_resources: 17,
+            loading: 2,
+            detail_load_failures: 4,
+            ..Default::default()
+        };
+        assert_eq!(pending_nodes(&frame, false), 0);
+        assert_eq!(pending_nodes(&frame, true), SIM);
+        frame.object_nodes_pending = true;
+        assert_eq!(pending_nodes(&frame, false), OBJECT);
+        assert_eq!(pending_nodes(&frame, true), SIM | OBJECT);
+    }
+
+    #[test]
     fn detail_completion_uses_the_stock_components() {
         for (walls, lighting, expected) in [
             (Status::Complete, Status::Complete, Status::Complete),
@@ -875,6 +957,7 @@ mod tests {
             let frame = CompletedSavedFrame {
                 number: 1,
                 lot_id: 1,
+                pending_nodes: 0,
                 status: LotFrameStatus {
                     loading: 2,
                     pending_resources: 1,

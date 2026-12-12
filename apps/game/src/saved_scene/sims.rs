@@ -55,6 +55,7 @@ struct Input {
 
 struct Collector<'a> {
     vfs: &'a Vfs,
+    has_root: &'a dyn Fn(i32) -> bool,
     active: &'a BTreeMap<u32, Actor>,
     inputs: BTreeMap<u32, Input>,
     stats: Stats,
@@ -92,6 +93,8 @@ impl Collector<'_> {
     unsafe fn push(&mut self, actor: &SimActorV2) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
         self.stats.placed += 1;
+        self.stats.detail_pending |=
+            abi::model_node(actor.status).blocks_lot() && (self.has_root)(actor.level);
         match actor.status {
             abi::BUILDING => self.stats.building += 1,
             abi::FAILED => self.stats.failed += 1,
@@ -138,9 +141,11 @@ fn read_frame(
     lot: u64,
     vfs: &Vfs,
     active: &BTreeMap<u32, Actor>,
+    has_root: &dyn Fn(i32) -> bool,
 ) -> Result<(BTreeMap<u32, Input>, Stats)> {
     let mut collector = Collector {
         vfs,
+        has_root,
         active,
         inputs: BTreeMap::new(),
         stats: Stats::default(),
@@ -166,6 +171,7 @@ fn read_frame(
 struct Stats {
     placed: usize,
     building: usize,
+    detail_pending: bool,
     failed: usize,
     unplaced: usize,
     posed: usize,
@@ -219,7 +225,10 @@ impl Scene {
             return Ok(None);
         };
         let mut focus = None;
-        let (inputs, mut stats) = read_frame(source, lot_id, lot.asset_vfs(), &self.actors)?;
+        let (inputs, mut stats) =
+            read_frame(source, lot_id, lot.asset_vfs(), &self.actors, &|level| {
+                lot.has_detail_root(level)
+            })?;
         self.tick = self
             .tick
             .checked_add(1)
@@ -330,6 +339,10 @@ impl Scene {
         Ok(focus)
     }
 
+    pub(super) fn nodes_pending(&self) -> bool {
+        self.current.detail_pending
+    }
+
     pub(super) fn report_completed(&mut self, lot: u64, drawn: usize) {
         self.current.drawn = drawn;
         if self.reported != Some(self.current) {
@@ -341,6 +354,7 @@ impl Scene {
                 unplaced,
                 posed,
                 drawn,
+                ..
             } = self.current;
             let _ = writeln!(io::stdout().lock(),
                 "BOOT_STAGE\tSaved Sim frame (lot {lot:016X}, {placed} placed, {building} building, {failed} failed, {unplaced} unplaced, {posed} posed, {drawn} drawn)"

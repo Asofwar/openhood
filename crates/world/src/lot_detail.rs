@@ -46,7 +46,107 @@ enum Phase {
     Failed,
 }
 
+/// Scene node categories used by the managed WaitForLot overload.
+pub const SIM: u32 = 0x0020_0000;
+pub const OBJECT: u32 = 0x0100_0000;
+const SELECTORS: [u32; 3] = [SIM, OBJECT, SIM | OBJECT];
+
+/// Resource state of an active model instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimaryModel {
+    Empty,
+    Loading,
+    Failed,
+    Assigned { geometry_ready: bool },
+}
+
+/// A scene node's independent sources of pending work at validation time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ModelNode {
+    /// None for a deferred instance with no active model request.
+    pub primary: Option<PrimaryModel>,
+    pub replacement: bool,
+    /// A separate resource callback can keep the node busy.
+    pub extra_work: bool,
+    pub current_lod: Option<usize>,
+    pub requested_lod: Option<usize>,
+}
+
+impl ModelNode {
+    const BUILDING: u8 = 0x02;
+    const SWITCHING: u8 = 0x40;
+
+    fn flags(self) -> u8 {
+        let loading = self.primary.is_some_and(|primary| {
+            self.replacement
+                || matches!(
+                    primary,
+                    PrimaryModel::Loading
+                        | PrimaryModel::Assigned {
+                            geometry_ready: false
+                        }
+                )
+        });
+        let mut flags = 0;
+        if loading || self.extra_work {
+            flags |= Self::BUILDING;
+        }
+        if self.requested_lod != self.current_lod {
+            flags |= Self::SWITCHING;
+        }
+        flags
+    }
+
+    pub fn blocks_scene(self) -> bool {
+        self.flags() & Self::BUILDING != 0
+    }
+
+    pub fn blocks_lot(self) -> bool {
+        self.flags() & (Self::BUILDING | Self::SWITCHING) != 0
+    }
+}
+
+/// A waiter owns its minimum scene scan number. Zero means that it has
+/// not registered its scene request yet. No pointer crosses the DLL boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Poll {
+    pub status: i32,
+    pub after: u64,
+}
+
+impl Poll {
+    pub fn base(status: Status) -> Self {
+        Self {
+            status: status as i32,
+            after: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scans {
+    number: u64,
+    // A completed request stays complete even if another model starts
+    // building before the suspended script runs again.
+    clear: [u64; SELECTORS.len()],
+    queued: bool,
+}
+
+impl Scans {
+    fn observe(&mut self, pending: u32) {
+        self.queued = false;
+        self.number = self.number.saturating_add(1);
+        for (slot, mask) in self.clear.iter_mut().zip(SELECTORS) {
+            if pending & mask == 0 {
+                *slot = self.number;
+            }
+        }
+    }
+}
+
 struct Lot {
+    scans: Scans,
     priority: u32,
     revision: u64,
     phase: Phase,
@@ -79,6 +179,7 @@ impl Registry {
                 (
                     id,
                     Lot {
+                        scans: Scans::default(),
                         priority: 0,
                         revision: 0,
                         phase,
@@ -107,6 +208,9 @@ impl Registry {
                 return false;
             };
             state.revision = revision;
+            if !wanted {
+                state.scans.observe(0);
+            }
             state.phase = if wanted { Phase::Pending } else { Phase::Idle };
         }
         state.priority = priority;
@@ -150,6 +254,76 @@ impl Registry {
             return Status::Unknown;
         }
         Status::Complete
+    }
+
+    /// The lot manager gates registration. A nonzero selector for an existing
+    /// lot then needs a later scan, even when the current scene is empty.
+    pub fn poll(&self, lot: u64, selector: u32, after: u64) -> Poll {
+        let base = self.status(lot, 0);
+        if selector == 0 || base != Status::Complete {
+            return Poll::base(base);
+        }
+        let Some(state) = self.lots.get(&lot) else {
+            return Poll::base(if lot == 0 {
+                Status::Unknown
+            } else {
+                Status::Complete
+            });
+        };
+        let Some(index) = SELECTORS.iter().position(|&mask| mask == selector) else {
+            return Poll::base(Status::Unknown);
+        };
+        if after != 0 && (state.phase == Phase::Idle || state.scans.clear[index] >= after) {
+            return Poll::base(Status::Complete);
+        }
+        let after = if after == 0 {
+            let Some(next) = state.scans.number.checked_add(1) else {
+                return Poll::base(Status::Failed);
+            };
+            next
+        } else {
+            after
+        };
+        Poll {
+            status: Status::Pending as i32,
+            after,
+        }
+    }
+
+    /// Coalesce the work of simultaneous waiters, not their selected masks.
+    pub fn queue_scan(&mut self, lot: u64) -> Option<Request> {
+        let state = self.lots.get_mut(&lot)?;
+        if state.phase != Phase::Loaded || state.scans.queued {
+            return None;
+        }
+        state.scans.queued = true;
+        Some(Request {
+            lot,
+            revision: state.revision,
+        })
+    }
+
+    /// A render completion only covers the residency that produced it.
+    pub fn publish_nodes(&mut self, request: Request, pending: u32) {
+        if let Some(state) = self
+            .lots
+            .get_mut(&request.lot)
+            .filter(|s| s.revision == request.revision && s.phase != Phase::Idle)
+        {
+            state.scans.observe(pending);
+        }
+    }
+
+    pub fn scan_requested(&self, request: Request) -> bool {
+        self.lots.get(&request.lot).is_some_and(|state| {
+            state.revision == request.revision && state.scans.queued && state.phase == Phase::Loaded
+        })
+    }
+
+    pub fn fail_scan(&mut self, request: Request) {
+        if self.scan_requested(request) {
+            self.lots.get_mut(&request.lot).unwrap().phase = Phase::Failed;
+        }
     }
 
     /// Claims the highest-priority eligible lot. A renderer can process one lot at a time.
@@ -213,6 +387,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scene_and_lot_masks_follow_the_model_node_fields() {
+        use PrimaryModel::{Assigned, Empty, Failed, Loading};
+
+        let ready = Assigned {
+            geometry_ready: true,
+        };
+        let waiting = Assigned {
+            geometry_ready: false,
+        };
+        for (primary, replacement, extra_work, requested_lod, expected) in [
+            (None, false, false, 0, 0),
+            (None, true, false, 0, 0),
+            (Some(Empty), false, false, 0, 0),
+            (Some(Failed), false, false, 0, 0),
+            (Some(Failed), true, false, 0, 2),
+            (Some(Loading), false, false, 0, 2),
+            (Some(waiting), false, false, 0, 2),
+            (Some(ready), false, false, 0, 0),
+            (Some(ready), true, false, 0, 2),
+            (None, false, true, 0, 2),
+            (Some(ready), false, false, 1, 0x40),
+            (Some(Loading), false, false, 1, 0x42),
+        ] {
+            let node = ModelNode {
+                primary,
+                replacement,
+                extra_work,
+                current_lod: Some(0),
+                requested_lod: Some(requested_lod),
+            };
+            assert_eq!(node.flags(), expected, "{node:?}");
+            assert_eq!(node.blocks_scene(), expected & 2 != 0, "{node:?}");
+            assert_eq!(node.blocks_lot(), expected & 0x42 != 0, "{node:?}");
+        }
+    }
+
+    #[test]
     fn wait_tracks_all_requests_and_only_in_scope_selector() {
         let mut world = Registry::new([1, 2, 3], 1);
         assert_eq!(world.status(0, 0), Status::Pending);
@@ -237,6 +448,73 @@ mod tests {
         assert_eq!(world.status(0, 0), Status::Failed);
         assert!(world.set_priority(2, 0));
         assert_eq!(world.status(0, 0), Status::Complete);
+    }
+
+    #[test]
+    fn masked_wait_requires_a_new_scan_of_the_selected_lot() {
+        let mut world = Registry::new([1, 2], 1);
+        assert_eq!(world.poll(1, SIM | OBJECT, 0), Poll::base(Status::Pending));
+        assert_eq!(world.poll(3, SIM, 0), Poll::base(Status::Complete));
+        let load = world.next_frame(1).unwrap();
+        world.finish_frame(load, Status::Complete);
+        world.publish_nodes(load, 0);
+        let first = world.poll(1, SIM | OBJECT, 0);
+        assert_eq!(first.status, Status::Pending as i32);
+        assert_ne!(first.after, 0);
+        assert_eq!(world.poll(1, SIM, first.after), first);
+        assert_eq!(world.poll(1, 0, 0), Poll::base(Status::Complete));
+        assert_eq!(world.poll(1, 1, 0), Poll::base(Status::Unknown));
+        assert_eq!(world.poll(0, SIM, 0), Poll::base(Status::Unknown));
+        world.publish_nodes(load, OBJECT);
+        assert_eq!(
+            world.poll(1, SIM, first.after),
+            Poll::base(Status::Complete)
+        );
+        assert_eq!(world.poll(1, OBJECT, first.after), first);
+        assert_eq!(world.poll(1, SIM | OBJECT, first.after), first);
+        world.publish_nodes(load, SIM);
+        assert_eq!(
+            world.poll(1, OBJECT, first.after),
+            Poll::base(Status::Complete)
+        );
+        assert_eq!(world.poll(1, SIM | OBJECT, first.after), first);
+        world.publish_nodes(load, 0);
+        let second = world.poll(1, SIM | OBJECT, 0);
+        world.publish_nodes(load, OBJECT);
+        assert_eq!(
+            world.poll(1, SIM | OBJECT, first.after),
+            Poll::base(Status::Complete)
+        );
+        assert_eq!(world.poll(1, SIM | OBJECT, second.after), second);
+    }
+
+    #[test]
+    fn node_checks_retire_with_the_lot_and_ignore_stale_frames() {
+        let mut world = Registry::new([1, 2], 1);
+        let idle = world.poll(2, OBJECT, 0);
+        assert_eq!(idle.status, Status::Pending as i32);
+        assert_eq!(
+            world.poll(2, OBJECT, idle.after),
+            Poll::base(Status::Complete)
+        );
+        assert!(world.set_priority(2, 2));
+        let old = world.next_frame(2).unwrap();
+        world.finish_frame(old, Status::Complete);
+        let a = world.poll(2, OBJECT, 0);
+        assert_eq!(world.queue_scan(2), Some(old));
+        assert_eq!(world.queue_scan(2), None);
+        assert!(world.set_priority(2, 0));
+        assert_eq!(world.poll(2, OBJECT, a.after), Poll::base(Status::Complete));
+        assert!(world.set_priority(2, 2));
+        let current = world.next_frame(2).unwrap();
+        world.finish_frame(current, Status::Complete);
+        let b = world.poll(2, OBJECT, 0);
+        world.fail_scan(old);
+        assert!(!world.scan_requested(old));
+        world.publish_nodes(old, 0);
+        assert_eq!(world.poll(2, OBJECT, b.after), b);
+        world.publish_nodes(current, 0);
+        assert_eq!(world.poll(2, OBJECT, b.after), Poll::base(Status::Complete));
     }
 
     #[test]

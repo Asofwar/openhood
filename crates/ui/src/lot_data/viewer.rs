@@ -367,6 +367,8 @@ pub struct LotFrameStatus {
     pub resource_loads: u64,
     pub over_budget: usize,
     pub pending_resources: usize,
+    /// Unresolved object models or LOD switches under this lot's detail roots.
+    pub object_nodes_pending: bool,
     /// Failed model or texture loads for detail objects submitted by this lot.
     pub detail_load_failures: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
@@ -1894,7 +1896,21 @@ mod created_models;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
 
+// Detail traversal starts at ground level and ends at the first missing root.
+fn detail_roots(levels: &[LevelSpec], lowest: i32) -> impl Iterator<Item = u32> + '_ {
+    (0..).map_while(move |level| installed::rendered_level(levels, lowest, level).map(|l| l.id))
+}
+
 impl OpenLot {
+    /// Whether the signed lot level participates in the detailed lot wait.
+    pub fn has_detail_root(&self, level: i32) -> bool {
+        usize::try_from(level).is_ok_and(|index| {
+            detail_roots(&self.levels, self.lot_lighting_lowest_level)
+                .nth(index)
+                .is_some()
+        })
+    }
+
     /// Converts a signed lot level to a rendered level ID, skipping missing floors.
     pub fn level_id(&self, lot_level: i32) -> Option<u32> {
         installed::rendered_level(&self.levels, self.lot_lighting_lowest_level, lot_level)
@@ -2755,6 +2771,8 @@ impl OpenLot {
             resource_loads: metrics.loads,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: metrics.pending,
+            object_nodes_pending: detail_roots(&self.levels, self.lot_lighting_lowest_level)
+                .any(|id| frame.pending_levels.contains(&id)),
             next_animation_frame: frame
                 .next_animation_frame()
                 .into_iter()
@@ -2805,6 +2823,17 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    fn detail_roots_skip_basements_and_end_at_first_missing_floor() {
+        let levels = [0, 1, 2, 3, 5].map(|id| LevelSpec {
+            id,
+            elevation: id as f32 - 2.,
+        });
+        assert!(detail_roots(&levels, -2).eq([2, 3]));
+        assert!(detail_roots(&levels, -4).next().is_none());
+        assert!(detail_roots(&levels, 1).next().is_none());
+    }
 
     #[test]
     #[ignore = "requires a local wgpu adapter"]
