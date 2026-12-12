@@ -296,9 +296,7 @@ pub(crate) fn thumbnail_template(guid: u64) -> Option<(u32, ThumbnailTemplate)> 
     Some((owner, template))
 }
 
-/// `Slots_GetContainedObjectImpl`: the saved child occupying a named slot.
-///
-/// Standalone effects follow a slot without occupying it.
+/// Returns the live holder of the named slot, if any.
 pub(crate) fn contained_object(parent: u64, slot: u32) -> u64 {
     if slot == 0 {
         return 0;
@@ -309,36 +307,7 @@ pub(crate) fn contained_object(parent: u64, slot: u32) -> u64 {
     let Some(reader) = readers.active.as_ref() else {
         return 0;
     };
-    let world = &reader.world;
-    let has_slots = world
-        .handle_for_guid(parent)
-        .and_then(|handle| world.get(handle))
-        .is_some_and(|object| object.slot_resource.is_some());
-    if !has_slots {
-        return 0;
-    }
-    occupant(
-        world.iter().filter_map(|object| {
-            let attached = object.transform?.parent?;
-            Some((object.guid, attached.guid, attached.slot_hash))
-        }),
-        |guid| world.effect(guid).is_some(),
-        parent,
-        slot,
-    )
-}
-
-/// First non-effect child attached to `parent` at `slot`, or zero.
-fn occupant(
-    children: impl IntoIterator<Item = (u64, u64, u32)>,
-    is_effect: impl Fn(u64) -> bool,
-    parent: u64,
-    slot: u32,
-) -> u64 {
-    children
-        .into_iter()
-        .find(|&(child, owner, hash)| owner == parent && hash == slot && !is_effect(child))
-        .map_or(0, |(child, _, _)| child)
+    reader.world.slot_occupant(parent, slot).unwrap_or(0)
 }
 
 /// `LotLocation` as the managed structure lays it out.
@@ -797,15 +766,6 @@ mod tests {
         assert!(on_roof(at(0x32)));
         assert!(!on_roof(at(0x92)));
         assert!(!on_roof(None));
-    }
-
-    #[test]
-    fn finds_the_first_saved_child_in_a_slot_but_not_an_effect() {
-        let children = [(1, 9, 5), (2, 9, 7), (3, 9, 7), (4, 8, 7)];
-        assert_eq!(occupant(children, |child| child == 2, 9, 7), 3);
-        assert_eq!(occupant(children, |_| false, 9, 7), 2);
-        assert_eq!(occupant(children, |_| false, 9, 6), 0);
-        assert_eq!(occupant(children, |_| false, 7, 7), 0);
     }
 
     #[test]

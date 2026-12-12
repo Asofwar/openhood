@@ -122,7 +122,7 @@ fn rotate(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
 }
 
 /// Normalize XYZ with two Newton steps and scale the fourth lane identically.
-pub(super) fn normalize(vector: [f32; 4]) -> [f32; 4] {
+pub(crate) fn normalize(vector: [f32; 4]) -> [f32; 4] {
     let length_squared = vector[2] * vector[2] + vector[1] * vector[1] + vector[0] * vector[0];
     let estimate = crate::estimates::inverse_sqrt(length_squared, 2);
     vector.map(|lane| estimate * lane)

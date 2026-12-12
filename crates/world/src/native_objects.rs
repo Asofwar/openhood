@@ -15,6 +15,7 @@ pub mod effect;
 mod motion;
 mod rigid;
 mod route_pose;
+mod slot_links;
 pub use rigid::{rotate_vector, slot_rotation};
 pub mod vehicle;
 
@@ -370,6 +371,7 @@ type Affine = [[f32; 4]; 3];
 struct SavedPose {
     matrix: Affine,
     transform: NativeTransform,
+    indexed: NativeTransform,
 }
 
 type SavedChildren = HashMap<u32, Vec<(u32, Affine)>>;
@@ -387,6 +389,7 @@ pub struct NativeObjects {
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<SavedPose>>,
     saved_children: SavedChildren,
+    links: slot_links::Links,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
@@ -436,7 +439,11 @@ impl NativeObjects {
         let mut world = World::new();
         let mut by_guid = HashMap::with_capacity(objects.len());
         let mut by_handle = Vec::with_capacity(objects.len());
+        let mut links = slot_links::Links::default();
         for (handle, object) in (first..first + count).zip(objects) {
+            if let Some(parent) = object.transform.and_then(|pose| pose.parent) {
+                links.attach(object.guid, parent);
+            }
             by_guid.insert(object.guid, handle);
             by_handle.push(world.spawn(object).id());
         }
@@ -449,6 +456,7 @@ impl NativeObjects {
             by_handle,
             world_poses,
             saved_children,
+            links,
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
@@ -535,11 +543,18 @@ impl NativeObjects {
             return false;
         };
         state.group = group;
-        if transform.is_some() {
+        if let Some(transform) = transform {
+            let previous = state.transform.and_then(|pose| pose.parent);
             state.group_origin = [0.0; 3];
             state.group_heading = 0.0;
             state.destination_frame = Some(NativeGroupFrame::default());
-            state.transform = transform;
+            state.transform = Some(transform);
+            if let Some(parent) = previous {
+                self.links.remove(state.guid, parent);
+                self.world
+                    .entity_mut(object.entity)
+                    .remove::<attachment::NativeSlotFrame>();
+            }
         }
         object.pose = pose;
         true
@@ -555,8 +570,12 @@ impl NativeObjects {
             return false;
         };
         let guid = state.guid;
+        let parent = state.transform.and_then(|pose| pose.parent);
         if !self.world.despawn(object.entity) {
             return false;
+        }
+        if let Some(parent) = parent {
+            self.links.remove(guid, parent);
         }
         self.dynamic.remove(&handle);
         self.by_guid.remove(&guid);
@@ -581,14 +600,12 @@ impl NativeObjects {
             return false;
         };
         let guid = state.guid;
-        if self.iter().any(|object| {
-            object
-                .transform
-                .and_then(|transform| transform.parent)
-                .is_some_and(|parent| parent.guid == guid)
-        }) || !self.world.despawn(entity)
-        {
+        let parent = state.transform.and_then(|pose| pose.parent);
+        if self.links.has_children(guid) || !self.world.despawn(entity) {
             return false;
+        }
+        if let Some(parent) = parent {
+            self.links.remove(guid, parent);
         }
         self.by_guid.remove(&guid);
         self.world_poses[index] = None;
@@ -1248,6 +1265,7 @@ fn resolve_world_poses(
                     return Some(SavedPose {
                         matrix: affine(transform),
                         transform,
+                        indexed: transform,
                     });
                 };
                 // The second saved byte asks for a slot on a rig bone; the
@@ -1317,6 +1335,8 @@ fn compose(parent: &Affine, local: &Affine) -> Affine {
 
 #[cfg(test)]
 mod tests {
+    mod slot_links;
+
     use super::*;
 
     mod route_pose;
@@ -2019,6 +2039,28 @@ mod tests {
     }
 
     #[test]
+    fn saved_spatial_position_accumulates_small_translations_until_reinsertion() -> Result<()> {
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        assert_eq!(world.set_saved_position(1, [0.; 3]), Some(true));
+        assert_eq!(world.set_saved_position(1, [0.006; 3]), Some(true));
+        assert_eq!(world.set_saved_position(1, [0.01; 3]), Some(true));
+        assert_eq!(world.world_pose(1).unwrap().position, [0.01; 3]);
+        assert_eq!(world.saved_spatial_transform(1).unwrap().position, [0.; 3]);
+        assert_eq!(world.set_saved_position(1, [0.012, 0., 0.]), Some(true));
+        assert_eq!(
+            world.saved_spatial_transform(1).unwrap().position,
+            [0.012, 0., 0.]
+        );
+        assert_eq!(world.set_saved_position(1, [0.01; 3]), Some(true));
+        assert_eq!(world.set_saved_rotation(1, [0., 1., 0., 0.]), Some(true));
+        assert_eq!(
+            world.saved_spatial_transform(1).unwrap().position,
+            [0.01; 3]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn saved_motion_composes_static_descendants_until_detached() -> Result<()> {
         let child = |id, parent| {
             let mut state = object(id, Some(parent));
@@ -2038,11 +2080,13 @@ mod tests {
             [((1, 4), slot), ((2, 4), slot)],
         )?;
         assert_eq!(world.set_saved_position(2, [0.; 3]), None);
+        let original = world.saved_spatial_transform(3).unwrap();
         assert_eq!(world.set_saved_position(1, [0.; 3]), Some(true));
         assert_eq!(world.set_saved_rotation(1, [0., 1., 0., 0.]), Some(true));
         let grandchild = world.saved_world_transform(3).unwrap();
         assert_eq!(grandchild.position, [-2., 6., -6.]);
         assert_eq!(world.world_pose(3).unwrap().position, grandchild.position);
+        assert_eq!(world.saved_spatial_transform(3), Some(original));
         let detached = world.saved_world_transform(2).unwrap();
         world
             .replace_saved_transform(2, detached, detached)

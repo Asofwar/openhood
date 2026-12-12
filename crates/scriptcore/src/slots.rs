@@ -217,7 +217,7 @@ pub(super) unsafe fn attach_to_slot_with_offset(
                 parent: Some(NativeParent {
                     guid: parent,
                     slot_hash: name,
-                    flags: [1, 0],
+                    flags: [occupy_slot, 0],
                 }),
             },
             NativeSlotFrame {

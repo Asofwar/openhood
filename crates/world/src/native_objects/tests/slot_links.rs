@@ -1,0 +1,161 @@
+use super::{object, NativeObjectState, NativeObjects, NativeParent, NativeTransform, Result};
+use crate::native_objects::{attachment::NativeSlotFrame, effect::Effect};
+
+const SEAT: u32 = 0x8401_0000;
+const SLOT: [[f32; 4]; 3] = [[0., 0., 1., 0.], [0., 1., 0., 2.], [-1., 0., 0., 1.]];
+
+fn owner(guid: u64) -> NativeObjectState {
+    let mut state = object(guid, None);
+    state.spatial.slots = true;
+    state
+}
+
+fn child(guid: u64, parent: u64, slot_hash: u32, flags: [u8; 2]) -> NativeObjectState {
+    let mut state = owner(guid);
+    state.transform.as_mut().unwrap().parent = Some(NativeParent {
+        guid: parent,
+        slot_hash,
+        flags,
+    });
+    state
+}
+
+fn children(world: &NativeObjects, owner: u64, slot: u32) -> Vec<u64> {
+    world.slot_children(owner, slot).collect()
+}
+
+#[test]
+fn list_keeps_attachment_order_and_skips_other_slots_bones_and_grandchildren() -> Result<()> {
+    let high = 0xdead_0000_8765_0000;
+    let mut world = NativeObjects::from_saved([
+        child(high, 1, SEAT, [0, 0]),
+        owner(1),
+        child(4, 1, SEAT, [1, 1]),
+        child(8, 1, 3, [1, 0]),
+        child(5, high, SEAT, [1, 0]),
+        child(7, 1, SEAT, [1, 0]),
+        child(9, 1, SEAT, [0, 0]),
+    ])?;
+    world.set_slot_enabled(1, SEAT, false);
+    assert_eq!(children(&world, 1, SEAT), [high, 7, 9]);
+    assert_eq!(world.slot_occupant(1, SEAT), Some(7));
+    assert_eq!(children(&world, high, SEAT), [5]);
+    assert_eq!(children(&world, 1, 3), [8]);
+    assert!(children(&world, 1, 0).is_empty());
+    assert!(children(&world, 0, SEAT).is_empty());
+    assert!(children(&world, 1, 12).is_empty());
+    assert!(!world.remove_saved_leaf(world.handle_for_guid(1).unwrap()));
+    assert!(world.remove_saved_leaf(world.handle_for_guid(7).unwrap()));
+    assert_eq!(children(&world, 1, SEAT), [high, 9]);
+    assert_eq!(world.slot_occupant(1, SEAT), None);
+    Ok(())
+}
+
+#[test]
+fn detach_releases_only_the_current_holder_and_preserves_descendants() -> Result<()> {
+    let mut parent = owner(1);
+    parent.transform.as_mut().unwrap().rotation = [0., 1., 0., 0.];
+    let mut rider = child(2, 1, SEAT, [1, 0]);
+    rider.group_origin = [100., 5., 50.];
+    rider.group_heading = 1.;
+    let mut world = NativeObjects::from_saved_with_slots(
+        [
+            parent,
+            child(3, 1, SEAT, [1, 0]),
+            rider,
+            child(4, 2, 9, [0, 0]),
+        ],
+        [((1, SEAT), SLOT), ((2, 9), SLOT)],
+    )?;
+    let before = world.saved_world_transform(2).unwrap();
+    let nested = world.saved_world_transform(4);
+    assert_eq!(world.slot_occupant(1, SEAT), Some(2));
+    let revision = world.revision();
+    assert_eq!(world.detach_from_parent(2), Some(true));
+    assert_ne!(world.revision(), revision);
+    assert_eq!(world.saved_world_transform(2), Some(before));
+    let state = world.get(world.handle_for_guid(2).unwrap()).unwrap();
+    assert_eq!(state.transform, Some(before));
+    assert_eq!(state.world_transform(), Some(before));
+    assert_eq!(world.saved_world_transform(4), nested);
+    assert_eq!(children(&world, 2, 9), [4]);
+    assert_eq!(children(&world, 1, SEAT), [3]);
+    assert_eq!(world.slot_occupant(1, SEAT), None);
+    let revision = world.revision();
+    assert_eq!(world.detach_from_parent(2), Some(false));
+    assert_eq!(world.detach_from_parent(1), Some(false));
+    assert_eq!(world.detach_from_parent(77), Some(false));
+    assert_eq!(world.revision(), revision);
+    assert_eq!(world.set_saved_position(1, [20., 0., 0.]), Some(true));
+    assert_eq!(world.saved_world_transform(2), Some(before));
+    assert_eq!(world.saved_world_transform(4), nested);
+    assert_eq!(world.set_saved_position(2, [20., 0., 0.]), Some(true));
+    assert_ne!(world.saved_world_transform(4), nested);
+    Ok(())
+}
+
+#[test]
+fn detach_without_a_resolved_pose_keeps_the_live_link() -> Result<()> {
+    let mut no_transform = owner(3);
+    no_transform.transform = None;
+    let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0]), no_transform])?;
+    let revision = world.revision();
+    assert_eq!(world.detach_from_parent(3), Some(false));
+    assert_eq!(world.detach_from_parent(2), None);
+    assert_eq!(world.revision(), revision);
+    assert_eq!(world.slot_occupant(1, SEAT), Some(2));
+    assert_eq!(children(&world, 1, SEAT), [2]);
+    Ok(())
+}
+
+#[test]
+fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> Result<()> {
+    let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0])])?;
+    let first = world.insert_dynamic(object(3, None))?;
+    let second = world.insert_dynamic(object(4, None))?;
+    for guid in [3, 4] {
+        assert!(world.insert_effect(guid, Effect::new("fixture".into())));
+    }
+    let mut offset = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: 1,
+            slot_hash: SEAT,
+            flags: [0, 0],
+        }),
+    };
+    let frame = NativeSlotFrame {
+        matrix: SLOT,
+        bone_hash: 0,
+        resting_bone_frame: None,
+    };
+    assert!(world.attach_effect_to_saved_slot(4, offset, frame));
+    assert!(world.attach_effect_to_saved_slot(3, offset, frame));
+    offset.position[1] = 0.5;
+    assert!(!world.attach_effect_to_saved_slot(4, offset, frame));
+    assert_eq!(children(&world, 1, SEAT), [2, 4, 3]);
+    assert_eq!(world.slot_occupant(1, SEAT), Some(2));
+    offset.parent.as_mut().unwrap().slot_hash = 8;
+    assert!(world.attach_effect_to_saved_slot(4, offset, frame));
+    assert_eq!(children(&world, 1, SEAT), [2, 3]);
+    assert_eq!(children(&world, 1, 8), [4]);
+    assert!(world.remove_dynamic(first));
+    assert_eq!(children(&world, 1, SEAT), [2]);
+    let missing_bone = NativeSlotFrame {
+        bone_hash: 12,
+        ..frame
+    };
+    assert!(!world.attach_effect_to_saved_slot(4, offset, missing_bone));
+    assert_eq!(world.detach_from_parent(4), None);
+    assert_eq!(children(&world, 1, 8), [4]);
+    assert!(!world.attach_effect_to_saved_slot(4, offset, frame));
+    let position = world.world_pose(4).unwrap().position;
+    assert_eq!(world.detach_from_parent(4), Some(true));
+    assert_eq!(world.world_pose(4).unwrap().position, position);
+    assert_eq!(world.get(second).unwrap().transform.unwrap().parent, None);
+    assert!(children(&world, 1, 8).is_empty());
+    assert_eq!(world.set_saved_position(1, [20., 0., 0.]), Some(true));
+    assert_eq!(world.world_pose(4).unwrap().position, position);
+    Ok(())
+}

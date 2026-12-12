@@ -52,6 +52,7 @@ impl NativeObjects {
             SavedPose {
                 matrix: affine(transform),
                 transform,
+                indexed: transform,
             },
         )];
         let mut updates = Vec::new();

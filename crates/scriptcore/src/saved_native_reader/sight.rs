@@ -201,7 +201,7 @@ pub(super) mod bridge {
     /// transforms. The fallback basis lacks the original rounding.
     fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        if let Some(transform) = reader.world.saved_world_transform(guid) {
+        if let Some(transform) = reader.world.saved_spatial_transform(guid) {
             let state = BodyState {
                 position: transform.position,
                 rotation: transform.rotation,

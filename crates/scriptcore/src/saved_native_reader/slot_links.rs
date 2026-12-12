@@ -1,0 +1,137 @@
+//! Slot membership and updates derived from a change of Transform parent.
+
+#[cfg(native_stubs)]
+use super::{NativeObjects, READERS};
+use super::{Reader, SavedPlacedLocation};
+
+#[cfg(native_stubs)]
+fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {
+    world
+        .slot_children(owner, name)
+        .flat_map(|id| [id as u32, (id >> 32) as u32])
+        .collect()
+}
+
+/// The Mono result marshaler consumes a word count and pairs of little-endian words.
+#[cfg(native_stubs)]
+pub(crate) fn children(owner: u64, name: u32) -> *mut core::ffi::c_void {
+    let Ok(mut readers) = READERS.lock() else {
+        return core::ptr::null_mut();
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return core::ptr::null_mut();
+    };
+    let words = child_words(&reader.world, owner, name);
+    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+        super::record_unimplemented_in(reader, "Slots_GetChildrenImpl");
+        core::ptr::null_mut()
+    })
+}
+
+/// A location with a recomputed local position uses the current lot placement.
+#[cfg(native_stubs)]
+fn own_room(
+    reader: &Reader,
+    object: &super::NativeObjectState,
+    lot: u64,
+    location: super::NativeLocation,
+) -> Option<i16> {
+    use oh_formats::lot::rooms;
+    let local = if location.flags & 0x80 == 0 {
+        [location.x, location.z]
+    } else {
+        let placement = reader
+            .routing
+            .as_ref()?
+            .lots
+            .iter()
+            .find(|p| p.id() == lot)?;
+        let [x, _, z] = placement.world_to_local(object.world_position()?);
+        [x, z]
+    };
+    let lowest = crate::save_handles::lot_lowest_level(lot)?;
+    let layer = u32::try_from(location.level.checked_sub(lowest)?).ok()?;
+    crate::save_resource_scope::with_resource(&rooms::resource_key(lot), |bytes| {
+        Ok(rooms::parse(bytes)?.room(local, layer))
+    })
+    .ok()?
+    .flatten()
+}
+
+/// Returns to the object's own Location without moving it to another manager.
+fn own_location(reader: &Reader, guid: u64) -> Option<SavedPlacedLocation> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let location = object.location?;
+    if location.level == i32::MAX {
+        return None;
+    }
+    let lot = object.group;
+    // A Sim managed globally may have its own on-lot Location.
+    #[cfg(native_stubs)]
+    let lot = if lot == reader.global_object_group && object.spatial.sim {
+        super::manager_for_position(
+            lot,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            0,
+            object.world_position()?,
+        )?
+    } else {
+        lot
+    };
+    if !reader.lot_ids.contains(&lot) {
+        return None;
+    }
+    let level = location.level;
+    #[cfg(native_stubs)]
+    let room = own_room(reader, object, lot, location);
+    #[cfg(not(native_stubs))]
+    let room = None;
+    Some(SavedPlacedLocation { lot, level, room })
+}
+
+pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
+    if !reader.world.detach_from_parent(guid)? {
+        return Some(false);
+    }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    let placed = own_location(reader, guid);
+    #[cfg(native_stubs)]
+    let seasons = crate::resources::installed_product_flags() & 0x8000 != 0;
+    #[cfg(not(native_stubs))]
+    let seasons = false;
+    let mut pending = vec![(guid, true, true)];
+    while let Some((id, location_changed, snow_changed)) = pending.pop() {
+        let has_location = location_changed
+            && reader
+                .world
+                .handle_for_guid(id)
+                .and_then(|handle| reader.world.get(handle))
+                .is_some_and(|object| object.location.is_some());
+        if has_location {
+            if let Some(location) = &placed {
+                reader
+                    .locations
+                    .insert(id, SavedPlacedLocation { ..*location });
+            } else {
+                reader.locations.remove(&id);
+            }
+        }
+        // Removing the parent reason can only switch a blocked aggregate to clear.
+        let snow_cleared = snow_changed
+            && reader.world.has_visual_state(id)
+            && reader.world.inherit_parent_snow(id, None, false, seasons) == Some(true);
+        if has_location || snow_cleared {
+            pending.extend(
+                reader
+                    .world
+                    .children(id)
+                    .map(|child| (child.guid, has_location, snow_cleared)),
+            );
+        }
+    }
+    Some(true)
+}
+
+#[cfg(test)]
+mod tests;

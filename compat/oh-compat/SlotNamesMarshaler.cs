@@ -3,13 +3,14 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Exchanges slot names and reads room IDs in count-prefixed blocks.</summary>
+    /// <summary>Exchanges slot names and reads child GUIDs or room IDs in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, RoomId, Input }
+        private enum Element { Name, RoomId, Child, Input }
         private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.Input);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
+        private static readonly SlotNamesMarshaler children = new SlotNamesMarshaler(Element.Child);
         private readonly Element element;
 
         private SlotNamesMarshaler(Element element)
@@ -21,6 +22,8 @@ namespace OpenHood.Compat
         {
             if (cookie == "slot-input")
                 return input;
+            if (cookie == "slot-children")
+                return children;
             return cookie == "room-ids" ? roomIds : instance;
         }
 
@@ -35,6 +38,15 @@ namespace OpenHood.Compat
                 int count = Marshal.ReadInt32(buffer);
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
+                if (element == Element.Child)
+                {
+                    if ((count & 1) != 0)
+                        throw new MarshalDirectiveException("Incomplete slot child GUID.");
+                    var guids = new ulong[count / 2];
+                    for (int index = 0; index < guids.Length; index++)
+                        guids[index] = unchecked((ulong)Marshal.ReadInt64(buffer, sizeof(uint) + index * sizeof(ulong)));
+                    return guids;
+                }
                 if (element == Element.RoomId)
                 {
                     var rooms = new int[count];
