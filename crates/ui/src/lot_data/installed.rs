@@ -106,6 +106,8 @@ pub(super) struct CatalogParts {
     pub object_appearance: ObjectAppearance,
     pub finishes: finishes::Bindings,
     pub ground_floors: finishes::GroundFloorGeometry,
+    /// The world a saved neighborhood overrides, for resources the save leaves out.
+    pub base_world: Option<PathBuf>,
 }
 
 /// Reads a residential lot directly from its world package.
@@ -275,7 +277,7 @@ pub(super) fn read_lot_with_ground_context(
             None
         }
     };
-    let roof = match roofs::read(&package, world, key) {
+    let roof = match roofs::read(&package, world, base_world, key) {
         Ok(roof) => Some(roof),
         Err(error) => {
             issues.push(format!("World lot roof: {error:#}"));
@@ -299,6 +301,7 @@ pub(super) fn read_lot_with_ground_context(
             object_appearance: object_recipes,
             finishes,
             ground_floors,
+            base_world: base_world.map(Path::to_path_buf),
         },
     })
 }
@@ -652,6 +655,7 @@ fn read_objects(
     let origin = Vec3::from_array(placements.origin);
     let world_to_lot = Quat::from_rotation_y(-placements.heading);
     let mut index = 0;
+    let mut effects = 0;
     let decoded = placements.read_records(&keys, |placement| {
         index += 1;
         if let Some(preset) = &placement.model_preset {
@@ -701,12 +705,13 @@ fn read_objects(
                 recipes.diffuse.insert(index, key);
             }
         }
-        let Some(model) = keys
-            .keys
-            .get(&placement.prefix.catalog_ref)
-            .copied()
-            .filter(|key| key.type_id == types::OBJD)
-        else {
+        let catalog = keys.keys.get(&placement.prefix.catalog_ref).copied();
+        // Effect objects name a visual effect, not a catalog model, and carry no geometry.
+        if catalog.is_some_and(|key| key.type_id == types::EFFECT_OBJECT) {
+            effects += 1;
+            return;
+        }
+        let Some(model) = catalog.filter(|key| key.type_id == types::OBJD) else {
             return;
         };
         let Some(transform) = placement.transform else {
@@ -764,7 +769,12 @@ fn read_objects(
             placements.record_count
         )
     })?;
-    Ok(placements.record_count as usize - out.len() - attachments.pending())
+    if effects > 0 {
+        issues.push(format!(
+            "Skipped {effects} visual effect objects without geometry"
+        ));
+    }
+    Ok(placements.record_count as usize - out.len() - attachments.pending() - effects)
 }
 
 fn object_spec(
@@ -913,6 +923,37 @@ mod tests {
             lot.catalog.ground_floors,
         );
         assert_eq!(finishes.floors[&id].elevations, Some([0.75; 4]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and the Monotone save under OPENHOOD_SAVED_MONOTONE_NHD"]
+    fn saved_monotone_reads_save_versions_and_base_world_distance_model() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let base =
+            PathBuf::from(&root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let save = std::env::var_os("OPENHOOD_SAVED_MONOTONE_NHD").context(
+            "set OPENHOOD_SAVED_MONOTONE_NHD to the Sunset Valley NHD of the Monotone save",
+        )?;
+        let key = "D063545B:00000000:6C11001BA64BDAF0".parse()?;
+        let mut lot = read_lot_with_ground_context(Path::new(&save), key, Some(&base))?;
+        let issues = lot.issues.join("\n");
+        assert!(!issues.contains("unsupported"), "{issues}");
+        assert!(!issues.contains("object placements"), "{issues}");
+        assert!(
+            issues.contains("Skipped 3 visual effect objects without geometry"),
+            "{issues}"
+        );
+        assert_eq!(lot.spec.terrain.layers.len(), 4);
+        assert!(lot.catalog.rooms.is_some());
+        let install = oh_vfs::GameInstall::discover_with_user_content(Path::new(&root), None)?;
+        let vfs = oh_vfs::Vfs::new(install.sources().to_vec())?;
+        let roof = lot.catalog.roof.take().context("missing roof")?;
+        let (roof_issues, _) = roof.apply(&mut lot.spec, &vfs);
+        assert!(roof_issues.is_empty(), "{roof_issues:?}");
+        let gables = roof.gable_walls(&mut lot.spec, &lot.catalog.upper_edges)?;
+        assert!(!gables.walls.is_empty());
+        assert!(gables.atlas.is_some());
         Ok(())
     }
 
