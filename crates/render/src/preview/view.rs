@@ -238,6 +238,48 @@ pub struct CameraView {
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
     sun_color: Option<[f32; 3]>,
+    terrain_light_probe: Option<TerrainLightProbe>,
+}
+
+/// Sky constants of the lot terrain light map, the diffuse light the lot terrain reads by
+/// its normal instead of the exterior diffuse cube.
+///
+/// Colors are normalized authored RGB; `toward_sun` is the lot-local sky sun vector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainLightProbe {
+    /// Horizon colors facing toward and away from the sun.
+    pub horizon: [[f32; 3]; 2],
+    /// Sky colors facing toward and away from the sun.
+    pub sky: [[f32; 3]; 2],
+    pub toward_sun: [f32; 3],
+    /// Ambient dome colors at the top and bottom.
+    pub dome: [[f32; 3]; 2],
+    /// Probe generation saturation and intensity.
+    pub saturation: f32,
+    pub intensity: f32,
+    /// Ambient probe scale applied to the sky and dome sum.
+    pub ambient_scale: f32,
+}
+
+impl TerrainLightProbe {
+    /// Uses the default lighting profile without `LightingCommon.ini`: probe generation
+    /// saturation 0.4 and intensity 0.5, and an ambient probe scale of 1.
+    pub fn stock(
+        horizon: [[f32; 3]; 2],
+        sky: [[f32; 3]; 2],
+        toward_sun: [f32; 3],
+        dome: [[f32; 3]; 2],
+    ) -> Self {
+        Self {
+            horizon,
+            sky,
+            toward_sun,
+            dome,
+            saturation: 0.4,
+            intensity: 0.5,
+            ambient_scale: 1.,
+        }
+    }
 }
 
 impl CameraView {
@@ -362,6 +404,7 @@ impl CameraView {
             gamma_curve: None,
             bloom_high_resolution: None,
             sun_color: None,
+            terrain_light_probe: None,
         }
     }
 
@@ -414,6 +457,17 @@ impl CameraView {
     /// Returns the directional light color, white unless the view supplies one.
     pub fn sun_color(&self) -> [f32; 3] {
         self.sun_color.unwrap_or([1.; 3])
+    }
+
+    /// Lights lot terrain with the given terrain light map constants.
+    pub fn with_terrain_light_probe(mut self, probe: TerrainLightProbe) -> Self {
+        self.terrain_light_probe = Some(probe);
+        self
+    }
+
+    /// Returns the lot terrain light map constants carried by this camera.
+    pub fn terrain_light_probe(&self) -> Option<TerrainLightProbe> {
+        self.terrain_light_probe
     }
 
     pub(super) fn bloom_high_resolution(&self) -> Option<bool> {

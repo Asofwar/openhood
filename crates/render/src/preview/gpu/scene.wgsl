@@ -13,6 +13,7 @@ struct SceneLight {
     diffuse_probe: vec4<f32>,
     raw_color: vec4<f32>,
     sun_color: vec4<f32>,
+    terrain_probe: array<vec4<f32>, 7>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -524,6 +525,38 @@ fn sample_terrain_paint(
     return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0), world.far_world);
 }
 
+// Diffuse sky light of the lot terrain light map for a lot-local normal: the horizon and
+// sky colors toward or away from the sun, blended by height, desaturated and scaled, plus
+// the ambient dome, all times the ambient probe scale.
+fn terrain_probe_ambient(normal: vec3<f32>) -> vec3<f32> {
+    let probe = sunlight.terrain_probe;
+    let toward = clamp(0.5 + 0.5 * dot(normal, probe[4].xyz), 0.0, 1.0);
+    let horizon = mix(probe[1].rgb, probe[0].rgb, toward);
+    let sky = mix(probe[3].rgb, probe[2].rgb, toward);
+    let color = mix(horizon, sky, clamp(3.0 * normal.y, 0.0, 1.0));
+    let gray = vec3(dot(color, vec3(0.21, 0.67, 0.12)));
+    let dome = mix(probe[6].rgb, probe[5].rgb, clamp(0.5 + 0.5 * normal.y, 0.0, 1.0));
+    return (mix(gray, color, probe[1].w) * probe[2].w + dome) * probe[3].w;
+}
+
+// Lights lot terrain with the terrain light map instead of the exterior diffuse cube; the
+// sun term keeps the scene's shadow visibility.
+fn shade_lot_terrain(
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
+    direct_subtraction: vec3<f32>,
+) -> vec3<f32> {
+    if sunlight.terrain_probe[0].w == 0.0 || terrain_params.w != 0.0 {
+        return shade_exterior_material(input, color, front, visibility, direct_subtraction);
+    }
+    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    let lot_normal = select(-normal, normal, front);
+    if color.a < 0.3 { discard; }
+    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * sunlight.sun_color.rgb;
+    let ambient = terrain_probe_ambient(lot_normal);
+    return color.rgb * (ambient + direct * visibility) - direct_subtraction * direct;
+}
+
 @fragment
 fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let visibility = light_visibility(input.world);
@@ -531,7 +564,7 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
     let use_far_light = terrain_params.w != 0.0
         || sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
     let terrain = sample_terrain_paint(input, use_far_light, visibility, true);
-    let lit = shade_exterior_material(
+    let lit = shade_lot_terrain(
         input, terrain.color, front, visibility, terrain.direct_subtraction,
     );
     // The terrain bloom pipeline multiplies destination alpha by this factor.

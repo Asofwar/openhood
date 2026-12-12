@@ -6,9 +6,9 @@ use oh_render::{
         wgpu, CameraView, CascadeSettings, FullBrightPart, GammaCurve, GpuMesh, Instance,
         InstanceBatch, InstanceBuffer, PartLighting, PixelLayout, PreparedCube, PreparedTexture,
         PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
-        SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
-        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-        WorldTerrainPaint,
+        SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainLightProbe, TerrainPaintLayer,
+        TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+        WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::TerrainGrid,
 };
@@ -1066,7 +1066,7 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
         mips: &colors[0],
         coverage: &coverage,
     }];
-    let camera = CameraView::look_at([4., 8., 4.], [4., 0., 4.], 1.0, [0.1, 100.])?;
+    let terrain_probe = std::cell::Cell::new(None);
     let mut render = |normal: Option<[u8; 4]>,
                       toward_light,
                       probe: Option<&SceneProbe>|
@@ -1098,6 +1098,11 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
                 toward_light,
                 shadows: false,
                 timestamps: false,
+            };
+            let camera = CameraView::look_at([4., 8., 4.], [4., 0., 4.], 1.0, [0.1, 100.])?;
+            let camera = match terrain_probe.get() {
+                Some(terrain_probe) => camera.with_terrain_light_probe(terrain_probe),
+                None => camera,
             };
             renderer.draw_with_probe(
                 gpu,
@@ -1179,6 +1184,41 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
         (unmapped_far, unmapped_paint, unmapped_near),
         (probed_near[0], probed_paint, probed_near),
         "terrain without a mapped normal should take the probe along its geometric normal"
+    );
+
+    // Lot terrain reads the terrain light map instead of the red cube; the mapped far layer
+    // keeps the cube. A green sky over a blue dome stays green and blue at full saturation
+    // and picks up red only once the sky is reduced to its luminance.
+    let green_sky = TerrainLightProbe {
+        horizon: [[0.; 3]; 2],
+        sky: [[0., 0.8, 0.]; 2],
+        toward_sun: [0., 1., 0.],
+        dome: [[0., 0., 0.4]; 2],
+        saturation: 1.,
+        intensity: 0.5,
+        ambient_scale: 1.,
+    };
+    terrain_probe.set(Some(green_sky));
+    let [[mapped_far, sky_paint], sky_near] = render(Some(flat), light, Some(&probe))?;
+    assert_eq!(
+        mapped_far, probed_far,
+        "the mapped far layer must keep the cube"
+    );
+    assert_eq!(sky_paint, sky_near[1]);
+    for pixel in [sky_paint, sky_near[0]] {
+        assert!(
+            pixel[0] < 8 && pixel[1] > 64 && pixel[2] > 64,
+            "lot terrain should take the green sky and blue dome, got {pixel:?}"
+        );
+    }
+    terrain_probe.set(Some(TerrainLightProbe {
+        saturation: 0.,
+        ..green_sky
+    }));
+    let [[_, gray_paint], _] = render(Some(flat), light, Some(&probe))?;
+    assert!(
+        gray_paint[0] > 64 && gray_paint[0] == gray_paint[1] && gray_paint[2] > gray_paint[1],
+        "a desaturated sky should light every channel, got {gray_paint:?}"
     );
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("far world normal map and exterior probe GPU validation: {error}");

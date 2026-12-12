@@ -30,6 +30,9 @@ pub(super) struct LightParameters {
     pub diffuse_probe: [f32; 4],
     pub raw_color: [f32; 4],
     pub sun_color: [f32; 4],
+    /// Lot terrain light map: horizon toward/away, sky toward/away, sky sun, dome top/bottom.
+    /// `w` holds the enable flag, saturation, intensity and ambient scale in the first four.
+    pub terrain_probe: [[f32; 4]; 7],
 }
 
 pub(super) struct ShadowView {
