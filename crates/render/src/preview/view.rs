@@ -448,6 +448,25 @@ impl CameraView {
             .as_ref()
             .is_some_and(|frustum| frustum.sphere_visible(center, radius))
     }
+
+    /// Maps this view's inward unit planes into the parent world, given
+    /// the view frame's world origin and rotation about positive Y.
+    pub fn world_planes(&self, origin: [f32; 3], yaw: f32) -> Option<[[f32; 4]; 6]> {
+        let origin = Vec3::from_array(origin);
+        if !origin.is_finite() || !yaw.is_finite() {
+            return None;
+        }
+        let rotation = Quat::from_rotation_y(yaw);
+        let planes = self.frustum.as_ref()?.planes.map(|plane| {
+            let normal = rotation * plane.truncate();
+            normal.extend(plane.w - normal.dot(origin)).to_array()
+        });
+        planes
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(planes)
+    }
 }
 
 /// GPU instance data for positive uniform scale and rotation around the Y axis.
@@ -573,6 +592,37 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_planes_preserve_visibility_across_a_rotated_translated_lot() -> Result<()> {
+        let camera = CameraView::look_at([0., 3., 8.], [0., 3., 0.], 2., [0.25, 40.])?;
+        let origin = Vec3::new(91., 11., 123.);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let planes = camera.world_planes(origin.to_array(), yaw).unwrap();
+        for local in [
+            [0., 3., 0.],
+            [0., 3., 10.],
+            [0., 3., -40.],
+            [0., 3., -30.],
+            [9., 3., 0.],
+            [0., 10., 0.],
+        ] {
+            let world = origin + Quat::from_rotation_y(yaw) * Vec3::from_array(local);
+            for radius in [0., 1., 4.] {
+                let visible = planes
+                    .iter()
+                    .all(|&[x, y, z, w]| Vec3::new(x, y, z).dot(world) + radius >= -w);
+                assert_eq!(
+                    visible,
+                    camera.sphere_visible(local, radius),
+                    "{local:?} {radius}"
+                );
+            }
+        }
+        assert!(camera.world_planes(origin.to_array(), f32::NAN).is_none());
+        assert!(camera.world_planes([f32::INFINITY; 3], yaw).is_none());
+        Ok(())
+    }
 
     #[test]
     fn terrain_fog_requires_valid_distances_curve_and_color() -> Result<()> {

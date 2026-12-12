@@ -4,22 +4,77 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Reports changes of the native scene camera's target to SimIFace.</summary>
+    /// <summary>Reports native camera target, map mode and zoom changes to SimIFace.</summary>
     internal static class CameraFollowBridge
     {
         private static readonly FollowSink sink = Deliver;
+        private static readonly MapSink mapSink = DeliverMap;
         private static Action<ulong, bool> notify;
+        private static Action<bool> mapView;
+        private static Action<bool> atMaxZoom;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void FollowSink(ulong owner, uint enabled);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int MapSink(uint kind, uint enabled);
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_camera_enable_follow_events", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_camera_enable_map_events", ExactSpelling = true)]
+        private static extern int EnableMapNative(IntPtr callback);
 
         internal static void Enable()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
                 throw new InvalidOperationException("Unable to bind the camera follow callback.");
+            if (EnableMapNative(Marshal.GetFunctionPointerForDelegate(mapSink)) != 1)
+                throw new InvalidOperationException("Unable to bind the camera map callback.");
+        }
+
+        private static Delegate Bind(string callback, Type delegateType, params Type[] parameters)
+        {
+            const string controller = "Sims3.SimIFace.CameraController";
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type type = assembly.GetType(controller, false);
+                if (type == null)
+                    continue;
+                MethodInfo method = type.GetMethod(callback, BindingFlags.Static |
+                    BindingFlags.Public | BindingFlags.NonPublic, null, parameters, null);
+                if (method != null)
+                    return Delegate.CreateDelegate(delegateType, method);
+            }
+            throw new MissingMethodException(controller, callback);
+        }
+
+        private static int DeliverMap(uint kind, uint enabled)
+        {
+            try
+            {
+                switch (kind)
+                {
+                    case 3:
+                        if (mapView == null)
+                            mapView = (Action<bool>)Bind("OnCameraMapViewEnabled", typeof(Action<bool>), typeof(bool));
+                        mapView(enabled != 0);
+                        break;
+                    case 4:
+                        if (atMaxZoom == null)
+                            atMaxZoom = (Action<bool>)Bind("OnCameraAtMaxZoom", typeof(Action<bool>), typeof(bool));
+                        atMaxZoom(enabled != 0);
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException("kind");
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Camera callback " + kind + " failed: " + error);
+                return 0;
+            }
         }
 
         private static void Deliver(ulong owner, uint enabled)
@@ -27,25 +82,8 @@ namespace OpenHood.Compat
             try
             {
                 if (notify == null)
-                {
-                    const string controller = "Sims3.SimIFace.CameraController";
-                    const string callback = "OnCameraFollowEnabled";
-                    foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        Type type = assembly.GetType(controller, false);
-                        if (type == null)
-                            continue;
-                        MethodInfo method = type.GetMethod(callback, BindingFlags.Static |
-                            BindingFlags.Public | BindingFlags.NonPublic, null,
-                            new Type[] { typeof(ulong), typeof(bool) }, null);
-                        if (method == null)
-                            continue;
-                        notify = (Action<ulong, bool>)Delegate.CreateDelegate(typeof(Action<ulong, bool>), method);
-                        break;
-                    }
-                    if (notify == null)
-                        throw new MissingMethodException(controller, callback);
-                }
+                    notify = (Action<ulong, bool>)Bind("OnCameraFollowEnabled",
+                        typeof(Action<ulong, bool>), typeof(ulong), typeof(bool));
                 notify(owner, enabled != 0);
             }
             catch (Exception error)

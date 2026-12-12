@@ -146,6 +146,7 @@ pub(super) struct SavedSceneBinding {
 
 impl SavedSceneBinding {
     pub(super) fn live_window(&self) -> Result<LiveWindow> {
+        let camera = window::ManualCamera::load(Arc::clone(&self.library))?;
         let (reply, received) = mpsc::channel();
         self._worker
             .requests
@@ -154,6 +155,7 @@ impl SavedSceneBinding {
             .sender
             .send(SceneRequest::Window(
                 hud::Source::load(Arc::clone(&self.library))?,
+                camera,
                 reply,
             ))
             .context("request the saved renderer's GPU for the live window")?;
@@ -317,7 +319,11 @@ struct FrameRequest {
 
 enum SceneRequest {
     Frame(FrameRequest),
-    Window(hud::Source, Sender<Result<LiveWindow>>),
+    Window(
+        hud::Source,
+        window::ManualCamera,
+        Sender<Result<LiveWindow>>,
+    ),
     Detail(DetailRequest),
     Evict(u64),
 }
@@ -380,11 +386,11 @@ impl SavedSceneWorker {
                 let mut renderer = None;
                 for message in incoming {
                     match message {
-                        SceneRequest::Window(source, reply) => {
+                        SceneRequest::Window(source, camera, reply) => {
                             let result = saved_renderer(&mut renderer).and_then(|renderer| {
                                 ensure!(renderer.window.is_none(), "live window already attached");
                                 let window = window::Surface::new(active_lot);
-                                let live = LiveWindow::new(renderer, &window, source);
+                                let live = LiveWindow::new(renderer, &window, source, Some(camera));
                                 renderer.window = Some(window);
                                 Ok(live)
                             });

@@ -5,6 +5,8 @@
 /// Exact-name lookup for installed animation resources.
 pub mod animation;
 
+/// Installed world camera projection and atmospheric settings.
+pub mod camera_profile;
 /// Character part catalog and visual references resolved against an installation.
 pub mod cas_catalog;
 /// Object catalog and references resolved against an installation.

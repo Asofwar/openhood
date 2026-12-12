@@ -154,10 +154,14 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
     #[cfg(native_stubs)]
+    camera_visibility: camera::Visibility,
+    #[cfg(native_stubs)]
     camera_follow: Option<camera::ObjectFollow>,
     /// Current map-view state of the scene camera, independent of its saved pose.
     #[cfg(native_stubs)]
     camera_map: bool,
+    #[cfg(native_stubs)]
+    camera_transition: camera::transition::Transition,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
     #[cfg(native_stubs)]
     camera_tuning: BTreeMap<u32, camera::CameraTuning>,
@@ -525,9 +529,13 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             applied_camera: None,
             #[cfg(native_stubs)]
+            camera_visibility: camera::Visibility::load(),
+            #[cfg(native_stubs)]
             camera_follow: None,
             #[cfg(native_stubs)]
             camera_map: false,
+            #[cfg(native_stubs)]
+            camera_transition: camera::transition::Transition::default(),
             #[cfg(native_stubs)]
             camera_tuning: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2971,6 +2979,7 @@ fn continue_playlists(reader: &mut Reader) {
 pub(crate) fn process_sound_completions() {
     let mut finished = Vec::new();
     let mut target_lost = false;
+    let mut zoom_event = None;
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
@@ -2978,6 +2987,7 @@ pub(crate) fn process_sound_completions() {
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
             target_lost = camera::update_follow(reader);
+            zoom_event = camera::map::advance(reader, seconds);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
             let on_lot = |position: [f32; 3]| {
@@ -2991,6 +3001,9 @@ pub(crate) fn process_sound_completions() {
             report_unmanaged(reader);
             finished = reader.sounds.take_finished();
         }
+    }
+    if let Some(at_max_zoom) = zoom_event {
+        camera::map::notify_zoom(at_max_zoom);
     }
     if target_lost {
         camera::disable_object_follow();
