@@ -4,9 +4,9 @@ use glam::{Quat, Vec3};
 use oh_render::{
     preview::{
         wgpu, CameraView, CascadeSettings, FullBrightPart, GammaCurve, GpuMesh, Instance,
-        InstanceBatch, InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer,
-        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
+        InstanceBatch, InstanceBuffer, PartLighting, PixelLayout, PreparedCube, PreparedTexture,
+        PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight, SceneProbe,
+        SceneRenderer, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowFrame,
         WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
         WorldTerrainPaint,
     },
@@ -1700,5 +1700,89 @@ fn baked_near_world_paint_never_samples_finer_than_its_texel() -> anyhow::Result
         baked[2] > 160 && baked[0] < 64,
         "baked detail should sample the 0.5 m footprint mip, got {baked:?}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn wall_tops_take_the_exterior_light_from_above_whatever_their_facing() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let quad = TerrainGrid::new([1; 2], 4., &[0.; 4])?.mesh(1)?;
+    // The viewer's wall top color: sRGB 137, 0.25 in linear light.
+    let images = preview.upload_images(&device, &queue, &[solid_texture(1, [137, 137, 137, 255])]);
+    let upload = |lighting: PartLighting| -> anyhow::Result<_> {
+        let mut mesh = preview.upload(&device, &quad, &images, &vec![Some(0); quad.parts.len()])?;
+        preview.set_mesh_part_lighting(&device, &mut mesh, &vec![lighting; quad.parts.len()])?;
+        Ok(mesh)
+    };
+    let mut probe = SceneProbe::new(&device, &preview, 16)?;
+    probe.configure_exterior_diffuse(
+        [[0.; 3]; 2],
+        PreparedCube {
+            faces: std::array::from_fn(|_| vec![solid_texture(1, [64, 0, 0, 255])]),
+        },
+    )?;
+    probe.prepare_diffuse_fallback(gpu)?;
+    let render = |lighting: PartLighting, eye_y: f32| -> anyhow::Result<[u8; 4]> {
+        let mesh = upload(lighting)?;
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch {
+                mesh: &mesh,
+                parts: None,
+            }],
+            objects: None,
+        };
+        let camera = CameraView::look_at([2., eye_y, 2.001], [2., 0., 2.], 1., [0.1, 100.])?
+            .with_sun_color([0., 0.5, 0.]);
+        renderer.draw_with_probe(
+            gpu,
+            &preview,
+            &target,
+            (&camera, 0., Some(&probe)),
+            &scene,
+            SceneLight {
+                toward_light: [0., 1., 0.],
+                shadows: false,
+                timestamps: false,
+            },
+        )?;
+        Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+
+    // Seen from above, the cap and an exterior floor share the from-above term.
+    let floor = render(PartLighting::Exterior, 6.)?;
+    let top = render(PartLighting::WallTop, 6.)?;
+    assert_eq!(top, floor, "a wall top should light like an exterior floor");
+    assert!(
+        top[0] > 16 && top[1] > 16 && top[2] < 8,
+        "the wall top should take both probe and sun light, got {top:?}"
+    );
+    // Seen from below, the exterior model faces away from the sun, but the cap
+    // still takes the light from above.
+    let underside = render(PartLighting::Exterior, -6.)?;
+    assert!(
+        underside[1] < 8,
+        "the exterior underside should miss the sun, got {underside:?}"
+    );
+    assert_eq!(render(PartLighting::WallTop, -6.)?, top);
+    // The interior model ignores the exterior probe, so the cap must not use it.
+    assert_ne!(render(PartLighting::Interior, 6.)?, top);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("wall top lighting GPU validation: {error}");
+    }
     Ok(())
 }
