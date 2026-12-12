@@ -344,8 +344,8 @@ fn in_lot_cells(
 
 /// Serialized state reconstructed into the service that owns each native type.
 pub(super) enum SavedPayload {
-    Route(SavedRoute),
-    Driver(SavedDriver),
+    Route(Box<SavedRoute>),
+    Driver(Box<SavedDriver>),
     Unsupported(u32),
 }
 
@@ -5305,8 +5305,8 @@ mod tests {
             fixture(true, false, placed)?,
             [binding],
             vec![
-                Some(SavedPayload::Route(route)),
-                Some(SavedPayload::Driver(driver)),
+                Some(SavedPayload::Route(Box::new(route))),
+                Some(SavedPayload::Driver(Box::new(driver))),
             ],
             59,
             vec![SavedLotBinding {

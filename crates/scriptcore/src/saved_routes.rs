@@ -12,6 +12,12 @@ use oh_world::native_objects::NativeObjects;
 pub(crate) struct SavedRoute {
     route: Route,
     goal: Option<Arc<RouteGoal>>,
+    /// Filter list `+0x68` of portals the route may not pass. The filter
+    /// serializer (`0x81C9F0`) does not write it, so a loaded route starts
+    /// with it empty.
+    forbidden_portals: Vec<u64>,
+    /// `+0x1F0`, zero from every route constructor and not saved.
+    meta_type: u32,
     #[cfg(native_stubs)]
     path: Vec<[f32; 3]>,
 }
@@ -21,6 +27,8 @@ impl SavedRoute {
         Self {
             route,
             goal,
+            forbidden_portals: Vec::new(),
+            meta_type: 0,
             #[cfg(native_stubs)]
             path: Vec::new(),
         }
@@ -74,6 +82,33 @@ impl SavedRoute {
     }
 
     #[cfg(any(native_stubs, test))]
+    /// `Route_ClearForbiddenPortalList` (`0x750ED0`) empties the list.
+    pub(super) fn clear_forbidden_portals(&mut self) {
+        self.forbidden_portals.clear();
+    }
+
+    #[cfg(any(native_stubs, test))]
+    /// `Route_AddObjectToForbiddenPortalList` (`0x762B20`) appends a portal
+    /// that the list does not hold yet.
+    pub(super) fn forbid_portal(&mut self, portal: u64) {
+        if !self.forbidden_portals.contains(&portal) {
+            self.forbidden_portals.push(portal);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    /// `Route_GetRouteMetaType` (`0x74D0E0`) reads `+0x1F0`.
+    pub(crate) fn meta_type(&self) -> u32 {
+        self.meta_type
+    }
+
+    #[cfg(any(native_stubs, test))]
+    /// `Route_SetRouteMetaType` (`0x74D120`) writes `+0x1F0`.
+    pub(crate) fn set_meta_type(&mut self, meta_type: u32) {
+        self.meta_type = meta_type;
+    }
+
+    #[cfg(any(native_stubs, test))]
     fn allows_pedestrian_planning(&self) -> bool {
         // The primary RouteOption.DisablePlanningAsPedestrian flag also
         // applies to car routes created with BeginAsCar and EndAsCar.
@@ -87,7 +122,8 @@ impl SavedRoute {
         world: Option<&SavedWorldRouting>,
     ) -> Option<[u8; 72]> {
         self.path.clear();
-        if !self.allows_pedestrian_planning() {
+        // The walk planner does not model portals the route must avoid.
+        if !self.allows_pedestrian_planning() || !self.forbidden_portals.is_empty() {
             return None;
         }
         let guid = self.route.object_fields[0];
@@ -241,6 +277,27 @@ mod tests {
         }
         assert_eq!(route.route.filter.leading_lists, [vec![9], vec![7, 3]]);
         assert_eq!(route.route.filter.trailing_list, [23]);
+    }
+
+    #[test]
+    fn forbidden_portals_start_empty_and_are_added_once() {
+        let mut route = fixture(None);
+        assert!(route.forbidden_portals.is_empty());
+        for portal in [11, 4, 11] {
+            route.forbid_portal(portal);
+        }
+        assert_eq!(route.forbidden_portals, [11, 4]);
+        assert_eq!(route.route.filter.leading_lists[1], [7]);
+        route.clear_forbidden_portals();
+        assert!(route.forbidden_portals.is_empty());
+    }
+
+    #[test]
+    fn the_meta_type_starts_at_zero_and_keeps_the_last_value() {
+        let mut route = fixture(None);
+        assert_eq!(route.meta_type(), 0);
+        route.set_meta_type(3);
+        assert_eq!(route.meta_type(), 3);
     }
 
     #[test]

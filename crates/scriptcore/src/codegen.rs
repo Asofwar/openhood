@@ -448,6 +448,22 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("u64")],
                 "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_ignored_object(_arg1));",
             ),
+            ("ScriptCore.Route", "Route_ClearForbiddenPortalList") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_forbidden_portals());",
+            ),
+            ("ScriptCore.Route", "Route_AddObjectToForbiddenPortalList") => (
+                Void, &[Scalar("u32"), Scalar("u64")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.forbid_portal(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_GetRouteMetaType") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.meta_type()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_SetRouteMetaType") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_meta_type(_arg1));",
+            ),
             ("ScriptCore.Route", "Route_GetOption") => (
                 Scalar("i8"), &[Scalar("u32"), Scalar("i64"), Scalar("i8")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.get_option(_arg1, _arg2 != 0)).unwrap_or(false))",
@@ -2481,6 +2497,43 @@ mod tests {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
             declaration["assembly"] = json!("ScriptCore");
             declaration["class"] = json!("ScriptCore.UIManager");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_the_forbidden_portals_and_meta_type_of_saved_routes() {
+        for (entry, ret, arguments, call) in [
+            (
+                "Route_ClearForbiddenPortalList",
+                "void",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.clear_forbidden_portals()",
+            ),
+            (
+                "Route_AddObjectToForbiddenPortalList",
+                "void",
+                json!([{"name": "route", "kind": "u32"}, {"name": "portal", "kind": "u64"}]),
+                "route.forbid_portal(_arg1)",
+            ),
+            (
+                "Route_GetRouteMetaType",
+                "u32",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.meta_type()).unwrap_or(0)",
+            ),
+            (
+                "Route_SetRouteMetaType",
+                "void",
+                json!([{"name": "route", "kind": "u32"}, {"name": "kind", "kind": "u32"}]),
+                "route.set_meta_type(_arg1)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
