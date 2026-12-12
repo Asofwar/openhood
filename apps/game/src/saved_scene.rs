@@ -79,6 +79,7 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
+    scene_draw: extern "system" fn() -> i32,
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV1,
     particles: particles::Source,
@@ -92,6 +93,10 @@ struct LiveSceneSources {
 impl LiveSceneSources {
     fn load(library: &libloading::Library) -> Result<Self> {
         let particles = particles::Source::load(library)?;
+        // SAFETY: this versioned export takes no pointers and returns a Win32 Boolean.
+        let scene_draw =
+            *unsafe { library.get::<extern "system" fn() -> i32>(b"oh_scene_draw_begin_v1") }
+                .context("find the scene draw command consumer")?;
         // SAFETY: the versioned getter writes one LotFocusV1 synchronously.
         let focus = *unsafe { library.get::<GetLotFocusV1>(GET_LOT_FOCUS_SYMBOL_V1) }
             .context("find the active and focused lot getter")?;
@@ -119,6 +124,7 @@ impl LiveSceneSources {
             None
         };
         Ok(Self {
+            scene_draw,
             sims: sims::load(library)?,
             created_models: created_models::load(library)?,
             particles,
@@ -754,6 +760,7 @@ impl SavedSceneRenderer {
                 ),
             );
         }
+        let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
         let focus = match live {
             Some((sources, _)) => sources.lot_focus()?,
             None => None,
@@ -865,6 +872,7 @@ impl SavedSceneRenderer {
             room_lighting: lot.lot_lighting_readiness(),
         };
         if let Some(viewport) = &mut viewport {
+            viewport.scene_hidden = !scene_visible;
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
         }
         Ok(frame)

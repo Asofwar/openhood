@@ -15,6 +15,8 @@ const TICK_ERROR: u64 = u64::MAX;
 static TASKS: OnceLock<NativeTasks> = OnceLock::new();
 type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
+type LegacyRemoval = extern "system" fn(u64) -> i32;
+static LEGACY_REMOVAL: OnceLock<LegacyRemoval> = OnceLock::new();
 type TickPublisher = extern "system" fn(u64) -> i32;
 static TICK_PUBLISHER: OnceLock<TickPublisher> = OnceLock::new();
 
@@ -54,6 +56,13 @@ impl NativeTasks {
             return Err(ScheduleError::DuplicateTask(id).into());
         }
         let task = self.runtime.register_worker(id, permit)?;
+        if permit == FirstPermit::NextPass {
+            use crate::simulator_table::{add_standalone, PublicationError};
+            add_standalone(id).map_err(|error| match error {
+                PublicationError::DuplicateTask => ScheduleError::DuplicateTask(id),
+                _ => ScheduleError::ObjectPublicationRejected,
+            })?;
+        }
         pending.insert(id, Pending::Queued(task));
         Ok(())
     }
@@ -120,6 +129,24 @@ pub extern "system" fn oh_task_set_legacy_registration(
     })
 }
 
+/// Installs the process-lifetime callback for standalone managed ITask objects.
+#[no_mangle]
+pub extern "system" fn oh_task_set_legacy_removal(callback: Option<LegacyRemoval>) -> i32 {
+    native(ERROR, || match callback {
+        Some(callback) if LEGACY_REMOVAL.set(callback).is_ok() => 1,
+        _ => ERROR,
+    })
+}
+
+/// The callback may cancel a suspended worker. Do not hold a scheduler or reader lock.
+pub(crate) fn remove_legacy_proxy(id: u64) -> Result<bool, ()> {
+    match LEGACY_REMOVAL.get().map(|remove| remove(id)) {
+        None | Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 /// Installs the managed clock publisher for the process lifetime.
 ///
 /// The callback returns one on success and must neither call the scheduler
@@ -146,6 +173,12 @@ pub extern "system" fn oh_task_register(id: u64) -> i32 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_task_register");
     register_worker(id, FirstPermit::Queued)
+}
+
+/// Reserve a standalone Task added through Simulator.AddObject until the next pass.
+#[no_mangle]
+pub extern "system" fn oh_task_register_idle(id: u64) -> i32 {
+    register_worker(id, FirstPermit::NextPass)
 }
 
 /// Reserve a created script before its first PendingAdds publication.
@@ -355,6 +388,12 @@ pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
+/// Return after a later pass grants the next permit, or zero on cancellation.
+#[no_mangle]
+pub extern "system" fn oh_task_yield_pass() -> i8 {
+    suspend(RunningTask::yield_until_next_pass)
+}
+
 /// Releases the running permit until explicitly woken or cancelled.
 #[no_mangle]
 pub extern "system" fn oh_task_park() -> i8 {
@@ -478,7 +517,7 @@ pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;
     match delay {
-        0 => suspend(RunningTask::yield_until_next_pass),
+        0 => oh_task_yield_pass(),
         PARKED_SLEEP.. => suspend(RunningTask::wait),
         _ => suspend(|task| task.sleep(u64::from(delay))),
     }
@@ -563,6 +602,44 @@ mod tests {
     use super::*;
 
     static NATIVE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn idle_task_waits_for_each_pass_at_a_frozen_simulation_tick() {
+        let _guard = NATIVE.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        const ID: u64 = 0x1_0000_00a0;
+        let tick = oh_task_now();
+        assert_eq!(oh_task_register_idle(0), ERROR);
+        assert_eq!(oh_task_register_idle(u64::MAX), ERROR);
+        assert_eq!(oh_task_register_idle(ID), 1);
+        assert_eq!(oh_task_register_idle(ID), 0);
+        let worker = std::thread::spawn(move || {
+            assert_eq!(oh_task_enter(ID), 1);
+            assert_eq!(oh_task_now(), tick);
+            assert_eq!(oh_task_yield_pass(), 1);
+            assert_eq!(oh_task_current(), ID);
+            assert_eq!(oh_task_now(), tick);
+            assert_eq!(oh_task_yield_pass(), 0);
+            assert_eq!(oh_task_current(), 0);
+            assert_eq!(oh_task_finish(), 1);
+        });
+        for _ in 0..2 {
+            assert_eq!(oh_task_wake(ID, 0), 0);
+            assert_eq!(oh_task_restore_resume(ID, 0), 0);
+            assert_eq!(oh_task_dispatch(tick), 0);
+            assert_eq!(oh_task_begin_pass(), 1);
+            assert_eq!(oh_task_dispatch(tick), ID);
+            assert_eq!(oh_task_wait_idle(5000), 1);
+        }
+        assert_eq!(oh_task_dispatch(tick), 0);
+        assert_eq!(oh_task_cancel(ID), 1);
+        worker.join().unwrap();
+        assert_eq!(oh_task_register_idle(ID), 1);
+        assert_eq!(oh_task_cancel(ID), 1);
+        assert_eq!(oh_task_enter(ID), 0);
+        assert_eq!(oh_task_begin_pass(), 1);
+        assert_eq!(oh_task_dispatch(tick), 0);
+    }
 
     #[test]
     fn created_registration_rejects_invalid_modes_and_can_be_withdrawn_before_publication() {

@@ -94,6 +94,7 @@ impl Drop for ManualCamera {
 
 #[derive(Default)]
 pub(super) struct Viewport {
+    pub(super) scene_hidden: bool,
     image: Option<(RenderTarget, egui::TextureId)>,
     camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
@@ -387,11 +388,13 @@ impl LiveApp<'_> {
             }
         }
         let ticks = self.driver.advance(speed)?;
-        let seconds = self
-            .surface
-            .lock()?
-            .completed_seconds
-            .context("the active lot did not deliver a timed live frame")?;
+        let (seconds, scene_hidden) = {
+            let viewport = self.surface.lock()?;
+            let seconds = viewport
+                .completed_seconds
+                .context("the active lot did not deliver a timed live frame")?;
+            (seconds, viewport.scene_hidden)
+        };
         ensure!(seconds.is_finite(), "invalid saved game clock");
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
         if self.last_minute != Some(minute) {
@@ -404,7 +407,9 @@ impl LiveApp<'_> {
                     minute % 60
                 )));
         }
-        paint_viewport(ui, rect, id);
+        if !scene_hidden {
+            paint_viewport(ui, rect, id);
+        }
         self.hud.paint(ui, rect)?;
         Ok(ticks)
     }

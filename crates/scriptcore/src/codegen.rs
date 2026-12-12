@@ -1982,6 +1982,11 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
             "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
         ),
+        ("ScriptCore.GameUtils", "GameUtils_EnableSceneDraw") => (
+            Void,
+            &[Scalar("i32")],
+            "crate::windows::enable_scene_draw(_arg0 != 0);",
+        ),
         ("ScriptCore.GameUtils", "GameUtils_InitSceneWindowImpl") => (
             Void,
             &[],
@@ -2043,6 +2048,11 @@ fn native_forwarder(
             Void,
             &[Scalar("u32"), Scalar("u32")],
             "crate::windows::deregister_event(_arg0, _arg1);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DeRegisterAllEventsImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::deregister_all_events(_arg0);",
         ),
         ("ScriptCore.UIManager", "UIManager_GetWindowByExportIDImpl") => (
             Scalar("u32"),
@@ -3940,6 +3950,12 @@ mod tests {
                 "crate::windows::deregister_event(_arg0, _arg1);",
             ),
             (
+                "UIManager_DeRegisterAllEventsImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::deregister_all_events(_arg0);",
+            ),
+            (
                 "UIManager_GetCursorPositionImpl",
                 "void",
                 json!([{"name": "p", "kind": "ptr"}]),
@@ -4406,6 +4422,12 @@ mod tests {
                 "GameUtils_ResetProfilerScopeAverages",
                 json!([]),
                 "{}",
+            ),
+            (
+                "ScriptCore.GameUtils",
+                "GameUtils_EnableSceneDraw",
+                json!([{"name": "enabled", "kind": "i32"}]),
+                "crate::windows::enable_scene_draw(_arg0 != 0);",
             ),
             (
                 "ScriptCore.GameUtils",

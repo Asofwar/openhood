@@ -1,0 +1,127 @@
+using System;
+using System.Runtime.InteropServices;
+using OpenHood.Compat;
+
+namespace Sims3.SimIFace
+{
+    public struct TaskId
+    {
+        public readonly ulong Value;
+        public TaskId(ulong value) { Value = value; }
+    }
+
+    public interface ITask : IDisposable
+    {
+        TaskId ObjectId { get; set; }
+        int ExecuteType { get; }
+        void Simulate();
+        void Stop();
+    }
+}
+
+// Tests the public imports against a native bridge with generated stubs.
+internal static class LegacyTaskTests
+{
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_AddObjectImpl", ExactSpelling = true)]
+    private static extern void Add([MarshalAs(UnmanagedType.IUnknown)] object task, ulong id);
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DestroyObjectImpl", ExactSpelling = true)]
+    private static extern void Remove(ulong id);
+
+    private sealed class Actor : Sims3.SimIFace.ITask
+    {
+        public Sims3.SimIFace.TaskId ObjectId { get; set; }
+        public int ExecuteType { get; set; }
+        public Action Step;
+        public int Calls;
+        public int Stops;
+        public int Disposals;
+
+        public void Simulate()
+        {
+            Require(ManagedTaskBridge.CurrentTask() == ObjectId.Value, "wrong owner on resume");
+            ++Calls;
+            Step();
+        }
+
+        public void Stop()
+        {
+            Require(Disposals == 0, "stopped after disposal");
+            ++Stops;
+        }
+        public void Dispose() { ++Disposals; }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    public static int Main()
+    {
+        ManagedTaskBridge.EnableLegacyRegistration();
+        var timer = new Actor { ExecuteType = 4 };
+        float elapsed = 0;
+        bool released = false;
+        timer.Step = () =>
+        {
+            if (elapsed >= 0.5f)
+            {
+                released = true;
+                Remove(timer.ObjectId.Value);
+            }
+        };
+        Add(timer, 0);
+        Require(timer.ObjectId.Value != 0, "unassigned task");
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(timer.Calls == 1 && !released, "failed first poll");
+        elapsed = 0.25f;
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(timer.Calls == 2 && !released, "no second poll at the same game tick");
+        elapsed = 0.5f;
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(timer.Calls == 3 && released, "timer did not release");
+        Require(timer.Disposals == 0, "self-removal disposed on the active stack");
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(timer.Calls == 3 && ManagedTaskBridge.Now() == 0, "destroyed task ran again");
+        Require(timer.Stops == 0 && timer.Disposals == 1, "self-removal cleanup");
+
+        var once = new Actor { ExecuteType = 2, Step = () => { } };
+        Add(once, 0);
+        ManagedTaskBridge.AdvanceTo(0);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(once.Calls == 1, "one-shot task repeated");
+
+        const ulong id = 0x100000001UL;
+        var retired = new Actor { ObjectId = new Sims3.SimIFace.TaskId(id), ExecuteType = 4, Step = () => { } };
+        Add(retired, id);
+        ManagedTaskBridge.AdvanceTo(0);
+        Remove(retired.ObjectId.Value);
+        Remove(retired.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(retired.Calls == 1 && retired.Stops == 0 && retired.Disposals == 1, "external removal");
+
+        var pending = new Actor { ExecuteType = 4, Step = () => { } };
+        Add(pending, 0);
+        Remove(pending.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(pending.Calls == 0 && pending.Stops == 0 && pending.Disposals == 1, "removed before dispatch");
+
+        var sleeping = new Actor { ExecuteType = 4, Step = () =>
+        {
+            ManagedTaskBridge.Sleep(5);
+            throw new InvalidOperationException("cancelled stack resumed");
+        }};
+        ManagedTaskBridge.StartManaged(() => Add(sleeping, 0));
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(sleeping.ObjectId.Value != 0 && sleeping.Calls == 0, "child ran in the registration pass");
+        ManagedTaskBridge.AdvanceTo(0);
+        Remove(sleeping.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(5);
+        Require(sleeping.Calls == 1 && sleeping.Stops == 1 && sleeping.Disposals == 1, "sleeping stack cleanup");
+        Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
+        Console.WriteLine("Managed task passes and removal passed.");
+        return 0;
+    }
+}

@@ -40,7 +40,7 @@ const SACS_ENTER_STATE: &str = "SACS_EnterStateImpl";
 // A fixture can unmount and replace the process-wide reader. Hold this
 // throughout the test, including gaps between successive mounts.
 #[cfg(test)]
-static TEST_WORLD: Mutex<()> = Mutex::new(());
+pub(super) static TEST_WORLD: Mutex<()> = Mutex::new(());
 
 static READERS: Mutex<Readers> = Mutex::new(Readers {
     last_slot: 0,

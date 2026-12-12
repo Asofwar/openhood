@@ -598,6 +598,7 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
         if window.remove_trigger_procedures() {
             registry.hooks.retain(|_, (owner, _)| *owner != handle);
         }
+        registry.sync_tick(handle);
     }
 }
 

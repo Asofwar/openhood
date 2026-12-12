@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -16,6 +17,9 @@ namespace OpenHood.Compat
         private static readonly object traceSync = new object();
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
+        private static readonly LegacyRemoval legacyRemoval = RemoveLegacy;
+        private static readonly Dictionary<ulong, PassTask> passTasks = new Dictionary<ulong, PassTask>();
+        private static readonly Queue<ulong> pendingRemovals = new Queue<ulong>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
         private static FieldInfo simClockTick;
         private static Func<float?> sampleCalendar;
@@ -33,6 +37,9 @@ namespace OpenHood.Compat
         private delegate int LegacyRegistration(IntPtr proxy, ulong id);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int LegacyRemoval(ulong id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int TickPublisher(ulong tick);
 
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
@@ -40,6 +47,8 @@ namespace OpenHood.Compat
         {
             IntPtr callback = Marshal.GetFunctionPointerForDelegate(legacyRegistration);
             RequireSuccess(Native.SetLegacyRegistration(callback), "bind legacy registration");
+            RequireSuccess(Native.SetLegacyRemoval(Marshal.GetFunctionPointerForDelegate(legacyRemoval)),
+                "bind legacy removal");
             return true;
         }
 
@@ -163,7 +172,7 @@ namespace OpenHood.Compat
         }
 
         private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker,
-            int createdExecution = 0)
+            int createdExecution = 0, PassTask passTask = null)
         {
             if (action == null)
                 throw new ArgumentNullException("action");
@@ -171,28 +180,30 @@ namespace OpenHood.Compat
             lock (dispatchSync)
             {
                 int status;
-                if (id == 0)
+                bool allocateId = id == 0;
+                do
                 {
-                    do
-                    {
+                    if (allocateId)
                         id = checked((ulong)++nextManagedId);
-                        status = Native.Register(id);
-                    } while (status == 0);
-                }
-                else
-                {
-                    status = createdExecution == 0 ? Native.Register(id) : Native.RegisterCreated(id, createdExecution);
-                }
+                    status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
+                        : passTask == null ? Native.Register(id) : Native.RegisterIdle(id);
+                } while (allocateId && status == 0);
                 RequireSuccess(status, "register");
                 try
                 {
                     if (assignId != null)
                         assignId(id);
+                    if (passTask != null)
+                        passTasks.Add(id, passTask);
                     worker = StartWorker(id, action);
+                    if (passTask != null)
+                        passTask.Worker = worker;
                     return id;
                 }
                 catch
                 {
+                    if (passTask != null)
+                        passTasks.Remove(id);
                     Native.Abandon(id);
                     throw;
                 }
@@ -327,6 +338,7 @@ namespace OpenHood.Compat
             if (enteredLiveState == null && BootTrace.HasPreparedSave())
                 throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
+            RetirePassTasks();
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
@@ -511,6 +523,86 @@ namespace OpenHood.Compat
             return true;
         }
 
+        // ScriptExecuteType.Task returns to the scheduler between calls. A sleep
+        // inside Simulate retains that same call and resumes its existing stack.
+        private sealed class PassTask
+        {
+            internal Action Simulate;
+            internal Action Stop;
+            internal IDisposable Target;
+            internal Thread Worker;
+            internal volatile bool InCall;
+            internal bool Removing;
+
+            internal void Run()
+            {
+                while (true)
+                {
+                    InCall = true;
+                    try { Simulate(); }
+                    finally { InCall = false; }
+                    int result = Native.YieldPass();
+                    if (result == 0)
+                        return;
+                    RequireSuccess(result, "yield to next pass");
+                }
+            }
+        }
+
+        private static int RemoveLegacy(ulong id)
+        {
+            try
+            {
+                lock (dispatchSync)
+                {
+                    PassTask task;
+                    if (!passTasks.TryGetValue(id, out task))
+                        return 0;
+                    if (!task.Removing)
+                    {
+                        pendingRemovals.Enqueue(id);
+                        task.Removing = true;
+                    }
+                    return 1;
+                }
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+                return -1;
+            }
+        }
+
+        // A task can request its own destruction. Wait until no worker holds a
+        // permit, and never hold dispatchSync while the task unwinds or disposes.
+        private static void RetirePassTasks()
+        {
+            int count;
+            lock (dispatchSync)
+                count = pendingRemovals.Count;
+            while (count-- > 0)
+            {
+                ulong id;
+                PassTask task;
+                lock (dispatchSync)
+                {
+                    id = pendingRemovals.Dequeue();
+                    task = passTasks[id];
+                    passTasks.Remove(id);
+                }
+                try
+                {
+                    if (task.InCall)
+                        task.Stop();
+                }
+                finally
+                {
+                    RetireParked(id, task.Worker);
+                    task.Target.Dispose();
+                }
+            }
+        }
+
         private static int RegisterLegacy(IntPtr proxy, ulong id)
         {
             try
@@ -529,10 +621,23 @@ namespace OpenHood.Compat
                     if (simulate == null || simulate.ReturnType != typeof(void))
                         break;
 
-                    Action action = () => simulate.Invoke(task, null);
+                    var action = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
+                    PassTask passTask = null;
+                    if (Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null)) == 4)
+                    {
+                        passTask = new PassTask
+                        {
+                            Simulate = action,
+                            Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
+                                contract.GetMethod("Stop", Type.EmptyTypes)),
+                            Target = (IDisposable)task
+                        };
+                        action = passTask.Run;
+                    }
+                    Thread worker;
                     if (id != 0)
                     {
-                        Start(id, action);
+                        StartCore(id, action, null, out worker, passTask: passTask);
                         return 1;
                     }
 
@@ -542,12 +647,11 @@ namespace OpenHood.Compat
                     object previous = objectId.GetValue(task, null);
                     try
                     {
-                        Thread worker;
                         StartCore(0, action, assigned =>
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
-                        }, out worker);
+                        }, out worker, passTask: passTask);
                     }
                     catch
                     {
@@ -655,6 +759,9 @@ namespace OpenHood.Compat
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
 
+            [DllImport(Module, EntryPoint = "oh_task_register_idle", ExactSpelling = true)]
+            internal static extern int RegisterIdle(ulong id);
+
             [DllImport(Module, EntryPoint = "oh_task_register_created", ExactSpelling = true)]
             internal static extern int RegisterCreated(ulong id, int execution);
 
@@ -688,6 +795,9 @@ namespace OpenHood.Compat
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_registration", ExactSpelling = true)]
             internal static extern int SetLegacyRegistration(IntPtr callback);
 
+            [DllImport(Module, EntryPoint = "oh_task_set_legacy_removal", ExactSpelling = true)]
+            internal static extern int SetLegacyRemoval(IntPtr callback);
+
             [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
             internal static extern int SetTickPublisher(IntPtr callback);
 
@@ -696,6 +806,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_sleep", ExactSpelling = true)]
             internal static extern sbyte Sleep(uint ticks);
+
+            [DllImport(Module, EntryPoint = "oh_task_yield_pass", ExactSpelling = true)]
+            internal static extern sbyte YieldPass();
 
             [DllImport(Module, EntryPoint = "oh_task_wait_saved_frame", ExactSpelling = true)]
             internal static extern sbyte WaitSavedFrame(ulong lotId);

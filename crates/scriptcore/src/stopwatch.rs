@@ -125,6 +125,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seconds_style_reaches_the_ui_half_second_threshold_between_passes() {
+        let mut registry = Registry::default();
+        let handle = registry.create(5);
+        assert_ne!(handle, 0);
+        let first_pass = Instant::now();
+        let seconds = |registry: &mut Registry, millis| {
+            let now = first_pass + Duration::from_millis(millis);
+            registry.with_timer(handle, now, |timer, at| timer.elapsed(at).as_secs_f32())
+        };
+        assert_eq!(seconds(&mut registry, 0), 0.0);
+        registry.with_timer(handle, first_pass, Stopwatch::start);
+        assert!(seconds(&mut registry, 499) < 0.5);
+        assert_eq!(seconds(&mut registry, 500), 0.5);
+        assert!(seconds(&mut registry, 501) > 0.5);
+    }
+
+    #[test]
     fn accumulates_only_running_time_and_restarts_from_zero() {
         let now = Instant::now();
         let sample = |milliseconds| now + Duration::from_millis(milliseconds);

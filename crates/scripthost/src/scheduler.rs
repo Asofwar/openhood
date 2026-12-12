@@ -79,12 +79,14 @@ impl Execution {
     }
 }
 
-/// A reserved worker that has not yet entered its execution phase.
+/// A worker waiting for its first permit or retained for later Task passes.
 #[derive(Debug, Clone, Copy)]
 pub struct CreatedWorker {
     pub execution: Execution,
     /// The simulator has already moved the object out of its pending table.
     pub published: bool,
+    /// Standalone ITask objects enter the pending table in registration order.
+    pub standalone_order: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +103,8 @@ enum Pending {
 pub enum FirstPermit {
     /// Ordinary simulation work waits in the ready queue.
     Queued,
+    /// A standalone ITask first runs on the next pass, even at a frozen tick.
+    NextPass,
     /// A saved worker waits for its restored deadline.
     Waiting,
     /// The loader grants one PostLoad call at the current tick.
@@ -169,12 +173,17 @@ impl Scheduler {
             return Err(ScheduleError::DuplicateTask(id));
         }
         let initial = match permit {
-            FirstPermit::Created(execution) => {
+            FirstPermit::Created(_) | FirstPermit::NextPass => {
+                let (execution, standalone_order) = match permit {
+                    FirstPermit::Created(execution) => (execution, None),
+                    _ => (Execution::Task, Some(self.take_sequence()?)),
+                };
                 self.created.insert(
                     id,
                     CreatedWorker {
                         execution,
                         published: false,
+                        standalone_order,
                     },
                 );
                 return Ok(());
@@ -231,8 +240,10 @@ impl Scheduler {
             .ok_or(ScheduleError::DeadlineOverflow)?;
         let due = self
             .created
-            .values()
-            .filter(|worker| worker.execution.phase() == phase)
+            .iter()
+            .filter(|(id, worker)| {
+                worker.execution.phase() == phase && !self.pending.contains_key(id)
+            })
             .count();
         self.next_sequence
             .checked_add(due as u64)
@@ -250,11 +261,13 @@ impl Scheduler {
         }
         for id in order {
             let worker = self.created.get_mut(&id).unwrap();
-            if worker.execution.phase() != phase {
-                worker.published = true;
+            worker.published = true;
+            if worker.execution.phase() != phase || self.pending.contains_key(&id) {
                 continue;
             }
-            self.created.remove(&id);
+            if worker.standalone_order.is_none() {
+                self.created.remove(&id);
+            }
             let key = (deadline, Queue::Created, self.next_sequence, id);
             self.next_sequence += 1;
             self.insert_pending(id, Pending::Ready(key));
@@ -317,6 +330,12 @@ impl Scheduler {
     /// Releases the current permit until the driver starts another pass.
     pub fn yield_until_next_pass(&mut self, id: TaskId) -> Result<(), ScheduleError> {
         self.check_running(id)?;
+        // The Task table will revisit this worker in bucket order. A second
+        // entry in the ordinary deferred queue would grant two permits.
+        if self.created.contains_key(&id) {
+            self.running = None;
+            return Ok(());
+        }
         let (_, _, sequence, _) = self.next_key(self.now, id)?;
         self.running = None;
         self.insert_pending(id, Pending::Deferred(sequence));
@@ -383,6 +402,7 @@ impl Scheduler {
     pub fn finish(&mut self, id: TaskId) -> Result<(), ScheduleError> {
         self.check_running(id)?;
         self.running = None;
+        self.created.remove(&id);
         Ok(())
     }
 
@@ -392,7 +412,8 @@ impl Scheduler {
         if self.running == Some(id) {
             return Err(ScheduleError::TaskRunning(id));
         }
-        Ok(self.created.remove(&id).is_some() || self.remove_pending(id))
+        let registered = self.created.remove(&id).is_some();
+        Ok(self.remove_pending(id) || registered)
     }
 
     fn check_running(&self, id: TaskId) -> Result<(), ScheduleError> {
@@ -417,11 +438,15 @@ impl Scheduler {
     }
 
     fn next_key(&mut self, deadline: u64, id: TaskId) -> Result<QueueKey, ScheduleError> {
+        Ok((deadline, Queue::Scheduled, self.take_sequence()?, id))
+    }
+
+    fn take_sequence(&mut self) -> Result<u64, ScheduleError> {
         let sequence = self.next_sequence;
         self.next_sequence = sequence
             .checked_add(1)
             .ok_or(ScheduleError::SequenceExhausted)?;
-        Ok((deadline, Queue::Scheduled, sequence, id))
+        Ok(sequence)
     }
 
     fn insert_pending(&mut self, id: TaskId, pending: Pending) {
@@ -675,6 +700,31 @@ mod tests {
         assert_eq!(scheduler.now(), u64::MAX - 1);
         scheduler.sleep(9, 1).unwrap();
         assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(9)));
+    }
+
+    #[test]
+    fn pass_tasks_keep_one_permit_and_respect_an_explicit_simulation_sleep() {
+        use super::{FirstPermit, Phase};
+        let mut scheduler = Scheduler::new(1);
+        scheduler.register(5, FirstPermit::NextPass).unwrap();
+        let publish = |s: &mut Scheduler, phase| {
+            s.publish_created(phase, |workers| Some(workers.keys().copied().collect()))
+                .unwrap();
+        };
+        publish(&mut scheduler, Phase::Tick);
+        assert_eq!(scheduler.dispatch(2), Ok(None));
+        publish(&mut scheduler, Phase::Pass);
+        assert_eq!(scheduler.dispatch(2), Ok(Some(5)));
+        scheduler.sleep(5, 3).unwrap();
+        publish(&mut scheduler, Phase::Pass);
+        assert_eq!(scheduler.dispatch(4), Ok(None));
+        assert_eq!(scheduler.dispatch(5), Ok(Some(5)));
+        scheduler.yield_until_next_pass(5).unwrap();
+        publish(&mut scheduler, Phase::Pass);
+        publish(&mut scheduler, Phase::Pass);
+        assert_eq!(scheduler.cancel(5), Ok(true));
+        assert_eq!(scheduler.dispatch(5), Ok(None));
+        assert_eq!(scheduler.cancel(5), Ok(false));
     }
 
     #[test]
