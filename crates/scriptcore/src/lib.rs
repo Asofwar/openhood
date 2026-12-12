@@ -70,6 +70,7 @@ mod game_locale;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod game_time;
+mod graphics_rules;
 #[cfg(native_stubs)]
 mod key_search;
 #[cfg(any(native_stubs, test))]

@@ -519,6 +519,10 @@ fn native_forwarder(
                 AbiKind::Aggregate(16), &[Scalar("u64")],
                 "NativeAggregate16(crate::saved_native_reader::component_queries::outfit(_arg0))",
             ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetProcessorLevel") => (
+                Scalar("i32"), &[],
+                "crate::device_config::processor_level()",
+            ),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetOption") => (
                 Scalar("i8"), &[AbiKind::WideString, Pointer],
                 "unsafe { crate::device_config::get_option(crate::wide_path(_arg0), _arg1) }",
@@ -1792,6 +1796,13 @@ mod tests {
                 "aggregate:16",
                 json!([{"name": "id", "kind": "u64"}]),
                 "component_queries::outfit(_arg0)",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetProcessorLevel",
+                "i32",
+                json!([]),
+                "crate::device_config::processor_level()",
             ),
             (
                 "ScriptCore.DeviceConfig",

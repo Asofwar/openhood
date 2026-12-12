@@ -65,24 +65,132 @@ pub(crate) fn option_value(rules: &str, profile: Option<&str>, name: &str) -> Op
     }
 }
 
+/// `Game/Bin/GraphicsRules.sgr` of `OPENHOOD_GAME_DIR`, read once.
+#[cfg(native_stubs)]
+fn rules() -> Option<&'static str> {
+    use std::sync::OnceLock;
+
+    static RULES: OnceLock<Option<String>> = OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            let game = std::env::var_os("OPENHOOD_GAME_DIR")?;
+            let path = std::path::Path::new(&game).join("Game/Bin/GraphicsRules.sgr");
+            let bytes = std::fs::read(path).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .as_deref()
+}
+
+/// The machine description TS3W gives the processor rules (`0x613890`,
+/// `0x613B10`, `0x590330`).
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+fn processor() -> Option<crate::graphics_rules::Processor> {
+    #[repr(C)]
+    struct SystemInfo {
+        architecture: u32,
+        page_size: u32,
+        minimum_address: usize,
+        maximum_address: usize,
+        active_mask: usize,
+        processors: u32,
+        processor_type: u32,
+        granularity: u32,
+        level: u16,
+        revision: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemInfo(info: *mut SystemInfo);
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u16,
+            bytes: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+
+    let (subkey, value) = (
+        wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+        wide("~MHz"),
+    );
+    let mut speed = 0u32;
+    let mut bytes = 4u32;
+    // SAFETY: the strings are NUL-terminated and the output is one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut speed).cast::<u16>(),
+            &mut bytes,
+        )
+    };
+    // `0x6138F1`: only a positive speed replaces the measured one.
+    if status != 0 || speed == 0 {
+        return None;
+    }
+    // SAFETY: GetSystemInfo fills the whole structure.
+    let processors = unsafe {
+        let mut info = std::mem::zeroed::<SystemInfo>();
+        GetSystemInfo(&mut info);
+        info.processors
+    };
+    let vendor_leaf = std::arch::x86_64::__cpuid(0);
+    let vendor = [vendor_leaf.ebx, vendor_leaf.edx, vendor_leaf.ecx]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .map(char::from)
+        .collect();
+    let signature = std::arch::x86_64::__cpuid(1).eax;
+    Some(crate::graphics_rules::Processor {
+        vendor,
+        speed: i64::from(speed),
+        // A 32-bit process sees at most 32 processors.
+        count: i64::from(processors.min(32)),
+        family: i64::from((signature >> 8) & 0xF),
+        model: i64::from((signature >> 4) & 0xF),
+        // Without a compatibility manifest Windows 8 and later report 6.2.
+        os_major: 6,
+    })
+}
+
+/// `DeviceConfig_GetProcessorLevel` (`0x741130`): `cpuLevel` of the rules.
+#[cfg(native_stubs)]
+pub(crate) fn processor_level() -> i32 {
+    use std::sync::OnceLock;
+
+    static LEVEL: OnceLock<Option<i32>> = OnceLock::new();
+    let level = *LEVEL.get_or_init(|| {
+        crate::graphics_rules::processor_level(rules()?, &processor()?)
+            .ok()
+            .flatten()
+    });
+    level.unwrap_or_else(|| {
+        crate::saved_native_reader::record_unimplemented("DeviceConfig_GetProcessorLevel");
+        0
+    })
+}
+
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn get_option(
     name: Option<std::ffi::OsString>,
     value: *mut core::ffi::c_void,
 ) -> i8 {
-    use std::sync::OnceLock;
-
     const ENTRY: &str = "DeviceConfig_GetOption";
-    static RULES: OnceLock<Option<String>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        let game = std::env::var_os("OPENHOOD_GAME_DIR")?;
-        let path = std::path::Path::new(&game).join("Game/Bin/GraphicsRules.sgr");
-        let bytes = std::fs::read(path).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    });
-    let (Some(rules), Some(name)) = (rules.as_deref(), name.and_then(|n| n.into_string().ok()))
-    else {
+    let (Some(rules), Some(name)) = (rules(), name.and_then(|n| n.into_string().ok())) else {
         crate::saved_native_reader::record_unimplemented(ENTRY);
         return 0;
     };
