@@ -189,6 +189,11 @@ struct Reader {
     /// with whether a frame has already reported that state.
     #[cfg(native_stubs)]
     unmanaged: BTreeMap<u64, bool>,
+    /// Objects that `World_AddObjectToSceneImpl` handed to the scene with
+    /// a component OpenHood does not show there, not yet destroyed, with
+    /// whether a frame has already reported them.
+    #[cfg(native_stubs)]
+    scene_entries: BTreeMap<u64, bool>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -512,6 +517,8 @@ impl SavedNativeReader {
             reset_requests: BTreeSet::new(),
             #[cfg(native_stubs)]
             unmanaged: BTreeMap::new(),
+            #[cfg(native_stubs)]
+            scene_entries: BTreeMap::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]
@@ -1855,6 +1862,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.footprints.remove(&guid);
     reader.dynamic.remove(&guid);
     reader.unmanaged.remove(&guid);
+    reader.scene_entries.remove(&guid);
     Some(remove_proxy)
 }
 
@@ -1960,6 +1968,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.animation_rigs.remove(&guid);
     reader.reset_requests.remove(&guid);
     reader.unmanaged.remove(&guid);
+    reader.scene_entries.remove(&guid);
     Ok(Some(remove_proxy))
 }
 
@@ -2742,7 +2751,13 @@ pub(crate) fn process_sound_completions() {
 /// (`0x798A20`). Only Audio (`0x944AE0`), Effect (`0x945170`), Model
 /// (`0x94A530`) and Tree (`0x95B8D0`) answer it. A saved object that never
 /// left its manager has an active Audio component (flag `+0x4C`), so the
-/// call changes nothing when it has none of the other three.
+/// call changes nothing when it has none of the other three. Otherwise the
+/// components hand the object to the scene (`0xCBC7FF16`, `0xF33E398B`).
+/// Destroying it takes it out again: manager removal (event `0x0C`,
+/// `0x94A580`) hands the model to no scene, and event 6 (`0x94A500`) drops
+/// it. Scripts cannot read the scene in between, so an object destroyed
+/// before the next frame leaves nothing behind; the frame reports one that
+/// is still alive.
 #[cfg(native_stubs)]
 pub(crate) fn add_object_to_scene(guid: u64) {
     let Ok(mut readers) = READERS.lock() else {
@@ -2761,10 +2776,7 @@ pub(crate) fn add_object_to_scene(guid: u64) {
     let saved = !reader.dynamic.contains_key(&guid);
     let managed = !reader.unmanaged.contains_key(&guid);
     if !scene_entry_is_inert(object.spatial, saved, managed) {
-        *reader
-            .unimplemented
-            .entry("World_AddObjectToSceneImpl")
-            .or_default() += 1;
+        reader.scene_entries.entry(guid).or_insert(false);
     }
 }
 
@@ -2814,15 +2826,21 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
 
 /// An object outside its manager at a frame boundary still lacks the
 /// manager-removal events: audio stop, scene detach and query exclusion.
+/// An object handed to the scene and still alive lacks the scene entry.
 #[cfg(native_stubs)]
 fn report_unmanaged(reader: &mut Reader) {
-    let fresh = take_unreported(&mut reader.unmanaged);
-    if fresh != 0 {
-        let count = reader
-            .unimplemented
-            .entry("World_RemoveObjectFromObjectManagerImpl")
-            .or_default();
-        *count = count.saturating_add(fresh);
+    for (objects, native) in [
+        (
+            &mut reader.unmanaged,
+            "World_RemoveObjectFromObjectManagerImpl",
+        ),
+        (&mut reader.scene_entries, "World_AddObjectToSceneImpl"),
+    ] {
+        let fresh = take_unreported(objects);
+        if fresh != 0 {
+            let count = reader.unimplemented.entry(native).or_default();
+            *count = count.saturating_add(fresh);
+        }
     }
 }
 
