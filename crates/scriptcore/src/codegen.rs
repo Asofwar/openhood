@@ -1811,7 +1811,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_GetWindowFromPointImpl") => (
             Scalar("u32"),
             &[Pointer],
-            "crate::windows::window_from_point(_arg0)",
+            "crate::windows::window_from_point(unsafe { crate::windows::read_point(_arg0) })",
         ),
         ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
             Scalar("u32"),
@@ -1961,6 +1961,16 @@ fn native_forwarder(
             Void,
             &[Scalar("u32")],
             "crate::windows::invalidate_cursor(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetOverrideCursorImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::set_override_cursor(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetWindowCursorImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::window_cursor(_arg0)",
         ),
         ("ScriptCore.UIManager", "UIManager_RegisterWindowCursorImpl") => (
             Void,
@@ -3559,6 +3569,18 @@ mod tests {
     fn binds_the_headless_pointer_and_window_teardown() {
         for (entry, result, arguments, call) in [
             (
+                "UIManager_SetOverrideCursorImpl",
+                "void",
+                json!([{"name": "cursor", "kind": "u32"}]),
+                "crate::windows::set_override_cursor(_arg0);",
+            ),
+            (
+                "UIManager_GetWindowCursorImpl",
+                "u32",
+                json!([{"name": "cursor", "kind": "u32"}]),
+                "crate::windows::window_cursor(_arg0)",
+            ),
+            (
                 "UIManager_GetCustomControlIDImpl",
                 "u32",
                 json!([{"name": "h", "kind": "u32"}]),
@@ -3980,7 +4002,7 @@ mod tests {
                 "UIManager_GetWindowFromPointImpl",
                 "u32",
                 json!([{"name": "p", "kind": "ptr"}]),
-                "crate::windows::window_from_point(_arg0)",
+                "crate::windows::window_from_point(unsafe { crate::windows::read_point(_arg0) })",
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);

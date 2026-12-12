@@ -127,12 +127,82 @@ fn paint(ctx: &egui::Context, layer: &mut Layer) -> Result<egui::FullOutput> {
 }
 
 #[test]
+fn bitmap_cursor_tracks_the_viewport_and_releases_the_os_cursor_outside_it() -> Result<()> {
+    use oh_scriptcore::ui_frame::UiCursorV1;
+    unsafe extern "C" fn pointer(
+        x: f32,
+        y: f32,
+        _: Option<UiFrameSinkV1>,
+        _: *mut c_void,
+        out: *mut UiCursorV1,
+    ) -> i32 {
+        if [x, y] != [0.25, 0.5] && [x, y] != [-1., -1.] {
+            return -1;
+        }
+        unsafe {
+            out.write(UiCursorV1 {
+                id: 0x1002,
+                image: KEY,
+                hotspot: [3, 2],
+                window: 0,
+            })
+        };
+        0
+    }
+    READS.set(0);
+    let source = || Source {
+        pointer: Some(pointer),
+        bytes,
+        ..Source::empty_fixture()
+    };
+    assert!(Layer::for_window(source(), false).source.pointer.is_none());
+    let mut layer = Layer::for_window(source(), true);
+    let ctx = egui::Context::default();
+    let mut render = |pos: egui::Pos2| -> Result<_> {
+        let mut result = None;
+        let input = egui::RawInput {
+            screen_rect: Some(geometry::rect([0., 0., 400., 200.])),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            result = Some(layer.paint(ui, geometry::rect([20., 10., 340., 190.])));
+        });
+        output.textures_delta.clear();
+        result.unwrap()?;
+        Ok(output)
+    };
+    for _ in 0..2 {
+        let output = render(egui::pos2(100., 100.))?;
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::None);
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .context("missing cursor bitmap")?;
+        assert_eq!(mesh.vertices[0].pos, egui::pos2(97., 98.));
+    }
+    assert_eq!(READS.get(), 1);
+    let output = render(egui::pos2(5., 5.))?;
+    assert_eq!(
+        output.platform_output.cursor_icon,
+        egui::CursorIcon::Default
+    );
+    assert!(layer.textures.is_empty());
+    Ok(())
+}
+
+#[test]
 fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
     READS.set(0);
     let mut layer = Layer::new(Source {
         windows,
         images,
         bytes,
+        pointer: None,
         _library: None,
     });
     let ctx = egui::Context::default();
@@ -210,6 +280,7 @@ fn missing_masks_and_unbuilt_thumbnails_do_not_draw_unmasked_or_stale_images() -
         windows,
         images: layers,
         bytes: missing_mask,
+        pointer: None,
         _library: None,
     });
     let ctx = egui::Context::default();
@@ -354,6 +425,7 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
         windows,
         images,
         bytes,
+        pointer: None,
         _library: None,
     });
     let ctx = egui::Context::default();
