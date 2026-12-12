@@ -39,11 +39,11 @@ pub struct Object {
     pub wall_placement: u32,
 }
 
-/// Observed in every installed catalog: both bits are set on windows, paintings, mirrors,
-/// sconces, shelves and wall cabinets. Pool ladders, diving boards, base and island
-/// cabinets, easel frames and leaning boards have 0x4000 without 0x0002 and stand on the
-/// floor or a pool edge.
-pub const WALL_MOUNTED: u32 = 0x4002;
+/// OnWall (`0x4000`), WallAtMinZEdge (`0x0002`) and CanBeMovedUpDownOnWall (`0x20000`), as
+/// named by s3pi. In walls-down captures of the original client the objects with all three
+/// bits (wall sconces) disappear with the walls, while wall mirrors (`0xCC02`) and a smoke
+/// alarm (`0x4002`) stay visible above the lowered walls.
+pub const LOWERED_WITH_WALL: u32 = 0x0002_4002;
 /// Observed on every fence gate and on no door or window.
 pub const FENCE_GATE: u32 = 0x1000;
 
@@ -61,9 +61,10 @@ impl Object {
         self.show_in_catalog && (self.function_categories != 0 || self.room_categories != 0)
     }
 
-    /// Hangs on a wall or fills a wall opening (doors and windows), but is not a fence gate.
-    pub fn on_wall(&self) -> bool {
-        self.wall_placement & WALL_MOUNTED == WALL_MOUNTED
+    /// Disappears with lowered walls: wall-height objects that slide up and down the wall,
+    /// and objects that fill a wall opening (doors and windows) other than fence gates.
+    pub fn hidden_by_lowered_walls(&self) -> bool {
+        self.wall_placement & LOWERED_WITH_WALL == LOWERED_WITH_WALL
             || (!self.wall_cutouts.is_empty() && self.wall_placement & FENCE_GATE == 0)
     }
 }
