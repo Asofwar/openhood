@@ -256,6 +256,16 @@ pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Opti
     unsafe { counted_array(buffer) }.flatten()
 }
 
+/// Reads the optional exclusion list. Its count measures GUIDs, not 32-bit words.
+///
+/// # Safety
+/// A non-null pointer must reference a count followed by that many packed u64s.
+pub(crate) unsafe fn ignored_object_ids(
+    buffer: *const core::ffi::c_void,
+) -> Option<Option<Vec<u64>>> {
+    unsafe { counted_array(buffer) }
+}
+
 /// The matching managed marshaler allocates one i32 count followed by that many T values.
 unsafe fn counted_array<T: Copy>(buffer: *const core::ffi::c_void) -> Option<Option<Vec<T>>> {
     if buffer.is_null() {
@@ -590,6 +600,31 @@ pub(super) fn check_mounted_route_samples(handle: u32, alias: u32) {
 mod tests {
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn ignored_ids_follow_the_four_byte_count_without_alignment_padding() {
+        let ids = [
+            0,
+            0x8765_4321_0123_4567_u64,
+            u64::MAX,
+            0x8765_4321_0123_4567,
+        ];
+        let mut data = (ids.len() as i32).to_ne_bytes().to_vec();
+        data.extend(ids.iter().flat_map(|id| id.to_ne_bytes()));
+        // SAFETY: every positive count has that many complete u64s.
+        unsafe {
+            assert_eq!(
+                super::ignored_object_ids(data.as_ptr().cast()),
+                Some(Some(ids.to_vec()))
+            );
+            assert_eq!(super::ignored_object_ids(std::ptr::null()), Some(None));
+            assert_eq!(
+                super::ignored_object_ids([0_i32].as_ptr().cast()),
+                Some(Some(vec![]))
+            );
+            assert_eq!(super::ignored_object_ids([-1_i32].as_ptr().cast()), None);
+        }
+    }
 
     #[test]
     fn route_slot_hashes_keep_the_high_bit_and_the_input_order() {

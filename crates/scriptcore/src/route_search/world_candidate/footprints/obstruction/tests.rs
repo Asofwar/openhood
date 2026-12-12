@@ -155,3 +155,121 @@ fn only_a_moving_source_checks_the_parent_of_an_idle_agent() {
     assert_eq!(world.idle_agent(HERE, &[], source(3), |_| false), Ok(0));
     assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(2));
 }
+
+#[test]
+fn idle_chooses_the_first_blocking_shape_and_never_excludes_walls_or_furniture() {
+    for (selector, expected) in [(1, 16), (12, 8), (23, 8), (20, 0)] {
+        let mut lot = Fixture::on_floor(0);
+        let walkable = lot.shape(3, 1, 0, 1., 0);
+        let shape = lot.shape(3, selector, 3, 1., 0);
+        lot.leaf(0, &[(walkable, u64::MAX), (shape, u64::MAX)]);
+        check(lot, |world| {
+            let query =
+                |position| world.idle_rejection(position, Some((0, 0)), &[101, 102], 0.25, 0x2110);
+            assert_eq!(query(HERE), Ok(expected), "selector {selector}");
+            assert_eq!(query([20., 5., 0.5]), Ok(0));
+        });
+    }
+}
+
+#[test]
+fn idle_checks_the_social_owner_only_for_a_nonempty_ignore_list() {
+    use crate::route_search::world::tests::object;
+    let mut lot = Fixture::on_floor(0);
+    let social = lot.shape(5, 1, 3, 1., 0);
+    let wall = lot.shape(3, 12, 3, 1., 0);
+    lot.leaf(0, &[(wall, u64::MAX), (social, u64::MAX)]);
+    let mut sim = object(101, HERE, Some(0));
+    sim.spatial.sim = true;
+    let objects = NativeObjects::from_saved([sim]).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    world.portals = vec![(0x77, lot.lot())].into();
+    let query = |ids: &[u64]| world.idle_rejection(HERE, Some((0, 0)), ids, 0.25, 0x2110);
+    assert_eq!(query(&[]), Ok(32));
+    assert_eq!(query(&[7]), Ok(4));
+    assert_eq!(query(&[7, 101, 102]), Ok(8));
+
+    check(lot, |without_owner| {
+        assert_eq!(
+            without_owner.idle_rejection(HERE, None, &[7], 0.25, 0x2110),
+            Ok(32)
+        );
+    });
+}
+
+#[test]
+fn idle_checks_the_near_side_and_both_internal_ends_strictly_inside_the_radius() {
+    use super::waiting::in_doorway;
+    use crate::route_search::planner::{
+        connectivity::LotConnectivity, portal_cost::PortalObject, portal_search::NodePoint,
+    };
+    use std::sync::Arc;
+    let mut lot = LotConnectivity::default();
+    lot.matrices[0][3][0] = 1.;
+    lot.areas.resize(18, Default::default());
+    let portal = Arc::new(PortalObject {
+        ends: [
+            NodePoint {
+                x: 1.5,
+                z: 0.75,
+                level: 1,
+            },
+            NodePoint {
+                x: 1.5,
+                z: 0.5,
+                level: 1,
+            },
+        ],
+        sides: [4, 17],
+        flags: 2,
+        ..Default::default()
+    });
+    lot.areas[4].portals.push(Some(portal.clone()));
+    lot.areas[17].portals.push(Some(portal.clone()));
+    let near =
+        |lot: &LotConnectivity, room, level, radius| in_doorway(lot, room, level, HERE, radius);
+    assert!(!near(&lot, 0, 0, 0.5));
+    assert!(near(&lot, 1, 0, 0.25));
+    assert!(!near(&lot, 1, 0, 0.));
+    assert!(!near(&lot, u16::MAX, 0, 0.5));
+    Arc::make_mut(lot.areas[4].portals[0].as_mut().unwrap()).flags = 0;
+    assert!(!near(&lot, 0, 0, 0.25));
+    assert!(near(&lot, 0, 0, 0.251));
+    assert!(!near(&lot, 0, 1, 0.5));
+    lot.areas[4].internal.push(portal);
+    assert!(near(&lot, 0, 0, 0.25));
+}
+
+#[test]
+fn idle_uses_the_current_room_before_the_shape_under_the_point() {
+    use crate::route_search::planner::{portal_cost::PortalObject, portal_search::NodePoint};
+    use std::sync::Arc;
+
+    let mut lot = Fixture::on_floor(0);
+    let shape = lot.shape(3, 1, 3, 1., 0);
+    lot.leaf(0, &[(shape, u64::MAX)]);
+    check(lot, |world| {
+        let table = &mut Arc::make_mut(&mut world.portals)[0].1.connectivity;
+        table.areas.resize(5, Default::default());
+        table.areas[4].portals.push(Some(Arc::new(PortalObject {
+            sides: [4, 17],
+            ends: [
+                NodePoint {
+                    x: HERE[0],
+                    z: HERE[2],
+                    level: 0,
+                },
+                NodePoint::default(),
+            ],
+            owner: 101,
+            ..Default::default()
+        })));
+        let query = |location| world.idle_rejection(HERE, location, &[101], 0.25, 0x2110);
+        assert_eq!(query(Some((0x77, 0))), Ok(64));
+        assert_eq!(query(Some((0x77, i32::MAX))), Ok(64));
+        assert_eq!(query(None), Ok(64));
+        assert_eq!(query(Some((0, 0))), Ok(16));
+    });
+}

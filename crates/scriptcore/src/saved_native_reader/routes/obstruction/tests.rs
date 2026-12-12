@@ -19,6 +19,55 @@ fn check_the_final_endpoint_even_when_the_remaining_distance_stops_at_a_transiti
     assert_eq!(destination(&[], 0., 2.), None);
 }
 
+/// A stop request leaves the assigned path in place until the body stops.
+pub(in crate::saved_native_reader::routes) fn moving(reader: &Reader, guid: u64) {
+    assert_eq!(
+        waiting::check(
+            reader,
+            guid,
+            || panic!("unexpected array read"),
+            0.25,
+            0x2110
+        ),
+        Ok(2)
+    );
+}
+
+fn idle_on_a_road(reader: &mut Reader, actor: u64) {
+    use crate::road_network::Roads;
+    use oh_formats::world_roads::{Spline, WorldRoads};
+
+    let spline = |z| Spline {
+        points: [[0., z], [2., z], [4., z], [6., z]],
+        texture_set: 0,
+        flag: false,
+        flag_b: false,
+        flag_c: false,
+        links: Vec::new(),
+    };
+    let network = |roads, sidewalks| {
+        Roads::new(WorldRoads {
+            version: 13,
+            roads,
+            sidewalks,
+            ..WorldRoads::default()
+        })
+    };
+    let previous = reader.routing.as_mut().unwrap().roads.take();
+    for roads in [
+        network(vec![spline(1.)], vec![]),
+        network(vec![spline(6.)], vec![]),
+        network(vec![], vec![spline(1.)]),
+    ] {
+        reader.routing.as_mut().unwrap().roads = Some(roads);
+        assert_eq!(
+            waiting::check(reader, actor, || Some(None), 0.25, 0x2110),
+            Ok(128)
+        );
+    }
+    reader.routing.as_mut().unwrap().roads = previous;
+}
+
 /// Uses the same mounted reader and synthetic two-metre route as the motion tests.
 /// Keep its reader guard held during every obstruction check.
 pub(in crate::saved_native_reader::routes) fn mounted(
@@ -45,6 +94,8 @@ pub(in crate::saved_native_reader::routes) fn mounted(
         body.destination_frame = Some(NativeGroupFrame::default());
         body.spatial.steering = true;
         body.spatial.steering_kind = 1;
+        body.spatial.sim = true;
+        body.spatial.query_visible = true;
         body.transform = Some(NativeTransform {
             position,
             rotation: [0., 0., 0., 1.],
@@ -55,6 +106,43 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     let scene =
         NativeObjects::from_saved([body(actor, start), body(42, end), body(7, end)]).unwrap();
     let previous_world = std::mem::replace(&mut reader.world, scene);
+    let previous_guids = std::mem::replace(&mut reader.spatial_guids, vec![actor, 42, 7]);
+    let previous_shapes = std::mem::replace(
+        &mut reader.spatial_shapes,
+        [actor, 42, 7]
+            .map(|id| (id, crate::saved_native_reader::SavedSpatialShape::Human))
+            .into_iter()
+            .collect(),
+    );
+    reader.query_revision += 1;
+    assert_eq!(
+        waiting::check(reader, actor, || None, 0.25, 0x2110),
+        Err(Unsupported)
+    );
+    assert_eq!(
+        waiting::check(reader, actor, || Some(Some(vec![actor])), 0.25, 0x2110),
+        Ok(0)
+    );
+    assert_eq!(
+        waiting::check(reader, actor, || Some(None), 0.25, 0x2110),
+        Ok(4)
+    );
+    assert_eq!(
+        waiting::check(reader, actor, || Some(Some(vec![])), 0.25, 0x2110),
+        Ok(4)
+    );
+    assert_eq!(
+        waiting::check(reader, 7, || Some(Some(vec![7])), 0.25, 0x2110),
+        Ok(4)
+    );
+    assert_eq!(
+        waiting::check(reader, 7, || Some(Some(vec![7, 42])), 0.25, 0x2110),
+        Ok(0)
+    );
+    idle_on_a_road(reader, actor);
+    reader.spatial_guids = previous_guids;
+    reader.spatial_shapes = previous_shapes;
+    reader.query_revision += 1;
     let slot = reader.object_handles[&handle];
     let mut subject = fixture(None);
     crate::saved_routes::tests::assign_follower(&mut subject, actor);

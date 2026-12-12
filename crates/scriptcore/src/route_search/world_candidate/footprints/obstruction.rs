@@ -6,6 +6,7 @@ use crate::route_search::candidate::CandidateWorld;
 
 #[cfg(native_stubs)]
 mod idle;
+mod waiting;
 
 const SIM_RADIUS: f32 = 0.25;
 

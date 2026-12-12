@@ -131,6 +131,8 @@ namespace OpenHood.Compat
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 8);
                 AdjustArrayParameter(module, "ScriptCore.Route", "Route_SetValidRooms", 4, 2,
                     "System.Int32[]", VariantType.I4, typeof(RouteRoomMarshaler));
+                AdjustArrayParameter(module, "ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation", 4, 1,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustWeatherSettings(module);
                 AdjustPlacementValidator(module);
                 foreach (var entry in aliases)

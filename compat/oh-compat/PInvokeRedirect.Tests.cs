@@ -86,6 +86,7 @@ internal static class PInvokeRedirectTests
         CheckRoomIdAliases();
         CheckFloatArrayArgument();
         CheckRouteGoalArguments();
+        CheckIdleExclusions();
         CheckFloatArrayResult();
         CheckPuddleBuffer();
         CheckPondIdBuffer();
@@ -351,6 +352,61 @@ internal static class PInvokeRedirectTests
                     }
                 }
             }
+        }
+    }
+
+    private static void CheckIdleExclusions()
+    {
+        const string entry = "RouteManager_IsOkToIdleAtCurrentLocation";
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var manager = new TypeDefinition("ScriptCore", "RouteManager", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(manager);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var method = new MethodDefinition(entry, Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.UInt32);
+            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, entry, native);
+            method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+            var ids = new ParameterDefinition(new ArrayType(module.TypeSystem.UInt64));
+            ids.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+            ids.HasFieldMarshal = true;
+            method.Parameters.Add(ids);
+            method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Single));
+            method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            manager.Methods.Add(method);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_idle\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "idle alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var arguments = output.MainModule.GetType(manager.FullName).Methods[0].Parameters;
+                var info = arguments[1].MarshalInfo as CustomMarshalInfo;
+                Require(info != null && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                    && info.Cookie == "object-ids", "idle exclusions use a counted UInt64 array");
+                Require(!arguments[0].HasMarshalInfo && !arguments[2].HasMarshalInfo && !arguments[3].HasMarshalInfo,
+                    "idle scalar arguments unchanged");
+            }
+        }
+
+        var marshaler = SlotNamesMarshaler.GetInstance("object-ids");
+        Require(marshaler.MarshalManagedToNative(null) == IntPtr.Zero, "null idle exclusions");
+        foreach (var values in new[] { new ulong[0], new ulong[] { 0, 0x8765432101234567, ulong.MaxValue, 0x8765432101234567 } })
+        {
+            IntPtr data = marshaler.MarshalManagedToNative(values);
+            try
+            {
+                Require(data != IntPtr.Zero && Marshal.ReadInt32(data) == values.Length, "idle exclusion count");
+                for (int i = 0; i < values.Length; ++i)
+                    Require(unchecked((ulong)Marshal.ReadInt64(data, sizeof(int) + i * sizeof(ulong))) == values[i],
+                        "64-bit idle exclusion");
+            }
+            finally { marshaler.CleanUpNativeData(data); }
         }
     }
 

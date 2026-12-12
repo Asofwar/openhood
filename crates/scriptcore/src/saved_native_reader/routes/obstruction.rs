@@ -7,6 +7,9 @@ use super::{
 use crate::route_search::planner::path::RoutingPath;
 use crate::saved_native_reader::{record_unimplemented_in, READERS};
 
+mod waiting;
+pub(crate) use waiting::idle_at_current_location;
+
 #[cfg(test)]
 pub(super) mod tests;
 

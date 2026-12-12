@@ -312,7 +312,10 @@ pub(crate) use routes::{
         advance_routes, create_segment_before_route_end, route_sample, route_segment_before,
         set_travel_interval, start_route, stop_route,
     },
-    obstruction::{route_destination_obstruction, route_point_obstruction, route_sim_obstruction},
+    obstruction::{
+        idle_at_current_location, route_destination_obstruction, route_point_obstruction,
+        route_sim_obstruction,
+    },
     route_start_argument,
 };
 #[cfg(any(native_stubs, test))]
@@ -4009,31 +4012,6 @@ pub(crate) fn routing_blocker_check_2d(
     UNAVAILABLE
 }
 
-/// The original idle query returns zero before reading its ignore list when
-/// the owner or its Steering component is absent.
-#[cfg(any(native_stubs, test))]
-pub(crate) fn idle_at_current_location(guid: u64) -> u32 {
-    let Ok(mut readers) = READERS.lock() else {
-        return 0;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return 0;
-    };
-    if reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-        .is_some_and(|object| object.spatial.steering)
-    {
-        let count = reader
-            .unimplemented
-            .entry("RouteManager_IsOkToIdleAtCurrentLocation")
-            .or_default();
-        *count = count.saturating_add(1);
-    }
-    0
-}
-
 /// Reports a missing native object before looking for its animation controller.
 pub(crate) fn stop_all_animation(guid: u64) -> i32 {
     if object_is_valid(guid) == 0 {
@@ -6300,9 +6278,13 @@ mod tests {
         assert_eq!(parent_id(guid + 1), 0);
         assert_eq!(parent_id(guid + 2), guid);
         assert_eq!(stop_all_animation(0), -9);
-        assert_eq!(idle_at_current_location(0), 0);
-        assert_eq!(idle_at_current_location(guid + 1), 0);
-        assert_eq!(idle_at_current_location(guid), 0);
+        #[cfg(native_stubs)]
+        for id in [0, guid + 1, guid] {
+            assert_eq!(
+                idle_at_current_location(id, || panic!("unexpected array read"), 0.25, 0x2110),
+                0
+            );
+        }
         assert_eq!(object_location(guid), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(guid + 2), Some((0, i32::MAX, -1)));
         assert_eq!(object_location(0), None);
@@ -6865,7 +6847,11 @@ mod tests {
             next.unsupported_calls()?.get("unimplemented test import"),
             Some(&1)
         );
-        assert_eq!(idle_at_current_location(guid), 0);
+        #[cfg(native_stubs)]
+        assert_eq!(
+            idle_at_current_location(guid, || Some(None), 0.25, 0x2110),
+            0
+        );
         assert!(!can_post_load(next.handle()));
         drop(next);
         assert!(with_route(other_route, |_| ()).is_none());
