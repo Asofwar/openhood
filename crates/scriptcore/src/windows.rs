@@ -230,6 +230,9 @@ struct Window {
     /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
     /// (`0x538BD0`).
     scroll_target: i32,
+    /// The draw state (`+0x78`) of a window without the button's state
+    /// property: 0 from the window constructor.
+    draw_state: u32,
     /// The grid's scroll and selection state (`0x52B2D0`).
     grid: GridState,
 }
@@ -591,6 +594,7 @@ impl Window {
             native: false,
             loaded_state: dirty,
             scroll_target: 0,
+            draw_state: 0,
             grid: GridState::default(),
         }
     }

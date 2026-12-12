@@ -9,8 +9,9 @@ use std::sync::Mutex;
 
 use super::PropertyValue;
 use super::{
-    add_child, deliver, lock, set_flag, store_area, window_event, UiEvent, Window, WindowRegistry,
-    BUTTON_STATE_FLAG, GRID_CLASS, NEW_WINDOW_FLAGS, SHADE_COLOR_PROPERTY, WINDOW_CLASS,
+    add_child, deliver, family, lock, move_window, set_flag, store_area, window_event, Family,
+    UiEvent, Window, WindowRegistry, BUTTON_STATE_FLAG, BUTTON_STATE_PROPERTY, GRID_CLASS,
+    NEW_WINDOW_FLAGS, SHADE_COLOR_PROPERTY, STATE_MESSAGE, WINDOW_CLASS,
 };
 
 pub(super) const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
@@ -37,6 +38,8 @@ const GRID_HEADER_COLUMN: u32 = 0x10;
 const GRID_DRAW_PAST_LAST_COLUMN: u32 = 0x8000;
 const GRID_DRAW_PAST_LAST_ROW: u32 = 0x1_0000;
 const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
+/// `ForwardDrawStates`: a selected cell's window gets draw state 8.
+const GRID_FORWARD_DRAW_STATES: u32 = 0x100_0000;
 /// The header sizes (`+0x290`, `+0x294`), which no property sets.
 const HEADER_ROW_HEIGHT: f32 = 20.0;
 const HEADER_COLUMN_WIDTH: f32 = 80.0;
@@ -55,7 +58,14 @@ const SCOPE_TOLERANCE: f32 = 1.525_878_9e-5;
 
 /// The operations of `UIManager_GridGenericImpl` (`0x77C030`, jump table
 /// `0x77C950` indexed by the operation minus one) that OpenHood models.
+pub(super) const GRID_SCROLL_CELL_H: u32 = 1;
+pub(super) const GRID_SCROLL_CELL_V: u32 = 2;
+pub(super) const GRID_SCROLL_TO_COLUMN: u32 = 5;
+pub(super) const GRID_SCROLL_TO_ROW: u32 = 6;
 pub(super) const GRID_SCROLL_TO_CELL: u32 = 7;
+pub(super) const GRID_GET_SELECTION: u32 = 9;
+pub(super) const GRID_SET_SELECTION: u32 = 10;
+pub(super) const GRID_CLEAR_SELECTION: u32 = 11;
 pub(super) const GRID_SET_SELECTION_RULE: u32 = 8;
 pub(super) const GRID_CLEAR_CELL: u32 = 12;
 pub(super) const GRID_CLEAR_ALL_CELLS: u32 = 13;
@@ -67,11 +77,19 @@ pub(super) const GRID_GET_ROW_HEIGHT: u32 = 20;
 pub(super) const GRID_SET_ROW_HEIGHT: u32 = 21;
 pub(super) const GRID_GET_EXTRA_DATA: u32 = 22;
 pub(super) const GRID_SET_EXTRA_DATA: u32 = 23;
+pub(super) const GRID_MAKE_CELL_VISIBLE: u32 = 24;
+pub(super) const GRID_IS_CELL_VISIBLE: u32 = 25;
 pub(super) const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
+pub(super) const GRID_SET_FIRST_VISIBLE_CELL: u32 = 29;
+pub(super) const GRID_ADD_TO_SELECTION: u32 = 31;
+pub(super) const GRID_GET_VISIBLE_COUNT: u32 = 32;
 pub(super) const GRID_REFRESH: u32 = 33;
 /// Set and get of the plain, selected, highlighted and disabled
 /// background colours, in pairs from 34 to 41.
 pub(super) const GRID_COLORS: std::ops::RangeInclusive<u32> = 34..=41;
+pub(super) const GRID_IS_CELL_SELECTED: u32 = 42;
+pub(super) const GRID_SCROLL_UNITS_H: u32 = 47;
+pub(super) const GRID_SCROLL_UNITS_V: u32 = 48;
 pub(super) const GRID_HORIZONTAL_SCROLL_METRICS: u32 = 49;
 pub(super) const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
 
@@ -108,6 +126,8 @@ pub(super) struct GridState {
     /// The selection rule and the most cells selected (`+0x30C`, `+0x310`):
     /// 1 and `0x7FFFFFFF`.
     pub(super) selection: [i32; 2],
+    /// The selected cells in order (`+0x314`, a list).
+    pub(super) selected: Vec<(i32, i32)>,
     /// The first visible column and row (`+0x2A8`, `+0x2B0`): 0.
     pub(super) first: [i32; 2],
     /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
@@ -138,6 +158,7 @@ impl Default for GridState {
     fn default() -> Self {
         Self {
             selection: [1, i32::MAX],
+            selected: Vec::new(),
             first: [0; 2],
             offset: [0.0; 2],
             colors: [0; 4],
@@ -615,10 +636,10 @@ fn place_cell(
     Some(())
 }
 
-/// `ClearCell` (slot `0x198`, `0x52ABB0`). The selection, which OpenHood
-/// keeps empty, has nothing to drop (`0x529300`). A found cell leaves the
-/// table, its window leaves the cell window (`0x528240` -> `0x514030`) and
-/// the layout is marked dirty. Returns whether a cell was there.
+/// `ClearCell` (slot `0x198`, `0x52ABB0`). The cell is unselected first
+/// (`0x529300`). A found cell leaves the table, its window leaves the cell
+/// window (`0x528240` -> `0x514030`) and the layout is marked dirty.
+/// Returns whether a cell was there.
 fn clear_cell(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -626,6 +647,7 @@ fn clear_cell(
     column: i32,
     row: i32,
 ) -> Option<bool> {
+    select_cell(windows, events, grid, column, row, false)?;
     let (cell, inner) = {
         let mut registry = lock(windows);
         let state = registry.grid_mut(grid)?;
@@ -719,24 +741,42 @@ fn set_cell_window(
     Some(true)
 }
 
-/// `ClearAllCells` (`0x5253C0`): every cell inside the table's bounds is
-/// cleared, column by column (`0x5252C0`), and the selection, which
-/// OpenHood keeps empty, is cleared too.
+/// `ClearAllCells` (`0x5253C0`): every position inside the table's bounds
+/// is cleared, column by column (`0x5252C0`), then the selection is
+/// cleared (`0x527D30`).
 fn clear_all_cells(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
 ) -> Option<bool> {
-    let cells: Vec<(i32, i32)> = lock(windows)
-        .grid_window(grid)?
-        .grid
-        .cells
-        .keys()
-        .copied()
-        .collect();
-    for (column, row) in cells {
-        clear_cell(windows, events, grid, column, row)?;
+    let bounds = {
+        let registry = lock(windows);
+        let cells = &registry.grid_window(grid)?.grid.cells;
+        let columns = cells.keys().map(|&(column, _)| column);
+        let rows = cells.keys().map(|&(_, row)| row);
+        match (
+            columns.clone().min(),
+            columns.max(),
+            rows.clone().min(),
+            rows.max(),
+        ) {
+            (Some(c0), Some(c1), Some(r0), Some(r1)) => Some((c0, c1, r0, r1)),
+            _ => None,
+        }
+    };
+    if let Some((c0, c1, r0, r1)) = bounds {
+        let area = (i64::from(c1) - i64::from(c0) + 1) * (i64::from(r1) - i64::from(r0) + 1);
+        // A sparse table this wide would take TS3W millions of steps.
+        if area > i64::from(MAX_MEASURED_TRACKS) * 16 {
+            return None;
+        }
+        for column in c0..=c1 {
+            for row in r0..=r1 {
+                clear_cell(windows, events, grid, column, row)?;
+            }
+        }
     }
+    clear_selection(windows, events, grid)?;
     Some(true)
 }
 
@@ -911,6 +951,431 @@ fn refresh_inner(
     placed.map(|()| true)
 }
 
+/// `0x526600` (slot `0xE4`): by columns (rule 0) a selected cell in the
+/// column, by rows (1) one in the row, by cells (2) the cell itself; any
+/// other rule selects nothing.
+fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
+    let matches = |&(c, r): &(i32, i32)| match state.selection[0] {
+        0 => c == column,
+        1 => r == row,
+        2 => c == column && r == row,
+        _ => false,
+    };
+    state.selection[0] <= 2 && state.selected.iter().any(matches)
+}
+
+/// The draw state (`+0x78`, slot `0x2C`) of a cell window. A button keeps
+/// it in its state property; a button without one is not modelled.
+fn draw_state(window: &Window) -> Option<u32> {
+    match window.properties.get(&BUTTON_STATE_PROPERTY) {
+        Some(value) => value.word(),
+        None if family(window) == Family::Button => None,
+        None => Some(window.draw_state),
+    }
+}
+
+/// `0x527960` (on) and `0x527900` (off) with `ForwardDrawStates`: the
+/// cell's window (kind 1) gets draw state `(state & 7) | 8` or
+/// `state & !8` through `0x5139B0` (stored when changed, then message
+/// `0x12` with the new and old state), then slot `0x94` (`0x514950`) moves
+/// it again. A button's own slot `0x5C` is not modelled.
+fn forward_state(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    column: i32,
+    row: i32,
+    on: bool,
+) -> Option<()> {
+    let cell = {
+        let registry = lock(windows);
+        let window = registry.grid_window(grid)?;
+        if word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS) & GRID_FORWARD_DRAW_STATES == 0 {
+            return Some(());
+        }
+        match window.grid.cells.get(&(column, row)) {
+            Some(Cell {
+                window: Some(cell), ..
+            }) => *cell,
+            _ => return Some(()),
+        }
+    };
+    {
+        let mut registry = lock(windows);
+        let window = registry.windows.get_mut(&cell)?;
+        if family(window) == Family::Button {
+            return None;
+        }
+        let old = draw_state(window)?;
+        let new = if on { (old & 7) | 8 } else { old & !8 };
+        let mut sent = Vec::new();
+        if new != old {
+            match window.properties.get_mut(&BUTTON_STATE_PROPERTY) {
+                Some(value) => *value = PropertyValue::Unsigned(new),
+                None => window.draw_state = new,
+            }
+            sent.push(UiEvent {
+                second: old as i32,
+                ..window_event(cell, STATE_MESSAGE, new as i32)
+            });
+        }
+        deliver(registry, events, cell, sent);
+    }
+    move_window(windows, events, cell);
+    Some(())
+}
+
+/// `0x5279D0`: every selected cell's window loses draw state 8.
+fn unforward_selection(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+) -> Option<()> {
+    let selected = lock(windows).grid_window(grid)?.grid.selected.clone();
+    for (column, row) in selected {
+        forward_state(windows, events, grid, column, row, false)?;
+    }
+    Some(())
+}
+
+/// `ClearSelection` (slot `0xE8`, `0x527D30`): a non-empty selection
+/// loses its draw states, then the list is emptied.
+fn clear_selection(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+) -> Option<()> {
+    if lock(windows).grid_window(grid)?.grid.selected.is_empty() {
+        return Some(());
+    }
+    unforward_selection(windows, events, grid)?;
+    lock(windows).grid_mut(grid)?.selected.clear();
+    Some(())
+}
+
+/// `0x529300` (slot `0xE0`): selects or unselects a cell. Nothing happens
+/// when the cell already is in that state. Selecting appends the cell
+/// while fewer than the most cells are selected and forwards draw state 8.
+/// Unselecting removes the first entry that matches by the rule (the
+/// column, the row or the cell). TS3W then clears draw state 8 of the
+/// entry after the removed one (`0x527900` gets the next node); after the
+/// last entry it reads the list head's own fields (`+0x31C`, `+0x320`),
+/// which name no cell, so nothing changes.
+fn select_cell(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    column: i32,
+    row: i32,
+    select: bool,
+) -> Option<bool> {
+    let forward = {
+        let mut registry = lock(windows);
+        let state = registry.grid_mut(grid)?;
+        if is_selected(state, column, row) == select {
+            return Some(false);
+        }
+        if select {
+            if state.selected.len() as i64 >= i64::from(state.selection[1]) {
+                return Some(false);
+            }
+            state.selected.push((column, row));
+            Some(((column, row), true))
+        } else {
+            let rule = state.selection[0];
+            let position = state.selected.iter().position(|&(c, r)| match rule {
+                0 => c == column,
+                1 => r == row,
+                _ => c == column && r == row,
+            })?;
+            state.selected.remove(position);
+            state.selected.get(position).map(|&cell| (cell, false))
+        }
+    };
+    if let Some(((c, r), on)) = forward {
+        forward_state(windows, events, grid, c, r, on)?;
+    }
+    Some(true)
+}
+
+/// `SetSelection` (slot `0xDC`, `0x527BF0`): false when no cell may be
+/// selected or the cell already is the whole selection. Otherwise the
+/// draw states go (`0x5279D0`), the selection is cleared, the cell is
+/// selected and its draw state forwarded once more (`0x527960`); the last
+/// changed cell is remembered (`+0x3FC` = 5, `+0x400`, `+0x404`).
+fn set_selection(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    column: i32,
+    row: i32,
+) -> Option<bool> {
+    {
+        let registry = lock(windows);
+        let state = &registry.grid_window(grid)?.grid;
+        if state.selection[1] <= 0 || (is_selected(state, column, row) && state.selected.len() == 1)
+        {
+            return Some(false);
+        }
+    }
+    unforward_selection(windows, events, grid)?;
+    clear_selection(windows, events, grid)?;
+    select_cell(windows, events, grid, column, row, true)?;
+    forward_state(windows, events, grid, column, row, true)?;
+    Some(true)
+}
+
+/// `0x530720` (rows, slot `0xAC`) and `0x52E4C0` (columns, slot `0xB0`):
+/// moves the first visible row or column by `count`.
+///
+/// Rows: with `RowCount` -1 or 0 and `DrawPastLastRow` the row only stays
+/// at or above zero. Otherwise it stays below `RowCount` (with
+/// `DrawPastLastRow`) or below the last row plus one, and at or above zero.
+/// Then, while rows from the first one to that limit do not fill the
+/// client height, the first row moves up.
+///
+/// Columns differ: the unlimited case tests window flag `0x8000` (`+0x70`)
+/// instead of `GridFlags`, the limit is `ColumnCount` when `GridFlags` has
+/// `DrawPastLastRow` (`0x10000`), and the filling step never runs
+/// (`cmp ebx, ebx; jle`).
+///
+/// A changed first cell marks the layout dirty. The answer is true.
+fn scroll_cells(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    axis: usize,
+    count: i32,
+) -> Option<bool> {
+    let changed = {
+        let mut registry = lock(windows);
+        let window = registry.grid_window(grid)?;
+        let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+        let total = signed(
+            window,
+            if axis == 0 {
+                GRID_COLUMN_COUNT_PROPERTY
+            } else {
+                GRID_ROW_COUNT_PROPERTY
+            },
+        );
+        let unlimited_flag = if axis == 0 {
+            window.flags & GRID_DRAW_PAST_LAST_COLUMN != 0
+        } else {
+            flags & GRID_DRAW_PAST_LAST_ROW != 0
+        };
+        let old = window.grid.first[axis];
+        let extent = window.grid.extents[2 + axis];
+        let last = window.grid.last_cell()[axis];
+        let mut first = old;
+        if (total == -1 || total == 0) && unlimited_flag {
+            first = old.wrapping_add(count);
+        } else {
+            let limit = if flags & GRID_DRAW_PAST_LAST_ROW != 0 {
+                total
+            } else {
+                last.wrapping_add(1)
+            };
+            first = first.wrapping_add(count);
+            if first >= limit {
+                first = limit.wrapping_sub(1);
+            } else if first < 0 {
+                first = 0;
+            }
+            if axis == 1 && first > 0 {
+                let mut filled = 0.0_f32;
+                while first >= 0 {
+                    if extent <= filled {
+                        break;
+                    }
+                    let mut sum = 0.0_f32;
+                    let mut index = first;
+                    while index < limit {
+                        let next = f64::from(registry.track_size(grid, 1, index)?) + f64::from(sum);
+                        sum = next as f32;
+                        if next >= f64::from(extent) {
+                            break;
+                        }
+                        index += 1;
+                    }
+                    filled = sum;
+                    if extent > sum {
+                        first -= 1;
+                    }
+                }
+            }
+        }
+        if first < 0 {
+            first = 0;
+        }
+        registry.grid_mut(grid)?.first[axis] = first;
+        first != old
+    };
+    if changed {
+        mark_dirty(windows, events, grid);
+    }
+    Some(true)
+}
+
+/// `0x530610` (rows) and `0x52E3B0` (columns). Without smooth scrolling
+/// this is [`scroll_cells`]. With it the offset (`+0x2B4`, `+0x2AC`) goes
+/// down by `count`; while it is above zero the first cell moves back one
+/// and the offset loses a size, and while it is at or below minus the
+/// first cell's size the first cell moves on one and the offset gains a
+/// size. When the first cell does not move the offset becomes 0. Rows use
+/// the size of the row that was first before the move, columns the size
+/// of the new first column. The layout is marked dirty and the answer is
+/// false.
+fn scroll_units(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    axis: usize,
+    count: i32,
+) -> Option<bool> {
+    let smooth = {
+        let registry = lock(windows);
+        let window = registry.grid_window(grid)?;
+        word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS) & GRID_SMOOTH_SCROLLING != 0
+    };
+    if !smooth {
+        return scroll_cells(windows, events, grid, axis, count);
+    }
+    let first = |windows: &Mutex<WindowRegistry>| {
+        lock(windows)
+            .grid_window(grid)
+            .map(|window| window.grid.first[axis])
+    };
+    let offset = |windows: &Mutex<WindowRegistry>| {
+        lock(windows)
+            .grid_window(grid)
+            .map(|window| window.grid.offset[axis])
+    };
+    let set_offset = |windows: &Mutex<WindowRegistry>, value: f32| {
+        if let Some(state) = lock(windows).grid_mut(grid) {
+            state.offset[axis] = value;
+        }
+    };
+    set_offset(windows, offset(windows)? - count as f32);
+    let mut steps = 0u32;
+    let step = |steps: &mut u32| {
+        *steps += 1;
+        *steps <= MAX_MEASURED_TRACKS
+    };
+    while offset(windows)? > 0.0 {
+        if !step(&mut steps) {
+            return None;
+        }
+        let old = first(windows)?;
+        scroll_cells(windows, events, grid, axis, -1)?;
+        let new = first(windows)?;
+        if new == old {
+            set_offset(windows, 0.0);
+        } else {
+            let measured = if axis == 1 { old } else { new };
+            let size = lock(windows).track_size(grid, axis, measured)?;
+            set_offset(
+                windows,
+                (f64::from(offset(windows)?) - f64::from(size)) as f32,
+            );
+        }
+    }
+    loop {
+        let current = first(windows)?;
+        let size = lock(windows).track_size(grid, axis, current)?;
+        if -f64::from(size) < f64::from(offset(windows)?) {
+            break;
+        }
+        if !step(&mut steps) {
+            return None;
+        }
+        scroll_cells(windows, events, grid, axis, 1)?;
+        let new = first(windows)?;
+        if new == current {
+            set_offset(windows, 0.0);
+        } else {
+            let measured = if axis == 1 { current } else { new };
+            let size = lock(windows).track_size(grid, axis, measured)?;
+            set_offset(
+                windows,
+                (f64::from(size) + f64::from(offset(windows)?)) as f32,
+            );
+        }
+    }
+    mark_dirty(windows, events, grid);
+    Some(false)
+}
+
+/// `IsCellVisible` (slot `0x1B8`, `0x523E20`): the cell is at or past the
+/// first visible one and below the first plus the visible count, compared
+/// as `float`.
+fn is_cell_visible(state: &GridState, column: i32, row: i32) -> bool {
+    column >= state.first[0]
+        && state.first[0] as f32 + state.visible[0] > column as f32
+        && row >= state.first[1]
+        && state.first[1] as f32 + state.visible[1] > row as f32
+}
+
+/// `SetFirstVisibleCell` (slot `0x1C8`, `0x525450`): a changed pair is
+/// stored as given and marks the layout dirty. The answer is true.
+fn set_first_visible(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    column: i32,
+    row: i32,
+) -> Option<bool> {
+    let changed = {
+        let mut registry = lock(windows);
+        let state = registry.grid_mut(grid)?;
+        let changed = state.first != [column, row];
+        state.first = [column, row];
+        changed
+    };
+    if changed {
+        mark_dirty(windows, events, grid);
+    }
+    Some(true)
+}
+
+/// `MakeCellVisible` (slot `0x1BC`, `0x531A20`): a dirty layout runs the
+/// layout pass first. A hidden cell scrolls the rows (slot `0xAC`) by
+/// `row - first` or, past the visible rows, `row - visible - first + 1`;
+/// if it is still hidden the columns (slot `0xB0`) likewise. The answer
+/// is true.
+fn make_cell_visible(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    column: i32,
+    row: i32,
+) -> Option<bool> {
+    let dirty = lock(windows).grid_window(grid)?.loaded_state;
+    if dirty {
+        refresh(windows, events, grid)?;
+    }
+    for (axis, index) in [(1, row), (0, column)] {
+        let delta = {
+            let registry = lock(windows);
+            let state = &registry.grid_window(grid)?.grid;
+            if is_cell_visible(state, column, row) {
+                return Some(true);
+            }
+            let first = state.first[axis];
+            if index > first {
+                index
+                    .wrapping_sub(truncate_to_i32(state.visible[axis]))
+                    .wrapping_sub(first)
+                    .wrapping_add(1)
+            } else {
+                index.wrapping_sub(first)
+            }
+        };
+        scroll_cells(windows, events, grid, axis, delta)?;
+    }
+    Some(true)
+}
+
 /// The scope of the extra data (`f`): the grid near 0, a column near 1, a
 /// row near 2, otherwise a cell. The getter compares within `2^-16`
 /// (`0x77C440`), the setter exactly (`0x77C542`).
@@ -959,10 +1424,31 @@ pub(super) fn grid_generic_with(
     let column_valid = columns == 0 || columns == -1 || (0..columns).contains(first);
     let row_valid = rows == 0 || rows == -1 || (0..rows).contains(second);
     match operation {
-        // `0x523B20`: stores both, then clears the selection (`0x527D30`),
-        // which is empty because selecting is not modelled.
-        GRID_SET_SELECTION_RULE => {
-            registry.grid_mut(handle)?.selection = [*first, *second];
+        // `0x525080` (slot `0xD8`): the first selected cell.
+        GRID_GET_SELECTION => match window.grid.selected.first() {
+            Some(&(column, row)) => {
+                (*first, *second) = (column, row);
+                Some(true)
+            }
+            None => Some(false),
+        },
+        GRID_IS_CELL_SELECTED => Some(is_selected(&window.grid, *first, *second)),
+        GRID_IS_CELL_VISIBLE => Some(is_cell_visible(&window.grid, *first, *second)),
+        // `0x523E90` (slot `0x1CC`): the visible counts, truncated.
+        GRID_GET_VISIBLE_COUNT => {
+            *first = truncate_to_i32(window.grid.visible[0]);
+            *second = truncate_to_i32(window.grid.visible[1]);
+            Some(true)
+        }
+        // Slots `0xBC` and `0xC0` alone; the answer is true.
+        GRID_SCROLL_TO_COLUMN | GRID_SCROLL_TO_ROW => {
+            let axis = usize::from(operation == GRID_SCROLL_TO_ROW);
+            let (count, past) = if axis == 0 {
+                (columns, flags & GRID_DRAW_PAST_LAST_COLUMN != 0)
+            } else {
+                (rows, flags & GRID_DRAW_PAST_LAST_ROW != 0)
+            };
+            grid_scroll_to(registry.grid_mut(handle)?, axis, *first, count, past);
             Some(true)
         }
         // `0x528200`: a cell of kind 1 answers its window.
@@ -1178,6 +1664,26 @@ pub(super) fn grid_generic_events(
             )
         }
         GRID_REFRESH => refresh(windows, events, handle),
+        // `0x523B20`: stores the rule and the most cells, then clears the
+        // selection (`0x527D30`).
+        GRID_SET_SELECTION_RULE => {
+            lock(windows).grid_mut(handle)?.selection = [*first, *second];
+            clear_selection(windows, events, handle)?;
+            Some(true)
+        }
+        GRID_SET_SELECTION => set_selection(windows, events, handle, *first, *second),
+        GRID_CLEAR_SELECTION => {
+            clear_selection(windows, events, handle)?;
+            Some(true)
+        }
+        // `0x77C6F4`: `c` other than 0 selects, 0 unselects.
+        GRID_ADD_TO_SELECTION => select_cell(windows, events, handle, *first, *second, *third != 0),
+        GRID_SCROLL_CELL_H => scroll_cells(windows, events, handle, 0, *first),
+        GRID_SCROLL_CELL_V => scroll_cells(windows, events, handle, 1, *first),
+        GRID_SCROLL_UNITS_H => scroll_units(windows, events, handle, 0, *first),
+        GRID_SCROLL_UNITS_V => scroll_units(windows, events, handle, 1, *first),
+        GRID_MAKE_CELL_VISIBLE => make_cell_visible(windows, events, handle, *first, *second),
+        GRID_SET_FIRST_VISIBLE_CELL => set_first_visible(windows, events, handle, *first, *second),
         _ => grid_generic_with(
             &mut lock(windows),
             handle,
@@ -1569,5 +2075,212 @@ mod tests {
         assert_eq!(truncate_to_i32(-2.9), -2);
         assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
         let _ = ATTACHED_FOLLOW_UP_MESSAGE;
+    }
+
+    fn set_field(fixture: &Fixture, property: u32, value: PropertyValue) {
+        lock(&fixture.windows)
+            .windows
+            .get_mut(&fixture.grid)
+            .unwrap()
+            .properties
+            .insert(property, value);
+    }
+
+    fn first_visible(fixture: &Fixture) -> [i32; 2] {
+        lock(&fixture.windows).windows[&fixture.grid].grid.first
+    }
+
+    #[test]
+    fn selection_forwards_draw_state_8_to_the_cell_window() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_DEFAULT_FLAGS | GRID_FORWARD_DRAW_STATES),
+        );
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event);
+        let cells: Vec<u32> = (0..3)
+            .map(|column| {
+                let cell = cell_window(&fixture.windows, [10.0, 10.0]);
+                lock(&fixture.windows)
+                    .windows
+                    .get_mut(&cell)
+                    .unwrap()
+                    .events
+                    .insert(STATE_MESSAGE);
+                call(
+                    &fixture,
+                    &events,
+                    GRID_SET_CELL_WINDOW,
+                    column,
+                    0,
+                    cell,
+                    1.0,
+                );
+                cell
+            })
+            .collect();
+        let state = |cell: u32| lock(&fixture.windows).windows[&cell].draw_state;
+        let message = |cell: u32, new: i32, old: i32| UiEvent {
+            second: old,
+            ..window_event(cell, STATE_MESSAGE, new)
+        };
+        assert_eq!(
+            call(&fixture, &events, GRID_SET_SELECTION_RULE, 2, 1, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(
+            call(&fixture, &events, GRID_GET_SELECTION, 7, 7, 0, 0.0),
+            (Some(false), 7, 7, 0, 0.0)
+        );
+        posted.borrow_mut().clear();
+        assert_eq!(
+            call(&fixture, &events, GRID_SET_SELECTION, 1, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(state(cells[1]), 8);
+        assert!(posted.borrow().contains(&message(cells[1], 8, 0)));
+        assert_eq!(
+            call(&fixture, &events, GRID_GET_SELECTION, 7, 7, 0, 0.0),
+            (Some(true), 1, 0, 0, 0.0)
+        );
+        assert_eq!(
+            call(&fixture, &events, GRID_IS_CELL_SELECTED, 1, 0, 0, 0.0).0,
+            Some(true)
+        );
+        // Already the whole selection; one cell at most.
+        assert_eq!(
+            call(&fixture, &events, GRID_SET_SELECTION, 1, 0, 0, 0.0).0,
+            Some(false)
+        );
+        assert_eq!(
+            call(&fixture, &events, GRID_ADD_TO_SELECTION, 2, 0, 1, 0.0).0,
+            Some(false)
+        );
+        posted.borrow_mut().clear();
+        assert_eq!(
+            call(&fixture, &events, GRID_CLEAR_SELECTION, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(state(cells[1]), 0);
+        assert!(posted.borrow().contains(&message(cells[1], 0, 8)));
+
+        // Unselecting clears the draw state of the next entry, as TS3W does.
+        call(&fixture, &events, GRID_SET_SELECTION_RULE, 2, 3, 0, 0.0);
+        for column in [0, 2] {
+            assert_eq!(
+                call(&fixture, &events, GRID_ADD_TO_SELECTION, column, 0, 1, 0.0).0,
+                Some(true)
+            );
+        }
+        assert_eq!(
+            call(&fixture, &events, GRID_ADD_TO_SELECTION, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!((state(cells[0]), state(cells[2])), (8, 0));
+        assert_eq!(
+            call(&fixture, &events, GRID_GET_SELECTION, 7, 7, 0, 0.0).1,
+            2
+        );
+        // By rows any cell of the row counts; ClearCell unselects first.
+        call(&fixture, &events, GRID_SET_SELECTION_RULE, 1, 3, 0, 0.0);
+        call(&fixture, &events, GRID_ADD_TO_SELECTION, 2, 0, 1, 0.0);
+        assert_eq!(
+            call(&fixture, &events, GRID_IS_CELL_SELECTED, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        call(&fixture, &events, GRID_CLEAR_CELL, 0, 0, 0, 0.0);
+        assert_eq!(
+            call(&fixture, &events, GRID_IS_CELL_SELECTED, 2, 0, 0, 0.0).0,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn cell_scrolling_clamps_and_fills_the_rows() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        // Without its own scroll bars, which OpenHood does not make.
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(
+                GRID_DEFAULT_FLAGS & !(GRID_HORIZONTAL_SCROLLBAR | GRID_VERTICAL_SCROLLBAR),
+            ),
+        );
+        let events = |_: UiEvent| {};
+        let run = |operation, a| call(&fixture, &events, operation, a, 0, 0, 0.0).0;
+        run(GRID_REFRESH, 0);
+        // `RowCount` -1 with `DrawPastLastRow`: only zero bounds the row.
+        assert_eq!(run(GRID_SCROLL_CELL_V, 50), Some(true));
+        assert_eq!(first_visible(&fixture), [0, 50]);
+        assert_eq!(run(GRID_SCROLL_CELL_V, -80), Some(true));
+        assert_eq!(first_visible(&fixture), [0, 0]);
+        set_field(&fixture, GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(20));
+        set_field(
+            &fixture,
+            GRID_COLUMN_COUNT_PROPERTY,
+            PropertyValue::Signed(20),
+        );
+        run(GRID_REFRESH, 0);
+        run(GRID_SCROLL_CELL_V, 5);
+        assert_eq!(first_visible(&fixture), [0, 5]);
+        // Row 19 alone does not fill 190: back to row 10 (rows 10..20).
+        run(GRID_SCROLL_CELL_V, 100);
+        assert_eq!(first_visible(&fixture), [0, 10]);
+        // Columns stop below the count and never fill back.
+        run(GRID_SCROLL_CELL_H, 100);
+        assert_eq!(first_visible(&fixture), [19, 10]);
+        assert!(lock(&fixture.windows).windows[&fixture.grid].loaded_state);
+
+        // Visibility and the first visible cell.
+        assert_eq!(
+            call(&fixture, &events, GRID_SET_FIRST_VISIBLE_CELL, 1, 2, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(first_visible(&fixture), [1, 2]);
+        assert_eq!(
+            call(&fixture, &events, GRID_GET_VISIBLE_COUNT, 0, 0, 0, 0.0),
+            (Some(true), 2, 9, 0, 0.0)
+        );
+        let visible = |a, b| call(&fixture, &events, GRID_IS_CELL_VISIBLE, a, b, 0, 0.0).0;
+        assert_eq!(visible(1, 2), Some(true));
+        assert_eq!(visible(3, 11), Some(true));
+        assert_eq!(visible(4, 2), Some(false));
+        assert_eq!(visible(1, 1), Some(false));
+        // MakeCellVisible lays out the dirty grid, then scrolls the rows
+        // and the columns.
+        assert_eq!(
+            call(&fixture, &events, GRID_MAKE_CELL_VISIBLE, 6, 14, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(first_visible(&fixture), [5, 6]);
+        assert_eq!(visible(6, 14), Some(true));
+    }
+
+    #[test]
+    fn smooth_unit_scrolling_moves_the_offset_by_whole_rows() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_DEFAULT_FLAGS | GRID_SMOOTH_SCROLLING),
+        );
+        let events = |_: UiEvent| {};
+        let run = |operation, a| call(&fixture, &events, operation, a, 0, 0, 0.0).0;
+        let offset = || lock(&fixture.windows).windows[&fixture.grid].grid.offset;
+        assert_eq!(run(GRID_SCROLL_UNITS_V, 30), Some(false));
+        assert_eq!((first_visible(&fixture), offset()), ([0, 1], [0.0, -10.0]));
+        // Back up: TS3W takes the old first row's height.
+        run(GRID_SCROLL_UNITS_V, -15);
+        assert_eq!((first_visible(&fixture), offset()), ([0, 0], [0.0, -15.0]));
+        // Without smooth scrolling this is cell scrolling.
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_DEFAULT_FLAGS),
+        );
+        assert_eq!(run(GRID_SCROLL_UNITS_V, 3), Some(true));
+        assert_eq!(first_visible(&fixture), [0, 3]);
     }
 }

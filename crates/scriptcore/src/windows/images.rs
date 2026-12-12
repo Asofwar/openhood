@@ -49,10 +49,12 @@ impl DrawableObject {
     /// other classes OpenHood does not know the field.
     fn field_mut(&mut self, property: u32) -> Option<&mut Vec<ImageSlot>> {
         let count = fixed_image_field(self.class, property);
-        if !self.images.contains_key(&property) {
-            self.images.insert(property, vec![ImageSlot::Null; count?]);
-        }
-        let slots = self.images.get_mut(&property)?;
+        let slots = match self.images.entry(property) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(vec![ImageSlot::Null; count?])
+            }
+        };
         if let Some(count) = count {
             if slots.len() < count {
                 slots.resize(count, ImageSlot::Null);
