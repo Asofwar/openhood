@@ -20,6 +20,8 @@ pub(crate) const STOREY: f32 = 3.;
 const TOP_MARGIN: f32 = 0.01;
 /// Gap under the next floor of the walls that stop short of it.
 const BEAM: f32 = 0.15;
+/// Gap under the roof of the walls that run up to it.
+const UNDER_ROOF: f32 = 0.25;
 /// Height of a wall that runs up to a roof where no roof lies over it.
 const ROOFLESS: f32 = 0.2;
 
@@ -38,9 +40,10 @@ pub(crate) struct WallSegment {
 pub(crate) enum Roof {
     /// No roof piece of the wall's level covers the point.
     None,
-    /// A roof covers the point. Its surface is not modelled yet (the
-    /// original stops the wall 0.25 under it, never below the floor), so
-    /// the wall runs up to the next floor instead.
+    /// The highest roof surface over the point.
+    At(f32),
+    /// A roof whose surface is not modelled (diagonal and pagoda kinds)
+    /// covers the point: the wall runs up to the next floor instead.
     Unresolved,
 }
 
@@ -83,6 +86,7 @@ pub(crate) fn wall_top(
         0 => floor + STOREY,
         1 => next()?,
         2 => match floors.roof(level, point) {
+            Roof::At(roof) => (roof - UNDER_ROOF).max(floor),
             Roof::None => floor + ROOFLESS,
             Roof::Unresolved => next()?,
         },
@@ -172,13 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn walls_under_a_roof_reach_the_next_floor_and_without_one_stay_low() {
+    fn walls_under_a_roof_stop_short_of_it_and_never_sink_under_the_floor() {
         let at = |roof| {
             wall_box(segment(2, 1), &Flat { roof })
                 .map(|wall| wall.top)
                 .unwrap()
         };
+        assert_eq!(at(Roof::At(5.)), 5. - 0.25 - 0.01);
         assert_eq!(at(Roof::None), 3. + 0.2 - 0.01);
         assert_eq!(at(Roof::Unresolved), 6. - 0.01);
+        // A roof just over the floor leaves no box.
+        let low = Flat {
+            roof: Roof::At(3.1),
+        };
+        assert_eq!(wall_box(segment(2, 1), &low), None);
     }
 }

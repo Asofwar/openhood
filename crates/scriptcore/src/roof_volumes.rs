@@ -85,7 +85,7 @@ fn saved_resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> 
 }
 
 #[cfg(native_stubs)]
-fn read_style(package: &Package, key: Tgi) -> Result<Option<(u32, u32)>> {
+pub(super) fn read_style(package: &Package, key: Tgi) -> Result<Option<(u32, u32)>> {
     let resource = match saved_resource(package, key)? {
         Some(resource) => resource,
         None => {
