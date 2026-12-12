@@ -27,6 +27,7 @@ const IS_VIRTUAL: u32 = 0xBA13_4192;
 const SOUND_TYPE: u32 = 0x5199_7DB2;
 const PROBABILITY: u32 = 0x8FC9_308E;
 const RANDOM_GAIN: u32 = 0x02FB_13C1;
+const GROUPS: u32 = 0x7CB8_1A35;
 const PRIMITIVES: u32 = 0x3DA0_A727;
 const EARLY_FADE: u32 = 0x6257_EB2A;
 /// Name hashes of the mixer's voice types, by type index: `default`,
@@ -114,6 +115,9 @@ pub struct Tuning {
     pub early_fade: Option<bool>,
     /// `target:input:curve` strings (`primitives`), as authored.
     pub primitives: Option<Vec<String>>,
+    /// Name hashes of the mix groups whose gain and pause the voice
+    /// follows (`groups`).
+    pub groups: Option<Vec<u32>>,
     /// Every float array of the record by key, the curves the primitives
     /// name among them.
     pub curves: std::collections::BTreeMap<u32, Vec<f32>>,
@@ -144,6 +148,7 @@ impl Tuning {
         self.probability = self.probability.or(parent.probability);
         self.random_gain = self.random_gain.take().or(parent.random_gain);
         self.primitives = self.primitives.take().or(parent.primitives);
+        self.groups = self.groups.take().or(parent.groups);
         self.early_fade = self.early_fade.or(parent.early_fade);
         for (key, curve) in parent.curves {
             self.curves.entry(key).or_insert(curve);
@@ -320,6 +325,18 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                             values.push(f32::from_be_bytes(value.array()?));
                         }
                         if tuning.random_gain.replace(values).is_some() {
+                            return Err(Error::Property(key));
+                        }
+                    }
+                    return Ok(());
+                }
+                GROUPS => {
+                    if kind == UNSIGNED && flags & 0x30 != 0 {
+                        let mut groups = Vec::with_capacity(length);
+                        for _ in 0..length {
+                            groups.push(u32::from_be_bytes(value.array()?));
+                        }
+                        if tuning.groups.replace(groups).is_some() {
                             return Err(Error::Property(key));
                         }
                     }
@@ -704,5 +721,28 @@ mod tests {
         assert_eq!(limits[2], Some([2, 4, 10]));
         assert_eq!(limits[4], None);
         assert_eq!(limits.iter().flatten().count(), 1);
+    }
+    #[test]
+    fn reads_and_inherits_mix_groups() {
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        assert_eq!(name("groups"), GROUPS);
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(GROUPS.to_be_bytes());
+        bytes.extend(UNSIGNED.to_be_bytes());
+        bytes.extend(0x009Cu16.to_be_bytes());
+        bytes.extend(2u32.to_be_bytes());
+        bytes.extend(4u32.to_be_bytes());
+        bytes.extend(name("sfx").to_be_bytes());
+        bytes.extend(name("gamepause").to_be_bytes());
+        let parent = parse(&bytes).unwrap();
+        assert_eq!(parent.groups, Some(vec![0x1770_5D3E, 0x280A_A52F]));
+
+        let mut child = Tuning::default();
+        child.inherit(parent);
+        assert_eq!(child.groups, Some(vec![0x1770_5D3E, 0x280A_A52F]));
     }
 }
