@@ -288,17 +288,19 @@ fn terrain_mask_checks_partial_blocks_at_the_texture_edges() {
             .into_iter()
             .flat_map(u16::to_le_bytes),
     );
+    // Uniform values for every block come before the explicit sample blocks.
+    bytes.extend(200..206);
     bytes.extend(0..16);
-    bytes.extend([7; 6]);
     let mask = lot::parse_terrain_mask(&bytes).unwrap();
     assert_eq!(mask.size, [9, 5]);
     assert_eq!(mask.explicit_blocks(), 1);
     assert_eq!(mask.block(0), Some(std::array::from_fn(|i| i as u8)));
-    assert_eq!(mask.block(5), Some([7; 16]));
+    assert_eq!(mask.block(1), Some([201; 16]));
+    assert_eq!(mask.block(5), Some([205; 16]));
     assert_eq!(mask.block(6), None);
     assert_eq!(mask.sample(2, 3), Some(14));
-    assert_eq!(mask.sample(4, 0), Some(7));
-    assert_eq!(mask.sample(8, 4), Some(7));
+    assert_eq!(mask.sample(4, 0), Some(201));
+    assert_eq!(mask.sample(8, 4), Some(205));
     assert_eq!(mask.sample(9, 4), None);
     assert!(lot::parse_terrain_mask(&bytes[..bytes.len() - 1]).is_err());
     bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
@@ -313,11 +315,41 @@ fn terrain_layers_preserve_texture_order() {
         bytes.extend(reference.to_le_bytes());
         words(&mut bytes, &[count]);
     }
-    words(&mut bytes, &[u32::MAX, 0]);
+    words(&mut bytes, &[u32::MAX, 2]);
     let header = lot::parse_terrain_layers(&bytes).unwrap();
+    assert_eq!(header.version, 12);
     assert_eq!(header.layers[0].texture_ref, 21);
     assert_eq!(header.layers[1].coverage_count, 20);
-    assert_eq!(header.trailer, [u32::MAX, 0]);
+    assert_eq!(header.trailer, [u32::MAX, 2]);
+    assert_eq!(header.saved_word, None);
+    for end in 0..bytes.len() {
+        assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
+    }
+    let mut longer = bytes.clone();
+    longer.extend([0; 4]);
+    assert!(lot::parse_terrain_layers(&longer).is_err());
+}
+
+#[test]
+fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[14, 1]);
+    bytes.extend(7u16.to_le_bytes());
+    words(&mut bytes, &[30, 3, 0, 1]);
+    let header = lot::parse_terrain_layers(&bytes).unwrap();
+    assert_eq!(header.version, 14);
+    assert_eq!(header.layers.len(), 1);
+    assert_eq!(header.layers[0].texture_ref, 7);
+    assert_eq!(header.trailer, [3, 1]);
+    assert_eq!(header.saved_word, Some(0));
+    for end in 0..bytes.len() {
+        assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
+    }
+    // A version-12 header cannot carry the extra word, and other versions are rejected.
+    bytes[0] = 12;
+    assert!(lot::parse_terrain_layers(&bytes).is_err());
+    bytes[0] = 13;
+    assert!(lot::parse_terrain_layers(&bytes).is_err());
 }
 
 #[test]

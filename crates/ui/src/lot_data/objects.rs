@@ -357,7 +357,7 @@ pub struct LotObjects {
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
-    /// Placement IDs of objects that hang on a wall or fill a wall opening.
+    /// Placement IDs of objects hidden with lowered walls.
     wall_objects: BTreeSet<u32>,
     hide_wall_objects: bool,
 }
@@ -410,13 +410,22 @@ impl LotObjects {
         }
     }
 
-    /// Marks placements that hang on a wall or fill a wall opening.
+    /// Lights the given placements as objects inside rooms, by placement ID.
+    pub(super) fn apply_interior_light(&mut self, lights: &BTreeMap<u32, [f32; 3]>) {
+        for placement in &mut self.placements {
+            if let Some(&light) = lights.get(&placement.id) {
+                placement.transform = placement.transform.with_interior_light(light);
+            }
+        }
+    }
+
+    /// Marks placements hidden with lowered walls.
     pub(super) fn set_wall_objects(&mut self, ids: BTreeSet<u32>) {
         self.wall_objects = ids;
     }
 
     /// Hides the marked wall objects while walls are lowered. The original client hides
-    /// wall-mounted objects, doors and windows with the walls they belong to.
+    /// sliding wall objects such as sconces, doors and windows with the walls they belong to.
     pub(super) fn hide_wall_objects(&mut self, hide: bool) {
         self.hide_wall_objects = hide;
     }

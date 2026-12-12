@@ -143,7 +143,15 @@ pub(in crate::lot_data) struct Bindings {
 }
 
 /// Resolves the visible building surfaces to their stored diffuse programs.
-pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bindings> {
+///
+/// `upper_edges` are the wall graph edges of the gable ends, which carry finishes like
+/// the walls of `spec`.
+pub(super) fn inspect(
+    package: &Package,
+    lot: Tgi,
+    spec: &LotSpec,
+    upper_edges: &[u32],
+) -> Result<Bindings> {
     let keys_data = resource(package, lot::companion_key(lot, types::LOT_KEYS))?;
     let keys = lot::parse_key_table(&keys_data)?;
     let compositor_data = resource(
@@ -208,9 +216,11 @@ pub(super) fn inspect(package: &Package, lot: Tgi, spec: &LotSpec) -> Result<Bin
     let mut walls: BTreeMap<_, _> = spec
         .walls
         .iter()
-        .filter_map(|wall| {
-            let attributes = wall_attributes.get(&wall.id)?;
-            Some((wall.id, attributes.sides.map(wall_program)))
+        .map(|wall| wall.id)
+        .chain(upper_edges.iter().copied())
+        .filter_map(|id| {
+            let attributes = wall_attributes.get(&id)?;
+            Some((id, attributes.sides.map(wall_program)))
         })
         .collect();
 

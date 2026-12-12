@@ -237,6 +237,7 @@ pub struct CameraView {
     sky_gradient: Option<SkyGradient>,
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
+    sun_color: Option<[f32; 3]>,
 }
 
 impl CameraView {
@@ -360,6 +361,7 @@ impl CameraView {
             sky_gradient: None,
             gamma_curve: None,
             bloom_high_resolution: None,
+            sun_color: None,
         }
     }
 
@@ -401,6 +403,17 @@ impl CameraView {
     pub fn with_bloom(mut self, high_resolution: bool) -> Self {
         self.bloom_high_resolution = Some(high_resolution);
         self
+    }
+
+    /// Sets the linear RGB of the directional light used with the exterior diffuse probe.
+    pub fn with_sun_color(mut self, color: [f32; 3]) -> Self {
+        self.sun_color = Some(color);
+        self
+    }
+
+    /// Returns the directional light color, white unless the view supplies one.
+    pub fn sun_color(&self) -> [f32; 3] {
+        self.sun_color.unwrap_or([1.; 3])
     }
 
     pub(super) fn bloom_high_resolution(&self) -> Option<bool> {
@@ -451,6 +464,8 @@ pub struct Instance {
 pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
+    /// Room light of an object inside a room (RGB) and a nonzero flag in W.
+    interior_light: [f32; 4],
 }
 
 #[repr(C)]
@@ -466,6 +481,7 @@ impl Instance {
         transform: InstanceTransform {
             position_scale: [0., 0., 0., 1.],
             sin_cos: [0., 1.],
+            interior_light: [0.; 4],
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],
@@ -482,9 +498,23 @@ impl Instance {
             transform: InstanceTransform {
                 position_scale: [x, y, z, scale],
                 sin_cos: [sin, cos],
+                interior_light: [0.; 4],
             },
             ..Self::IDENTITY
         }
+    }
+
+    /// Lights the instance as an object inside a room: the minimum-level object shader
+    /// then multiplies the diffuse color by this room light instead of exterior light.
+    pub fn with_interior_light(mut self, [r, g, b]: [f32; 3]) -> Self {
+        self.transform.interior_light = [r, g, b, 1.];
+        self
+    }
+
+    /// Returns the room light assigned by [`Self::with_interior_light`].
+    pub fn interior_light(&self) -> Option<[f32; 3]> {
+        let [r, g, b, flag] = self.transform.interior_light;
+        (flag != 0.).then_some([r, g, b])
     }
 
     /// Remaps a billboard's unit UVs to two rectangles of one authored atlas.

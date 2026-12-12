@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
 use oh_assets::AssetServer;
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
@@ -33,6 +33,7 @@ use super::{
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
     },
+    interior_lightmap_solver, interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{
@@ -80,6 +81,8 @@ struct SeaSurface {
 #[derive(Clone, Copy)]
 struct NeighborhoodSource<'a> {
     world: &'a Path,
+    /// The world a save overrides; it holds the distance models the save leaves out.
+    base_world: Option<&'a Path>,
     instance: u64,
     origin: [f32; 3],
     heading: f32,
@@ -179,6 +182,7 @@ pub struct LotCamera {
     clear_noon_sky: Option<SkyGradient>,
     clear_noon_gamma: Option<GammaCurve>,
     clear_noon_bloom: Option<(bool, f32)>,
+    clear_noon_sun: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +238,7 @@ impl LotCamera {
             clear_noon_sky: None,
             clear_noon_gamma: None,
             clear_noon_bloom: None,
+            clear_noon_sun: None,
         }
     }
 
@@ -302,6 +307,9 @@ impl LotCamera {
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
+                }
+                if let Some(sun) = self.clear_noon_sun {
+                    view = view.with_sun_color(sun);
                 }
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
@@ -387,7 +395,8 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
-    world_source: Option<PathBuf>,
+    /// Installed world for lighting and surroundings; a saved lot's base world.
+    context_world: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
     lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
@@ -406,6 +415,10 @@ pub struct OpenLot {
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
+    /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
+    lot_lighting_lowest_level: i32,
+    /// Room light maps on the structure mesh and the generations they came from.
+    interior_lightmaps: interior_lightmaps::UploadedLightmaps,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -624,10 +637,11 @@ fn prepare_open_lot(
     let mut installed_lot_instance = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
-    let mut wall_cutaways = BTreeMap::new();
+    let mut room_surfaces = structures::RoomSurfaces::default();
     let mut wall_heights = BTreeMap::new();
     let mut wall_geometry = LotDetailStatus::Unknown;
     let mut lot_lighting = None;
+    let mut lot_lighting_lowest_level = 0;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
@@ -644,6 +658,9 @@ fn prepare_open_lot(
                 }
             }
         });
+    let base_world = installed_parts
+        .as_ref()
+        .and_then(|parts| parts.base_world.clone());
     if let Some(parts) = installed_parts {
         installed_lot_instance = Some(parts.instance);
         world_heading = Some(parts.heading);
@@ -681,7 +698,8 @@ fn prepare_open_lot(
                 true,
                 oh_world::lot_lighting::GLOBAL_DETAIL,
             ));
-            wall_cutaways = rooms.wall_cutaways;
+            lot_lighting_lowest_level = parts.lowest_level;
+            room_surfaces = rooms.surfaces;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -700,12 +718,11 @@ fn prepare_open_lot(
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.gable_walls(&mut lot, &parts.upper_edges) {
+            match roof.gable_walls(&mut lot, &parts.upper_edges, &finishes.walls) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
-                    if gables.atlas.is_some() {
-                        roof_details.atlas = gables.atlas;
-                    }
+                    roof_details.near = gables.near;
+                    roof_details.gable_atlas = gables.atlas;
                     if gables.skipped > 0 {
                         if wall_geometry == LotDetailStatus::Complete {
                             wall_geometry = LotDetailStatus::Unknown;
@@ -742,7 +759,21 @@ fn prepare_open_lot(
             object_appearance.recipes,
         )?
     };
-    let load_texture = |key, options| {
+    let load_texture = |key, options: TextureOptions| {
+        if let Some((atlas, image)) = &roof_details.gable_atlas {
+            if key == *atlas {
+                anyhow::ensure!(
+                    image.size.iter().all(|&side| side <= options.max_dimension),
+                    "texture exceeds the GPU limit"
+                );
+                return Ok(PreparedTexture {
+                    size: image.size,
+                    row_pitch: image.row_pitch,
+                    layout: image.layout,
+                    data: image.data.clone(),
+                });
+            }
+        }
         if let Some((atlas, bytes)) = &roof_details.atlas {
             if key == *atlas {
                 return decode_image(bytes, options);
@@ -1062,10 +1093,10 @@ fn prepare_open_lot(
         .zip(installed_lot_instance)
     {
         let load = || -> Result<_> {
-            let package = Package::open(path)?;
-            let model = lot_context::selected_model(&package, instance)?;
+            let sources = lot_context::DistanceSources::open(path, base_world.as_deref())?;
+            let model = lot_context::selected_model(sources.for_lot(instance), instance)?;
             let plan = plan_lot_models(
-                &package,
+                &sources,
                 vec![model],
                 textures,
                 context_budget,
@@ -1091,7 +1122,13 @@ fn prepare_open_lot(
     let mut sea = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
-    if let Some(((world, ground), origin_y)) = world_source
+    // A saved neighborhood holds the lot, not the world around it: the ground's
+    // package is the installed world for both installed and saved lots.
+    let context_world = world_ground
+        .as_ref()
+        .map(|ground| ground.world.clone())
+        .or_else(|| world_source.clone());
+    if let Some(((world, ground), origin_y)) = context_world
         .as_deref()
         .zip(world_ground.as_ref())
         .zip(world_origin_y)
@@ -1133,6 +1170,7 @@ fn prepare_open_lot(
         {
             let source = NeighborhoodSource {
                 world,
+                base_world: base_world.as_deref(),
                 instance,
                 origin,
                 heading,
@@ -1200,10 +1238,11 @@ fn prepare_open_lot(
         &roof_details,
         &finishes.walls,
         &finishes.floors,
-        &wall_cutaways,
+        &room_surfaces,
         &wall_heights,
     )?
     .map(|structures| -> Result<_> {
+        // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
         let (mesh, issues) =
             structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
         structure_issues.extend(
@@ -1233,6 +1272,14 @@ fn prepare_open_lot(
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.bind_native_ids(&object_appearance.native_ids);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
+    // Objects inside rooms get the default room ambient once at load; the room light
+    // solver feeds only the surface light maps so far.
+    objects.apply_interior_light(&interior_lightmaps::object_room_light(
+        &lot.objects,
+        lot.cell_size,
+        &room_surfaces,
+        &interior_lightmaps::AmbientOnly,
+    ));
     objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
@@ -1309,7 +1356,7 @@ fn prepare_open_lot(
             resolution: settings.shadow_map_resolution(),
         });
     Ok(OpenLot {
-        world_source,
+        context_world,
         world_origin,
         lot_extent: [width, depth],
         terrain_elevation,
@@ -1332,6 +1379,10 @@ fn prepare_open_lot(
         structures,
         wall_geometry,
         lot_lighting,
+        lot_lighting_lowest_level,
+        interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
+            interior_lightmaps::LightmapRooms::new(&room_surfaces),
+        ),
         objects,
         assets,
         object_gpu,
@@ -1587,8 +1638,9 @@ fn plan_neighborhood_lods(
     complete: bool,
     issues: &mut Vec<String>,
 ) -> Result<NeighborhoodPlan> {
+    let sources = lot_context::DistanceSources::open(source.world, source.base_world)?;
     let context = lot_context::read(
-        source.world,
+        &sources,
         source.instance,
         source.origin,
         source.heading,
@@ -1598,9 +1650,8 @@ fn plan_neighborhood_lods(
         ensure!(context.issues.is_empty(), "{}", context.issues.join("; "));
     }
     issues.extend(context.issues);
-    let package = Package::open(source.world)?;
     plan_lot_models(
-        &package,
+        &sources,
         context.models,
         textures,
         remaining,
@@ -1610,7 +1661,7 @@ fn plan_neighborhood_lods(
 }
 
 fn plan_lot_models(
-    package: &Package,
+    sources: &lot_context::DistanceSources,
     models: Vec<lot_context::ContextModel>,
     textures: TextureOptions,
     mut remaining: usize,
@@ -1624,6 +1675,7 @@ fn plan_lot_models(
     // The atlas is part of the same saved model, even if the VFS has an override.
     for model in models {
         let lot_instance = model.instance;
+        let package = sources.for_lot(lot_instance);
         let result = (|| -> Result<_> {
             let mut prepared = model.mesh;
             ensure!(
@@ -1917,7 +1969,7 @@ impl OpenLot {
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
     pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         installed::clear_noon_direction(world, self.probe_yaw)
@@ -1926,11 +1978,19 @@ impl OpenLot {
     /// Enables the installed clear-noon terrain atmosphere and returns the sun direction.
     pub fn configure_clear_noon_lighting(&mut self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_sun = match installed::daylight::clear_noon_sun_color(&root) {
+            Ok(color) => Some(color),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon sunlight: {error:#}"));
+                None
+            }
+        };
         self.start.clear_noon_gamma = match installed::daylight::clear_noon_gamma(&root)
             .and_then(|channels| channels.map(GammaCurve::new).transpose())
         {
@@ -2105,6 +2165,47 @@ impl OpenLot {
     }
 
     /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
+    /// Uploads the room light maps again when the source changed them since the last upload.
+    fn refresh_interior_lightmaps(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+    ) -> Result<()> {
+        // Without a room light solver (no room data) rooms get ambient-only light maps.
+        let solver = self.lot_lighting.as_ref().map(|job| {
+            interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
+        });
+        let source: &dyn interior_lightmaps::LightmapSource = match &solver {
+            Some(solver) => solver,
+            None => &interior_lightmaps::AmbientOnly,
+        };
+        let Some((structures, mesh)) = &mut self.structures else {
+            return Ok(());
+        };
+        let levels = self.levels.iter().map(|level| level.id);
+        if self.interior_lightmaps.update(levels, source) {
+            structures.upload_lightmaps(
+                (device, queue, preview),
+                mesh,
+                (&self.interior_lightmaps.rooms, source),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether the room light maps reached the state a still capture should show.
+    pub fn interior_lightmaps_ready(&self) -> bool {
+        match &self.lot_lighting {
+            Some(job) => interior_lightmaps::LightmapSource::ready(
+                &interior_lightmap_solver::SolverLightmaps::new(
+                    job,
+                    self.lot_lighting_lowest_level,
+                ),
+            ),
+            None => interior_lightmaps::LightmapSource::ready(&interior_lightmaps::AmbientOnly),
+        }
+    }
+
     pub fn draw(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -2173,6 +2274,7 @@ impl OpenLot {
         camera: &CameraView,
         (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.refresh_interior_lightmaps(gpu, preview)?;
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
@@ -2265,7 +2367,10 @@ impl OpenLot {
                 surfaces.push(StaticBatch { mesh, parts: None });
             }
         }
-        let exterior = matches!(options.view, BuildingView::Exterior);
+        // Every building view keeps the exterior probe: exterior surfaces of an opened
+        // level are lit like those of the full building, while room surfaces choose
+        // their own model in the shader.
+        let exterior = options.view != BuildingView::SavedExterior;
         if let Some(probe) = &mut self.exterior_probe {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
@@ -2653,12 +2758,12 @@ mod camera_tests {
     fn saved_lot_exterior_uses_its_own_mesh_and_atlas() -> Result<()> {
         let path =
             std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
-        let package = Package::open(Path::new(&path))?;
+        let sources = lot_context::DistanceSources::open(Path::new(&path), None)?;
         let key: Tgi = "00B2D882:00B0C507:AE66005049690AF0".parse()?;
-        let model = lot_context::selected_model(&package, key.instance)?;
+        let model = lot_context::selected_model(sources.for_lot(key.instance), key.instance)?;
         let mut issues = Vec::new();
         let plan = plan_lot_models(
-            &package,
+            &sources,
             vec![model],
             TextureOptions {
                 bc: false,

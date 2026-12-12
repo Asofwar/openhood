@@ -487,7 +487,12 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             ..SceneLight::default()
         },
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // Debug builds take about 66 s to settle against 5 s in release, almost all of it object
+    // and resource decoding; the exterior probe is captured right after the last load. Fail
+    // on a stall instead of total time: the longest measured gap between changes is 6 s.
+    let stall_window = std::time::Duration::from_secs(20);
+    let mut progress = None;
+    let mut last_progress = std::time::Instant::now();
     let status = loop {
         let (status, _) = lot.draw(
             (&device, &queue),
@@ -500,7 +505,20 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         if status.pending_resources == 0 && status.loading == 0 && status.used_exterior_probe {
             break status;
         }
-        assert!(std::time::Instant::now() < deadline, "{:?}", status.issues);
+        let current = (
+            status.pending_resources,
+            status.loading,
+            status.used_exterior_probe,
+        );
+        if progress != Some(current) {
+            progress = Some(current);
+            last_progress = std::time::Instant::now();
+        }
+        assert!(
+            last_progress.elapsed() < stall_window,
+            "lot loading stalled at {current:?}: {:?}",
+            status.issues
+        );
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     assert!(lot.has_captured_exterior_diffuse(), "{:?}", status.issues);
