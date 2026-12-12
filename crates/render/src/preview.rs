@@ -9,7 +9,7 @@ mod view;
 
 pub use gpu::{
     FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, Influence,
-    InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera,
+    InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting,
     PendingSceneTiming, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
     SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, SeaMaterialSource,
     SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame,
