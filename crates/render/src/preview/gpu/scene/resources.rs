@@ -7,8 +7,8 @@ use super::super::sea;
 use super::gamma::GammaBlit;
 use super::sky::SkyPass;
 use super::{
-    fullbright_vertex_layouts, vertex_entry, vertex_layouts, PreviewRenderer, CASCADES, COLOR,
-    DEPTH, SHADOW_FORMAT,
+    fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
+    PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT,
 };
 use crate::preview::gpu::cube_texture_view;
 use wgpu::*;
@@ -61,6 +61,7 @@ pub(super) struct Resources {
     pub color: MaterialPipelines,
     pub sea: RenderPipeline,
     pub fullbright: RenderPipeline,
+    pub interior: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -185,6 +186,15 @@ impl Resources {
             &fullbright_vertex_layouts(),
             None,
         );
+        let interior = scene_pipeline(
+            device,
+            &color_layout,
+            &shader,
+            ("shaded_interior", "interior_vertex"),
+            None,
+            &lightmap_vertex_layouts(),
+            None,
+        );
         let blend_terrain_bloom = BlendState {
             color: BlendComponent::REPLACE,
             alpha: BlendComponent {
@@ -252,6 +262,7 @@ impl Resources {
             color,
             sea,
             fullbright,
+            interior,
             terrain_bloom,
             probe_color,
             depth,

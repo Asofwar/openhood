@@ -13,6 +13,7 @@ mod walls;
 
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
 
+use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource};
 use super::{load_lot_images, TextureErrors};
 
 /// Surface type associated with an authored structure and one mesh draw range.
@@ -93,6 +94,8 @@ pub struct Structures {
     elevations: BTreeMap<u32, f32>,
     /// Lowest terrain height of the lot; a level below it is a basement.
     ground: f32,
+    /// Light-map anchor of every vertex; set for room floors and wall sides only.
+    lightmap_anchors: Vec<LightmapAnchor>,
 }
 
 impl Structures {
@@ -125,6 +128,19 @@ impl Structures {
         queue: &wgpu::Queue,
         renderer: &PreviewRenderer,
         load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+    ) -> Result<(GpuMesh, TextureErrors)> {
+        self.upload_with_lightmaps(device, queue, renderer, load_texture, None)
+    }
+
+    /// Uploads like [`Self::upload`] and lights room surfaces from the level light maps
+    /// of `lightmaps` when given. Surfaces outside its layout keep the regular interior model.
+    pub(super) fn upload_with_lightmaps(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &PreviewRenderer,
+        load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+        lightmaps: Option<(&LightmapRooms, &dyn LightmapSource)>,
     ) -> Result<(GpuMesh, TextureErrors)> {
         let used = self.parts.iter().map(|part| part.material).collect();
         let (images, errors) = load_lot_images(&self.materials, &used, load_texture);
@@ -160,6 +176,26 @@ impl Structures {
         let mut gpu = renderer.upload(device, &self.mesh, &materials, &assignments)?;
         let lighting: Vec<_> = self.parts.iter().map(|part| part.lighting).collect();
         renderer.set_mesh_part_lighting(device, &mut gpu, &lighting)?;
+        if let Some(lightmaps) = lightmaps {
+            let surfaces: Vec<_> = self
+                .parts
+                .iter()
+                .map(|part| {
+                    let wall = match part.kind {
+                        StructureKind::Wall => Some(part.id),
+                        StructureKind::Floor => None,
+                        StructureKind::Roof | StructureKind::Gable => return None,
+                    };
+                    (part.lighting == PartLighting::Interior).then_some((part.level, wall))
+                })
+                .collect();
+            interior_lightmaps::upload(
+                (device, queue, renderer),
+                &mut gpu,
+                (&self.mesh, &surfaces, &self.lightmap_anchors),
+                lightmaps,
+            )?;
+        }
         Ok((gpu, errors))
     }
 
@@ -273,7 +309,7 @@ pub fn prepare_structures(lot: &LotSpec) -> Result<Option<Structures>> {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum WallSide {
     Front,
     Back,
@@ -290,6 +326,10 @@ pub(super) struct RoomSurfaces {
     pub size: [u32; 2],
     /// Per level, whether each cell lies entirely inside a room, X-major with Z fastest.
     pub interior_cells: BTreeMap<u32, Vec<bool>>,
+    /// Per level, the room of each cell in the same order, 0 unless one room fills the cell.
+    pub cell_rooms: BTreeMap<u32, Vec<u16>>,
+    /// Room labels of the front and back sides of each wall.
+    pub wall_rooms: BTreeMap<u32, [u32; 2]>,
 }
 
 impl RoomSurfaces {
@@ -635,6 +675,7 @@ pub(super) fn prepare_structures_with_details(
     if parts.is_empty() {
         return Ok(None);
     }
+    let lightmap_anchors = lightmap_anchors(lot, &mesh, &parts, wall_elevation);
     Ok(Some(Structures {
         materials,
         mesh: prepare_mesh(&mesh)?,
@@ -646,7 +687,52 @@ pub(super) fn prepare_structures_with_details(
             .iter()
             .copied()
             .fold(f32::INFINITY, f32::min),
+        lightmap_anchors,
     }))
+}
+
+/// Anchors the vertices of room floors and wall sides for their light-map coordinates.
+fn lightmap_anchors(
+    lot: &LotSpec,
+    mesh: &Mesh,
+    parts: &[StructurePart],
+    wall_elevation: impl Fn(&WallSpec) -> f32,
+) -> Vec<LightmapAnchor> {
+    let walls: BTreeMap<_, _> = lot.walls.iter().map(|wall| (wall.id, wall)).collect();
+    let mut anchors = vec![LightmapAnchor::None; mesh.positions.len()];
+    for (part, range) in parts.iter().zip(&mesh.parts) {
+        if part.lighting != PartLighting::Interior {
+            continue;
+        }
+        let wall = match part.kind {
+            StructureKind::Wall => match walls.get(&part.id) {
+                Some(wall) => Some(*wall),
+                None => continue,
+            },
+            StructureKind::Floor => None,
+            StructureKind::Roof | StructureKind::Gable => continue,
+        };
+        for &index in &mesh.indices[range.indices.clone()] {
+            let index = index as usize;
+            let position = mesh.positions[index];
+            anchors[index] = match wall {
+                Some(wall) => LightmapAnchor::wall(
+                    position,
+                    mesh.normals[index],
+                    (
+                        grid_point(wall.from, lot.cell_size),
+                        grid_point(wall.to, lot.cell_size),
+                    ),
+                    wall_elevation(wall),
+                    lot.cell_size,
+                ),
+                None => LightmapAnchor::Floor(
+                    [position[0], position[2]].map(|value| value / lot.cell_size),
+                ),
+            };
+        }
+    }
+    anchors
 }
 
 fn grid_point([x, z]: [u32; 2], size: f32) -> Vec2 {
