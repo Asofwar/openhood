@@ -15,7 +15,7 @@ const GRID_EPSILON: f32 = 0.001;
 const ALPHA_CUTOFF: u8 = 77;
 
 /// Cuts door and window openings into the lot's walls. Returns the issues and the
-/// objects that hang on a wall or fill a wall opening (see [`objd::Object::on_wall`]).
+/// objects hidden with lowered walls (see [`objd::Object::hidden_by_lowered_walls`]).
 pub(crate) fn apply(lot: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, BTreeSet<u32>) {
     let mut definitions = BTreeMap::new();
     let mut masks = BTreeMap::new();
@@ -85,7 +85,7 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<WallCutout>, bool)> {
         .get(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
     let object = objd::parse(&vfs.read(&entry)?)?;
-    let on_wall = object.on_wall();
+    let on_wall = object.hidden_by_lowered_walls();
     Ok((object.wall_cutouts, on_wall))
 }
 
