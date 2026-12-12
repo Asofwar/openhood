@@ -18,6 +18,10 @@ pub const WALL_THICKNESS: f32 = 0.15;
 /// light, stored as an sRGB texel. The cap shader uses no texture.
 pub(super) const WALL_TOP_COLOR: [u8; 4] = [137, 137, 137, 255];
 
+/// How far from the wall line a cap half looks for a covering floor, in meters.
+/// It lies past the cap edge, inside the neighboring cell.
+const CAP_PROBE: f32 = 0.25;
+
 /// A shared wall endpoint: level, bottom elevation bits and grid point.
 type JoinNode = (u32, u32, [u32; 2]);
 
@@ -245,7 +249,12 @@ impl WallGeometry<'_> {
     }
 
     /// Emits the horizontal cap at `top`, leaving out columns opened up to the top.
-    pub fn cap(&self, mesh: &mut Mesh, top: f32) {
+    ///
+    /// The cap is split along the wall line into a front and a back half. A half is
+    /// emitted only if `keep` accepts a point a quarter meter out on its side, at the
+    /// middle of its column; this lets a floor of the level above own the half under it.
+    pub fn cap(&self, mesh: &mut Mesh, top: f32, keep: impl Fn(Vec2) -> bool) {
+        let outward = (self.to - self.from).perp().normalize_or_zero() * CAP_PROBE;
         for column in self.columns().windows(2) {
             let [left, right] = [column[0], column[1]];
             let closed = self
@@ -256,17 +265,24 @@ impl WallGeometry<'_> {
                 continue;
             }
             let y = self.elevation + top;
-            push_oriented(
-                mesh,
-                [
-                    xyz(self.point(left, 0), y),
-                    xyz(self.point(right, 0), y),
-                    xyz(self.point(right, 1), y),
-                    xyz(self.point(left, 1), y),
-                ],
-                [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
-                Vec3::Y,
-            );
+            let middle = |fraction| (self.point(fraction, 0) + self.point(fraction, 1)) * 0.5;
+            let center = self.from + (self.to - self.from) * ((left + right) * 0.5);
+            for (side, probe) in [(0, outward), (1, -outward)] {
+                if !keep(center + probe) {
+                    continue;
+                }
+                push_oriented(
+                    mesh,
+                    [
+                        xyz(self.point(left, side), y),
+                        xyz(self.point(right, side), y),
+                        xyz(middle(right), y),
+                        xyz(middle(left), y),
+                    ],
+                    [[0., 0.], [1., 0.], [1., 0.5], [0., 0.5]],
+                    Vec3::Y,
+                );
+            }
         }
     }
 }
@@ -416,7 +432,7 @@ mod tests {
         };
         let cap_area = |top| {
             let mut mesh = Mesh::default();
-            geometry.cap(&mut mesh, top);
+            geometry.cap(&mut mesh, top, |_| true);
             assert!(mesh.positions.iter().all(|p| p[1] == 1. + top));
             assert!(mesh.normals.iter().all(|n| n[1] > 0.99));
             mesh.indices
