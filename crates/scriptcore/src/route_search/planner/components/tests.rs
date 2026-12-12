@@ -269,8 +269,8 @@ fn access_updates_only_the_saved_tunnel_in_the_start_area() {
     };
     let mut lot = LotConnectivity::default();
     lot.resize_areas(3);
-    for i in 1..=2 {
-        lot.areas[i].internal.push(Arc::new(PortalObject {
+    for (i, area) in lot.areas.iter_mut().enumerate().skip(1) {
+        area.internal.push(Arc::new(PortalObject {
             number: i as u32,
             ends: [at(0.0, 0.0), at(4.0, 0.0)],
             ..PortalObject::default()
