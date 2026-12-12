@@ -132,6 +132,7 @@ namespace OpenHood.Compat
                 AdjustArrayParameter(module, "ScriptCore.Route", "Route_SetValidRooms", 4, 2,
                     "System.Int32[]", VariantType.I4, typeof(RouteRoomMarshaler));
                 AdjustWeatherSettings(module);
+                AdjustPlacementValidator(module);
                 foreach (var entry in aliases)
                 {
                     var method = module.LookupToken(entry.Key) as MethodDefinition;
@@ -423,6 +424,31 @@ namespace OpenHood.Compat
                     method.MethodReturnType.MarshalInfo = marshal;
                     method.MethodReturnType.HasFieldMarshal = true;
                 }
+            }
+        }
+
+        private static void AdjustPlacementValidator(ModuleDefinition module)
+        {
+            var world = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.World") : null;
+            if (world == null)
+                return;
+            foreach (var method in world.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "World_FindGoodLocation"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                var check = method.Parameters.Count == 15 ? method.Parameters[8] : null;
+                if (check == null || check.ParameterType.FullName != "System.Delegate"
+                    || check.MarshalInfo == null || check.MarshalInfo.NativeType != NativeType.IntF)
+                    throw new InvalidOperationException("Unexpected placement validator ABI for " + method.FullName + ".");
+                check.MarshalInfo = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(PlacementValidator)),
+                    Cookie = string.Empty
+                };
+                check.HasFieldMarshal = true;
             }
         }
 

@@ -294,6 +294,8 @@ pub(crate) mod outside_lot;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
+pub(crate) mod placement;
+#[cfg(any(native_stubs, test))]
 mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;

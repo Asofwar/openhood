@@ -1,0 +1,284 @@
+//! Placement probes over the mounted world's routing and physics indexes.
+
+use super::super::{
+    ground_height, index_node, manager_of_object, rounding_margin, sight, with_query_cache,
+    NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
+};
+use super::{Candidate, Search, Unsupported};
+use crate::route_search::{
+    candidate::CandidateWorld,
+    planner::job::JobRandom,
+    radial::RadialWorld,
+    world::{RouteFilter, SavedSearchWorld},
+    world_candidate::WorldSources,
+    SearchWorld,
+};
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+
+const CLEARANCE: f32 = 1.3;
+// The placement step is one representable float below FRAC_PI_4.
+const ANGLE_STEP_BITS: u32 = 0x3f49_0fda;
+
+pub(super) struct Request {
+    pub(super) object: u64,
+    pub(super) start: [f32; 3],
+    pub(super) direction: i32,
+    pub(super) initial: i32,
+    pub(super) flags: u32,
+    pub(super) world_only: bool,
+    pub(super) radius: f32,
+}
+
+fn orientation() -> f32 {
+    static PLACEMENT: LazyLock<Mutex<JobRandom>> = LazyLock::new(|| {
+        let seed = if crate::random::configured_seed().is_some() {
+            1337
+        } else {
+            crate::random::clock_seed()
+        };
+        Mutex::new(JobRandom(seed))
+    });
+    let mut random = PLACEMENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    random.below(8) as f32 * f32::from_bits(ANGLE_STEP_BITS)
+}
+
+/// The script query cache covers saved script owners. The physics query
+/// also sees native-only and recently joined bodies, and a standalone effect
+/// contributes a five-metre box whose centre the script query leaves open.
+fn additional_bodies(reader: &Reader, range: &RangeCache) -> HashMap<u64, RangeRecord> {
+    let mut extra = HashMap::new();
+    for object in reader.world.iter() {
+        let spatial = object.spatial;
+        if !spatial.query_visible || spatial.physics_visible_for_los.is_none() {
+            continue;
+        }
+        let id = object.guid;
+        let effect = spatial.effect && !spatial.model && !spatial.sim;
+        if !effect && range.spatial.contains(&id) {
+            continue;
+        }
+        let Some(group) = manager_of_object(reader, id) else {
+            continue;
+        };
+        if group != reader.global_object_group && !reader.lot_ids.contains(&group) {
+            continue;
+        }
+        let record = if effect {
+            effect_record(reader, id)
+        } else {
+            RangeRecord::new(reader, id)
+        };
+        extra.insert(id, record);
+    }
+    extra
+}
+
+fn effect_record(reader: &Reader, id: u64) -> RangeRecord {
+    let Ok(Some(centre)) = reader.route_body_center(id) else {
+        return RangeRecord::Unshaped(sight::UnshapedReach::Unknown);
+    };
+    let Some(node) = index_node(centre, (3_f32 * 2.5 * 2.5).sqrt()) else {
+        return RangeRecord::Never;
+    };
+    let exact = reader.world.saved_world_transform(id).is_some();
+    RangeRecord::Measured {
+        centre,
+        drop: 0.,
+        margin: if exact { 0. } else { rounding_margin(centre) },
+        node: Some(node),
+    }
+}
+
+type ExtraBodies = OnceCell<HashMap<u64, RangeRecord>>;
+
+/// The small-body probe asks for any visible shape, including the subject.
+/// A definite hit makes the order of uncertain records immaterial.
+fn occupied(reader: &Reader, extra: &ExtraBodies, center: [f32; 3]) -> Result<bool, Unsupported> {
+    with_query_cache(reader, |cache| {
+        let range = cache.range(reader);
+        let extra = extra.get_or_init(|| additional_bodies(reader, range));
+        let mut uncertain = false;
+        let mut hit = |near: Option<bool>| {
+            uncertain |= near.is_none();
+            near == Some(true)
+        };
+        let mut indexed = |i| {
+            let (id, near, visible, _) = range.evaluate(i, center, CLEARANCE);
+            visible && !extra.contains_key(&id) && hit(near)
+        };
+        let known = match range.grid.candidates(center, CLEARANCE) {
+            Some(ids) => ids.into_iter().any(|i| indexed(i as usize)),
+            None => (0..range.records.len()).any(indexed),
+        };
+        if known
+            || extra
+                .values()
+                .any(|record| hit(record.answer(center, CLEARANCE).0))
+        {
+            Ok(true)
+        } else if uncertain {
+            Err(Unsupported)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+fn clearance(
+    reader: &Reader,
+    extra: &ExtraBodies,
+    subject: &NativeObjectState,
+    point: [f32; 3],
+) -> Result<bool, Unsupported> {
+    if subject.spatial.model {
+        let [low, high] = match reader
+            .world
+            .model_bounds_source(subject.guid)
+            .or(subject.visual)
+        {
+            Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
+            None => sight::INITIAL_MODEL_BOUNDS,
+        };
+        if (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
+            // Larger bounds require a rotated box test against each nearby shape.
+            return Err(Unsupported);
+        }
+    } else if subject.spatial.tree {
+        return Err(Unsupported);
+    }
+    occupied(reader, extra, point)
+}
+
+fn candidate(
+    reader: &Reader,
+    extra: &ExtraBodies,
+    subject: &NativeObjectState,
+    world: &SavedSearchWorld<'_>,
+    request: &Request,
+    [x, z]: [f32; 2],
+) -> Result<Option<[f32; 3]>, Unsupported> {
+    let flags = request.flags;
+    // Custom depth, pond and ocean-facing searches have separate placement rules.
+    if flags & (0x100_0000 | 0x80_0000 | 0x40_0000) != 0 {
+        return Err(Unsupported);
+    }
+    let y = world.ground_sample([x, z], 0, true, true, false)?;
+    let point = Candidate {
+        position: [x, y, z],
+        routable: world.world_point_routable(
+            0x7c,
+            x,
+            z,
+            std::f32::consts::FRAC_1_SQRT_2,
+            f32::MAX,
+        )?,
+    };
+    let roads = reader.routing.as_ref().ok_or(Unsupported)?.roads.as_ref();
+    let open = point.available(
+        flags,
+        subject.spatial.sim,
+        || world.bridge_at(x, z),
+        || roads.is_some_and(|data| data.on_road([x, z])),
+        || roads.is_some_and(|data| data.on_sidewalk([x, z], true)),
+        |at| clearance(reader, extra, subject, at),
+    )?;
+    if open && flags & (0x800 | 0x1000 | 0x2_0000) != 0 {
+        // Grass, soil and carpet constraints use a distinct surface query.
+        return Err(Unsupported);
+    }
+    Ok(open.then_some(point.position))
+}
+
+pub(super) fn find(
+    request: Request,
+    package: Option<&oh_dbpf::Package>,
+    mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
+) -> Result<Option<([f32; 3], f32)>, Unsupported> {
+    let (handle, mut probes) = {
+        let readers = READERS.lock().map_err(|_| Unsupported)?;
+        let reader = readers.active.as_ref().ok_or(Unsupported)?;
+        if reader.world.handle_for_guid(request.object).is_none() {
+            return Ok(None);
+        }
+        let [x0, z0, x1, z1] = reader
+            .routing
+            .as_ref()
+            .and_then(|w| w.extents)
+            .ok_or(Unsupported)?;
+        let side = (x1 - x0).max(z1 - z0) as u32;
+        (
+            reader.handle,
+            Search::new(
+                request.start,
+                request.direction,
+                request.initial,
+                request.radius,
+                side,
+            )?,
+        )
+    };
+    let package = package.ok_or(Unsupported)?;
+    let angle = orientation();
+    let mut pending_lot = false;
+    let mut first = true;
+    let point = probes.find_placement(
+        |points| {
+            // Release READERS before invoking a script that may call us again.
+            let readers = READERS.lock().map_err(|_| Unsupported)?;
+            let reader = readers
+                .active
+                .as_ref()
+                .filter(|r| r.handle == handle)
+                .ok_or(Unsupported)?;
+            let ground = |x, z| ground_height(reader, package, x, z);
+            let world = SavedSearchWorld::from_routing(
+                reader,
+                package,
+                &reader.routes.cache,
+                &ground,
+                WorldSources::default(),
+                RouteFilter::default(),
+                None,
+            )
+            .ok_or(Unsupported)?;
+            world.world_failure()?;
+            if first && !request.world_only {
+                let [x, _, z] = request.start;
+                pending_lot = world.lot_at(x, z).is_some();
+            }
+            first = false;
+            if pending_lot {
+                return Err(Unsupported);
+            }
+            // A validator can change the set of objects between probes.
+            let Some(subject) = reader
+                .world
+                .handle_for_guid(request.object)
+                .and_then(|key| reader.world.get(key))
+            else {
+                return Ok(None);
+            };
+            let extra = ExtraBodies::new();
+            for at in points {
+                let point = candidate(reader, &extra, subject, &world, &request, at)?;
+                pending_lot = !request.world_only && world.lot_at(at[0], at[1]).is_some();
+                if point.is_some() {
+                    return Ok(point);
+                }
+                if pending_lot {
+                    // A rejected world point may start an independent search on its lot.
+                    return Err(Unsupported);
+                }
+            }
+            Ok(None)
+        },
+        |point| validate(point, angle),
+    )?;
+    Ok(point.map(|p| (p, angle)))
+}
