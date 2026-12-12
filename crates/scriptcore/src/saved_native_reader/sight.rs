@@ -19,6 +19,19 @@ pub(super) const ROOF_REACH: f32 = 10.0;
 pub(super) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
 /// Reach of a body OpenHood cannot shape: pets and models without bounds.
 pub(super) const UNSHAPED_REACH: f32 = 50.0;
+/// Distance a body must clear past a query radius to count as out of it,
+/// so that float rounding at the edge leaves the answer open.
+pub(super) const RANGE_MARGIN: f64 = 1e-3;
+
+/// Whether `point` lies farther than `radius + extra` from `query`, by more
+/// than the rounding margin.
+pub(super) fn clears_range(point: [f32; 3], query: [f32; 3], radius: f32, extra: f32) -> bool {
+    let distance = (0..3)
+        .map(|axis| (f64::from(point[axis]) - f64::from(query[axis])).powi(2))
+        .sum::<f64>();
+    let limit = f64::from(radius) + f64::from(extra) + RANGE_MARGIN;
+    distance > limit * limit
+}
 
 /// Squared distance from a point to the segment.
 pub(super) fn segment_distance_squared(segment: [[f32; 3]; 2], point: [f32; 3]) -> f32 {
@@ -282,6 +295,37 @@ mod bridge {
         line_of_sight::can_see(&mut world, eye, target, segment[1], &[], true)
     }
 
+    /// Whether the body of an object without a restored Sim shape can lie
+    /// within `radius` of `query` for `Query_GetObjectsInRange`. The query
+    /// (`0x681B40`, bound flag off) measures from the record's centre and
+    /// from the centre moved down by the shape's offset; a model box has no
+    /// offset (`0x67DEE0`). `Some(false)` when the body is out of range or
+    /// absent, `None` when it may be in range or cannot be built.
+    pub(crate) fn unshaped_in_range(
+        reader: &Reader,
+        guid: u64,
+        query: [f32; 3],
+        radius: f32,
+    ) -> Option<bool> {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let state = state(reader, guid)?;
+        let reach = |point: [f32; 3], extra: f32| clears_range(point, query, radius, extra);
+        if object.spatial.sim || reader.spatial_shapes.contains_key(&guid) {
+            return reach(state.position, UNSHAPED_REACH).then_some(false);
+        }
+        let Some(bounds) = object.visual.and_then(model_bounds) else {
+            return reach(state.position, UNSHAPED_REACH).then_some(false);
+        };
+        let source = BodySource::Model {
+            bounds,
+            steering: false,
+        };
+        match body(source, state) {
+            Some(item) => reach(item.center, 0.0).then_some(false),
+            None => Some(false),
+        }
+    }
+
     /// `World_CanSeeObjectImpl` (`0x78F090`).
     pub(crate) fn can_see_object(eye: [f32; 3], target: u64, pass_through: bool) -> i8 {
         let answer = {
@@ -311,11 +355,22 @@ mod bridge {
 }
 
 #[cfg(native_stubs)]
-pub(crate) use bridge::can_see_object;
+pub(crate) use bridge::{can_see_object, unshaped_in_range};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_point_past_the_radius_and_margin_clears_a_range() {
+        let query = [10.0, 0.0, 10.0];
+        assert!(clears_range([14.0, 0.0, 10.0], query, 3.0, 0.0));
+        assert!(!clears_range([13.0, 0.0, 10.0], query, 3.0, 0.0));
+        // The edge stays open to float rounding.
+        assert!(!clears_range([13.0005, 0.0, 10.0], query, 3.0, 0.0));
+        assert!(!clears_range([60.0, 0.0, 10.0], query, 3.0, UNSHAPED_REACH));
+        assert!(clears_range([64.0, 0.0, 10.0], query, 3.0, UNSHAPED_REACH));
+    }
 
     #[test]
     fn segments_measure_their_nearest_point() {

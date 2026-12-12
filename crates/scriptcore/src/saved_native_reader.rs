@@ -4577,21 +4577,25 @@ pub(crate) fn query_in_range(
                 .handle_for_guid(guid)
                 .and_then(|handle| reader.world.get(handle))
                 .is_some_and(|object| object.spatial.query_visible);
-            let range = reader
+            let shaped = reader
                 .spatial_shapes
                 .get(&guid)
-                .zip(reader.world.world_pose(guid))
-                .and_then(|(shape, pose)| {
-                    let capsule = human_in_range(pose.position, pose.up, center, radius);
-                    match shape {
-                        SavedSpatialShape::Human => capsule,
-                        // An unbound native Sim link can still choose the default capsule.
-                        SavedSpatialShape::LittleDog(local) => {
-                            let body = box_in_range(pose.transform_point(*local), center, radius);
-                            (body == capsule).then_some(body).flatten()
-                        }
+                .zip(reader.world.world_pose(guid));
+            if shaped.is_none() {
+                let range = sight::unshaped_in_range(reader, guid, center, radius);
+                return (guid, range, query_visible, None);
+            }
+            let range = shaped.and_then(|(shape, pose)| {
+                let capsule = human_in_range(pose.position, pose.up, center, radius);
+                match shape {
+                    SavedSpatialShape::Human => capsule,
+                    // An unbound native Sim link can still choose the default capsule.
+                    SavedSpatialShape::LittleDog(local) => {
+                        let body = box_in_range(pose.transform_point(*local), center, radius);
+                        (body == capsule).then_some(body).flatten()
                     }
-                });
+                }
+            });
             let node = reader
                 .spatial_shapes
                 .get(&guid)
