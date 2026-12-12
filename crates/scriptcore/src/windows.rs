@@ -1649,40 +1649,6 @@ pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: 
 const SCENE_WINDOW_ID: u32 = 0x034b_248b;
 const SCENE_CUSTOM_CONTROL: u32 = 0x0423_6c67;
 
-/// `0x5150B0` (slot `0xF0`): moves a child to the end of its parent's
-/// list, or a leading child (flag `0x40`) before the first other child.
-fn bring_to_front(registry: &mut WindowRegistry, parent: u32, child: u32) {
-    let leading = registry
-        .windows
-        .get(&child)
-        .is_some_and(|window| window.flags & LEADING_CHILD != 0);
-    let Some(siblings) = registry.windows.get(&parent).map(|w| w.children.clone()) else {
-        return;
-    };
-    let Some(from) = siblings.iter().position(|&sibling| sibling == child) else {
-        return;
-    };
-    let mut order = siblings;
-    order.remove(from);
-    let to = if leading {
-        order
-            .iter()
-            .position(|sibling| {
-                registry
-                    .windows
-                    .get(sibling)
-                    .map_or(true, |window| window.flags & LEADING_CHILD == 0)
-            })
-            .unwrap_or(order.len())
-    } else {
-        order.len()
-    };
-    order.insert(to, child);
-    if let Some(window) = registry.windows.get_mut(&parent) {
-        window.children = order;
-    }
-}
-
 /// `GameUtils_InitSceneWindowImpl` (`0xEC1600`) with the display mode's
 /// size. Returns the scene window, or None when a step is not modelled.
 fn init_scene_with(
@@ -1699,9 +1665,10 @@ fn init_scene_with(
         registry.windows.get_mut(&scene)?.custom = SCENE_CUSTOM_CONTROL;
         scene
     };
-    // Slot `0xDC` (`0x514FA0`) and slot `0xF0` of the main window.
+    // Slot `0xDC` (`0x514FA0`) and slot `0xF0` (`0x5150B0`) of the main
+    // window.
     add_child(windows, events, MAIN_WINDOW, scene);
-    bring_to_front(&mut lock(windows), MAIN_WINDOW, scene);
+    lock(windows).move_draw_order(scene, false);
     #[allow(clippy::cast_precision_loss)]
     let area = [0.0, 0.0, width as f32, height as f32];
     if !set_rect_float_with(windows, events, scene, AREA_PROPERTY, area) {
@@ -2364,16 +2331,16 @@ mod tests {
     }
 
     #[test]
-    fn bring_to_front_keeps_leading_children_first() {
+    fn moving_back_keeps_leading_children_first() {
         let mut registry = WindowRegistry::new();
         let lead = registry.add_native(0, 0x10, true).unwrap();
         let first = registry.add_native(0, 0x11, false).unwrap();
         let second = registry.add_native(0, 0x12, false).unwrap();
         let order = |registry: &WindowRegistry| registry.windows[&MAIN_WINDOW].children.clone();
         let before = order(&registry);
-        bring_to_front(&mut registry, MAIN_WINDOW, first);
+        registry.move_draw_order(first, false).unwrap();
         assert_eq!(*order(&registry).last().unwrap(), first);
-        bring_to_front(&mut registry, MAIN_WINDOW, lead);
+        registry.move_draw_order(lead, false).unwrap();
         assert_eq!(order(&registry)[0], lead);
         assert!(before.contains(&second));
     }
