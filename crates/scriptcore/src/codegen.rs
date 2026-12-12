@@ -593,6 +593,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer],
                 "unsafe { crate::native::find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4) }",
             ),
+            ("ScriptCore.World", "World_FindGoodLocationForSpecialLotObject") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u64"), Pointer, Pointer],
+                "unsafe { crate::native::find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
             ("ScriptCore.World", "World_GetTerrainHeightImpl") => (
                 Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i8")],
                 "crate::saved_native_reader::terrain_height(_arg0, _arg1, _arg2 != 0)",
@@ -2281,6 +2285,13 @@ mod tests {
                 "i8",
                 json!([{"name": "object", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "kind", "kind": "u32"}, {"name": "place", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
                 "find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_FindGoodLocationForSpecialLotObject",
+                "i8",
+                json!([{"name": "object", "kind": "u64"}, {"name": "near", "kind": "u64"}, {"name": "lot", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
+                "find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4)",
             ),
             (
                 "ScriptCore.World",

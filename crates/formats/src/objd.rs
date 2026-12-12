@@ -29,6 +29,8 @@ pub struct Object {
     pub instance_name: String,
     pub price: f32,
     pub show_in_catalog: bool,
+    /// First word of the placement block: the object's placement flags.
+    pub object_flags: u32,
     /// Secondary OBJD flags introduced in version 0x1A, including snow exclusion.
     pub secondary_flags: u32,
     pub function_categories: u32,
@@ -48,6 +50,9 @@ pub struct Object {
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
     pub wall_placement: u32,
+    /// The last of the 64-bit masks before the build categories, which the
+    /// lot placement test reads with the word after the extended keys.
+    pub placement_masks: u64,
 }
 
 /// Observed in every installed catalog: both bits are set on windows, paintings, mirrors,
@@ -200,7 +205,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
-    body.skip(if version >= 0x1c { 24 } else { 16 })?;
+    body.skip(if version >= 0x1c { 16 } else { 8 })?;
+    let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
     let build_categories = body.word()?;
     let mut plants = keys
         .into_iter()
@@ -214,6 +220,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         instance_name,
         price,
         show_in_catalog,
+        object_flags,
         secondary_flags,
         function_categories,
         room_categories,
@@ -231,6 +238,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         materials,
         wall_cutouts,
         wall_placement,
+        placement_masks,
     })
 }
 

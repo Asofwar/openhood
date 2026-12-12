@@ -351,6 +351,31 @@ pub(super) unsafe fn write_route_path_start(
     }
 }
 
+/// `World_FindGoodLocationForSpecialLotObject`: the place and rotation of a
+/// lot's mailbox or trash can; null outputs are skipped.
+///
+/// Non-null pointers must be the Vector3 and Quaternion supplied by Mono.
+pub(super) unsafe fn find_special_lot_location(
+    object: u64,
+    near: u64,
+    lot: u64,
+    out_position: *mut core::ffi::c_void,
+    out_rotation: *mut core::ffi::c_void,
+) -> i8 {
+    let Some((position, rotation)) =
+        crate::saved_native_reader::special_lot::find_location(object, near, lot)
+    else {
+        return 0;
+    };
+    if !out_position.is_null() {
+        unsafe { out_position.cast::<[f32; 3]>().write_unaligned(position) };
+    }
+    if !out_rotation.is_null() {
+        unsafe { out_rotation.cast::<[f32; 4]>().write_unaligned(rotation) };
+    }
+    1
+}
+
 /// `World_FindPlaceOnRoad` (`0x78B330`): a null start position answers
 /// `false`; null outputs are skipped.
 ///

@@ -677,6 +677,30 @@ impl Roads {
         inset.iter().all(|value| value.is_finite()).then_some(inset)
     }
 
+    /// The edge facing the street: the one whose midpoint (world X, Z) lies
+    /// nearest its nearest road, a road whose tangent there is too short
+    /// leaving the midpoint out; ties keep the lower edge.
+    pub(crate) fn street_edge(&self, midpoints: [[f32; 2]; 4]) -> usize {
+        const MIN_TANGENT: f32 = 1e-5;
+        let mut best = (0, f32::MAX);
+        for (edge, midpoint) in midpoints.into_iter().enumerate() {
+            let Some((road, t)) = self.nearest_road(midpoint, 0) else {
+                continue;
+            };
+            let curve = &self.roads[road];
+            let tangent = curve.derivatives(t).0;
+            if tangent[1] * tangent[1] + tangent[0] * tangent[0] <= MIN_TANGENT {
+                continue;
+            }
+            let offset = sub(curve.polynomial(t), midpoint);
+            let distance = offset[1] * offset[1] + offset[0] * offset[0];
+            if distance < best.1 {
+                best = (edge, distance);
+            }
+        }
+        best.0
+    }
+
     /// Whether a bridge may hold the point: its curve's box holds it and the
     /// nearest curve point lies past an end, or within a road width. Such a
     /// place needs the bridge deck height, which OpenHood does not model.
@@ -1174,6 +1198,20 @@ mod places_tests {
         assert!(roads
             .places_on_road([15., 0., 3.], 4, 3, 0., |_, _| Some(1.), |_| Ok(true))
             .is_err());
+    }
+
+    #[test]
+    fn the_street_edge_is_the_midpoint_nearest_a_road() {
+        let roads = Roads::new(WorldRoads {
+            version: 13,
+            roads: vec![road([0., -5.], [30., -5.], Vec::new())],
+            ..WorldRoads::default()
+        });
+        let midpoints = [[15., 0.], [30., 10.], [15., 20.], [0., 10.]];
+        assert_eq!(roads.street_edge(midpoints), 0);
+        let far = [[15., 20.], [30., 10.], [15., 0.], [0., 10.]];
+        assert_eq!(roads.street_edge(far), 2);
+        assert_eq!(Roads::default().street_edge(midpoints), 0);
     }
 
     #[test]
