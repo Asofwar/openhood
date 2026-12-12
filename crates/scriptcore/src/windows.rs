@@ -498,7 +498,13 @@ impl WindowRegistry {
         };
         let old = window.actual;
         let new = self.placed(handle);
-        let children = window.children.clone();
+        // Without the window manager (`+0x30`) `0x514950` only copies the
+        // area.
+        let children = if window.attached {
+            window.children.clone()
+        } else {
+            Vec::new()
+        };
         if let Some(window) = self.windows.get_mut(&handle) {
             window.actual = new;
         }
@@ -1919,14 +1925,16 @@ fn set_uint32_with(
     true
 }
 
-/// Whether moving the window could reach a window procedure or a script
-/// handler of the area change (message 0xF): `0x514950` sends it through
-/// `0x50CA50` and relays out the children of an attached window.
+/// Whether moving an attached window could reach a procedure that
+/// OpenHood does not model or a script handler of the area change (message
+/// 0xF): `0x514950` sends it through `0x50CA50` and lays out the children
+/// again.
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
-    window.procedures
+    (window.procedures
+        && (window.layouts.is_empty() || window.layouts.contains(&LayoutProc::Other)))
         || window.events.contains(&AREA_CHANGE_MESSAGE)
         || window
             .children
@@ -1960,10 +1968,7 @@ fn set_rect_float_with(
         Family::Button => true,
         Family::Grid | Family::Scrollbar | Family::Other => return false,
     };
-    // The area of a window with procedures is not known, and an attached
-    // window's move reaches procedures and handlers that OpenHood does not
-    // lay out.
-    if window.procedures || (window.attached && area_reaches_procedures(&registry, handle)) {
+    if window.attached && area_reaches_procedures(&registry, handle) {
         return false;
     }
     let Some(window) = registry.windows.get_mut(&handle) else {
@@ -2355,6 +2360,53 @@ mod tests {
         center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn setting_the_area_of_a_laid_out_window_runs_its_layouts() {
+        let mut registry = WindowRegistry::new();
+        registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((800, 600)));
+        let layer = registry.add_native(0, 0x10, false).unwrap();
+        let mut make = |layouts: Vec<LayoutProc>| {
+            let (handle, _) = registry.create(WINDOW_CLASS).unwrap();
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 100.0, 50.0]));
+            window.procedures = !layouts.is_empty();
+            window.layouts = layouts;
+            handle
+        };
+        let panel = make(Vec::new());
+        let icon = make(vec![LayoutProc::Simple(9)]);
+        let other = make(Vec::new());
+        let hud = make(vec![LayoutProc::Other]);
+        registry.insert_child(panel, icon).unwrap();
+        registry.insert_child(other, hud).unwrap();
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        add_child(&windows, &events, layer, panel);
+        add_child(&windows, &events, layer, other);
+        // The right anchor moves the area by the parent's width.
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            icon,
+            AREA_PROPERTY,
+            [-24.0, 11.0, 4.0, 39.0]
+        ));
+        assert_eq!(
+            lock(&windows).windows[&icon].actual,
+            Some([76.0, 11.0, 104.0, 39.0])
+        );
+        // A child with a procedure that OpenHood does not model.
+        assert!(!set_rect_float_with(
+            &windows,
+            &events,
+            other,
+            AREA_PROPERTY,
+            [1.0, 1.0, 2.0, 2.0]
+        ));
     }
 
     #[test]
@@ -2922,10 +2974,11 @@ mod tests {
             ]
         );
 
-        // A grid moves with its own slot, a window with procedures by them,
-        // and an attached window whose child has procedures relays it out.
+        // A grid moves with its own slot. A detached window only copies the
+        // area, and an attached window whose child has procedures that
+        // OpenHood does not model lays it out again.
         assert!(!area(grid, [0.0; 4]));
-        assert!(!area(anchored, [0.0; 4]));
+        assert!(area(anchored, [0.0; 4]));
         add_child(&windows, &events, button, anchored);
         assert!(!area(button, [0.0; 4]));
         assert!(!text(grid, 0xeec1_b002, "x"));
