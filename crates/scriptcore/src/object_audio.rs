@@ -188,32 +188,33 @@ fn suppressed(error: &anyhow::Error) -> bool {
 
 pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
     let event = audio_tuning::event_key(name);
-    // A separately supplied property set or a name modifier can replace the event.
+    // A separately supplied property set replaces the event. Name
+    // modifiers have already rewritten an object sound's name.
     if !vfs
         .instance_matches(PROPERTY_SET, event.instance)
         .is_empty()
     {
         return Ok(EventStream::Unsupported);
     }
-    let modifiers = audio_tuning::event_key("modifiers");
-    for candidate in vfs
-        .iter_type(modifiers.type_id)
-        .filter(|r| r.tgi().instance == modifiers.instance)
-    {
-        match vfs.read(&candidate) {
-            Ok(bytes) if audio_tuning::has_modifier(&bytes, name)? => {
-                return Ok(EventStream::Unsupported)
-            }
-            Ok(_) => {}
-            Err(error) if suppressed(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
     Ok(match catalog_record(vfs, event)? {
         CatalogRecord::Present(resource, _) => EventStream::Present(resource),
         CatalogRecord::Deleted => EventStream::Deleted,
         CatalogRecord::Missing => EventStream::Unsupported,
     })
+}
+
+/// The audio `modifiers` table, found like an event record; `None` when no
+/// copy loads.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn modifiers_table(vfs: &Vfs) -> Result<Option<audio_tuning::Modifiers>> {
+    Ok(
+        match catalog_search(vfs, audio_tuning::event_key("modifiers"), |bytes| {
+            audio_tuning::Modifiers::parse(bytes).ok()
+        })? {
+            CatalogRecord::Present(_, table) => Some(table),
+            CatalogRecord::Deleted | CatalogRecord::Missing => None,
+        },
+    )
 }
 
 /// An audio record found by the catalog search.
