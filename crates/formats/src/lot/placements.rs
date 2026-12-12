@@ -154,6 +154,8 @@ pub struct Placement<'a> {
     pub animation_controller_count: usize,
     /// Track priorities of the saved slots whose root controller is non-null.
     pub animation_tracks: Vec<u32>,
+    /// NOBJ indices of the drivers listed by the SACS component (`0x94EBC0`).
+    pub sacs_drivers: Vec<i32>,
     /// Key ordinals stored by the Sim component: the current outfit and a second key.
     pub sim_outfit_refs: Option<[u16; 2]>,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
@@ -337,6 +339,7 @@ impl<'a> Placements<'a> {
             let mut animation_ref = None;
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
+            let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
             let mut visual_state_flags = None;
@@ -424,6 +427,9 @@ impl<'a> Placements<'a> {
                     (0xc602_cd31, 0) => {
                         read_plant_group(&mut reader, keys).map(|value| plants = value)
                     }
+                    (SACS_COMPONENT, 0x101) => {
+                        read_sacs(&mut reader).map(|value| sacs_drivers = value)
+                    }
                     _ => skip_component(&mut reader, *hash, version),
                 };
                 decoded.map_err(|source| Error::Component {
@@ -449,6 +455,7 @@ impl<'a> Placements<'a> {
                 animation_ref,
                 animation_controller_count,
                 animation_tracks,
+                sacs_drivers,
                 sim_outfit_refs,
                 visual_state,
                 visual_state_flags,
@@ -693,19 +700,29 @@ fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocat
     Ok(location)
 }
 
+/// `0x94EBC0`: each row holds `columns` words the loader discards and then
+/// the NOBJ index of a driver it adds to the component's list.
+fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
+    reader.skip(2)?;
+    let marker = reader.array::<1>()?[0];
+    let (columns, rows) = if marker == u8::MAX {
+        (reader.array::<1>()?[0], reader.count()?)
+    } else {
+        (marker, usize::from(reader.array::<1>()?[0]))
+    };
+    rows.checked_mul((usize::from(columns) + 1) * 4)
+        .filter(|size| *size <= reader.remaining().len())
+        .ok_or(Error::Invalid("lot object SACS array size"))?;
+    (0..rows)
+        .map(|_| {
+            reader.skip(usize::from(columns) * 4)?;
+            Ok(i32::from_le_bytes(reader.array()?))
+        })
+        .collect()
+}
+
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
-        (SACS_COMPONENT, 0x101) => {
-            reader.skip(2)?;
-            let marker = reader.array::<1>()?[0];
-            let (columns, rows) = if marker == u8::MAX {
-                (reader.array::<1>()?[0], reader.count()?)
-            } else {
-                (marker, usize::from(reader.array::<1>()?[0]))
-            };
-            rows.checked_mul((usize::from(columns) + 1) * 4)
-                .ok_or(Error::Invalid("lot object SACS array size"))?
-        }
         (0x3fc4_0859, 2) => 0,
         (0x80d9_1e9e, 3) => {
             reader.skip(2)?;
@@ -1025,6 +1042,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_driver_index_at_the_end_of_each_sacs_row() {
+        // Short form: two skipped bytes, one column, two rows.
+        let mut data = vec![0, 0, 1, 2];
+        for word in [0x1111_1111_u32, 7, 0x2222_2222, u32::MAX] {
+            data.extend(word.to_le_bytes());
+        }
+        data.push(0xa7);
+        let mut reader = Reader::new(&data, "saved SACS");
+        assert_eq!(read_sacs(&mut reader).unwrap(), [7, -1]);
+        assert_eq!(reader.remaining(), [0xa7]);
+        assert!(read_sacs(&mut Reader::new(&data[..data.len() - 2], "saved SACS")).is_err());
+
+        // Long form: marker 0xFF, the column count and a 32-bit row count.
+        let mut data = vec![0, 0, 0xff, 0];
+        data.extend(1_u32.to_le_bytes());
+        data.extend(3_u32.to_le_bytes());
+        assert_eq!(
+            read_sacs(&mut Reader::new(&data, "saved SACS")).unwrap(),
+            [3]
+        );
+    }
+
+    #[test]
     fn empty_saved_model_preset_ends_at_the_material_length() {
         let mut data: Vec<_> = [2u32, 2, 0]
             .into_iter()
@@ -1133,6 +1173,7 @@ mod tests {
             animation_ref: None,
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
+            sacs_drivers: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,
             visual_state_flags: None,

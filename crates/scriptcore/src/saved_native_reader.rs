@@ -190,6 +190,12 @@ struct Reader {
     object_handles: HashMap<u32, usize>,
     #[cfg(any(native_stubs, test))]
     runtime_drivers: HashMap<u32, SavedDriver>,
+    /// Host object whose SACS component lists each runtime driver (`0x94EB60`).
+    #[cfg(any(native_stubs, test))]
+    runtime_driver_hosts: HashMap<u32, u64>,
+    /// NOBJ indices of the saved drivers each SACS component lists.
+    #[cfg(native_stubs)]
+    sacs_drivers: HashMap<u64, Vec<i32>>,
     #[cfg(any(native_stubs, test))]
     runtime_graphs: HashMap<Tgi, Arc<GraphDefinitions>>,
     pending_sacs_entries: Vec<u32>,
@@ -495,6 +501,10 @@ impl SavedNativeReader {
             #[cfg(any(native_stubs, test))]
             runtime_drivers: HashMap::new(),
             #[cfg(any(native_stubs, test))]
+            runtime_driver_hosts: HashMap::new(),
+            #[cfg(native_stubs)]
+            sacs_drivers: HashMap::new(),
+            #[cfg(any(native_stubs, test))]
             runtime_graphs: HashMap::new(),
             pending_sacs_entries: Vec::new(),
             resolved: BTreeMap::new(),
@@ -576,6 +586,21 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        Ok(())
+    }
+
+    /// Installs the saved driver lists of the SACS components.
+    #[cfg(native_stubs)]
+    pub(crate) fn set_sacs_drivers(&self, drivers: HashMap<u64, Vec<i32>>) -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+        readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == self.handle)
+            .context("saved native reader was unmounted")?
+            .sacs_drivers = drivers;
         Ok(())
     }
 
@@ -1358,6 +1383,7 @@ fn acquire_driver_with(
     let driver = SavedDriver::new_runtime(key, graph, priority);
     let handle = (u32::from(DRIVER_TAG) << 24) | slot;
     reader.runtime_drivers.insert(handle, driver);
+    reader.runtime_driver_hosts.insert(handle, host);
     *last_object_slot = slot;
     handle
 }
@@ -1384,6 +1410,7 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
             if expected_tag == u32::from(DRIVER_TAG)
                 && reader.runtime_drivers.remove(&handle).is_some()
             {
+                reader.runtime_driver_hosts.remove(&handle);
                 return;
             }
             reader.object_handles.remove(&handle);
@@ -1800,7 +1827,6 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
         "saved object destruction requires an initializing or published world"
     );
-    ensure!(!object.sacs, "saved SACS owner needs its native teardown");
     ensure!(
         !reader
             .routing
@@ -1813,10 +1839,14 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         "saved room marker needs its native teardown"
     );
     let remove_proxy = object.managed_record.is_some();
+    let sacs = object.sacs;
     ensure!(
         reader.world.remove_saved_leaf(handle),
         "saved object has attached children"
     );
+    if sacs {
+        release_sacs_drivers(reader, guid);
+    }
     reader.sounds.remove_owner(guid);
     reader.locations.remove(&guid);
     reader.inventory_managers.remove(&guid);
@@ -1831,6 +1861,27 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.reset_requests.remove(&guid);
     reader.unmanaged.remove(&guid);
     Ok(Some(remove_proxy))
+}
+
+/// Event 6 of the SACS component (`0x94E8D0`) drops the component's
+/// reference to each listed driver and unregisters the driver's handle
+/// (tag `0x20`), so the handles managed code still holds stop resolving.
+#[cfg(native_stubs)]
+fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
+    let saved = reader.sacs_drivers.remove(&guid).unwrap_or_default();
+    let released =
+        |ordinal: &usize| i32::try_from(*ordinal).is_ok_and(|index| saved.contains(&index));
+    reader
+        .object_handles
+        .retain(|handle, ordinal| *handle >> 24 != u32::from(DRIVER_TAG) || !released(ordinal));
+    let hosts = &mut reader.runtime_driver_hosts;
+    reader.runtime_drivers.retain(|handle, _| {
+        let hosted = hosts.get(handle) == Some(&guid);
+        if hosted {
+            hosts.remove(handle);
+        }
+        !hosted
+    });
 }
 
 #[cfg(any(native_stubs, test))]
@@ -5297,6 +5348,23 @@ mod tests {
         release_object(route, 0x25);
         assert!(with_route(route, |_| ()).is_none());
         assert!(with_route(other_route, |_| ()).is_some());
+        #[cfg(native_stubs)]
+        {
+            // Destroying a SACS owner releases the saved drivers its component
+            // lists and the runtime drivers acquired on it, and nothing else.
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.sacs_drivers.insert(guid, vec![-1, 1]);
+            release_sacs_drivers(reader, guid + 1);
+            assert!(reader.runtime_drivers.contains_key(&other));
+            assert!(reader.object_handles.contains_key(&driver));
+            release_sacs_drivers(reader, guid);
+            assert!(reader.runtime_drivers.is_empty());
+            assert!(reader.runtime_driver_hosts.is_empty());
+            assert!(!reader.object_handles.contains_key(&driver));
+            assert!(reader.object_handles.contains_key(&other_route));
+            assert!(!reader.sacs_drivers.contains_key(&guid));
+        }
         let mut next = None;
         let uncached = Tgi { group: 3, ..jazz };
         assert_eq!(

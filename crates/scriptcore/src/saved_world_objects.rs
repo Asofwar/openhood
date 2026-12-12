@@ -59,6 +59,9 @@ pub(crate) struct SavedWorldObject {
     pub(crate) spatial: NativeSpatialComponents,
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
+    /// NOBJ indices of the drivers the saved SACS component lists.
+    #[cfg(native_stubs)]
+    pub(crate) sacs_drivers: Vec<i32>,
     pub(crate) audio: bool,
     #[cfg(native_stubs)]
     pub(crate) effect: bool,
@@ -356,6 +359,8 @@ fn join_placement(
                 .is_some_and(|flags| flags & 1 != 0),
         },
         sacs: prefix.components.contains(&lot::SACS_COMPONENT),
+        #[cfg(native_stubs)]
+        sacs_drivers: placement.sacs_drivers.clone(),
         audio: prefix.components.contains(&0x3fc4_0859),
         #[cfg(native_stubs)]
         effect: prefix.components.contains(&0x80d9_1e9e),

@@ -2780,6 +2780,14 @@ fn stage_native_world(
         handles.set_visual_bindings(bindings, animation_rigs)?;
     }
     handles.set_refreshed_lots(refreshed_lots)?;
+    handles.set_sacs_drivers(
+        saved
+            .objects
+            .iter()
+            .filter(|object| object.sacs)
+            .map(|object| (object.guid, object.sacs_drivers.clone()))
+            .collect(),
+    )?;
     handles.set_components(
         saved
             .objects
