@@ -43,7 +43,9 @@ pub(crate) mod world;
 pub(crate) mod world_candidate;
 pub(crate) mod world_filter;
 pub(crate) mod world_lot;
+pub(crate) mod world_lot_goals;
 pub(crate) mod world_portals;
+pub(crate) mod world_space;
 
 #[cfg(test)]
 mod mock;
