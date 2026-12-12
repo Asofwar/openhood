@@ -215,6 +215,31 @@ struct Window {
     /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
     /// (`0x538BD0`).
     scroll_target: i32,
+    /// The grid's scroll and selection state (`0x52B2D0`).
+    grid: GridState,
+}
+
+/// Grid fields that only `UIManager_GridGenericImpl` reaches, as the grid
+/// constructor (`0x52B2D0`) sets them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridState {
+    /// The selection rule and the most cells selected (`+0x30C`, `+0x310`):
+    /// 1 and `0x7FFFFFFF`.
+    selection: [i32; 2],
+    /// The first visible column and row (`+0x2A8`, `+0x2B0`): 0.
+    first: [i32; 2],
+    /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
+    offset: [f32; 2],
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            selection: [1, i32::MAX],
+            first: [0; 2],
+            offset: [0.0; 2],
+        }
+    }
 }
 
 impl Window {
@@ -505,6 +530,7 @@ impl Window {
             native: false,
             loaded_state: dirty,
             scroll_target: 0,
+            grid: GridState::default(),
         }
     }
 }
@@ -1675,6 +1701,194 @@ pub(crate) unsafe fn window_screen_transform_into(
     known
 }
 
+const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
+const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
+const GRID_DEFAULT_COLUMN_WIDTH_PROPERTY: u32 = 0xeec2_b00c;
+const GRID_COLUMN_COUNT_PROPERTY: u32 = 0xeec2_b00e;
+const GRID_ROW_COUNT_PROPERTY: u32 = 0xeec2_b00f;
+/// `GridFlags` from the grid constructor (`0x52B2D0`, `+0x254`).
+const GRID_DEFAULT_FLAGS: u32 = 0x0801_9be6;
+const GRID_DRAW_PAST_LAST_COLUMN: u32 = 0x8000;
+const GRID_DRAW_PAST_LAST_ROW: u32 = 0x1_0000;
+const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
+
+/// The operations of `UIManager_GridGenericImpl` (`0x77C030`, jump table
+/// `0x77C950` indexed by the operation minus one) that OpenHood models.
+const GRID_SCROLL_TO_CELL: u32 = 7;
+const GRID_SET_SELECTION_RULE: u32 = 8;
+const GRID_CLEAR_ALL_CELLS: u32 = 13;
+const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
+
+/// `cvttss2si`: the integer part, or `0x80000000` when it does not fit.
+fn truncate_to_i32(value: f32) -> i32 {
+    if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+/// `fistp qword` with truncation, of which the low half is kept.
+fn truncate_to_low_u32(value: f32) -> u32 {
+    if value.is_nan() || value >= 9.223_372e18 || value < -9.223_372e18 {
+        0
+    } else {
+        value as i64 as u32
+    }
+}
+
+/// `0x524F50` (column) and `0x524FE0` (row): the smooth offset goes to
+/// zero, and a new first cell is clamped below the count when the grid
+/// draws past its last cell, and otherwise below the last cell plus one
+/// (`0x527D80`). The cell table is empty, because placing cells is not
+/// modelled, so that bound is 1. The row is also kept from going below
+/// zero.
+fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, past: bool) {
+    grid.offset[axis] = 0.0;
+    if cell == grid.first[axis] {
+        return;
+    }
+    let limit = if past {
+        (count > 0 && count != -1).then_some(count)
+    } else {
+        Some(1)
+    };
+    if let Some(limit) = limit {
+        if cell >= limit {
+            cell = limit - 1;
+        }
+    }
+    if axis == 1 && cell <= 0 {
+        cell = 0;
+    }
+    grid.first[axis] = cell;
+}
+
+/// `UIManager_GridGenericImpl` (`0x77C030`): the grid interface
+/// (`0xAF1EE902`, at `+0x250`) of the window runs the operation and the
+/// call returns its result. A handle without a grid or an operation out of
+/// range returns false, as in TS3W. `None` means the operation or state is
+/// not modelled. Window redraws (slot `0x90`, `0x513C20`) only mark the
+/// window dirty and send nothing.
+fn grid_generic_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    operation: u32,
+    first: &mut i32,
+    second: &mut i32,
+    third: &mut u32,
+) -> Option<bool> {
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return Some(false);
+    };
+    if window.class != GRID_CLASS || window.factory {
+        return Some(false);
+    }
+    if !(1..=50).contains(&operation) {
+        return Some(false);
+    }
+    let word = |window: &Window, property, default| {
+        window
+            .properties
+            .get(&property)
+            .and_then(PropertyValue::word)
+            .unwrap_or(default)
+    };
+    let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+    match operation {
+        // `0x523B20`: stores both, then clears the selection (`0x527D30`),
+        // which is empty because selecting is not modelled.
+        GRID_SET_SELECTION_RULE => {
+            window.grid.selection = [*first, *second];
+            Some(true)
+        }
+        // `0x5253C0`: an empty cell table (`0x527D80` finds no cell)
+        // leaves the grid as it is.
+        GRID_CLEAR_ALL_CELLS => Some(true),
+        // `0x523AD0`: the column (`0x524F50`), then the row (`0x524FE0`).
+        // TS3W returns the low byte of whatever the last call left in
+        // `eax` (a pointer or window flags); the bridge returns true.
+        GRID_SCROLL_TO_CELL => {
+            let columns = word(window, GRID_COLUMN_COUNT_PROPERTY, u32::MAX) as i32;
+            let rows = word(window, GRID_ROW_COUNT_PROPERTY, u32::MAX) as i32;
+            grid_scroll_to(
+                &mut window.grid,
+                0,
+                *first,
+                columns,
+                flags & GRID_DRAW_PAST_LAST_COLUMN != 0,
+            );
+            grid_scroll_to(
+                &mut window.grid,
+                1,
+                *second,
+                rows,
+                flags & GRID_DRAW_PAST_LAST_ROW != 0,
+            );
+            Some(true)
+        }
+        // `0x530D50` with true, smooth scrolling: the cell area width
+        // (slot `0x1C`, `0x5243C0`: the area in use less the gutters), the
+        // width of the columns up to the last cell (none) and the width of
+        // the first visible column (`0x52DFD0`: no width of its own, so
+        // `DefaultColumnWidth`).
+        GRID_VERTICAL_SCROLL_METRICS if flags & GRID_SMOOTH_SCROLLING != 0 => {
+            let area = window.actual?;
+            let gutters = match window.properties.get(&GRID_GUTTERS_PROPERTY) {
+                Some(PropertyValue::Rect(rect)) => *rect,
+                Some(_) => return None,
+                None => [5.0; 4],
+            };
+            let width = match window.properties.get(&GRID_DEFAULT_COLUMN_WIDTH_PROPERTY) {
+                Some(PropertyValue::Float(width)) => *width,
+                Some(_) => return None,
+                None => 100.0,
+            };
+            let visible = ((area[2] - area[0]) - gutters[2]) - gutters[0];
+            *first = truncate_to_i32(visible);
+            *second = truncate_to_i32(0.0);
+            *third = truncate_to_low_u32(width);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// # Safety
+///
+/// Each pointer must be null or valid for one value of its type.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn grid_generic_from(
+    handle: u32,
+    operation: u32,
+    first: *mut core::ffi::c_void,
+    second: *mut core::ffi::c_void,
+    third: *mut core::ffi::c_void,
+) -> Option<i8> {
+    let read = |pointer: *mut core::ffi::c_void| {
+        if pointer.is_null() {
+            0
+        } else {
+            unsafe { pointer.cast::<i32>().read_unaligned() }
+        }
+    };
+    let (mut a, mut b, mut c) = (read(first), read(second), read(third) as u32);
+    let result = grid_generic_with(
+        &mut lock(&WINDOWS),
+        handle,
+        operation,
+        &mut a,
+        &mut b,
+        &mut c,
+    )?;
+    for (pointer, value) in [(first, a), (second, b), (third, c as i32)] {
+        if !pointer.is_null() {
+            unsafe { pointer.cast::<i32>().write_unaligned(value) };
+        }
+    }
+    Some(i8::from(result))
+}
+
 /// Image types with their own reader (`0x1089780`, compared without the
 /// two low bits by `0xD63980`).
 const READER_IMAGE_TYPES: [u32; 24] = [
@@ -2642,6 +2856,59 @@ mod tests {
         center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn grids_answer_the_item_grid_operations_as_ts3w_does() {
+        let mut registry = WindowRegistry::new();
+        let (grid, _) = registry.create(GRID_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        let call = |registry: &mut WindowRegistry, handle, operation, a: i32, b: i32| {
+            let (mut a, mut b, mut c) = (a, b, 7);
+            let result = grid_generic_with(registry, handle, operation, &mut a, &mut b, &mut c);
+            (result, a, b, c)
+        };
+        // Not a grid, or an operation out of range: false.
+        assert_eq!(call(&mut registry, plain, 8, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 0, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 51, 0, 1), (Some(false), 0, 1, 7));
+        assert_eq!(call(&mut registry, grid, 8, 2, 1), (Some(true), 2, 1, 7));
+        assert_eq!(registry.windows[&grid].grid.selection, [2, 1]);
+        assert_eq!(call(&mut registry, grid, 13, 0, 0), (Some(true), 0, 0, 7));
+        // The constructor's flags have no smooth scrolling.
+        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
+        // An item grid: smooth scrolling, gutters 2 and columns 250 wide.
+        let window = registry.windows.get_mut(&grid).unwrap();
+        window
+            .properties
+            .insert(GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(0x0201_1980));
+        window
+            .properties
+            .insert(GRID_GUTTERS_PROPERTY, PropertyValue::Rect([2.0; 4]));
+        window.properties.insert(
+            GRID_DEFAULT_COLUMN_WIDTH_PROPERTY,
+            PropertyValue::Float(250.5),
+        );
+        window
+            .properties
+            .insert(GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(3));
+        assert_eq!(call(&mut registry, grid, 50, 0, 0).0, None);
+        registry.windows.get_mut(&grid).unwrap().actual = Some([10.0, 0.0, 514.7, 150.0]);
+        assert_eq!(
+            call(&mut registry, grid, 50, 9, 9),
+            (Some(true), 500, 0, 250)
+        );
+        // Columns stop below the last cell plus one; rows below the count
+        // when the grid draws past its last row.
+        registry.windows.get_mut(&grid).unwrap().grid.offset = [3.0, 4.0];
+        assert_eq!(call(&mut registry, grid, 7, 5, 5), (Some(true), 5, 5, 7));
+        let state = registry.windows[&grid].grid;
+        assert_eq!((state.first, state.offset), ([0, 2], [0.0; 2]));
+        call(&mut registry, grid, 7, -4, -4);
+        assert_eq!(registry.windows[&grid].grid.first, [-4, 0]);
+        assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
+        assert_eq!(truncate_to_i32(-2.9), -2);
+        assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
     }
 
     #[test]

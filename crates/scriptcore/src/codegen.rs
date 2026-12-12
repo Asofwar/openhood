@@ -1366,6 +1366,11 @@ fn native_forwarder(
             &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
             "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
         ),
+        ("ScriptCore.UIManager", "UIManager_GridGenericImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer],
+            "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
+        ),
         ("ScriptCore.UIManager", "UIManager_LoadUIImageImpl") => (
             Scalar("u32"),
             &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
@@ -2611,6 +2616,19 @@ mod tests {
                     {"name": "s", "kind": "i32"}
                 ]),
                 "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+            ),
+            (
+                "UIManager_GridGenericImpl",
+                "i8",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "o", "kind": "u32"},
+                    {"name": "a", "kind": "ptr"},
+                    {"name": "b", "kind": "ptr"},
+                    {"name": "c", "kind": "ptr"},
+                    {"name": "d", "kind": "ptr"}
+                ]),
+                "if let Some(result) = unsafe { crate::windows::grid_generic_from(_arg0, _arg1, _arg2, _arg3, _arg4) } { result } else { crate::saved_native_reader::record_initialization_stub(\"UIManager_GridGenericImpl\"); 0 }",
             ),
             (
                 "UIManager_LoadUIImageImpl",
