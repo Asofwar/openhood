@@ -123,6 +123,32 @@ pub extern "system" fn oh_save_begin_pending_adds(handle: u32) -> i32 {
     i32::from(saved_native_reader::begin_pending_adds(handle))
 }
 
+/// Records the order in which `PendingAdds` moved the pending objects into
+/// the simulator's object table.
+///
+/// # Safety
+///
+/// `guids` must point to `count` readable GUIDs.
+#[no_mangle]
+pub unsafe extern "system" fn oh_save_set_publication_order(
+    handle: u32,
+    guids: *const u64,
+    count: i32,
+) -> i32 {
+    let Ok(count) = usize::try_from(count) else {
+        return 0;
+    };
+    if guids.is_null() && count != 0 {
+        return 0;
+    }
+    let moved = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(guids, count) }
+    };
+    i32::from(saved_native_reader::set_publication_order(handle, moved))
+}
+
 /// Advances the SACS phase of the next simulated step in the scoped save probe.
 #[no_mangle]
 pub extern "system" fn oh_save_update_sacs() -> u64 {

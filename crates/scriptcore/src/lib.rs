@@ -143,6 +143,8 @@ mod saved_world_objects;
 mod saved_world_routing;
 #[cfg(any(native_stubs, test))]
 mod scene_ray;
+#[cfg(native_stubs)]
+mod simulator_table;
 #[cfg(any(native_stubs, test))]
 mod sky_time;
 #[cfg(native_stubs)]

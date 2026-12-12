@@ -47,6 +47,8 @@ namespace OpenHood.Compat
             internal uint Reader;
             internal bool Prepared;
             internal Dictionary<ulong, object> Promoted;
+            // PendingAdds inserts these into the simulator's object table in this order.
+            internal readonly List<ulong> Published = new List<ulong>();
             internal Exception LookupFailure;
             internal bool InitializingSavedObjects;
             internal int QueriesWaitingForSavedPostLoad;
@@ -163,6 +165,9 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_begin_pending_adds", ExactSpelling = true)]
         private static extern int BeginSavedPendingAdds(uint nativeReaderHandle);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_set_publication_order", ExactSpelling = true)]
+        private static extern int SetSavedPublicationOrder(uint nativeReaderHandle, ulong[] guids, int count);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_completion_payload", ExactSpelling = true)]
         private static extern long SaveCompletionPayload(uint nativeReaderHandle);
@@ -1085,6 +1090,9 @@ namespace OpenHood.Compat
             ResourceBridge.CheckFailures();
             if (CanPostLoad(nativeReaderHandle) != 1)
                 throw new InvalidOperationException("PendingAdds requested an unsupported native operation.");
+            ulong[] published = scope.Published.ToArray();
+            if (SetSavedPublicationOrder(nativeReaderHandle, published, published.Length) != 1)
+                throw new InvalidOperationException("The saved native reader rejected the PendingAdds publication order.");
             scope.Readiness.CompletePublished(boundOrder);
             Stage("completed saved PendingAdds (" + scope.Promoted.Count + " saved proxies, "
                 + created + " existing created proxies, " + parked + " new parked workers)");
@@ -1118,6 +1126,7 @@ namespace OpenHood.Compat
                     proxy = FindCreatedProxy(scope, id, out ready);
                     if (!ready || proxy == null || scope.Target.GetValue(proxy, null) == null)
                         throw new InvalidOperationException("Created proxy is unavailable in PendingAdds: " + id.ToString("X16") + ".");
+                    scope.Published.Add(id);
                     ++created;
                     continue;
                 }
@@ -1129,6 +1138,7 @@ namespace OpenHood.Compat
                 scope.Target.GetValue(proxy, null);
                 lock (scope.Proxies)
                     scope.Promoted.Add(id, proxy);
+                scope.Published.Add(id);
                 register(id, proxy);
             }
             return created;

@@ -119,6 +119,10 @@ struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
     pending_adds_started: bool,
+    /// Position of each object in the simulator's object table (`+0x1660`)
+    /// after `PendingAdds` moved the pending objects into it.
+    #[cfg(native_stubs)]
+    published_positions: HashMap<u64, usize>,
     #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
@@ -437,6 +441,8 @@ impl SavedNativeReader {
             handle,
             #[cfg(native_stubs)]
             pending_adds_started: false,
+            #[cfg(native_stubs)]
+            published_positions: HashMap::new(),
             #[cfg(native_stubs)]
             sounds: {
                 let mut sounds = oh_audio::ObjectSounds::default();
@@ -1844,6 +1850,35 @@ pub(super) fn begin_pending_adds(handle: u32) -> bool {
     }
     reader.pending_adds_started = true;
     true
+}
+
+/// The second loop of `PendingAdds` (`0xD80BC0`) walks the pending table
+/// (`+0x1680`) by buckets and inserts each object into the object table
+/// (`+0x1660`), which is empty until then. `moved` is that walk.
+#[cfg(native_stubs)]
+pub(super) fn set_publication_order(handle: u32, moved: &[u64]) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == handle && reader.pending_adds_started)
+    else {
+        return false;
+    };
+    if !reader.published_positions.is_empty() {
+        return false;
+    }
+    let Some(order) = crate::simulator_table::iteration_order(moved) else {
+        return false;
+    };
+    reader.published_positions = order
+        .into_iter()
+        .enumerate()
+        .map(|(position, guid)| (guid, position))
+        .collect();
+    reader.published_positions.len() == moved.len()
 }
 
 #[cfg(native_stubs)]
@@ -4425,25 +4460,37 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
 /// `Query_GetObjects` (`0x749630`) asks the simulator (`+0xC0`, `0xD798F0`)
 /// without a candidate list. It then walks its hash tables of published
 /// objects (`+0x1658`) and of objects waiting to be added (`+0x1678`), in
-/// bucket order. OpenHood does not keep that order, so it answers only when
-/// at most one object has the type.
+/// bucket order. The objects `PendingAdds` published keep the order of the
+/// object table; any other object is uncertain, because OpenHood does not
+/// keep the tables of later simulator steps.
 #[cfg(native_stubs)]
 pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
     const ENTRY: &str = "Query_GetObjects";
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(candidates) = all_query_candidates() else {
+    let Some(mut candidates) = all_query_candidates() else {
         return std::ptr::null_mut();
     };
-    let matches =
-        candidates
-            .clone()
-            .result(type_token, ENTRY, QUERY_COUNT_LOOKUP.get().copied(), 0);
-    if matches > 1 {
-        record_unimplemented(ENTRY);
+    let Some(positions) = READERS.lock().ok().and_then(|readers| {
+        let reader = readers.active.as_ref()?;
+        Some(
+            candidates
+                .confirmed
+                .iter()
+                .map(|guid| reader.published_positions.get(guid).copied())
+                .collect::<Vec<_>>(),
+        )
+    }) else {
         return std::ptr::null_mut();
-    }
+    };
+    let (mut ordered, uncertain): (Vec<_>, Vec<_>) = std::mem::take(&mut candidates.confirmed)
+        .into_iter()
+        .zip(positions)
+        .partition(|(_, position)| position.is_some());
+    ordered.sort_unstable_by_key(|(_, position)| *position);
+    candidates.confirmed = ordered.into_iter().map(|(guid, _)| guid).collect();
+    candidates.uncertain = uncertain.into_iter().map(|(guid, _)| guid).collect();
     candidates.result(
         type_token,
         ENTRY,

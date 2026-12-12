@@ -521,6 +521,8 @@ public static class BootTraceTests
         boot.GetMethod("PublishSavedPendingAdds", statics).Invoke(null,
             new object[] { scope, new ulong[] { 1UL, 2UL }, register });
         Require(promoted.Count == 1 && promoted[0] == 2, "PendingAdds skips the deleted saved proxy");
+        var order = (List<ulong>)scopeType.GetField("Published", instance).GetValue(scope);
+        Require(order.Count == 1 && order[0] == 2, "PendingAdds records only the objects it publishes");
         var published = boot.GetMethod("FindPublishedSavedProxy", statics);
         object[] second = { scope, 2UL };
         var before = scopeType.GetField("Promoted", instance).GetValue(scope);
