@@ -79,11 +79,18 @@ fn repeated_points_keep_their_flags_and_look_past_the_run() {
     assert_eq!(out.nodes[0].direction, [dx, dy, 0., dx]);
     assert_eq!(out.nodes[1].flags, 0x30);
     assert_eq!(out.nodes[1].start_distance, length);
-    assert_eq!(out.nodes[1].direction, [0.0, 0.0, 1.0, 0.0]);
+    // Both copies look ahead to the same six-metre segment. Its normalized
+    // Z can differ from the mathematical unit vector by one f32 step.
+    let [_, _, dz, inverse_z] = crate::route_search::radial::normalize([0., 0., 6., 1.]);
+    let extension = 36. * inverse_z;
+    assert!((dz - 1.).abs() <= f32::EPSILON);
+    assert!((extension - 6.).abs() <= 6. * f32::EPSILON);
+    assert_eq!(out.nodes[1].direction, [0., 0., dz, 0.]);
     assert_eq!(out.nodes[1].length, 0.0);
+    assert_eq!(out.nodes[2].direction, out.nodes[1].direction);
     assert_eq!(out.nodes[2].start_distance, length);
-    assert_eq!(out.nodes[2].length, 6.0);
-    assert_eq!(out.length, length + 6.);
+    assert_eq!(out.nodes[2].length, extension);
+    assert_eq!(out.length, length + extension);
     assert_eq!(out.rotation, [0.0, 0.0, 0.0, 1.0]);
     let no_extension = build(
         &input,
