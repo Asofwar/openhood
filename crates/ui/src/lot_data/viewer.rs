@@ -672,10 +672,14 @@ fn prepare_open_lot(
             let roofs = parts.roof.as_ref().map(|roof| roof.lighting_roofs(&vfs));
             let (levels, sunny, issues) = rooms.lighting.finish(Some(&vfs), roofs.as_deref());
             structure_issues.extend(issues);
-            // The renderer shows level 0 (`0xAE6F0A`); the solver is not the
-            // active one and the global detail `0x1158B00` is not read yet.
+            // The renderer starts at the lot's saved display level; the
+            // viewed lot is the active one, so its solvers are active.
             lot_lighting = Some(oh_world::lot_lighting_job::LotLightingJob::new(
-                levels, &sunny, 0, false, 0,
+                levels,
+                &sunny,
+                parts.display_level,
+                true,
+                oh_world::lot_lighting::GLOBAL_DETAIL,
             ));
             wall_cutaways = rooms.wall_cutaways;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
