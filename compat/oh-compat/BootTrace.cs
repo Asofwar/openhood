@@ -41,6 +41,7 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal readonly List<ulong> CreatedOrder = new List<ulong>();
             internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
+            internal ulong RetiringWorker;
             internal WorldReadyBarrier Readiness;
             internal readonly SavedWorldActivation Activation = new SavedWorldActivation();
             internal object Household;
@@ -67,6 +68,7 @@ namespace OpenHood.Compat
         {
             internal readonly object Proxy;
             internal bool Ready;
+            internal bool RegisterOnLoad;
 
             internal CreatedProxy(object proxy)
             {
@@ -1148,6 +1150,12 @@ namespace OpenHood.Compat
                 int type = Convert.ToInt32(executeType.GetValue(proxy, null));
                 if (type >= 2 && type <= 4)
                 {
+                    if (!scope.Proxies.ContainsKey(id))
+                    {
+                        StartCreatedWorker(scope, id, proxy, simulate, type);
+                        ++parked;
+                        return;
+                    }
                     Thread worker = ManagedTaskBridge.StartParked(id,
                         (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
                     lock (scope.Workers)
@@ -1192,11 +1200,14 @@ namespace OpenHood.Compat
                 object proxy;
                 if (!scope.Proxies.TryGetValue(id, out proxy))
                 {
-                    bool ready;
-                    proxy = FindCreatedProxy(scope, id, out ready);
-                    if (!ready || proxy == null || scope.Target.GetValue(proxy, null) == null)
+                    CreatedProxy entry;
+                    lock (scope.Created)
+                        scope.Created.TryGetValue(id, out entry);
+                    if (entry == null || !entry.Ready || scope.Target.GetValue(entry.Proxy, null) == null)
                         throw new InvalidOperationException("Created proxy is unavailable in PendingAdds: " + id.ToString("X16") + ".");
                     scope.Published.Add(id);
+                    if (entry.RegisterOnLoad)
+                        register(id, entry.Proxy);
                     ++created;
                     continue;
                 }
@@ -1433,25 +1444,9 @@ namespace OpenHood.Compat
                     || !ReferenceEquals(targetProxy.GetValue(target, null), proxy)
                     || !Equals(objectId.GetValue(proxy, null), identity))
                     throw new InvalidOperationException("Stock object creation did not bind the new script proxy.");
-                if (Convert.ToInt32(executeType.GetValue(proxy, null)) != 1)
-                    throw new InvalidOperationException("This created script requires a task registration.");
-
-                lock (scope.Created)
-                {
-                    CreatedProxy current;
-                    if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
-                        || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
-                        return 0;
-                    entry.Ready = true;
-                    // This factory executes CreateLogic synchronously. The deferred native
-                    // creation path is a separate source of startup work.
-                    if (scope.Readiness != null)
-                        scope.Readiness.AddCreated(guid, false);
-                    if (Volatile.Read(ref scope.InitializingSavedObjects))
-                        scope.CreatedOrder.Add(guid);
-                    published = true;
-                    return 1;
-                }
+                int execution = Convert.ToInt32(executeType.GetValue(proxy, null));
+                published = CompleteCreatedProxy(scope, guid, entry, execution);
+                return published ? 1 : 0;
             }
             catch (Exception error)
             {
@@ -1462,13 +1457,66 @@ namespace OpenHood.Compat
             {
                 if (!published && entry != null)
                 {
+                    bool removed;
                     lock (scope.Created)
                     {
                         CreatedProxy current;
-                        if (scope.Created.TryGetValue(guid, out current) && ReferenceEquals(current, entry))
-                            scope.Created.Remove(guid);
+                        removed = scope.Created.TryGetValue(guid, out current)
+                            && ReferenceEquals(current, entry) && scope.Created.Remove(guid);
+                        if (removed)
+                            scope.CreatedOrder.Remove(guid);
                     }
+                    if (removed && scope.Readiness != null)
+                        scope.Readiness.Remove(guid);
                 }
+            }
+        }
+
+        private static bool CompleteCreatedProxy(SavedProxyScope scope, ulong guid, CreatedProxy entry, int execution)
+        {
+            if (execution < 1 || execution > 4)
+                return false;
+            lock (scope.Workers)
+            lock (scope.Created)
+            {
+                CreatedProxy current;
+                if (!ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+                    || !scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry)
+                    || entry.Ready)
+                    return false;
+
+                // A synchronous CreateLogic does not add work to the loading barrier.
+                if (scope.Readiness != null)
+                    scope.Readiness.AddCreated(guid, false);
+                if (Volatile.Read(ref scope.Promoted) == null)
+                {
+                    // The first PendingAdds walks creations and saved proxies together.
+                    entry.RegisterOnLoad = execution != 1;
+                    scope.CreatedOrder.Add(guid);
+                }
+                else if (execution != 1)
+                {
+                    // The worker waits for native publication. It cannot take a permit
+                    // from the task which is still inside CreateObject.
+                    var simulate = entry.Proxy.GetType().GetMethod("Simulate", Type.EmptyTypes);
+                    StartCreatedWorker(scope, guid, entry.Proxy, simulate, execution);
+                }
+                entry.Ready = true;
+                return true;
+            }
+        }
+
+        private static void StartCreatedWorker(SavedProxyScope scope, ulong guid, object proxy,
+            MethodInfo simulate, int execution)
+        {
+            if (simulate == null || simulate.ReturnType != typeof(void) || simulate.IsStatic)
+                throw new InvalidOperationException("The created object's simulation entry is unavailable.");
+            var action = (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate);
+            lock (scope.Workers)
+            {
+                if (scope.Workers.ContainsKey(guid))
+                    throw new InvalidOperationException("A worker already owns this object.");
+                scope.Workers.Add(guid, ManagedTaskBridge.StartCreated(guid, action, execution));
             }
         }
 
@@ -1477,58 +1525,74 @@ namespace OpenHood.Compat
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null)
                 return 0;
+            bool created;
             lock (scope.Created)
             {
-                if (scope.Created.Remove(guid))
-                {
+                created = scope.Created.Remove(guid);
+                if (created)
                     scope.CreatedOrder.Remove(guid);
-                    if (scope.Readiness != null)
-                        scope.Readiness.Remove(guid);
-                    return 1;
-                }
             }
-            return RemoveBoundSavedProxy(scope, guid);
+            return created ? RetireObjectWorker(scope, guid) : RemoveBoundSavedProxy(scope, guid);
         }
 
         private static int RemoveBoundSavedProxy(SavedProxyScope scope, ulong guid)
         {
+            lock (scope.Proxies)
+            {
+                if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                    return 0;
+                if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
+                {
+                    var snapshot = new Dictionary<ulong, object>(scope.Promoted);
+                    snapshot.Remove(guid);
+                    scope.Promoted = snapshot;
+                }
+            }
+            return RetireObjectWorker(scope, guid);
+        }
+
+        private static int RetireObjectWorker(SavedProxyScope scope, ulong guid)
+        {
             try
             {
-                lock (scope.Workers)
-                {
-                    Thread worker;
-                    scope.Workers.TryGetValue(guid, out worker);
-                    if (worker == Thread.CurrentThread)
-                        return 0;
-                    lock (scope.Proxies)
-                    {
-                        if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
-                            return 0;
-                        // A published object leaves the registry when it is destroyed.
-                        if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
-                        {
-                            var snapshot = new Dictionary<ulong, object>(scope.Promoted);
-                            snapshot.Remove(guid);
-                            scope.Promoted = snapshot;
-                        }
-                    }
-                    if (worker != null)
-                    {
-                        ManagedTaskBridge.RetireParked(guid, worker);
-                        scope.Workers.Remove(guid);
-                    }
-                    else
-                        SavedTaskResume.Discard(guid);
-                    if (scope.Readiness != null)
-                        scope.Readiness.Remove(guid);
-                    return 1;
-                }
+                RetireOrDefer(scope, guid);
+                if (scope.Readiness != null)
+                    scope.Readiness.Remove(guid);
+                return 1;
             }
             catch (Exception error)
             {
                 Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
                 return 0;
             }
+        }
+
+        private static void RetireOrDefer(SavedProxyScope scope, ulong guid)
+        {
+            Thread worker;
+            lock (scope.Workers)
+                scope.Workers.TryGetValue(guid, out worker);
+            // Only one worker holds a permit. Let it finish its current call.
+            if (worker == Thread.CurrentThread)
+                Volatile.Write(ref scope.RetiringWorker, guid);
+            else if (worker == null)
+                SavedTaskResume.Discard(guid);
+            else
+            {
+                // A cancelled worker's finally blocks may need the registry.
+                ManagedTaskBridge.RetireParked(guid, worker);
+                lock (scope.Workers)
+                    scope.Workers.Remove(guid);
+            }
+        }
+
+        internal static void RetireDestroyedWorker(ulong guid)
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (scope == null || Volatile.Read(ref scope.RetiringWorker) != guid)
+                return;
+            RetireOrDefer(scope, guid);
+            Volatile.Write(ref scope.RetiringWorker, 0UL);
         }
 
         private static object FindCreatedProxy(SavedProxyScope scope, ulong guid, out bool ready)

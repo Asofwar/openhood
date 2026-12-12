@@ -62,6 +62,7 @@ public static class BootTraceTests
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
+        VerifyCatalogTaskPublication();
         VerifySavedSpatialTargets(fixture);
         return 0;
     }
@@ -695,6 +696,60 @@ public static class BootTraceTests
             Require(!activate(0, true) && notifications.Count == 3,
                 "unknown or pending deferred catalog work prevents activation");
         }
+    }
+
+    private sealed class CatalogTask
+    {
+        public object Target { get { return this; } }
+        public int Calls;
+        public void Simulate() { ++Calls; }
+    }
+
+    private static void VerifyCatalogTaskPublication()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var current = boot.GetField("postLoadProxyScope", statics);
+        var complete = boot.GetMethod("CompleteCreatedProxy", statics);
+        var publish = boot.GetMethod("PublishSavedPendingAdds", statics);
+        Require(complete != null, "the catalog factory publishes initialized tasks");
+        var scope = Activator.CreateInstance(current.FieldType, instance, null,
+            new object[] { new Dictionary<ulong, object>(), typeof(CatalogTask).GetProperty("Target") }, null);
+        Type entryType = boot.GetNestedType("CreatedProxy", BindingFlags.NonPublic);
+        var rows = (IDictionary)scope.GetType().GetField("Created", instance).GetValue(scope);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", instance).GetValue(scope);
+        var tasks = new Dictionary<ulong, CatalogTask>();
+        current.SetValue(null, scope);
+        try
+        {
+            for (int execution = 0; execution <= 5; ++execution)
+            {
+                ulong id = (ulong)(80 + execution);
+                var proxy = new CatalogTask();
+                tasks.Add(id, proxy);
+                var row = Activator.CreateInstance(entryType, instance, null, new object[] { proxy }, null);
+                rows.Add(id, row);
+                object[] args = { scope, id, row, execution };
+                bool valid = execution >= 1 && execution <= 4;
+                Require((bool)complete.Invoke(null, args) == valid, "honor the creation execute type");
+                Require((bool)entryType.GetField("Ready", instance).GetValue(row) == valid,
+                    "a failed creation is not visible");
+                Require(!(bool)complete.Invoke(null, args), "a second publication is rejected");
+            }
+            var calls = new HashSet<ulong>();
+            Action<ulong, object> register = (id, proxy) =>
+            {
+                Require(calls.Add(id) && ReferenceEquals(proxy, tasks[id]), "one registration of the original proxy");
+            };
+            Require((int)publish.Invoke(null, new object[] { scope, new ulong[0], register }) == 4,
+                "only successful creations are published");
+            Require(calls.SetEquals(new ulong[] { 82, 83, 84 }) && workers.Count == 0,
+                "the initial pass registers only executable proxies");
+            foreach (var task in tasks.Values)
+                Require(task.Calls == 0, "creation cannot execute Simulate inline");
+        }
+        finally { current.SetValue(null, null); }
     }
 
     private static void VerifyCreatedProxyRegistration()

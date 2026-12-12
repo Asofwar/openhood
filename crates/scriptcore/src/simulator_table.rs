@@ -1,27 +1,25 @@
 //! The simulator's object hash tables and their iteration order.
 //!
-//! TS3W keeps its script objects in EASTL `hash_map`s keyed by the 64-bit
-//! GUID (insert `0xD72BF0`, rehash `0xD72170`, erase `0xD71E40`). A key's
-//! bucket is its low 32 bits modulo the bucket count; a new node goes to the
-//! front of its bucket. Before allocating a node the rehash policy
-//! (`0x4E09B0`, load factor 1.0, growth 2.0, primes at `0xFB8558`) checks
-//! whether the new size exceeds its resize threshold; the rehash moves each
-//! old bucket's nodes, front first, to the front of their new buckets. Erase
-//! and clear keep the buckets and the threshold. Iteration walks the buckets
-//! in ascending order, each from its front.
+//! The simulator indexes script objects by 64-bit GUID in EASTL `hash_map`s.
+//! The low 32 bits modulo the bucket count select the bucket. Each insertion
+//! adds a node at the front. Before allocating that node, the table checks
+//! whether the new size exceeds its resize threshold. The load factor is 1.0
+//! and the growth factor is 2.0. Rehashing visits each old chain front first
+//! and places each node at the front of its new bucket. Erase and clear keep
+//! the buckets and threshold. Iteration visits buckets in ascending order
+//! and starts at the front of each chain.
 //!
-//! The simulator holds two such tables: the published objects (`+0x1660`)
-//! and the objects created since the last `PendingAdds` (`+0x1680`).
-//! `Query_GetObjects` (`0xD798F0` → `0xD79800`) walks the first and then the
-//! second, skipping the GUIDs queued for removal (`+0xC04`).
+//! Published objects occupy one table (`+0x1660`). Objects created since the
+//! last `PendingAdds` occupy another (`+0x1680`). `Query_GetObjects` visits
+//! them in that order and skips GUIDs queued for removal (`+0xC04`).
 
+use oh_scripthost::scheduler::{CreatedWorker, Execution};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-/// Bucket counts the policy reaches as a table grows. A fresh table has the
-/// single static bucket. A growth asks for at least twice the current count
-/// (one for the single bucket), and the next size is always below that
-/// request, so each count is the first prime of `0xFB8558` not below twice
-/// the previous one.
+/// The table starts with one static bucket and grows to two on first use.
+/// After that, each growth selects the first listed prime at least twice
+/// the current bucket count. This always leaves room for the next insertion.
 const BUCKET_COUNTS: [usize; 27] = [
     1, 2, 5, 11, 23, 47, 97, 199, 409, 823, 1741, 3739, 7517, 15173, 30727, 62233, 126271, 256279,
     520241, 1056323, 2144977, 4355707, 8844859, 17961079, 36473443, 74066549, 150406843,
@@ -83,7 +81,7 @@ impl ObjectTable {
         Some(true)
     }
 
-    /// The rehash check of `0x4E09B0` for one more element.
+    /// Checks whether inserting one more element requires a larger bucket array.
     fn growth(&mut self) -> Option<Option<usize>> {
         let wanted = self.size + 1;
         if wanted <= self.next_resize {
@@ -157,6 +155,14 @@ pub(crate) struct SimulatorTables {
     published: ObjectTable,
     pending: ObjectTable,
     removals: Vec<u64>,
+    initial: Vec<u64>,
+    execution: [ObjectTable; 3],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PublicationError {
+    MissingWorkerObject,
+    TableFull,
 }
 
 impl SimulatorTables {
@@ -177,37 +183,100 @@ impl SimulatorTables {
             published,
             pending,
             removals: Vec::new(),
+            initial: moved.to_vec(),
+            execution: Default::default(),
         })
     }
 
-    /// Immediate creation (`0xD7F6F0` with flag 1) adds the new script
-    /// object to the pending table only.
+    /// Immediate creation with flag 1 adds the script object only to the pending table.
     pub(crate) fn add_created(&mut self, guid: u64) -> Option<()> {
         self.pending.insert(guid).map(drop)
     }
 
-    /// `0xD745A0` queues an object of either table for removal; the queue
-    /// does not merge repeated GUIDs.
+    /// Queues a GUID from either table for removal, preserving duplicate requests.
     pub(crate) fn destroy(&mut self, guid: u64) {
         if self.published.contains(guid) || self.pending.contains(guid) {
             self.removals.push(guid);
         }
     }
 
-    /// `PendingAdds` (`0xD80BC0`): the second loop moves every pending
-    /// object, in bucket order, into the published table and erases it from
-    /// the pending one; then each queued removal is erased from both.
-    pub(crate) fn step(&mut self) -> Option<()> {
-        let moved: Vec<u64> = self.pending.iter().collect();
-        for guid in moved {
-            self.published.insert(guid)?;
-            self.pending.erase(guid);
+    /// Preserve the initial publication order and append later creations in
+    /// pending bucket order. Queued removals are erased from both tables.
+    fn step(&mut self) -> Option<Vec<u64>> {
+        let mut moved = std::mem::take(&mut self.initial);
+        if self.pending.size > 0 {
+            for guid in self.pending.iter() {
+                self.published.insert(guid)?;
+                moved.push(guid);
+            }
+            self.pending.clear();
         }
         for guid in std::mem::take(&mut self.removals) {
             self.pending.erase(guid);
             self.published.erase(guid);
         }
-        Some(())
+        Some(moved)
+    }
+
+    /// Each execution mode owns a separate hash table. Keep the buckets
+    /// between steps, including a published worker waiting for its phase.
+    fn publish_created(
+        &mut self,
+        workers: &BTreeMap<u64, CreatedWorker>,
+    ) -> Result<Vec<u64>, PublicationError> {
+        // Check the complete batch before moving any objects. A cancelled
+        // creation must not consume another worker's first publication.
+        for (&id, worker) in workers {
+            let present = if worker.published {
+                self.published.contains(id) && self.execution.iter().any(|table| table.contains(id))
+            } else {
+                self.pending.contains(id)
+                    || (!self.initial.is_empty() && self.published.contains(id))
+            };
+            if !present || self.removed(id) {
+                return Err(PublicationError::MissingWorkerObject);
+            }
+        }
+        let moved = self.step().ok_or(PublicationError::TableFull)?;
+        if workers.is_empty() {
+            for table in &mut self.execution {
+                if table.size != 0 {
+                    table.clear();
+                }
+            }
+            return Ok(Vec::new());
+        }
+        for table in &mut self.execution {
+            if table.size == 0 {
+                continue;
+            }
+            let stale: Vec<_> = table
+                .iter()
+                .filter(|id| {
+                    !workers.get(id).is_some_and(|w| w.published) || !self.published.contains(*id)
+                })
+                .collect();
+            for id in stale {
+                table.erase(id);
+            }
+        }
+        for id in moved {
+            let Some(worker) = workers.get(&id) else {
+                continue;
+            };
+            if !self.published.contains(id) || worker.published {
+                continue;
+            }
+            let index = match worker.execution {
+                Execution::OneShot => 0,
+                Execution::Threaded => 1,
+                Execution::Task => 2,
+            };
+            self.execution[index]
+                .insert(id)
+                .ok_or(PublicationError::TableFull)?;
+        }
+        Ok(self.execution.iter().flat_map(ObjectTable::iter).collect())
     }
 
     fn removed(&self, guid: u64) -> bool {
@@ -223,7 +292,7 @@ impl SimulatorTables {
             .collect()
     }
 
-    /// `Query_CountObjects` (`0xD74C00`) reads only the published table.
+    /// `Query_CountObjects` counts published objects only, excluding queued removals.
     pub(crate) fn published_objects(&self) -> Vec<u64> {
         self.published
             .iter()
@@ -269,19 +338,97 @@ pub(crate) fn release(reader: u32) {
 /// Runs `PendingAdds` at the start of a simulator update or tick. If the
 /// published table would outgrow the known primes, the tables are dropped
 /// and the queries report their order as unknown.
-pub(crate) fn step() {
+pub(crate) fn step(workers: &BTreeMap<u64, CreatedWorker>) -> Option<Vec<u64>> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
-    if tables
-        .as_mut()
-        .is_some_and(|current| current.step().is_none())
-    {
+    let Some(current) = tables.as_mut() else {
+        return workers.is_empty().then(Vec::new);
+    };
+    let result = current.publish_created(workers);
+    if result == Err(PublicationError::TableFull) {
         *tables = None;
     }
+    result.ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_scripthost::{
+        scheduler::{FirstPermit, ScheduleError},
+        task_runtime::TaskRuntime,
+    };
+
+    #[test]
+    fn a_lost_creation_does_not_consume_its_siblings_publication() {
+        let runtime = TaskRuntime::new(3);
+        let reserve = |id| {
+            runtime
+                .register_worker(id, FirstPermit::Created(Execution::Threaded))
+                .unwrap()
+        };
+        let initial = reserve(7);
+        let mut tables = SimulatorTables::after_pending_adds(1, &[9, 7]).unwrap();
+        let missing = reserve(11);
+        let live = reserve(15);
+        tables.add_created(15).unwrap();
+        assert_eq!(
+            runtime.publish_created(|w| tables.publish_created(w).ok()),
+            Err(ScheduleError::ObjectPublicationRejected.into())
+        );
+        assert_eq!(runtime.now().unwrap(), 3);
+        assert_eq!(runtime.dispatch(3).unwrap(), None);
+        assert!(runtime.cancel(11).unwrap());
+        assert!(missing.wait_for_start().unwrap().is_none());
+        runtime
+            .publish_created(|w| tables.publish_created(w).ok())
+            .unwrap();
+        assert!(runtime.cancel(7).unwrap());
+        assert!(initial.wait_for_start().unwrap().is_none());
+        tables.destroy(7);
+        let tick =
+            runtime.dispatch_simulator(90, |w| tables.publish_created(w).ok(), |tick| tick == 4);
+        assert_eq!(tick.unwrap(), Some(15));
+        live.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.now().unwrap(), 4);
+    }
+
+    #[test]
+    fn created_objects_enter_separate_execution_tables_in_pending_order() {
+        let mut tables = SimulatorTables::after_pending_adds(1, &[11, 1, 6, 31]).unwrap();
+        for id in [21, 16, 41, 12] {
+            tables.add_created(id).unwrap();
+        }
+        let worker = |execution| CreatedWorker {
+            execution,
+            published: false,
+        };
+        let mut workers = BTreeMap::from([
+            (11, worker(Execution::Threaded)),
+            (1, worker(Execution::Threaded)),
+            (21, worker(Execution::OneShot)),
+            (16, worker(Execution::Task)),
+            (41, worker(Execution::OneShot)),
+        ]);
+        // Insertion reverses collisions a second time in the execution tables.
+        assert_eq!(
+            tables.publish_created(&workers).unwrap(),
+            [21, 41, 1, 11, 16]
+        );
+        workers.remove(&16);
+        for worker in workers.values_mut() {
+            worker.published = true;
+        }
+        assert_eq!(tables.publish_created(&workers).unwrap(), [21, 41, 1, 11]);
+        workers.remove(&21);
+        assert_eq!(tables.publish_created(&workers).unwrap(), [41, 1, 11]);
+        tables.destroy(1);
+        assert_eq!(
+            tables.publish_created(&workers),
+            Err(PublicationError::MissingWorkerObject)
+        );
+        workers.remove(&1);
+        assert_eq!(tables.publish_created(&workers).unwrap(), [41, 11]);
+    }
 
     #[test]
     fn buckets_ascend_and_later_keys_lead_their_bucket() {

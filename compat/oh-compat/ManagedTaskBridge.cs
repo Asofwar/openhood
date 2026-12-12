@@ -144,6 +144,17 @@ namespace OpenHood.Compat
             return worker;
         }
 
+        internal static Thread StartCreated(ulong id, Action action, int execution)
+        {
+            if (id == 0)
+                throw new ArgumentOutOfRangeException("id");
+            if (execution < 2 || execution > 4)
+                throw new ArgumentOutOfRangeException("execution");
+            Thread worker;
+            StartCore(id, action, null, out worker, execution);
+            return worker;
+        }
+
         /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
         public static ulong StartManaged(Action action)
         {
@@ -151,7 +162,8 @@ namespace OpenHood.Compat
             return StartCore(0, action, null, out worker);
         }
 
-        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker)
+        private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker,
+            int createdExecution = 0)
         {
             if (action == null)
                 throw new ArgumentNullException("action");
@@ -169,7 +181,7 @@ namespace OpenHood.Compat
                 }
                 else
                 {
-                    status = Native.Register(id);
+                    status = createdExecution == 0 ? Native.Register(id) : Native.RegisterCreated(id, createdExecution);
                 }
                 RequireSuccess(status, "register");
                 try
@@ -360,6 +372,7 @@ namespace OpenHood.Compat
                     throw new TimeoutException("Managed task " + id + " did not release its permit within "
                         + wait + " ms" + (hang < timeoutMillis && wait >= hang ? " (hang limit)." : " (pass budget)."));
                 RequireSuccess(idle, "wait for worker");
+                BootTrace.RetireDestroyedWorker(id);
                 count = checked(count + 1);
             }
             CheckFailures();
@@ -641,6 +654,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
+
+            [DllImport(Module, EntryPoint = "oh_task_register_created", ExactSpelling = true)]
+            internal static extern int RegisterCreated(ulong id, int execution);
 
             [DllImport(Module, EntryPoint = "oh_task_register_waiting", ExactSpelling = true)]
             internal static extern int RegisterWaiting(ulong id);
