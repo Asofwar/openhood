@@ -607,6 +607,7 @@ fn prepare_open_lot(
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
     let mut roof_walls = Vec::new();
+    let mut gable_walls = Vec::new();
     let mut atlas_gable = None;
     let mut roof_atlas = None;
     let mut world_heading = None;
@@ -670,9 +671,10 @@ fn prepare_open_lot(
             let (issues, gable) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             atlas_gable = gable;
-            match roof.gable_walls(&mut lot, &parts.upper_edges) {
+            match roof.gable_walls(&mut lot, &parts.upper_edges, &finishes.walls) {
                 Ok(gables) => {
                     roof_walls = gables.walls;
+                    gable_walls = gables.near;
                     roof_atlas = gables.atlas;
                     if gables.skipped > 0 {
                         structure_issues.push(format!(
@@ -1163,7 +1165,7 @@ fn prepare_open_lot(
     }
     let structures = prepare_structures_with_details(
         &lot,
-        &roof_walls,
+        (&roof_walls, &gable_walls),
         &finishes.walls,
         &finishes.floors,
         &room_surfaces,
