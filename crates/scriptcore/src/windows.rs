@@ -306,6 +306,13 @@ impl WindowRegistry {
         }
     }
 
+    fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
+        match self.windows.get(&handle)?.properties.get(&property)? {
+            PropertyValue::Rect(rect) => Some(*rect),
+            _ => None,
+        }
+    }
+
     /// `0x77A850` walks the child list from its head (`+0x20C`) as many
     /// steps as the index asks. A negative index or one past the end gives
     /// no window.
@@ -1145,18 +1152,12 @@ pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
 }
 
 /// `UIManager_GetRectFloatPropertyImpl` (`0x77B810`): a rectangle or
-/// `Borders` field that the layout gave. The area of a window with window
-/// procedures is not known: anchoring layouts move it.
+/// `Borders` field that the layout gave. `Area` is the requested area
+/// (`+0x50`). Window procedures such as `SimpleLayout` change only the
+/// area in use (`+0x40`), which message `0xF` hands them, so a window with
+/// procedures answers its requested area as well.
 pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<[f32; 4]> {
-    let windows = lock(&WINDOWS);
-    let window = windows.windows.get(&handle)?;
-    if property == AREA_PROPERTY && window.procedures {
-        return None;
-    }
-    match window.properties.get(&property)? {
-        PropertyValue::Rect(rect) => Some(*rect),
-        _ => None,
-    }
+    lock(&WINDOWS).rect_field(handle, property)
 }
 
 /// # Safety
@@ -2180,6 +2181,18 @@ mod tests {
                 .events
                 .extend([ATTACHED_FOLLOW_UP_MESSAGE, VISIBLE_MESSAGE]);
         }
+        // The requested area of a window with procedures is readable.
+        registry
+            .windows
+            .get_mut(&anchored)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([-24.0, 11.0, 4.0, 39.0]));
+        assert_eq!(
+            registry.rect_field(anchored, AREA_PROPERTY),
+            Some([-24.0, 11.0, 4.0, 39.0])
+        );
+        assert_eq!(registry.rect_field(grid, AREA_PROPERTY), None);
         let windows = Mutex::new(registry);
         let posted = RefCell::new(Vec::new());
         let events = |event: UiEvent| posted.borrow_mut().push(event);
