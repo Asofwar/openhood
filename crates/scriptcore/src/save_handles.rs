@@ -1873,6 +1873,54 @@ pub(super) struct DoorRoomPose {
     pub(super) octant: i32,
 }
 
+/// `0xC46B40`: turns a cutout segment by the object's eighth turns. Odd turns
+/// mirror one coordinate by the direction of the segment and add the pair
+/// index the caller passes (`0x7983F2`).
+fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
+    let t = index as f32;
+    let [[ax, az], [bx, bz]] = [a, b];
+    let flip = (bx > ax) != (az > 0.0);
+    match octant {
+        1 => {
+            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[x0 + t, -ax], [x1 + t, -bx]]
+        }
+        2 => [[az, -ax], [bz, -bx]],
+        3 => {
+            let (x0, x1) = if flip { (-az, bz) } else { (az, -bz) };
+            [[x0 - t, -ax], [x1 - t, -bx]]
+        }
+        4 => [[-ax, -az], [-bx, -bz]],
+        5 => {
+            let (z0, z1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[-ax, z0 + t], [-bx, z1 + t]]
+        }
+        6 => [[-az, ax], [-bz, bx]],
+        7 => {
+            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[x0 + t, ax], [x1 + t, bx]]
+        }
+        _ => [a, b],
+    }
+}
+
+/// `0xC46EF0` and `0xC47040`: the tile and the first sector of the side of
+/// a directed wall segment. Diagonal segments cover two sectors, and the
+/// room lookup (`0xC05430`) takes the lowest one.
+fn wall_side([x0, z0]: [i32; 2], [x1, z1]: [i32; 2]) -> ([i32; 2], usize) {
+    use std::cmp::Ordering::*;
+    match (z1.cmp(&z0), x1.cmp(&x0)) {
+        (Greater, Greater) => ([x0, z0], 2),
+        (Greater, Less) => ([x1, z0], 0),
+        (Greater, Equal) => ([x0 - 1, z0], 1),
+        (Less, Less) => ([x1, z1], 0),
+        (Less, Greater) => ([x0, z1], 1),
+        (Less, Equal) => ([x1, z1], 3),
+        (Equal, Greater) => ([x0, z0], 0),
+        (Equal, _) => ([x1, z0 - 1], 2),
+    }
+}
+
 /// Samples the ordered room pairs separated by the door's directed wall cutouts.
 pub(super) fn door_rooms_on_lot(
     package: &oh_dbpf::Package,
@@ -1911,16 +1959,9 @@ pub(super) fn door_rooms_on_lot(
         "invalid door placement"
     );
 
-    let rotate: fn([f32; 2]) -> [f32; 2] = match pose.octant {
-        0 => |[x, z]: [f32; 2]| [x, z],
-        2 => |[x, z]: [f32; 2]| [z, -x],
-        4 => |[x, z]: [f32; 2]| [-x, -z],
-        6 => |[x, z]: [f32; 2]| [-z, x],
-        _ => anyhow::bail!("unsupported diagonal door placement"),
-    };
-    let vertex = |offset| -> Result<[i32; 2]> {
-        let delta = rotate(offset);
-        let point = std::array::from_fn(|axis| (pose.xz[axis] + delta[axis]).round_ties_even());
+    ensure!((0..8).contains(&pose.octant), "invalid door rotation");
+    let vertex = |point: [f32; 2]| -> Result<[i32; 2]> {
+        let point = std::array::from_fn(|axis| (pose.xz[axis] + point[axis]).round_ties_even());
         ensure!(
             point
                 .into_iter()
@@ -1930,26 +1971,17 @@ pub(super) fn door_rooms_on_lot(
         Ok(point.map(|axis| axis as i32))
     };
     let mut pairs = Vec::with_capacity(cutouts.len().div_ceil(2) * 2);
-    for cutout in cutouts.iter().step_by(2) {
+    for (index, cutout) in cutouts.iter().step_by(2).enumerate() {
         ensure!(cutout.mode == 0, "unsupported wall cutout mode");
-        let [a, b] = [vertex(cutout.start)?, vertex(cutout.end)?];
-        ensure!(
-            (a[0] == b[0]) != (a[1] == b[1]),
-            "unsupported wall cutout segment"
-        );
-        for ([x0, z0], [x1, z1]) in [(a, b), (b, a)] {
-            let (tile, sector) = if x0 == x1 {
-                if z1 > z0 {
-                    ([x0 - 1, z0], 1)
-                } else {
-                    ([x0, z1], 3)
-                }
-            } else if x1 > x0 {
-                ([x0, z0], 0)
-            } else {
-                ([x1, z0 - 1], 2)
-            };
-            pairs.push(i32::from(grid.room_in_sector(tile, layer, sector).unwrap_or(0)) as u32);
+        let [start, end] =
+            rotate_door_segment([cutout.start, cutout.end], pose.octant, index as u32);
+        let [a, b] = [vertex(start)?, vertex(end)?];
+        for (from, to) in [(a, b), (b, a)] {
+            let (tile, sector) = wall_side(from, to);
+            pairs.push(
+                grid.room_in_sector(tile, layer, sector)
+                    .map_or(0, i32::from) as u32,
+            );
         }
     }
     Ok(pairs)
@@ -2064,9 +2096,63 @@ fn junkyard_garage_door_preserves_directed_rooms_for_each_cutout_pair() -> Resul
         [0, 5, 0, 5, 0, 5, 0, 5]
     );
     assert_eq!(door_rooms_on_lot(&save, lot, pose, 3, &cutouts)?, [0; 8]);
-    let diagonal = DoorRoomPose { octant: 1, ..pose };
-    assert!(door_rooms_on_lot(&save, lot, diagonal, 0, &cutouts).is_err());
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_door_wall_side_follows_the_segment_direction_and_turn() {
+    // Straight segments keep the sectors of the cardinal turns.
+    assert_eq!(wall_side([2, 3], [3, 3]), ([2, 3], 0));
+    assert_eq!(wall_side([3, 3], [2, 3]), ([2, 2], 2));
+    assert_eq!(wall_side([2, 3], [2, 4]), ([1, 3], 1));
+    assert_eq!(wall_side([2, 4], [2, 3]), ([2, 3], 3));
+    // Diagonal segments name the lowest of the two sectors of their side.
+    assert_eq!(wall_side([2, 3], [3, 4]), ([2, 3], 2));
+    assert_eq!(wall_side([3, 3], [2, 4]), ([2, 3], 0));
+    assert_eq!(wall_side([3, 4], [2, 3]), ([2, 3], 0));
+    assert_eq!(wall_side([2, 4], [3, 3]), ([2, 3], 1));
+
+    let segment = [[-0.5, 0.0], [0.5, 0.0]];
+    assert_eq!(rotate_door_segment(segment, 0, 0), segment);
+    assert_eq!(
+        rotate_door_segment(segment, 2, 0),
+        [[0.0, 0.5], [0.0, -0.5]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 4, 0),
+        [[0.5, -0.0], [-0.5, -0.0]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 6, 0),
+        [[-0.0, -0.5], [-0.0, 0.5]]
+    );
+    // bx > ax and az = 0 mirror the end; the pair index shifts X or Z.
+    assert_eq!(
+        rotate_door_segment(segment, 1, 0),
+        [[0.0, 0.5], [-0.0, -0.5]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 1, 2),
+        [[2.0, 0.5], [2.0, -0.5]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 3, 1),
+        [[-1.0, 0.5], [-1.0, -0.5]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 5, 1),
+        [[0.5, 1.0], [-0.5, 1.0]]
+    );
+    assert_eq!(
+        rotate_door_segment(segment, 7, 0),
+        [[0.0, -0.5], [-0.0, 0.5]]
+    );
+    let reversed = [[0.5, 0.0], [-0.5, 0.0]];
+    assert_eq!(
+        rotate_door_segment(reversed, 1, 0),
+        [[-0.0, -0.5], [0.0, 0.5]]
+    );
 }
 
 /// Confirms a world-space position on the only matching flat layer of a saved lot.
