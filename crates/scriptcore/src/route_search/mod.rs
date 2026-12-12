@@ -27,6 +27,7 @@ pub(crate) mod goal_lot;
 pub(crate) mod goal_point;
 pub(crate) mod goal_slot;
 pub(crate) mod options;
+pub(crate) mod planner;
 pub(crate) mod point;
 pub(crate) mod radial;
 pub(crate) mod scoring;
