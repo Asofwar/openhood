@@ -52,6 +52,8 @@ const TEXT_CLASS: u32 = 0x6f15_f51b;
 const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 const GRID_CLASS: u32 = 0x6f1f_1aa6;
 const SCROLLBAR_CLASS: u32 = 0x8ef3_7d6d;
+/// `Dialog` (constructor `0x521C60`).
+const DIALOG_CLASS: u32 = 0x0f0b_8b73;
 /// `Value`.
 const SCROLLBAR_VALUE: u32 = 0xeec1_c001;
 /// The script's target value (`+0x25C`), which has no layout name.
@@ -250,7 +252,9 @@ impl Window {
     /// Whether an effect may change the window's transform (`+0xB0`)
     /// through message 0x14, which OpenHood does not model.
     fn moving(&self) -> bool {
-        self.layouts.contains(&LayoutProc::Effect { moves: true })
+        self.layouts
+            .iter()
+            .any(|layout| matches!(layout, LayoutProc::Effect { moves: true, .. }))
     }
 }
 
@@ -276,7 +280,26 @@ enum LayoutProc {
     /// `0x53D240` for `StaticRotate`) changes the window's transform:
     /// `Glide`, `Rotate`, `Inflate` and `StaticRotate`. `Fade`,
     /// `GlowModulate` and `Modulate` have an empty hook (`0x861C50`).
-    Effect { moves: bool },
+    ///
+    /// `listed` is set when the effect answers the effect interface
+    /// `0x8F2B630B` (`0x516800`), which `UIManager_EffectListGenericImpl`
+    /// counts: all of these but `StaticRotate` (`0x53D0E0`). `handle` is
+    /// the script handle once `UIManager_EffectListGenericImpl` gave it.
+    Effect {
+        moves: bool,
+        listed: bool,
+        handle: Option<u32>,
+    },
+    /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
+    /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
+    /// with ids `0x8EF24284` and `0x8EF24283` (`+0x10`, `+0x14`). It answers
+    /// flags `0x88` and ignores message 0xF (`0x7EC800`).
+    Scroll([u32; 2]),
+    /// The trigger manager's shared procedures (`0x7F0500`): the one at
+    /// `+0x3D0` (`keys` false, flags `0x400`) that removes the window's
+    /// hooks on detach (`0x7F1090`), and the one at `+0x3D4` (`keys` true,
+    /// flags `0x40`). Neither hears message 0xF.
+    Hook { keys: bool },
     /// Any other procedure.
     Other,
 }
@@ -296,10 +319,21 @@ impl LayoutProc {
                 dimensions: [1024.0, 768.0],
             },
             Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
-            Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect { moves: false },
-            Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02 | 0x037d_7402) => {
-                Self::Effect { moves: true }
-            }
+            Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect {
+                moves: false,
+                listed: true,
+                handle: None,
+            },
+            Some(0x037d_7402) => Self::Effect {
+                moves: true,
+                listed: false,
+                handle: None,
+            },
+            Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02) => Self::Effect {
+                moves: true,
+                listed: true,
+                handle: None,
+            },
             _ => Self::Other,
         }
     }
@@ -356,6 +390,9 @@ impl LayoutProc {
             // Message 0xF does not reach a layout handler, so nothing is
             // clamped either.
             Self::Effect { .. } => return Some(()),
+            // `ScrollWindow` hears 0xF (flags `0x88 & 0x108`) and passes it
+            // on unhandled (`0x7EC800`).
+            Self::Scroll(_) | Self::Hook { .. } => return Some(()),
             Self::Other => return None,
         }
         if area[0] > area[2] {
@@ -473,6 +510,11 @@ enum PropertyValue {
     Point([f32; 2]),
     Bool(bool),
     Text(String),
+    /// A string array field such as the `ValueList` of a combo box.
+    TextList(Vec<String>),
+    /// The window's drawable object (`+0x204`), with its handle once a
+    /// script asked for it.
+    Drawable(Option<u32>),
 }
 
 impl PropertyValue {
@@ -499,9 +541,10 @@ impl Window {
     fn new(class: u32) -> Self {
         // `0x51A2F0`, `0x52B7C0`, `0x538BD0`: these constructors mark the
         // layout dirty and set window flag 8.
+        // `Dialog` (`0x521C60`) does the same (`+0x254`) and sets flag 4.
         let dirty = matches!(
             class,
-            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS
+            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS
         );
         let properties = if class == SCROLLBAR_CLASS {
             SCROLLBAR_DEFAULTS
@@ -517,7 +560,9 @@ impl Window {
         };
         Self {
             id: 0,
-            flags: NEW_WINDOW_FLAGS | if dirty { BUTTON_STATE_FLAG } else { 0 },
+            flags: NEW_WINDOW_FLAGS
+                | if dirty { BUTTON_STATE_FLAG } else { 0 }
+                | if class == DIALOG_CLASS { 4 } else { 0 },
             class,
             custom: 0,
             factory: false,
@@ -556,6 +601,11 @@ struct WindowRegistry {
     /// The cursor manager's table (`+8`): cursor id to the window and its
     /// pick point truncated to integers (`0x7F2810`).
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
+    /// The trigger manager (`0x11D8C44`): the next id (`+0x3C8`, from 1 in
+    /// `0x7F1391`) and the hooks by id (`+0x10`): window and whether the
+    /// hook is active.
+    next_hook: u32,
+    hooks: BTreeMap<u32, (u32, bool)>,
 }
 
 impl WindowRegistry {
@@ -569,6 +619,8 @@ impl WindowRegistry {
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
             cursors: BTreeMap::new(),
+            next_hook: 1,
+            hooks: BTreeMap::new(),
         }
     }
 
@@ -1252,8 +1304,17 @@ enum Frame {
         property: Option<u32>,
         values: Vec<String>,
     },
-    /// One `value` element of a procedure property.
+    /// One `value` element of a procedure property or of a window string
+    /// array.
     ProcedureValue(String),
+    /// The window drawable field, waiting for its object.
+    DrawableField(usize),
+    /// A window string array field and the values read so far.
+    FieldValues {
+        node: usize,
+        property: u32,
+        values: Vec<String>,
+    },
     Skip,
 }
 
@@ -1332,6 +1393,14 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         }
                         Frame::Skip
                     }
+                    Some(Frame::DrawableField(node)) if object => {
+                        graph.steps.push(LayoutStep::Field {
+                            node: *node,
+                            property: DRAWABLE_PROPERTY,
+                            value: PropertyValue::Drawable(None),
+                        });
+                        Frame::Skip
+                    }
                     Some(Frame::Procedures { procs, .. }) if object => {
                         let class = attribute(tag, b"clsid")?.as_deref().and_then(number);
                         procs.push(LayoutProc::new(class));
@@ -1363,9 +1432,9 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                             Frame::Skip
                         }
                     }
-                    Some(Frame::ProcedureValues { values, .. })
-                        if tag.name().as_ref() == b"value" =>
-                    {
+                    Some(
+                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                    ) if tag.name().as_ref() == b"value" => {
                         if !open {
                             values.push(String::new());
                         }
@@ -1384,10 +1453,22 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
             }
             Event::End(_) => match frames.pop() {
                 Some(Frame::ProcedureValue(value)) => {
-                    if let Some(Frame::ProcedureValues { values, .. }) = frames.last_mut() {
+                    if let Some(
+                        Frame::ProcedureValues { values, .. } | Frame::FieldValues { values, .. },
+                    ) = frames.last_mut()
+                    {
                         values.push(value);
                     }
                 }
+                Some(Frame::FieldValues {
+                    node,
+                    property,
+                    values,
+                }) => graph.steps.push(LayoutStep::Field {
+                    node,
+                    property,
+                    value: PropertyValue::TextList(values),
+                }),
                 Some(Frame::ProcedureValues {
                     property: Some(property),
                     values,
@@ -1486,6 +1567,24 @@ fn window_property(
                 procs: vec![LayoutProc::Other],
             });
         }
+        return Ok(Frame::Skip);
+    }
+    if property == DRAWABLE_PROPERTY && open {
+        return Ok(Frame::DrawableField(node));
+    }
+    if kind.as_deref() == Some(b"string".as_slice()) && attribute(tag, b"count")?.is_some() {
+        if open {
+            return Ok(Frame::FieldValues {
+                node,
+                property,
+                values: Vec::new(),
+            });
+        }
+        graph.steps.push(LayoutStep::Field {
+            node,
+            property,
+            value: PropertyValue::TextList(Vec::new()),
+        });
         return Ok(Frame::Skip);
     }
     if open && kind.as_deref() == Some(b"struct".as_slice()) {
@@ -1772,6 +1871,15 @@ const GRID_SMOOTH_SCROLLING: u32 = 0x200_0000;
 const GRID_SCROLL_TO_CELL: u32 = 7;
 const GRID_SET_SELECTION_RULE: u32 = 8;
 const GRID_CLEAR_ALL_CELLS: u32 = 13;
+/// `ComboBox` (`0x51CC00`); interface `0x2F5528D9` at `+0x250`.
+const COMBO_BOX_CLASS: u32 = 0xaf55_2c4b;
+/// `ValueList`, the strings at `+0x294` (entry `0x114E768`).
+const COMBO_VALUE_LIST_PROPERTY: u32 = 0xaf58_f7d1;
+const COMBO_ADD: u32 = 0;
+/// The ids `UIManager_SetupScrollbarsImpl` gives scroll bars of
+/// orientation 1 and of any other orientation.
+const SCROLLBAR_IDS: [u32; 2] = [0x8ef2_4284, 0x8ef2_4283];
+const COMBO_COUNT: u32 = 6;
 const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
 /// Set and get of the plain, selected, highlighted and disabled
 /// background colours, in pairs from 34 to 41.
@@ -1928,6 +2036,317 @@ fn grid_generic_with(
         }
         _ => None,
     }
+}
+
+/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`) for the operations of
+/// `ComboBox.ValueList` that OpenHood models. A window without the combo
+/// box interface answers 0. `None` is an operation or window the bridge
+/// does not know.
+fn combo_box_generic_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    operation: u32,
+    text: Option<String>,
+) -> Option<i32> {
+    let window = registry.windows.get_mut(&handle)?;
+    if window.class != COMBO_BOX_CLASS {
+        return Some(0);
+    }
+    let values = match window.properties.get_mut(&COMBO_VALUE_LIST_PROPERTY) {
+        Some(PropertyValue::TextList(values)) => Some(values),
+        Some(_) => return None,
+        None => None,
+    };
+    let count = values.as_ref().map_or(0, |values| values.len());
+    match operation {
+        // Slot `0x20` (`0x51D8F0`) appends; the answer is the count from
+        // slot `0x3C` (`0x51C650`) less one.
+        COMBO_ADD => {
+            let text = text?;
+            match values {
+                Some(values) => values.push(text),
+                None => {
+                    window.properties.insert(
+                        COMBO_VALUE_LIST_PROPERTY,
+                        PropertyValue::TextList(vec![text]),
+                    );
+                }
+            }
+            Some(count as i32)
+        }
+        COMBO_COUNT => Some(count as i32),
+        _ => None,
+    }
+}
+
+/// `UIManager_SetupScrollbarsImpl` (`0x77B240`). Each direct child with
+/// the scroll bar interface (`0x2EF0C885`) gets id `0x8EF24284` when its
+/// orientation (`+0x280`) is 1 and `0x8EF24283` otherwise (slot `0x54`
+/// stores `+0x38`). Then the window's `ScrollWindow` procedure takes the
+/// two modes and lays out its scroll bars at once (`0x7EC9F0` ->
+/// `0x7EC1A0`); OpenHood does not model that layout and answers false
+/// before changing anything. Without one, a new procedure goes in front of
+/// the others (`0x515900`). Its flags `0x88` lack the attach bit `0x400`
+/// (`0x50E5B0`), so it hears neither message 0x1000 nor attach and does
+/// nothing yet.
+fn setup_scrollbars_with(registry: &mut WindowRegistry, handle: u32, modes: [u32; 2]) -> bool {
+    if handle == MAIN_WINDOW {
+        return false;
+    }
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    if window
+        .layouts
+        .iter()
+        .any(|layout| matches!(layout, LayoutProc::Scroll(_) | LayoutProc::Other))
+    {
+        return false;
+    }
+    for child in window.children.clone() {
+        if let Some(child) = registry.windows.get_mut(&child) {
+            if child.class == SCROLLBAR_CLASS {
+                let vertical = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
+                child.id = SCROLLBAR_IDS[usize::from(!vertical)];
+            }
+        }
+    }
+    let Some(window) = registry.windows.get_mut(&handle) else {
+        return false;
+    };
+    window.procedures = true;
+    window.layouts.insert(0, LayoutProc::Scroll(modes));
+    true
+}
+
+pub(crate) fn setup_scrollbars(handle: u32, first: u32, second: u32) -> bool {
+    setup_scrollbars_with(&mut lock(&WINDOWS), handle, [first, second])
+}
+
+/// Message 0xE (flags `8`) reaches a `ScrollWindow` procedure, which lays
+/// out its scroll bars (`0x7EC1A0`); OpenHood records that as unsupported.
+fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool {
+    sent.iter().any(|event| {
+        event.kind == ATTACHED_FOLLOW_UP_MESSAGE
+            && registry.windows.get(&event.window).is_some_and(|window| {
+                window
+                    .layouts
+                    .iter()
+                    .any(|layout| matches!(layout, LayoutProc::Scroll(_)))
+            })
+    })
+}
+
+/// The window's drawable (`+0x204`, entry `0x114E5E4`), one object.
+const DRAWABLE_PROPERTY: u32 = 0xeec1_b007;
+
+/// `UIManager_GetDrawablePropertyImpl` (`0x77BEA0`) finds the field
+/// through the class property table and, for an index below its count
+/// (1 here), registers the object in the handle table (slot `0xC8`, prefix
+/// `0x30`). Like `GetChildByID`, a registered object keeps its handle. An
+/// empty field answers 0 (`0x779DE0`). The window constructor
+/// (`0x515D7D`) leaves the field empty; other classes may fill it, so
+/// OpenHood knows an empty field only for plain windows.
+fn drawable_property_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    property: u32,
+    index: u32,
+) -> Option<u32> {
+    if handle == MAIN_WINDOW || property != DRAWABLE_PROPERTY {
+        return None;
+    }
+    let window = registry.windows.get(&handle)?;
+    let known = match window.properties.get(&property) {
+        Some(PropertyValue::Drawable(known)) => *known,
+        Some(_) => return None,
+        None if window.class == WINDOW_CLASS => return Some(0),
+        None => return None,
+    };
+    if index != 0 {
+        return Some(0);
+    }
+    if let Some(known) = known {
+        return Some(known);
+    }
+    let drawable = registry.allocate()?;
+    registry
+        .windows
+        .get_mut(&handle)?
+        .properties
+        .insert(property, PropertyValue::Drawable(Some(drawable)));
+    Some(drawable)
+}
+
+pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Option<u32> {
+    drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
+}
+
+/// `UIManager_EffectListGenericImpl` operations OpenHood answers.
+const EFFECT_LIST_GET: u32 = 3;
+const EFFECT_LIST_COUNT: u32 = 5;
+
+/// `UIManager_EffectListGenericImpl` (`0x77CD90`, jump table `0x77D050`).
+/// It walks the window's procedures (slot `0x110`) and counts those that
+/// answer `0x8F2B630B` or `BiState`'s `0x8239C2F`. Operation 5 returns the
+/// count, operation 3 the handle of the effect at `index` (handle table
+/// slot `0xC8`, prefix `0x30`) or 0 past the end, and operations above 5
+/// return 0. Adding, removing and finding an effect (0, 1, 2, 4) are not
+/// modelled, nor a list with a procedure OpenHood does not know.
+fn effect_list_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    op: u32,
+    index: i32,
+) -> Option<i32> {
+    if handle == MAIN_WINDOW {
+        return None;
+    }
+    let window = registry.windows.get(&handle)?;
+    if op > EFFECT_LIST_COUNT {
+        return Some(0);
+    }
+    if !matches!(op, EFFECT_LIST_GET | EFFECT_LIST_COUNT)
+        || window.layouts.contains(&LayoutProc::Other)
+    {
+        return None;
+    }
+    let mut effects = window
+        .layouts
+        .iter()
+        .enumerate()
+        .filter(|(_, layout)| matches!(layout, LayoutProc::Effect { listed: true, .. }))
+        .map(|(position, _)| position);
+    if op == EFFECT_LIST_COUNT {
+        return i32::try_from(effects.count()).ok();
+    }
+    let Some(position) = usize::try_from(index)
+        .ok()
+        .and_then(|index| effects.nth(index))
+    else {
+        return Some(0);
+    };
+    if let LayoutProc::Effect {
+        handle: Some(known),
+        ..
+    } = window.layouts[position]
+    {
+        return Some(known as i32);
+    }
+    let effect = registry.allocate()?;
+    if let LayoutProc::Effect { handle, .. } =
+        &mut registry.windows.get_mut(&handle)?.layouts[position]
+    {
+        *handle = Some(effect);
+    }
+    Some(effect as i32)
+}
+
+pub(crate) fn effect_list(handle: u32, op: u32, index: i32) -> Option<i32> {
+    effect_list_with(&mut lock(&WINDOWS), handle, op, index)
+}
+
+/// The trigger table types `0x7EF8B0` tries in turn for the hashed name.
+const TRIGGER_TYPES: [u32; 2] = [0xf0ff_5598, 0x11c2_58c0];
+
+/// `UIManager_AddTriggerHookImpl` (`0x77CC00`) -> `0x7F0E50`. The id comes
+/// first from the manager's range 1..=`u32::MAX`, skipping ids in use
+/// (`0x7F0B30`), and is used up even when the table is missing. `0x7F0C90`
+/// loads the trigger table named by the lower-case FNV-64 of the name
+/// (`0x7EF8B0`) and stores the hook; mode 0 activates it at once
+/// (`0x7EFE70`). The window then gets the shared procedure `+0x3D0`, and
+/// with mode 1 also `+0x3D4`, which then activates the hook when the
+/// window manager's slot `0x54(2)` names the window; OpenHood leaves
+/// mode 1 unsupported. A missing table answers 0. `None` is a call the
+/// bridge does not model.
+fn add_trigger_hook_with(
+    registry: &mut WindowRegistry,
+    handle: u32,
+    name: &str,
+    mode: i32,
+    table_exists: &dyn Fn(u64) -> Option<bool>,
+) -> Option<u32> {
+    if mode == 1 || !name.is_ascii() || !registry.windows.contains_key(&handle) {
+        return None;
+    }
+    let instance = name
+        .to_ascii_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
+        });
+    let exists = table_exists(instance)?;
+    let mut id = registry.next_hook.max(1);
+    while registry.hooks.contains_key(&id) {
+        id = id.checked_add(1).unwrap_or(1);
+    }
+    registry.next_hook = id.wrapping_add(1);
+    if !exists {
+        return Some(0);
+    }
+    registry.hooks.insert(id, (handle, mode == 0));
+    let window = registry.windows.get_mut(&handle)?;
+    // `0x515900` puts a procedure the window lacks in front of the others.
+    let hook = LayoutProc::Hook { keys: false };
+    if !window.layouts.contains(&hook) {
+        window.layouts.insert(0, hook);
+        window.procedures = true;
+    }
+    Some(id)
+}
+
+pub(crate) fn add_trigger_hook(handle: u32, name: &str, mode: i32) -> Option<u32> {
+    add_trigger_hook_with(&mut lock(&WINDOWS), handle, name, mode, &|instance| {
+        let mut found = false;
+        for type_id in TRIGGER_TYPES {
+            let key = Tgi {
+                type_id,
+                group: 0,
+                instance,
+            };
+            found |= crate::resources::installed_bytes(key).ok()?.is_some();
+        }
+        Some(found)
+    })
+}
+
+/// `UIManager_ActivateTriggerHookImpl` (`0x7F0A50`) and
+/// `DeactivateTriggerHookImpl` (`0x7F0AC0`): true for a known id.
+pub(crate) fn activate_trigger_hook(id: u32, active: bool) -> bool {
+    activate_hook_with(&mut lock(&WINDOWS), id, active)
+}
+
+fn activate_hook_with(registry: &mut WindowRegistry, id: u32, active: bool) -> bool {
+    registry
+        .hooks
+        .get_mut(&id)
+        .map(|hook| hook.1 = active)
+        .is_some()
+}
+
+/// `UIManager_RemoveTriggerHookImpl` (`0x7F0EF0`): a known hook is
+/// deactivated, both shared procedures leave its window (slot `0x10C`)
+/// and the hook is erased; true then.
+pub(crate) fn remove_trigger_hook(id: u32) -> bool {
+    remove_hook_with(&mut lock(&WINDOWS), id)
+}
+
+fn remove_hook_with(registry: &mut WindowRegistry, id: u32) -> bool {
+    let Some((handle, _)) = registry.hooks.remove(&id) else {
+        return false;
+    };
+    if let Some(window) = registry.windows.get_mut(&handle) {
+        window
+            .layouts
+            .retain(|layout| !matches!(layout, LayoutProc::Hook { .. }));
+        // The list held only what OpenHood tracks in `layouts`.
+        window.procedures = !window.layouts.is_empty();
+    }
+    true
+}
+
+pub(crate) fn combo_box_generic(handle: u32, operation: u32, text: Option<String>) -> Option<i32> {
+    combo_box_generic_with(&mut lock(&WINDOWS), handle, operation, text)
 }
 
 /// # Safety
@@ -2198,6 +2617,7 @@ enum Family {
     Grid,
     Scrollbar,
     Text,
+    Dialog,
     Other,
 }
 
@@ -2212,6 +2632,7 @@ fn family(window: &Window) -> Family {
         BUTTON_CLASS | 0x03aa_4138 => Family::Button,
         GRID_CLASS => Family::Grid,
         SCROLLBAR_CLASS => Family::Scrollbar,
+        DIALOG_CLASS => Family::Dialog,
         _ => Family::Other,
     }
 }
@@ -2331,6 +2752,9 @@ fn deliver(
     handle: u32,
     sent: Vec<UiEvent>,
 ) {
+    if scroll_layout_unmodelled(&registry, &sent) {
+        crate::saved_native_reader::record_initialization_stub("UIManager_SetupScrollbarsImpl");
+    }
     let sent: Vec<_> = sent
         .into_iter()
         .filter(|event| registry.registered(handle, event.kind))
@@ -2448,15 +2872,26 @@ fn set_uint32_with(
 /// OpenHood does not model: `0x514950` sends message 0xF through
 /// `0x50CA50` and lays out the children again. A script handler of that
 /// message beside layouts is not modelled either, because the area it gets
-/// depends on the procedure order (`0x515900`).
+/// depends on the procedure order (`0x515900`). Effects, `ScrollWindow`
+/// and the trigger procedures leave the area alone, so their order does
+/// not matter.
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
+    let lays_out = window.layouts.iter().any(|layout| {
+        matches!(
+            layout,
+            LayoutProc::Simple(_)
+                | LayoutProc::Center(_)
+                | LayoutProc::Hud { .. }
+                | LayoutProc::Proportional(_)
+        )
+    });
     (window.procedures
         && (window.layouts.is_empty()
             || window.layouts.contains(&LayoutProc::Other)
-            || window.events.contains(&AREA_CHANGE_MESSAGE)))
+            || (lays_out && window.events.contains(&AREA_CHANGE_MESSAGE))))
         || window
             .children
             .iter()
@@ -2486,8 +2921,9 @@ fn set_rect_float_with(
     };
     let button = match family(window) {
         Family::Window | Family::Text | Family::TextEdit => false,
-        // A scroll bar's slot `0x94` (`0x539230`) first runs `0x536470`.
-        Family::Button | Family::Scrollbar => true,
+        // A scroll bar's and a dialog's slot `0x94` (`0x539230`) first run
+        // the class's slot `0x9C` (`0x536470`, `0x51F550`).
+        Family::Button | Family::Scrollbar | Family::Dialog => true,
         Family::Grid | Family::Other => return false,
     };
     if window.attached && area_reaches_procedures(&registry, handle) {
@@ -2536,7 +2972,10 @@ fn set_string_with(
     let mut sent = Vec::new();
     match property {
         CAPTION_PROPERTY => {
-            if matches!(family(window), Family::TextEdit | Family::Other) {
+            if matches!(
+                family(window),
+                Family::TextEdit | Family::Dialog | Family::Other
+            ) {
                 return false;
             }
             // A new window's caption is empty.
@@ -2865,8 +3304,16 @@ mod tests {
                     dimensions: [800.0, 600.0]
                 },
                 LayoutProc::Proportional([0.0, 0.5, 0.25, 1.0]),
-                LayoutProc::Effect { moves: false },
-                LayoutProc::Effect { moves: true },
+                LayoutProc::Effect {
+                    moves: false,
+                    listed: true,
+                    handle: None
+                },
+                LayoutProc::Effect {
+                    moves: true,
+                    listed: true,
+                    handle: None
+                },
             ],
         }));
         Ok(())
@@ -2905,7 +3352,14 @@ mod tests {
         );
         // Effects ignore message 0xF, so even an inverted area stays.
         assert_eq!(
-            moved(LayoutProc::Effect { moves: true }, [3.0, 4.0, 1.0, 2.0]),
+            moved(
+                LayoutProc::Effect {
+                    moves: true,
+                    listed: true,
+                    handle: None,
+                },
+                [3.0, 4.0, 1.0, 2.0],
+            ),
             Some([3.0, 4.0, 1.0, 2.0])
         );
         let mut area = [1.0, 2.0, 3.0, 4.0];
@@ -2940,6 +3394,192 @@ mod tests {
         center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn a_drawable_gets_one_handle_from_the_window_counter() {
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout">
+  <object clsid="0x8ed27e7a" id="0x1">
+    <prop name="FillDrawable" propid="0xeec1b007" type="object">
+      <object cls="StdDrawable" clsid="0xb03c196f" />
+    </prop>
+  </object>
+</graph>"#,
+        )
+        .unwrap();
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field {
+                property: DRAWABLE_PROPERTY,
+                value: PropertyValue::Drawable(None),
+                ..
+            }
+        )));
+        let mut registry = WindowRegistry::new();
+        let (button, _) = registry.create(BUTTON_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0),
+            None
+        );
+        registry
+            .windows
+            .get_mut(&button)
+            .unwrap()
+            .properties
+            .insert(DRAWABLE_PROPERTY, PropertyValue::Drawable(None));
+        let first = drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0).unwrap();
+        assert_eq!(first, plain + 1);
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0),
+            Some(first)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 1),
+            Some(0)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, plain, DRAWABLE_PROPERTY, 0),
+            Some(0)
+        );
+        assert_eq!(
+            drawable_property_with(&mut registry, plain, 0x0f3a_c75f, 0),
+            None
+        );
+        assert_eq!(registry.allocate(), Some(first + 1));
+    }
+
+    #[test]
+    fn trigger_hooks_take_ids_in_turn_and_a_procedure() {
+        let mut registry = WindowRegistry::new();
+        let (dialog, _) = registry.create(WINDOW_CLASS).unwrap();
+        let ok_cancel = 0x7854_907e_233e_15a9;
+        let tables =
+            |instance: u64| Some(instance == ok_cancel || instance == 0x27a7_2f76_9021_3201);
+        let add = |registry: &mut WindowRegistry, handle, name: &str, mode| {
+            add_trigger_hook_with(registry, handle, name, mode, &tables)
+        };
+        assert_eq!(
+            add(&mut registry, MAIN_WINDOW, "script_gameflow", 0),
+            Some(1)
+        );
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(2));
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 2), Some(3));
+        // A missing table uses up its id.
+        assert_eq!(add(&mut registry, dialog, "missing", 0), Some(0));
+        assert_eq!(add(&mut registry, dialog, "okcanceldialog", 2), Some(5));
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 1), None);
+        assert_eq!(add(&mut registry, 0xdead, "OKCancelDialog", 0), None);
+        assert_eq!(
+            registry.windows[&dialog].layouts,
+            vec![LayoutProc::Hook { keys: false }]
+        );
+        assert_eq!(registry.hooks[&2], (dialog, true));
+        assert_eq!(registry.hooks[&3], (dialog, false));
+        assert!(activate_hook_with(&mut registry, 3, true));
+        assert_eq!(registry.hooks[&3], (dialog, true));
+        assert!(!activate_hook_with(&mut registry, 4, true));
+        assert!(remove_hook_with(&mut registry, 2));
+        assert!(!remove_hook_with(&mut registry, 2));
+        // The shared procedure leaves even though hook 3 remains.
+        assert!(registry.windows[&dialog].layouts.is_empty());
+        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(6));
+    }
+
+    #[test]
+    fn setting_up_scroll_bars_names_them_and_adds_the_procedure() {
+        let mut registry = WindowRegistry::new();
+        let (list, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (across, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (down, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry
+            .windows
+            .get_mut(&across)
+            .unwrap()
+            .properties
+            .insert(SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(1));
+        registry.windows.get_mut(&plain).unwrap().id = 7;
+        registry.windows.get_mut(&list).unwrap().children = vec![across, down, plain];
+        assert!(setup_scrollbars_with(&mut registry, list, [1, 2]));
+        let id = |registry: &WindowRegistry, handle| registry.windows[&handle].id;
+        assert_eq!(
+            [
+                id(&registry, across),
+                id(&registry, down),
+                id(&registry, plain)
+            ],
+            [0x8ef2_4284, 0x8ef2_4283, 7]
+        );
+        let window = &registry.windows[&list];
+        assert!(window.procedures);
+        assert_eq!(window.layouts, vec![LayoutProc::Scroll([1, 2])]);
+        // The layout run of an existing procedure is not modelled.
+        assert!(!setup_scrollbars_with(&mut registry, list, [2, 2]));
+        assert_eq!(
+            registry.windows[&list].layouts,
+            vec![LayoutProc::Scroll([1, 2])]
+        );
+        // Message 0xE to the window would start that layout.
+        assert!(scroll_layout_unmodelled(
+            &registry,
+            &[window_event(list, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+        ));
+        assert!(!scroll_layout_unmodelled(
+            &registry,
+            &[window_event(down, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
+        ));
+        assert!(!setup_scrollbars_with(&mut registry, 0xdead, [1, 2]));
+    }
+
+    #[test]
+    fn combo_boxes_count_their_layout_values_and_additions() {
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout">
+  <object clsid="0xaf552c4b" id="0x1">
+    <prop name="ValueList" propid="0xaf58f7d1" type="string" count="2">
+      <value>one</value>
+      <value>two</value>
+    </prop>
+  </object>
+  <object clsid="0xaf552c4b" id="0x2">
+    <prop name="ValueList" propid="0xaf58f7d1" type="string" count="0" />
+  </object>
+</graph>"#,
+        )
+        .unwrap();
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field { property: COMBO_VALUE_LIST_PROPERTY, value: PropertyValue::TextList(values), .. }
+                if values == &["one".to_owned(), "two".to_owned()]
+        )));
+        assert!(graph.steps.iter().any(|step| matches!(
+            step,
+            LayoutStep::Field { node: 1, value: PropertyValue::TextList(values), .. }
+                if values.is_empty()
+        )));
+        let mut registry = WindowRegistry::new();
+        let (combo, _) = registry.create(COMBO_BOX_CLASS).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        let mut call = |handle, operation, text: Option<&str>| {
+            combo_box_generic_with(&mut registry, handle, operation, text.map(str::to_owned))
+        };
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(0));
+        assert_eq!(call(combo, COMBO_ADD, Some("a")), Some(0));
+        assert_eq!(call(combo, COMBO_ADD, Some("b")), Some(1));
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(2));
+        assert_eq!(call(plain, COMBO_COUNT, Some("")), Some(0));
+        assert_eq!(call(combo, 3, Some("")), None);
+        assert_eq!(call(0xdead, COMBO_COUNT, Some("")), None);
+        registry.windows.get_mut(&combo).unwrap().properties.insert(
+            COMBO_VALUE_LIST_PROPERTY,
+            PropertyValue::TextList(vec!["x".into()]),
+        );
+        assert_eq!(
+            combo_box_generic_with(&mut registry, combo, COMBO_ADD, Some("y".into())),
+            Some(1)
+        );
     }
 
     #[test]
@@ -3115,6 +3755,85 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let effect = |listed| LayoutProc::Effect {
+            moves: true,
+            listed,
+            handle: None,
+        };
+        registry.windows.get_mut(&window).unwrap().layouts = vec![
+            LayoutProc::Simple(5),
+            effect(true),
+            effect(false),
+            effect(true),
+        ];
+        assert_eq!(effect_list_with(&mut registry, window, 5, 0), Some(2));
+        let second = effect_list_with(&mut registry, window, 3, 1).unwrap();
+        assert_ne!(second, 0);
+        assert_eq!(effect_list_with(&mut registry, window, 3, 1), Some(second));
+        let first = effect_list_with(&mut registry, window, 3, 0).unwrap();
+        assert!(first != 0 && first != second);
+        assert_eq!(effect_list_with(&mut registry, window, 3, 2), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 3, -1), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 6, 0), Some(0));
+        assert_eq!(effect_list_with(&mut registry, window, 0, 0), None);
+        assert_eq!(effect_list_with(&mut registry, 0x3000_9999, 5, 0), None);
+        registry
+            .windows
+            .get_mut(&window)
+            .unwrap()
+            .layouts
+            .push(LayoutProc::Other);
+        assert_eq!(effect_list_with(&mut registry, window, 5, 0), None);
+    }
+
+    #[test]
+    fn a_dialog_starts_with_flags_eight_and_four_and_takes_an_area() {
+        let mut registry = WindowRegistry::new();
+        let (dialog, _) = registry.create(DIALOG_CLASS).unwrap();
+        let window = &registry.windows[&dialog];
+        assert!(window.loaded_state);
+        assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8 | 4);
+        let windows = Mutex::new(registry);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let events = |event| sent.borrow_mut().push(event);
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            dialog,
+            AREA_PROPERTY,
+            [1.0, 2.0, 3.0, 4.0]
+        ));
+        assert_eq!(
+            lock(&windows).rect_field(dialog, AREA_PROPERTY),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+    }
+
+    #[test]
+    fn procedures_that_leave_the_area_alone_do_not_block_a_move() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.procedures = true;
+        entry.layouts = vec![LayoutProc::Scroll([1, 2])];
+        entry.events.insert(AREA_CHANGE_MESSAGE);
+        assert!(!area_reaches_procedures(&registry, window));
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.layouts.push(LayoutProc::Simple(5));
+        assert!(area_reaches_procedures(&registry, window));
+        // A window whose only procedure was a trigger hook has none left.
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.layouts = vec![LayoutProc::Hook { keys: false }];
+        registry.hooks.insert(7, (window, true));
+        assert!(remove_hook_with(&mut registry, 7));
+        assert!(!registry.windows[&window].procedures);
+        assert!(!area_reaches_procedures(&registry, window));
+    }
+
+    #[test]
     fn setting_the_area_of_a_laid_out_window_runs_its_layouts() {
         let mut registry = WindowRegistry::new();
         registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((800, 600)));
@@ -3214,8 +3933,14 @@ mod tests {
         assert_eq!(registry.screen_to_window(hud, [1.0, 2.0]), None);
         // A moving effect leaves the transform unknown, a fading one not.
         for (moves, known) in [(false, true), (true, false)] {
-            registry.windows.get_mut(&icon).unwrap().layouts =
-                vec![LayoutProc::Simple(9), LayoutProc::Effect { moves }];
+            registry.windows.get_mut(&icon).unwrap().layouts = vec![
+                LayoutProc::Simple(9),
+                LayoutProc::Effect {
+                    moves,
+                    listed: true,
+                    handle: None,
+                },
+            ];
             assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]).is_some(), known);
             assert_eq!(registry.screen_to_window(icon, [1.0, 2.0]).is_some(), known);
         }
@@ -3490,6 +4215,11 @@ mod tests {
                     node: 1,
                     property: ID_PROPERTY,
                     value: 0x10
+                },
+                LayoutStep::Field {
+                    node: 1,
+                    property: DRAWABLE_PROPERTY,
+                    value: PropertyValue::Drawable(None)
                 },
                 LayoutStep::Create {
                     node: 2,
