@@ -392,6 +392,7 @@ impl SceneRenderer {
                 0.,
                 0.,
             ],
+            sun_color: Vec3::from_array(camera.sun_color()).extend(1.).to_array(),
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),

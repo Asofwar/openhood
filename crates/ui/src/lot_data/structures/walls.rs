@@ -1,0 +1,441 @@
+//! Solid wall geometry: two finished sides, a top cap and mitered joins.
+
+use std::collections::BTreeMap;
+
+use glam::{Vec2, Vec3};
+use oh_formats::rcol::Mesh;
+use oh_world::lot::WallSpec;
+
+use super::{grid_point, push_face, xyz, WallSide};
+
+/// Full thickness of a lot wall, in meters, centered on its grid line.
+///
+/// The original lot renderer builds both wall sides half this distance from the
+/// wall line (local analysis of TS3W.exe 1.67.2).
+pub const WALL_THICKNESS: f32 = 0.15;
+
+/// Top cap color: the default `wallTopColor` of the `WallTop` effect, 0.25 in linear
+/// light, stored as an sRGB texel. The cap shader uses no texture.
+pub(super) const WALL_TOP_COLOR: [u8; 4] = [137, 137, 137, 255];
+
+/// A shared wall endpoint: level, bottom elevation bits and grid point.
+type JoinNode = (u32, u32, [u32; 2]);
+
+/// Longest miter, in half thicknesses, kept at a sharp corner.
+const MITER_LIMIT: f32 = 4.;
+
+/// How far each side of a wall reaches past its grid endpoints, in meters.
+///
+/// Index 0 is the front side, which faces `(to - from).perp()`, index 1 the back.
+/// A negative value stops the side short of the endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::lot_data) struct WallEnds {
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    /// Endpoints without another wall of the same floor, which get an end face.
+    pub free: [bool; 2],
+}
+
+/// Computes the mitered ends of every wall where it meets other walls of its floor.
+///
+/// Walls join when they share a grid endpoint, a level and a bottom elevation. Each
+/// side is cut where it meets the nearest side of the neighboring wall around that
+/// endpoint, so L corners close, T junctions butt into the through wall and straight
+/// runs continue unchanged.
+pub(in crate::lot_data) fn wall_joins(
+    walls: &[WallSpec],
+    cell: f32,
+    elevation: impl Fn(&WallSpec) -> f32,
+) -> Vec<WallEnds> {
+    let half = WALL_THICKNESS * 0.5;
+    let mut nodes: BTreeMap<JoinNode, Vec<(usize, Vec2)>> = BTreeMap::new();
+    for (index, wall) in walls.iter().enumerate() {
+        let along = (grid_point(wall.to, cell) - grid_point(wall.from, cell)).normalize_or_zero();
+        if along == Vec2::ZERO {
+            continue;
+        }
+        let bottom = elevation(wall).to_bits();
+        for (point, outgoing) in [(wall.from, along), (wall.to, -along)] {
+            nodes
+                .entry((wall.level, bottom, point))
+                .or_default()
+                .push((index, outgoing));
+        }
+    }
+    let mut ends = vec![WallEnds::default(); walls.len()];
+    for incident in nodes.values() {
+        for &(index, outgoing) in incident {
+            let at_start = outgoing
+                .dot(grid_point(walls[index].to, cell) - grid_point(walls[index].from, cell))
+                > 0.;
+            let others = incident.iter().filter(|(other, _)| *other != index);
+            // Angles in (0, 2π) from this wall, positive toward its left side.
+            let angle = |v: Vec2| {
+                let turn = outgoing.perp_dot(v).atan2(outgoing.dot(v));
+                if turn <= 0. {
+                    turn + std::f32::consts::TAU
+                } else {
+                    turn
+                }
+            };
+            let left = others
+                .clone()
+                .map(|&(_, v)| v)
+                .min_by(|a, b| angle(*a).total_cmp(&angle(*b)));
+            let right = others
+                .map(|&(_, v)| v)
+                .max_by(|a, b| angle(*a).total_cmp(&angle(*b)));
+            let (Some(left), Some(right)) = (left, right) else {
+                if at_start {
+                    ends[index].free[0] = true;
+                } else {
+                    ends[index].free[1] = true;
+                }
+                continue;
+            };
+            let normal = outgoing.perp();
+            // Our left side meets the neighbor's right side, and the other way round.
+            let left_reach = -miter(outgoing, normal * half, left, -left.perp() * half);
+            let right_reach = -miter(outgoing, -normal * half, right, right.perp() * half);
+            // At the start the outgoing direction runs along the wall, so its left is
+            // the front; at the end it runs backward and the sides swap.
+            if at_start {
+                ends[index].start = [left_reach, right_reach];
+            } else {
+                ends[index].end = [right_reach, left_reach];
+            }
+        }
+    }
+    ends
+}
+
+/// Distance along `u` from the shared endpoint where the line `offset + t·u` crosses
+/// `other_offset + s·v`. Parallel lines keep the endpoint.
+fn miter(u: Vec2, offset: Vec2, v: Vec2, other_offset: Vec2) -> f32 {
+    let det = u.perp_dot(v);
+    if det.abs() < 1e-3 {
+        return 0.;
+    }
+    let t = (other_offset - offset).perp_dot(v) / det;
+    let limit = MITER_LIMIT * WALL_THICKNESS * 0.5;
+    t.clamp(-limit, limit)
+}
+
+/// One wall with its resolved joins, ready to emit faces at a given top height.
+pub(in crate::lot_data) struct WallGeometry<'a> {
+    pub wall: &'a WallSpec,
+    pub from: Vec2,
+    pub to: Vec2,
+    pub elevation: f32,
+    pub ends: &'a WallEnds,
+}
+
+impl WallGeometry<'_> {
+    /// Split positions along the wall: its ends and every opening edge, as fractions.
+    fn columns(&self) -> Vec<f32> {
+        let mut columns = vec![0., 1.];
+        for opening in &self.wall.openings {
+            columns.extend(opening.along);
+        }
+        columns.sort_by(f32::total_cmp);
+        columns.dedup();
+        columns
+    }
+
+    /// Solid vertical spans of the column `[left, right]` below `top`, bottom first.
+    fn solid_spans(&self, left: f32, right: f32, top: f32) -> Vec<[f32; 2]> {
+        let mut openings: Vec<_> = self
+            .wall
+            .openings
+            .iter()
+            .filter(|opening| opening.along[0] <= left && opening.along[1] >= right)
+            .map(|opening| opening.vertical)
+            .collect();
+        openings.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let height = self.wall.height;
+        let mut spans = Vec::new();
+        let mut bottom: f32 = 0.;
+        for [gap_bottom, next] in openings.into_iter().chain([[height, height]]) {
+            let span_top = gap_bottom.min(top);
+            if span_top > bottom {
+                spans.push([bottom, span_top]);
+            }
+            bottom = bottom.max(next);
+            if bottom >= top {
+                break;
+            }
+        }
+        spans
+    }
+
+    /// Wall length fraction of a column edge on one side, stretched to its join.
+    fn reach(&self, fraction: f32, side: usize) -> f32 {
+        let length = self.from.distance(self.to);
+        if fraction <= 0. {
+            -self.ends.start[side] / length
+        } else if fraction >= 1. {
+            1. + self.ends.end[side] / length
+        } else {
+            fraction
+        }
+    }
+
+    fn point(&self, fraction: f32, side: usize) -> Vec2 {
+        let along = self.to - self.from;
+        let offset = along.perp().normalize() * (WALL_THICKNESS * 0.5);
+        let offset = if side == 0 { offset } else { -offset };
+        self.from + along * self.reach(fraction, side) + offset
+    }
+
+    /// Emits one finished side, cut by the openings, and the end faces of free ends.
+    pub fn side_faces(&self, mesh: &mut Mesh, side: WallSide, top: f32) {
+        let side = match side {
+            WallSide::Front => 0,
+            WallSide::Back => 1,
+        };
+        let height = self.wall.height;
+        let along = (self.to - self.from).normalize();
+        let normal = along.perp() * if side == 0 { 1. } else { -1. };
+        let columns = self.columns();
+        let last = columns.len() - 2;
+        for (index, column) in columns.windows(2).enumerate() {
+            let [left, right] = [column[0], column[1]];
+            let spans = self.solid_spans(left, right, top);
+            let (u0, u1) = (self.reach(left, side), self.reach(right, side));
+            let (a, b) = (self.point(left, side), self.point(right, side));
+            for &[bottom, span_top] in &spans {
+                let (v0, v1) = (1. - bottom / height, 1. - span_top / height);
+                push_oriented(
+                    mesh,
+                    [
+                        xyz(a, self.elevation + bottom),
+                        xyz(b, self.elevation + bottom),
+                        xyz(b, self.elevation + span_top),
+                        xyz(a, self.elevation + span_top),
+                    ],
+                    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                    xyz(normal, 0.),
+                );
+            }
+            // Free ends close the wall between its two sides.
+            for (free, fraction, outward) in [
+                (self.ends.free[0] && index == 0, 0., -along),
+                (self.ends.free[1] && index == last, 1., along),
+            ] {
+                if !free {
+                    continue;
+                }
+                let (front, back) = (self.point(fraction, 0), self.point(fraction, 1));
+                for &[bottom, span_top] in &spans {
+                    let (v0, v1) = (1. - bottom / height, 1. - span_top / height);
+                    push_oriented(
+                        mesh,
+                        [
+                            xyz(front, self.elevation + bottom),
+                            xyz(back, self.elevation + bottom),
+                            xyz(back, self.elevation + span_top),
+                            xyz(front, self.elevation + span_top),
+                        ],
+                        [[0., v0], [0.075, v0], [0.075, v1], [0., v1]],
+                        xyz(outward, 0.),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Emits the horizontal cap at `top`, leaving out columns opened up to the top.
+    pub fn cap(&self, mesh: &mut Mesh, top: f32) {
+        for column in self.columns().windows(2) {
+            let [left, right] = [column[0], column[1]];
+            let closed = self
+                .solid_spans(left, right, top)
+                .last()
+                .is_some_and(|span| span[1] >= top - 1e-4);
+            if !closed {
+                continue;
+            }
+            let y = self.elevation + top;
+            push_oriented(
+                mesh,
+                [
+                    xyz(self.point(left, 0), y),
+                    xyz(self.point(right, 0), y),
+                    xyz(self.point(right, 1), y),
+                    xyz(self.point(left, 1), y),
+                ],
+                [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+                Vec3::Y,
+            );
+        }
+    }
+}
+
+/// Pushes a quad whose winding gives a normal on the side of `facing`.
+fn push_oriented(mesh: &mut Mesh, mut positions: [Vec3; 4], mut uv: [[f32; 2]; 4], facing: Vec3) {
+    let normal = (positions[1] - positions[0]).cross(positions[2] - positions[0]);
+    if normal.dot(facing) < 0. {
+        positions.swap(1, 3);
+        uv.swap(1, 3);
+    }
+    push_face(mesh, &positions, &uv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(id: u32, from: [u32; 2], to: [u32; 2]) -> WallSpec {
+        WallSpec {
+            id,
+            level: 0,
+            room: None,
+            from,
+            to,
+            height: 3.,
+            material: 0,
+            openings: Vec::new(),
+        }
+    }
+
+    fn joins(walls: &[WallSpec]) -> Vec<WallEnds> {
+        wall_joins(walls, 1., |_| 0.)
+    }
+
+    const HALF: f32 = WALL_THICKNESS * 0.5;
+
+    #[test]
+    fn a_lone_wall_keeps_its_length_and_closes_both_ends() {
+        assert_eq!(
+            joins(&[wall(0, [0, 0], [2, 0])]),
+            [WallEnds {
+                free: [true, true],
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_l_corner_extends_the_outer_sides_and_shortens_the_inner_ones() {
+        // Along +X then +Z: the front of the first wall faces +Z, into the corner.
+        let ends = joins(&[wall(0, [0, 0], [2, 0]), wall(1, [2, 0], [2, 2])]);
+        assert_eq!(ends[0].end, [-HALF, HALF]);
+        assert_eq!(ends[1].start, [-HALF, HALF]);
+        assert_eq!(ends[0].free, [true, false]);
+        assert_eq!(ends[1].free, [false, true]);
+        // The front of the second wall faces -X, into the corner too.
+        let geometry = |index: usize, walls: &[WallSpec]| {
+            let w = &walls[index];
+            (grid_point(w.from, 1.), grid_point(w.to, 1.))
+        };
+        let walls = [wall(0, [0, 0], [2, 0]), wall(1, [2, 0], [2, 2])];
+        let (from, to) = geometry(0, &walls);
+        let first = WallGeometry {
+            wall: &walls[0],
+            from,
+            to,
+            elevation: 0.,
+            ends: &ends[0],
+        };
+        let (from, to) = geometry(1, &walls);
+        let second = WallGeometry {
+            wall: &walls[1],
+            from,
+            to,
+            elevation: 0.,
+            ends: &ends[1],
+        };
+        // Both inner sides meet at one point, both outer sides at another.
+        let inner = Vec2::new(2. - HALF, HALF);
+        let outer = Vec2::new(2. + HALF, -HALF);
+        assert!(first.point(1., 0).abs_diff_eq(inner, 1e-6));
+        assert!(second.point(0., 0).abs_diff_eq(inner, 1e-6));
+        assert!(first.point(1., 1).abs_diff_eq(outer, 1e-6));
+        assert!(second.point(0., 1).abs_diff_eq(outer, 1e-6));
+    }
+
+    #[test]
+    fn a_t_junction_butts_the_stem_into_the_through_wall() {
+        let ends = joins(&[
+            wall(0, [0, 0], [1, 0]),
+            wall(1, [1, 0], [2, 0]),
+            wall(2, [1, 0], [1, 2]),
+        ]);
+        // The through wall continues on its open side and stops at the stem on the other.
+        assert_eq!(ends[0].end, [-HALF, 0.]);
+        assert_eq!(ends[1].start, [-HALF, 0.]);
+        assert_eq!(ends[2].start, [-HALF, -HALF]);
+        assert_eq!(
+            ends.iter().filter(|end| end.free.contains(&true)).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn walls_at_other_levels_or_elevations_do_not_join() {
+        let mut upper = wall(1, [2, 0], [2, 2]);
+        upper.level = 1;
+        let ends = joins(&[wall(0, [0, 0], [2, 0]), upper]);
+        assert_eq!(ends[0].free, [true, true]);
+        let walls = [wall(0, [0, 0], [2, 0]), wall(1, [2, 0], [2, 2])];
+        let ends = wall_joins(&walls, 1., |wall| wall.id as f32);
+        assert_eq!(ends[0].free, [true, true]);
+    }
+
+    #[test]
+    fn a_sharp_corner_limits_its_miter() {
+        let ends = joins(&[wall(0, [0, 0], [4, 0]), wall(1, [4, 0], [0, 1])]);
+        let limit = MITER_LIMIT * HALF;
+        assert!(ends[0].end.iter().all(|reach| reach.abs() <= limit + 1e-6));
+        assert!(ends[0].end.iter().any(|reach| reach.abs() > HALF));
+    }
+
+    #[test]
+    fn the_cap_spans_the_thickness_and_skips_doorways_that_reach_the_top() {
+        let mut solid = wall(0, [0, 0], [4, 0]);
+        solid.openings = vec![
+            oh_world::lot::Opening {
+                along: [0.25, 0.5],
+                vertical: [0., 2.],
+            },
+            oh_world::lot::Opening {
+                along: [0.5, 0.75],
+                vertical: [1., 2.],
+            },
+        ];
+        let ends = WallEnds {
+            free: [true, true],
+            ..Default::default()
+        };
+        let geometry = WallGeometry {
+            wall: &solid,
+            from: Vec2::ZERO,
+            to: Vec2::new(4., 0.),
+            elevation: 1.,
+            ends: &ends,
+        };
+        let cap_area = |top| {
+            let mut mesh = Mesh::default();
+            geometry.cap(&mut mesh, top);
+            assert!(mesh.positions.iter().all(|p| p[1] == 1. + top));
+            assert!(mesh.normals.iter().all(|n| n[1] > 0.99));
+            mesh.indices
+                .chunks(3)
+                .map(|t| {
+                    let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(mesh.positions[t[i] as usize]));
+                    (b - a).cross(c - a).length() * 0.5
+                })
+                .sum::<f32>()
+        };
+        // A full wall closes above the door; the lowered copy leaves the doorway open.
+        assert!((cap_area(3.) - 4. * WALL_THICKNESS).abs() < 1e-4);
+        assert!((cap_area(0.15) - 3. * WALL_THICKNESS).abs() < 1e-4);
+        let mut sides = Mesh::default();
+        geometry.side_faces(&mut sides, WallSide::Front, 3.);
+        assert!(sides
+            .positions
+            .iter()
+            .zip(&sides.normals)
+            .all(|(p, n)| (p[2] == HALF && n[2] > 0.99) || (p[0].abs() < 1e-6 || p[0] == 4.)));
+    }
+}

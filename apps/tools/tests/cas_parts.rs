@@ -68,6 +68,8 @@ fn lists_winning_casp_and_distinguishes_unavailable_references() -> anyhow::Resu
     );
 
     Command::new(assert_cmd::cargo::cargo_bin!("s3inspect"))
+        .env_remove("OPENHOOD_GAME_DIR")
+        .env_remove("OPENHOOD_USER_DIR")
         .arg("cas-parts")
         .arg(root.path())
         .arg("--cache")
