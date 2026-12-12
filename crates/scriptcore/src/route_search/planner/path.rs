@@ -24,10 +24,29 @@ pub(crate) struct PathNode {
     pub(crate) segment: u32,
 }
 
+/// A 0x28-byte record of the obstacle vector `+0xD0` (vslot `0x164`,
+/// `0x81D990`; filled from the obstacle object of `0x661B50` by `0x64E570`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PathObstacle {
+    /// `+0x00`: internal blocker kind of the planner.
+    pub(crate) kind: u32,
+    /// `+0x08`: the blocking object; `0x752620` skips the follower.
+    pub(crate) object: u64,
+    /// `+0x10`: a second id that `0x752620` does not read.
+    pub(crate) other: u64,
+    /// `+0x18`, `+0x1C`: world X and Z.
+    pub(crate) x: f32,
+    pub(crate) z: f32,
+    /// `+0x20`
+    pub(crate) level: i32,
+}
+
 /// One subpath of the route list `+0xE0`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPath {
     pub(crate) nodes: Vec<PathNode>,
+    /// `+0xD0`: obstacles of a failed plan.
+    pub(crate) obstacles: Vec<PathObstacle>,
     /// `+0x58` of each interest point, in list order.
     pub(crate) interest_segments: Vec<u32>,
     /// `+0x8C`
@@ -68,6 +87,24 @@ impl RoutingPath {
             previous = number;
         }
         self.length = total;
+    }
+}
+
+impl RoutingPath {
+    /// World points of the subpath: the start of every node and the end of
+    /// the last one.
+    pub(crate) fn points(&self) -> Vec<[f32; 3]> {
+        let mut points: Vec<[f32; 3]> = self
+            .nodes
+            .iter()
+            .map(|node| [node.point[0], node.point[1], node.point[2]])
+            .collect();
+        if let Some(last) = self.nodes.last() {
+            points.push(std::array::from_fn(|axis| {
+                last.direction[axis] * last.length + last.point[axis]
+            }));
+        }
+        points
     }
 }
 

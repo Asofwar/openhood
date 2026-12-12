@@ -48,6 +48,8 @@ impl RouteSearch for WalkSearch<'_> {
         let candidate = GoalCandidate {
             position: *plan.path.last().ok_or(Unsupported)?,
             direction: [0.0; 3],
+            weight: 1.0,
+            level: 0,
             slot_hash: 0,
             tag: plan.tag,
         };

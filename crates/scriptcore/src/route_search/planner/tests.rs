@@ -198,7 +198,7 @@ fn flood_collects_targets_and_reports_blocked_edges() {
 
 struct World {
     suspended: bool,
-    refreshed: u32,
+    refreshed: Cell<u32>,
     status: Option<u32>,
 }
 
@@ -207,11 +207,16 @@ impl PlannerWorld for World {
         self.suspended
     }
 
-    fn refresh_lots(&mut self) {
-        self.refreshed += 1;
+    fn refresh_lots(&self) -> Result<(), Unsupported> {
+        self.refreshed.set(self.refreshed.get() + 1);
+        Ok(())
     }
 
-    fn run_job(&mut self, _: &RoutingJob<'_>) -> Result<JobResult, Unsupported> {
+    fn blocker_height(&self, _: f32, _: f32, _: i32, _: bool) -> Result<f32, Unsupported> {
+        Err(Unsupported)
+    }
+
+    fn run_job(&self, _: &RoutingJob<'_>) -> Result<JobResult, Unsupported> {
         let status = self.status.ok_or(Unsupported)?;
         Ok(JobResult {
             subpaths: vec![RoutingPath {
@@ -236,32 +241,32 @@ fn the_frame_checks_inputs_and_reads_the_first_status() {
     };
     let mut world = World {
         suspended: false,
-        refreshed: 0,
+        refreshed: Cell::new(0),
         status: Some(2),
     };
-    let output = plan(&mut world, &job, true).expect("planned");
+    let output = plan(&world, &job, true).expect("planned");
     assert!(output.planned);
     assert_eq!(output.job.map(|job| job.goal_index), Some(1));
 
     world.status = Some(3);
-    assert!(!plan(&mut world, &job, true).expect("planned").planned);
-    assert_eq!(world.refreshed, 2);
+    assert!(!plan(&world, &job, true).expect("planned").planned);
+    assert_eq!(world.refreshed.get(), 2);
 
     // Without the run flag only the lots are refreshed.
-    let output = plan(&mut world, &job, false).expect("refreshed");
+    let output = plan(&world, &job, false).expect("refreshed");
     assert_eq!(output.job, None);
-    assert_eq!(world.refreshed, 3);
+    assert_eq!(world.refreshed.get(), 3);
 
     // Suspended planning and empty inputs return before the lock.
     world.suspended = true;
-    assert_eq!(plan(&mut world, &job, true), Ok(Default::default()));
+    assert_eq!(plan(&world, &job, true), Ok(Default::default()));
     world.suspended = false;
     let empty = RoutingJob { goals: &[], ..job };
-    assert_eq!(plan(&mut world, &empty, true), Ok(Default::default()));
-    assert_eq!(world.refreshed, 3);
+    assert_eq!(plan(&world, &empty, true), Ok(Default::default()));
+    assert_eq!(world.refreshed.get(), 3);
 
     world.status = None;
-    assert_eq!(plan(&mut world, &job, true), Err(Unsupported));
+    assert_eq!(plan(&world, &job, true), Err(Unsupported));
 }
 
 mod area_graph {

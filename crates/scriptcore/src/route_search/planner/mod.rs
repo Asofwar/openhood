@@ -3,14 +3,15 @@
 //! `0x7606E0` calls `0x82C6E0` on the planner world (`0x8292D0`) with the
 //! subpath list `+0xE0`, the starts, the accepted goals, the path type, the
 //! route filter and the follower. The planner builds a routing job
-//! (`0x819D50`), runs it (`0x81B2A0`) and destroys it (`0x819AE0`). The job
-//! itself — portal planning, quadtree cell A*, local planning, streets, lot
-//! connectivity and object footprints — is not ported yet and stays behind
-//! [`PlannerWorld::run_job`].
+//! (`0x819D50`), runs it (`0x81B2A0`) and destroys it (`0x819AE0`).
 //!
 //! Ported here:
 //!
-//! * [`plan`] — the frame of `0x82C6E0`;
+//! * [`plan`] — the frame of `0x82C6E0`, [`plan_route`] — the frame with the
+//!   route length `0x74FEF0` and the failure details `0x752620`, as
+//!   `SearchWorld::plan` answers;
+//! * [`job`] — the routing job `0x81B2A0` over [`job::JobWorld`] (the plan
+//!   `0x661B50` and the subpath filling stay behind it);
 //! * [`path`] — subpath finalization `0x81EEB0`, route length `0x74FEF0`;
 //! * [`open_list`] — the bucketed open list of the planner searches;
 //! * [`portal_search`] — portal A* `0x63E340`, flood `0x63EC40`,
@@ -29,11 +30,13 @@
 //! The Russian specification is the section "Планировщик пути" of
 //! `docs/scriptcore/RouteSearch.md`.
 
-// Nothing drives the planner until the job is ported.
+// Nothing drives the planner until a world implements the job.
 #![allow(dead_code)]
 
 pub(crate) mod connectivity;
 pub(crate) mod find_link;
+pub(crate) mod job;
+pub(crate) mod local;
 pub(crate) mod open_list;
 pub(crate) mod path;
 pub(crate) mod point_check;
@@ -43,11 +46,14 @@ pub(crate) mod portal_search;
 pub(crate) mod portal_state;
 
 #[cfg(test)]
+mod job_tests;
+#[cfg(test)]
 mod tests;
 
-use crate::route_plan::Unsupported;
+use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest, Unsupported};
 
 use super::point::RoutePoint;
+use super::{plan_failure, PathBlocker};
 use path::RoutingPath;
 
 /// The arguments of `0x82C6E0` that become the routing job (`0x819D50`).
@@ -77,6 +83,9 @@ pub(crate) struct JobResult {
 }
 
 /// The planner world `0x8292D0` as the frame of `0x82C6E0` sees it.
+///
+/// Methods take `&self` like the other search worlds; a world that keeps
+/// state uses interior mutability.
 pub(crate) trait PlannerWorld {
     /// World bytes `+0x97E` and `+0x976` both set: the planner answers
     /// false without locking or planning.
@@ -85,9 +94,19 @@ pub(crate) trait PlannerWorld {
     /// of the world list (`0xC68960`) that `0x631A60` reports changed
     /// (`0x82B590`), then clear the flag. Also copies world `+0x97D` to
     /// planner `+0x88`.
-    fn refresh_lots(&mut self);
-    /// `0x819D50` -> `0x81B2A0` -> `0x819AE0`: run the routing job.
-    fn run_job(&mut self, job: &RoutingJob<'_>) -> Result<JobResult, Unsupported>;
+    fn refresh_lots(&self) -> Result<(), Unsupported>;
+    /// `0x819D50` -> `0x81B2A0` -> `0x819AE0`: run the routing job; a world
+    /// with [`job::JobWorld`] answers with [`job::run`].
+    fn run_job(&self, job: &RoutingJob<'_>) -> Result<JobResult, Unsupported>;
+    /// `0x74A8F0(x, z, level, 1, level >= 0)`: height of a blocker that
+    /// `0x752620` reports.
+    fn blocker_height(
+        &self,
+        x: f32,
+        z: f32,
+        level: i32,
+        on_level: bool,
+    ) -> Result<f32, Unsupported>;
 }
 
 /// Answer of `0x82C6E0`.
@@ -105,14 +124,14 @@ pub(crate) struct PlannerOutput {
 /// `run` is argument 5 (always 1 from `0x7606E0`); without it the planner
 /// only refreshes the lots under the world lock (`+0x918`).
 pub(crate) fn plan<W: PlannerWorld>(
-    world: &mut W,
+    world: &W,
     job: &RoutingJob<'_>,
     run: bool,
 ) -> Result<PlannerOutput, Unsupported> {
     if world.planning_suspended() || job.starts.is_empty() || job.goals.is_empty() {
         return Ok(PlannerOutput::default());
     }
-    world.refresh_lots();
+    world.refresh_lots()?;
     if !run {
         return Ok(PlannerOutput::default());
     }
@@ -120,5 +139,107 @@ pub(crate) fn plan<W: PlannerWorld>(
     Ok(PlannerOutput {
         planned: path::planned(&result.subpaths),
         job: Some(result),
+    })
+}
+
+/// `SearchWorld::plan` over the TS3W planner: the frame `0x82C6E0` with the
+/// starts and the accepted goals, then the route length `0x74FEF0` and the
+/// failure details `0x752620` of the first subpath.
+///
+/// The frame returns before running a job only for suspended planning;
+/// `0x7606E0` never asks with empty starts or goals.
+pub(crate) fn plan_route<W: PlannerWorld>(
+    world: &W,
+    request: &SearchRequest<'_>,
+    accepted: &[GoalCandidate],
+) -> Result<PathPlan, Unsupported> {
+    let starts: Vec<RoutePoint> = request
+        .starts
+        .iter()
+        .map(|start| RoutePoint {
+            position: [start.position[0], start.position[1], start.position[2], 0.0],
+            facing: [
+                start.direction[0],
+                start.direction[1],
+                start.direction[2],
+                0.0,
+            ],
+            weight: start.weight,
+            level: start.level,
+            slot_hash: start.slot_hash,
+            ..RoutePoint::default()
+        })
+        .collect();
+    let goals: Vec<RoutePoint> = accepted
+        .iter()
+        .map(|goal| RoutePoint {
+            position: [goal.position[0], goal.position[1], goal.position[2], 0.0],
+            facing: [goal.direction[0], goal.direction[1], goal.direction[2], 0.0],
+            weight: goal.weight,
+            level: goal.level,
+            slot_hash: goal.slot_hash,
+            tag: goal.tag,
+            ..RoutePoint::default()
+        })
+        .collect();
+    let job = RoutingJob {
+        starts: &starts,
+        goals: &goals,
+        path_type: request.path_type,
+        options: request.options,
+        follower: request.follower,
+    };
+    let output = plan(world, &job, true)?;
+    let Some(result) = output.job else {
+        return Ok(PathPlan {
+            planned: false,
+            start_index: 0,
+            candidate_index: 0,
+            subpaths: Vec::new(),
+            length: 0.0,
+            failure: None,
+        });
+    };
+    let failure = match result.subpaths.first() {
+        Some(first) => {
+            let blockers: Vec<PathBlocker> = first
+                .obstacles
+                .iter()
+                .map(|obstacle| PathBlocker {
+                    kind: obstacle.kind,
+                    object: obstacle.object,
+                    x: obstacle.x,
+                    z: obstacle.z,
+                    level: obstacle.level,
+                })
+                .collect();
+            let height_error = std::cell::Cell::new(None);
+            let failure = plan_failure(
+                first.status,
+                request.follower,
+                &blockers,
+                |x, z, level, on| {
+                    world
+                        .blocker_height(x, z, level, on)
+                        .unwrap_or_else(|error| {
+                            height_error.set(Some(error));
+                            0.0
+                        })
+                },
+            );
+            if let Some(error) = height_error.into_inner() {
+                return Err(error);
+            }
+            Some(failure)
+        }
+        None => None,
+    };
+    Ok(PathPlan {
+        planned: output.planned,
+        start_index: result.start_index,
+        candidate_index: result.goal_index,
+        subpaths: result.subpaths.iter().map(RoutingPath::points).collect(),
+        length: path::route_length(&result.subpaths),
+        failure,
     })
 }
