@@ -37,6 +37,7 @@ const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
+const LIGHTMAP_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![9 => Float32x2];
 
 /// Orbit controls around a model's bounds.
 #[derive(Debug)]
@@ -107,6 +108,7 @@ pub struct GpuMesh {
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
     interior_parts: Vec<Option<BindGroup>>,
+    interior_lightmaps: Option<InteriorLightmapMesh>,
     center: Vec3,
     radius: f32,
 }
@@ -114,6 +116,32 @@ pub struct GpuMesh {
 struct FullBrightMesh {
     colors: Buffer,
     parts: Vec<Option<BindGroup>>,
+}
+
+/// Second UV set and light-map materials of room surfaces.
+struct InteriorLightmapMesh {
+    uvs: Buffer,
+    parts: Vec<Option<BindGroup>>,
+}
+
+/// Light-map binding of one room floor or wall draw range.
+#[derive(Clone, Copy, Debug)]
+pub struct InteriorLightmapPart {
+    /// Index into the light maps passed with the parts.
+    pub lightmap: usize,
+    /// `InteriorBuildingAmbientColor` of the room the surface belongs to, linear RGB.
+    pub ambient: [f32; 3],
+    /// Factor that turns the stored second UV set into light-map coordinates:
+    /// 1/32768 for floors and 1/4096 for walls, as in the original vertex shaders.
+    pub uv_scale: f32,
+}
+
+/// Pipelines that replace the regular material pipeline for selected draw ranges.
+#[derive(Clone, Copy)]
+pub(crate) struct SpecialPipelines<'a> {
+    pub fullbright: &'a RenderPipeline,
+    pub interior: &'a RenderPipeline,
+    pub regular: &'a RenderPipeline,
 }
 
 /// Parameters of a verified authored FullBright part.
@@ -920,6 +948,89 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Uploads one linear RGBA8 light map; the alpha channel weights the room ambient color.
+    pub fn upload_lightmap(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        size: [u32; 2],
+        texels: &[[u8; 4]],
+    ) -> Result<GpuImage> {
+        ensure!(
+            size[0] > 0 && size[1] > 0 && texels.len() == size[0] as usize * size[1] as usize,
+            "light map size does not match its texels"
+        );
+        let data = PreparedTexture {
+            size,
+            row_pitch: size[0] * 4,
+            layout: PixelLayout::Rgba8,
+            data: texels.as_flattened().to_vec(),
+        };
+        Ok(self.bind_material_texture(device, &upload(device, queue, &data, false)))
+    }
+
+    /// Lights room floors and walls from light maps in the main scene pass.
+    ///
+    /// `uvs` holds the stored second UV set of every vertex. Parts without an entry or
+    /// without a diffuse image keep the regular interior material.
+    pub fn set_mesh_interior_lightmaps(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        uvs: &[[f32; 2]],
+        lightmaps: &[&GpuImage],
+        parts: &[Option<InteriorLightmapPart>],
+    ) -> Result<()> {
+        ensure!(
+            uvs.len() == mesh.vertex_count
+                && uvs.as_flattened().iter().all(|value| value.is_finite()),
+            "invalid light-map coordinates"
+        );
+        ensure!(
+            parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.lightmap < lightmaps.len()
+                        && part.uv_scale.is_finite()
+                        && part.ambient.iter().all(|value| value.is_finite())
+                }),
+            "invalid interior light-map parts"
+        );
+        let parts: Vec<_> = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let [r, g, b] = part.ambient;
+                let params = device.create_buffer_init(&util::BufferInitDescriptor {
+                    label: Some("Preview interior light-map material"),
+                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 2., part.uv_scale]]),
+                    usage: BufferUsages::UNIFORM,
+                });
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (
+                        &mesh.materials.bindings[image].view,
+                        &lightmaps[part.lightmap].view,
+                    ),
+                    &params,
+                ))
+            })
+            .collect();
+        if parts.iter().all(Option::is_none) {
+            mesh.interior_lightmaps = None;
+            return Ok(());
+        }
+        let uvs = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Preview light-map coordinates"),
+            contents: bytemuck::cast_slice(uvs),
+            usage: BufferUsages::VERTEX,
+        });
+        mesh.interior_lightmaps = Some(InteriorLightmapMesh { uvs, parts });
+        Ok(())
+    }
+
     /// Attaches unlit FullBright materials to the selected draw ordinals.
     /// An empty color slice gives every vertex a white tint.
     pub fn set_mesh_fullbright(
@@ -1220,6 +1331,7 @@ impl PreviewRenderer {
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
             interior_parts: Vec::new(),
+            interior_lightmaps: None,
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -1439,27 +1551,34 @@ impl PreviewRenderer {
         parts: Option<&[usize]>,
         instances: InstanceDraw,
         use_bloom: bool,
-        fullbright_pipelines: Option<(&RenderPipeline, &RenderPipeline)>,
+        special: Option<SpecialPipelines<'_>>,
     ) {
         if mesh.sea_surface.is_some() {
             return;
         }
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        let fullbright = mesh.fullbright.as_ref().zip(fullbright_pipelines);
         let draw_part = |part: usize| {
             if !mesh.has_solid_part(part) {
                 return;
             }
-            if let Some(((material, (unlit, regular)), binding)) = fullbright
-                .and_then(|entry| entry.0.parts[part].as_ref().map(|binding| (entry, binding)))
-            {
-                pass.set_pipeline(unlit);
-                pass.set_vertex_buffer(3, material.colors.slice(..));
-                pass.set_bind_group(1, binding, &[]);
-                instances.encode(pass, &mesh.draws[part]);
-                pass.set_pipeline(regular);
-                return;
+            if let Some(special) = special {
+                let fullbright = mesh.fullbright.as_ref().and_then(|material| {
+                    let binding = material.parts[part].as_ref()?;
+                    Some((special.fullbright, &material.colors, binding))
+                });
+                let interior = mesh.interior_lightmaps.as_ref().and_then(|material| {
+                    let binding = material.parts[part].as_ref()?;
+                    Some((special.interior, &material.uvs, binding))
+                });
+                if let Some((pipeline, stream, binding)) = fullbright.or(interior) {
+                    pass.set_pipeline(pipeline);
+                    pass.set_vertex_buffer(3, stream.slice(..));
+                    pass.set_bind_group(1, binding, &[]);
+                    instances.encode(pass, &mesh.draws[part]);
+                    pass.set_pipeline(special.regular);
+                    return;
+                }
             }
             let binding = if mesh.is_baked_lot {
                 mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
@@ -1777,6 +1896,20 @@ fn fullbright_vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 4] {
             array_stride: std::mem::size_of::<[f32; 3]>() as u64,
             step_mode: VertexStepMode::Vertex,
             attributes: &FULLBRIGHT_ATTRIBUTES,
+        }),
+    ]
+}
+
+pub(crate) fn lightmap_vertex_layouts() -> [Option<VertexBufferLayout<'static>>; 4] {
+    let [vertex, instances, _] = vertex_layouts(false);
+    [
+        vertex,
+        instances,
+        None,
+        Some(VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &LIGHTMAP_ATTRIBUTES,
         }),
     ]
 }

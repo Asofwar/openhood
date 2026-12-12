@@ -103,13 +103,15 @@ pub(super) fn read(
         .collect();
     let membership = RoomMembership {
         size: grid.size,
-        cells,
         surfaces: RoomSurfaces {
             wall_cutaways,
             interior_walls,
             size: grid.size,
             interior_cells,
+            cell_rooms: cells.clone(),
+            wall_rooms: wall_labels.clone(),
         },
+        cells,
     };
     membership.assign(spec);
     Ok(membership)
