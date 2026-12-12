@@ -157,6 +157,8 @@ mod tasks;
 mod time_controller;
 mod travel_settings;
 #[cfg(native_stubs)]
+mod user_tools;
+#[cfg(native_stubs)]
 mod windows;
 // Platform-neutral, so its tests also run on CI hosts without generated stubs.
 #[cfg(any(native_stubs, test))]

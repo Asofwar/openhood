@@ -181,6 +181,9 @@ struct Reader {
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
+    /// The world's user tool (`World+0x158`), 302 when the world is built (`0xC671E0`).
+    #[cfg(native_stubs)]
+    tool: u32,
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
@@ -491,6 +494,8 @@ impl SavedNativeReader {
             unmanaged: BTreeMap::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
+            #[cfg(native_stubs)]
+            tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
@@ -673,6 +678,38 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
             let count = reader.unimplemented.entry(entry_point).or_default();
             *count = count.saturating_add(1);
         }
+    }
+}
+
+/// Whether a save world is mounted, as `[0x11ECBC4]` is set in the original.
+#[cfg(native_stubs)]
+pub(crate) fn world_mounted() -> bool {
+    READERS.lock().is_ok_and(|readers| readers.active.is_some())
+}
+
+/// `0xC62C80`: a different tool is stored and announced with message
+/// `0x487C406`. Its listeners are the sound manager while world audio is
+/// initialised and the world view, which only the renderer reads.
+#[cfg(native_stubs)]
+pub(crate) fn set_world_tool(tool: u32) {
+    let listening = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return;
+        };
+        if reader.tool == tool {
+            return;
+        }
+        reader.tool = tool;
+        reader
+            .ambience
+            .as_ref()
+            .is_some_and(|world| world.listening())
+    };
+    if listening {
+        ambience::tool_changed(tool);
     }
 }
 

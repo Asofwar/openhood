@@ -17,6 +17,8 @@ use crate::{resources, saved_native_reader::record_unimplemented};
 const GET: &str = "UserToolUtils_GetProductImpl";
 const GENERIC: &str = "UserToolUtils_ProductGenericImpl";
 const OBJECT_PRODUCT: u32 = 4;
+/// Writes the price the build/buy tools charge (`0xCE9AFC`).
+const PRICE: u32 = 5;
 /// Returns the catalog instance name (`0xCEA2DE`).
 const INSTANCE_NAME: u32 = 24;
 const PRODUCT_TAG: u32 = 0x4500_0000;
@@ -148,6 +150,7 @@ pub(crate) unsafe fn generic(
     instance: *mut c_void,
     group: *mut c_void,
     type_id: *mut c_void,
+    value: *mut c_void,
 ) -> *mut c_void {
     let Ok(mut products) = PRODUCTS.lock() else {
         record_unimplemented(GENERIC);
@@ -172,9 +175,36 @@ pub(crate) unsafe fn generic(
                 ptr::null_mut()
             });
         }
+        PRICE if !value.is_null() => {
+            drop(products);
+            match catalog_price(key).and_then(charged_price) {
+                Some(price) => unsafe { value.cast::<f32>().write_unaligned(price) },
+                None => record_unimplemented(GENERIC),
+            }
+        }
         _ => record_unimplemented(GENERIC),
     }
     ptr::null_mut()
+}
+
+fn catalog_price(key: Tgi) -> Option<f32> {
+    if key.type_id != types::OBJD {
+        return None;
+    }
+    let data = resources::find_installed_resource(key).ok()??;
+    objd::parse(&data).ok().map(|object| object.price)
+}
+
+/// The price `0xCEF760` charges for a catalog price.
+///
+/// It scales the price (`+0x58`) by one of the user tool manager's
+/// multipliers (`+0x16C`, `+0x170`, `+0x174`, each 1.0 from `0xCF1800`) and
+/// rounds with `floor(p + 0.5)` except for build products that answer
+/// interface `0x4ED4893`. OpenHood keeps every multiplier at 1.0, so a
+/// whole price is charged unchanged on every branch; a fractional price
+/// would depend on the branch and stays unresolved.
+fn charged_price(price: f32) -> Option<f32> {
+    (price.fract() == 0.0).then_some(price)
 }
 
 /// The OBJD instance name of a product as a Mono-owned wide string. TS3W
@@ -192,6 +222,13 @@ fn instance_name(key: Tgi) -> Option<*mut c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_catalog_price_is_charged_unchanged() {
+        assert_eq!(charged_price(1500.0), Some(1500.0));
+        assert_eq!(charged_price(0.0), Some(0.0));
+        assert_eq!(charged_price(12.5), None);
+    }
 
     #[test]
     fn lookup_checks_the_exact_group_before_its_native_alternate() -> Result<()> {
@@ -240,15 +277,30 @@ mod tests {
         let mut group = 1u32;
         let mut kind = 0u32;
         unsafe {
-            generic(first, 4, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            generic(
+                first,
+                4,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
             generic(
                 second,
                 0,
                 ptr::from_mut(&mut id).cast(),
                 ptr::from_mut(&mut group).cast(),
                 ptr::from_mut(&mut kind).cast(),
+                ptr::null_mut(),
             );
-            generic(second, 4, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            generic(
+                second,
+                4,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
         }
         assert_eq!((id, group, kind), (key.instance, key.group, key.type_id));
         assert!(!PRODUCTS.lock().unwrap().live.contains_key(&first));

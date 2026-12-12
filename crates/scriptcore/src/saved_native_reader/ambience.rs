@@ -3,7 +3,13 @@
 //! `Audio_ShutdownWorldImpl`, updated with the sound clock from the world clock, the weather settings, the lunar
 //! cycle, the listener probes and the tree emitters of the placed objects.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use oh_audio::{
     ambience::{Ambience, AmbienceHost, Emitter},
@@ -104,6 +110,29 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
 /// layer list and creates its layers. A layer already present stays, so
 /// a repeated call adds nothing. Missing content leaves no layers; the
 /// import still answers true.
+/// `+0x27D09` of the sound manager, 1 from `0x8684C2`: the tool-change
+/// handler (`0x865260`) stores whether the new tool is 300. The 3D sound
+/// update reads it (`0x86D84D`, `0x870D5D`, `0x870E67`).
+static LIVE_TOOL: AtomicBool = AtomicBool::new(true);
+
+/// Message `0x487C406` as the sound manager receives it.
+pub(crate) fn tool_changed(tool: u32) {
+    LIVE_TOOL.store(tool == 0x12C, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn live_tool() -> bool {
+    LIVE_TOOL.load(Ordering::Acquire)
+}
+
+impl World {
+    /// The sound manager listens for message `0x487C406` from
+    /// `Audio_InitWorldImpl` until `Audio_ShutdownWorldImpl`.
+    pub(crate) fn listening(&self) -> bool {
+        self.initialized
+    }
+}
+
 pub(crate) fn init_world() -> i8 {
     let request = READERS.lock().ok().and_then(|readers| {
         let world = readers.active.as_ref()?.ambience.as_ref()?;
@@ -536,5 +565,18 @@ impl AmbienceHost for Voices<'_> {
 
     fn stop(&mut self, handle: u32) {
         self.sounds.stop_handle(handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tool_message_marks_whether_the_live_tool_is_active() {
+        tool_changed(0x12D);
+        assert!(!live_tool());
+        tool_changed(0x12C);
+        assert!(live_tool());
     }
 }

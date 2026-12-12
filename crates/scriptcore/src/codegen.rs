@@ -299,7 +299,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_ProductGenericImpl") => (
                 Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer],
-                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg3, _arg4, _arg5) }",
+                "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg3, _arg4, _arg5, _arg6) }",
             ),
             ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
                 Scalar("u64"), &[Scalar("u64")],
@@ -1000,6 +1000,13 @@ fn native_forwarder(
             ),
             ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_InitUserToolManagerImpl") => (
+                Void, &[], "crate::user_tools::init_manager()",
+            ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_UserToolGenericImpl") => (
+                Void, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::user_tools::generic(_arg0)",
             ),
             ("ScriptCore.Audio", "Audio_InitWorldImpl") => (
                 Scalar("i8"), &[], "crate::saved_native_reader::ambience::init_world()",
@@ -1999,6 +2006,26 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_InitUserToolManagerImpl",
+                "void",
+                json!([]),
+                "user_tools::init_manager()",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_UserToolGenericImpl",
+                "void",
+                json!([
+                    {"name": "operation", "kind": "u32"},
+                    {"name": "object", "kind": "u64"},
+                    {"name": "a", "kind": "u32"},
+                    {"name": "b", "kind": "u32"},
+                    {"name": "c", "kind": "u32"},
+                ]),
+                "user_tools::generic(_arg0)",
             ),
             (
                 "ScriptCore.Audio",
