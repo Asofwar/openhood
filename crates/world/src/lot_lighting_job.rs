@@ -15,7 +15,8 @@ use crate::lot_lighting::{
     ObjectOccluder, OccluderCluster, PassAmbient, RoomCells, RoomLight, RoomOccluders, RoomPass,
     Solver, WallPart, WallTexelPool, DETAILS, V3,
 };
-use crate::lot_lighting::{pass_flag, wall_runs, POOL_SIZES};
+use crate::lot_lighting::{object_lighting, InteriorObjectLight, RigLight, WallOccluder};
+use crate::lot_lighting::{pass_flag, wall_runs, LightShape, WindowSun, POOL_SIZES};
 use crate::lot_lighting_ambient::{
     basis_maps, room_ambient, write_basis_cell, AmbientCell, AmbientRoom, BasisMaps,
     BASE_HEIGHT_START,
@@ -59,8 +60,19 @@ enum Phase {
     Waiting(u32),
     /// Solves detail `+0xF4` on the next poll.
     Solving,
+    /// A change in daylight still needs applying, even if the floor is hidden.
+    Relighting,
     /// Reached its target detail.
     Done,
+}
+
+/// One solve's inputs for surfaces and models, delivered together next frame.
+#[derive(Clone, Debug)]
+struct RoomLighting {
+    detail: usize,
+    ambient: Option<V3>,
+    lights: Vec<RoomLight>,
+    occluders: Vec<WallOccluder>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,14 +82,11 @@ struct RoomJob {
     phase: Phase,
     detail: usize,
     /// `+0x104`: the last applied detail, `None` while it is still 4.
-    applied: Option<usize>,
+    applied: Option<RoomLighting>,
     /// The directional map pass is set up. It stays on once set, even if
     /// the solver later stops being active.
     basis: bool,
-    /// Ambient colour of a room that is not sunny, from its last solve.
-    ambient: Option<V3>,
-    /// Wall parts that took pool texels, as placed by the last solve at
-    /// each detail.
+    /// Wall parts that took pool texels on first reaching each detail.
     walls: [Vec<WallPart>; 3],
 }
 
@@ -92,7 +101,7 @@ struct LevelJob {
     /// The solver's own directional light maps, made the first time a
     /// room is solved while the solver is active.
     basis: Option<BasisMaps>,
-    /// Bumped each time a room solve writes this level's textures or maps.
+    /// Bumped when a room's result reaches the renderer.
     generation: u64,
 }
 
@@ -102,13 +111,17 @@ pub struct LotLightingJob {
     shown: i32,
     active: bool,
     global_detail: u32,
+    /// Last light direction, sun colour and optional sky colours seen by the windows.
+    daylight: Option<(V3, V3, Option<[V3; 2]>)>,
+    /// The installed NoLight rig used when nearby sources are dim.
+    no_light: Vec<RigLight>,
     /// Rooms under fog of exploration.
     foggy: BTreeSet<u32>,
     /// Dark lot rendering is on.
     dark_lot: bool,
     levels: Vec<LevelJob>,
     /// Room lit messages `0x03FE5DFD` not yet delivered: level and room index.
-    messages: Vec<(usize, usize, usize)>,
+    messages: Vec<(usize, usize, RoomLighting)>,
 }
 
 impl LotLightingJob {
@@ -131,6 +144,8 @@ impl LotLightingJob {
             shown,
             active,
             global_detail,
+            daylight: None,
+            no_light: Vec::new(),
             foggy: BTreeSet::new(),
             dark_lot: false,
             levels,
@@ -143,6 +158,12 @@ impl LotLightingJob {
     pub fn with_ambient_state(mut self, foggy: BTreeSet<u32>, dark_lot: bool) -> Self {
         self.foggy = foggy;
         self.dark_lot = dark_lot;
+        self
+    }
+
+    /// Sets the installed NoLight fill for indoor objects.
+    pub fn with_no_light_rig(mut self, rig: Vec<RigLight>) -> Self {
+        self.no_light = rig;
         self
     }
 
@@ -170,12 +191,88 @@ impl LotLightingJob {
         }
     }
 
+    /// Whether every room's final solve has reached the renderer. A still capture
+    /// needs this, whereas the scene loader only needs [`Self::readiness`].
+    pub fn settled(&self) -> bool {
+        self.messages.is_empty()
+            && self
+                .levels
+                .iter()
+                .all(|level| level.rooms.iter().all(|room| room.phase == Phase::Done))
+    }
+
+    /// Updates daylight on the existing window copies. Only rooms with a
+    /// changed window need a new solve, at their current detail.
+    pub fn set_window_daylight(&mut self, direction: V3, color: V3, sky: Option<[V3; 2]>) {
+        let daylight = (direction, color, sky);
+        if self.daylight == Some(daylight) {
+            return;
+        }
+        self.daylight = Some(daylight);
+        for level in &mut self.levels {
+            for room in &mut level.rooms {
+                let Some(lights) = level.input.lights.get_mut(&room.id) else {
+                    continue;
+                };
+                for light in lights {
+                    let LightShape::Window(window, _) = &mut light.shape else {
+                        continue;
+                    };
+                    let sun = WindowSun::new(
+                        window.axes,
+                        direction,
+                        color,
+                        window.sun.tint,
+                        sky,
+                        window.circle,
+                    );
+                    if window.sun != sun {
+                        window.sun = sun;
+                        if !matches!(room.phase, Phase::Waiting(_)) {
+                            room.phase = Phase::Relighting;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resumes refinement for rooms exposed by opening another floor. Completed
+    /// maps remain available while higher detail is being built.
+    pub fn set_shown_level(&mut self, shown: i32) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        for level in &mut self.levels {
+            for room in &mut level.rooms {
+                let target = target_detail(
+                    level.input.level,
+                    shown,
+                    room.sunny,
+                    self.active,
+                    self.global_detail,
+                )
+                .min(2) as usize;
+                if room.phase == Phase::Done && room.detail < target {
+                    room.detail += 1;
+                    room.phase = Phase::Solving;
+                } else if room.phase == Phase::Solving && room.detail > target {
+                    // The pending step would refine a room that is no longer shown.
+                    room.detail -= 1;
+                    room.phase = Phase::Done;
+                }
+            }
+        }
+    }
+
     /// One frame (`0xADB8F0`): the messages of the last frame reach the
     /// wall renderer (`0xC4F3C0` → `0x6A8870` → `0x69F5F0`), then rooms are
     /// polled and solved, level by level, until `budget` runs out.
     pub fn frame(&mut self, budget: Duration) {
-        for (level, room, detail) in std::mem::take(&mut self.messages) {
-            self.levels[level].rooms[room].applied = Some(detail);
+        for (level, room, result) in std::mem::take(&mut self.messages) {
+            self.levels[level].rooms[room].applied = Some(result);
+            self.levels[level].generation += 1;
         }
         let start = Instant::now();
         for l in 0..self.levels.len() {
@@ -185,7 +282,7 @@ impl LotLightingJob {
                 }
                 let room = &mut self.levels[l].rooms[r];
                 match room.phase {
-                    Phase::Waiting(0) => room.phase = Phase::Solving,
+                    Phase::Waiting(0) | Phase::Relighting => room.phase = Phase::Solving,
                     Phase::Waiting(n) => room.phase = Phase::Waiting(n - 1),
                     Phase::Solving | Phase::Done => {}
                 }
@@ -197,9 +294,8 @@ impl LotLightingJob {
                     foggy: self.foggy.contains(&self.levels[l].rooms[r].id),
                     dark_lot: self.dark_lot,
                 };
-                self.levels[l].solve(r, detail, self.active, state);
-                self.levels[l].generation += 1;
-                self.messages.push((l, r, detail));
+                let result = self.levels[l].solve(r, detail, self.active, state);
+                self.messages.push((l, r, result));
                 let (level, shown, active) = (self.levels[l].input.level, self.shown, self.active);
                 let room = &mut self.levels[l].rooms[r];
                 let target =
@@ -227,12 +323,10 @@ impl LotLightingJob {
     }
 
     /// Wall parts of `level` that hold texels in the wall pool of `detail`,
-    /// with their room, as the last solve of each room at that detail placed
-    /// them. Each part's `details[detail].rect` is its block in the pool
+    /// with their room. Each part's `details[detail].rect` is its block in the pool
     /// texture `texture(level, detail, 0)` ([`POOL_SIZES`]`[detail]`).
-    /// Every solve places a room's parts again, and a full pool starts over
-    /// from its first strip, so a part's block is only reliable for the
-    /// room's latest solve at that detail.
+    /// A full pool starts over from the first strip. Lighting changes on
+    /// unchanged geometry reuse the same allocation.
     pub fn wall_parts(
         &self,
         level: usize,
@@ -275,6 +369,8 @@ impl LotLightingJob {
             .iter()
             .find(|r| r.id == room)?
             .applied
+            .as_ref()
+            .map(|result| result.detail)
     }
 
     /// The highest detail applied to any room of `level`.
@@ -283,8 +379,21 @@ impl LotLightingJob {
             .get(level)?
             .rooms
             .iter()
-            .filter_map(|r| r.applied)
+            .filter_map(|r| r.applied.as_ref().map(|result| result.detail))
             .max()
+    }
+
+    /// Finest atlas already applied to all indoor rooms on this level. The street
+    /// can be refined independently and has no texels for those rooms.
+    pub fn interior_detail(&self, level: usize) -> Option<usize> {
+        self.levels
+            .get(level)?
+            .rooms
+            .iter()
+            .filter(|room| !room.sunny)
+            .map(|room| room.applied.as_ref().map(|result| result.detail))
+            .min()
+            .flatten()
     }
 
     /// Number of solved levels; level indices run `0..level_count()`.
@@ -309,23 +418,43 @@ impl LotLightingJob {
         self.levels.get(index).map(|job| job.input.matrix)
     }
 
-    /// Change counter of solver `index`: it grows each time a room solve
-    /// rewrites the level's lightmaps or directional maps, so a renderer can
-    /// re-upload when it differs from the value it last saw.
+    /// Change counter of solver `index` for GPU uploads. The last solve must
+    /// invalidate the previous maps when its message arrives a frame later.
     pub fn generation(&self, index: usize) -> Option<u64> {
         self.levels.get(index).map(|job| job.generation)
     }
 
-    /// Ambient colour of room `room` on `level` (the interior ambient the
-    /// renderer gives objects in that room), once the room has been solved.
+    /// Ambient colour of room `room` on `level` at the last applied detail.
     /// Sunny rooms and unknown rooms have none.
     pub fn room_ambient(&self, level: usize, room: u32) -> Option<V3> {
-        self.levels
+        let room = self
+            .levels
             .get(level)?
             .rooms
             .iter()
-            .find(|r| r.id == room)?
-            .ambient
+            .find(|r| r.id == room)?;
+        room.applied.as_ref()?.ambient
+    }
+
+    /// Minimum shader light at a model's centre in solver space, once the room
+    /// has been applied. The owner id distinguishes a lamp from the objects it lights.
+    pub fn object_light(
+        &self,
+        level: usize,
+        room: u32,
+        center: V3,
+        owner: Option<u64>,
+    ) -> Option<InteriorObjectLight> {
+        let level = self.levels.get(level)?;
+        let job = level.rooms.iter().find(|r| r.id == room && !r.sunny)?;
+        let result = job.applied.as_ref()?;
+        Some(object_lighting(
+            &result.lights,
+            &result.occluders,
+            center,
+            owner,
+            &self.no_light,
+        ))
     }
 }
 
@@ -363,7 +492,6 @@ impl LevelJob {
                 detail: 0,
                 applied: None,
                 basis: false,
-                ambient: None,
                 walls: Default::default(),
             })
             .collect();
@@ -422,7 +550,13 @@ impl LevelJob {
     /// One automaton run of room `r` at `detail`: preparation (`0x6A2740`),
     /// step 0 (`0x6A18B0`), step 2 walls (`0x6A3A30`) and the floor passes
     /// of steps 3–7 (`0x6A3B80`).
-    fn solve(&mut self, r: usize, detail: usize, active: bool, state: AmbientState) {
+    fn solve(
+        &mut self,
+        r: usize,
+        detail: usize,
+        active: bool,
+        state: AmbientState,
+    ) -> RoomLighting {
         let (id, sunny) = (self.rooms[r].id, self.rooms[r].sunny);
         let [w, d] = self.input.size;
         let m = self.input.matrix;
@@ -462,11 +596,19 @@ impl LevelJob {
             .collect();
         let mut seen = HashSet::new();
         let mut walls = Vec::new();
-        let mut placed = Vec::new();
+        let placed = &mut self.rooms[r].walls[detail];
+        let mut block = 0;
         for part in &mut parts {
             if part.takes_texels(sunny) {
-                part.place(&mut self.pools);
-                placed.push(*part);
+                // Room geometry is immutable. Reallocating for every sky change
+                // would wrap the pool over rooms that are not being relit.
+                if let Some(previous) = placed.get(block) {
+                    part.details = previous.details;
+                } else {
+                    part.place(&mut self.pools);
+                    placed.push(*part);
+                }
+                block += 1;
             }
             if part.layers[0] {
                 let skip = part.skippable(&mut seen, corner, size);
@@ -474,7 +616,6 @@ impl LevelJob {
             }
         }
         count_junctions(&mut walls);
-        self.rooms[r].walls[detail] = placed;
         let lights = self.input.lights.get(&id).map_or(&[][..], Vec::as_slice);
         let clusters = self.input.clusters.get(&id).map_or(&[][..], Vec::as_slice);
         mark_near_cells(
@@ -516,9 +657,6 @@ impl LevelJob {
             let a = room_ambient(ambient_room, lights, RoomLight::color, samples, &parts, m);
             (a.color, a.scale)
         };
-        if !sunny {
-            self.rooms[r].ambient = Some(color);
-        }
         if !sunny && active {
             self.rooms[r].basis = true;
         }
@@ -630,6 +768,12 @@ impl LevelJob {
                     }
                 }
             }
+        }
+        RoomLighting {
+            detail,
+            ambient: (!sunny).then_some(color),
+            lights: if sunny { Vec::new() } else { lights.to_vec() },
+            occluders: walls,
         }
     }
 }
@@ -803,6 +947,144 @@ mod tests {
         empty.cells = vec![None; 4];
         let job = LotLightingJob::new(vec![empty, level(2, [5; 4])], &sunny, 0, false, 0);
         assert_eq!(job.readiness(), Status::Complete);
+    }
+
+    #[test]
+    fn the_last_solve_reaches_the_renderer_on_the_following_frame() {
+        let mut job = LotLightingJob::new(vec![level(0, [7; 4])], &BTreeSet::new(), 0, true, 0);
+        for _ in 0..=START_POLLS {
+            job.frame(Duration::MAX);
+        }
+        let written = job.generation(0);
+        assert_eq!(job.applied_detail(0, 7), None);
+        assert_eq!(job.room_ambient(0, 7), None);
+        job.frame(Duration::ZERO);
+        assert!(job.generation(0) > written);
+        assert_eq!(job.applied_detail(0, 7), Some(0));
+        assert_eq!(job.room_ambient(0, 7), Some([0.15, 0.15, 0.3]));
+        let applied = job.generation(0);
+        job.frame(Duration::MAX);
+        assert_eq!(job.generation(0), applied);
+    }
+
+    #[test]
+    fn object_light_uses_sources_at_the_mesh_center_and_skips_its_own_lamp() {
+        use crate::lot_lighting::{Light, LightState};
+
+        let mut input = level(0, [7; 4]);
+        let light = RoomLight {
+            light: Light {
+                position: [1., 2., 1.],
+                intensity: 20.,
+                gain: 0.5,
+                color: [0.5, 0.25, 0.],
+            },
+            state: LightState {
+                owner: Some(11),
+                ..LightState::new(3, [1., 0.5, 0.], true)
+            },
+            shape: LightShape::BareBulb,
+        };
+        input.lights.insert(7, vec![light]);
+        let mut job = LotLightingJob::new(vec![input], &BTreeSet::new(), 0, true, 0);
+        let center = [1.; 3];
+        assert!(job.object_light(0, 7, center, None).is_none());
+        for _ in 0..START_POLLS + 2 {
+            job.frame(Duration::MAX);
+        }
+        let object = job.object_light(0, 7, center, Some(12)).unwrap();
+        let red = 20. * 0.5 * 0.075 * 4.2 * 4.2 * 0.05;
+        let near =
+            |v: f32, expected: f32| assert!((v - expected).abs() < 1e-5, "{v} vs {expected}");
+        near(object.direction[1], 1.);
+        near(object.direct[0], red * 0.2);
+        near(object.direct[1], red * 0.1);
+        near(object.ambient[0], 0.1 + red * (0.3 + 0.125));
+        near(object.ambient[2], 0.1);
+        let lamp = job.object_light(0, 7, center, Some(11)).unwrap();
+        assert_eq!(lamp.ambient, [0.5, 0.25, 0.]);
+        assert_eq!(lamp.direct, [0.; 3]);
+        let close = job.object_light(0, 7, [1., 1.95, 1.], None).unwrap();
+        near(close.direct[0], 0.3);
+        near(close.ambient[0], 0.4);
+        near(close.direct[1], 0.15);
+        let far = job.object_light(0, 7, [1., -20., 1.], None).unwrap();
+        assert_eq!(far.direct, [0.; 3]);
+        assert_eq!(far.ambient, [0.; 3]);
+        assert!(job.object_light(0, 8, center, None).is_none());
+    }
+
+    #[test]
+    fn a_wall_replaces_the_blocked_lamp_with_the_dim_room_rig() {
+        use crate::lot_lighting::{Light, LightState};
+
+        let lights = [RoomLight {
+            light: Light {
+                position: [1., 1., 1.5],
+                intensity: 20.,
+                gain: 1.,
+                color: [1.; 3],
+            },
+            state: LightState::new(3, [1.; 3], true),
+            shape: LightShape::BareBulb,
+        }];
+        let rig = [RigLight {
+            direction: [0., 1., 0.],
+            color: [1., 0., 0.],
+        }];
+        let mut wall = WallOccluder::new(
+            0,
+            [0, 1],
+            2,
+            0.,
+            level(0, [1; 4]).matrix,
+            [0., 0., 1.],
+            false,
+            false,
+        );
+        let center = [1., 1., 0.5];
+        let dim = object_lighting(&lights, &[wall], center, None, &rig);
+        let red = 4.2 * 0.05;
+        assert!((dim.direction[1] - 1.).abs() < 1e-5);
+        assert!((dim.direct[0] - red * 0.2).abs() < 1e-5);
+        assert!((dim.ambient[0] - 0.1 - red * 0.425).abs() < 1e-5);
+        assert_eq!(dim.ambient[1], 0.1);
+        wall.skippable = true;
+        let bright = object_lighting(&lights, &[wall], center, None, &rig);
+        assert!((bright.direction[2] - 1.).abs() < 1e-5);
+        assert!(bright.direct[1] > 0.2);
+    }
+
+    #[test]
+    fn exposing_another_floor_resumes_only_its_missing_detail() {
+        let mut job = LotLightingJob::new(
+            vec![level(-1, [7; 4]), level(0, [8; 4])],
+            &BTreeSet::new(),
+            0,
+            true,
+            2,
+        );
+        for _ in 0..16 {
+            job.frame(Duration::MAX);
+        }
+        assert!(job.settled());
+        assert_eq!(job.interior_detail(0), Some(0));
+        let upstairs = job.generation(1);
+        job.set_shown_level(-1);
+        assert_eq!(job.readiness(), Status::Complete);
+        assert!(!job.settled());
+        job.frame(Duration::MAX);
+        job.set_shown_level(0);
+        job.frame(Duration::MAX);
+        assert!(job.settled());
+        assert_eq!(job.interior_detail(0), Some(1));
+        job.set_shown_level(-1);
+        job.frame(Duration::MAX);
+        assert!(!job.settled());
+        job.frame(Duration::MAX);
+        assert!(job.settled());
+        assert_eq!(job.interior_detail(0), Some(2));
+        assert_eq!(job.generation(1), upstairs);
     }
 
     #[test]

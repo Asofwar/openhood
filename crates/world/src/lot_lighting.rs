@@ -415,6 +415,8 @@ pub struct Window {
 /// Window sun state written by `0x6BE900`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowSun {
+    /// Window transmission before multiplication by the current sky and sun.
+    pub tint: V3,
     /// `+0x180`: sun direction in window axes, negated and scaled by 8.
     pub frame: V3,
     /// `+0x1D0`: world sun direction.
@@ -458,6 +460,7 @@ impl WindowSun {
         };
         let frame = scale(frame, if circle { -64.0 } else { -8.0 });
         let mut sun = Self {
+            tint,
             frame,
             direction,
             color: mul(color, tint),
@@ -701,6 +704,8 @@ pub struct RoomLight {
 /// directional maps read besides the room evaluate fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightState {
+    /// Native id of the object that supplied this light, when known.
+    pub owner: Option<u64>,
     /// Kind of the `LITE` record, 3 to 11.
     pub kind: u32,
     /// Colour before the dimmer (`+0xF0`). Windows keep white here and
@@ -716,6 +721,7 @@ impl LightState {
     /// The state of a light that emits `raw_color` with no rescale.
     pub fn new(kind: u32, raw_color: V3, on: bool) -> Self {
         Self {
+            owner: None,
             kind,
             raw_color,
             extra: 1.0,
@@ -805,7 +811,7 @@ impl RoomLight {
         }
     }
 
-    /// The light's colour at `q` for the directional maps: no surface
+    /// The light's colour at `q` for the directional maps and object rig: no surface
     /// normal, no light threshold and no occluders. Point and area lights
     /// take the extra scale and the map light scale and skip the
     /// [`LIGHT_LIMIT`] bound; a bare bulb uses its colour before the
@@ -878,6 +884,110 @@ impl RoomLight {
                 finish(scale(mix, window.gain))
             }
         }
+    }
+}
+
+/// A directional component of an installed light rig.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RigLight {
+    /// Unit vector pointing toward the light.
+    pub direction: V3,
+    /// Colour after applying the authored intensity.
+    pub color: V3,
+}
+
+/// Minimum-level Phong vertex inputs for an indoor object.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InteriorObjectLight {
+    pub direction: V3,
+    pub direct: V3,
+    pub ambient: V3,
+}
+
+/// Select the sources seen from a model's bounds centre, then reduce them to
+/// one direction and two colours. This differs from the ambient of wall texels.
+pub(crate) fn object_lighting(
+    lights: &[RoomLight],
+    walls: &[WallOccluder],
+    center: V3,
+    owner: Option<u64>,
+    no_light: &[RigLight],
+) -> InteriorObjectLight {
+    const MIN_BRIGHTNESS: f32 = 0.1;
+    const FILL_THRESHOLD: f32 = 0.6;
+    const DIRECT_SCALE: f32 = 0.2;
+    const AMBIENT_SCALE: f32 = 0.125;
+    const DIRECT_AMBIENT_SCALE: f32 = 0.3;
+    let mut own = [0.; 3];
+    let mut samples = Vec::new();
+    let mut brightness = 0.;
+    for light in lights {
+        if owner.is_some() && light.state.owner == owner && !matches!(light.state.kind, 7 | 8) {
+            own = add(own, scale(light.state.raw_color, light.light.gain));
+            continue;
+        }
+        if !light.state.on || light.state.kind == 11 {
+            continue;
+        }
+        let origin = light.origin();
+        let d = sub(origin, center);
+        let d2 = dot(d, d);
+        if d2 <= 0. {
+            continue;
+        }
+        let color = light.basis_color(center);
+        let weight = dot(color, [0.21, 0.67, 0.12]);
+        if !weight.is_finite()
+            || weight < MIN_BRIGHTNESS
+            || walls
+                .iter()
+                .any(|wall| !wall.skippable && wall.intersect(0, center, origin).is_some())
+        {
+            continue;
+        }
+        brightness += weight;
+        samples.push(RigLight {
+            direction: scale(d, rsqrt(d2, 2)),
+            color,
+        });
+    }
+    let own = own.map(|v| v.clamp(0., 1.));
+    if brightness < FILL_THRESHOLD && channel_sum(own) <= VISIBLE_MIN {
+        let fill =
+            (1. - brightness / FILL_THRESHOLD).sqrt() * BASIS_LIGHT_SCALE * BASIS_OUTPUT_SCALE;
+        samples.extend(no_light.iter().map(|light| RigLight {
+            direction: light.direction,
+            color: scale(light.color, fill),
+        }));
+    }
+    if samples.is_empty() {
+        return InteriorObjectLight {
+            ambient: own,
+            ..Default::default()
+        };
+    }
+    let sum = samples.iter().fold([0.; 3], |sum, light| {
+        add(sum, scale(light.direction, channel_sum(light.color)))
+    });
+    let length = dot(sum, sum);
+    let direction = if length > 0. {
+        scale(sum, rsqrt(length, 2))
+    } else {
+        [0.; 3]
+    };
+    let mut direct = [0.; 3];
+    let mut ambient = [0.1; 3];
+    for light in samples {
+        let facing = dot(light.direction, direction).max(0.);
+        direct = add(direct, scale(light.color, facing * DIRECT_SCALE));
+        ambient = add(ambient, scale(scale(light.color, AMBIENT_SCALE), facing));
+        ambient = add(ambient, scale(light.color, facing * DIRECT_AMBIENT_SCALE));
+    }
+    let cap = |[r, g, b]: V3, limit: f32| scale([r, g, b], limit / limit.max(r).max(g).max(b));
+    InteriorObjectLight {
+        direction,
+        direct: cap(direct, 0.3),
+        ambient: add(own, cap(ambient, 0.4)),
     }
 }
 
