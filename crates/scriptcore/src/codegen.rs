@@ -1335,6 +1335,11 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("i32")],
             "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
         ),
+        ("ScriptCore.UIManager", "UIManager_WindowScreenTransformImpl") => (
+            Void,
+            &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
+            "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+        ),
         ("ScriptCore.UIManager", "UIManager_InvalidateCursorImpl") => (
             Void,
             &[Scalar("u32")],
@@ -2502,6 +2507,17 @@ mod tests {
                 "void",
                 json!([{"name": "h", "kind": "u32"}, {"name": "f", "kind": "i32"}]),
                 "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_WindowScreenTransformImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "i", "kind": "ptr"},
+                    {"name": "o", "kind": "ptr"},
+                    {"name": "s", "kind": "i32"}
+                ]),
+                "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
             ),
             (
                 "UIManager_InvalidateCursorImpl",

@@ -190,6 +190,14 @@ struct Window {
     /// The layout gave the window procedures (`WinProcs`), such as anchoring
     /// layouts, which move the window when its parent's area changes.
     procedures: bool,
+    /// The layout procedures in list order, as far as OpenHood knows them.
+    layouts: Vec<LayoutProc>,
+    /// The area in use (`+0x40`), in the parent's coordinates. `None` when
+    /// OpenHood cannot tell it.
+    actual: Option<[f32; 4]>,
+    /// A window of the UI hierarchy (`0x779FD0`), which takes its parent's
+    /// area.
+    native: bool,
     /// The layout dirty byte of a button (`+0x254`), grid (`+0x258`) or
     /// scroll bar (`+0x28C`). The constructor sets it with window flag 8;
     /// TS3W's draw pass (`0x51A450` for a button) clears both, and a later
@@ -199,6 +207,108 @@ struct Window {
     /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
     /// (`0x538BD0`).
     scroll_target: i32,
+}
+
+/// A window procedure from a layout's `WinProcs` list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayoutProc {
+    /// `SimpleLayout` (`0x2F418D72`): the `Anchor` bits (8 right, 4 left,
+    /// 2 bottom, 1 top), 5 from the constructor (`0x533130`).
+    Simple(u8),
+    /// `CenterInParentLayout` (`0x5F1863A5`): `VerticalSpacing`, 0.5 from
+    /// the constructor (`0x7E99E0`).
+    Center(f32),
+    /// Any other procedure.
+    Other,
+}
+
+/// The value field of both layouts (`Anchor`, `VerticalSpacing`).
+const LAYOUT_VALUE_PROPERTY: u32 = 0x0f3d_0000;
+
+impl LayoutProc {
+    fn new(class: Option<u32>) -> Self {
+        match class {
+            Some(0x2f41_8d72) => Self::Simple(5),
+            Some(0x5f18_63a5) => Self::Center(0.5),
+            _ => Self::Other,
+        }
+    }
+
+    /// The layout's message `0xF` handler (`0x532CE0`): the procedure moves
+    /// the area by the parent's area (slot `0x14`), then the right edge is
+    /// kept at or past the left one and the bottom at or below the top.
+    fn apply(self, parent: [f32; 4], area: &mut [f32; 4]) -> Option<()> {
+        match self {
+            Self::Simple(anchor) => simple_layout(anchor, parent, area),
+            Self::Center(spacing) => center_layout(spacing, parent, area),
+            Self::Other => return None,
+        }
+        if area[0] > area[2] {
+            area[2] = area[0];
+        }
+        if area[1] > area[3] {
+            area[3] = area[1];
+        }
+        Some(())
+    }
+}
+
+/// `0x532D60`, one axis: the far anchor moves the far edge by the parent's
+/// extent, and the near edge too without the near anchor; with neither
+/// anchor both edges move back by the parent's near edge.
+fn simple_axis(far: bool, near: bool, parent: [f32; 2], edges: [&mut f32; 2]) {
+    let [low, high] = edges;
+    if far {
+        *high += parent[1] - parent[0];
+        if !near {
+            *low += parent[1] - parent[0];
+        }
+    } else if !near {
+        *low -= parent[0];
+        *high -= parent[0];
+    }
+}
+
+fn simple_layout(anchor: u8, parent: [f32; 4], area: &mut [f32; 4]) {
+    let [left, top, right, bottom] = area;
+    simple_axis(
+        anchor & 8 != 0,
+        anchor & 4 != 0,
+        [parent[0], parent[2]],
+        [left, right],
+    );
+    simple_axis(
+        anchor & 2 != 0,
+        anchor & 1 != 0,
+        [parent[1], parent[3]],
+        [top, bottom],
+    );
+}
+
+/// `cvttss2si`: truncation toward zero, `i32::MIN` when out of range.
+#[allow(clippy::cast_possible_truncation)]
+fn truncate(value: f32) -> i32 {
+    if value.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+/// `0x7E9880`: an empty parent leaves the area. Otherwise the area moves by
+/// whole units: half the free width, and the free height times the
+/// spacing, less the area's near edges.
+#[allow(clippy::cast_precision_loss)]
+fn center_layout(spacing: f32, parent: [f32; 4], area: &mut [f32; 4]) {
+    if parent[0] >= parent[2] || parent[1] >= parent[3] {
+        return;
+    }
+    let dx = truncate(((parent[2] - parent[0]) - (area[2] - area[0])) * 0.5 - area[0]) as f32;
+    let dy = truncate(((parent[3] - parent[1]) - (area[3] - area[1])) * spacing - area[1]) as f32;
+    area[0] += dx;
+    area[1] += dy;
+    area[2] += dx;
+    area[3] += dy;
 }
 
 /// A scalar window field as the layout writes it.
@@ -267,6 +377,9 @@ impl Window {
             properties,
             parent: None,
             procedures: false,
+            layouts: Vec::new(),
+            actual: None,
+            native: false,
             loaded_state: dirty,
             scroll_target: 0,
         }
@@ -304,6 +417,144 @@ impl WindowRegistry {
             factories: BTreeSet::new(),
             cursors: BTreeMap::new(),
         }
+    }
+
+    /// The requested area (`+0x50`): the layout's or the last one set, zero
+    /// from the window constructor (`0x515C80`).
+    fn requested(&self, handle: u32) -> Option<[f32; 4]> {
+        let window = self.windows.get(&handle)?;
+        match window.properties.get(&AREA_PROPERTY) {
+            Some(PropertyValue::Rect(rect)) => Some(*rect),
+            Some(_) => None,
+            None => (handle != MAIN_WINDOW
+                && !window.native
+                && !matches!(family(window), Family::Other))
+            .then_some([0.0; 4]),
+        }
+    }
+
+    /// `0x50CA50`: the requested area becomes the area in use. An attached
+    /// window's procedures then move it by the parent's area in use.
+    fn placed(&self, handle: u32) -> Option<[f32; 4]> {
+        let window = self.windows.get(&handle)?;
+        let mut area = self.requested(handle)?;
+        if window.attached && window.procedures {
+            if window.layouts.is_empty() {
+                return None;
+            }
+            let parent = self.windows.get(&window.parent?)?.actual?;
+            for layout in &window.layouts {
+                layout.apply(parent, &mut area)?;
+            }
+        }
+        Some(area)
+    }
+
+    fn place(&mut self, handle: u32) {
+        if self
+            .windows
+            .get(&handle)
+            .is_some_and(|window| window.native)
+        {
+            return;
+        }
+        let actual = self.placed(handle);
+        if let Some(window) = self.windows.get_mut(&handle) {
+            window.actual = actual;
+        }
+    }
+
+    /// `0x513C40`: the window is placed again, then each child.
+    fn relayout(&mut self, handle: u32) {
+        self.place(handle);
+        let children = self
+            .windows
+            .get(&handle)
+            .map(|window| window.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.relayout(child);
+        }
+    }
+
+    fn forget(&mut self, handle: u32) {
+        let Some(window) = self.windows.get_mut(&handle) else {
+            return;
+        };
+        window.actual = None;
+        for child in window.children.clone() {
+            self.forget(child);
+        }
+    }
+
+    /// `0x514950` after a new requested area. A changed size places again
+    /// the children with window flag `0x800`; whether other children follow
+    /// depends on fields (`+0x1F8`, `+0x1F9`) that OpenHood does not keep,
+    /// and a move without a size change depends on `+0x1F9` as well, so
+    /// their areas become unknown.
+    fn moved(&mut self, handle: u32) {
+        let Some(window) = self.windows.get(&handle) else {
+            return;
+        };
+        let old = window.actual;
+        let new = self.placed(handle);
+        let children = window.children.clone();
+        if let Some(window) = self.windows.get_mut(&handle) {
+            window.actual = new;
+        }
+        let resized = match (old, new) {
+            (Some(old), Some(new)) => {
+                old[2] - old[0] != new[2] - new[0] || old[3] - old[1] != new[3] - new[1]
+            }
+            _ => true,
+        };
+        if !resized && old.map(|o| o[..2] == new.unwrap_or_default()[..2]) == Some(true) {
+            return;
+        }
+        for child in children {
+            let follows = self
+                .windows
+                .get(&child)
+                .is_some_and(|window| window.flags & 0x800 != 0);
+            if resized && follows {
+                self.relayout(child);
+            } else {
+                self.forget(child);
+            }
+        }
+    }
+
+    /// `0x514C20` (slot `0xC4`): from the window up to the top, each area
+    /// in use maps the point around its centre through the window's
+    /// transform (`+0xB0`, applied by `0x511D60`) into the parent's
+    /// coordinates. No layout gives a transform and OpenHood plays no
+    /// window effects, so the transform is the identity.
+    fn window_to_screen(&self, handle: u32, point: [f32; 2]) -> Option<[f32; 2]> {
+        let mut point = [point[0], point[1], 0.0];
+        let mut current = Some(handle);
+        while let Some(handle) = current {
+            let window = self.windows.get(&handle)?;
+            let [left, top, right, bottom] = window.actual?;
+            let centre = [(right + left) * 0.5, (bottom + top) * 0.5];
+            let local = [
+                point[0] - (right - left) * 0.5,
+                point[1] - (bottom - top) * 0.5,
+                point[2] - 0.0 * 0.5,
+            ];
+            // The identity rows: x * row0 + row3 + y * row1 + z * row2.
+            let mut mapped = [0.0_f32; 3];
+            for (axis, value) in mapped.iter_mut().enumerate() {
+                let unit = |row: usize| if row == axis { 1.0 } else { 0.0 };
+                *value = ((local[0] * unit(0) + 0.0) + local[1] * unit(1)) + local[2] * unit(2);
+            }
+            point = [
+                centre[0] + mapped[0],
+                centre[1] + mapped[1],
+                0.0 + mapped[2],
+            ];
+            current = window.parent;
+        }
+        Some([point[0], point[1]])
     }
 
     fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
@@ -392,6 +643,8 @@ impl WindowRegistry {
         window.id = id;
         window.flags |= 0x10 | 0x4000 | if leading { LEADING_CHILD } else { 0 };
         window.attached = attached;
+        window.native = true;
+        window.actual = self.windows.get(&parent)?.actual;
         self.windows.insert(handle, window);
         self.insert_child(parent, handle)?;
         Some(handle)
@@ -568,10 +821,12 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
             return;
         };
         window.attached = true;
-        (
+        let state = (
             window.children.clone(),
             window.events.contains(&AREA_CHANGE_MESSAGE),
-        )
+        );
+        registry.place(handle);
+        state
     };
     if area_change {
         // `0x7801E0` passes the window area with this message, which the
@@ -621,6 +876,7 @@ enum LayoutStep {
     /// A nonempty `WinProcs` list (`0xEEC1B00C`).
     Procedures {
         node: usize,
+        procs: Vec<LayoutProc>,
     },
     /// Any other scalar field.
     Field {
@@ -659,6 +915,13 @@ enum Frame {
     },
     /// The `struct` element inside a `Borders` field.
     BordersBody,
+    /// A `WinProcs` list and the procedures read so far.
+    Procedures {
+        node: usize,
+        procs: Vec<LayoutProc>,
+    },
+    /// One procedure object inside a `WinProcs` list.
+    Procedure,
     Skip,
 }
 
@@ -737,6 +1000,40 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         }
                         Frame::Skip
                     }
+                    Some(Frame::Procedures { procs, .. }) if object => {
+                        let class = attribute(tag, b"clsid")?.as_deref().and_then(number);
+                        procs.push(LayoutProc::new(class));
+                        Frame::Procedure
+                    }
+                    Some(Frame::Procedure) if tag.name().as_ref() == b"prop" => {
+                        let property = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        let text = attribute(tag, b"value")?;
+                        let text = text
+                            .as_deref()
+                            .and_then(|text| std::str::from_utf8(text).ok());
+                        let depth = frames.len();
+                        if let (
+                            Some(LAYOUT_VALUE_PROPERTY),
+                            Some(text),
+                            Some(Frame::Procedures { procs, .. }),
+                        ) = (property, text, frames.get_mut(depth - 2))
+                        {
+                            if let Some(last) = procs.last_mut() {
+                                *last = match *last {
+                                    LayoutProc::Simple(_) => text
+                                        .trim()
+                                        .parse()
+                                        .map_or(LayoutProc::Other, LayoutProc::Simple),
+                                    LayoutProc::Center(_) => text
+                                        .trim()
+                                        .parse()
+                                        .map_or(LayoutProc::Other, LayoutProc::Center),
+                                    LayoutProc::Other => LayoutProc::Other,
+                                };
+                            }
+                        }
+                        Frame::Skip
+                    }
                     Some(_) => Frame::Skip,
                 };
                 if open {
@@ -746,6 +1043,9 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
             Event::End(_) => match frames.pop() {
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
+                }
+                Some(Frame::Procedures { node, procs }) => {
+                    graph.steps.push(LayoutStep::Procedures { node, procs });
                 }
                 Some(Frame::Borders {
                     node,
@@ -815,7 +1115,16 @@ fn window_property(
     if property == PROCEDURES_PROPERTY {
         let count = attribute(tag, b"count")?.as_deref().and_then(number);
         if count.is_some_and(|count| count > 0) {
-            graph.steps.push(LayoutStep::Procedures { node });
+            if open {
+                return Ok(Frame::Procedures {
+                    node,
+                    procs: Vec::new(),
+                });
+            }
+            graph.steps.push(LayoutStep::Procedures {
+                node,
+                procs: vec![LayoutProc::Other],
+            });
         }
         return Ok(Frame::Skip);
     }
@@ -921,9 +1230,10 @@ fn build_layout(
                 property,
                 value,
             } => lock(windows).set_layout_property(handles[*node], *property, *value),
-            LayoutStep::Procedures { node } => {
+            LayoutStep::Procedures { node, procs } => {
                 if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
                     window.procedures = true;
+                    window.layouts.clone_from(procs);
                 }
             }
             LayoutStep::Field {
@@ -997,6 +1307,9 @@ pub(crate) fn destroy_window(_handle: u32) {}
 /// window procedure exists yet, so attaching them sends nothing to script.
 pub(crate) fn init_ui_hierarchy() {
     let mut windows = lock(&WINDOWS);
+    if let Some(main) = windows.windows.get_mut(&MAIN_WINDOW) {
+        main.actual = display_mode().map(display_area);
+    }
     for (parent, id, leading) in UI_HIERARCHY {
         windows.add_native(parent, id, leading);
     }
@@ -1035,6 +1348,48 @@ pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
 /// only schedules drawing.
 pub(crate) fn move_draw_order(handle: u32, front: bool) {
     lock(&WINDOWS).move_draw_order(handle, front);
+}
+
+/// `UIManager_WindowScreenTransformImpl` (`0x77ADE0`): an unknown handle
+/// leaves the output. From window to screen is `0x514C20`. From screen to
+/// window (`0x514DB0`) uses the window manager's cached inverse matrices
+/// (`+0x1A0`, built by `0x50CB60`), which OpenHood does not build yet.
+/// Returns false when the answer is not known.
+pub(crate) fn window_screen_transform(
+    handle: u32,
+    point: [f32; 2],
+    to_screen: bool,
+) -> (bool, Option<[f32; 2]>) {
+    let windows = lock(&WINDOWS);
+    if !windows.windows.contains_key(&handle) {
+        return (true, None);
+    }
+    if !to_screen {
+        return (false, None);
+    }
+    match windows.window_to_screen(handle, point) {
+        Some(point) => (true, Some(point)),
+        None => (false, None),
+    }
+}
+
+/// # Safety
+///
+/// `input` must be null or readable for two `f32` values, and `output`
+/// null or writable for two.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn window_screen_transform_into(
+    handle: u32,
+    input: *const core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    to_screen: bool,
+) -> bool {
+    let point = unsafe { read_point(input) };
+    let (known, result) = window_screen_transform(handle, point, to_screen);
+    if let (Some(result), false) = (result, output.is_null()) {
+        unsafe { output.cast::<[f32; 2]>().write_unaligned(result) };
+    }
+    known
 }
 
 /// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
@@ -1490,6 +1845,7 @@ fn set_rect_float_with(
     if button {
         first_change_flag(window, handle, &mut sent);
     }
+    registry.moved(handle);
     deliver(registry, events, handle, sent);
     true
 }
@@ -1683,14 +2039,25 @@ fn init_scene_with(
 /// `GameUtils_InitSceneWindowImpl`. The display mode (`0x60E6A0`, set by
 /// `0x60E550`) comes from `resolution` in `Options.ini`.
 pub(crate) fn init_scene_window() {
-    let size = std::env::var_os("OPENHOOD_USER_DIR")
-        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
-        .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)));
+    let size = display_mode();
     let created =
         size.and_then(|(width, height)| init_scene_with(&WINDOWS, &send_to_script, width, height));
     if created.is_none() {
         crate::saved_native_reader::record_unimplemented("GameUtils_InitSceneWindowImpl");
     }
+}
+
+fn display_mode() -> Option<(i32, i32)> {
+    std::env::var_os("OPENHOOD_USER_DIR")
+        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
+        .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)))
+}
+
+/// The main window covers the display mode from the origin, as the scene
+/// window that `0xEC1600` sizes to it.
+#[allow(clippy::cast_precision_loss)]
+fn display_area((width, height): (i32, i32)) -> [f32; 4] {
+    [0.0, 0.0, width as f32, height as f32]
 }
 
 /// The width and height of the single `resolution = W H R` entry in the
@@ -1787,6 +2154,147 @@ mod tests {
         assert_eq!(custom_control_id(main_window()), 0);
         destroy_window(0);
         destroy_window(main_window());
+    }
+
+    const PROCEDURE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<graph class="Layout" type="Layout">
+  <object cls="Window" clsid="0x4ec1b8d8" id="0x00000001">
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="4">
+      <object cls="SimpleLayout" clsid="0x2f418d72">
+        <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="9" />
+      </object>
+      <object cls="CenterInParentLayout" clsid="0x5f1863a5">
+        <prop name="VerticalSpacing" propid="0x0f3d0000" type="float" value="0.25" />
+      </object>
+      <object cls="SimpleLayout" clsid="0x2f418d72" />
+      <object cls="HudLayout" clsid="0x1c9302dd" />
+    </prop>
+  </object>
+</graph>"#;
+
+    #[test]
+    fn layout_procedures_are_read_in_list_order() -> Result<()> {
+        let graph = parse_layout(PROCEDURE_LAYOUT)?;
+        assert!(graph.steps.contains(&LayoutStep::Procedures {
+            node: 0,
+            procs: vec![
+                LayoutProc::Simple(9),
+                LayoutProc::Center(0.25),
+                LayoutProc::Simple(5),
+                LayoutProc::Other,
+            ],
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn layouts_move_the_area_in_use_as_ts3w_does() {
+        let parent = [10.0, 20.0, 206.0, 70.0];
+        let moved =
+            |layout: LayoutProc, mut area: [f32; 4]| layout.apply(parent, &mut area).map(|()| area);
+        // Right and top: the right edge follows the parent's width.
+        assert_eq!(
+            moved(LayoutProc::Simple(9), [-24.0, 11.0, 4.0, 39.0]),
+            Some([172.0, 11.0, 200.0, 39.0])
+        );
+        // Left, right, top and bottom: both far edges stretch.
+        assert_eq!(
+            moved(LayoutProc::Simple(15), [5.0, 5.0, -5.0, -5.0]),
+            Some([5.0, 5.0, 191.0, 45.0])
+        );
+        // No anchor: both edges move back by the parent's near edges.
+        assert_eq!(
+            moved(LayoutProc::Simple(0), [5.0, 5.0, 15.0, 15.0]),
+            Some([-5.0, -15.0, 5.0, -5.0])
+        );
+        // The right edge is kept at or past the left one.
+        assert_eq!(
+            moved(LayoutProc::Simple(5), [30.0, 30.0, 10.0, 10.0]),
+            Some([30.0, 30.0, 30.0, 30.0])
+        );
+        // Centred by whole units, vertically by the spacing.
+        assert_eq!(
+            moved(LayoutProc::Center(0.25), [0.0, 0.0, 41.0, 10.0]),
+            Some([77.0, 10.0, 118.0, 20.0])
+        );
+        let mut area = [1.0, 2.0, 3.0, 4.0];
+        center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
+        assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn the_area_in_use_follows_attachment_and_moves() {
+        let mut registry = WindowRegistry::new();
+        registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((800, 600)));
+        let layer = registry.add_native(0, 0x10, false).unwrap();
+        assert_eq!(
+            registry.windows[&layer].actual,
+            Some([0.0, 0.0, 800.0, 600.0])
+        );
+        let mut make = |area: Option<[f32; 4]>, layouts: Vec<LayoutProc>| {
+            let (handle, _) = registry.create(WINDOW_CLASS).unwrap();
+            let window = registry.windows.get_mut(&handle).unwrap();
+            if let Some(area) = area {
+                window
+                    .properties
+                    .insert(AREA_PROPERTY, PropertyValue::Rect(area));
+            }
+            window.procedures = !layouts.is_empty();
+            window.layouts = layouts;
+            handle
+        };
+        let panel = make(Some([10.0, 20.0, 206.0, 70.0]), Vec::new());
+        let icon = make(Some([-24.0, 11.0, 4.0, 39.0]), vec![LayoutProc::Simple(9)]);
+        let centred = make(Some([0.0, 0.0, 40.0, 10.0]), vec![LayoutProc::Center(0.25)]);
+        let hud = make(None, vec![LayoutProc::Other]);
+        let plain = make(None, Vec::new());
+        for child in [icon, centred, hud, plain] {
+            registry.insert_child(panel, child).unwrap();
+        }
+        // Detached windows are not placed yet.
+        assert_eq!(registry.windows[&icon].actual, None);
+        assert_eq!(registry.window_to_screen(icon, [1.0, 2.0]), None);
+        let windows = Mutex::new(registry);
+        add_child(&windows, &|_| {}, layer, panel);
+        let mut registry = lock(&windows);
+        let actual = |registry: &WindowRegistry, handle| registry.windows[&handle].actual;
+        assert_eq!(actual(&registry, panel), Some([10.0, 20.0, 206.0, 70.0]));
+        assert_eq!(actual(&registry, icon), Some([172.0, 11.0, 200.0, 39.0]));
+        assert_eq!(actual(&registry, centred), Some([78.0, 10.0, 118.0, 20.0]));
+        assert_eq!(actual(&registry, hud), None);
+        assert_eq!(actual(&registry, plain), Some([0.0; 4]));
+        assert_eq!(
+            registry.window_to_screen(icon, [1.0, 2.0]),
+            Some([183.0, 33.0])
+        );
+        assert_eq!(registry.window_to_screen(hud, [1.0, 2.0]), None);
+        // A resize places the children with flag 0x800 again and leaves
+        // the others unknown.
+        registry.windows.get_mut(&centred).unwrap().flags |= 0x800;
+        registry.windows.get_mut(&panel).unwrap().properties.insert(
+            AREA_PROPERTY,
+            PropertyValue::Rect([10.0, 20.0, 306.0, 70.0]),
+        );
+        registry.moved(panel);
+        assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
+        assert_eq!(actual(&registry, icon), None);
+        assert_eq!(actual(&registry, plain), None);
+        // A move without a resize leaves every child unknown.
+        registry
+            .windows
+            .get_mut(&panel)
+            .unwrap()
+            .properties
+            .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 296.0, 50.0]));
+        registry.moved(panel);
+        assert_eq!(actual(&registry, panel), Some([0.0, 0.0, 296.0, 50.0]));
+        assert_eq!(actual(&registry, centred), None);
+        drop(registry);
+        assert_eq!(
+            window_screen_transform(u32::MAX, [0.0; 2], true),
+            (true, None)
+        );
     }
 
     #[test]
