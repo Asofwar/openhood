@@ -299,6 +299,23 @@ fn locate_on_lot(position: [f32; 3], out: *mut c_void, definition: i32, at_floor
     }
 }
 
+/// `World_GetLotMainEntranceLocationImpl`: writes the entrance point only when
+/// the lot has one.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) fn lot_main_entrance_location(lot: u64, out: *mut c_void) -> i8 {
+    let Some(point) = super::lot_main_entrance(lot) else {
+        return 0;
+    };
+    if !out.is_null() {
+        unsafe {
+            out.cast::<[u8; 12]>()
+                .write_unaligned(crate::native::write_vector3(point));
+        }
+    }
+    1
+}
+
 /// `World_GetObjectTombRoomIdImpl`: room of definition zero at the object's floor point.
 pub(crate) fn tomb_room(guid: u64) -> i16 {
     const ENTRY: &str = "World_GetObjectTombRoomIdImpl";

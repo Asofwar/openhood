@@ -2107,34 +2107,81 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
         }
         let package = crate::save_resource_scope::active_package().ok()?;
         let readers = READERS.lock().ok()?;
-        let reader = readers.active.as_ref()?;
-        let routing = reader.routing.as_ref()?;
-        let lot = manager_for_position(
-            reader.global_object_group,
-            &reader.lot_ids,
-            Some(routing),
-            0,
-            [x, 0., z],
-        )?;
-        if lot != reader.global_object_group {
-            let height = crate::save_handles::lot_terrain_height(package.as_deref()?, lot, [x, z])
-                .ok()??;
-            // `0xC6A3C5`: a floor at the outside-world height counts as no floor.
-            if (height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0 {
-                return Some(height);
-            }
-        }
-        Some(
-            routing
-                .heightmap
-                .sample_height(x, z)
-                .unwrap_or(OUTSIDE_WORLD_HEIGHT),
-        )
+        ground_height(readers.active.as_ref()?, package.as_deref()?, x, z)
     };
     measure().unwrap_or_else(|| {
         record_unimplemented("World_GetTerrainHeightImpl");
         OUTSIDE_WORLD_HEIGHT
     })
+}
+
+/// `0xC6A250` on level 0 with lots and without objects: the floor of the lot
+/// under the point, else the world heightmap. `None` where OpenHood cannot
+/// reproduce the lot floor.
+#[cfg(native_stubs)]
+fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
+    let routing = reader.routing.as_ref()?;
+    let lot = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        Some(routing),
+        0,
+        [x, 0., z],
+    )?;
+    if lot != reader.global_object_group {
+        let height = crate::save_handles::lot_terrain_height(package, lot, [x, z]).ok()??;
+        // `0xC6A3C5`: a floor at the outside-world height counts as no floor.
+        if (height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0 {
+            return Some(height);
+        }
+    }
+    Some(
+        routing
+            .heightmap
+            .sample_height(x, z)
+            .unwrap_or(OUTSIDE_WORLD_HEIGHT),
+    )
+}
+
+/// `World_GetLotMainEntranceLocationImpl` (`0x78E2A0` → `0x631720`): the world
+/// point of the lot's main entrance portal.
+///
+/// The lot's routing record names the portal index (LOT_LOCATION `+40`,
+/// `LotRouting+0x14`, -1 for none); see `SavedWorldRouting::main_entrance`.
+/// Y is the terrain height at the point (`0xC6A250` with lots, no objects).
+#[cfg(native_stubs)]
+pub(crate) fn lot_main_entrance(lot: u64) -> Option<[f32; 3]> {
+    const ENTRY: &str = "World_GetLotMainEntranceLocationImpl";
+    // `0x628A90` rejects the empty and the invalid lot identifiers.
+    if lot == 0 || lot == u64::MAX {
+        return None;
+    }
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = readers.active.as_ref() else {
+        drop(readers);
+        record_unimplemented(ENTRY);
+        return None;
+    };
+    let Some(routing) = reader.routing.as_ref() else {
+        drop(readers);
+        record_unimplemented(ENTRY);
+        return None;
+    };
+    let ([x, z], level) = routing.main_entrance(lot)?;
+    let height = if level == 0 {
+        package
+            .as_deref()
+            .and_then(|package| ground_height(reader, package, x, z))
+    } else {
+        None
+    };
+    drop(readers);
+    let Some(y) = height else {
+        record_unimplemented(ENTRY);
+        return None;
+    };
+    Some([x, y, z])
 }
 
 #[cfg(native_stubs)]

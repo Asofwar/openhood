@@ -387,6 +387,30 @@ mod tests {
     }
 
     #[test]
+    fn main_entrance_is_the_first_portal_of_the_indexed_boundary_owner() {
+        use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+
+        let portal = |owner, x, level| PortalCost {
+            owner,
+            cost: 1.0,
+            start: PortalEndpoint { x, z: 2.0, level },
+            end: PortalEndpoint::default(),
+        };
+        let portals = [
+            portal(0x2_1205, 1.0, 0),
+            portal(0x3_1205, 4.0, -1),
+            portal(0x3_1205, 9.0, 0),
+        ];
+        let shift = |[x, y, z]: [f32; 3]| [x + 10.0, y, z + 20.0];
+        assert_eq!(
+            super::super::entrance_point(3, shift, &portals),
+            Some(([14.0, 22.0], 0))
+        );
+        assert_eq!(super::super::entrance_point(5, shift, &portals), None);
+        assert_eq!(super::super::entrance_point(-1, shift, &portals), None);
+    }
+
+    #[test]
     fn updates_every_matching_portal_in_the_owners_lot() {
         use oh_formats::lot_routing::PortalCost;
         let mut world = fixture(0, false);

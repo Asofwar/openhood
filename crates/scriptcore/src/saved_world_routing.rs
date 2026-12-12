@@ -202,6 +202,16 @@ impl SavedWorldRouting {
             .filter(move |portal| portal.owner == owner)
     }
 
+    /// World X/Z and level (raised to 0) of the lot's main entrance portal start.
+    pub(crate) fn main_entrance(&self, lot: u64) -> Option<([f32; 2], i32)> {
+        let placement = self.lots.iter().find(|placement| placement.id() == lot)?;
+        entrance_point(
+            placement.main_entrance(),
+            |local| placement.local_to_world(local),
+            self.portals.get(&lot).map_or(&[][..], Vec::as_slice),
+        )
+    }
+
     /// `0x757E10`: adds the owner's portal to the lot unless the owner already
     /// has one between the same lot-local endpoints, in this direction (`0x82A2B0`).
     pub(super) fn add_portal(&mut self, lot: u64, portal: lot_routing::PortalCost) -> bool {
@@ -396,6 +406,20 @@ fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
                 .map(|index| unused.swap_remove(index))
                 .is_some()
         })
+}
+
+/// `0x631720`: the first portal owned by `index << 16 | 0x1205`
+/// (`0x7CFA30(2, 0x12, index)`, `0x62F760`), its start taken to the world by
+/// the lot matrix with Y 0 (`0x62EB40`) and its level raised to 0 (`0x62F3B0`).
+fn entrance_point(
+    index: i32,
+    to_world: impl Fn([f32; 3]) -> [f32; 3],
+    portals: &[lot_routing::PortalCost],
+) -> Option<([f32; 2], i32)> {
+    let owner = u64::from(u32::try_from(index).ok()?) << 16 | 0x1205;
+    let start = portals.iter().find(|portal| portal.owner == owner)?.start;
+    let [x, _, z] = to_world([start.x, 0.0, start.z]);
+    Some(([x, z], start.level.max(0)))
 }
 
 fn add_new_portal(

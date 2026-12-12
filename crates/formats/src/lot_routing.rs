@@ -57,6 +57,7 @@ fn portal_endpoint(record: &[u8], offset: usize) -> Result<PortalEndpoint, Error
 #[derive(Clone, Copy, Debug)]
 pub struct LotPlacement {
     id: u64,
+    main_entrance: i32,
     world_to_local: [f32; 16],
     local_to_world: [f32; 16],
     local_bounds: [f32; 4],
@@ -66,6 +67,12 @@ impl LotPlacement {
     /// Lot instance identifier stored in the location resource.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Index of the boundary portal that is the lot's main entrance, or -1.
+    /// The portal's owner GUID is `index << 16 | 0x1205`.
+    pub fn main_entrance(&self) -> i32 {
+        self.main_entrance
     }
 
     /// The stored, padded lot bounds in the order min X, min Z, max X, max Z.
@@ -238,6 +245,9 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     let id = field(placement, 4)
         .map(u64::from_le_bytes)
         .ok_or(Error::Placement)?;
+    let main_entrance = field(placement, 24)
+        .map(i32::from_le_bytes)
+        .ok_or(Error::Placement)?;
     let world_to_local = read_affine(placement, 43).ok_or(Error::Placement)?;
     let local_to_world = read_affine(placement, 107).ok_or(Error::Placement)?;
     let local_bounds: [f32; 4] = floats(placement, 207).ok_or(Error::Placement)?;
@@ -254,6 +264,7 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     Ok(LotRouting {
         placement: LotPlacement {
             id,
+            main_entrance,
             world_to_local,
             local_to_world,
             local_bounds,

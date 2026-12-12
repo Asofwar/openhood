@@ -17,6 +17,7 @@ fn fixture() -> Vec<u8> {
     let mut placement = vec![0; 223];
     placement[..4].copy_from_slice(&110u32.to_le_bytes());
     placement[4..12].copy_from_slice(&42u64.to_le_bytes());
+    placement[24..28].copy_from_slice(&3i32.to_le_bytes());
     put_floats(
         &mut placement,
         43,
@@ -53,6 +54,8 @@ fn transforms_with_saved_row_vector_affines_and_reads_boundary_portal_pair() {
     let lot = lot_routing::parse(&bytes).unwrap();
     let placement = lot.placement();
     assert_eq!(placement.id(), 42);
+    // The main entrance is the portal owned by `3 << 16 | 0x1205`.
+    assert_eq!(placement.main_entrance(), 3);
     assert_eq!(placement.local_bounds(), [-0.5, -0.5, 5.5, 7.5]);
     assert_eq!(placement.local_to_world([1.0, 0.0, 5.0]), [15.0, 3.0, 19.0]);
     assert_eq!(placement.world_to_local([15.0, 3.0, 19.0]), [1.0, 0.0, 5.0]);
