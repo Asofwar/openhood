@@ -4290,21 +4290,7 @@ pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(candidates) = QueryCandidates::from_reader(|reader, candidates| {
-        let saved = reader
-            .world
-            .iter()
-            .filter(|object| {
-                object.managed_record.is_some() && !reader.dynamic.contains_key(&object.guid)
-            })
-            .map(|object| object.guid);
-        let added = reader
-            .dynamic
-            .iter()
-            .filter(|(_, dynamic)| dynamic.published)
-            .map(|(&guid, _)| guid);
-        candidates.confirmed = saved.chain(added).collect();
-    }) else {
+    let Some(candidates) = all_query_candidates() else {
         return std::ptr::null_mut();
     };
     let matches =
@@ -4321,6 +4307,46 @@ pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
         QUERY_LOOKUP.get().copied(),
         std::ptr::null_mut(),
     )
+}
+
+/// Saved objects with a managed record and the published dynamic objects.
+#[cfg(native_stubs)]
+fn all_query_candidates() -> Option<QueryCandidates> {
+    QueryCandidates::from_reader(|reader, candidates| {
+        let saved = reader
+            .world
+            .iter()
+            .filter(|object| {
+                object.managed_record.is_some() && !reader.dynamic.contains_key(&object.guid)
+            })
+            .map(|object| object.guid);
+        let added = reader
+            .dynamic
+            .iter()
+            .filter(|(_, dynamic)| dynamic.published)
+            .map(|(&guid, _)| guid);
+        candidates.confirmed = saved.chain(added).collect();
+    })
+}
+
+/// `Query_CountObjects` (`0x749610` → `0xD74C00`) counts the objects of the
+/// type in the simulator's table of published objects (`+0x1658`), skipping
+/// those queued for removal (`+0xBFC`). The order of the table does not
+/// matter for a count; the type and publication checks are those of the
+/// array query.
+#[cfg(native_stubs)]
+pub(crate) fn count_all(type_token: *mut c_void) -> u32 {
+    if type_token.is_null() {
+        return 0;
+    }
+    all_query_candidates().map_or(0, |candidates| {
+        candidates.result(
+            type_token,
+            "Query_CountObjects",
+            QUERY_COUNT_LOOKUP.get().copied(),
+            0,
+        )
+    })
 }
 
 /// Counts targets selected by the same lot roster and type filtering as the array query.
