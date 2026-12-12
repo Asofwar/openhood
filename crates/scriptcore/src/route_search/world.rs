@@ -11,7 +11,8 @@
 
 use std::cell::Cell;
 
-use oh_dbpf::Package;
+use oh_dbpf::{Package, Tgi};
+use oh_formats::types;
 use oh_world::native_objects::{NativeGroupFrame, NativeObjects};
 
 use super::{
@@ -19,6 +20,7 @@ use super::{
     point::RoutePoint,
     radial::{CandidateCheck, LotProbe, RadialWorld},
     world_lot::LotView,
+    world_portals::{LotPortalWorld, LotPortals},
     FilteredGoals, SearchWorld,
 };
 use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest, Unsupported};
@@ -37,6 +39,8 @@ type Pose = ([f32; 4], [f32; 4]);
 pub(crate) struct SavedSearchWorld<'a> {
     objects: &'a NativeObjects,
     lots: Vec<LotView>,
+    /// The saved portal tables of the lots that have readable ones.
+    portals: Vec<(u64, LotPortals)>,
     /// World water `+0x60`, field `+0x14`.
     sea_level: Option<f32>,
     ground: GroundHeight<'a>,
@@ -59,9 +63,23 @@ impl<'a> SavedSearchWorld<'a> {
             .into_iter()
             .map(|id| LotView::read(package, id))
             .collect::<Option<Vec<_>>>()?;
+        let portals = lots
+            .iter()
+            .filter_map(|lot| {
+                let key = Tgi {
+                    type_id: types::LOT_LOCATION,
+                    group: 0,
+                    instance: lot.id,
+                };
+                let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
+                let bytes = package.read(entry).ok()?;
+                Some((lot.id, LotPortals::read(&bytes, lot.special)?))
+            })
+            .collect();
         Some(Self {
             objects,
             lots,
+            portals,
             sea_level,
             ground,
             failed: Cell::new(false),
@@ -84,6 +102,22 @@ impl<'a> SavedSearchWorld<'a> {
             routing.sea_level,
             ground,
         )
+    }
+
+    /// The planner's portal tables of a lot (`LotRouting+0x90`) for a plan
+    /// with `path_type`; `None` when the lot has no readable LOT_LOCATION.
+    /// Failures of the tables land in [`SearchWorld::world_failure`].
+    pub(crate) fn lot_portals(
+        &self,
+        lot: u64,
+        path_type: Option<u32>,
+    ) -> Option<LotPortalWorld<'_>> {
+        let (_, lot) = self.portals.iter().find(|(id, _)| *id == lot)?;
+        Some(LotPortalWorld {
+            lot,
+            path_type,
+            failed: &self.failed,
+        })
     }
 
     fn fail<T>(&self, value: T) -> T {
