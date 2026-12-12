@@ -1105,37 +1105,51 @@ fn model_key(hash: u32, group: u32, exists: impl Fn(&Tgi) -> bool) -> Tgi {
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn object_set_model(guid: u64, hash: Option<u32>, group: u32) {
+pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    let Some(hash) = hash else {
-        *reader
-            .unimplemented
-            .entry("World_ObjectSetModel")
-            .or_default() += 1;
+    if reader.world.model_draw_state(guid).is_none() {
         return;
-    };
+    }
     let key = model_key(hash, group, |key| {
-        crate::resources::resource_exists_by_key(key)
+        crate::save_resource_scope::contains(key)
+            || crate::resources::player_vfs().is_ok_and(|vfs| vfs.get(key).is_some())
     });
+    if reader.world.saved_model_source(guid) == Some(key) {
+        return;
+    }
     // The reload (`0x94A7E0`) reads the bounds of the proxy that shares the
     // model's group and instance.
     let proxy = Tgi {
         type_id: oh_formats::types::VPXY,
         ..key
     };
-    let bounds = crate::resources::resource_exists_by_key(&proxy).then_some(proxy);
-    if reader.world.set_model_source(guid, key, bounds) == Some(true) {
-        // The scene rebinds the materials of the new model.
-        if let Ok(bindings) =
-            crate::object_factory::read_model_bindings(key, crate::object_factory::saved_or_catalog)
-        {
-            reader.world.bind_catalog_materials(guid, bindings);
-        }
+    let read = crate::object_factory::saved_or_catalog;
+    let bounds = read(proxy).and_then(|bytes| {
+        bytes
+            .as_deref()
+            .map(oh_formats::objd::parse_vpxy_bounds)
+            .transpose()
+            .map_err(Into::into)
+    });
+    let source = matches!(bounds, Ok(Some(_))).then_some(proxy);
+    if reader.world.set_model_source(guid, key, source) != Some(true) {
+        return;
+    }
+    let bindings = crate::object_factory::read_model_bindings(key, read);
+    if bounds.is_err() || bindings.is_err() {
+        record_unimplemented_in(reader, "World_ObjectSetModel");
+    }
+    if let Err(error) = bounds {
+        eprintln!("Cannot read model bounds {proxy} for {guid:016X}: {error:#}");
+    }
+    match bindings {
+        Ok(bindings) => reader.world.bind_catalog_materials(guid, bindings),
+        Err(error) => eprintln!("Cannot bind model {key} for {guid:016X}: {error:#}"),
     }
 }
 
@@ -2940,8 +2954,8 @@ pub(crate) fn process_sound_completions() {
 /// (`0x798A20`). Only Audio (`0x944AE0`), Effect (`0x945170`), Model
 /// (`0x94A530`) and Tree (`0x95B8D0`) answer it. A saved object that never
 /// left its manager has an active Audio component (flag `+0x4C`), so the
-/// call changes nothing when it has none of the other three. Otherwise the
-/// components hand the object to the scene (`0xCBC7FF16`, `0xF33E398B`).
+/// call only needs to revalidate its model in the default scene when it
+/// has neither Effect nor Tree. Unresolved handlers are reported at the frame.
 /// Destroying it takes it out again: manager removal (event `0x0C`,
 /// `0x94A580`) hands the model to no scene, and event 6 (`0x94A500`) drops
 /// it. Scripts cannot read the scene in between, so an object destroyed
@@ -2964,20 +2978,24 @@ pub(crate) fn add_object_to_scene(guid: u64) {
     };
     let saved = !reader.dynamic.contains_key(&guid);
     let managed = !reader.unmanaged.contains_key(&guid);
-    if !scene_entry_is_inert(object.spatial, saved, managed) {
+    if !deliver_scene_entry(object.spatial, saved, managed, || {
+        reader.world.queue_model_scene_entry(guid)
+    }) {
         reader.scene_entries.entry(guid).or_insert(false);
     }
 }
 
-/// Whether event `0x0B` leaves the object unchanged: a saved object still in
-/// its manager, whose Audio is already active, without Effect, Model or Tree.
+/// Only a saved object still in its manager has known active Audio.
+/// Effect and Tree require their own scene receivers.
 #[cfg(any(native_stubs, test))]
-fn scene_entry_is_inert(
+fn deliver_scene_entry(
     components: oh_world::native_objects::NativeSpatialComponents,
     saved: bool,
     managed: bool,
+    reenter: impl FnOnce() -> bool,
 ) -> bool {
-    saved && managed && !components.model && !components.effect && !components.tree
+    let model_ready = !components.model || reenter();
+    saved && managed && !components.effect && !components.tree && model_ready
 }
 
 /// `World_RemoveObjectFromObjectManagerImpl` (`0x784E30` -> `0x798D40`):
@@ -5889,26 +5907,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_managed_saved_object_without_scene_components_ignores_scene_entry() {
-        use super::scene_entry_is_inert;
+    fn scene_entry_requires_every_component_to_be_supported() {
+        use super::deliver_scene_entry;
         use oh_world::native_objects::NativeSpatialComponents;
         let sim = NativeSpatialComponents {
             sim: true,
             footprint: true,
             ..Default::default()
         };
-        assert!(scene_entry_is_inert(sim, true, true));
-        assert!(!scene_entry_is_inert(sim, false, true));
-        assert!(!scene_entry_is_inert(sim, true, false));
+        assert!(deliver_scene_entry(sim, true, true, || unreachable!()));
+        assert!(!deliver_scene_entry(sim, false, true, || unreachable!()));
+        assert!(!deliver_scene_entry(sim, true, false, || unreachable!()));
+        let model = NativeSpatialComponents { model: true, ..sim };
+        assert!(deliver_scene_entry(model, true, true, || true));
+        assert!(!deliver_scene_entry(model, true, true, || false));
         for components in [
-            NativeSpatialComponents { model: true, ..sim },
             NativeSpatialComponents {
                 effect: true,
-                ..sim
+                ..model
             },
-            NativeSpatialComponents { tree: true, ..sim },
+            NativeSpatialComponents {
+                tree: true,
+                ..model
+            },
         ] {
-            assert!(!scene_entry_is_inert(components, true, true));
+            let mut requeued = false;
+            assert!(!deliver_scene_entry(components, true, true, || {
+                requeued = true;
+                true
+            }));
+            assert!(requeued, "Model and the other handlers are independent");
         }
     }
 
@@ -6209,6 +6237,10 @@ mod tests {
             let child = NativeObjectState {
                 guid: guid + 2,
                 managed_record: None,
+                spatial: NativeSpatialComponents {
+                    model: true,
+                    ..root.spatial
+                },
                 transform: Some(oh_world::native_objects::NativeTransform {
                     position: [0.; 3],
                     rotation: [0., 0., 0., 1.],
@@ -6271,6 +6303,30 @@ mod tests {
         )?;
         let handle = reader.handle();
         assert!(can_post_load(handle));
+        #[cfg(native_stubs)]
+        {
+            use oh_world::native_objects::appearance::Appearance;
+            let model = guid + 2;
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .world
+                .restore_appearance(model, Appearance::from_catalog(true, true));
+            add_object_to_scene(model);
+            add_object_to_scene(guid + 9);
+            let mut readers = READERS.lock().unwrap();
+            let active = readers.active.as_mut().unwrap();
+            assert_eq!(active.world.model_draw_state(model).unwrap().revision, 0);
+            active.world.advance_material_blends(0.);
+            report_unmanaged(active);
+            assert_eq!(active.world.model_draw_state(model).unwrap().revision, 1);
+            assert!(!active
+                .unimplemented
+                .contains_key("World_AddObjectToSceneImpl"));
+        }
         #[cfg(native_stubs)]
         #[allow(unsafe_code)]
         let mut camera_view = {
@@ -6398,6 +6454,31 @@ mod tests {
                 .get("World_ChangeStairStateImpl"),
             Some(&2)
         );
+        #[cfg(native_stubs)]
+        {
+            use oh_dbpf::{Package, PackageWriter};
+            let model = guid + 2;
+            let key = model_key(7, 0x0800_0000, |_| unreachable!());
+            let proxy = Tgi {
+                type_id: oh_formats::types::VPXY,
+                ..key
+            };
+            let mut package = PackageWriter::new();
+            package.add(key, b"invalid model", false)?;
+            package.add(proxy, b"invalid bounds", false)?;
+            let package = std::sync::Arc::new(Package::from_bytes(package.finish()?)?);
+            let _mount = crate::save_resource_scope::mount_saved_world(package, None, None)?;
+            object_set_model(model, 7, 0x0800_0000);
+            object_set_model(model, 7, 0x0800_0000);
+            assert_eq!(
+                reader.unsupported_calls()?.get("World_ObjectSetModel"),
+                Some(&1)
+            );
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            assert_eq!(world.saved_model_source(model), Some(key));
+            assert_eq!(world.model_bounds_source(model), None);
+        }
         #[cfg(native_stubs)]
         {
             move_object_to_manager(guid + 2, 57);

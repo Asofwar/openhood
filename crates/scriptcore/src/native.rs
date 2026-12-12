@@ -252,17 +252,17 @@ pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3
     crate::saved_native_reader::start_sound_at_position(&name, position)
 }
 
-/// `0x7CFDD0`: FNV-1 over the `towlower` units of a model name, folded to
-/// 24 bits. Null hashes to zero; non-ASCII names are not supported.
-pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> Option<u32> {
+/// FNV-1 over UTF-16 units in the CRT's C locale, folded to 24 bits.
+/// A non-null pointer must reference a terminated buffer owned by Mono.
+pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> u32 {
     let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
-        return Some(0);
+        return 0;
     };
-    let hash = units.into_iter().try_fold(0x811c9dc5u32, |h, unit| {
-        let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
-        Some(h.wrapping_mul(0x01000193) ^ u32::from(byte.to_ascii_lowercase()))
-    })?;
-    Some((hash & 0x00ff_ffff) ^ (hash >> 24))
+    let hash = units.into_iter().fold(0x811c9dc5u32, |h, unit| {
+        let lower = u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_lowercase()));
+        h.wrapping_mul(0x01000193) ^ u32::from(lower)
+    });
+    (hash & 0x00ff_ffff) ^ (hash >> 24)
 }
 
 /// Hash the supported ASCII subset of the game's lowercased UTF-16 names.
@@ -470,15 +470,21 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
 
     #[test]
-    fn model_names_hash_case_blind_into_24_bits() {
+    fn model_names_hash_utf16_units_with_ascii_case_folding() {
         let hash = |name: &str| {
             let units = name.encode_utf16().chain([0]).collect::<Vec<_>>();
             unsafe { model_name_hash(units.as_ptr()) }
         };
-        assert_eq!(hash("fooPlant"), Some(0x57_f589));
-        assert_eq!(hash("FOOPLANT"), Some(0x57_f589));
-        assert_eq!(hash("ф"), None);
-        assert_eq!(unsafe { model_name_hash(std::ptr::null()) }, Some(0));
+        assert_eq!(hash("fooPlant"), 0x57_f589);
+        assert_eq!(hash("FOOPLANT"), 0x57_f589);
+        assert_eq!(hash(""), 0x1c_9d44);
+        assert_eq!(hash("ф"), 0x0c_595e);
+        assert_eq!(hash("Ф"), 0x0c_593e);
+        assert_eq!(hash("AФ"), 0x77_290e);
+        assert_eq!(hash("ф🐱"), 0x04_e561);
+        let unpaired = [0xd83d_u16, 0];
+        assert_eq!(unsafe { model_name_hash(unpaired.as_ptr()) }, 0x0c_8527);
+        assert_eq!(unsafe { model_name_hash(std::ptr::null()) }, 0);
     }
 
     #[test]

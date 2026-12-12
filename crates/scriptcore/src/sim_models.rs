@@ -146,10 +146,19 @@ fn request(server: &AssetServer, sim: &SavedSim) -> Result<Pending> {
         .outfit
         .context("the Sim component holds a null outfit key")?;
     ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
-    let bytes = sim
-        .bytes
-        .as_deref()
-        .with_context(|| format!("outfit {key} is absent"))?;
+    let installed;
+    let bytes = if let Some(bytes) = sim.bytes.as_deref() {
+        bytes
+    } else {
+        let vfs = server.vfs();
+        let entry = vfs
+            .get(&key)
+            .with_context(|| format!("outfit {key} is absent"))?;
+        installed = vfs
+            .read(&entry)
+            .with_context(|| format!("read outfit {key}"))?;
+        installed.as_ref()
+    };
     let outfit = sim_presets::parse_simo(bytes).with_context(|| format!("read outfit {key}"))?;
     queue(server, sim.guid, key, outfit)
 }
@@ -471,5 +480,51 @@ mod tests {
 
     fn words(bytes: &mut Vec<u8>, values: &[u32]) {
         bytes.extend(values.iter().copied().flat_map(u32::to_le_bytes));
+    }
+
+    #[test]
+    fn missing_saved_outfit_uses_the_exact_installed_simo() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = tempfile::tempdir()?;
+        let package = root.path().join("outfit.package");
+        let simo = key(types::SIMO, 4);
+        let face = key(types::CASP, 5);
+        let mesh = key(types::GEOM, 6);
+        // Version 7 holds a part's full TGI inline.
+        let mut bytes = Vec::new();
+        words(&mut bytes, &[7, 0, 0, 0, 0x20, 1, 0]);
+        bytes.extend([0; 40]);
+        bytes.push(1);
+        words(&mut bytes, &[face.type_id, face.group]);
+        bytes.extend(face.instance.to_le_bytes());
+        bytes.push(0);
+        words(&mut bytes, &[3]);
+        bytes.extend(0u16.to_le_bytes());
+        let mut writer = PackageWriter::new();
+        writer.add(simo, &bytes, true)?;
+        writer.add(face, &part_bytes(3, mesh), false)?;
+        writer.add(mesh, &mesh_bytes(), false)?;
+        std::fs::write(&package, writer.finish()?)?;
+        let vfs = Vfs::with_cache(vec![Source::new(package, 0)], &root.path().join("idx"))?;
+        let mut server = AssetServer::new(vfs, 1, 1 << 20)?;
+        character_assembly::register(&mut server)?;
+
+        let sim = |guid, outfit, bytes| SavedSim {
+            guid,
+            outfit: Some(outfit),
+            bytes,
+        };
+        let sims = [
+            sim(1, simo, None),
+            sim(2, Tgi { group: 1, ..simo }, None),
+            sim(3, simo, Some(vec![0])),
+        ];
+        begin(12, [1, 2, 3]);
+        let summary = assemble(&server, 12, &sims);
+        assert_eq!(summary.built, 1);
+        assert_eq!(summary.failed, 2, "wrong group and corrupt saved outfit");
+        assert_eq!(building(SIM_SCENE_TYPE), 2);
+        clear(12);
+        Ok(())
     }
 }

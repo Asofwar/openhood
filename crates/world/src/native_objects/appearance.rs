@@ -8,6 +8,7 @@ pub(super) struct SceneMessage {
 }
 
 enum SceneAction {
+    Reenter,
     Blend {
         target: f32,
         duration: f32,
@@ -641,7 +642,11 @@ impl NativeObjects {
         if bounds.is_some() {
             appearance.bounds_source = bounds;
         }
+        // A new MODL may fail to resolve. Never fall back to the previous LOD's bindings.
+        self.world.entity_mut(entity).remove::<CatalogMaterials>();
         if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
+            draw.bound_materials.clear();
+            draw.bound_geometry.clear();
             draw.revision = draw.revision.wrapping_add(1);
         }
         Some(true)
@@ -659,6 +664,23 @@ impl NativeObjects {
             .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
     }
 
+    /// Re-register an existing model with the default scene at the next frame.
+    /// A queued message belongs to this entity only, even if its GUID is reused.
+    pub fn queue_model_scene_entry(&mut self, owner: u64) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(owner)
+            .and_then(|handle| self.entity_for_handle(handle))
+            .filter(|&entity| self.world.get::<ModelDrawState>(entity).is_some())
+        else {
+            return false;
+        };
+        self.material_messages.push_back(SceneMessage {
+            entity,
+            action: SceneAction::Reenter,
+        });
+        true
+    }
+
     /// Deliver FIFO scene messages before advancing the current frame's weights.
     pub fn advance_material_blends(&mut self, seconds: f32) {
         self.bump_revision();
@@ -669,9 +691,15 @@ impl NativeObjects {
                 reset,
             } = message.action
             else {
-                if let SceneAction::Opacity(opacity) = message.action {
+                if matches!(
+                    message.action,
+                    SceneAction::Reenter | SceneAction::Opacity(_)
+                ) {
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
-                        draw.opacity = Some(opacity);
+                        if let SceneAction::Opacity(opacity) = message.action {
+                            draw.opacity = Some(opacity);
+                        }
+                        // Re-entry revalidates the same node without replacing its model.
                         draw.revision = draw.revision.wrapping_add(1);
                     }
                     continue;
@@ -716,7 +744,9 @@ impl NativeObjects {
                         }
                         draw.bound_geometry = groups;
                     }
-                    SceneAction::Blend { .. } | SceneAction::Opacity(_) => unreachable!(),
+                    SceneAction::Blend { .. } | SceneAction::Opacity(_) | SceneAction::Reenter => {
+                        unreachable!()
+                    }
                 }
                 draw.revision = draw.revision.wrapping_add(1);
                 continue;
