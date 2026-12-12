@@ -230,6 +230,10 @@ enum LayoutProc {
     /// and `Dimensions`, the parent size the area was made for. The
     /// constructor (`0x7E9A40`) sets 5 and 1024 by 768.
     Hud { anchor: u8, dimensions: [f32; 2] },
+    /// `ProportionalLayout` (`0xAF3DF411`): the `Proportions` of the
+    /// parent's width and height added to left, top, right and bottom,
+    /// zero from the constructor (`0x5330C0`).
+    Proportional([f32; 4]),
     /// An effect whose message dispatch (`0x5172E0` or `0x5049B0`) ignores
     /// message 0xF. `moves` is set when its transform hook (slot `0xA0`, or
     /// `0x53D240` for `StaticRotate`) changes the window's transform:
@@ -254,6 +258,7 @@ impl LayoutProc {
                 anchor: 5,
                 dimensions: [1024.0, 768.0],
             },
+            Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
             Some(0x6f2b_6d2c | 0xa03b_e1de | 0x2f8b_bb4d) => Self::Effect { moves: false },
             Some(0xcf2b_2ad4 | 0xcf2b_2ad5 | 0x4f3d_af02 | 0x037d_7402) => {
                 Self::Effect { moves: true }
@@ -276,6 +281,15 @@ impl LayoutProc {
             (Self::Hud { dimensions, .. }, LAYOUT_VALUE_PROPERTY) => text
                 .parse()
                 .map_or(Self::Other, |anchor| Self::Hud { anchor, dimensions }),
+            (Self::Proportional(_), LAYOUT_VALUE_PROPERTY) => {
+                let values: Option<Vec<f32>> = text
+                    .split(',')
+                    .map(|part| part.trim().parse().ok())
+                    .collect();
+                values
+                    .and_then(|values| <[f32; 4]>::try_from(values).ok())
+                    .map_or(Self::Other, Self::Proportional)
+            }
             (Self::Hud { anchor, .. }, LAYOUT_DIMENSIONS_PROPERTY) => {
                 let values: Option<Vec<f32>> = text
                     .split(',')
@@ -301,6 +315,7 @@ impl LayoutProc {
             Self::Simple(anchor) => simple_layout(anchor, parent, area),
             Self::Center(spacing) => center_layout(spacing, parent, area),
             Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent, area),
+            Self::Proportional(proportions) => proportional_layout(proportions, parent, area),
             // Message 0xF does not reach a layout handler, so nothing is
             // clamped either.
             Self::Effect { .. } => return Some(()),
@@ -356,6 +371,18 @@ fn truncate(value: f32) -> i32 {
     } else {
         value as i32
     }
+}
+
+/// `ProportionalLayout` apply (`0x532F30`): each edge moves by the
+/// parent's width or height times its proportion, in the order left,
+/// right, top, bottom.
+fn proportional_layout(proportions: [f32; 4], parent: [f32; 4], area: &mut [f32; 4]) {
+    let width = parent[2] - parent[0];
+    let height = parent[3] - parent[1];
+    area[0] += width * proportions[0];
+    area[2] += width * proportions[2];
+    area[1] += height * proportions[1];
+    area[3] += height * proportions[3];
 }
 
 /// `HudLayout` apply (`0x7E9600`): nothing for an empty parent. With the
@@ -1074,6 +1101,13 @@ enum Frame {
     },
     /// One procedure object inside a `WinProcs` list.
     Procedure,
+    /// A procedure property whose values are `value` elements.
+    ProcedureValues {
+        property: Option<u32>,
+        values: Vec<String>,
+    },
+    /// One `value` element of a procedure property.
+    ProcedureValue(String),
     Skip,
 }
 
@@ -1164,14 +1198,32 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                             .as_deref()
                             .and_then(|text| std::str::from_utf8(text).ok());
                         let depth = frames.len();
-                        if let (Some(property), Some(text), Some(Frame::Procedures { procs, .. })) =
-                            (property, text, frames.get_mut(depth - 2))
-                        {
-                            if let Some(last) = procs.last_mut() {
-                                *last = last.with_property(property, text);
+                        if text.is_none() && open {
+                            Frame::ProcedureValues {
+                                property,
+                                values: Vec::new(),
                             }
+                        } else {
+                            if let (
+                                Some(property),
+                                Some(text),
+                                Some(Frame::Procedures { procs, .. }),
+                            ) = (property, text, frames.get_mut(depth - 2))
+                            {
+                                if let Some(last) = procs.last_mut() {
+                                    *last = last.with_property(property, text);
+                                }
+                            }
+                            Frame::Skip
                         }
-                        Frame::Skip
+                    }
+                    Some(Frame::ProcedureValues { values, .. })
+                        if tag.name().as_ref() == b"value" =>
+                    {
+                        if !open {
+                            values.push(String::new());
+                        }
+                        Frame::ProcedureValue(String::new())
                     }
                     Some(_) => Frame::Skip,
                 };
@@ -1179,7 +1231,30 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                     frames.push(frame);
                 }
             }
+            Event::Text(text) => {
+                if let Some(Frame::ProcedureValue(value)) = frames.last_mut() {
+                    value.push_str(&String::from_utf8_lossy(text));
+                }
+            }
             Event::End(_) => match frames.pop() {
+                Some(Frame::ProcedureValue(value)) => {
+                    if let Some(Frame::ProcedureValues { values, .. }) = frames.last_mut() {
+                        values.push(value);
+                    }
+                }
+                Some(Frame::ProcedureValues {
+                    property: Some(property),
+                    values,
+                }) => {
+                    let depth = frames.len();
+                    if let Some(Frame::Procedures { procs, .. }) =
+                        depth.checked_sub(2).and_then(|index| frames.get_mut(index))
+                    {
+                        if let Some(last) = procs.last_mut() {
+                            *last = last.with_property(property, &values.join(","));
+                        }
+                    }
+                }
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
                 }
@@ -2392,7 +2467,14 @@ mod tests {
         <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="15" />
         <prop name="Dimensions" propid="0x0f3d0001" type="pointf" value="800, 600" />
       </object>
-      <object cls="ProportionalLayout" clsid="0xaf3df411" />
+      <object cls="ProportionalLayout" clsid="0xaf3df411">
+        <prop name="Proportions" propid="0x0f3d0000" type="float" count="4">
+          <value>0</value>
+          <value>0.5</value>
+          <value>0.25</value>
+          <value>1</value>
+        </prop>
+      </object>
       <object cls="Fade" clsid="0x6f2b6d2c" />
       <object cls="Glide" clsid="0xcf2b2ad4" />
     </prop>
@@ -2416,7 +2498,7 @@ mod tests {
                     anchor: 15,
                     dimensions: [800.0, 600.0]
                 },
-                LayoutProc::Other,
+                LayoutProc::Proportional([0.0, 0.5, 0.25, 1.0]),
                 LayoutProc::Effect { moves: false },
                 LayoutProc::Effect { moves: true },
             ],
@@ -2446,6 +2528,14 @@ mod tests {
         assert_eq!(
             moved(hud(5), [1.0, 2.0, 3.0, 4.0]),
             Some([1.0, 2.0, 3.0, 4.0])
+        );
+        // Proportions of the parent's 196 by 50, then the clamp.
+        assert_eq!(
+            moved(
+                LayoutProc::Proportional([0.5, 0.5, 0.25, 0.0]),
+                [1.0, 2.0, 3.0, 4.0]
+            ),
+            Some([99.0, 27.0, 99.0, 27.0])
         );
         // Effects ignore message 0xF, so even an inverted area stays.
         assert_eq!(
