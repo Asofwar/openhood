@@ -11,11 +11,13 @@ use super::{plan_route, JobResult, PlannerWorld, RoutingJob};
 use crate::route_plan::{
     GoalCandidate, PathPlan, PlanStart, RouteSearch, SearchRequest, Unsupported,
 };
+use crate::route_search::candidate::CandidateWorld;
+use crate::route_search::filter::FilterWorld;
 use crate::route_search::options::RouteOptions;
 use crate::route_search::point::RoutePoint;
-use crate::route_search::radial::{CandidateCheck, LotProbe, RadialWorld};
+use crate::route_search::radial::{LotProbe, RadialWorld};
 use crate::route_search::scoring::NativeRandom;
-use crate::route_search::{FilteredGoals, SearchWorld, TsRouteSearch};
+use crate::route_search::{SearchWorld, TsRouteSearch};
 
 /// One recorded call of `0x661B50`.
 #[derive(Clone, Debug, PartialEq)]
@@ -442,8 +444,8 @@ fn planner_statuses_map_to_subpath_statuses() {
     }
 }
 
-/// The search world of the end-to-end test: one radial goal handled by the
-/// filter unchanged and the planner through [`plan_route`].
+/// The search world of the end-to-end test: the planner through
+/// [`plan_route`]; goal generation and the filter are not exercised.
 impl RadialWorld for Grid {
     fn object_transform(&self, _: u64) -> Option<([f32; 4], [f32; 4])> {
         None
@@ -469,27 +471,15 @@ impl RadialWorld for Grid {
     fn water_height(&self) -> f32 {
         -100.0
     }
-    fn check_candidate(&self, _: &RoutePoint, _: bool) -> Result<CandidateCheck, Unsupported> {
-        Ok(CandidateCheck {
-            rejected: false,
-            score: 1.0,
-        })
-    }
 }
+
+impl CandidateWorld for Grid {}
+
+impl FilterWorld for Grid {}
 
 impl SearchWorld for Grid {
     fn follower_level(&self, _: u64) -> Result<i32, Unsupported> {
         Ok(0)
-    }
-    fn filter_goals(
-        &self,
-        _: &SearchRequest<'_>,
-        candidates: &[RoutePoint],
-    ) -> Result<FilteredGoals, Unsupported> {
-        Ok(FilteredGoals {
-            accepted: candidates.to_vec(),
-            rejected: Vec::new(),
-        })
     }
     fn plan(
         &self,
