@@ -20,6 +20,12 @@ impl WorldBounds {
         self.dimensions
     }
 
+    /// The stored value of a cell, zero for an implicit tile; `None` outside the map.
+    pub fn value(&self, [column, row]: [usize; 2]) -> Option<u8> {
+        (column < self.dimensions[0] && row < self.dimensions[1])
+            .then(|| self.cells[row * self.dimensions[0] + column])
+    }
+
     /// Whether the cell permits pedestrian routing, including implicit zero tiles.
     pub fn allows_walk(&self, [column, row]: [usize; 2]) -> bool {
         column < self.dimensions[0]
@@ -147,6 +153,9 @@ mod tests {
         assert!(!bounds.allows_walk([1, 16]));
         assert!(bounds.allows_walk([15, 15]));
         assert!(!bounds.allows_walk([32, 0]));
+        assert_eq!(bounds.value([1, 16]), Some(0x80));
+        assert_eq!(bounds.value([0, 16]), Some(0));
+        assert_eq!(bounds.value([32, 0]), None);
     }
 
     #[test]
