@@ -12,9 +12,10 @@ use crate::save_handles::{special_lot, SpecialLot};
 use crate::special_lot_placement::{self, Candidate, CatalogPlacement};
 
 const ENTRY: &str = "World_FindGoodLocationForSpecialLotObject";
-/// Angles above this (6.28319, a little over a full turn) are brought into
-/// one turn when a lot loads.
-const FULL_TURN_LIMIT: f32 = f32::from_bits(0x40C9_0FE4);
+/// Angles above this (a little over a full turn, not the exact turn) are
+/// brought into one turn when a lot loads.
+#[allow(clippy::approx_constant)]
+const FULL_TURN_LIMIT: f32 = 6.283_19;
 
 /// A placed object's position and rotation.
 pub(crate) type Placement = ([f32; 3], [f32; 4]);
