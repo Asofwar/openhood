@@ -129,19 +129,6 @@ impl Structures {
         renderer: &PreviewRenderer,
         load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
     ) -> Result<(GpuMesh, TextureErrors)> {
-        self.upload_with_lightmaps(device, queue, renderer, load_texture, None)
-    }
-
-    /// Uploads like [`Self::upload`] and lights room surfaces from the level light maps
-    /// of `lightmaps` when given. Surfaces outside its layout keep the regular interior model.
-    pub(super) fn upload_with_lightmaps(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        renderer: &PreviewRenderer,
-        load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
-        lightmaps: Option<(&LightmapRooms, &dyn LightmapSource)>,
-    ) -> Result<(GpuMesh, TextureErrors)> {
         let used = self.parts.iter().map(|part| part.material).collect();
         let (images, errors) = load_lot_images(&self.materials, &used, load_texture);
         let slots: BTreeMap<_, _> = images
@@ -176,7 +163,19 @@ impl Structures {
         let mut gpu = renderer.upload(device, &self.mesh, &materials, &assignments)?;
         let lighting: Vec<_> = self.parts.iter().map(|part| part.lighting).collect();
         renderer.set_mesh_part_lighting(device, &mut gpu, &lighting)?;
-        if let Some(lightmaps) = lightmaps {
+        Ok((gpu, errors))
+    }
+
+    /// Lights room surfaces of `gpu`, uploaded from these structures, from the light maps
+    /// of `lightmaps`, replacing any earlier light maps. Surfaces the source does not place
+    /// keep the regular interior model.
+    pub(super) fn upload_lightmaps(
+        &self,
+        (device, queue, renderer): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
+        gpu: &mut GpuMesh,
+        lightmaps: (&LightmapRooms, &dyn LightmapSource),
+    ) -> Result<()> {
+        {
             let surfaces: Vec<_> = self
                 .parts
                 .iter()
@@ -191,12 +190,11 @@ impl Structures {
                 .collect();
             interior_lightmaps::upload(
                 (device, queue, renderer),
-                &mut gpu,
+                gpu,
                 (&self.mesh, &surfaces, &self.lightmap_anchors),
                 lightmaps,
-            )?;
+            )
         }
-        Ok((gpu, errors))
     }
 
     /// Tells whether a level's floors and walls are drawn in `view`.
