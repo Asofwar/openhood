@@ -2121,8 +2121,9 @@ fn set_rect_float_with(
     };
     let button = match family(window) {
         Family::Window | Family::Text | Family::TextEdit => false,
-        Family::Button => true,
-        Family::Grid | Family::Scrollbar | Family::Other => return false,
+        // A scroll bar's slot `0x94` (`0x539230`) first runs `0x536470`.
+        Family::Button | Family::Scrollbar => true,
+        Family::Grid | Family::Other => return false,
     };
     if window.attached && area_reaches_procedures(&registry, handle) {
         return false;
@@ -2574,6 +2575,34 @@ mod tests {
         center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn a_scroll_bar_area_sets_flag_eight_once_then_moves() {
+        let mut registry = WindowRegistry::new();
+        let (bar, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        {
+            let window = registry.windows.get_mut(&bar).unwrap();
+            window.loaded_state = false;
+            window.flags = NEW_WINDOW_FLAGS;
+        }
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            bar,
+            AREA_PROPERTY,
+            [1.0, 2.0, 3.0, 4.0]
+        ));
+        let registry = lock(&windows);
+        let window = &registry.windows[&bar];
+        assert!(window.loaded_state);
+        assert_eq!(window.flags, NEW_WINDOW_FLAGS | 8);
+        assert_eq!(
+            registry.rect_field(bar, AREA_PROPERTY),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
     }
 
     #[test]
