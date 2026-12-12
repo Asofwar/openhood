@@ -6,11 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{ParentSlot, SlotTable, RSLT_TYPE};
 use oh_formats::{lights, rcol};
 use oh_vfs::Vfs;
+use oh_world::lot_lighting::RigLight;
 use oh_world::lot_lighting_job::LevelInput;
 use oh_world::lot_lighting_lights::{
     fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame, LightObject,
@@ -150,6 +152,87 @@ pub(in crate::lot_data) fn installed_lights(vfs: &Vfs, key: Tgi) -> Lookup {
         .map_or(Lookup::Unreadable, |bytes| parse(&bytes))
 }
 
+/// NoLight is the four-direction fill for objects in dim rooms. The key is the
+/// FNV-1 of the lower-case INI name without its extension.
+pub(in crate::lot_data) fn installed_no_light_rig(vfs: &Vfs) -> Result<Vec<RigLight>> {
+    let key = Tgi {
+        type_id: 0x1f88_6ead,
+        group: 0,
+        instance: 0xb835_0818_0dd9_e97f,
+    };
+    let entry = vfs.get(&key).context("missing CustomLightRigging.ini")?;
+    let bytes = vfs.read(&entry)?;
+    no_light_rig(std::str::from_utf8(&bytes)?)
+}
+
+fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
+    let mut fields = BTreeMap::new();
+    let mut selected = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line
+            .split([';', '#', '/'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if line.starts_with('[') {
+            selected = line.eq_ignore_ascii_case("[NoLight]");
+        } else if selected {
+            if let Some((key, value)) = line.split_once('=') {
+                fields.insert(key.trim().to_ascii_lowercase(), value.trim());
+            }
+        }
+    }
+    let vector = |s: &str| -> Result<Vec3> {
+        let components = s
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+            .context("expected a vector in parentheses")?;
+        let mut values = components.split(',');
+        let mut next = || -> Result<f32> {
+            Ok(values
+                .next()
+                .context("missing vector component")?
+                .trim()
+                .parse()?)
+        };
+        let vector = Vec3::new(next()?, next()?, next()?);
+        ensure!(
+            values.next().is_none() && vector.is_finite(),
+            "invalid light vector"
+        );
+        Ok(vector)
+    };
+    let mut rig = Vec::new();
+    for i in 0..4 {
+        let Some(color) = fields.get(&format!("color{i}")) else {
+            continue;
+        };
+        let intensity: f32 = fields
+            .get(&format!("intensity{i}"))
+            .copied()
+            .unwrap_or("1")
+            .parse()?;
+        let color = vector(color)? * intensity;
+        ensure!(color.is_finite(), "invalid light intensity");
+        if color == Vec3::ZERO {
+            continue;
+        }
+        let direction = vector(
+            fields
+                .get(&format!("direction{i}"))
+                .context("missing light direction")?,
+        )?
+        .try_normalize()
+        .context("invalid light direction")?;
+        rig.push(RigLight {
+            direction: direction.to_array(),
+            color: color.to_array(),
+        });
+    }
+    ensure!(!rig.is_empty(), "empty [NoLight] rig");
+    Ok(rig)
+}
+
 /// Counts of what happened to the lot's lit objects.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::lot_data) struct RoomLightsReport {
@@ -185,7 +268,7 @@ impl RoomLightsReport {
     /// Viewer issues for everything that makes the object input inexact.
     pub(in crate::lot_data) fn issues(&self) -> Vec<String> {
         let mut issues = vec![format!(
-            "Room lighting: {} lit objects give {} room lights ({} window copies emit) and {} occluders; lights follow the object stream order, not the game's hash order; window sun is a noon placeholder",
+            "Room lighting: {} lit objects give {} room lights ({} window copies emit) and {} occluders; lights follow object stream order; windows use the daytime rule",
             self.objects, self.listed, self.windows_on, self.occluders
         )];
         let mut add = |count: usize, what: &str| {
@@ -472,13 +555,16 @@ impl RoomLights {
                 color: object.color,
                 visible: object.visible,
             };
-            let lights = object_lights(
+            let mut lights = object_lights(
                 &lite.lights,
                 &light_object,
                 self.to_solver,
                 &sun,
                 &mut report.build,
             );
+            for source in &mut lights {
+                source.light.state.owner = Some(object.native_id);
+            }
             let occluders = object_occluders(&lite.occluders(), pose, self.to_solver);
             let p = self.to_solver;
             let [x, _, z] = position;
@@ -512,6 +598,23 @@ mod tests {
     use std::collections::BTreeMap;
 
     use oh_world::lot_lighting::LightingCell;
+
+    #[test]
+    fn no_light_rig_normalizes_the_four_numbered_directions_and_applies_intensity() {
+        let text = "[Another]\nDirection0=(1,0,0)\n[NoLight]\n\
+            Direction0 = (0, 2, 0)\nColor0 = (0.5,0.75,1)\nIntensity0=2\n\
+            Direction3 = (0,0,-4)\nColor3 = (0.25,0.5,0.5) ; note\n\
+            [Other]\nColor0=(0,0,0)";
+        let rig = no_light_rig(text).unwrap();
+        assert_eq!(rig.len(), 2);
+        assert_eq!(rig[0].direction, [0., 1., 0.]);
+        assert_eq!(rig[0].color, [1., 1.5, 2.]);
+        assert_eq!(rig[1].direction, [0., 0., -1.]);
+        assert_eq!(rig[1].color, [0.25, 0.5, 0.5]);
+        assert!(no_light_rig("[Other]").is_err());
+        assert!(no_light_rig(&text.replace("(0, 2, 0)", "(0,0,0)")).is_err());
+        assert!(no_light_rig(&text.replace("Intensity0=2", "Intensity0=NaN")).is_err());
+    }
 
     fn record(kind: u32, fields: &[(usize, f32)]) -> lights::LightRecord {
         let mut words = [0u32; 31];

@@ -4,20 +4,19 @@
 //! maps and the room's `InteriorBuildingAmbientColor` (see `docs/formats/lot.md`). The room
 //! light solver owns both the texels and their placement in the level atlases; this module
 //! reads them through [`LightmapSource`], turns the placement into per-vertex coordinates and
-//! switches room surfaces to the light-map shading. [`AmbientOnly`] stands in for the solver
-//! until it is wired in: no light from sources, full ambient weight.
+//! switches room surfaces to the light-map shading. [`AmbientOnly`] covers lots without a
+//! lighting job.
 
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 use glam::Vec2;
 use oh_render::preview::{wgpu, GpuMesh, InteriorLightmapPart, PreparedMesh, PreviewRenderer};
-use oh_world::lot::ObjectSpec;
 
 use super::structures::{RoomSurfaces, WallSide};
 
 /// `InteriorBuildingAmbientColor` of a room without light sources, linear RGB.
-pub(super) const DEFAULT_AMBIENT: [f32; 3] = [0.15, 0.15, 0.3];
+pub(super) const DEFAULT_AMBIENT: [f32; 3] = oh_world::lot_lighting_ambient::AMBIENT_BASE;
 /// Fixed-point units of the floor light-map coordinates (the floor vertex shader scales by 1/32768).
 pub(super) const FLOOR_UV_UNITS: f32 = 32768.;
 /// Fixed-point units of the wall light-map coordinates (the wall vertex shader scales by 1/4096).
@@ -146,6 +145,11 @@ impl UploadedLightmaps {
         }
     }
 
+    /// Retry the same generations if an upload failed.
+    pub(super) fn invalidate(&mut self) {
+        self.generations.clear();
+    }
+
     /// Records the generations of `levels` in `source` and tells whether any differs from
     /// the ones last recorded, so the maps need another upload.
     pub(super) fn update(
@@ -174,15 +178,38 @@ pub(super) struct LightmapRooms {
 
 impl LightmapRooms {
     pub(super) fn new(rooms: &RoomSurfaces) -> Self {
+        let mut cells = rooms.cell_rooms.clone();
+        for (level, labels) in &mut cells {
+            let interior = rooms.interior_cells.get(level);
+            for (index, label) in labels.iter_mut().enumerate() {
+                if interior.and_then(|cells| cells.get(index)) != Some(&true) {
+                    *label = 0;
+                }
+            }
+        }
         Self {
             size: rooms.size,
-            cells: rooms.cell_rooms.clone(),
+            cells,
             walls: rooms.wall_rooms.clone(),
         }
     }
 
-    fn floor(&self, level: u32, [x, z]: [f32; 2]) -> Option<u32> {
+    /// Installed lots use metre cells. Named exterior rooms still use outdoor light.
+    pub(super) fn light_at(
+        &self,
+        level: u32,
+        [x, _, z]: [f32; 3],
+        source: &dyn LightmapSource,
+    ) -> Option<[f32; 3]> {
+        let room = self.floor(level, [x, z])?;
+        Some(source.room_ambient(level, room).unwrap_or(DEFAULT_AMBIENT))
+    }
+
+    pub(super) fn floor(&self, level: u32, [x, z]: [f32; 2]) -> Option<u32> {
         let [width, depth] = self.size;
+        if !x.is_finite() || !z.is_finite() {
+            return None;
+        }
         let (x, z) = (x.floor(), z.floor());
         if x < 0. || z < 0. || x >= width as f32 || z >= depth as f32 {
             return None;
@@ -470,37 +497,6 @@ pub(super) fn upload(
     renderer.set_mesh_interior_lightmaps(device, gpu, &uvs, &images, &parts)
 }
 
-/// Room light of each object placed inside a room, by placement ID.
-///
-/// On the minimum shader level the original lights an object whose position lies in a room
-/// that is not one of the lot's exterior rooms with the interior variant of its shader: the
-/// room's light instead of the sun and the exterior probe. Without lamps in the room that
-/// light is the room's ambient color.
-pub(super) fn object_room_light<'a>(
-    objects: impl IntoIterator<Item = &'a ObjectSpec>,
-    cell_size: f32,
-    rooms: &RoomSurfaces,
-    source: &impl LightmapSource,
-) -> BTreeMap<u32, [f32; 3]> {
-    let [width, depth] = rooms.size;
-    objects
-        .into_iter()
-        .filter_map(|object| {
-            let room = object.room?;
-            let [x, _, z] = object.position.map(|value| (value / cell_size).floor());
-            if x < 0. || z < 0. || x >= width as f32 || z >= depth as f32 {
-                return None;
-            }
-            let cell = (x as u32 * depth + z as u32) as usize;
-            let interior = rooms.interior_cells.get(&object.level)?.get(cell)?;
-            interior.then(|| {
-                let ambient = source.room_ambient(object.level, room);
-                (object.id, ambient.unwrap_or(DEFAULT_AMBIENT))
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +715,8 @@ mod tests {
         let mut uploaded = UploadedLightmaps::default();
         assert!(uploaded.update([0, 1], &grid()));
         assert!(!uploaded.update([0, 1], &grid()));
+        uploaded.invalidate();
+        assert!(uploaded.update([0, 1], &grid()));
         assert!(uploaded.update([0], &AmbientOnly));
         assert!(!uploaded.update([0], &AmbientOnly));
         // A level the source does not know yet stays unknown until it appears.
@@ -741,41 +739,39 @@ mod tests {
     }
 
     #[test]
+    fn positions_in_named_exterior_rooms_have_no_indoor_light() {
+        let rooms = LightmapRooms::new(&RoomSurfaces {
+            size: [2, 2],
+            cell_rooms: BTreeMap::from([(0, vec![3, 3, 6, 4])]),
+            interior_cells: BTreeMap::from([(0, vec![true, true, false, true])]),
+            ..RoomSurfaces::default()
+        });
+        assert_eq!(rooms.floor(0, [1.5, 0.5]), None);
+        assert_eq!(rooms.floor(0, [0.5, 1.5]), Some(3));
+        assert_eq!(rooms.floor(0, [f32::NAN, 0.5]), None);
+    }
+
+    #[test]
     fn objects_in_interior_rooms_take_the_room_ambient() {
         // Cells x * 2 + z: room 3 (interior) at (0, 0) and (0, 1), exterior room 6 at
         // (1, 0), and room 4 (interior, no solver ambient) at (1, 1).
-        let rooms = RoomSurfaces {
+        let rooms = LightmapRooms::new(&RoomSurfaces {
             size: [2, 2],
+            cell_rooms: BTreeMap::from([(0, vec![3, 3, 6, 4])]),
             interior_cells: BTreeMap::from([(0, vec![true, true, false, true])]),
             ..RoomSurfaces::default()
-        };
-        let object = |id, room, position| ObjectSpec {
-            id,
-            level: 0,
-            room,
-            model: oh_world::lot::AssetKey(oh_dbpf::Tgi {
-                type_id: 0,
-                group: 0,
-                instance: 1,
-            }),
-            position,
-            yaw: 0.,
-            scale: 1.,
-        };
-        let objects = [
-            object(1, Some(3), [0.5, 0., 1.5]),
-            object(2, Some(6), [1.5, 0., 0.5]),
-            object(3, Some(4), [1.5, 2., 1.5]),
-            object(4, None, [0.5, 0., 0.5]),
-            object(5, Some(3), [2.5, 0., 0.5]),
-        ];
-        let lights = object_room_light(&objects, 1., &rooms, &grid());
+        });
+        let lights = grid();
         assert_eq!(
-            lights,
-            BTreeMap::from([(1, [0.2, 0.25, 0.3]), (3, DEFAULT_AMBIENT)])
+            rooms.light_at(0, [0.5, 0., 1.5], &lights),
+            Some([0.2, 0.25, 0.3])
         );
-        let mut on_level_one = objects[0].clone();
-        on_level_one.level = 1;
-        assert!(object_room_light([&on_level_one], 1., &rooms, &grid()).is_empty());
+        assert_eq!(rooms.light_at(0, [1.5, 0., 0.5], &lights), None);
+        assert_eq!(
+            rooms.light_at(0, [1.5, 2., 1.5], &lights),
+            Some(DEFAULT_AMBIENT)
+        );
+        assert_eq!(rooms.light_at(0, [2.5, 0., 0.5], &lights), None);
+        assert_eq!(rooms.light_at(1, [0.5, 0., 1.5], &lights), None);
     }
 }

@@ -466,6 +466,8 @@ pub(super) struct InstanceTransform {
     sin_cos: [f32; 2],
     /// Room light of an object inside a room (RGB) and a nonzero flag in W.
     interior_light: [f32; 4],
+    interior_direct: [f32; 3],
+    interior_direction: [f32; 3],
 }
 
 #[repr(C)]
@@ -482,6 +484,8 @@ impl Instance {
             position_scale: [0., 0., 0., 1.],
             sin_cos: [0., 1.],
             interior_light: [0.; 4],
+            interior_direct: [0.; 3],
+            interior_direction: [0.; 3],
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],
@@ -498,7 +502,7 @@ impl Instance {
             transform: InstanceTransform {
                 position_scale: [x, y, z, scale],
                 sin_cos: [sin, cos],
-                interior_light: [0.; 4],
+                ..Self::IDENTITY.transform
             },
             ..Self::IDENTITY
         }
@@ -506,8 +510,20 @@ impl Instance {
 
     /// Lights the instance as an object inside a room: the minimum-level object shader
     /// then multiplies the diffuse color by this room light instead of exterior light.
-    pub fn with_interior_light(mut self, [r, g, b]: [f32; 3]) -> Self {
+    pub fn with_interior_light(self, ambient: [f32; 3]) -> Self {
+        self.with_object_light(ambient, [0.; 3], [0.; 3])
+    }
+
+    /// Assigns the object's minimum-level Phong light in the lot's coordinate frame.
+    pub fn with_object_light(
+        mut self,
+        [r, g, b]: [f32; 3],
+        direct: [f32; 3],
+        direction: [f32; 3],
+    ) -> Self {
         self.transform.interior_light = [r, g, b, 1.];
+        self.transform.interior_direct = direct;
+        self.transform.interior_direction = direction;
         self
     }
 

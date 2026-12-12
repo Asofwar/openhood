@@ -16,6 +16,8 @@ use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 
+use super::interior_lightmap_solver::SolverLightmaps;
+use super::interior_lightmaps::{LightmapRooms, LightmapSource, DEFAULT_AMBIENT};
 use crate::viewer_data::{
     load_geometry, object_recipe, read_texture, ColorLod, PartFullBright, TextureOptions,
 };
@@ -176,6 +178,8 @@ struct Placement {
     native_id: Option<u64>,
     id: u32,
     level: u32,
+    in_room: bool,
+    light_generation: Option<u64>,
     key: Tgi,
     position: Vec3,
     scale: f32,
@@ -410,12 +414,48 @@ impl LotObjects {
         }
     }
 
-    /// Lights the given placements as objects inside rooms, by placement ID.
-    pub(super) fn apply_interior_light(&mut self, lights: &BTreeMap<u32, [f32; 3]>) {
-        for placement in &mut self.placements {
-            if let Some(&light) = lights.get(&placement.id) {
-                placement.transform = placement.transform.with_interior_light(light);
+    /// The bounds centre becomes available when the model finishes loading. Keep
+    /// one rig across LOD changes, and refresh it after a lighting message.
+    pub(super) fn apply_interior_light(
+        &mut self,
+        frame: &mut ObjectFrame,
+        rooms: &LightmapRooms,
+        source: &SolverLightmaps<'_>,
+    ) {
+        for instance in frame
+            .groups
+            .iter_mut()
+            .flat_map(|group| &mut group.instances)
+        {
+            let placement = &mut self.placements[instance.placement_index];
+            if !placement.in_room || instance.transform.uses_billboard_frames() {
+                continue;
             }
+            let level = placement.level;
+            let Some(generation) = source.generation(level) else {
+                continue;
+            };
+            if placement.light_generation != Some(generation) {
+                let p = placement.position;
+                let Some(room) = rooms.floor(level, [p.x, p.z]) else {
+                    continue;
+                };
+                let model = &frame.models[&instance.model];
+                let center = placement
+                    .transform
+                    .transform_point(model.lods[0].mesh.center);
+                placement.transform =
+                    match source.object_light(level, room, center, placement.native_id) {
+                        Some(light) => placement.transform.with_object_light(
+                            light.ambient,
+                            light.direct,
+                            light.direction,
+                        ),
+                        None => placement.transform.with_interior_light(DEFAULT_AMBIENT),
+                    };
+                placement.light_generation = Some(generation);
+            }
+            instance.transform = placement.transform;
         }
     }
 
@@ -474,6 +514,8 @@ impl LotObjects {
                 native_id: None,
                 id: placement_id(object.id),
                 level: object.level,
+                in_room: object.room.is_some(),
+                light_generation: None,
                 key: object.model.0,
                 position,
                 scale: object.scale,

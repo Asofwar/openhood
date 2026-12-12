@@ -5,9 +5,8 @@
 //! [`SolverLightmaps`] implements it over a [`LotLightingJob`].
 
 use glam::{Mat3, Vec2, Vec3};
-use oh_world::lot_detail::Status;
-use oh_world::lot_lighting::{WallPart, POOL_SIZES};
-use oh_world::lot_lighting_job::{texels_per_cell, LotLightingJob};
+use oh_world::lot_lighting::{InteriorObjectLight, WallPart, DETAILS, POOL_SIZES};
+use oh_world::lot_lighting_job::LotLightingJob;
 
 use super::interior_lightmaps::{LightmapAtlas, LightmapSource, LightmapSurface, WallBlock};
 use super::structures::WallSide;
@@ -22,9 +21,7 @@ const PART_REACH: f32 = 0.5;
 
 /// Room light maps of a [`LotLightingJob`].
 ///
-/// Each level uses the highest detail applied to any of its rooms; rooms solved at a lower
-/// detail so far keep their texels at that detail, so they show up only once the solver
-/// reaches the level's detail for them.
+/// A shared atlas can only show a detail applied to every interior room on its level.
 pub(super) struct SolverLightmaps<'a> {
     job: &'a LotLightingJob,
     /// Solver level of lot level 0: the lot's lowest level.
@@ -37,14 +34,26 @@ impl<'a> SolverLightmaps<'a> {
     }
 
     fn index(&self, level: u32) -> Option<usize> {
-        let level = self.lowest_level.checked_add(i32::try_from(level).ok()?)?;
+        let level = self.lowest_level.checked_add_unsigned(level)?;
         self.job.level_index(level)
+    }
+
+    /// Object rigs sample the model bounds centre, separately from the surface atlas.
+    pub(super) fn object_light(
+        &self,
+        level: u32,
+        room: u32,
+        center: [f32; 3],
+        owner: Option<u64>,
+    ) -> Option<InteriorObjectLight> {
+        self.job
+            .object_light(self.index(level)?, room, center, owner)
     }
 
     /// Solver index and detail the renderer shows for `level`.
     fn detail(&self, level: u32) -> Option<(usize, usize)> {
         let index = self.index(level)?;
-        Some((index, self.job.level_detail(index)?))
+        Some((index, self.job.interior_detail(index)?))
     }
 }
 
@@ -122,24 +131,20 @@ impl LightmapSource for SolverLightmaps<'_> {
 
     fn texels_per_cell(&self, level: u32) -> u32 {
         self.detail(level)
-            .map_or(0, |(_, detail)| texels_per_cell(detail))
+            .map_or(0, |(_, detail)| DETAILS[detail].texels_per_cell)
     }
 
-    /// Plain cells sit on the detail's own grid; split triangles keep the blocks the floor
-    /// cursor gave them.
+    /// Only the double-width pass uses the cursor's separate triangle blocks.
     fn floor_texels(&self, level: u32, [x, z]: [u32; 2]) -> Option<[[u32; 2]; 4]> {
         let (index, detail) = self.detail(level)?;
-        let t = texels_per_cell(detail);
-        let plain = [4 * x, 4 * z];
         let texels = self.job.floor_texels(index, x, z)?;
-        Some(texels.map(|texel| {
-            let texel = texel.map(u32::from);
-            if texel == plain {
-                [t * x, t * z]
-            } else {
-                texel
-            }
-        }))
+        let layout = DETAILS[detail];
+        let t = layout.texels_per_cell;
+        Some(if layout.double_width {
+            texels.map(|texel| texel.map(u32::from))
+        } else {
+            [[t * x, t * z]; 4]
+        })
     }
 
     fn wall_block(
@@ -185,10 +190,9 @@ impl LightmapSource for SolverLightmaps<'_> {
         self.job.generation(self.index(level)?)
     }
 
-    /// The solver's own readiness. It completes before rooms reach their highest detail,
-    /// so a capture may still show lower-detail maps.
+    /// Captures wait for the final maps, beyond the first usable scene detail.
     fn ready(&self) -> bool {
-        self.job.readiness() == Status::Complete
+        self.job.settled()
     }
 }
 
@@ -197,10 +201,12 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
+    use oh_world::lot_detail::Status;
     use oh_world::lot_lighting::{LightingCell, GLOBAL_DETAIL};
     use oh_world::lot_lighting_job::LevelInput;
 
     use super::*;
+    use crate::lot_data::interior_lightmaps::UploadedLightmaps;
 
     const IDENTITY: [[f32; 3]; 4] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
 
@@ -262,6 +268,74 @@ mod tests {
         assert_eq!(floors.texels.len(), 32 * 16);
         assert_eq!(maps.floor_texels(0, [2, 1]), Some([[8, 4]; 4]));
         assert_eq!(maps.floor_texels(0, [3, 0]), None);
+    }
+
+    #[test]
+    fn a_still_waits_for_the_last_applied_detail_and_uploads_it_once() {
+        let mut job = LotLightingJob::new(
+            vec![input(-1, [3, 2], 3)],
+            &BTreeSet::new(),
+            -1,
+            true,
+            GLOBAL_DETAIL,
+        );
+        let mut uploaded = UploadedLightmaps::default();
+        let mut uploads = Vec::new();
+        let mut first_ready = None;
+        for _ in 0..16 {
+            job.frame(Duration::MAX);
+            let maps = SolverLightmaps::new(&job, -1);
+            if uploaded.update([0], &maps) && maps.atlas(0, LightmapSurface::Floors).is_some() {
+                uploads.push(maps.texels_per_cell(0));
+            }
+            if maps.ready() {
+                first_ready.get_or_insert(maps.texels_per_cell(0));
+            }
+        }
+        assert_eq!(uploads, [1, 2, 4]);
+        assert_eq!(first_ready, Some(4));
+    }
+
+    #[test]
+    fn a_sunny_street_cannot_select_an_empty_indoor_atlas_below_the_shown_level() {
+        let mut ground = input(0, [2, 1], 3);
+        ground.cells[1].as_mut().unwrap().rooms = [0; 4];
+        let mut job = LotLightingJob::new(
+            vec![ground, input(1, [2, 1], 4)],
+            &BTreeSet::new(),
+            1,
+            true,
+            GLOBAL_DETAIL,
+        );
+        for _ in 0..16 {
+            job.frame(Duration::MAX);
+        }
+        let maps = SolverLightmaps::new(&job, 0);
+        assert_eq!(job.applied_detail(0, 0), Some(2));
+        assert_eq!(job.applied_detail(0, 3), Some(0));
+        assert_eq!(maps.texels_per_cell(0), 1);
+        assert_eq!(maps.texels_per_cell(1), 4);
+        assert_ne!(maps.atlas(0, LightmapSurface::Floors).unwrap().texels[0], 0);
+    }
+
+    #[test]
+    fn split_floor_triangles_only_use_the_double_width_atlas_at_full_detail() {
+        let mut ground = input(-1, [4, 4], 3);
+        ground.cells[5].as_mut().unwrap().masks[0] = 0x10;
+        let mut job = LotLightingJob::new(vec![ground], &BTreeSet::new(), -1, true, GLOBAL_DETAIL);
+        for _ in 0..=oh_world::lot_lighting_job::START_POLLS {
+            job.frame(Duration::MAX);
+        }
+        for step in [1, 2] {
+            job.frame(Duration::MAX);
+            let maps = SolverLightmaps::new(&job, -1);
+            assert_eq!(maps.floor_texels(0, [1, 1]), Some([[step; 2]; 4]));
+        }
+        job.frame(Duration::MAX);
+        let maps = SolverLightmaps::new(&job, -1);
+        let texels = maps.floor_texels(0, [1, 1]).unwrap();
+        assert_eq!(texels[0], [4, 4]);
+        assert!(texels[1][0] > 16);
     }
 
     #[test]

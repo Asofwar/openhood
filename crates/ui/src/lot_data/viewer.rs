@@ -417,6 +417,8 @@ pub struct OpenLot {
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
     lot_lighting_lowest_level: i32,
+    /// Signed display level restored when no floor is explicitly opened.
+    lot_lighting_display_level: i32,
     /// Room light maps on the structure mesh and the generations they came from.
     interior_lightmaps: interior_lightmaps::UploadedLightmaps,
     objects: LotObjects,
@@ -642,6 +644,7 @@ fn prepare_open_lot(
     let mut wall_geometry = LotDetailStatus::Unknown;
     let mut lot_lighting = None;
     let mut lot_lighting_lowest_level = 0;
+    let mut lot_lighting_display_level = 0;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
@@ -684,6 +687,8 @@ fn prepare_open_lot(
             world_ground = Some(ground);
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
+        lot_lighting_lowest_level = parts.lowest_level;
+        lot_lighting_display_level = parts.display_level;
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
             let roofs = parts.roof.as_ref().map(|roof| roof.lighting_roofs(&vfs));
@@ -691,14 +696,19 @@ fn prepare_open_lot(
             structure_issues.extend(issues);
             // The renderer starts at the lot's saved display level; the
             // viewed lot is the active one, so its solvers are active.
-            lot_lighting = Some(oh_world::lot_lighting_job::LotLightingJob::new(
+            let mut job = oh_world::lot_lighting_job::LotLightingJob::new(
                 levels,
                 &sunny,
                 parts.display_level,
                 true,
                 oh_world::lot_lighting::GLOBAL_DETAIL,
-            ));
-            lot_lighting_lowest_level = parts.lowest_level;
+            );
+            match installed::room_lights::installed_no_light_rig(&vfs) {
+                Ok(rig) => job = job.with_no_light_rig(rig),
+                Err(error) => structure_issues
+                    .push(format!("Room lighting: NoLight rig unavailable: {error:#}")),
+            }
+            lot_lighting = Some(job);
             room_surfaces = rooms.surfaces;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
@@ -1272,14 +1282,6 @@ fn prepare_open_lot(
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.bind_native_ids(&object_appearance.native_ids);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
-    // Objects inside rooms get the default room ambient once at load; the room light
-    // solver feeds only the surface light maps so far.
-    objects.apply_interior_light(&interior_lightmaps::object_room_light(
-        &lot.objects,
-        lot.cell_size,
-        &room_surfaces,
-        &interior_lightmaps::AmbientOnly,
-    ));
     objects.set_wall_objects(on_wall);
     let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
         MirrorMode::Exterior
@@ -1380,6 +1382,7 @@ fn prepare_open_lot(
         wall_geometry,
         lot_lighting,
         lot_lighting_lowest_level,
+        lot_lighting_display_level,
         interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&room_surfaces),
         ),
@@ -1879,6 +1882,42 @@ fn read_live_paint(
 pub use super::objects::ClockPose;
 
 impl OpenLot {
+    /// Converts a signed lot level to a rendered level ID, skipping missing floors.
+    pub fn level_id(&self, lot_level: i32) -> Option<u32> {
+        installed::rendered_level(&self.levels, self.lot_lighting_lowest_level, lot_level)
+            .map(|level| level.id)
+    }
+
+    /// Returns the room light at a lot-local position, or none outdoors.
+    pub fn interior_light_at(&self, level_id: u32, position: [f32; 3]) -> Option<[f32; 3]> {
+        let source = interior_lightmap_solver::SolverLightmaps::new(
+            self.lot_lighting.as_ref()?,
+            self.lot_lighting_lowest_level,
+        );
+        self.interior_lightmaps
+            .rooms
+            .light_at(level_id, position, &source)
+    }
+
+    /// Samples the minimum shader light at a lot-local bounds centre. Returns
+    /// none outdoors or before this room's first lighting message.
+    pub fn interior_object_light_at(
+        &self,
+        level_id: u32,
+        center: [f32; 3],
+        owner: Option<u64>,
+    ) -> Option<oh_world::lot_lighting::InteriorObjectLight> {
+        let source = interior_lightmap_solver::SolverLightmaps::new(
+            self.lot_lighting.as_ref()?,
+            self.lot_lighting_lowest_level,
+        );
+        let room = self
+            .interior_lightmaps
+            .rooms
+            .floor(level_id, [center[0], center[2]])?;
+        source.object_light(level_id, room, center, owner)
+    }
+
     /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
     pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
         self.objects.set_clock_poses(poses);
@@ -1894,12 +1933,32 @@ impl OpenLot {
             .map_or(LotDetailStatus::Unknown, |job| job.readiness())
     }
 
-    /// Runs one frame of the room lighting job (`0xADB8F0`) with the
-    /// ordinary game's frame budget.
-    pub fn advance_lot_lighting(&mut self) {
+    /// Advance once per draw, including offscreen viewers without a scene loader.
+    fn advance_lot_lighting(
+        &mut self,
+        camera: &CameraView,
+        options: &LotFrameOptions,
+    ) -> Result<()> {
         if let Some(job) = &mut self.lot_lighting {
-            job.frame(oh_world::lot_lighting_job::FRAME_BUDGET);
+            let shown = options
+                .view
+                .opened_level()
+                .and_then(|id| self.lot_lighting_lowest_level.checked_add_unsigned(id))
+                .unwrap_or(self.lot_lighting_display_level);
+            job.set_shown_level(shown);
+            let direction = Vec3::from_array(options.light.toward_light)
+                .try_normalize()
+                .context("invalid room sunlight direction")?;
+            let sky = camera.sky_gradient().map(|sky| {
+                let [_, _, dark, light] = sky.colors();
+                [light, dark]
+            });
+            job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
+            if !job.settled() {
+                job.frame(oh_world::lot_lighting_job::FRAME_BUDGET);
+            }
         }
+        Ok(())
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
@@ -2164,7 +2223,6 @@ impl OpenLot {
         }
     }
 
-    /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
     /// Uploads the room light maps again when the source changed them since the last upload.
     fn refresh_interior_lightmaps(
         &mut self,
@@ -2179,16 +2237,17 @@ impl OpenLot {
             Some(solver) => solver,
             None => &interior_lightmaps::AmbientOnly,
         };
-        let Some((structures, mesh)) = &mut self.structures else {
-            return Ok(());
-        };
         let levels = self.levels.iter().map(|level| level.id);
         if self.interior_lightmaps.update(levels, source) {
-            structures.upload_lightmaps(
-                (device, queue, preview),
-                mesh,
-                (&self.interior_lightmaps.rooms, source),
-            )?;
+            let rooms = &self.interior_lightmaps.rooms;
+            if let Some((structures, mesh)) = &mut self.structures {
+                if let Err(error) =
+                    structures.upload_lightmaps((device, queue, preview), mesh, (rooms, source))
+                {
+                    self.interior_lightmaps.invalidate();
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -2206,6 +2265,7 @@ impl OpenLot {
         }
     }
 
+    /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
     pub fn draw(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -2274,7 +2334,12 @@ impl OpenLot {
         camera: &CameraView,
         (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.advance_lot_lighting(camera, options)?;
         self.refresh_interior_lightmaps(gpu, preview)?;
+        let solver = self.lot_lighting.as_ref().map(|job| {
+            interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
+        });
+        let lighting_redraw = (!self.interior_lightmaps_ready()).then_some(Duration::ZERO);
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
@@ -2390,7 +2455,7 @@ impl OpenLot {
         }) {
             let result = (|| -> Result<()> {
                 let views = SceneProbe::views(camera, self.probe_yaw)?;
-                let frame = probe
+                let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
                 if frame
@@ -2399,6 +2464,13 @@ impl OpenLot {
                     .any(|state| matches!(state, ObjectStatus::Loading))
                 {
                     return Ok(());
+                }
+                if let Some(source) = &solver {
+                    probe.objects.apply_interior_light(
+                        &mut frame,
+                        &self.interior_lightmaps.rooms,
+                        source,
+                    );
                 }
                 let mut visible_parts = Vec::new();
                 let mut capture_surfaces = vec![StaticBatch {
@@ -2477,7 +2549,7 @@ impl OpenLot {
         });
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
-        let (casters, frame) = if options.view == BuildingView::SavedExterior {
+        let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
             (
                 shadow_frustum
                     .as_ref()
@@ -2496,6 +2568,10 @@ impl OpenLot {
                 Some(&self.object_gpu),
             )
         };
+        if let Some(source) = &solver {
+            self.objects
+                .apply_interior_light(&mut frame, &self.interior_lightmaps.rooms, source);
+        }
         let shadow_redraw = casters.as_ref().and_then(|casters| {
             let loading = casters
                 .objects
@@ -2631,6 +2707,7 @@ impl OpenLot {
                 .next_animation_frame()
                 .into_iter()
                 .chain(probe_redraw)
+                .chain(lighting_redraw)
                 .chain(shadow_redraw)
                 .min(),
             used_exterior_probe: captured_probe.is_some(),
@@ -2676,6 +2753,158 @@ impl OpenLot {
 #[cfg(test)]
 mod camera_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn standalone_draw_refines_an_opened_basement_without_a_loader() -> Result<()> {
+        use oh_render::preview::CascadeSettings;
+        use oh_world::lot_lighting::{
+            Light, LightShape, LightState, LightingCell, RoomLight, Window, WindowSun,
+            GLOBAL_DETAIL,
+        };
+        use oh_world::lot_lighting_job::{LevelInput, LotLightingJob, START_POLLS};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(
+            &device,
+            &preview,
+            CascadeSettings {
+                resolution: 64,
+                ..Default::default()
+            },
+        )?;
+        let target = RenderTarget::new(&device, [96, 64]);
+        let gpu = (&device, &queue);
+        let mut lot = open_lot(demo::PRESET, &[], 0, 32 * 1024 * 1024, gpu, &preview)?;
+        let camera = lot.start.view(target.size)?;
+        let options = LotFrameOptions {
+            view: BuildingView::WallsDown(1),
+            roofs: RoofVisibility::Hidden,
+            light: SceneLight::default(),
+        };
+        let cell = LightingCell {
+            rooms: [3; 4],
+            masks: [0, 1, 0, 0, 0, 0, 0],
+            height: 0.,
+        };
+        let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let position = [1., 1.5, 2.];
+        let window = Window {
+            position,
+            axes,
+            half: [1.; 2],
+            area: 4.,
+            shaft: 0.,
+            color: [0.7; 3],
+            gain: 1.,
+            enabled: true,
+            circle: false,
+            sun: WindowSun::new(axes, [0., 1., 0.], [1.; 3], [0.8, 0.5, 0.2], None, false),
+        };
+        let light = RoomLight {
+            light: Light {
+                position,
+                intensity: 1.,
+                gain: 1.,
+                color: [1.; 3],
+            },
+            shape: LightShape::Window(window, false),
+            state: LightState::new(7, [1.; 3], true),
+        };
+        let input = LevelInput {
+            level: -1,
+            size: [2, 2],
+            cells: vec![Some(cell); 4],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]],
+            origin_y: 0.,
+            lights: BTreeMap::from([(3, vec![light])]),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
+        };
+        lot.lot_lighting_lowest_level = -2;
+        assert_eq!(lot.level_id(-1), Some(1));
+        assert_eq!(lot.level_id(-3), None);
+        let rooms = structures::RoomSurfaces {
+            size: [2, 2],
+            cell_rooms: BTreeMap::from([(1, vec![3; 4])]),
+            interior_cells: BTreeMap::from([(1, vec![true; 4])]),
+            ..Default::default()
+        };
+        lot.interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
+            interior_lightmaps::LightmapRooms::new(&rooms),
+        );
+        lot.lot_lighting = Some(LotLightingJob::new(
+            vec![input],
+            &BTreeSet::new(),
+            0,
+            true,
+            GLOBAL_DETAIL,
+        ));
+        for frame in 1..=START_POLLS + 4 {
+            let (status, _) = lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
+            let first_applied = frame >= START_POLLS + 2;
+            assert_eq!(
+                lot.lot_lighting_readiness() == LotDetailStatus::Complete,
+                first_applied
+            );
+            assert_eq!(lot.interior_lightmaps_ready(), frame == START_POLLS + 4);
+            if !lot.interior_lightmaps_ready() {
+                assert_eq!(status.next_animation_frame, Some(Duration::ZERO));
+            }
+        }
+        assert_eq!(
+            lot.lot_lighting.as_ref().unwrap().applied_detail(0, 3),
+            Some(2)
+        );
+        let point = [0.5, 1., 0.5];
+        let before = lot.interior_light_at(1, point).unwrap();
+        let object = lot.interior_object_light_at(1, point, None).unwrap();
+        let first_block = |lot: &OpenLot| {
+            lot.lot_lighting
+                .as_ref()
+                .unwrap()
+                .wall_parts(0, 2)
+                .next()
+                .unwrap()
+                .1
+                .details[2]
+                .rect
+        };
+        let rect = first_block(&lot);
+        assert_eq!(lot.interior_light_at(2, point), None);
+        assert_eq!(lot.interior_object_light_at(2, point, None), None);
+        let sky = SkyGradient::new([[0.; 3], [0.; 3], [0.; 3], [1., 0., 0.]], [0., 1., 0.])?;
+        let camera = camera.with_sky_gradient(sky);
+        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
+        assert!(!lot.interior_lightmaps_ready());
+        assert_eq!(lot.interior_light_at(1, point), Some(before));
+        assert_eq!(lot.interior_object_light_at(1, point, None), Some(object));
+        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
+        assert!(lot.interior_lightmaps_ready());
+        let after = lot.interior_light_at(1, point).unwrap();
+        assert!(after[0] > before[0], "{before:?} -> {after:?}");
+        assert_ne!(lot.interior_object_light_at(1, point, None), Some(object));
+        assert_eq!(first_block(&lot), rect);
+
+        // A light change missed by the frame budget must survive a floor change.
+        let job = lot.lot_lighting.as_mut().unwrap();
+        job.set_window_daylight([0., 1., 0.], [1.; 3], None);
+        job.frame(Duration::ZERO);
+        job.set_shown_level(0);
+        assert!(!job.settled());
+        job.frame(Duration::MAX);
+        job.frame(Duration::MAX);
+        assert!(job.settled());
+        assert_eq!(job.applied_detail(0, 3), Some(2));
+        assert_ne!(job.room_ambient(0, 3), Some(after));
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        assert!(pollster::block_on(check.pop()).is_none());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with an installed Sunset Valley world"]

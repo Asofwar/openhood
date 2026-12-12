@@ -27,7 +27,7 @@ pub(super) mod paint_mip;
 pub(super) mod roads;
 mod roof_grid;
 pub(super) mod roofs;
-mod room_lights;
+pub(super) mod room_lights;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
@@ -294,10 +294,11 @@ pub(super) fn read_lot_with_ground_context(
             object_recipes.diffuse.len(),
         ));
     }
-    let floor_origin = spec.levels[0].elevation;
-    for object in &mut spec.objects {
-        object.position[1] -= floor_origin;
-    }
+    bind_object_levels(
+        &mut spec,
+        descriptor.level_range[0],
+        &object_recipes.wall_locations,
+    );
     let rooms = match rooms::read(
         &package,
         key,
@@ -989,6 +990,27 @@ fn read_objects(
     Ok(placements.record_count as usize - out.len() - attachments.pending() - effects)
 }
 
+/// Location, the room solver and the saved renderer count floors from ground zero.
+pub(super) fn rendered_level(levels: &[LevelSpec], lowest: i32, level: i32) -> Option<&LevelSpec> {
+    let id = u32::try_from(level.checked_sub(lowest)?).ok()?;
+    levels.iter().find(|rendered| rendered.id == id)
+}
+
+fn bind_object_levels(
+    spec: &mut LotSpec,
+    lowest: i32,
+    locations: &BTreeMap<u32, lot::PlacementLocation>,
+) {
+    for object in &mut spec.objects {
+        let level = locations
+            .get(&object.id)
+            .and_then(|location| rendered_level(&spec.levels, lowest, location.level))
+            .unwrap_or(&spec.levels[0]);
+        object.level = level.id;
+        object.position[1] -= level.elevation;
+    }
+}
+
 fn object_spec(
     size: [u32; 2],
     id: u32,
@@ -1032,6 +1054,43 @@ fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_objects_use_their_signed_floor_without_moving_in_world_space() {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.levels = vec![
+            LevelSpec {
+                id: 0,
+                elevation: -3.,
+            },
+            LevelSpec {
+                id: 2,
+                elevation: 3.,
+            },
+        ];
+        spec.objects.truncate(2);
+        let location = |level| lot::PlacementLocation {
+            flags: 0,
+            x: 1.,
+            z: 1.,
+            level,
+        };
+        let locations = BTreeMap::from([
+            (spec.objects[0].id, location(1)),
+            (spec.objects[1].id, location(-1)),
+        ]);
+        spec.objects[0].level = 0;
+        spec.objects[0].position[1] = 4.25;
+        spec.objects[1].level = 0;
+        spec.objects[1].position[1] = -2.5;
+        bind_object_levels(&mut spec, -1, &locations);
+        assert_eq!(spec.objects[0].level, 2);
+        assert_eq!(spec.objects[0].position[1], 1.25);
+        assert_eq!(spec.objects[1].level, 0);
+        assert_eq!(spec.objects[1].position[1], 0.5);
+        assert!(rendered_level(&spec.levels, -1, 0).is_none());
+        assert!(rendered_level(&spec.levels, -1, i32::MAX).is_none());
+    }
 
     #[test]
     fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {

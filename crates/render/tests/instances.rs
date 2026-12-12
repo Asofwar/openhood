@@ -22,3 +22,108 @@ fn culling_keeps_bounds_intersecting_the_view_and_rejects_hidden_spheres() -> an
     assert!(CameraView::look_at([0.; 3], [0.; 3], 1., [1., 10.]).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Result<()> {
+    use oh_formats::rcol::Mesh;
+    use oh_render::preview::{
+        prepare_mesh, wgpu, CascadeSettings, GammaCurve, InstanceBatch, InstanceBuffer,
+        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
+        SceneLight, SceneRenderer,
+    };
+
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [1, 1]);
+    let view = CameraView::look_at([0., 0., 2.], [0.; 3], 1., [0.1, 10.])?
+        .with_gamma_curve(GammaCurve::new([0.4; 3])?);
+    let triangle = prepare_mesh(&Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 3],
+        uvs: vec![[0.5; 2]; 3],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    })?;
+    let white = PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![255; 4],
+    };
+    let images = preview.upload_images(&device, &queue, &[white]);
+    let mesh = preview.upload(&device, &triangle, &images, &[Some(0)])?;
+    let model = Instance::new([0.; 3], 1., 0.).with_object_light(
+        [0.4, 0.3, 0.2],
+        [0.3, 0.2, 0.1],
+        [0., 0., 1.],
+    );
+    let mut stream = InstanceBuffer::new(&device, 1)?;
+    for billboards in [false, true] {
+        // Any atlas user in the scene switches all instanced objects to this pipeline.
+        if billboards {
+            stream.enable_billboards(&device)?;
+        }
+        let scene = SceneBatches {
+            objects: Some(SceneInstances {
+                buffer: &stream,
+                transforms: &[model],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                }],
+                individual_draws: false,
+            }),
+            ..Default::default()
+        };
+        renderer.draw(
+            (&device, &queue),
+            &preview,
+            &target,
+            &view,
+            &scene,
+            SceneLight {
+                shadows: false,
+                ..Default::default()
+            },
+        )?;
+        let pixel = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixel,
+                layout: Default::default(),
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let rgba = pixel.slice(..).get_mapped_range()?;
+        // The white face points at the source. RGB before GammaBlit is [0.7, 0.5, 0.3].
+        for (&actual, expected) in rgba.iter().zip([227, 198, 153]) {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "billboards={billboards}: {:?}",
+                &rgba[..]
+            );
+        }
+    }
+    Ok(())
+}
