@@ -1508,6 +1508,109 @@ pub struct FloorCell {
     pub near_light: bool,
 }
 
+/// Floor triangle texel cursor of a detail record (`+0x20`, built by
+/// `0x6A8F30`): `(t + 2)`-texel blocks, row by row, in the right half of a
+/// double-width lightmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorCursor {
+    col: u32,
+    row: u32,
+    x0: u32,
+    x_end: u32,
+    z0: u32,
+    z_end: u32,
+    step: u32,
+}
+
+impl FloorCursor {
+    /// `0x6A8F30` for a lot of `width` by `height` cells.
+    pub fn new(detail: usize, width: u32, height: u32) -> Self {
+        let d = DETAILS[detail];
+        let t = d.texels_per_cell;
+        let wide = if d.double_width { 2 } else { 1 };
+        let x_end = texture_extent(width.saturating_mul(wide * t));
+        Self {
+            col: 0,
+            row: 0,
+            x0: x_end - texture_extent(width.saturating_mul(t)),
+            x_end,
+            z0: 0,
+            z_end: texture_extent(height.saturating_mul(t)),
+            step: t + 2,
+        }
+    }
+
+    /// `0x6A8E70`: the next block corner; wraps to the first block when full.
+    pub fn alloc(&mut self) -> [u32; 2] {
+        if (self.col + 1) * self.step + self.x0 > self.x_end {
+            self.row += 1;
+            self.col = 0;
+        }
+        if (self.row + 1) * self.step + self.z0 > self.z_end {
+            self.row = 0;
+            self.col = 0;
+        }
+        let at = [
+            self.col * self.step + self.x0,
+            self.step * self.row + self.z0,
+        ];
+        self.col += 1;
+        at
+    }
+}
+
+/// `0x6A4FA0`: the floor texels of cell `(x, z)` start apart when a
+/// neighbour's first mask has a diagonal bit: `(x−1, z)` or `(x, z−1)` bit 4,
+/// `(x+1, z)` or `(x, z−1)` bit 6.
+pub fn diagonal_neighbour(mask: impl Fn(i32, i32) -> Option<u16>, [x, z]: [i32; 2]) -> bool {
+    let bit = |at: (i32, i32), b: u16| mask(at.0, at.1).is_some_and(|m| m & b != 0);
+    bit((x - 1, z), 0x10) || bit((x, z - 1), 0x10) || bit((x + 1, z), 0x40) || bit((x, z - 1), 0x40)
+}
+
+/// `0x6AA480(cursor, apart, 4)` at rebuild: triangle texels `+0x8A`,
+/// `+0x8C` of tile `(x, z)` from its first mask. Group 0 lies on the cell
+/// grid, other groups take a cursor block each, one texel inside it.
+pub fn triangle_texels(
+    mask0: u16,
+    apart: bool,
+    [x, z]: [i32; 2],
+    cursor: &mut FloorCursor,
+) -> [[u16; 2]; 4] {
+    const T: i32 = 4;
+    let f = u32::from(apart);
+    let mut group = [f; 4];
+    let mut next = 1;
+    if mask0 & 0x10 != 0 {
+        group[1] = f + 1;
+        group[2] = f + 1;
+        next = 2;
+    }
+    if mask0 & 0x40 != 0 {
+        group[2] += next;
+        group[3] = f + next;
+    }
+    // Five slots: TS3W keeps four, so group 4 reads the return address
+    // `0x6A7E73` as its column and the never-set column of group 0 as its row.
+    let mut cols = [0u32, 0, 0, 0, 0x7E73];
+    let mut rows = [0u32; 5];
+    let mut out = [[0u16; 2]; 4];
+    for q in 0..4 {
+        let g = group[q] as usize;
+        out[q] = if g == 0 {
+            [(x * T) as u16, (z * T) as u16]
+        } else {
+            if cols[g] == 0 {
+                [cols[g], rows[g]] = cursor.alloc();
+            }
+            [
+                (cols[g] as u16).wrapping_add(1),
+                (rows[g] as u16).wrapping_add(1),
+            ]
+        };
+    }
+    out
+}
+
 /// `0x6AA9D0`: descriptors of a tile by triangle texel for `room`, as
 /// texel origin and the main and anti-diagonal nudges.
 pub fn triangle_groups(tile: &FloorCell, room: u32) -> Vec<([i32; 2], [f32; 2], [f32; 2])> {
@@ -3093,6 +3196,45 @@ mod tests {
         assert_eq!(wide.chunk_samples(5, 0).len(), 6);
         assert_eq!(wide.chunk_samples(4, 0)[0].texel, [102, 202]);
         assert_eq!(wide.chunk_samples(4, 0)[1].texel, [103, 202]);
+    }
+
+    #[test]
+    fn floor_triangle_texels_come_from_the_grid_or_the_cursor() {
+        let mut cursor = FloorCursor::new(2, 10, 3);
+        assert_eq!(cursor.x0, 64);
+        let mut c = FloorCursor::new(2, 20, 3);
+        assert_eq!((c.x0, c.x_end, c.z_end, c.step), (128, 256, 16, 6));
+        assert_eq!(c.alloc(), [128, 0]);
+        assert_eq!(c.alloc(), [134, 0]);
+        for _ in 2..21 {
+            c.alloc();
+        }
+        assert_eq!(c.alloc(), [128, 6]);
+        for _ in 1..21 {
+            c.alloc();
+        }
+        assert_eq!(c.alloc(), [128, 0]);
+
+        assert_eq!(triangle_texels(0, false, [2, 3], &mut cursor), [[8, 12]; 4]);
+        let mut c = FloorCursor::new(2, 20, 3);
+        let t = triangle_texels(0x10, false, [2, 3], &mut c);
+        assert_eq!(t, [[8, 12], [129, 1], [129, 1], [8, 12]]);
+        let t = triangle_texels(0x50, false, [2, 3], &mut c);
+        assert_eq!(t, [[8, 12], [135, 1], [141, 1], [147, 1]]);
+        let t = triangle_texels(0x40, true, [2, 3], &mut c);
+        assert_eq!(t, [[153, 1], [153, 1], [159, 1], [159, 1]]);
+        let t = triangle_texels(0x50, true, [2, 3], &mut c);
+        assert_eq!(t[2], [0x7E74, 1]);
+
+        let mask = |x: i32, z: i32| match (x, z) {
+            (1, 3) => Some(0x10),
+            (5, 2) => Some(0x40),
+            _ => Some(0),
+        };
+        assert!(diagonal_neighbour(mask, [2, 3]));
+        assert!(!diagonal_neighbour(mask, [0, 3]));
+        assert!(diagonal_neighbour(mask, [5, 3]));
+        assert!(diagonal_neighbour(mask, [4, 2]));
     }
 
     #[test]
