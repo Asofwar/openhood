@@ -40,6 +40,10 @@ pub(crate) struct FootprintState {
 impl FootprintState {
     /// Joins saved flags with the placement areas of the first resource and
     /// the slot areas of the second. Returns `None` when a list cannot be matched.
+    ///
+    /// Without its resource a list is empty: the component's resource pointer
+    /// (`+0x28` or `+0x30`) stays null and `0x947160` skips the list, so its
+    /// saved flag words are never read.
     pub(crate) fn new(saved: SavedFootprint, resources: [Option<&Footprint>; 2]) -> Option<Self> {
         let [placement, slots] = resources;
         let areas: [Option<&[Area]>; 2] = [
@@ -47,11 +51,12 @@ impl FootprintState {
             slots.map(|resource| resource.slots.as_slice()),
         ];
         let mut lists: [AreaList; 2] = Default::default();
-        for ((list, areas), states) in lists.iter_mut().zip(areas).zip(&saved.states) {
-            let areas = match areas {
-                Some(areas) => areas,
-                None if states.is_empty() => &[],
-                None => return None,
+        let mut kept: [Vec<u32>; 2] = Default::default();
+        for (((list, areas), states), kept) in
+            lists.iter_mut().zip(areas).zip(saved.states).zip(&mut kept)
+        {
+            let Some(areas) = areas else {
+                continue;
             };
             if areas.len() != states.len() {
                 return None;
@@ -62,11 +67,9 @@ impl FootprintState {
                 states: states.clone(),
                 points: areas.iter().map(|area| area.points.clone()).collect(),
             };
+            *kept = states;
         }
-        Some(Self {
-            lists,
-            saved: saved.states,
-        })
+        Some(Self { lists, saved: kept })
     }
 
     /// Sets or clears the enabled bit of every area with the name.
@@ -141,7 +144,8 @@ impl FootprintState {
 /// Reads both FTPT resources, first from the saved world and then from the
 /// player's packages, and joins them with the saved flags.
 ///
-/// `Ok(None)` means a resource is absent or does not match the saved lists.
+/// A resource found nowhere leaves its list empty, as in the original.
+/// `Ok(None)` means a resource does not match the saved lists.
 #[cfg(native_stubs)]
 pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintState>> {
     use crate::{resources, save_resource_scope};
@@ -167,9 +171,6 @@ pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintStat
     for (slot, key) in loaded.iter_mut().zip(saved.resources) {
         if let Some(key) = key {
             *slot = read(key)?;
-            if slot.is_none() {
-                return Ok(None);
-            }
         }
     }
     let [placement, slots] = &loaded;
@@ -290,7 +291,21 @@ mod tests {
     fn rejects_lists_that_do_not_match_their_resources() {
         let placement = resource(vec![area(1, 0x6)], vec![]);
         assert!(FootprintState::new(saved(vec![], vec![]), [Some(&placement), None]).is_none());
-        assert!(FootprintState::new(saved(vec![0x6], vec![]), [None, None]).is_none());
         assert!(FootprintState::new(saved(vec![], vec![]), [None, None]).is_some());
+    }
+
+    #[test]
+    fn a_list_without_its_resource_is_empty_and_ignores_its_saved_flags() {
+        let slots = resource(vec![], vec![area(7, 0x4)]);
+        let mut state = FootprintState::new(saved(vec![0x6, 0x2], vec![0x4]), [None, Some(&slots)])
+            .expect("lists");
+        assert!(state.matches_saved());
+        assert!(state.routing_outlines(true).is_empty());
+        assert!(!state.enable(1, false));
+        assert!(!state.is_enabled(1));
+        assert!(state.enable(7, false));
+        assert!(!state.matches_saved());
+        assert!(state.reset());
+        assert!(state.matches_saved());
     }
 }
