@@ -1134,3 +1134,56 @@ fn a_muted_object_silences_its_sounds_and_starts_new_ones_silent() {
     sounds.render(&mut frames);
     assert!(frames.last().unwrap()[0] > 0.);
 }
+
+#[test]
+fn event_script_and_group_pitch_multiply_into_the_playback_rate() {
+    let mut mixer = ObjectSounds::default();
+    let handle = mixer.reserve_global("chirp");
+    assert!(mixer.set_event_pitch(None, handle, 2.));
+    let clip = ResidentPcm::new(Arc::from([0.5f32; 960]), 48_000, None).unwrap();
+    assert!(mixer.play_global(handle, clip.clone(), 1.));
+    let mut frames = vec![[0f32; 2]; 600];
+    mixer.render(&mut frames);
+    assert!(frames[400] != [0., 0.]);
+    assert!(frames[490..].iter().all(|f| *f == [0., 0.]));
+
+    // Script 0.5 cancels the event's 2; a group at 2 doubles it again.
+    let handle = mixer.reserve_global("chirp");
+    assert!(mixer.set_event_pitch(None, handle, 2.));
+    assert!(mixer.set_groups(None, handle, vec![SFX]));
+    assert!(mixer.play_global(handle, clip, 1.));
+    mixer.set_property(handle, property::PITCH, 0.5);
+    mixer.set_property(SFX, property::PITCH, 2.);
+    let mut frames = vec![[0f32; 2]; 100];
+    mixer.render(&mut frames);
+    // An out-of-range product keeps the last pitch.
+    mixer.set_property(handle, property::PITCH, 20.);
+    let mut frames = vec![[0f32; 2]; 500];
+    mixer.render(&mut frames);
+    assert!(frames[300] != [0., 0.]);
+    assert!(frames[390..].iter().all(|f| *f == [0., 0.]));
+}
+
+#[test]
+fn voice_effects_shape_the_sound_before_the_panner() {
+    let mut mixer = ObjectSounds::default();
+    let plain = mixer.reserve_global("hum");
+    assert!(mixer.play_global(plain, constant_loop(), 1.));
+    let reference = settled(&mut mixer)[0];
+    mixer.stop_handle(plain);
+    mixer.advance_frames(1);
+
+    let ghost = mixer.reserve_global("hum");
+    assert!(mixer.set_effects(
+        None,
+        ghost,
+        oh_audio::VoiceEffects {
+            wet: 0.8,
+            send: 0.42,
+            ..Default::default()
+        }
+    ));
+    assert!(mixer.play_global(ghost, constant_loop(), 1.));
+    let level = settled(&mut mixer)[0];
+    assert!((level - reference * 0.42 * 1.8).abs() < 1e-5);
+}

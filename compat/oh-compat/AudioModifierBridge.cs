@@ -28,7 +28,8 @@ namespace OpenHood.Compat
         private static readonly ModifierSink sink = Modify;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate int ModifierSink(uint kind, ulong objectId, IntPtr name, IntPtr skillName);
+        private delegate int ModifierSink(uint kind, ulong objectId, IntPtr name, IntPtr skillName,
+            out float age, out float voicePitch, out uint flags);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_audio_enable_modifiers", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
@@ -56,11 +57,16 @@ namespace OpenHood.Compat
 
         /// <summary>
         /// Applies one modifier to the NUL-terminated ASCII name in the native buffer and writes the
-        /// result back, narrowed to single bytes and cut to 127 characters. Answers 1 when a modifier
-        /// ran; a script fault is reported and leaves the name as it was.
+        /// result back, narrowed to single bytes and cut to 127 characters. The sim modifier also
+        /// reports the sim's age, voice pitch and creature flags. Answers 1 when a modifier ran; a
+        /// script fault is reported and leaves the name as it was.
         /// </summary>
-        internal static int Modify(uint kind, ulong objectId, IntPtr name, IntPtr skillName)
+        internal static int Modify(uint kind, ulong objectId, IntPtr name, IntPtr skillName,
+            out float age, out float voicePitch, out uint flags)
         {
+            age = 0f;
+            voicePitch = 0f;
+            flags = 0u;
             Delegate modifier;
             lock (gate)
                 modifier = kind == Sim ? simModifier : kind == Skill ? skillModifier
@@ -86,6 +92,12 @@ namespace OpenHood.Compat
                 Console.Error.WriteLine("Sound modifier failed in script for " + text + ": "
                     + error.GetType().FullName + ": " + error.Message + Environment.NewLine + error.StackTrace);
                 return 0;
+            }
+            if (kind == Sim)
+            {
+                age = arguments[2] is float ? (float)arguments[2] : 0f;
+                voicePitch = arguments[3] is float ? (float)arguments[3] : 0f;
+                flags = arguments[4] is uint ? (uint)arguments[4] : 0u;
             }
             string result = arguments[1] as string ?? string.Empty;
             int length = Math.Min(result.Length, NameBuffer - 1);

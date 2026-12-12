@@ -51,6 +51,13 @@ struct Samples {
     deck: Mutex<Deck>,
     /// Mix groups whose gain, pause and stop reach the event's voices.
     groups: Vec<u32>,
+    /// The event's playback rate ratio.
+    pitch: f32,
+    /// Low-pass cutoff of a mummy's voice.
+    mummy_lowpass: Option<f32>,
+    /// The event is a `vox` voice, whose template has the ring modulator
+    /// and the delay.
+    vox: bool,
 }
 
 /// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
@@ -138,6 +145,29 @@ impl Resident {
         sounds.set_envelope(owner, handle, self.envelope);
         if !self.samples.groups.is_empty() {
             sounds.set_groups(owner, handle, self.samples.groups.clone());
+        }
+        if self.samples.pitch != 1. {
+            sounds.set_event_pitch(owner, handle, self.samples.pitch);
+        }
+    }
+
+    /// Give an object sound the effects of its sim's creature flags, as the
+    /// sim modifier reported them.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn declare_creature(
+        &self,
+        sounds: &mut oh_audio::ObjectSounds,
+        owner: u64,
+        handle: u32,
+        flags: u32,
+    ) {
+        if flags != 0 {
+            let effects = crate::sound_modifiers::creature_effects(
+                flags,
+                self.samples.vox,
+                self.samples.mummy_lowpass,
+            );
+            sounds.set_effects(Some(owner), handle, effects);
         }
     }
 
@@ -586,6 +616,9 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
             clips,
             groups: tuning.groups.clone().unwrap_or_default(),
+            pitch: tuning.pitch.unwrap_or(1.),
+            mummy_lowpass: tuning.mummy_lowpass,
+            vox: tuning.sound_type == Some(audio_tuning::SOUND_TYPES[6]),
         }),
         gain,
         spatial,
