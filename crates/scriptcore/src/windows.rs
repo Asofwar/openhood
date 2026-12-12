@@ -224,6 +224,8 @@ fn send_to_script(event: UiEvent) {
 
 struct Window {
     id: u32,
+    /// Serial of the last attachment to the manager, independent of ControlID.
+    instance: u32,
     flags: u32,
     class: u32,
     /// Icon buttons report the ordinary button class but paint three parts.
@@ -604,6 +606,7 @@ impl Window {
         };
         Self {
             id: 0,
+            instance: 0,
             flags: NEW_WINDOW_FLAGS
                 | if dirty { BUTTON_STATE_FLAG } else { 0 }
                 | if matches!(class, DIALOG_CLASS | 0x03aa_4148) {
@@ -657,6 +660,7 @@ impl Layout {
 struct WindowRegistry {
     scene_draw: SceneDraw,
     next: u32,
+    next_instance: u32,
     layouts: BTreeMap<u32, Layout>,
     windows: BTreeMap<u32, Window>,
     /// Class ids registered by `UIManager_RegisterCustomControlFactoryImpl`.
@@ -686,12 +690,14 @@ impl WindowRegistry {
     fn new() -> Self {
         let mut main = Window::new(WINDOW_CLASS);
         main.attached = true;
+        main.instance = 1;
         Self {
             scene_draw: SceneDraw {
                 visible: true,
                 next: None,
             },
             next: MAIN_WINDOW + 1,
+            next_instance: 2,
             layouts: BTreeMap::new(),
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
@@ -930,6 +936,20 @@ impl WindowRegistry {
         Some(())
     }
 
+    fn attach_instance(&mut self, handle: u32) -> Option<&mut Window> {
+        let window = self.windows.get_mut(&handle)?;
+        window.attached = true;
+        window.instance = self.next_instance;
+        self.next_instance = self.next_instance.wrapping_add(1);
+        Some(window)
+    }
+
+    fn instance_id(&self, handle: u32) -> u32 {
+        self.windows
+            .get(&handle)
+            .map_or(0, |window| window.instance)
+    }
+
     fn allocate(&mut self) -> Option<u32> {
         let handle = self.next;
         self.next = handle.checked_add(1)?;
@@ -971,11 +991,13 @@ impl WindowRegistry {
         let mut window = Window::new(WINDOW_CLASS);
         window.id = id;
         window.flags |= 0x10 | 0x4000 | if leading { LEADING_CHILD } else { 0 };
-        window.attached = attached;
         window.native = true;
         window.actual = self.windows.get(&parent)?.actual;
         self.windows.insert(handle, window);
         self.insert_child(parent, handle)?;
+        if attached {
+            self.attach_instance(handle)?;
+        }
         Some(handle)
     }
 
@@ -1248,10 +1270,9 @@ fn add_child(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), parent: 
 fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
     let (children, area_change) = {
         let mut registry = lock(windows);
-        let Some(window) = registry.windows.get_mut(&handle) else {
+        let Some(window) = registry.attach_instance(handle) else {
             return;
         };
-        window.attached = true;
         let state = (
             window.children.clone(),
             window.events.contains(&AREA_CHANGE_MESSAGE),
@@ -2086,6 +2107,10 @@ pub(crate) fn main_window() -> u32 {
 /// `0x531AF0` for `ImageDrawable` `0xCF3C4EAE`).
 pub(crate) fn class_id(handle: u32) -> u32 {
     class_id_with(&lock(&WINDOWS), handle)
+}
+
+pub(crate) fn instance_id(handle: u32) -> u32 {
+    lock(&WINDOWS).instance_id(handle)
 }
 
 fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
@@ -4752,6 +4777,34 @@ mod tests {
             assert!(windows.add_native(parent, id, leading).is_some(), "{id:#x}");
         }
         windows
+    }
+
+    #[test]
+    fn instance_ids_follow_attachment_not_handle_or_control_order() {
+        let mut registry = WindowRegistry::new();
+        let (child, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (parent, _) = registry.create(WINDOW_CLASS).unwrap();
+        let layer = registry.add_native(0, 37, false).unwrap();
+        registry.insert_child(parent, child).unwrap();
+        registry.insert_child(layer, parent).unwrap();
+        assert_eq!(registry.instance_id(MAIN_WINDOW), 1);
+        assert_eq!(registry.instance_id(layer), 2);
+        assert_eq!(registry.instance_id(child), 0);
+        assert_eq!(registry.instance_id(parent), 0);
+        assert_eq!(registry.instance_id(u32::MAX), 0);
+        let windows = Mutex::new(registry);
+        attach(&windows, &|_| {}, parent);
+        let ids = || {
+            let r = lock(&windows);
+            [r.instance_id(parent), r.instance_id(child)]
+        };
+        assert_eq!(ids(), [3, 4]);
+        grid::detach(&windows, &|_| {}, parent);
+        assert_eq!(ids(), [3, 4]);
+        lock(&windows).set_layout_property(parent, ID_PROPERTY, 37);
+        attach(&windows, &|_| {}, parent);
+        assert_eq!(ids(), [5, 6]);
+        assert_eq!(lock(&windows).instance_id(layer), 2);
     }
 
     #[test]
