@@ -1,0 +1,366 @@
+//! PlayAnimation installs a time-scaled CLIP on a single priority. The
+//! script owns the sleeping task and its wake-up callback.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+
+use crate::saved_sacs::ActiveClip;
+
+use super::{
+    key_from_bytes, record_unimplemented, with_components, AnimationTracks, Known, SimSampleV1,
+    Tgi, READERS,
+};
+
+type Register = extern "system" fn(*mut c_void) -> i32;
+type Finished = extern "system" fn(u64) -> i32;
+static CALLBACKS: OnceLock<(Register, Finished)> = OnceLock::new();
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_animation_enable_finished(
+    register: Option<Register>,
+    finished: Option<Finished>,
+) -> i32 {
+    let (Some(register), Some(finished)) = (register, finished) else {
+        return 0;
+    };
+    i32::from(CALLBACKS.set((register, finished)).is_ok())
+}
+
+pub(crate) fn set_finished_callback(callback: *mut c_void) {
+    // The interface pointer is borrowed from Mono for this call only.
+    if !CALLBACKS
+        .get()
+        .is_some_and(|(register, _)| register(callback) == 1)
+    {
+        record_unimplemented("Animation_SetPMAAnimationFinishedCallback");
+    }
+}
+
+fn deliver(owner: u64, count: usize) -> bool {
+    let Some((_, finished)) = CALLBACKS.get() else {
+        return count == 0;
+    };
+    let mut ok = true;
+    for _ in 0..count {
+        ok &= finished(owner) == 1;
+    }
+    ok
+}
+
+/// Deliver after releasing READERS. Calling the delegate can wake a script or
+/// install another animation for this same owner.
+pub(crate) fn dispatch_finished(guid: u64) -> bool {
+    match with_components(guid, |components| {
+        components
+            .animation_mut()
+            .map_or(0, AnimationTracks::take_finished)
+    }) {
+        Known::Saved(count) => deliver(guid, count),
+        Known::Missing | Known::Unmodelled => true,
+    }
+}
+
+pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32, yielding: bool) {
+    let known = with_components(guid, |components| {
+        let Some(tracks) = components.animation_mut() else {
+            return Ok(());
+        };
+        let actor = Actor::load(key_from_bytes(key), speed, false, yielding)?;
+        tracks.play(priority, actor);
+        Ok::<_, anyhow::Error>(())
+    });
+    if matches!(known, Known::Unmodelled | Known::Saved(Err(_))) || !dispatch_finished(guid) {
+        record_unimplemented("Animation_PlayAnimation");
+    }
+}
+
+pub(crate) fn advance(seconds: f32) -> bool {
+    let mut finished = Vec::new();
+    {
+        let Ok(mut readers) = READERS.lock() else {
+            return false;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return true;
+        };
+        for (&owner, components) in &mut reader.components {
+            if let Some(tracks) = components.animation_mut() {
+                tracks.advance(seconds);
+                let count = tracks.take_finished();
+                if count != 0 {
+                    finished.push((owner, count));
+                }
+            }
+        }
+    }
+    let mut ok = true;
+    for (owner, count) in finished {
+        ok &= deliver(owner, count);
+    }
+    ok
+}
+
+fn clip_key(key: Tgi) -> Tgi {
+    Tgi {
+        type_id: oh_formats::types::CLIP,
+        ..key
+    }
+}
+
+fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
+    let clip = oh_formats::clip::parse(bytes)?;
+    Ok((f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Actor {
+    key: Tgi,
+    /// An unresolved actor still has a controller, but no pose or finite end.
+    duration: Option<f32>,
+    speed: f32,
+    seconds: f32,
+    looping: bool,
+    notify: bool,
+}
+
+impl Actor {
+    fn load(key: Tgi, speed: f32, looping: bool, notify: bool) -> anyhow::Result<Self> {
+        let key = clip_key(key);
+        let bytes = crate::object_factory::saved_or_catalog(key)?;
+        let duration = bytes.as_deref().map(duration).transpose()?;
+        Ok(Self {
+            key,
+            duration,
+            speed,
+            seconds: 0.,
+            looping,
+            notify,
+        })
+    }
+
+    fn contributes(&self) -> Option<Tgi> {
+        self.duration.map(|_| self.key)
+    }
+
+    fn expired(&self) -> bool {
+        let remaining = match self.duration {
+            Some(end) if !self.looping => end - self.seconds,
+            _ => f32::MAX,
+        };
+        remaining * self.speed <= 0.
+    }
+
+    fn finish(&mut self) -> usize {
+        usize::from(std::mem::take(&mut self.notify))
+    }
+}
+
+/// No current actor means the priority is holding its last pose. A yielding
+/// request replaces the one pending successor, leaving the current pose intact.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Track {
+    current: Option<Actor>,
+    next: Option<Actor>,
+    // The SACS actor holds only a weak reference. Finishing or replacing
+    // a clip releases its own waiter, including same-key replacements.
+    sacs: Option<Arc<ActiveClip>>,
+}
+
+impl Track {
+    fn cancellations(&self) -> usize {
+        self.current
+            .iter()
+            .chain(&self.next)
+            .filter(|actor| actor.notify)
+            .count()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Playback {
+    tracks: BTreeMap<u32, Track>,
+    finished: usize,
+}
+
+fn replace_sample(
+    samples: &mut Arc<[SimSampleV1]>,
+    occupied: &mut BTreeSet<u32>,
+    priority: u32,
+    clip: Option<Tgi>,
+) {
+    let mut updated = samples.to_vec();
+    updated.retain(|sample| sample.priority != priority);
+    if let Some(clip) = clip {
+        occupied.insert(priority);
+        updated.push(SimSampleV1 {
+            priority,
+            clip_group: clip.group,
+            clip_instance: clip.instance,
+            seconds: 0.,
+            weight: 1.,
+            ..Default::default()
+        });
+        updated.sort_by_key(|sample| sample.priority);
+    } else {
+        occupied.remove(&priority);
+    }
+    *samples = updated.into();
+}
+
+impl AnimationTracks {
+    pub(super) fn has_live_pose(&self) -> bool {
+        self.playback
+            .tracks
+            .keys()
+            .any(|&priority| self.has(priority))
+    }
+
+    fn take_finished(&mut self) -> usize {
+        std::mem::take(&mut self.playback.finished)
+    }
+
+    fn replace(&mut self, priority: u32, actor: Option<Actor>, clip: Option<Tgi>) {
+        let track = Track {
+            current: actor,
+            next: None,
+            sacs: None,
+        };
+        if let Some(previous) = self.playback.tracks.insert(priority, track) {
+            self.playback.finished += previous.cancellations();
+        }
+        replace_sample(&mut self.samples, &mut self.occupied, priority, clip);
+    }
+
+    pub(super) fn hold(&mut self, priority: u32, key: Tgi) {
+        self.replace(priority, None, Some(key));
+    }
+
+    fn play(&mut self, priority: u32, actor: Actor) {
+        if actor.notify && (self.has(priority) || self.playback.tracks.contains_key(&priority)) {
+            let track = self.playback.tracks.entry(priority).or_default();
+            if let Some(current) = &mut track.current {
+                current.looping = false;
+            }
+            if let Some(previous) = track.next.replace(actor) {
+                self.playback.finished += usize::from(previous.notify);
+            }
+        } else {
+            let clip = actor.contributes();
+            self.replace(priority, Some(actor), clip);
+        }
+    }
+
+    pub(in crate::saved_native_reader) fn start(
+        &mut self,
+        key: Tgi,
+        priority: u32,
+        speed: f32,
+        looping: bool,
+    ) -> bool {
+        let Ok(actor) = Actor::load(key, speed, looping, false) else {
+            return false;
+        };
+        let resolved = actor.duration.is_some();
+        self.play(priority, actor);
+        resolved
+    }
+
+    pub(in crate::saved_native_reader) fn stop(&mut self, priority: u32) {
+        if let Some(track) = self.playback.tracks.remove(&priority) {
+            self.playback.finished += track.cancellations();
+        }
+        replace_sample(&mut self.samples, &mut self.occupied, priority, None);
+    }
+
+    pub(super) fn start_sacs(
+        &mut self,
+        key: Tgi,
+        priority: u32,
+        speed: f32,
+        ticket: Arc<ActiveClip>,
+    ) -> bool {
+        // A looping JAZZ state selects another node after this clip
+        // completes. The individual controller plays through once.
+        if !self.start(key, priority, speed, false) {
+            return false;
+        }
+        let Some(track) = self.playback.tracks.get_mut(&priority) else {
+            return false;
+        };
+        if let Some(mask) = ticket.mask {
+            if let Some(sample) = Arc::make_mut(&mut self.samples)
+                .iter_mut()
+                .find(|s| s.priority == priority)
+            {
+                sample.mask = mask.into();
+            }
+        }
+        track.sacs = Some(ticket);
+        true
+    }
+
+    pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
+        self.playback.finished += self
+            .playback
+            .tracks
+            .values()
+            .map(Track::cancellations)
+            .sum::<usize>();
+        self.playback.tracks.clear();
+    }
+
+    pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
+        for (&priority, track) in &mut self.playback.tracks {
+            // A track tests remaining time before forwarding the interval to
+            // its actor. The last evaluation survives as the held pose.
+            if let Some(current) = &mut track.current {
+                if current.expired() {
+                    self.playback.finished += current.finish();
+                    track.sacs = None;
+                    track.current = None;
+                }
+            }
+            if track.current.is_none() {
+                let Some(next) = track.next.take() else {
+                    continue;
+                };
+                replace_sample(
+                    &mut self.samples,
+                    &mut self.occupied,
+                    priority,
+                    next.contributes(),
+                );
+                track.current = Some(next);
+            }
+            let Some(actor) = &mut track.current else {
+                continue;
+            };
+            let Some(end) = actor.duration else { continue };
+            let delta = seconds * actor.speed;
+            if delta > 0. {
+                actor.seconds += delta;
+                // Crossing the endpoint sends completion during this update.
+                // Landing on it exactly leaves completion for the next one.
+                if actor.seconds > end {
+                    if actor.looping {
+                        actor.seconds -= end;
+                    } else {
+                        self.playback.finished += actor.finish();
+                        track.sacs = None;
+                    }
+                }
+                if let Some(sample) = Arc::make_mut(&mut self.samples)
+                    .iter_mut()
+                    .find(|s| s.priority == priority)
+                {
+                    sample.seconds = actor.seconds;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

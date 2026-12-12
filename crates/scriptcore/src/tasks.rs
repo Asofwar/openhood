@@ -266,7 +266,7 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
             {
                 return ERROR;
             }
-            if !crate::game_time::dispatch_routes(&tasks().runtime) {
+            if !crate::game_time::dispatch_simulation(&tasks().runtime) {
                 return ERROR;
             }
         }
@@ -390,17 +390,22 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
     if lot_id == 0 || !crate::saved_frames::has_frame_producer() {
         return 0;
     }
-    let mut completed = false;
-    let resumed = suspend(|task| {
-        let frame = task.external(render)?;
-        completed = frame.is_some_and(|number| number != 0);
-        Ok(frame.is_some())
-    });
-    match (resumed, completed) {
-        (1, true) => 1,
-        (1, false) => -2,
-        _ => -1,
+    match external(render) {
+        Some(0) => -2,
+        Some(_) => 1,
+        None => -1,
     }
+}
+
+/// Release the permit while doing independent work. The caller may touch
+/// the live world again only after this worker is dispatched a second time.
+pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    let mut result = None;
+    suspend(|task| {
+        result = task.external(operation)?;
+        Ok(result.is_some())
+    });
+    result
 }
 
 /// Polls the world monitor on successive simulation passes, preserving the waiting task.
@@ -579,6 +584,40 @@ mod tests {
             assert_eq!(oh_task_register_created(id, execution), 1);
             assert_eq!(oh_task_abandon(id), 1);
         }
+    }
+
+    #[test]
+    fn external_result_is_visible_only_after_reacquiring_the_worker_permit() {
+        use std::{sync::mpsc, thread, time::Instant};
+
+        let runtime = TaskRuntime::new(0);
+        let worker = runtime.register(7).unwrap();
+        let (loaded, permit) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let task = worker.wait_for_start().unwrap().unwrap();
+            WORKER.with(|slot| {
+                *slot.borrow_mut() = Some(ActiveTask {
+                    task,
+                    granted: true,
+                })
+            });
+            assert_eq!(oh_task_current(), 7);
+            let result = external(|| permit.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert_eq!(oh_task_current(), 7);
+            assert_eq!(oh_task_finish(), 1);
+            result
+        });
+        assert_eq!(runtime.dispatch(0).unwrap(), Some(7));
+        assert!(runtime.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert!(!runtime.wake(7).unwrap());
+        assert_eq!(runtime.dispatch(1).unwrap(), None);
+        loaded.send(42).unwrap();
+        let start = Instant::now();
+        while runtime.dispatch(1).unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        assert_eq!(worker.join().unwrap(), Some(42));
     }
 
     #[test]

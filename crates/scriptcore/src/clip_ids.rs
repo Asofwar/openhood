@@ -105,6 +105,31 @@ pub(crate) fn clip_instance_from_name(name: &str) -> Option<u64> {
     clip_instance_for_ages(name, age(actor), age(target))
 }
 
+/// The name-only call derives both ages from the prefix. The original
+/// converts the input into a buffer of 256 bytes including its terminator.
+#[cfg(native_stubs)]
+pub(crate) fn named_instance(name: Option<std::ffi::OsString>) -> u64 {
+    let resolved = name
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|s| s.len() < 256)
+        .and_then(clip_instance_from_name);
+    resolved.unwrap_or_else(|| {
+        crate::saved_native_reader::record_unimplemented("Animation_GetClipInstanceId");
+        0
+    })
+}
+
+/// Resource availability is independent of an object's current animation tracks.
+#[cfg(native_stubs)]
+pub(crate) fn clip_exists(instance: u64, group: u32) -> u8 {
+    u8::from(crate::resources::resource_exists_by_key(&oh_dbpf::Tgi {
+        type_id: oh_formats::types::CLIP,
+        group,
+        instance,
+    }))
+}
+
 /// Native entry for `Animation_GetClipInstanceIdForAges`.
 #[cfg(native_stubs)]
 pub(crate) fn clip_instance_id(name: Option<std::ffi::OsString>, actor: u32, target: u32) -> u64 {

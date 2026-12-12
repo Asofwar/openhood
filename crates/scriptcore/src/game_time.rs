@@ -81,15 +81,16 @@ impl GameTime {
 static GAME_TIME: Mutex<GameTime> = Mutex::new(GameTime::new());
 
 #[cfg(native_stubs)]
-pub(crate) fn dispatch_routes(runtime: &TaskRuntime) -> bool {
-    dispatch_interval(
-        &GAME_TIME,
-        runtime,
-        crate::saved_native_reader::advance_routes,
-    )
+pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
+    use crate::saved_native_reader::{advance_routes, component_queries::playback, update_sacs};
+    dispatch_interval(&GAME_TIME, runtime, |end, seconds| {
+        update_sacs();
+        advance_routes(end, seconds) && playback::advance(seconds)
+    })
 }
 
-// Steering receives the whole frame interval once, before the frame's tasks.
+// The live world receives the whole interval once, before the frame's tasks.
+// Saved stack restoration drives SACS separately before this clock starts.
 fn dispatch_interval(
     clock: &Mutex<GameTime>,
     runtime: &TaskRuntime,

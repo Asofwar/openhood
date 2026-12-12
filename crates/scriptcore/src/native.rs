@@ -354,7 +354,10 @@ pub(crate) unsafe fn effect_name(pointer: *const u16) -> Option<String> {
     Some(value)
 }
 
-unsafe fn read_string<T: Default + Copy + PartialEq>(
+/// Copies a nullable Mono string without its terminating zero.
+///
+/// A non-null pointer must be readable through the first zero or `limit` units.
+pub(super) unsafe fn read_string<T: Default + Copy + PartialEq>(
     pointer: *const T,
     limit: usize,
 ) -> Option<Vec<T>> {
