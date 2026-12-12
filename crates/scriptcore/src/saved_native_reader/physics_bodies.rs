@@ -186,6 +186,27 @@ mod tests {
     }
 
     #[test]
+    fn only_shown_bodies_are_enabled_for_queries_and_sight() {
+        // `shown` is the object's `query_visible`: bit 0 of its VisualState,
+        // or set when it has no VisualState component.
+        let source = BodySource::Model {
+            bounds: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            steering: false,
+        };
+        let shown = body(source, state([0.0, 0.0, 0.0, 1.0])).unwrap();
+        assert_eq!(shown.flags & ENABLED, ENABLED);
+        let hidden = body(
+            source,
+            BodyState {
+                shown: false,
+                ..state([0.0, 0.0, 0.0, 1.0])
+            },
+        )
+        .unwrap();
+        assert_eq!(hidden.flags & ENABLED, 0);
+    }
+
+    #[test]
     fn models_fill_their_turned_bounds() {
         let quarter_turn = [0.0, FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2];
         let source = BodySource::Model {
