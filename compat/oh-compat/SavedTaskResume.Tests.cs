@@ -27,6 +27,7 @@ namespace ScriptCore
         public int Entries, Resumes;
         public long Tick;
         public ulong Worker;
+        public Action AfterResume;
 
         public void Simulate()
         {
@@ -35,6 +36,8 @@ namespace ScriptCore
             ++Resumes;
             Tick = ManagedTaskBridge.Now();
             Worker = ManagedTaskBridge.CurrentTask();
+            if (AfterResume != null)
+                AfterResume();
         }
     }
 }
@@ -100,6 +103,10 @@ public static class SavedTaskResumeTests
         VerifyPartialPass();
         VerifyLateRejection();
         VerifyRunningRestore();
+        VerifyDestruction(44, false);
+        VerifyDestruction(45, true);
+        VerifyCreatedDestruction();
+        VerifyPendingCreationCancellation();
         VerifyLostReservation();
         VerifyLostPermit();
     }
@@ -169,6 +176,126 @@ public static class SavedTaskResumeTests
         ManagedTaskBridge.Start(40, () => Require(RestoreObjectStack(39), "the loader commits the running stack"));
         Require(ManagedTaskBridge.AdvanceTo(18) == 3, "a running worker receives only its saved timer");
         Verify(valid, 17);
+    }
+
+    private static void VerifyDestruction(ulong id, bool sleep)
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var lookup = typeof(BootTrace).GetMethod("FindBoundSavedProxy", Statics);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", Instance).GetValue(scope);
+        var proxy = Restore(id, -1);
+        var thread = (System.Threading.Thread)workers[id];
+        var waiting = Restore(id + 10, -2);
+        var parked = (System.Threading.Thread)workers[id + 10];
+        bool continued = false, woke = false, exited = false;
+        current.SetValue(null, scope);
+        try
+        {
+            proxy.AfterResume = () =>
+            {
+                try
+                {
+                    Require((int)remove.Invoke(null, new object[] { id + 10 }) == 1
+                        && !workers.Contains(id + 10) && !parked.IsAlive,
+                        "deleting a different parked task joins its worker immediately");
+                    Require((int)remove.Invoke(null, new object[] { id }) == 1
+                        && (int)remove.Invoke(null, new object[] { id }) == 0,
+                        "a running proxy can remove itself exactly once");
+                    Require(lookup.Invoke(null, new object[] { scope, id }) == null
+                        && ReferenceEquals(workers[id], System.Threading.Thread.CurrentThread)
+                        && ManagedTaskBridge.CurrentTask() == id,
+                        "the proxy is hidden while its worker completes the current permit");
+                    continued = true;
+                    if (sleep)
+                    {
+                        ManagedTaskBridge.Sleep(1);
+                        woke = true;
+                    }
+                }
+                finally
+                {
+                    lock (workers)
+                        exited = workers.Contains(id);
+                }
+            };
+            Require(ManagedTaskBridge.AdvanceTo(18) == 1 && continued && exited && !woke,
+                "the dispatcher drains the current permit, including a final yield");
+            Require(!workers.Contains(id) && !thread.IsAlive && waiting.Resumes == 0,
+                "both saved workers have left the scope before the next dispatch");
+            int starts = 0;
+            ManagedTaskBridge.Start(id, () => ++starts);
+            Require((int)remove.Invoke(null, new object[] { id }) == 0,
+                "a late repeated deletion cannot retire another worker");
+            Require(ManagedTaskBridge.AdvanceTo(18) == 1 && starts == 1,
+                "the scheduler releases the identifier after the worker exits");
+        }
+        finally { current.SetValue(null, null); }
+    }
+
+    private static void VerifyPendingCreationCancellation()
+    {
+        var boot = typeof(BootTrace);
+        var current = boot.GetField("postLoadProxyScope", Statics);
+        var complete = boot.GetMethod("CompleteCreatedProxy", Statics);
+        var remove = boot.GetMethod("RemoveSavedObjectProxy", Statics);
+        var owner = Activator.CreateInstance(current.FieldType, Instance, null,
+            new object[] { new Dictionary<ulong, object>(), null }, null);
+        owner.GetType().GetField("Promoted", Instance).SetValue(owner, new Dictionary<ulong, object>());
+        var workers = (IDictionary)owner.GetType().GetField("Workers", Instance).GetValue(owner);
+        var rows = (IDictionary)owner.GetType().GetField("Created", Instance).GetValue(owner);
+        current.SetValue(null, owner);
+        try
+        {
+            for (int execution = 2; execution <= 4; ++execution)
+            {
+                ulong id = 0xf000000000000000UL + (ulong)execution;
+                var proxy = new ScriptProxy();
+                var entry = Activator.CreateInstance(boot.GetNestedType("CreatedProxy", BindingFlags.NonPublic),
+                    Instance, null, new object[] { proxy }, null);
+                rows.Add(id, entry);
+                Require((bool)complete.Invoke(null, new object[] { owner, id, entry, execution }),
+                    "live creation reserves a first permit");
+                var worker = (System.Threading.Thread)workers[id];
+                Require(worker != null && !ManagedTaskBridge.Wake(id) && proxy.Entries == 0,
+                    "the pending worker cannot be woken before publication");
+                Require((int)remove.Invoke(null, new object[] { id }) == 1
+                    && !worker.IsAlive && !workers.Contains(id) && proxy.Entries == 0,
+                    "cancelling a pending creation releases its parked worker");
+            }
+        }
+        finally { current.SetValue(null, null); }
+    }
+
+    private static void VerifyCreatedDestruction()
+    {
+        const ulong id = 46;
+        var boot = typeof(BootTrace);
+        var current = boot.GetField("postLoadProxyScope", Statics);
+        var remove = boot.GetMethod("RemoveSavedObjectProxy", Statics);
+        var created = (IDictionary)scope.GetType().GetField("Created", Instance).GetValue(scope);
+        var order = (List<ulong>)scope.GetType().GetField("CreatedOrder", Instance).GetValue(scope);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", Instance).GetValue(scope);
+        var entry = boot.GetNestedType("CreatedProxy", BindingFlags.NonPublic);
+        created.Add(id, Activator.CreateInstance(entry, Instance, null, new object[] { new ScriptProxy() }, null));
+        order.Add(id);
+        var start = typeof(ManagedTaskBridge).GetMethod("StartParked", Statics);
+        Action action = () =>
+        {
+            Require((int)remove.Invoke(null, new object[] { id }) == 1
+                && !created.Contains(id) && !order.Contains(id) && workers.Contains(id),
+                "a created proxy can destroy itself before its worker exits");
+        };
+        var thread = (System.Threading.Thread)start.Invoke(null, new object[] { id, action });
+        workers.Add(id, thread);
+        current.SetValue(null, scope);
+        try
+        {
+            Require(ManagedTaskBridge.AdvanceTo(18) == 1 && !thread.IsAlive && !workers.Contains(id),
+                "the created worker retires after returning the permit");
+            Require((int)remove.Invoke(null, new object[] { id }) == 0, "a created proxy is retired only once");
+        }
+        finally { current.SetValue(null, null); }
     }
 
     private static void VerifyLostPermit()

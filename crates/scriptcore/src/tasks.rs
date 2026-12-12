@@ -1,6 +1,6 @@
 //! Process-local native entry points for the managed worker bridge.
 
-use oh_scripthost::scheduler::{FirstPermit, ScheduleError};
+use oh_scripthost::scheduler::{Execution, FirstPermit, ScheduleError};
 use oh_scripthost::task_runtime::{RunningTask, TaskRuntime, TaskRuntimeError, TaskWorker};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -148,6 +148,18 @@ pub extern "system" fn oh_task_register(id: u64) -> i32 {
     register_worker(id, FirstPermit::Queued)
 }
 
+/// Reserve a created script before its first PendingAdds publication.
+#[no_mangle]
+pub extern "system" fn oh_task_register_created(id: u64, execution: i32) -> i32 {
+    let mode = match execution {
+        2 => Execution::OneShot,
+        3 => Execution::Threaded,
+        4 => Execution::Task,
+        _ => return ERROR,
+    };
+    register_worker(id, FirstPermit::Created(mode))
+}
+
 /// Reserves a new worker before the original pre-initialization restore callback.
 #[no_mangle]
 pub extern "system" fn oh_task_register_waiting(id: u64) -> i32 {
@@ -219,38 +231,19 @@ pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
         if through == TICK_ERROR {
             return TICK_ERROR;
         }
-        let runtime = &tasks().runtime;
-        let Ok(now) = runtime.now() else {
-            return TICK_ERROR;
-        };
-        // TS3W runs `PendingAdds` at the start of every simulator tick, before
-        // the tick's tasks (`0xD81CF5`).
-        let step = |tick: u64| {
-            if tick != now {
-                simulator_step();
-            }
-        };
-        let dispatched = match TICK_PUBLISHER.get() {
-            Some(publish) => runtime.dispatch_with_tick(through, |tick| {
-                step(tick);
-                publish(tick) == 1
-            }),
-            None => runtime.dispatch_with_tick(through, |tick| {
-                step(tick);
-                true
-            }),
-        };
+        let dispatched =
+            tasks()
+                .runtime
+                .dispatch_simulator(through, crate::simulator_table::step, |tick| {
+                    match TICK_PUBLISHER.get() {
+                        Some(publish) => publish(tick) == 1,
+                        None => true,
+                    }
+                });
         dispatched
             .map(Option::unwrap_or_default)
             .unwrap_or(TICK_ERROR)
     })
-}
-
-/// Moves the objects created since the last step into the saved world's
-/// published table. Must not call the scheduler: dispatch holds its lock.
-fn simulator_step() {
-    #[cfg(native_stubs)]
-    crate::simulator_table::step();
 }
 
 /// Makes legacy tasks that yielded in the previous pass ready at the current tick.
@@ -266,10 +259,13 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
             crate::windows::map_tags::advance_simulation();
             #[cfg(native_stubs)]
             crate::windows::process_thumbnails();
-        }
-        if pass.is_ok() {
-            // A simulator update also starts with `PendingAdds` (`0xD818FF`).
-            simulator_step();
+            if tasks()
+                .runtime
+                .publish_created(crate::simulator_table::step)
+                .is_err()
+            {
+                return ERROR;
+            }
         }
         status(pass.map(|()| true))
     })
@@ -432,14 +428,13 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
     }
 }
 
-/// `0x6EEC60` gives a scene readiness waiter 60 seconds of wall time.
+/// Scene readiness has a 60-second wall-clock deadline.
 const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `GameUtils_WaitForSceneReadiness` (`0xEC1C10`): the waiter registers on
-/// the next message pass (`0xB577AA16`, `0xEC1860`); the renderer then polls
-/// it (`0x6F3E90`) until no scene node of the masked types is building
-/// (`0x6F3DC0`) or its deadline passes. Either way the task receives `true`
-/// (`0xEC1940`). A Sim node stops building once its model is assembled.
+/// `GameUtils_WaitForSceneReadiness` registers its waiter on the next message
+/// pass using `0xB577AA16`. The renderer polls until all nodes selected by
+/// `mask` finish building or the deadline passes. The task receives `true`
+/// in either case. A Sim node finishes building once its model is assembled.
 #[no_mangle]
 pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
     use std::io::Write;
@@ -556,6 +551,33 @@ pub extern "system" fn oh_task_current() -> u64 {
 mod tests {
     use super::*;
 
+    static NATIVE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn created_registration_rejects_invalid_modes_and_can_be_withdrawn_before_publication() {
+        let _guard = NATIVE.lock().unwrap();
+        let id = u64::from(u32::MAX) + 17;
+        for execution in [-1, 0, 1, 5, 258] {
+            assert_eq!(oh_task_register_created(id, execution), ERROR);
+        }
+        for invalid in [0, u64::MAX] {
+            assert_eq!(oh_task_register_created(invalid, 2), ERROR);
+        }
+        for execution in [2, 3, 4] {
+            assert_eq!(oh_task_register_created(id, execution), 1);
+            assert_eq!(oh_task_register_created(id, execution), 0);
+            assert_eq!(oh_task_register(id), 0);
+            assert_eq!(oh_task_wake(id, 0), 0);
+            assert_eq!(oh_task_wake(id, 1), -1);
+            assert_eq!(oh_task_restore_resume(id, 0), 0);
+            assert_eq!(oh_task_dispatch(oh_task_now()), 0);
+            assert_eq!(oh_task_cancel(id), 1);
+            assert_eq!(oh_task_enter(id), 0);
+            assert_eq!(oh_task_register_created(id, execution), 1);
+            assert_eq!(oh_task_abandon(id), 1);
+        }
+    }
+
     #[test]
     fn restored_worker_first_runs_at_its_saved_deadline() {
         let native = NativeTasks::new();
@@ -576,6 +598,7 @@ mod tests {
 
     #[test]
     fn restores_a_parked_worker_through_the_native_bridge() {
+        let _guard = NATIVE.lock().unwrap();
         const ID: u64 = 41;
         const RESTORE_AT: u64 = u32::MAX as u64 + 1;
         assert_eq!(oh_task_register(ID), 1);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{error::Error, fmt};
 
-use crate::scheduler::{FirstPermit, ScheduleError, Scheduler, TaskId};
+use crate::scheduler::{CreatedWorker, FirstPermit, Phase, ScheduleError, Scheduler, TaskId};
 
 /// Failure to transition a scheduled worker.
 #[derive(Debug, PartialEq, Eq)]
@@ -137,6 +137,19 @@ impl TaskRuntime {
         Ok(())
     }
 
+    /// Publish the simulator tables at the beginning of a pass. The callback
+    /// must only touch the tables, never this runtime or managed code.
+    pub fn publish_created(
+        &self,
+        publish: impl FnOnce(&BTreeMap<TaskId, CreatedWorker>) -> Option<Vec<TaskId>>,
+    ) -> Result<()> {
+        self.shared
+            .lock()?
+            .scheduler
+            .publish_created(Phase::Pass, publish)?;
+        Ok(())
+    }
+
     /// Grants at most one permit through the inclusive simulation horizon.
     ///
     /// Returns immediately. If a worker already holds the permit, the scheduler
@@ -154,11 +167,30 @@ impl TaskRuntime {
         through: u64,
         publish_tick: impl FnOnce(u64) -> bool,
     ) -> Result<Option<TaskId>> {
-        let task = self
-            .shared
-            .lock()?
-            .scheduler
-            .dispatch_with_tick(through, publish_tick)?;
+        self.dispatch_simulator(
+            through,
+            |workers| workers.is_empty().then(Vec::new),
+            publish_tick,
+        )
+    }
+
+    /// Complete PendingAdds before selecting a new tick. A created worker may
+    /// be due earlier than both the next sleeper and the requested horizon.
+    /// Both callbacks run under the scheduler lock and must not reenter it.
+    pub fn dispatch_simulator(
+        &self,
+        through: u64,
+        publish_objects: impl FnOnce(&BTreeMap<TaskId, CreatedWorker>) -> Option<Vec<TaskId>>,
+        publish_tick: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<TaskId>> {
+        let mut state = self.shared.lock()?;
+        if state.scheduler.crosses_tick(through) {
+            state
+                .scheduler
+                .publish_created(Phase::Tick, publish_objects)?;
+        }
+        let task = state.scheduler.dispatch_with_tick(through, publish_tick)?;
+        drop(state);
         if task.is_some() {
             self.shared.changed.notify_all();
         }
@@ -335,6 +367,90 @@ mod tests {
 
     fn idle(runtime: &TaskRuntime) {
         assert!(runtime.wait_until_idle(TIMEOUT).unwrap());
+    }
+
+    #[test]
+    fn created_workers_wait_for_their_simulator_phase() {
+        use crate::scheduler::Execution::{OneShot, Task, Threaded};
+        let runtime = TaskRuntime::new(40);
+        let created = |id, mode| {
+            runtime
+                .register_worker(id, FirstPermit::Created(mode))
+                .unwrap()
+        };
+        let threaded = created(17, Threaded);
+        let task = created(12, Task);
+        let once = created(14, OneShot);
+        let sleeper = runtime.register_worker(9, FirstPermit::Waiting).unwrap();
+        assert!(runtime.resume_after(9, 1).unwrap());
+        assert!(!runtime.wake(17).unwrap());
+        assert!(!runtime.resume_after(14, 0).unwrap());
+        assert_eq!(runtime.dispatch(40).unwrap(), None);
+        runtime.begin_pass().unwrap();
+        runtime.publish_created(|_| Some(vec![14, 17, 12])).unwrap();
+        assert_eq!(runtime.dispatch(40).unwrap(), Some(12));
+        task.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.dispatch(40).unwrap(), None);
+        let first = runtime.dispatch_simulator(81, |_| Some(vec![14, 17]), |tick| tick == 41);
+        assert_eq!(first.unwrap(), Some(14));
+        once.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.dispatch(81).unwrap(), Some(17));
+        threaded
+            .wait_for_start()
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(runtime.dispatch(81).unwrap(), Some(9));
+        sleeper.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.dispatch(81).unwrap(), None);
+        assert_eq!(runtime.now().unwrap(), 81);
+    }
+
+    #[test]
+    fn creation_during_a_tick_keeps_task_mode_for_the_next_pass() {
+        let runtime = TaskRuntime::new(8);
+        let parent = runtime.register(1).unwrap();
+        assert_eq!(runtime.dispatch(8).unwrap(), Some(1));
+        let active = parent.wait_for_start().unwrap().unwrap();
+        let worker = runtime
+            .register_worker(2, FirstPermit::Created(crate::scheduler::Execution::Task))
+            .unwrap();
+        assert_eq!(
+            runtime.dispatch_simulator(18, |_| panic!("still running"), |_| true),
+            Err(ScheduleError::TaskRunning(1).into())
+        );
+        active.finish().unwrap();
+        assert_eq!(
+            runtime
+                .dispatch_simulator(8, |_| panic!("same tick"), |_| true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            runtime
+                .dispatch_simulator(
+                    18,
+                    |created| {
+                        assert!(!created[&2].published);
+                        Some(vec![2])
+                    },
+                    |_| true
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(runtime.now().unwrap(), 18);
+        assert!(!runtime.wake(2).unwrap());
+        runtime.begin_pass().unwrap();
+        runtime
+            .publish_created(|created| {
+                assert!(created[&2].published);
+                Some(vec![2])
+            })
+            .unwrap();
+        assert_eq!(runtime.dispatch(18).unwrap(), Some(2));
+        worker.wait_for_start().unwrap().unwrap().finish().unwrap();
     }
 
     #[test]

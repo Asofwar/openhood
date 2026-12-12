@@ -16,6 +16,7 @@ pub enum ScheduleError {
     TaskNotRunning(TaskId),
     TimeReversed { now: u64, through: u64 },
     TickPublicationRejected(u64),
+    ObjectPublicationRejected,
     DeadlineOverflow,
     SequenceExhausted,
 }
@@ -36,6 +37,9 @@ impl fmt::Display for ScheduleError {
             Self::TickPublicationRejected(tick) => {
                 write!(formatter, "clock rejected scheduler tick {tick}")
             }
+            Self::ObjectPublicationRejected => {
+                formatter.write_str("simulator did not publish the registered objects")
+            }
             Self::DeadlineOverflow => formatter.write_str("sleep deadline exceeds the clock range"),
             Self::SequenceExhausted => formatter.write_str("scheduler enqueue sequence exhausted"),
         }
@@ -44,7 +48,44 @@ impl fmt::Display for ScheduleError {
 
 impl Error for ScheduleError {}
 
-type QueueKey = (u64, u64, TaskId);
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+enum Queue {
+    Created,
+    Scheduled,
+}
+
+type QueueKey = (u64, Queue, u64, TaskId);
+
+/// Execution tables used for the first call on a newly created script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    OneShot,
+    Threaded,
+    Task,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Pass,
+    Tick,
+}
+
+impl Execution {
+    fn phase(self) -> Phase {
+        match self {
+            Self::OneShot | Self::Threaded => Phase::Tick,
+            Self::Task => Phase::Pass,
+        }
+    }
+}
+
+/// A reserved worker that has not yet entered its execution phase.
+#[derive(Debug, Clone, Copy)]
+pub struct CreatedWorker {
+    pub execution: Execution,
+    /// The simulator has already moved the object out of its pending table.
+    pub published: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Pending {
@@ -64,9 +105,11 @@ pub enum FirstPermit {
     Waiting,
     /// The loader grants one PostLoad call at the current tick.
     Initialization,
+    /// Creation reserves the worker before the simulator publishes the object.
+    Created(Execution),
 }
 
-/// Orders tasks by their simulation deadline and then by enqueue order.
+/// Orders tasks by simulation deadline, execution phase and enqueue order.
 ///
 /// The caller dispatches one task at a time and reports its next transition.
 /// The scheduler owns no worker threads and does not read the wall clock.
@@ -78,6 +121,7 @@ pub struct Scheduler {
     deadlines: BTreeSet<QueueKey>,
     deferred: BTreeSet<(u64, TaskId)>,
     pending: BTreeMap<TaskId, Pending>,
+    created: BTreeMap<TaskId, CreatedWorker>,
 }
 
 impl Scheduler {
@@ -90,6 +134,7 @@ impl Scheduler {
             deadlines: BTreeSet::new(),
             deferred: BTreeSet::new(),
             pending: BTreeMap::new(),
+            created: BTreeMap::new(),
         }
     }
 
@@ -117,10 +162,23 @@ impl Scheduler {
         if id == 0 {
             return Err(ScheduleError::ZeroId);
         }
-        if self.running == Some(id) || self.pending.contains_key(&id) {
+        if self.running == Some(id)
+            || self.pending.contains_key(&id)
+            || self.created.contains_key(&id)
+        {
             return Err(ScheduleError::DuplicateTask(id));
         }
         let initial = match permit {
+            FirstPermit::Created(execution) => {
+                self.created.insert(
+                    id,
+                    CreatedWorker {
+                        execution,
+                        published: false,
+                    },
+                );
+                return Ok(());
+            }
             FirstPermit::Initialization => {
                 if let Some(running) = self.running {
                     return Err(ScheduleError::TaskRunning(running));
@@ -144,7 +202,62 @@ impl Scheduler {
             return Err(ScheduleError::TaskRunning(id));
         }
         for (sequence, id) in std::mem::take(&mut self.deferred) {
-            self.insert_pending(id, Pending::Ready((self.now, sequence, id)));
+            self.insert_pending(
+                id,
+                Pending::Ready((self.now, Queue::Scheduled, sequence, id)),
+            );
+        }
+        Ok(())
+    }
+
+    /// Run the simulator's publication step only when crossing a tick boundary.
+    pub(crate) fn crosses_tick(&self, through: u64) -> bool {
+        through > self.now && !self.deadlines.first().is_some_and(|key| key.0 <= self.now)
+    }
+
+    /// A pass starts Task objects. A positive tick starts OneShot, then Threaded,
+    /// before waking suspended scripts at that tick.
+    pub(crate) fn publish_created(
+        &mut self,
+        phase: Phase,
+        publish: impl FnOnce(&BTreeMap<TaskId, CreatedWorker>) -> Option<Vec<TaskId>>,
+    ) -> Result<(), ScheduleError> {
+        if let Some(id) = self.running {
+            return Err(ScheduleError::TaskRunning(id));
+        }
+        let deadline = self
+            .now
+            .checked_add(u64::from(phase == Phase::Tick))
+            .ok_or(ScheduleError::DeadlineOverflow)?;
+        let due = self
+            .created
+            .values()
+            .filter(|worker| worker.execution.phase() == phase)
+            .count();
+        self.next_sequence
+            .checked_add(due as u64)
+            .ok_or(ScheduleError::SequenceExhausted)?;
+        let order = publish(&self.created).ok_or(ScheduleError::ObjectPublicationRejected)?;
+        if order.len() != self.created.len()
+            || !order
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .eq(self.created.keys())
+        {
+            return Err(ScheduleError::ObjectPublicationRejected);
+        }
+        for id in order {
+            let worker = self.created.get_mut(&id).unwrap();
+            if worker.execution.phase() != phase {
+                worker.published = true;
+                continue;
+            }
+            self.created.remove(&id);
+            let key = (deadline, Queue::Created, self.next_sequence, id);
+            self.next_sequence += 1;
+            self.insert_pending(id, Pending::Ready(key));
         }
         Ok(())
     }
@@ -184,7 +297,7 @@ impl Scheduler {
         let Some(key) = due else {
             return Ok(None);
         };
-        let (_, _, id) = key;
+        let (_, _, _, id) = key;
         self.deadlines.remove(&key);
         self.pending.remove(&id);
         self.running = Some(id);
@@ -204,7 +317,7 @@ impl Scheduler {
     /// Releases the current permit until the driver starts another pass.
     pub fn yield_until_next_pass(&mut self, id: TaskId) -> Result<(), ScheduleError> {
         self.check_running(id)?;
-        let (_, sequence, _) = self.next_key(self.now, id)?;
+        let (_, _, sequence, _) = self.next_key(self.now, id)?;
         self.running = None;
         self.insert_pending(id, Pending::Deferred(sequence));
         Ok(())
@@ -279,7 +392,7 @@ impl Scheduler {
         if self.running == Some(id) {
             return Err(ScheduleError::TaskRunning(id));
         }
-        Ok(self.remove_pending(id))
+        Ok(self.created.remove(&id).is_some() || self.remove_pending(id))
     }
 
     fn check_running(&self, id: TaskId) -> Result<(), ScheduleError> {
@@ -308,7 +421,7 @@ impl Scheduler {
         self.next_sequence = sequence
             .checked_add(1)
             .ok_or(ScheduleError::SequenceExhausted)?;
-        Ok((deadline, sequence, id))
+        Ok((deadline, Queue::Scheduled, sequence, id))
     }
 
     fn insert_pending(&mut self, id: TaskId, pending: Pending) {
@@ -562,6 +675,42 @@ mod tests {
         assert_eq!(scheduler.now(), u64::MAX - 1);
         scheduler.sleep(9, 1).unwrap();
         assert_eq!(scheduler.dispatch(u64::MAX), Ok(Some(9)));
+    }
+
+    #[test]
+    fn created_workers_are_admitted_as_a_complete_batch_before_a_future_deadline() {
+        use super::{Execution, FirstPermit, Phase};
+        let mut scheduler = Scheduler::new(19);
+        for id in [1, 2] {
+            scheduler
+                .register(id, FirstPermit::Created(Execution::Threaded))
+                .unwrap();
+        }
+        for invalid in [vec![1], vec![2, 2], vec![1, 3]] {
+            assert_eq!(
+                scheduler.publish_created(Phase::Tick, |_| Some(invalid)),
+                Err(ScheduleError::ObjectPublicationRejected)
+            );
+            assert!(scheduler.deadlines.is_empty());
+        }
+        scheduler.next_sequence = u64::MAX - 1;
+        assert_eq!(
+            scheduler.publish_created(Phase::Tick, |_| panic!("must not consume PendingAdds")),
+            Err(ScheduleError::SequenceExhausted)
+        );
+        scheduler.next_sequence = 0;
+        scheduler
+            .publish_created(Phase::Tick, |_| Some(vec![2, 1]))
+            .unwrap();
+        assert_eq!(
+            scheduler.dispatch_with_tick(80, |_| false),
+            Err(ScheduleError::TickPublicationRejected(20))
+        );
+        assert_eq!(scheduler.now(), 19);
+        assert_eq!(scheduler.dispatch(80), Ok(Some(2)));
+        scheduler.finish(2).unwrap();
+        assert_eq!(scheduler.dispatch(80), Ok(Some(1)));
+        assert_eq!(scheduler.now(), 20);
     }
 
     #[test]
