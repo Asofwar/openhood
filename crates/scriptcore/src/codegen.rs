@@ -1144,6 +1144,19 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("i8")],
             "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
         ),
+        ("ScriptCore.UIManager", "UIManager_InitUIHierarchyImpl") => {
+            (Void, &[], "crate::windows::init_ui_hierarchy();")
+        }
+        ("ScriptCore.UIManager", "UIManager_GetUInt32PropertyImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::uint32_property(_arg0, _arg1).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetUInt32PropertyImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetUInt32PropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::set_uint32_property(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetUInt32PropertyImpl\"); }",
+        ),
         ("ScriptCore.UIManager", "UIManager_DestroyWindowImpl") => (
             Void,
             &[Scalar("u32")],
@@ -1930,6 +1943,28 @@ mod tests {
                     {"name": "recursive", "kind": "i8"}
                 ]),
                 "crate::windows::child_by_id(_arg0, _arg1, _arg2 != 0)",
+            ),
+            (
+                "UIManager_InitUIHierarchyImpl",
+                "void",
+                json!([]),
+                "crate::windows::init_ui_hierarchy();",
+            ),
+            (
+                "UIManager_GetUInt32PropertyImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "p", "kind": "u32"}]),
+                "crate::windows::uint32_property(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_SetUInt32PropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "v", "kind": "u32"}
+                ]),
+                "crate::windows::set_uint32_property(_arg0, _arg1, _arg2)",
             ),
             (
                 "UIManager_GetCursorPositionImpl",
