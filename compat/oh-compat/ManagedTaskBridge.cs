@@ -221,7 +221,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
         }
 
-        internal static Thread RestoreBeforeFirstPermit(ulong id, Action action, Func<bool> restore)
+        internal static Thread RestoreBeforeFirstPermit(ulong id, object proxy, Func<bool> restore)
         {
             lock (dispatchSync)
             {
@@ -231,10 +231,21 @@ namespace OpenHood.Compat
                 restoringBeforeFirstPermit = id;
                 try
                 {
-                    // A rejected stack starts its worker from the entry, as an object without a saved stack.
-                    if ((!restore() || !SavedTaskResume.IsScheduled(id)) && !SavedTaskResume.StartFresh(id))
-                        throw new InvalidOperationException("The rejected saved task cannot start: " + id + ".");
-                    return StartWorker(id, action);
+                    bool restored = restore();
+                    if (restored != SavedTaskResume.IsScheduled(id))
+                        throw new InvalidOperationException("Saved task registration differs from the restore result: "
+                            + id.ToString("X16") + ".");
+                    if (!restored)
+                    {
+                        // PendingAdds decides whether a proxy without a stack needs a worker.
+                        RequireSuccess(Native.Abandon(id), "release rejected saved worker");
+                        return null;
+                    }
+                    return StartWorker(id, () =>
+                    {
+                        if (!SavedTaskResume.RunCommitted(proxy))
+                            throw new InvalidOperationException("The saved worker lost its stack: " + id.ToString("X16") + ".");
+                    });
                 }
                 catch
                 {
@@ -262,7 +273,11 @@ namespace OpenHood.Compat
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
         public static int AdvanceTo(long through)
         {
-            return Advance("live", through, int.MaxValue, TaskPassBudget.LivePassMillis(), TaskPassBudget.HangMillis(), null);
+            int count = Advance("live", through, int.MaxValue, TaskPassBudget.LivePassMillis(), TaskPassBudget.HangMillis(), null);
+            string progress = SavedTaskResume.CheckThrough(through);
+            if (progress != null)
+                BootTrace.Stage(progress);
+            return count;
         }
 
         /// <summary>Summarizes the durations of the dispatch passes so far.</summary>
