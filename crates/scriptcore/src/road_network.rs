@@ -416,6 +416,17 @@ pub(crate) fn normalized(v: [f32; 3]) -> [f32; 3] {
     v.map(|value| value * r)
 }
 
+/// A lane placement uses the same processor estimate as a radial search.
+fn placement_axis([x, y, z]: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, _] = crate::route_search::radial::normalize([x, y, z, 0.]);
+    [x, y, z]
+}
+
+fn unit_tangent([x, z]: [f32; 2]) -> [f32; 2] {
+    let [x, z, _] = placement_axis([x, z, 0.]);
+    [x, z]
+}
+
 /// The rotation of the row-vector basis with rows `R`, `U` and `D` as a
 /// quaternion `(x, y, z, w)`, as `0xC7AC8C..0xC7AEAC` builds it.
 fn basis_quaternion(right: [f32; 3], up: [f32; 3], back: [f32; 3]) -> [f32; 4] {
@@ -519,9 +530,28 @@ pub(crate) struct RoadPlace {
 
 impl Curve {
     /// The power form at `t` without the exact end points.
-    fn polynomial(&self, t: f32) -> [f32; 2] {
+    pub(crate) fn polynomial(&self, t: f32) -> [f32; 2] {
         let [a, b, c, d] = self.coefficients;
         [0, 1].map(|axis| ((a[axis] * t + b[axis]) * t + c[axis]) * t + d[axis])
+    }
+
+    /// Place a candidate of a radial search on the side facing its target.
+    pub(crate) fn radial_place<E>(
+        &self,
+        t: f32,
+        target: [f32; 2],
+        kind: u32,
+        ground: &mut impl FnMut([f32; 2], bool) -> Result<f32, E>,
+    ) -> Result<RoadPlace, E> {
+        let tangent = self.derivatives(t).0;
+        let direction = unit_tangent(tangent);
+        place_beside(
+            self.polynomial(t),
+            direction,
+            target,
+            Roads::search_offset(kind),
+            ground,
+        )
     }
 
     /// `0xB77770`: the nearest point within `reach` of `point`, its
@@ -593,6 +623,23 @@ impl Roads {
         })
     }
 
+    /// Connected entries of the street list, in file order. Independent
+    /// sidewalks belong to a different list.
+    pub(crate) fn connected_roads(&self) -> impl Iterator<Item = &Curve> {
+        self.roads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, road)| self.connected(i).then_some(road))
+    }
+
+    fn search_offset(kind: u32) -> f32 {
+        if kind == 5 {
+            ROAD_WIDTH
+        } else {
+            Self::lane_offset(kind)
+        }
+    }
+
     /// Distance of the place from the road's axis by placement kind
     /// (`0xC7A649`); kind 4 on a road keeps to the sidewalk beside it.
     fn lane_offset(kind: u32) -> f32 {
@@ -633,22 +680,24 @@ impl Roads {
         if length.partial_cmp(&MIN_TANGENT_SQUARED) != Some(std::cmp::Ordering::Greater) {
             return Ok(None);
         }
-        let r = rsqrt(length, 2);
-        let direction = tangent.map(|value| value * r);
-        place_beside(centre, direction, query, offset, &mut ground).map(Some)
+        let direction = unit_tangent(tangent);
+        place_beside(centre, direction, query, offset, &mut |[x, z], _| {
+            ground(x, z).ok_or(())
+        })
+        .map(Some)
     }
 }
 
 /// The place `offset` beside the road axis point `centre`, on the side
 /// nearer `query`, at the ground height and facing along `direction`.
-/// `Err(())` means a ground height OpenHood cannot give.
-fn place_beside(
+/// The second height argument identifies the side that permits bridge decks.
+fn place_beside<E>(
     centre: [f32; 2],
     direction: [f32; 2],
     query: [f32; 2],
     offset: f32,
-    ground: &mut impl FnMut(f32, f32) -> Option<f32>,
-) -> Result<RoadPlace, ()> {
+    ground: &mut impl FnMut([f32; 2], bool) -> Result<f32, E>,
+) -> Result<RoadPlace, E> {
     let side = [offset * direction[1], offset * (0. - direction[0])];
     let left = [side[0] + centre[0], side[1] + centre[1]];
     let right = [centre[0] - side[0], centre[1] - side[1]];
@@ -656,22 +705,23 @@ fn place_beside(
         let d = sub(query, point);
         d[1] * d[1] + d[0] * d[0]
     };
-    let (place, ahead) = if distance(right) <= distance(left) {
+    let right_side = distance(right) <= distance(left);
+    let (place, ahead) = if right_side {
         let ahead = [right[0] - direction[0], right[1] - direction[1]];
         (right, ahead)
     } else {
         let ahead = [left[0] + direction[0], left[1] + direction[1]];
         (left, ahead)
     };
-    let height = ground(place[0], place[1]).ok_or(())?;
-    let ahead_height = ground(ahead[0], ahead[1]).ok_or(())?;
-    let back = normalized([
+    let height = ground(place, right_side)?;
+    let ahead_height = ground(ahead, right_side)?;
+    let back = placement_axis([
         0. - (ahead[0] - place[0]),
         0. - (ahead_height - height),
         0. - (ahead[1] - place[1]),
     ]);
     let up = [0., 1., 0.];
-    let right_axis = normalized([
+    let right_axis = placement_axis([
         up[1] * back[2] - up[2] * back[1],
         up[2] * back[0] - up[0] * back[2],
         up[0] * back[1] - up[1] * back[0],
@@ -893,11 +943,7 @@ impl Roads {
             return Err(());
         }
         let query = [position[0], position[2]];
-        let offset = if kind == 5 {
-            ROAD_WIDTH
-        } else {
-            Self::lane_offset(kind)
-        };
+        let offset = Self::search_offset(kind);
         let gaps: Vec<f32> = self
             .roads
             .iter()
@@ -978,7 +1024,9 @@ impl Roads {
             if !direction.iter().all(|value| value.is_finite()) {
                 return Err(());
             }
-            let place = place_beside(point, direction, query, offset, ground)?;
+            let place = place_beside(point, direction, query, offset, &mut |[x, z], _| {
+                ground(x, z).ok_or(())
+            })?;
             let d = [0, 1, 2].map(|axis| position[axis] - place.position[axis]);
             let distance = (d[2] * d[2] + d[1] * d[1]) + d[0] * d[0];
             if valid(place.position)? {

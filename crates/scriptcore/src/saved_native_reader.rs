@@ -290,6 +290,8 @@ mod motion;
 #[cfg(native_stubs)]
 pub(crate) use motion::set_object_forward;
 #[cfg(any(native_stubs, test))]
+pub(crate) mod outside_lot;
+#[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
 mod plant_bounds;
@@ -318,6 +320,8 @@ mod sight;
 pub(crate) use sight::can_see_object;
 #[cfg(native_stubs)]
 mod bridge_deck;
+#[cfg(any(native_stubs, test))]
+pub(crate) mod offscreen_road;
 #[cfg(native_stubs)]
 pub(crate) mod ponds;
 #[cfg(native_stubs)]

@@ -828,9 +828,21 @@ fn native_forwarder(
                 Pointer, &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::AddressKey)",
             ),
+            ("ScriptCore.World", "World_GetLotIsPartiallyInSea") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "crate::saved_native_reader::outside_lot::partially_in_sea(_arg0)",
+            ),
+            ("ScriptCore.World", "World_FindPlaceOutsideLot") => (
+                Scalar("i8"), &[Scalar("u64"), Pointer, Pointer],
+                "unsafe { crate::saved_native_reader::outside_lot::find_place(_arg0, _arg1, _arg2) }",
+            ),
             ("ScriptCore.World", "World_FindPlaceOnRoad") => (
                 Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer],
                 "unsafe { crate::native::find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
+            ("ScriptCore.World", "World_FindPlaceOnRoadOffScreen") => (
+                Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Scalar("f32"), Pointer, Pointer],
+                "unsafe { crate::saved_native_reader::offscreen_road::find(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5) }",
             ),
             ("ScriptCore.World", "World_FindGoodLocationForSpecialLotObject") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u64"), Pointer, Pointer],
@@ -2896,10 +2908,31 @@ mod tests {
             ),
             (
                 "ScriptCore.World",
+                "World_GetLotIsPartiallyInSea",
+                "i8",
+                json!([{"name":"lot","kind":"u64"}]),
+                "outside_lot::partially_in_sea(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_FindPlaceOutsideLot",
+                "i8",
+                json!([{"name":"lot","kind":"u64"},{"name":"index","kind":"ptr"},{"name":"position","kind":"ptr"}]),
+                "outside_lot::find_place(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.World",
                 "World_FindPlaceOnRoad",
                 "i8",
                 json!([{"name": "object", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "kind", "kind": "u32"}, {"name": "place", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
                 "find_place_on_road(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_FindPlaceOnRoadOffScreen",
+                "i8",
+                json!([{"name": "object", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "kind", "kind": "u32"}, {"name": "distance", "kind": "f32"}, {"name": "place", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
+                "offscreen_road::find(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5)",
             ),
             (
                 "ScriptCore.World",

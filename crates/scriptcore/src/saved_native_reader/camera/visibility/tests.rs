@@ -124,6 +124,24 @@ fn projection_tracks_focus_aspect_and_explicit_map_mode() {
 }
 
 #[test]
+fn world_points_use_the_screen_frustum_without_the_steering_cutoff() -> anyhow::Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let _mounted = mount([])?;
+    let query = |center, radius| {
+        let readers = READERS.lock().unwrap();
+        camera::sphere_on_screen(readers.active.as_ref().unwrap(), center, radius)
+    };
+    assert_eq!(query([0., 0., -400.], 1.), Ok(false));
+    set_position_and_target(CAMERA.eye, CAMERA.target);
+    assert_eq!(query([0., 0., -400.], 1.), Ok(true));
+    assert_eq!(query([0., 0., -501.], 1.), Ok(true));
+    assert_eq!(query([0., 0., -501.], 0.), Ok(false));
+    assert_eq!(query([0., 0., -501.], -1.), Err(Unsupported));
+    assert_eq!(query([0., f32::NAN, -400.], 1.), Err(Unsupported));
+    Ok(())
+}
+
+#[test]
 fn the_two_queries_use_different_radii_and_distance_filters() -> anyhow::Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
     let mut model = object(15, Some([0., 0., -260.]));

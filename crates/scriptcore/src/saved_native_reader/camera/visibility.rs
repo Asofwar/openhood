@@ -237,13 +237,25 @@ pub(super) fn on_screen(reader: &Reader, guid: u64) -> Result<bool, Unsupported>
     let Some(sphere) = sphere(reader, guid, false)? else {
         return Ok(false);
     };
-    let view = match visibility.manual {
-        Some(manual) => manual,
-        None => {
-            visibility.script_view(reader.applied_camera.ok_or(Unsupported)?, reader.camera_map)?
-        }
+    sphere_on_screen(reader, sphere.center, sphere.radius)
+}
+
+/// World-space candidates without a Transform use the same screen planes as objects.
+pub(in crate::saved_native_reader) fn sphere_on_screen(
+    reader: &Reader,
+    center: [f32; 3],
+    radius: f32,
+) -> Result<bool, Unsupported> {
+    let visibility = &reader.camera_visibility;
+    let view = match (visibility.manual, reader.applied_camera) {
+        (Some(manual), _) => manual,
+        (None, Some(camera)) => visibility.script_view(camera, reader.camera_map)?,
+        (None, None) => return Ok(false),
     };
-    Ok(sphere.intersects(view))
+    if !center.into_iter().all(f32::is_finite) || !radius.is_finite() || radius < 0. {
+        return Err(Unsupported);
+    }
+    Ok(Sphere { center, radius }.intersects(view))
 }
 
 pub(super) fn steering_visible(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {

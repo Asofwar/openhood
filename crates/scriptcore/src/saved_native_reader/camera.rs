@@ -7,7 +7,7 @@ pub(crate) mod map;
 pub(super) mod transition;
 mod visibility;
 pub(crate) use visibility::distant_clip_planes;
-pub(super) use visibility::Visibility;
+pub(super) use visibility::{sphere_on_screen, Visibility};
 
 type FollowSink = extern "system" fn(u64, u32);
 static FOLLOW_EVENTS: OnceLock<FollowSink> = OnceLock::new();
