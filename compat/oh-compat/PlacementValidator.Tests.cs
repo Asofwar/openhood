@@ -1,0 +1,101 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Mono.Cecil;
+using OpenHood.Compat;
+
+internal static class PlacementValidatorTests
+{
+    private delegate bool Check(float x, float y, float z, float angle);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int Test(float x, float y, float z, float angle);
+
+    private static void Require(bool value, string name)
+    {
+        if (!value)
+            throw new InvalidOperationException(name);
+    }
+
+    private static void CheckBinding()
+    {
+        using (var assembly = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = assembly.MainModule;
+            var world = new TypeDefinition("ScriptCore", "World", TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(world);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var method = new MethodDefinition("Place", MethodAttributes.Static | MethodAttributes.PInvokeImpl,
+                module.TypeSystem.Boolean);
+            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_FindGoodLocation", native);
+            for (int i = 0; i < 15; ++i)
+                method.Parameters.Add(new ParameterDefinition(i == 8
+                    ? module.ImportReference(typeof(Delegate)) : module.TypeSystem.Int32));
+            method.Parameters[8].MarshalInfo = new MarshalInfo(NativeType.IntF);
+            method.Parameters[8].HasFieldMarshal = true;
+            world.Methods.Add(method);
+            assembly.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_place\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "placement alias consumed");
+            using (var result = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var after = result.MainModule.GetType("ScriptCore.World").Methods[0];
+                var info = after.Parameters[8].MarshalInfo as CustomMarshalInfo;
+                Require(info != null && info.ManagedType.FullName == typeof(PlacementValidator).FullName,
+                    "placement validator marshaler missing");
+                Require(after.PInvokeInfo.EntryPoint == "oh_place" && !after.Parameters[9].HasMarshalInfo,
+                    "redirect changed adjacent argument");
+            }
+        }
+    }
+
+    public static int Main()
+    {
+        CheckBinding();
+        var marshal = PlacementValidator.GetInstance(string.Empty);
+        Require(marshal.MarshalManagedToNative(null) == IntPtr.Zero, "null validator");
+        Check listener = (x, y, z, angle) =>
+        {
+            if (x < 0)
+                throw new InvalidOperationException("synthetic rejection");
+            return x == 2 && y == 3 && z == 5 && angle == 7;
+        };
+        IntPtr state = marshal.MarshalManagedToNative(listener);
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            IntPtr address = Marshal.ReadIntPtr(state, IntPtr.Size);
+            var check = Marshal.GetDelegateForFunctionPointer(address, typeof(Test));
+            Require((int)check.DynamicInvoke(2f, 3f, 5f, 7f) == 1, "arguments changed");
+            Require((int)check.DynamicInvoke(3f, 2f, 5f, 7f) == 0, "rejection ignored");
+            var previous = Console.Error;
+            using (var reported = new StringWriter())
+            {
+                try
+                {
+                    Console.SetError(reported);
+                    Require((int)check.DynamicInvoke(-1f, 2f, 5f, 7f) == -1, "managed fault lost");
+                    Require(reported.ToString().Contains("synthetic rejection"), "missing fault diagnostic");
+                }
+                finally
+                {
+                    Console.SetError(previous);
+                }
+            }
+        }
+        finally
+        {
+            marshal.CleanUpNativeData(state);
+        }
+        Console.WriteLine("Placement validation passed.");
+        return 0;
+    }
+}

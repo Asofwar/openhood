@@ -844,6 +844,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Scalar("f32"), Pointer, Pointer],
                 "unsafe { crate::saved_native_reader::offscreen_road::find(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5) }",
             ),
+            ("ScriptCore.World", "World_FindGoodLocation") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("i32"), Pointer, Pointer, Pointer, Pointer, Scalar("i8"), Scalar("i32"), Scalar("f32")],
+                "unsafe { crate::saved_native_reader::placement::find_good_location(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, _arg10, _arg11, _arg12 != 0, _arg13, _arg14) }",
+            ),
             ("ScriptCore.World", "World_FindGoodLocationForSpecialLotObject") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u64"), Pointer, Pointer],
                 "unsafe { crate::native::find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4) }",
@@ -2320,6 +2324,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
+                                | ("ScriptCore.World", "World_FindGoodLocation", 1)
                                 | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
                         )
                     {
@@ -3112,6 +3117,34 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn binds_world_find_good_location_and_traces_the_input_vector() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_FindGoodLocation",
+            "i8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"id","kind":"u64"}, {"name":"start","kind":"aggregate:12"},
+            {"name":"direction","kind":"i32"}, {"name":"initial","kind":"i32"},
+            {"name":"facings","kind":"u32"}, {"name":"constraints","kind":"u32"},
+            {"name":"room","kind":"i32"}, {"name":"platform","kind":"i32"},
+            {"name":"validator","kind":"ptr"}, {"name":"ignored","kind":"ptr"},
+            {"name":"point","kind":"ptr"}, {"name":"angle","kind":"ptr"},
+            {"name":"worldOnly","kind":"i8"}, {"name":"scale","kind":"i32"},
+            {"name":"radius","kind":"f32"}
+        ]);
+        let source = generate_stubs(&json!([declaration]).to_string())
+            .unwrap()
+            .rust_source;
+        assert!(source.contains("crate::saved_native_reader::placement::find_good_location("));
+        assert!(source.contains("crate::native::vector3_argument(_arg1.0)"));
+        assert!(!source.contains("record_initialization_stub"));
     }
 
     #[test]
