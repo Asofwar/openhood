@@ -303,7 +303,9 @@ pub struct WallEdge {
 /// The three stored attributes of a wall edge in a companion edge table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WallEdgeAttributes {
+    /// Ordinal of the edge's catalog wall key in the lot key table.
     pub metadata: u16,
+    /// Finish records of the first and second side.
     pub sides: [u16; 2],
 }
 

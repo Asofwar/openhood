@@ -669,7 +669,9 @@ fn prepare_open_lot(
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
-            let (levels, sunny) = rooms.lighting;
+            let roofs = parts.roof.as_ref().map(|roof| roof.lighting_roofs(&vfs));
+            let (levels, sunny, issues) = rooms.lighting.finish(Some(&vfs), roofs.as_deref());
+            structure_issues.extend(issues);
             // The renderer shows level 0 (`0xAE6F0A`); the solver is not the
             // active one and the global detail `0x1158B00` is not read yet.
             lot_lighting = Some(oh_world::lot_lighting_job::LotLightingJob::new(
