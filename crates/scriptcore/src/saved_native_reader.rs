@@ -4443,6 +4443,10 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     1
 }
 
+/// `(guid, in range, VisualState bit 0, index node and group)`.
+#[cfg(native_stubs)]
+type RangeMatch = (u64, Option<bool>, bool, Option<(IndexNode, u64)>);
+
 #[cfg(native_stubs)]
 #[derive(Clone)]
 struct QueryCandidates {
@@ -4471,10 +4475,7 @@ impl QueryCandidates {
     /// recent insert or move, and saved records never move here (the reader
     /// refuses to move a saved object), so a later record comes first.
     /// Matches whose node is unknown leave the whole set uncertain.
-    fn add_range_matches(
-        &mut self,
-        matches: impl IntoIterator<Item = (u64, Option<bool>, bool, Option<(IndexNode, u64)>)>,
-    ) {
+    fn add_range_matches(&mut self, matches: impl IntoIterator<Item = RangeMatch>) {
         let mut inside = Vec::new();
         for (guid, range, query_visible, node) in matches {
             match range {
@@ -5103,7 +5104,7 @@ mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn range_matches_follow_the_index_traversal() {
-        let sort = |matches: Vec<(u64, Option<bool>, bool, Option<(IndexNode, u64)>)>| {
+        let sort = |matches: Vec<RangeMatch>| {
             let mut candidates = QueryCandidates {
                 confirmed: Vec::new(),
                 uncertain: Vec::new(),
