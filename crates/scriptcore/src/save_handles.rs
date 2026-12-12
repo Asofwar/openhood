@@ -4178,3 +4178,79 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
     ensure!(loaded > 0, "no saved lot loaded");
     Ok(())
 }
+
+/// What the special lot object search reads of a saved lot.
+#[cfg(native_stubs)]
+pub(super) struct SpecialLot {
+    pub(super) size: crate::special_lot_placement::LotSize,
+    pub(super) level_range: [i32; 2],
+    pub(super) origin: [f32; 3],
+    pub(super) heading: f32,
+    heights: Vec<u8>,
+    rooms: Option<Vec<u8>>,
+}
+
+#[cfg(native_stubs)]
+impl SpecialLot {
+    /// The level-0 floor height at a lot-local point, without the lot's Y.
+    pub(super) fn floor(&self, local: [f32; 2]) -> Result<f32> {
+        let heights = lot::floors::HeightGrid::parse(&self.heights)?;
+        let layer = u32::try_from(-self.level_range[0])?;
+        Ok(heights
+            .height(local, layer)
+            .context("missing floor height at position")? as f32)
+    }
+
+    /// The room of room definition 1 in the tile quarter under a lot-local
+    /// point on level 0; 0 off the grid or without one.
+    pub(super) fn level_zero_room(&self, local: [f32; 2]) -> Result<i16> {
+        let Some(bytes) = &self.rooms else {
+            return Ok(0);
+        };
+        let grid = lot::rooms::parse(bytes)?;
+        let [width, depth, _] = grid.dimensions();
+        let size = self.size;
+        ensure!(
+            [width, depth] == [size.width as u32, size.depth as u32],
+            "room grid does not match LDES"
+        );
+        let layer = u32::try_from(-self.level_range[0])?;
+        Ok(grid.room(local, layer).unwrap_or(0))
+    }
+}
+
+/// Reads a saved lot's size, levels, frame, floor heights and the grid of
+/// room definition 1.
+#[cfg(native_stubs)]
+pub(super) fn special_lot(package: &oh_dbpf::Package, lot_id: u64) -> Result<SpecialLot> {
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&ldes)?;
+    let heights = read_lot_resource(package, lot::floors::height_grid_key(lot_id))?.into_owned();
+    let rooms_key = lot::rooms::definition_key(lot_id, 1);
+    let rooms = package
+        .entries()
+        .iter()
+        .any(|entry| entry.tgi == rooms_key)
+        .then(|| read_lot_resource(package, rooms_key).map(|bytes| bytes.into_owned()))
+        .transpose()?;
+    let [width, depth] = desc.dimensions.map(i32::try_from);
+    Ok(SpecialLot {
+        size: crate::special_lot_placement::LotSize {
+            width: width?,
+            depth: depth?,
+            inset: i32::from(desc.houseboat),
+        },
+        level_range: desc.level_range,
+        origin: desc.origin,
+        heading: desc.heading,
+        heights,
+        rooms,
+    })
+}

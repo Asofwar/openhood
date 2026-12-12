@@ -223,6 +223,67 @@ pub(crate) fn facing_angle(facing: u32) -> f32 {
     facing as f32 * eighth_turn
 }
 
+/// Catalog fields the lot placement test reads for an object.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CatalogPlacement {
+    pub(crate) object_flags: u32,
+    pub(crate) secondary_flags: u32,
+    pub(crate) wall_placement: u32,
+    pub(crate) wall_cutouts: usize,
+    pub(crate) build_categories: u32,
+    pub(crate) placement_masks: u64,
+    /// The object has a Footprint component.
+    pub(crate) footprint: bool,
+}
+
+impl CatalogPlacement {
+    /// Build categories as the catalog keeps them: none means "other",
+    /// which also takes the categories implied by the placement flags.
+    fn categories(&self) -> u32 {
+        const OTHER: u32 = 0x8000_0000;
+        const IMPLIED: [(u32, u32); 8] = [
+            (0x8, 0x2),
+            (0x10, 0x4),
+            (0x20, 0x8),
+            (0x80, 0x20),
+            (0x800, 0x40),
+            (0x1000, 0x80),
+            (0x2000, 0x200),
+            (0x4000, 0x10),
+        ];
+        let categories = if self.build_categories == 0 {
+            OTHER
+        } else {
+            self.build_categories
+        };
+        if categories != OTHER {
+            return categories;
+        }
+        IMPLIED
+            .iter()
+            .filter(|(flag, _)| self.object_flags & flag != 0)
+            .fold(categories, |all, (_, category)| all | category)
+    }
+
+    /// Whether the lot placement test at level 0 reduces, for this object,
+    /// to the lot bounds, the level range and the room check: no footprint,
+    /// no wall placement or cutouts, and none of the flags whose checks
+    /// OpenHood does not model.
+    pub(crate) fn only_rooms_matter(&self) -> bool {
+        const OBJECT_FLAGS: u32 = 0x400 | 0x10_0000 | 0x200_0000 | 0x400_0000 | 0x4000_0000;
+        const SECONDARY_FLAGS: u32 = 0x20 | 0x40;
+        const CATEGORIES: u32 = 0x4 | 0x8 | 0x1000 | 0x4020 | 0x1_0000 | 0x2_0000 | 0x4000_010A;
+        const MASKS: u64 = 0x200_0004;
+        !self.footprint
+            && self.wall_placement == 0
+            && self.wall_cutouts == 0
+            && self.object_flags & OBJECT_FLAGS == 0
+            && self.secondary_flags & SECONDARY_FLAGS == 0
+            && self.categories() & CATEGORIES == 0
+            && self.placement_masks & MASKS == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +364,56 @@ mod tests {
         assert!(seen.iter().any(|(_, m)| *m == WITHOUT_LOT_OBJECTS));
         // A failing test answer stops the search.
         assert!(search(lot(8, 8), None, 0, |_, _| Err(())).is_err());
+    }
+
+    #[test]
+    fn the_mailbox_and_trash_can_profiles_reduce_to_the_room_check() {
+        let mailbox = CatalogPlacement {
+            object_flags: 0x0020_0002,
+            secondary_flags: 0x2000,
+            ..Default::default()
+        };
+        let trash_can = CatalogPlacement::default();
+        assert!(mailbox.only_rooms_matter() && trash_can.only_rooms_matter());
+        assert_eq!(mailbox.categories(), 0x8000_0000);
+        // Implied categories count: a placement flag 0x8 implies category 2.
+        let implied = CatalogPlacement {
+            object_flags: 0x8,
+            ..Default::default()
+        };
+        assert!(!implied.only_rooms_matter());
+        for other in [
+            CatalogPlacement {
+                footprint: true,
+                ..trash_can
+            },
+            CatalogPlacement {
+                wall_placement: 1,
+                ..trash_can
+            },
+            CatalogPlacement {
+                wall_cutouts: 1,
+                ..trash_can
+            },
+            CatalogPlacement {
+                object_flags: 0x400,
+                ..trash_can
+            },
+            CatalogPlacement {
+                secondary_flags: 0x20,
+                ..trash_can
+            },
+            CatalogPlacement {
+                build_categories: 0x1_0000,
+                ..trash_can
+            },
+            CatalogPlacement {
+                placement_masks: 4,
+                ..trash_can
+            },
+        ] {
+            assert!(!other.only_rooms_matter(), "{other:?}");
+        }
     }
 
     #[test]
