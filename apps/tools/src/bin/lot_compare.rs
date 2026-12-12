@@ -115,13 +115,19 @@ fn main() -> Result<()> {
             let probe_ready =
                 building == BuildingView::SavedExterior || lot.has_captured_exterior_diffuse();
             let loaded = status.pending_resources == 0 && status.loading == 0;
-            if loaded && probe_ready {
+            let lightmaps_ready = lot.interior_lightmaps_ready();
+            if loaded && probe_ready && lightmaps_ready {
                 break status.issues;
             }
             let expired = Instant::now() >= deadline;
             if loaded && expired {
                 let mut issues = status.issues;
-                issues.push("Exterior diffuse probe was not captured in time".to_owned());
+                if !probe_ready {
+                    issues.push("Exterior diffuse probe was not captured in time".to_owned());
+                }
+                if !lightmaps_ready {
+                    issues.push("Room light maps were not ready in time".to_owned());
+                }
                 break issues;
             }
             ensure!(!expired, "view {} did not finish loading", view.name);

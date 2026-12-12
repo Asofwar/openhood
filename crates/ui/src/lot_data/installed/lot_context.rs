@@ -32,9 +32,56 @@ pub(in crate::lot_data) struct ContextModel {
     pub ao_textures: Vec<Option<Tgi>>,
 }
 
+/// The packages that hold lot distance models and their baked atlases.
+///
+/// A saved neighborhood stores only the models the game rebuilt; every other
+/// lot keeps the model from the base world that the save is layered on.
+pub(in crate::lot_data) struct DistanceSources {
+    primary: Package,
+    base: Option<Package>,
+}
+
+impl DistanceSources {
+    /// Opens a world or save and, for a save, the base world it overrides.
+    pub(in crate::lot_data) fn open(world: &Path, base: Option<&Path>) -> Result<Self> {
+        let open =
+            |path: &Path| Package::open(path).with_context(|| format!("open {}", path.display()));
+        Ok(Self {
+            primary: open(world)?,
+            base: base.map(open).transpose()?,
+        })
+    }
+
+    /// The package whose LDES entries list the lots of the opened world or save.
+    pub(in crate::lot_data) fn primary(&self) -> &Package {
+        &self.primary
+    }
+
+    /// Returns the package holding a lot's opaque distance model, preferring the save's copy.
+    pub(in crate::lot_data) fn for_lot(&self, instance: u64) -> &Package {
+        let key = distance_model_key(instance);
+        match &self.base {
+            Some(base) if !contains(&self.primary, key) && contains(base, key) => base,
+            _ => &self.primary,
+        }
+    }
+}
+
+fn contains(package: &Package, key: Tgi) -> bool {
+    package.entries().iter().any(|entry| entry.tgi == key)
+}
+
+fn distance_model_key(instance: u64) -> Tgi {
+    Tgi {
+        type_id: types::MODL,
+        group: OPAQUE_DISTANCE_GROUP,
+        instance,
+    }
+}
+
 /// Reads same-world opaque distance models overlapping the supplied terrain tiles.
 pub(in crate::lot_data) fn read(
-    world: &Path,
+    sources: &DistanceSources,
     center_instance: u64,
     selected_origin: [f32; 3],
     selected_heading: f32,
@@ -43,9 +90,8 @@ pub(in crate::lot_data) fn read(
     if tile_origins.is_empty() {
         return Ok(ContextModels::default());
     }
-    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
     read_package(
-        &package,
+        sources,
         center_instance,
         selected_origin,
         selected_heading,
@@ -54,7 +100,7 @@ pub(in crate::lot_data) fn read(
 }
 
 fn read_package(
-    package: &Package,
+    sources: &DistanceSources,
     center_instance: u64,
     selected_origin: [f32; 3],
     selected_heading: f32,
@@ -78,6 +124,7 @@ fn read_package(
         .collect::<Result<Vec<_>>>()?;
     let mut context = ContextModels::default();
     let mut seen = BTreeSet::new();
+    let package = sources.primary();
     for entry in package
         .entries()
         .iter()
@@ -93,7 +140,7 @@ fn read_package(
             }
             let rotation = to_selected * Quat::from_rotation_y(descriptor.heading);
             let translation = to_selected * (Vec3::from_array(descriptor.origin) - selected_origin);
-            read_model(package, instance, rotation, translation).map(Some)
+            read_model(sources.for_lot(instance), instance, rotation, translation).map(Some)
         })();
         match model {
             Ok(Some(model)) => context.models.push(model),
@@ -166,7 +213,7 @@ fn read_model(
         mut mesh,
         textures,
         ao_textures,
-    } = read_opaque_distance(package, instance)?;
+    } = read_opaque_distance_in(package, instance)?;
     for position in &mut mesh.positions {
         *position = (translation + rotation * Vec3::from_array(*position)).to_array();
     }
@@ -188,13 +235,17 @@ pub(super) struct OpaqueDistance {
     pub ao_textures: Vec<Option<Tgi>>,
 }
 
-pub(super) fn read_opaque_distance(package: &Package, instance: u64) -> Result<OpaqueDistance> {
-    let key = Tgi {
-        type_id: types::MODL,
-        group: OPAQUE_DISTANCE_GROUP,
-        instance,
-    };
-    let data = resource(package, key)?;
+/// Reads a lot's opaque distance model from the package that holds it: the save's own
+/// copy, or the base world's when the save did not rebuild that lot.
+pub(super) fn read_opaque_distance(
+    sources: &DistanceSources,
+    instance: u64,
+) -> Result<OpaqueDistance> {
+    read_opaque_distance_in(sources.for_lot(instance), instance)
+}
+
+fn read_opaque_distance_in(package: &Package, instance: u64) -> Result<OpaqueDistance> {
+    let data = resource(package, distance_model_key(instance))?;
     let graph = rcol::parse(&data)?;
     let lod = graph
         .lods()?
@@ -247,6 +298,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_save_falls_back_to_the_base_world_for_distance_models_it_lacks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, instances: &[(u64, u8)]| -> Result<std::path::PathBuf> {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            for &(instance, tag) in instances {
+                writer.add(distance_model_key(instance), &[tag], false)?;
+            }
+            let path = dir.path().join(name);
+            std::fs::write(&path, writer.finish()?)?;
+            Ok(path)
+        };
+        let save = write("scenic_0x00000001.nhd", &[(1, b's')])?;
+        let base = write("scenic.world", &[(1, b'b'), (2, b'b')])?;
+        let first = |package: &Package, instance| -> Result<Vec<u8>> {
+            Ok(resource(package, distance_model_key(instance))?.into_owned())
+        };
+
+        let layered = DistanceSources::open(&save, Some(&base))?;
+        assert_eq!(first(layered.for_lot(1), 1)?, b"s");
+        assert_eq!(first(layered.for_lot(2), 2)?, b"b");
+        // A lot missing from both packages keeps the save, which reports the missing model.
+        assert!(first(layered.for_lot(3), 3).is_err());
+
+        let alone = DistanceSources::open(&save, None)?;
+        assert!(first(alone.for_lot(2), 2).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn clips_the_rotated_footprint_against_the_tile_corners() {
         let cos = std::f64::consts::FRAC_1_SQRT_2;
         let footprint = Footprint {
@@ -265,16 +345,17 @@ mod tests {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let world = std::path::PathBuf::from(root)
             .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
-        let package = Package::open(&world)?;
+        let sources = DistanceSources::open(&world, None)?;
+        let package = sources.primary();
         let center = Tgi {
             type_id: types::LDES,
             group: 0,
             instance: 0x6c11_001b_a64b_daf0,
         };
-        let descriptor = resource(&package, center)?;
+        let descriptor = resource(package, center)?;
         let descriptor = lot::parse_description(&descriptor)?;
         let context = read_package(
-            &package,
+            &sources,
             center.instance,
             descriptor.origin,
             descriptor.heading,

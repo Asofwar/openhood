@@ -708,18 +708,23 @@ pub struct TerrainLayer {
     pub coverage_count: u32,
 }
 
-/// Version-twelve terrain layer references and two uninterpreted trailer words.
+/// Terrain layer references and the uninterpreted words that follow them.
 #[derive(Debug)]
 pub struct TerrainLayers {
+    /// 12 in world files, 14 in saved neighborhoods.
+    pub version: u32,
     pub layers: Vec<TerrainLayer>,
+    /// The first and last words after the records, present in both versions.
     pub trailer: [u32; 2],
+    /// The word version 14 inserts between the trailer words.
+    pub saved_word: Option<u32>,
 }
 
-/// Reads the terrain texture list stored on the selected PC lot.
+/// Reads the terrain texture list stored with a lot in a world or a save.
 pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
     let mut reader = Reader::new(bytes, "lot terrain layer header");
     let version = reader.word()?;
-    if version != 12 {
+    if !matches!(version, 12 | 14) {
         return Err(Error::Version {
             kind: "lot terrain layers",
             version,
@@ -733,11 +738,22 @@ pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
             coverage_count: rows.word()?,
         });
     }
-    let trailer = [reader.word()?, reader.word()?];
+    let first = reader.word()?;
+    let saved_word = if version == 14 {
+        Some(reader.word()?)
+    } else {
+        None
+    };
+    let trailer = [first, reader.word()?];
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("lot terrain layer trailer"));
     }
-    Ok(TerrainLayers { layers, trailer })
+    Ok(TerrainLayers {
+        version,
+        layers,
+        trailer,
+        saved_word,
+    })
 }
 
 const SOLID_MASK_BLOCK: u16 = 0x8000;

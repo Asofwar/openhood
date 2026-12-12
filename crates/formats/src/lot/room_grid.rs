@@ -43,7 +43,7 @@ pub fn parse(bytes: &[u8]) -> Result<RoomGrid<'_>, Error> {
 pub struct RoomIndex {
     /// Exterior room labels, including the default exterior label zero.
     pub exterior: Vec<u16>,
-    /// Labels present in more than three distinct lot cells, including exterior rooms of that size.
+    /// Nonzero labels present in more than three distinct lot cells, including exterior rooms of that size.
     pub large: Vec<u16>,
 }
 
@@ -115,9 +115,17 @@ mod tests {
         let mut wrong_count = bytes;
         wrong_count[8] = 2;
         assert!(parse_index(&wrong_count).is_err());
-        let mut later = bytes;
-        later[0] = 13;
-        assert_eq!(parse_index(&later).unwrap().large, [5, 1, 7]);
+        let mut saved = bytes;
+        saved[0] = 13;
+        let saved = parse_index(&saved).unwrap();
+        assert_eq!((saved.exterior, saved.large), (index.exterior, index.large));
+        // TS3W reads both lists for every version from 7 on (`0xB53751`), so world (9)
+        // and save (13) versions as well as 8, 10, 12 and 14 share the layout.
+        for version in [7, 8, 10, 12, 14] {
+            let mut later = bytes;
+            later[0] = version;
+            assert_eq!(parse_index(&later).unwrap().large, [5, 1, 7]);
+        }
         let mut old = bytes;
         old[0] = 6;
         assert!(parse_index(&old).is_err());

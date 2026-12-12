@@ -60,8 +60,10 @@ pub(super) trait LightmapSource {
     fn atlas(&self, level: u32, surface: LightmapSurface) -> Option<LightmapAtlas<'_>>;
     /// Light-map texels per lot cell on the level.
     fn texels_per_cell(&self, level: u32) -> u32;
-    /// First texel of a cell's unsplit floor block.
-    fn floor_texel(&self, level: u32, cell: [u32; 2]) -> Option<[u32; 2]>;
+    /// First texel of each of a cell's four floor triangles (toward −Z, +X, +Z and −X).
+    /// Unsplit cells share one origin on the cell grid; cells split by diagonal walls get
+    /// separate blocks.
+    fn floor_texels(&self, level: u32, cell: [u32; 2]) -> Option<[[u32; 2]; 4]>;
     /// Block of the wall side through `point` (lot cells) running along `direction`.
     fn wall_block(
         &self,
@@ -72,6 +74,12 @@ pub(super) trait LightmapSource {
     ) -> Option<WallBlock>;
     /// The room's `InteriorBuildingAmbientColor`; `None` falls back to [`DEFAULT_AMBIENT`].
     fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]>;
+    /// Change counter of the level's maps; the renderer uploads them again when it moves.
+    fn generation(&self, level: u32) -> Option<u64>;
+    /// Whether the maps reached the state a still capture should show.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// Stand-in for the solver: one texel per level atlas with no source light and an ambient
@@ -93,8 +101,8 @@ impl LightmapSource for AmbientOnly {
         0
     }
 
-    fn floor_texel(&self, _level: u32, _cell: [u32; 2]) -> Option<[u32; 2]> {
-        Some([0, 0])
+    fn floor_texels(&self, _level: u32, _cell: [u32; 2]) -> Option<[[u32; 2]; 4]> {
+        Some([[0, 0]; 4])
     }
 
     fn wall_block(
@@ -115,6 +123,43 @@ impl LightmapSource for AmbientOnly {
 
     fn room_ambient(&self, _level: u32, _room: u32) -> Option<[f32; 3]> {
         None
+    }
+
+    fn generation(&self, _level: u32) -> Option<u64> {
+        Some(0)
+    }
+}
+
+/// Light-map state of an uploaded lot: its rooms and the map generations on the GPU.
+#[derive(Debug, Default)]
+pub(super) struct UploadedLightmaps {
+    pub(super) rooms: LightmapRooms,
+    generations: BTreeMap<u32, Option<u64>>,
+}
+
+impl UploadedLightmaps {
+    pub(super) fn new(rooms: LightmapRooms) -> Self {
+        Self {
+            rooms,
+            generations: BTreeMap::new(),
+        }
+    }
+
+    /// Records the generations of `levels` in `source` and tells whether any differs from
+    /// the ones last recorded, so the maps need another upload.
+    pub(super) fn update(
+        &mut self,
+        levels: impl IntoIterator<Item = u32>,
+        source: &dyn LightmapSource,
+    ) -> bool {
+        let mut changed = false;
+        for level in levels {
+            let generation = source.generation(level);
+            if self.generations.insert(level, generation) != Some(generation) {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -197,32 +242,47 @@ impl LightmapAnchor {
     }
 }
 
-/// Stored floor coordinates of `point` (fractional cells) on a linear cell grid.
-///
-/// Cells are addressed through their unsplit block; a vertex on the lot's far edge uses the
-/// last cell.
-fn floor_uv(
-    source: &dyn LightmapSource,
-    level: u32,
-    (size, lot): ([u32; 2], [u32; 2]),
-    point: [f32; 2],
-) -> Option<[f32; 2]> {
-    let t = source.texels_per_cell(level) as f32;
+/// The cell and floor triangle (toward −Z, +X, +Z or −X) under `point` in fractional cells;
+/// a point on the lot's far edge uses the last cell.
+fn floor_triangle(lot: [u32; 2], point: Vec2) -> ([u32; 2], usize) {
     let cell: [u32; 2] = std::array::from_fn(|axis| {
         (point[axis].max(0.).floor() as u32).min(lot[axis].saturating_sub(1))
     });
-    let origin = source.floor_texel(level, cell)?;
-    Some(std::array::from_fn(|axis| {
+    let local = point - Vec2::new(cell[0] as f32, cell[1] as f32) - Vec2::splat(0.5);
+    let quarter = if local.y.abs() >= local.x.abs() {
+        if local.y < 0. {
+            0
+        } else {
+            2
+        }
+    } else if local.x > 0. {
+        1
+    } else {
+        3
+    };
+    (cell, quarter)
+}
+
+/// Stored floor coordinates of `point` (fractional cells) in the block that starts at
+/// texel `origin` for `cell`: `t` texels per cell from the block's corner.
+fn floor_uv(
+    size: [u32; 2],
+    t: f32,
+    (cell, origin): ([u32; 2], [u32; 2]),
+    point: [f32; 2],
+) -> [f32; 2] {
+    std::array::from_fn(|axis| {
         let texel = origin[axis] as f32 + (point[axis] - cell[axis] as f32) * t;
         (texel / size[axis] as f32 * FLOOR_UV_UNITS).round()
-    }))
+    })
 }
 
 /// Stored wall coordinates of a point inside `block` of a pool of `size`.
 ///
-/// Solver samples lie at texel centers: column `x` at `(x + 0.5) / W` of the run and row `y`
-/// at `3y / H` meters, stored `y` rows above the block's bottom row. Coordinates are kept
-/// inside the outer sample centers so neighboring blocks never bleed in.
+/// This inverts the solver's sampling: column `x` of a block `W` wide holds the point
+/// `start + direction · (x + 0.5) / W`, and row `y` of a block `H` high holds the height
+/// `3y / H` meters above the floor, written `H − 1 − y` rows below the block's first row.
+/// Coordinates are kept inside the outer sample centers so neighboring blocks never bleed in.
 fn wall_uv(block: &WallBlock, size: [u32; 2], point: [f32; 2], height: f32) -> [f32; 2] {
     let start = Vec2::from_array(block.start);
     let run = Vec2::from_array(block.end) - start;
@@ -278,29 +338,52 @@ fn place_part(
         None => LightmapSurface::Floors,
     };
     let size = source.atlas(level, surface)?.size;
+    let t = source.texels_per_cell(level) as f32;
     let mut corners = Vec::with_capacity(triangles.len());
-    for &index in triangles {
-        let uv = match (anchors[index as usize], wall) {
-            (LightmapAnchor::Floor(point), None) => {
-                floor_uv(source, level, (size, rooms.size), point)?
-            }
-            (
-                LightmapAnchor::Wall {
-                    side,
-                    point,
-                    direction,
-                    height,
-                },
-                Some(_),
-            ) => wall_uv(
-                &source.wall_block(level, point, direction, side)?,
-                size,
-                point,
-                height,
-            ),
-            _ => return None,
+    // Each triangle takes its block from its centroid, so a vertex shared by triangles in
+    // different blocks gets the coordinates of the last one.
+    for triangle in triangles.as_chunks::<3>().0 {
+        let anchors: [LightmapAnchor; 3] =
+            std::array::from_fn(|corner| anchors[triangle[corner] as usize]);
+        let centroid = |point: &dyn Fn(LightmapAnchor) -> Option<[f32; 2]>| {
+            anchors.iter().try_fold(Vec2::ZERO, |sum, &anchor| {
+                Some(sum + Vec2::from_array(point(anchor)?) / 3.)
+            })
         };
-        corners.push((index as usize, uv));
+        match wall {
+            None => {
+                let floor = |anchor| match anchor {
+                    LightmapAnchor::Floor(point) => Some(point),
+                    _ => None,
+                };
+                let (cell, quarter) = floor_triangle(rooms.size, centroid(&floor)?);
+                let origin = source.floor_texels(level, cell)?[quarter];
+                for (&index, &anchor) in triangle.iter().zip(&anchors) {
+                    let uv = floor_uv(size, t, (cell, origin), floor(anchor)?);
+                    corners.push((index as usize, uv));
+                }
+            }
+            Some(_) => {
+                let LightmapAnchor::Wall {
+                    side, direction, ..
+                } = anchors[0]
+                else {
+                    return None;
+                };
+                let ground = |anchor| match anchor {
+                    LightmapAnchor::Wall { point, .. } => Some(point),
+                    _ => None,
+                };
+                let center = centroid(&ground)?.to_array();
+                let block = source.wall_block(level, center, direction, side)?;
+                for (&index, &anchor) in triangle.iter().zip(&anchors) {
+                    let LightmapAnchor::Wall { point, height, .. } = anchor else {
+                        return None;
+                    };
+                    corners.push((index as usize, wall_uv(&block, size, point, height)));
+                }
+            }
+        }
     }
     let first = *triangles.first()?;
     let room = match (anchors[first as usize], wall) {
@@ -416,8 +499,14 @@ mod tests {
             4
         }
 
-        fn floor_texel(&self, _level: u32, [x, z]: [u32; 2]) -> Option<[u32; 2]> {
-            Some([4 * x, 4 * z])
+        fn floor_texels(&self, _level: u32, [x, z]: [u32; 2]) -> Option<[[u32; 2]; 4]> {
+            // Cell (7, 7) is split by a diagonal: its +X and +Z triangles use the block at
+            // (128, 0) and its −X triangle the next one, one texel inside each.
+            Some(if [x, z] == [7, 7] {
+                [[28, 28], [129, 1], [129, 1], [135, 1]]
+            } else {
+                [[4 * x, 4 * z]; 4]
+            })
         }
 
         fn wall_block(
@@ -439,6 +528,10 @@ mod tests {
         fn room_ambient(&self, _level: u32, room: u32) -> Option<[f32; 3]> {
             (room == 3).then_some([0.2, 0.25, 0.3])
         }
+
+        fn generation(&self, level: u32) -> Option<u64> {
+            (level == 0).then_some(1)
+        }
     }
 
     fn grid() -> Grid {
@@ -450,13 +543,32 @@ mod tests {
 
     #[test]
     fn floor_coordinates_follow_the_solver_cells_in_32768ths() {
-        let source = grid();
-        let uv = |point| floor_uv(&source, 0, ([256, 128], [20, 30]), point).unwrap();
+        let uv = |cell, origin, point| floor_uv([256, 128], 4., (cell, origin), point);
         // Cell (3, 5) starts at texel (12, 20); the middle of the cell is two texels in.
-        assert_eq!(uv([3., 5.]), [12. / 256. * 32768., 20. / 128. * 32768.]);
-        assert_eq!(uv([3.5, 5.5]), [14. / 256. * 32768., 22. / 128. * 32768.]);
+        assert_eq!(
+            uv([3, 5], [12, 20], [3., 5.]),
+            [12. / 256. * 32768., 20. / 128. * 32768.]
+        );
+        assert_eq!(
+            uv([3, 5], [12, 20], [3.5, 5.5]),
+            [14. / 256. * 32768., 22. / 128. * 32768.]
+        );
+        // A split block keeps the cell's texel offsets from its own corner.
+        assert_eq!(
+            uv([7, 7], [129, 1], [8., 7.5]),
+            [133. / 256. * 32768., 3. / 128. * 32768.]
+        );
+    }
+
+    #[test]
+    fn floor_triangles_follow_the_solver_quarters() {
+        let at = |x, z| floor_triangle([20, 30], Vec2::new(x, z));
+        assert_eq!(at(3.5, 5.1), ([3, 5], 0));
+        assert_eq!(at(3.9, 5.5), ([3, 5], 1));
+        assert_eq!(at(3.5, 5.9), ([3, 5], 2));
+        assert_eq!(at(3.1, 5.5), ([3, 5], 3));
         // The far lot edge stays on the last cell.
-        assert_eq!(uv([20., 30.]), [80. / 256. * 32768., 120. / 128. * 32768.]);
+        assert_eq!(at(20., 29.5).0, [19, 29]);
     }
 
     #[test]
@@ -516,6 +628,18 @@ mod tests {
         };
         let triangle = [0, 1, 2];
         let floor = [[3., 5.], [4., 5.], [4., 6.]].map(LightmapAnchor::Floor);
+        // The +X triangle of the split cell reads its own block.
+        let split = [[7.5, 7.5], [8., 7.], [8., 8.]].map(LightmapAnchor::Floor);
+        let placed = place_part((&split, &triangle), (0, None), (&rooms, &source)).unwrap();
+        assert_eq!(
+            placed
+                .corners
+                .iter()
+                .map(|corner| corner.1)
+                .collect::<Vec<_>>(),
+            [[131., 3.], [133., 1.], [133., 5.]]
+                .map(|[u, v]: [f32; 2]| [u / 256. * 32768., v / 128. * 32768.])
+        );
         let placed = place_part((&floor, &triangle), (0, None), (&rooms, &source)).unwrap();
         assert_eq!(placed.room, Some(3));
         assert_eq!(placed.uv_scale, 1. / 32768.);
@@ -544,10 +668,9 @@ mod tests {
     fn ambient_only_lights_every_surface_with_the_default_ambient() {
         let atlas = AmbientOnly.atlas(2, LightmapSurface::Walls).unwrap();
         assert_eq!(rgba_texels(atlas).unwrap(), [[0, 0, 0, 255]]);
-        assert_eq!(
-            floor_uv(&AmbientOnly, 0, ([1, 1], [20, 30]), [7.5, 3.25]),
-            Some([0., 0.])
-        );
+        let origin = AmbientOnly.floor_texels(0, [7, 3]).unwrap()[2];
+        let t = AmbientOnly.texels_per_cell(0) as f32;
+        assert_eq!(floor_uv([1, 1], t, ([7, 3], origin), [7.5, 3.25]), [0., 0.]);
         let block = AmbientOnly
             .wall_block(0, [1., 1.], [0., 1.], WallSide::Back)
             .unwrap();
@@ -557,6 +680,18 @@ mod tests {
         );
         assert_eq!(LightmapRooms::default().floor(0, [0., 0.]), None);
         assert_eq!(AmbientOnly.room_ambient(0, 3), None);
+    }
+
+    #[test]
+    fn maps_upload_again_only_when_a_level_generation_moves() {
+        let mut uploaded = UploadedLightmaps::default();
+        assert!(uploaded.update([0, 1], &grid()));
+        assert!(!uploaded.update([0, 1], &grid()));
+        assert!(uploaded.update([0], &AmbientOnly));
+        assert!(!uploaded.update([0], &AmbientOnly));
+        // A level the source does not know yet stays unknown until it appears.
+        assert!(uploaded.update([2], &AmbientOnly));
+        assert!(AmbientOnly.ready());
     }
 
     #[test]

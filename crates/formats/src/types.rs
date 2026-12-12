@@ -63,6 +63,7 @@ resource_types! {
     LOT_WALL = 0x312E_7545 => "Lot walls",
     ROOM_INDEX = 0x0551_2255 => "Lot room index",
     OBJD = 0x319E_4F1D => "OBJD",
+    EFFECT_OBJECT = 0x2DA1_8F83 => "Effect object",
     WORLD_TERRAIN_PAINT = 0x3D86_32D0 => "World terrain paint",
     WORLD_TERRAIN_MESH = 0xAE39_399F => "World terrain mesh",
     WORLD_ROADS = 0x9063_660E => "World roads",
