@@ -2084,43 +2084,271 @@ fn combo_box_generic_with(
 /// orientation (`+0x280`) is 1 and `0x8EF24283` otherwise (slot `0x54`
 /// stores `+0x38`). Then the window's `ScrollWindow` procedure takes the
 /// two modes and lays out its scroll bars at once (`0x7EC9F0` ->
-/// `0x7EC1A0`); OpenHood does not model that layout and answers false
-/// before changing anything. Without one, a new procedure goes in front of
-/// the others (`0x515900`). Its flags `0x88` lack the attach bit `0x400`
-/// (`0x50E5B0`), so it hears neither message 0x1000 nor attach and does
-/// nothing yet.
-fn setup_scrollbars_with(registry: &mut WindowRegistry, handle: u32, modes: [u32; 2]) -> bool {
+/// `0x7EC1A0`, [`lay_out_scroll_bars`]). Without one, a new procedure goes
+/// in front of the others (`0x515900`). Its flags `0x88` lack the attach
+/// bit `0x400` (`0x50E5B0`), so it hears neither message 0x1000 nor attach
+/// and does nothing yet.
+fn setup_scrollbars_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    modes: [u32; 2],
+) -> bool {
     if handle == MAIN_WINDOW {
         return false;
     }
+    let mut registry = lock(windows);
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
-    if window
-        .layouts
-        .iter()
-        .any(|layout| matches!(layout, LayoutProc::Scroll(_) | LayoutProc::Other))
-    {
+    if window.layouts.contains(&LayoutProc::Other) {
         return false;
     }
     for child in window.children.clone() {
         if let Some(child) = registry.windows.get_mut(&child) {
             if child.class == SCROLLBAR_CLASS {
-                let vertical = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
-                child.id = SCROLLBAR_IDS[usize::from(!vertical)];
+                // `0x7EC1A0` measures the bar with orientation 1 across.
+                let across = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
+                child.id = SCROLLBAR_IDS[usize::from(!across)];
             }
         }
     }
     let Some(window) = registry.windows.get_mut(&handle) else {
         return false;
     };
+    let procedure = window
+        .layouts
+        .iter_mut()
+        .find(|layout| matches!(layout, LayoutProc::Scroll(_)));
+    if let Some(procedure) = procedure {
+        *procedure = LayoutProc::Scroll(modes);
+        drop(registry);
+        return lay_out_scroll_bars(windows, events, handle, modes);
+    }
     window.procedures = true;
     window.layouts.insert(0, LayoutProc::Scroll(modes));
     true
 }
 
 pub(crate) fn setup_scrollbars(handle: u32, first: u32, second: u32) -> bool {
-    setup_scrollbars_with(&mut lock(&WINDOWS), handle, [first, second])
+    setup_scrollbars_with(&WINDOWS, &send_to_script, handle, [first, second])
+}
+
+/// The thickness `0x7EC1A0` gives a scroll bar (`0xFF39E4`).
+const SCROLLBAR_THICKNESS: f32 = 18.0;
+
+/// `0x51FA00`: the union of two areas. An area with no width or no height
+/// (exact equality) gives way to the other one; the first area is tested
+/// first.
+fn area_union(first: [f32; 4], second: [f32; 4]) -> [f32; 4] {
+    let empty = |area: [f32; 4]| area[2] == area[0] || area[3] == area[1];
+    if empty(first) {
+        return second;
+    }
+    if empty(second) {
+        return first;
+    }
+    // `comiss` keeps the first operand only when it is strictly smaller or
+    // greater; otherwise the second one.
+    let low = |a: f32, b: f32| if b > a { a } else { b };
+    let high = |a: f32, b: f32| if a > b { a } else { b };
+    [
+        low(second[0], first[0]),
+        low(second[1], first[1]),
+        high(second[2], first[2]),
+        high(second[3], first[3]),
+    ]
+}
+
+/// Slot `0x28` of the scroll bar interface (`0x536840`): clamps the value
+/// to `TopBoundValue - VisibleRange`, then to `MinValue`. A changed value
+/// is stored and, without animation, so is the target (`+0x25C`); slot
+/// `0x9C` follows. With animation the bar sends message `0x8EF0C8DD`,
+/// which OpenHood does not model (`None`).
+fn bar_set_value(
+    window: &mut Window,
+    handle: u32,
+    value: i32,
+    animate: bool,
+    sent: &mut Vec<UiEvent>,
+) -> Option<()> {
+    let top = scrollbar_field(window, SCROLLBAR_TOP)
+        .wrapping_sub(scrollbar_field(window, SCROLLBAR_VISIBLE));
+    let value = value.min(top).max(scrollbar_field(window, SCROLLBAR_MIN));
+    if value == scrollbar_field(window, SCROLLBAR_VALUE) {
+        return Some(());
+    }
+    if animate {
+        return None;
+    }
+    let properties = &mut window.properties;
+    properties.insert(SCROLLBAR_VALUE, PropertyValue::Signed(value));
+    properties.insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
+    first_change_flag(window, handle, sent);
+    Some(())
+}
+
+/// Slots `0x30` (`MinValue`, `0x535DE0`), `0x38` (`TopBoundValue`,
+/// `0x535E20`) and `0x40` (`VisibleRange`, `0x535E70`) of the scroll bar
+/// interface. A changed field is stored and the value set again through
+/// slot `0x28`. `TopBoundValue` first moves the target through `0x535D30`
+/// and sets the value to it only when `ScrollbarFlags & 3` is 0; a target
+/// that then differs from the value starts the timed scroll, which is not
+/// modelled. `VisibleRange` also derives the page step `+0x278`, which no
+/// property shows. Slot `0x9C` follows each change.
+fn bar_set_field(
+    window: &mut Window,
+    handle: u32,
+    property: u32,
+    value: i32,
+    animate: bool,
+    sent: &mut Vec<UiEvent>,
+) -> Option<()> {
+    if scrollbar_field(window, property) == value {
+        return Some(());
+    }
+    window
+        .properties
+        .insert(property, PropertyValue::Signed(value));
+    let again = if property == SCROLLBAR_TOP {
+        let target = scrollbar_field(window, SCROLLBAR_TARGET);
+        if !scroll_to(window, target) {
+            return None;
+        }
+        (scrollbar_field(window, SCROLLBAR_FLAGS) & 3 == 0)
+            .then(|| scrollbar_field(window, SCROLLBAR_TARGET))
+    } else {
+        Some(scrollbar_field(window, SCROLLBAR_VALUE))
+    };
+    if let Some(again) = again {
+        bar_set_value(window, handle, again, animate, sent)?;
+    }
+    first_change_flag(window, handle, sent);
+    Some(())
+}
+
+/// `0x7EC1A0`, the `ScrollWindow` layout. The bars are the first direct
+/// children with ids `0x8EF24284` (across) and `0x8EF24283` (down) and
+/// the scroll bar interface; a missing bar is created (`0x538DD0`), which
+/// OpenHood does not model. The content is the union (`0x51FA00`) of the
+/// window's own size from the origin with the requested areas (slot
+/// `0x34`, `+0x50`) of the other direct children. For each axis the bar
+/// is hidden (window flag 1) in mode 1; otherwise it is shown when the
+/// content is larger than the window or the mode is 3, and then gets
+/// `MinValue` 0, `TopBoundValue` the content size, `VisibleRange` the
+/// window size (animated) and the value `|content start|`, all truncated
+/// to integers. Shown bars then get requested areas (slot `0x64`,
+/// `0x513A90`) along the right and bottom edges, 18 wide, shortened by 18
+/// when both show.
+fn lay_out_scroll_bars(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+    modes: [u32; 2],
+) -> bool {
+    let measured = {
+        let registry = lock(windows);
+        let Some(window) = registry.windows.get(&handle) else {
+            return false;
+        };
+        let bar = |id| {
+            window
+                .children
+                .iter()
+                .copied()
+                .find(|child| registry.windows.get(child).is_some_and(|c| c.id == id))
+                .filter(|child| registry.windows[child].class == SCROLLBAR_CLASS)
+        };
+        let (Some(across), Some(down)) = (bar(SCROLLBAR_IDS[0]), bar(SCROLLBAR_IDS[1])) else {
+            return false;
+        };
+        let Some(area) = registry.requested(handle) else {
+            return false;
+        };
+        let size = [area[2] - area[0], area[3] - area[1]];
+        let mut content = [0.0, 0.0, size[0], size[1]];
+        for &child in &window.children {
+            if registry
+                .windows
+                .get(&child)
+                .is_some_and(|c| SCROLLBAR_IDS.contains(&c.id))
+            {
+                continue;
+            }
+            let Some(area) = registry.requested(child) else {
+                return false;
+            };
+            content = area_union(content, area);
+        }
+        ([across, down], size, content)
+    };
+    let (bars, size, content) = measured;
+    for axis in 0..2 {
+        let mut registry = lock(windows);
+        let Some(bar) = registry.windows.get_mut(&bars[axis]) else {
+            return false;
+        };
+        let mut sent = Vec::new();
+        let extent = content[axis + 2] - content[axis];
+        let mode = modes[axis];
+        let show = mode != 1 && (extent > size[axis] || mode == 3);
+        if show {
+            let done = bar_set_field(bar, bars[axis], SCROLLBAR_MIN, 0, false, &mut sent)
+                .and_then(|()| {
+                    bar_set_field(
+                        bar,
+                        bars[axis],
+                        SCROLLBAR_TOP,
+                        truncate(extent),
+                        false,
+                        &mut sent,
+                    )
+                })
+                .and_then(|()| {
+                    bar_set_field(
+                        bar,
+                        bars[axis],
+                        SCROLLBAR_VISIBLE,
+                        truncate(size[axis]),
+                        true,
+                        &mut sent,
+                    )
+                })
+                .and_then(|()| {
+                    let start = truncate(content[axis]).wrapping_abs();
+                    bar_set_value(bar, bars[axis], start, false, &mut sent)
+                });
+            if done.is_none() {
+                return false;
+            }
+        }
+        set_flag(bar, bars[axis], 1, show, &mut sent);
+        deliver(registry, events, bars[axis], sent);
+    }
+    let shown = {
+        let registry = lock(windows);
+        bars.map(|bar| registry.windows.get(&bar).is_some_and(|b| b.flags & 1 != 0))
+    };
+    let [width, height] = size;
+    let edge = SCROLLBAR_THICKNESS;
+    let placed: Vec<(u32, [f32; 4])> = match shown {
+        [true, true] => vec![
+            (bars[1], [width - edge, 0.0, width, height - edge]),
+            (bars[0], [0.0, height - edge, width - edge, height]),
+        ],
+        [false, true] => vec![(bars[1], [width - edge, 0.0, width, height])],
+        [true, false] => vec![(bars[0], [0.0, height - edge, width, height])],
+        [false, false] => Vec::new(),
+    };
+    for (bar, area) in placed {
+        if lock(windows).requested(bar) == Some(area) {
+            continue;
+        }
+        if !set_rect_float_with(windows, events, bar, AREA_PROPERTY, area) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Message 0xE (flags `8`) reaches a `ScrollWindow` procedure, which lays
@@ -3502,7 +3730,10 @@ mod tests {
             .insert(SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(1));
         registry.windows.get_mut(&plain).unwrap().id = 7;
         registry.windows.get_mut(&list).unwrap().children = vec![across, down, plain];
-        assert!(setup_scrollbars_with(&mut registry, list, [1, 2]));
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        let registry = lock(&windows);
         let id = |registry: &WindowRegistry, handle| registry.windows[&handle].id;
         assert_eq!(
             [
@@ -3515,13 +3746,7 @@ mod tests {
         let window = &registry.windows[&list];
         assert!(window.procedures);
         assert_eq!(window.layouts, vec![LayoutProc::Scroll([1, 2])]);
-        // The layout run of an existing procedure is not modelled.
-        assert!(!setup_scrollbars_with(&mut registry, list, [2, 2]));
-        assert_eq!(
-            registry.windows[&list].layouts,
-            vec![LayoutProc::Scroll([1, 2])]
-        );
-        // Message 0xE to the window would start that layout.
+        // Message 0xE to the window would start the layout.
         assert!(scroll_layout_unmodelled(
             &registry,
             &[window_event(list, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
@@ -3530,7 +3755,93 @@ mod tests {
             &registry,
             &[window_event(down, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
         ));
-        assert!(!setup_scrollbars_with(&mut registry, 0xdead, [1, 2]));
+        drop(registry);
+        assert!(!setup_scrollbars_with(&windows, &events, 0xdead, [1, 2]));
+    }
+
+    #[test]
+    fn a_second_scroll_bar_setup_lays_out_the_bars() {
+        let mut registry = WindowRegistry::new();
+        let (list, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (across, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (down, _) = registry.create(SCROLLBAR_CLASS).unwrap();
+        let (item, _) = registry.create(WINDOW_CLASS).unwrap();
+        let area = |registry: &mut WindowRegistry, handle, rect| {
+            registry
+                .windows
+                .get_mut(&handle)
+                .unwrap()
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect(rect));
+        };
+        area(&mut registry, list, [10.0, 10.0, 110.0, 60.0]);
+        area(&mut registry, item, [-5.5, 0.0, 80.0, 130.0]);
+        registry
+            .windows
+            .get_mut(&across)
+            .unwrap()
+            .properties
+            .insert(SCROLLBAR_ORIENTATION, PropertyValue::Unsigned(1));
+        registry.windows.get_mut(&list).unwrap().children = vec![across, down, item];
+        let windows = Mutex::new(registry);
+        let events = |_| {};
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        // Across: mode 2 and the content (-5.5..100) is wider than 100.
+        // Down: mode 2 and the content (0..130) is taller than 50.
+        assert!(setup_scrollbars_with(&windows, &events, list, [2, 2]));
+        let registry = lock(&windows);
+        assert_eq!(
+            registry.windows[&list].layouts,
+            vec![LayoutProc::Scroll([2, 2])]
+        );
+        let field = |handle, property| scrollbar_field(&registry.windows[&handle], property);
+        assert_eq!(
+            [
+                field(across, SCROLLBAR_MIN),
+                field(across, SCROLLBAR_TOP),
+                field(across, SCROLLBAR_VISIBLE),
+                field(across, SCROLLBAR_VALUE),
+            ],
+            [0, 105, 100, 5]
+        );
+        assert_eq!(
+            [
+                field(down, SCROLLBAR_TOP),
+                field(down, SCROLLBAR_VISIBLE),
+                field(down, SCROLLBAR_VALUE),
+            ],
+            [130, 50, 0]
+        );
+        assert_eq!(registry.windows[&across].flags & 1, 1);
+        assert_eq!(registry.windows[&down].flags & 1, 1);
+        assert_eq!(registry.requested(down), Some([82.0, 0.0, 100.0, 32.0]));
+        assert_eq!(registry.requested(across), Some([0.0, 32.0, 82.0, 50.0]));
+        drop(registry);
+        // Mode 1 hides the bar across; the one down then takes the full
+        // height.
+        assert!(setup_scrollbars_with(&windows, &events, list, [1, 2]));
+        let registry = lock(&windows);
+        assert_eq!(registry.windows[&across].flags & 1, 0);
+        assert_eq!(registry.requested(down), Some([82.0, 0.0, 100.0, 50.0]));
+    }
+
+    #[test]
+    fn an_area_union_lets_an_empty_area_give_way() {
+        assert_eq!(
+            area_union([0.0, 0.0, 0.0, 5.0], [1.0, 2.0, 3.0, 4.0]),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            area_union([1.0, 2.0, 3.0, 4.0], [7.0, 7.0, 7.0, 9.0]),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            area_union([1.0, 2.0, 3.0, 4.0], [-1.0, 3.0, 2.0, 9.0]),
+            [-1.0, 2.0, 3.0, 9.0]
+        );
+        assert_eq!(truncate(-5.5), -5);
+        assert_eq!(truncate(f32::NAN), i32::MIN);
+        assert_eq!(truncate(3e9), i32::MIN);
     }
 
     #[test]
