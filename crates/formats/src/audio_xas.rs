@@ -55,15 +55,18 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     if sample_rate == 0 || frames == 0 {
         return Err(Error::Layout);
     }
-    let looping = info & 0x2000_0000 != 0;
-    let mut at = if looping {
-        if word(bytes, 8)? != 0 {
-            return Err(Error::Unsupported);
+    // A looping header adds the first frame of the loop; the loop runs to
+    // the last frame.
+    let loop_start = if info & 0x2000_0000 != 0 {
+        let start = word(bytes, 8)? as usize;
+        if start >= frames {
+            return Err(Error::Layout);
         }
-        12
+        Some(start)
     } else {
-        8
+        None
     };
+    let mut at = if loop_start.is_some() { 12 } else { 8 };
     let mut samples = Vec::with_capacity(frames * channels);
     let mut decoded = 0;
     // Data blocks follow until the header's frame count is reached; the
@@ -112,7 +115,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
         samples,
         channels,
         sample_rate,
-        loop_start: looping.then_some(0),
+        loop_start,
     })
 }
 

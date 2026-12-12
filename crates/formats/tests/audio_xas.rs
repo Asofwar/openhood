@@ -107,3 +107,19 @@ fn stereo_packets_alternate_per_128_frames_and_blocks_chain() {
     flagged[8] = 0x48;
     assert_eq!(decode(&flagged).unwrap_err(), Error::Unsupported);
 }
+
+#[test]
+fn a_looping_header_names_the_first_frame_of_the_loop() {
+    let looping = |start: u32| {
+        let mut bytes = Vec::new();
+        for word in [0x0400_7d00, 0x2000_0000 | 100, start, 84, 100] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.resize(96, 0);
+        bytes
+    };
+    assert_eq!(decode(&looping(0)).unwrap().loop_start, Some(0));
+    let tail = decode(&looping(37)).unwrap();
+    assert_eq!((tail.samples.len(), tail.loop_start), (100, Some(37)));
+    assert_eq!(decode(&looping(100)).unwrap_err(), Error::Layout);
+}
