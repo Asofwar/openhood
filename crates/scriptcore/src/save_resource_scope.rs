@@ -22,7 +22,7 @@ struct SavedWorld {
     outfits: Arc<OnceLock<SavedOutfits>>,
 }
 
-type SavedOutfits = HashMap<Tgi, Arc<[u8]>>;
+pub(crate) type SavedOutfits = HashMap<Tgi, Arc<[u8]>>;
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
 
@@ -127,23 +127,32 @@ fn saved_outfit(key: &Tgi) -> Option<Arc<[u8]>> {
         return outfits.get(key).cloned();
     }
     let package = Arc::clone(&world.package);
-    let entries = world.entries.clone();
     let outfits = Arc::clone(&world.outfits);
     drop(mounted);
     outfits
-        .get_or_init(|| {
-            read_saved_outfits(&package, &entries).unwrap_or_else(|error| {
-                eprintln!("Saved Sim outfits are unreadable: {error:#}");
-                HashMap::new()
-            })
-        })
+        .get_or_init(|| saved_outfits_or_none(&package))
         .get(key)
         .cloned()
 }
 
+/// The saved outfits of a world package, or none with a log line when its
+/// Sim service stream is unreadable.
+pub(crate) fn saved_outfits_or_none(package: &Package) -> SavedOutfits {
+    read_saved_outfits(package).unwrap_or_else(|error| {
+        eprintln!("Saved Sim outfits are unreadable: {error:#}");
+        HashMap::new()
+    })
+}
+
 /// Reads the world key table and the outfit chunks from the first one until
 /// the next is absent, as the Sim service does on load.
-fn read_saved_outfits(package: &Package, entries: &HashMap<Tgi, usize>) -> Result<SavedOutfits> {
+fn read_saved_outfits(package: &Package) -> Result<SavedOutfits> {
+    let entries: HashMap<Tgi, usize> = package
+        .entries()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.tgi, index))
+        .collect();
     let read = |key: &Tgi| -> Result<Option<Vec<u8>>> {
         entries
             .get(key)
@@ -222,7 +231,7 @@ pub(crate) fn with_resource<R>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use anyhow::bail;
@@ -348,7 +357,7 @@ mod tests {
     }
 
     /// A world with a wide key table (outfit id 5, part id 6) and one chunk.
-    fn sim_service_world() -> Result<Arc<Package>> {
+    pub(crate) fn sim_service_world() -> Result<Arc<Package>> {
         let outfit = Tgi {
             type_id: types::SIMO,
             group: 0,
