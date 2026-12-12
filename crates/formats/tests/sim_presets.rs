@@ -122,7 +122,14 @@ fn reads_current_outfit_and_checks_wide_material_indices() {
     assert_eq!(parsed.appearance.breast, Some(0.75));
     assert_eq!(parsed.face_blends[0].key, Some(key(types::FACE, 4)));
     assert_eq!(parsed.face_blends[0].weight, -0.25);
-    assert_eq!(parsed.xml[0].marker, 8);
+    assert_eq!(parsed.xml[0].marker, 0);
+    assert_eq!(parsed.binary_presets.len(), 1);
+    assert_eq!(parsed.binary_presets[0].marker, 1);
+    assert_eq!(
+        parsed.binary_presets[0].data,
+        [4, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD]
+    );
+    assert!(parsed.binary_presets[0].key_records.is_empty());
     assert_eq!(
         parsed.xml[0].xml_utf16le,
         "<p/>"
@@ -135,6 +142,17 @@ fn reads_current_outfit_and_checks_wide_material_indices() {
         Err(presets::Error::KeyIndex { index: 4, .. })
     ));
     assert!(presets::parse_simo(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn compiled_presets_need_their_form_marker() {
+    let mut bytes = outfit(0);
+    assert_eq!(bytes[26], 0x42);
+    bytes[26] = 0x41;
+    assert!(matches!(
+        presets::parse_simo(&bytes),
+        Err(presets::Error::Invalid("SIMO binary preset marker"))
+    ));
 }
 
 #[test]
@@ -187,10 +205,16 @@ fn reads_version_seven_inline_casp_and_tones() {
 }
 
 fn outfit(part: u16) -> Vec<u8> {
-    let mut body = 1u32.to_le_bytes().to_vec();
-    body.push(8);
+    let mut body = 2u32.to_le_bytes().to_vec();
+    body.push(0);
     body.extend(4u32.to_le_bytes());
     body.extend("<p/>".encode_utf16().flat_map(u16::to_le_bytes));
+    // A compiled preset: marker, form, block size, block and no keys.
+    body.push(1);
+    body.extend(0x42u16.to_le_bytes());
+    body.extend(8u32.to_le_bytes());
+    body.extend([4, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD]);
+    body.extend(0u32.to_le_bytes());
     body.extend([0; 8]); // Two prefix words before the body shape.
     for weight in [0.25f32, 0.5, 0.] {
         body.extend(weight.to_le_bytes());

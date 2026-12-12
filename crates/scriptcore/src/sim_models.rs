@@ -379,6 +379,7 @@ mod tests {
                 .collect(),
             face_blends: Vec::new(),
             xml: Vec::new(),
+            binary_presets: Vec::new(),
             dependencies: Vec::new(),
         }
     }

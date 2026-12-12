@@ -1,10 +1,11 @@
 //! Exact resource lookup during a saved-world load.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
+use oh_formats::{saved_outfits, types};
 
 use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
@@ -17,7 +18,11 @@ struct SavedWorld {
     /// manager names it (`Package::vt+0x28` without its directory).
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     file_name: Option<String>,
+    /// Outfits of the Sim service stream, read on first use.
+    outfits: Arc<OnceLock<SavedOutfits>>,
 }
+
+type SavedOutfits = HashMap<Tgi, Arc<[u8]>>;
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
 
@@ -56,6 +61,7 @@ pub(crate) fn mount_saved_world(
             identity,
             sky_times,
             file_name: None,
+            outfits: Arc::default(),
         });
     }
     Ok(SavedWorldMount { _guard: () })
@@ -105,7 +111,64 @@ pub(crate) fn contains(key: &Tgi) -> bool {
         mounted
             .as_ref()
             .is_some_and(|world| world.entries.contains_key(key))
-    })
+    }) || saved_outfit(key).is_some()
+}
+
+/// A saved Sim's outfit. TS3W's Sim service reads the outfit chunks and
+/// registers each outfit under its SIMO key (`0x5EF7F0`, `0x5EED90`), so the
+/// key resolves although the world package holds no SIMO resource.
+fn saved_outfit(key: &Tgi) -> Option<Arc<[u8]>> {
+    if key.type_id != types::SIMO {
+        return None;
+    }
+    let mounted = SAVED_WORLD.lock().ok()?;
+    let world = mounted.as_ref()?;
+    if let Some(outfits) = world.outfits.get() {
+        return outfits.get(key).cloned();
+    }
+    let package = Arc::clone(&world.package);
+    let entries = world.entries.clone();
+    let outfits = Arc::clone(&world.outfits);
+    drop(mounted);
+    outfits
+        .get_or_init(|| {
+            read_saved_outfits(&package, &entries).unwrap_or_else(|error| {
+                eprintln!("Saved Sim outfits are unreadable: {error:#}");
+                HashMap::new()
+            })
+        })
+        .get(key)
+        .cloned()
+}
+
+/// Reads the world key table and the outfit chunks from the first one until
+/// the next is absent, as the Sim service does on load.
+fn read_saved_outfits(package: &Package, entries: &HashMap<Tgi, usize>) -> Result<SavedOutfits> {
+    let read = |key: &Tgi| -> Result<Option<Vec<u8>>> {
+        entries
+            .get(key)
+            .map(|&index| Ok(package.read(&package.entries()[index])?.into_owned()))
+            .transpose()
+    };
+    let mut outfits = HashMap::new();
+    let Some(table) = read(&saved_outfits::KEY_TABLE)? else {
+        return Ok(outfits);
+    };
+    let ids = saved_outfits::parse_key_ids(&table).context("read the world key table")?;
+    for instance in saved_outfits::FIRST_OUTFIT_CHUNK.. {
+        let key = Tgi {
+            type_id: saved_outfits::STREAM_TYPE,
+            group: 0,
+            instance,
+        };
+        let Some(chunk) = read(&key)? else { break };
+        for (outfit, bytes) in saved_outfits::parse_outfit_chunk(&chunk, &ids)
+            .with_context(|| format!("read {key}"))?
+        {
+            outfits.insert(outfit, Arc::from(bytes));
+        }
+    }
+    Ok(outfits)
 }
 
 /// Keys of one type in the mounted save world.
@@ -152,7 +215,7 @@ pub(crate) fn with_resource<R>(
         })
     };
     let Some((package, index)) = resource else {
-        return Ok(None);
+        return saved_outfit(key).map(|bytes| read(&bytes)).transpose();
     };
     let bytes = package.read(&package.entries()[index])?;
     read(&bytes).map(Some)
@@ -256,6 +319,69 @@ mod tests {
         let duplicate = package_with(&[KEY, KEY])?;
         assert!(with_saved_world(duplicate, None, || Ok(())).is_err());
         assert!(!contains(&KEY));
+
+        // A saved Sim's outfit resolves from the Sim service stream.
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            group: 0,
+            instance: 0x579A_1760_AF38_8E0A,
+        };
+        assert!(!contains(&outfit));
+        with_saved_world(sim_service_world()?, None, || {
+            assert!(contains(&outfit));
+            assert!(!contains(&Tgi {
+                instance: 1,
+                ..outfit
+            }));
+            let bytes = with_resource(&outfit, |bytes| Ok(bytes.to_vec()))?;
+            let mut expected = 21u32.to_le_bytes().to_vec();
+            expected.extend(0u32.to_le_bytes());
+            expected.extend(1u16.to_le_bytes());
+            expected.extend(KEY.instance.to_le_bytes());
+            expected.extend(KEY.group.to_le_bytes());
+            expected.extend(KEY.type_id.to_le_bytes());
+            assert_eq!(bytes, Some(expected));
+            Ok(())
+        })?;
+        assert!(!contains(&outfit));
         Ok(())
+    }
+
+    /// A world with a wide key table (outfit id 5, part id 6) and one chunk.
+    fn sim_service_world() -> Result<Arc<Package>> {
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            group: 0,
+            instance: 0x579A_1760_AF38_8E0A,
+        };
+        let mut table = vec![3, 0, 1];
+        table.extend(2u32.to_le_bytes());
+        for (key, id) in [(outfit, 5u32), (KEY, 6)] {
+            table.extend(key.type_id.to_le_bytes());
+            table.extend(key.group.to_le_bytes());
+            table.extend(key.instance.to_le_bytes());
+            table.extend(id.to_le_bytes());
+        }
+        table.extend(0u32.to_le_bytes());
+        let mut block = 21u32.to_le_bytes().to_vec();
+        block.extend(0u32.to_le_bytes());
+        block.extend(0u16.to_le_bytes());
+        let mut chunk = 8u32.to_le_bytes().to_vec();
+        chunk.extend(1u32.to_le_bytes());
+        chunk.extend(5u32.to_le_bytes());
+        chunk.extend(0x0D16_0D16u32.to_le_bytes());
+        chunk.extend((block.len() as u32).to_le_bytes());
+        chunk.extend(block);
+        chunk.extend(1u16.to_le_bytes());
+        chunk.extend(6u32.to_le_bytes());
+        let mut writer = PackageWriter::new();
+        writer.add(saved_outfits::KEY_TABLE, &table, true)?;
+        let first = Tgi {
+            type_id: saved_outfits::STREAM_TYPE,
+            group: 0,
+            instance: saved_outfits::FIRST_OUTFIT_CHUNK,
+        };
+        writer.add(first, &chunk, true)?;
+        Ok(Arc::new(Package::from_bytes(writer.finish()?)?))
     }
 }
