@@ -2697,6 +2697,7 @@ fn continue_playlists(reader: &mut Reader) {
 
 #[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
+    let mut finished = Vec::new();
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
@@ -2714,8 +2715,12 @@ pub(crate) fn process_sound_completions() {
             ambience::update(reader, seconds);
             reader.scene_clock = now;
             report_unmanaged(reader);
+            finished = reader.sounds.take_finished();
         }
     }
+    // The scripts' finished callbacks run on the host thread, outside the
+    // reader lock: a callback may start the next sound.
+    crate::sound_callbacks::deliver(&finished);
 }
 
 /// `World_AddObjectToSceneImpl` (`0x7894E0`) posts event `0x0B` to the
@@ -2982,6 +2987,79 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
         crate::object_audio::Source::Unsupported => unsupported(reader),
     }
     handle
+}
+
+/// `Audio_StartSoundImpl`: a script sound with no owner or position (music,
+/// interface and other 2D sounds), numbered from the same global pool as
+/// object sounds and played as a 2D voice. An event the installation closes
+/// or rejects completes at once. Zero when the pool is exhausted.
+#[cfg(native_stubs)]
+pub(crate) fn start_sound(name: &str) -> u32 {
+    const ENTRY: &str = "Audio_StartSoundImpl";
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let unsupported = |reader: &mut Reader| {
+        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+            *reader.unimplemented.entry(ENTRY).or_default() += 1;
+        }
+    };
+    if name.is_empty() || !name.is_ascii() || name.starts_with("vo_") {
+        unsupported(reader);
+        return 0;
+    }
+    advance_sound_clock(reader);
+    let handle = reader.sounds.reserve_global(name);
+    if handle == 0 {
+        return 0;
+    }
+    let source = if let Some(source) = reader.sound_sources.get(name) {
+        source.clone()
+    } else {
+        let resolved = crate::resources::player_vfs().and_then(|vfs| {
+            crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
+        });
+        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported);
+        reader.sound_sources.insert(name.to_owned(), source.clone());
+        source
+    };
+    match source {
+        crate::object_audio::Source::Deleted | crate::object_audio::Source::QualityRejected => {
+            reader.sounds.submit_positioned_unavailable(handle);
+        }
+        crate::object_audio::Source::Resident(voice) => {
+            voice.declare(&mut reader.sounds, None, handle);
+            let clip = voice.next_clip();
+            let Some(gain) = voice.roll() else {
+                reader.sounds.submit_positioned_unavailable(handle);
+                return handle;
+            };
+            if !reader.sounds.play_global(handle, clip, gain) {
+                unsupported(reader);
+            }
+        }
+        crate::object_audio::Source::Unsupported => unsupported(reader),
+    }
+    handle
+}
+
+/// `Audio_StopSoundImpl`: a script stop of the sound with the ID (a fade-out
+/// where its event has one). ID 0 is ignored; the answer is always true.
+#[cfg(native_stubs)]
+pub(crate) fn stop_sound(handle: u32) -> i8 {
+    if handle == 0 {
+        return 1;
+    }
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            advance_sound_clock(reader);
+            reader.sounds.stop_handle(handle);
+        }
+    }
+    1
 }
 
 #[cfg(native_stubs)]
