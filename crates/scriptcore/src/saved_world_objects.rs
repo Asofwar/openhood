@@ -90,6 +90,8 @@ pub(crate) struct SavedWorldObject {
     /// Priorities of the saved Animation tracks whose controller is present.
     #[cfg(native_stubs)]
     pub(crate) animation_tracks: Vec<u32>,
+    #[cfg(native_stubs)]
+    pub(crate) animation_samples: Vec<lot::AnimationSample>,
     /// Outfit key of the Sim component; `None` without the component or for a null key.
     #[cfg(native_stubs)]
     pub(crate) sim_outfit: Option<Tgi>,
@@ -401,7 +403,9 @@ fn join_placement(
         #[cfg(native_stubs)]
         animation_has_controllers: placement.animation_controller_count != 0,
         #[cfg(native_stubs)]
-        animation_tracks: placement.animation_tracks.clone(),
+        animation_tracks: placement.animation_tracks,
+        #[cfg(native_stubs)]
+        animation_samples: placement.animation_samples,
         #[cfg(native_stubs)]
         sim_outfit: placement
             .sim_outfit_refs

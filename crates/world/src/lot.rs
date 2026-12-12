@@ -99,6 +99,13 @@ impl LotScene {
         self.world.get(*self.characters.get(&id)?)
     }
 
+    /// Releases the last published pose when the actor leaves the lot.
+    pub fn remove_character(&mut self, id: u32) {
+        if let Some(entity) = self.characters.remove(&id) {
+            self.world.despawn(entity);
+        }
+    }
+
     /// Exports the active scene with stable author IDs and no Bevy entity handles.
     pub fn snapshot(&mut self) -> Option<LotSpec> {
         let lot = self.world.get::<Lot>(self.root?)?;

@@ -350,7 +350,7 @@ mod tests {
             let frame = gpu.draw(&game, &selected, 0, Some((live, None)))?;
             let status = &frame.status;
             if status.drawn > 0 && status.object_draw_calls > 0 {
-                let (_, lot) = &gpu.lots[&selected.key.instance];
+                let (_, lot, ..) = &gpu.lots[&selected.key.instance];
                 // Original Camera.PersistedData in this Aurora slot.
                 let saved_eye = [965.0207, 25.39973, 1720.4142];
                 let saved_target = [971.1907, 12.642595, 1720.2191];

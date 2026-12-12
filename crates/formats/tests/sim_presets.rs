@@ -145,6 +145,22 @@ fn reads_current_outfit_and_checks_wide_material_indices() {
 }
 
 #[test]
+fn compiled_materials_require_unambiguous_slot_order_and_keys() {
+    let mut parsed = presets::parse_simo(&outfit(0)).unwrap();
+    assert!(
+        parsed.material(0).is_none(),
+        "mixed prefix has no slot order"
+    );
+    assert_eq!(parsed.preset_keys[0], Some(key(types::CASP, 1)));
+    parsed.xml.clear();
+    parsed.binary_presets[0].data = 4u32.to_le_bytes().to_vec();
+    assert!(parsed.material(0).unwrap().unwrap().is_none());
+    assert!(parsed.material(1).is_none());
+    parsed.binary_presets[0].key_records.push([0; 16]);
+    assert!(parsed.material(0).unwrap().is_err());
+}
+
+#[test]
 fn compiled_presets_need_their_form_marker() {
     let mut bytes = outfit(0);
     assert_eq!(bytes[26], 0x42);

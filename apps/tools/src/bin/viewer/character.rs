@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Weak},
     thread,
@@ -10,23 +10,21 @@ use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
 use oh_assets::{
     character_assembly as assembly,
-    game_character::{self, EyeTint, FaceLayer, GameCharacter, Hair},
+    game_character::{self, GameCharacter},
     morphs::MorphProblem,
     AssetServer, Metrics,
 };
 use oh_dbpf::Tgi;
 use oh_formats::{
     casp,
-    character_materials::{Complate, PatternColor, SkinRegion, Tone},
+    character_materials::{SkinRegion, Tone},
     rcol::{self, Mesh, MeshPart},
     types,
 };
 use oh_render::{
     character_material::{
-        apply_animal_body, apply_eye_mask, apply_face_detail, apply_face_tint, apply_hair,
-        apply_hat, paint_pelt, prepare_fabric, prepare_skin_tone, prepare_solid_eye,
-        ComposedMaterial, Compositor, Fabric, FabricColor, Layer, Map, Marking, MaterialSlot,
-        PeltLayer, Recipe,
+        apply_hat, prepare_skin_tone, ComposedMaterial, Compositor, Layer, Map, MaterialSlot,
+        Recipe,
     },
     preview::{
         prepare_mesh, prepare_texture, wgpu, GpuMesh, OrbitCamera, PreparedTexture,
@@ -34,7 +32,7 @@ use oh_render::{
     },
 };
 use oh_tools::animation_data;
-use oh_ui::{character as panel, viewer};
+use oh_ui::{character as panel, character_material::CharacterPaint, viewer};
 use oh_vfs::{GameInstall, Vfs};
 
 struct Opened {
@@ -421,7 +419,7 @@ impl Session {
                 None
             }
         };
-        let coat = match self.prepare_pelt(game, &mut warnings) {
+        let coat = match CharacterPaint(self.assets.vfs()).prepare_pelt(game, &mut warnings) {
             Ok(coat) => coat,
             Err(error) => {
                 warnings.push(format!("Coat · {error:#}"));
@@ -567,55 +565,6 @@ impl Session {
         })
     }
 
-    fn prepare_pelt(
-        &self,
-        game: &GameCharacter,
-        warnings: &mut Vec<String>,
-    ) -> Result<Option<PreparedTexture>> {
-        let coat = game.pet_coat(self.assets.vfs())?;
-        if !coat.unavailable.is_empty() {
-            warnings.push(format!(
-                "{} coat layers unavailable",
-                coat.unavailable.len()
-            ));
-        }
-        if coat.layers.is_empty() {
-            return Ok(None);
-        }
-        let keys = coat
-            .layers
-            .iter()
-            .flat_map(|layer| {
-                [
-                    Some(layer.mask),
-                    layer.marking.map(|marking| marking.border),
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect::<BTreeSet<_>>();
-        let images = keys
-            .into_iter()
-            .map(|key| Ok((key, self.read_texture_format(key, false)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let layers: Vec<_> = coat
-            .layers
-            .iter()
-            .map(|layer| PeltLayer {
-                mask: &images[&layer.mask],
-                colors: layer.colors,
-                opacity: layer.opacity,
-                marking: layer.marking.map(|placement| Marking {
-                    border: &images[&placement.border],
-                    center: placement.center,
-                    scale: placement.scale,
-                    rotation: placement.rotation,
-                }),
-            })
-            .collect();
-        Ok(Some(paint_pelt(&layers)?))
-    }
-
     fn color_map(
         &mut self,
         gpu: &egui_wgpu::RenderState,
@@ -641,19 +590,24 @@ impl Session {
             .and_then(|presets| presets.first());
         let base = match game.human_hair(self.assets.vfs(), part.key) {
             Some(hair) => {
-                let mut base = self.prepare_hair(&hair)?;
+                let mut base = CharacterPaint(self.assets.vfs()).prepare_hair(&hair)?;
                 if let Some(preset) = preset {
-                    if let Some(hat) = self.clothing_fabric(preset)? {
+                    if let Some(hat) = CharacterPaint(self.assets.vfs()).clothing_fabric(preset)? {
                         apply_hat(&mut base, &hat)?;
                     }
                 }
                 Some(base)
             }
             None if game.outfit.appearance.species == Some(0x100) => preset
-                .map(|preset| self.clothing_fabric(preset))
+                .map(|preset| CharacterPaint(self.assets.vfs()).clothing_fabric(preset))
                 .transpose()?
                 .flatten(),
-            None => self.pet_surface(game, part, surface.coat)?,
+            None => CharacterPaint(self.assets.vfs()).pet_surface(
+                game,
+                part.key,
+                part.category.0,
+                surface.coat,
+            )?,
         };
         if let Some(base) = base {
             let color = Arc::new(self.compositor.compose(
@@ -726,50 +680,6 @@ impl Session {
         Ok(Some(color))
     }
 
-    fn pet_surface(
-        &self,
-        game: &GameCharacter,
-        part: &assembly::ScenePart,
-        coat: Option<&PreparedTexture>,
-    ) -> Result<Option<PreparedTexture>> {
-        let vfs = self.assets.vfs();
-        let read = |key| self.read_texture_format(key, false);
-        if matches!(part.category.0, 48..=50 | 55) {
-            if let Some(hair) = game.animal_hair(vfs, part.key) {
-                return Ok(Some(self.prepare_hair(&hair)?));
-            }
-        }
-        if let Some(coat) = coat {
-            if matches!(part.category.0, 47..=49) {
-                if let Some(body) = game.animal_body(vfs, part.key)? {
-                    let overlay = body.overlay.map(read).transpose()?;
-                    let mut color =
-                        apply_animal_body(coat, &read(body.multiplier)?, overlay.as_ref())?;
-                    if part.category.0 == 47 {
-                        for eye in game.eye_paints(vfs)? {
-                            if let EyeTint::Masked {
-                                mask,
-                                colors,
-                                opacity,
-                            } = eye.tint
-                            {
-                                apply_eye_mask(
-                                    &mut color,
-                                    &read(eye.overlay)?,
-                                    &read(mask)?,
-                                    colors,
-                                    opacity,
-                                )?;
-                            }
-                        }
-                    }
-                    return Ok(Some(color));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     fn skin_color(
         &self,
         gpu: &egui_wgpu::RenderState,
@@ -819,7 +729,7 @@ impl Session {
                     position,
                 )?;
                 if region == SkinRegion::Face {
-                    self.paint_face(game, &mut base)?;
+                    CharacterPaint(self.assets.vfs()).paint_face(game, &mut base)?;
                 }
                 entry.insert(base)
             }
@@ -829,7 +739,7 @@ impl Session {
             .get(&part.key)
             .and_then(|presets| presets.first());
         let fabric = preset
-            .map(|preset| self.clothing_fabric(preset))
+            .map(|preset| CharacterPaint(self.assets.vfs()).clothing_fabric(preset))
             .transpose()?
             .flatten();
         let overlays = ["Multiplier", "Overlay"]
@@ -845,7 +755,7 @@ impl Session {
             .collect::<Result<Vec<_>>>()?;
         let hair = if region == SkinRegion::Scalp {
             game.scalp_hair(self.assets.vfs())
-                .map(|hair| self.prepare_hair(&hair))
+                .map(|hair| CharacterPaint(self.assets.vfs()).prepare_hair(&hair))
                 .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
@@ -877,113 +787,6 @@ impl Session {
                 layers: &layers,
             },
         )?))
-    }
-
-    fn paint_face(&self, game: &GameCharacter, base: &mut PreparedTexture) -> Result<()> {
-        let read = |key| self.read_texture_format(key, false);
-        for layer in game.face_layers(self.assets.vfs())? {
-            match layer {
-                FaceLayer::Hair(hair) => apply_face_detail(base, &self.prepare_hair(&hair)?)?,
-                FaceLayer::Tint {
-                    overlay,
-                    color,
-                    opacity,
-                } => {
-                    apply_face_tint(base, &read(overlay)?, color, opacity)?;
-                }
-                FaceLayer::Overlay(paint) => {
-                    let overlay = read(paint.overlay)?;
-                    match paint.tint {
-                        EyeTint::Solid(color) => {
-                            apply_face_detail(base, &prepare_solid_eye(&overlay, color)?)?;
-                        }
-                        EyeTint::Masked {
-                            mask,
-                            opacity,
-                            colors,
-                        } => {
-                            apply_eye_mask(base, &overlay, &read(mask)?, colors, opacity)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn clothing_fabric(&self, material: &Complate) -> Result<Option<PreparedTexture>> {
-        let Some(clothing) = game_character::clothing(self.assets.vfs(), material)? else {
-            return Ok(None);
-        };
-        let rgba = |key| self.read_texture_format(key, false);
-        let image_keys: BTreeSet<_> = clothing
-            .fabrics
-            .iter()
-            .flatten()
-            .flat_map(|fabric| {
-                fabric
-                    .paint
-                    .mask
-                    .into_iter()
-                    .chain(
-                        fabric
-                            .paint
-                            .layers
-                            .iter()
-                            .filter_map(|(_, paint)| match paint {
-                                PatternColor::Hsv { image, .. } => Some(*image),
-                                PatternColor::Solid(_) => None,
-                            }),
-                    )
-            })
-            .collect();
-        let images = image_keys
-            .into_iter()
-            .map(|key| Ok((key, rgba(key)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let layers: [Vec<_>; 4] = std::array::from_fn(|index| {
-            clothing.fabrics[index]
-                .iter()
-                .flat_map(|fabric| &fabric.paint.layers)
-                .map(|&(channel, paint)| {
-                    let paint = match paint {
-                        PatternColor::Solid(rgb) => FabricColor::Solid(rgb),
-                        PatternColor::Hsv { image, shift } => FabricColor::Hsv {
-                            image: &images[&image],
-                            shift,
-                        },
-                    };
-                    (channel, paint)
-                })
-                .collect()
-        });
-        let fabrics = std::array::from_fn(|index| {
-            clothing.fabrics[index].as_ref().map(|fabric| Fabric {
-                base: fabric.paint.base,
-                mask: fabric.paint.mask.map(|key| &images[&key]),
-                layers: &layers[index],
-                tiling: fabric.tiling,
-            })
-        });
-        Ok(Some(prepare_fabric(
-            &rgba(clothing.mask)?,
-            &rgba(clothing.multiplier)?,
-            clothing.overlay.map(rgba).transpose()?.as_ref(),
-            &clothing
-                .stencils
-                .into_iter()
-                .map(rgba)
-                .collect::<Result<Vec<_>>>()?,
-            fabrics,
-        )?))
-    }
-
-    fn prepare_hair(&self, hair: &Hair) -> Result<PreparedTexture> {
-        apply_hair(
-            &self.read_texture_format(hair.diffuse, false)?,
-            &self.read_texture_format(hair.control, false)?,
-            hair.colors,
-        )
     }
 
     fn read_texture(&self, gpu: &egui_wgpu::RenderState, key: Tgi) -> Result<PreparedTexture> {

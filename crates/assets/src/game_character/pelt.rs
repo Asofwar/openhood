@@ -51,14 +51,7 @@ impl GameCharacter {
                 unavailable.push(key);
                 continue;
             }
-            let embedded = self
-                .outfit
-                .xml
-                .get(index)
-                .filter(|_| self.outfit.xml.len() == self.outfit.parts.len())
-                .map(|preset| parse_complate(&preset.xml_utf16le))
-                .transpose()?
-                .flatten();
+            let embedded = self.outfit.material(index).transpose()?.flatten();
             let default = default_preset(&part)?;
             let material = match embedded {
                 Some(material) if matches_casp(vfs, key, &material) => Some(material),

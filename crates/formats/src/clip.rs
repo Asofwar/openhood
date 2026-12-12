@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+mod mask;
+pub use mask::parse_track_mask;
+
 /// Failure decoding an animation section, its directory, or its keys.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

@@ -41,6 +41,7 @@ resource_types! {
     TONE = 0x0354_796A => "TONE",
     BONE_DELTA = 0x0355_E0A6 => "BOND",
     HAIR_TONE = 0x0355_5BA8 => "TONE",
+    TRACK_MASK = 0x0332_60E3 => "TkMk",
     FACE = 0x0358_B08A => "FACE",
     ITUN = 0x03B3_3DDF => "ITUN",
     DETL = 0x03D8_6EA4 => "DETL",

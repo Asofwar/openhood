@@ -246,7 +246,20 @@ impl Skeleton {
         &self,
         adjustments: impl IntoIterator<Item = (&'a BoneDelta, f32)>,
     ) -> Result<Pose> {
-        let mut local: Vec<_> = self.joints.iter().map(|joint| joint.rest).collect();
+        let local = self.joints.iter().map(|joint| joint.rest).collect();
+        self.apply_bone_morphs(local, adjustments)
+    }
+
+    /// Combines a sampled local animation with the current outfit's BOND controls.
+    pub fn apply_bone_morphs<'a>(
+        &self,
+        mut local: Vec<Transform>,
+        adjustments: impl IntoIterator<Item = (&'a BoneDelta, f32)>,
+    ) -> Result<Pose> {
+        ensure!(
+            local.len() == self.joints.len(),
+            "wrong number of local transforms"
+        );
         for (delta, weight) in adjustments {
             ensure!(weight.is_finite(), "non-finite bone morph weight");
             if weight == 0. {

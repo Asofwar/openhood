@@ -18,6 +18,7 @@ glam = "0.30"
 libloading = "0.8"
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-anim = { path = "../../crates/anim" }
+oh-assets = { path = "../../crates/assets" }
 oh-formats = { path = "../../crates/formats" }
 oh-render = { path = "../../crates/render" }
 oh-scriptcore = { path = "../../crates/scriptcore" }
@@ -33,6 +34,9 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

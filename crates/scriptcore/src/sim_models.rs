@@ -4,8 +4,8 @@
 //! The rules are described in `docs/scriptcore/GameUtils.md`, section
 //! "Сборка моделей Sim и готовность сцены".
 
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -17,19 +17,26 @@ use oh_formats::{sim_presets, types};
 /// component through the Model component's scene type (`0x9509D0`, `0x94A2B0`).
 pub(crate) const SIM_SCENE_TYPE: u32 = 0x0020_0000;
 
+/// The selected GEOM assets outlive the request and the worker pool.
+pub(crate) struct Model {
+    pub(crate) outfit_bytes: Vec<u8>,
+    pub(crate) character: game_character::GameCharacter,
+    pub(crate) scene: character_assembly::CharacterScene,
+}
+
 /// Outcome of a node's model, as the model node's validation sees it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
+#[derive(Clone)]
+pub(crate) enum State {
     /// No model assigned yet: the node keeps flag `2` (`0x6F7B40`).
     Building,
-    Built,
+    Built(Arc<Model>),
     /// The model could not be assembled; like an unassigned one it never clears flag `2`.
     Failed,
 }
 
 struct Registry {
     owner: u32,
-    nodes: HashMap<u64, State>,
+    nodes: BTreeMap<u64, State>,
 }
 
 static MODELS: Mutex<Option<Registry>> = Mutex::new(None);
@@ -80,15 +87,29 @@ pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) {
     *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry { owner, nodes });
 }
 
-fn finish(owner: u32, guid: u64, built: bool) {
+fn finish(owner: u32, guid: u64, state: State) {
     let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(node) = models
         .as_mut()
         .filter(|registry| registry.owner == owner)
         .and_then(|registry| registry.nodes.get_mut(&guid))
     {
-        *node = if built { State::Built } else { State::Failed };
+        *node = state;
     }
+}
+
+/// Captures only selected nodes, in full GUID order. The caller already owns
+/// the reader lock and must release it before invoking any external visitor.
+pub(crate) fn snapshot<T>(owner: u32, mut select: impl FnMut(u64, &State) -> Option<T>) -> Vec<T> {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(registry) = models.as_ref().filter(|registry| registry.owner == owner) else {
+        return Vec::new();
+    };
+    registry
+        .nodes
+        .iter()
+        .filter_map(|(&guid, state)| select(guid, state))
+        .collect()
 }
 
 /// Drops the node of an object that left the world; its scene node goes with it.
@@ -128,7 +149,7 @@ pub(crate) fn building(mask: u32) -> u32 {
             registry
                 .nodes
                 .values()
-                .filter(|state| **state != State::Built)
+                .filter(|state| !matches!(state, State::Built(_)))
                 .count() as u32
         })
 }
@@ -136,7 +157,9 @@ pub(crate) fn building(mask: u32) -> u32 {
 /// An outfit whose parts are queued on the asset workers.
 struct Pending {
     guid: u64,
+    outfit_bytes: Vec<u8>,
     request: character_assembly::CharacterRequest,
+    character: game_character::GameCharacter,
     rig: bool,
 }
 
@@ -160,7 +183,7 @@ fn request(server: &AssetServer, sim: &SavedSim) -> Result<Pending> {
         installed.as_ref()
     };
     let outfit = sim_presets::parse_simo(bytes).with_context(|| format!("read outfit {key}"))?;
-    queue(server, sim.guid, key, outfit)
+    queue(server, sim.guid, key, outfit, bytes.to_vec())
 }
 
 fn queue(
@@ -168,13 +191,20 @@ fn queue(
     guid: u64,
     key: Tgi,
     outfit: sim_presets::Outfit,
+    outfit_bytes: Vec<u8>,
 ) -> Result<Pending> {
     let character = game_character::from_outfit(server.vfs(), key, outfit)?;
     let rig = character
         .rig_key()
         .is_some_and(|rig| server.vfs().get(&rig).is_some());
     let request = character_assembly::request_installed(server, &character.spec)?;
-    Ok(Pending { guid, request, rig })
+    Ok(Pending {
+        guid,
+        outfit_bytes,
+        request,
+        character,
+        rig,
+    })
 }
 
 /// Assembles every saved Sim and marks each node as it finishes.
@@ -187,7 +217,7 @@ pub(crate) fn assemble(server: &AssetServer, owner: u32, sims: &[SavedSim]) -> S
             Err(error) => {
                 report(sim.guid, &format!("{error:#}"));
                 summary.failed += 1;
-                finish(owner, sim.guid, false);
+                finish(owner, sim.guid, State::Failed);
             }
         }
     }
@@ -199,21 +229,26 @@ pub(crate) fn assemble(server: &AssetServer, owner: u32, sims: &[SavedSim]) -> S
 /// and at least one mesh is drawable.
 fn drain(owner: u32, mut pending: Vec<Pending>, summary: &mut Summary) {
     while !pending.is_empty() {
-        pending.retain(|queued| {
-            let Some(scene) = queued.request.scene() else {
-                return true;
+        for index in (0..pending.len()).rev() {
+            let Some(scene) = pending[index].request.scene() else {
+                continue;
             };
-            let built = scene.bounds.is_some();
-            if built {
+            let queued = pending.swap_remove(index);
+            let state = if scene.bounds.is_some() {
                 summary.built += 1;
                 summary.without_rig += usize::from(!queued.rig);
+                State::Built(Arc::new(Model {
+                    outfit_bytes: queued.outfit_bytes,
+                    character: queued.character,
+                    scene,
+                }))
             } else {
                 report(queued.guid, "no part has a drawable mesh");
                 summary.failed += 1;
-            }
-            finish(owner, queued.guid, built);
-            false
-        });
+                State::Failed
+            };
+            finish(owner, queued.guid, state);
+        }
         if !pending.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -251,7 +286,7 @@ pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
                         "Cannot open the Sim model workers: {error:#}"
                     );
                     for sim in &sims {
-                        finish(owner, sim.guid, false);
+                        finish(owner, sim.guid, State::Failed);
                     }
                     Summary {
                         failed: sims.len(),
@@ -270,7 +305,7 @@ pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
         });
     if spawned.is_err() {
         for guid in guids {
-            finish(owner, guid, false);
+            finish(owner, guid, State::Failed);
         }
     }
 }
@@ -305,11 +340,16 @@ mod tests {
         assert_eq!(building(SIM_SCENE_TYPE), 3);
         assert_eq!(building(u32::MAX), 3);
         assert_eq!(building(0x0100_0000), 0, "object nodes are not modelled");
-        finish(7, 1, true);
-        finish(7, 2, false);
+        forget(1);
+        finish(7, 2, State::Failed);
         assert_eq!(building(SIM_SCENE_TYPE), 2, "a failed model never clears");
-        finish(8, 3, true);
-        assert_eq!(building(SIM_SCENE_TYPE), 2, "another reader cannot finish");
+        finish(8, 3, State::Failed);
+        assert_eq!(
+            snapshot(7, |guid, state| matches!(state, State::Building)
+                .then_some(guid)),
+            [3],
+            "another reader cannot finish"
+        );
         forget(2);
         forget(3);
         assert_eq!(building(SIM_SCENE_TYPE), 0);
@@ -366,7 +406,15 @@ mod tests {
 
         let queued = [(4, vec![face, missing]), (5, vec![missing])]
             .into_iter()
-            .map(|(guid, parts)| queue(&server, guid, simo, outfit(parts)))
+            .map(|(guid, parts)| {
+                queue(
+                    &server,
+                    guid,
+                    simo,
+                    outfit(parts),
+                    21u32.to_le_bytes().to_vec(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut summary = Summary::default();
         drain(11, queued, &mut summary);
@@ -380,7 +428,94 @@ mod tests {
             "a face mesh builds the first Sim; the second has no drawable part"
         );
         assert_eq!(building(SIM_SCENE_TYPE), 4);
+        drop(server);
+        assert!(snapshot(12, |guid, _| Some(guid)).is_empty());
+        let mut available = snapshot(11, |guid, state| match state {
+            State::Built(model) => Some((guid, Arc::clone(model))),
+            _ => None,
+        });
+        assert_eq!(available.len(), 1);
+        let (guid, model) = available.pop().unwrap();
+        assert_eq!(guid, 4);
+        forget(guid);
+        assert!(!snapshot(11, |guid, _| Some(guid)).contains(&guid));
         clear(11);
+        assert_eq!(model.character.outfit_key, simo);
+        let mesh = model.scene.parts[0]
+            .meshes()
+            .next()
+            .context("retained mesh")?;
+        assert_eq!(mesh.positions[1], [1., 0., 0.]);
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        let vfs = Vfs::with_cache(
+            vec![Source::new(root.path().join("parts.package"), 0)],
+            &root.path().join("idx"),
+        )?;
+        visit_retained_model(model, &vfs)?;
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn visit_retained_model(model: Arc<Model>, vfs: &Vfs) -> Result<()> {
+        use crate::sim_frame::{
+            publish::{visit_nodes, Node},
+            SimActorV2, SimSampleV1, READY,
+        };
+        use std::ffi::c_void;
+        #[derive(Default)]
+        struct Visits {
+            seen: Vec<(u64, u32, u32, u64)>,
+            uploads: Vec<(u32, usize, usize)>,
+            outfit: Vec<u8>,
+        }
+        extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
+            0
+        }
+        extern "system" fn sink(ctx: *mut c_void, actor: *const SimActorV2) {
+            // SAFETY: visit_nodes calls synchronously with this test's private context,
+            // a single sample and the retained one-mesh model whenever requested.
+            unsafe {
+                let state = &mut *ctx.cast::<Visits>();
+                let actor = &*actor;
+                let sample = &*actor.samples.data;
+                state
+                    .seen
+                    .push((actor.guid, actor.handle, actor.status, sample.clip_instance));
+                if let Some(model) = actor.model.as_ref() {
+                    let mesh = &*model.meshes.data;
+                    let bytes = &model.outfit_bytes;
+                    state
+                        .outfit
+                        .extend_from_slice(std::slice::from_raw_parts(bytes.data, bytes.len));
+                    state
+                        .uploads
+                        .push((mesh.category, mesh.positions.len, mesh.indices.len));
+                }
+            }
+        }
+        let nodes = [Node {
+            guid: 0x1_0000_0004,
+            handle: 7,
+            level: -1,
+            world: Some([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [3., 4., 5.]]),
+            state: State::Built(model),
+            samples: Arc::from([SimSampleV1 {
+                clip_instance: 23,
+                weight: 1.,
+                ..Default::default()
+            }]),
+            rig: Some(key(types::RIG, 23)),
+        }];
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        assert_eq!(visit_nodes(&nodes, || Ok(vfs), None, sink, context)?, 1);
+        assert_eq!(
+            visit_nodes(&nodes, || unreachable!(), Some(cached), sink, context)?,
+            1
+        );
+        assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
+        assert_eq!(visits.uploads, [(3, 3, 3)]);
+        assert_eq!(visits.outfit, 21u32.to_le_bytes());
         Ok(())
     }
 
@@ -427,6 +562,7 @@ mod tests {
             face_blends: Vec::new(),
             xml: Vec::new(),
             binary_presets: Vec::new(),
+            preset_keys: Vec::new(),
             dependencies: Vec::new(),
         }
     }

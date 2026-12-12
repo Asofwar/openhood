@@ -26,9 +26,11 @@ const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
 mod particles;
+mod sims;
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
+    sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     particles: particles::Source,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
 }
@@ -43,7 +45,11 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
-        Ok(Self { particles, clocks })
+        Ok(Self {
+            sims: sims::load(library)?,
+            particles,
+            clocks,
+        })
     }
 }
 
@@ -456,7 +462,7 @@ struct SavedSceneRenderer {
     preview: PreviewRenderer,
     renderer: SceneRenderer,
     target: RenderTarget,
-    lots: BTreeMap<u64, (u64, OpenLot)>,
+    lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
     particles: particles::SceneParticles,
     frames: u64,
 }
@@ -498,7 +504,7 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
-        if !matches!(self.lots.get(&lot_id), Some((current, _)) if *current == revision) {
+        if !matches!(self.lots.get(&lot_id), Some((current, ..)) if *current == revision) {
             let path = selection
                 .world
                 .to_str()
@@ -517,10 +523,14 @@ impl SavedSceneRenderer {
             finish_gpu_work(&self.device, validation)?;
             self.lots.insert(
                 lot_id,
-                (revision, loaded.context("open the requested saved lot")?),
+                (
+                    revision,
+                    loaded.context("open the requested saved lot")?,
+                    sims::Scene::default(),
+                ),
             );
         }
-        let (_, lot) = self
+        let (_, lot, sims) = self
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
@@ -531,6 +541,13 @@ impl SavedSceneRenderer {
         lot.set_clock_poses(&poses);
         let camera = lot.start.view(self.target.size)?;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        sims.prepare(
+            live.map(|(sources, _)| sources.sims),
+            lot_id,
+            lot,
+            (&self.device, &self.queue),
+            &self.preview,
+        )?;
         let particle_pass = match live {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
@@ -559,6 +576,7 @@ impl SavedSceneRenderer {
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
         if live.is_some() {
+            sims.report_completed(lot_id, status.actors_drawn);
             self.particles.report_completed(lot_id);
             self.frames = self
                 .frames

@@ -255,11 +255,7 @@ pub fn from_outfit(
                 material_variant: None,
             });
         }
-        let embedded = outfit
-            .xml
-            .get(index)
-            .filter(|_| outfit.xml.len() == outfit.parts.len())
-            .map(|preset| parse_complate(&preset.xml_utf16le));
+        let embedded = outfit.material(index);
         if slot.category == Some(23) {
             match eyes::resolve_preset(vfs, geometry, embedded) {
                 Ok(Some(material)) => materials.entry(geometry).or_default().push(material),

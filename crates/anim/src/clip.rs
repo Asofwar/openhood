@@ -5,7 +5,7 @@ use glam::{Quat, Vec3};
 use oh_formats::clip as resource;
 use serde::Deserialize;
 
-use super::{skeleton::unit_rotation, Pose, Skeleton};
+use super::{skeleton::unit_rotation, Pose, Skeleton, Transform};
 
 /// Determines how sample time outside the clip interval is interpreted.
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +151,23 @@ impl Clip {
 
     /// Samples linear translation and scale and shortest-arc quaternion rotation.
     pub fn sample(&self, skeleton: &Skeleton, time: f32, playback: Playback) -> Result<Pose> {
+        let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
+        self.sample_onto(skeleton, time, playback, &mut local)?;
+        skeleton.evaluate_owned(local)
+    }
+
+    /// Replaces only keyed channels, retaining the lower layer's unkeyed transforms.
+    pub fn sample_onto(
+        &self,
+        skeleton: &Skeleton,
+        time: f32,
+        playback: Playback,
+        local: &mut [Transform],
+    ) -> Result<()> {
+        ensure!(
+            local.len() == skeleton.joints().len(),
+            "wrong animation layer size"
+        );
         ensure!(time.is_finite(), "non-finite sample time");
         let time = match playback {
             Playback::Clamp => time.clamp(0., self.duration),
@@ -163,7 +180,6 @@ impl Clip {
                 }
             }
         };
-        let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
         for track in &self.tracks {
             let slot = skeleton
                 .slot(track.joint)
@@ -174,7 +190,7 @@ impl Clip {
             joint.scale = sample(&track.scale, time, joint.scale, Vec3::lerp);
             *joint = joint.checked()?;
         }
-        skeleton.evaluate_owned(local)
+        Ok(())
     }
 }
 

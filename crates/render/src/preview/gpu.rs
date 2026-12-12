@@ -93,6 +93,8 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
+    /// Identity transform with room illumination for already skinned vertices.
+    room_instance: Option<([[f32; 3]; 3], Buffer)>,
     vertex_count: usize,
     triangles: Buffer,
     lines: Buffer,
@@ -172,6 +174,44 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    /// Sets room lighting on a stream already transformed into lot coordinates.
+    /// Pass ambient RGB, direct RGB and the light direction, in that order.
+    /// A missing light restores the shared outdoor transform.
+    pub fn set_room_light(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        light: Option<[[f32; 3]; 3]>,
+    ) -> Result<()> {
+        let Some(light) = light else {
+            self.room_instance = None;
+            return Ok(());
+        };
+        ensure!(
+            light.iter().flatten().all(|x| x.is_finite()),
+            "invalid room light"
+        );
+        let [ambient, direct, direction] = light;
+        let transform = Instance::IDENTITY
+            .with_object_light(ambient, direct, direction)
+            .transform;
+        let bytes = bytemuck::bytes_of(&transform);
+        if let Some((prev, buffer)) = &mut self.room_instance {
+            if *prev != light {
+                queue.write_buffer(buffer, 0, bytes);
+                *prev = light;
+            }
+        } else {
+            let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Skinned mesh room light"),
+                contents: bytes,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            });
+            self.room_instance = Some((light, buffer));
+        }
+        Ok(())
+    }
+
     fn has_solid_part(&self, part: usize) -> bool {
         (!self.is_baked_lot || self.part_images[part].is_some())
             && self
@@ -1320,6 +1360,7 @@ impl PreviewRenderer {
         )?;
         Ok(GpuMesh {
             vertex,
+            room_instance: None,
             vertex_count: mesh.vertices.len(),
             triangles,
             lines,

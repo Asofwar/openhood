@@ -6,6 +6,7 @@
 pub mod character;
 /// Authored character geometry, materials and skin setup.
 pub mod character_demo;
+pub mod character_material;
 /// Prepares authored lots and their playable household sessions.
 pub mod lot_data;
 /// Native window and render-target support for the game and tools.

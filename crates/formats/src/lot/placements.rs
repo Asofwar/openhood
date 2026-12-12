@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod animation;
+pub use animation::AnimationSample;
 
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
@@ -162,6 +163,8 @@ pub struct Placement<'a> {
     pub animation_controller_count: usize,
     /// Track priorities of the saved slots whose root controller is non-null.
     pub animation_tracks: Vec<u32>,
+    /// Active clips in track and transition order, excluding the pending queue.
+    pub animation_samples: Vec<AnimationSample>,
     /// NOBJ indices of the drivers listed by the SACS component (`0x94EBC0`).
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals stored by the Sim component: the current outfit and a second key.
@@ -350,6 +353,7 @@ impl<'a> Placements<'a> {
             let mut animation_ref = None;
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
+            let mut animation_samples = Vec::new();
             let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
@@ -394,6 +398,7 @@ impl<'a> Placements<'a> {
                     (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
                         animation_ref = Some(component.rig);
                         animation_controller_count = component.tracks.len();
+                        animation_samples = component.samples;
                         animation_tracks = component
                             .tracks
                             .into_iter()
@@ -484,6 +489,7 @@ impl<'a> Placements<'a> {
                 animation_ref,
                 animation_controller_count,
                 animation_tracks,
+                animation_samples,
                 sacs_drivers,
                 sim_outfit_refs,
                 visual_state,
@@ -1222,6 +1228,7 @@ mod tests {
             animation_ref: None,
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
+            animation_samples: Vec::new(),
             sacs_drivers: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,

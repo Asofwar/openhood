@@ -47,6 +47,38 @@ const CLIP: &[u8] = br#"{"version":1,"duration":2,"tracks":[
 ]}"#;
 
 #[test]
+fn keyed_channels_layer_over_a_pose_before_local_bone_adjustments() -> anyhow::Result<()> {
+    use oh_formats::morphs::BoneDelta;
+    let rig = Skeleton::from_json(RIG)?;
+    let clip = Clip::from_json(CLIP, &rig)?;
+    let mut local = rig.rest_pose()?.local().to_vec();
+    let base = rig.slot(10).unwrap();
+    let arm = rig.slot(20).unwrap();
+    let tip = rig.slot(30).unwrap();
+    local[arm].translation.x = 4.;
+    local[tip].translation.y = 8.;
+    assert!(clip
+        .sample_onto(&rig, 1., Playback::Clamp, &mut local[..2])
+        .is_err());
+    clip.sample_onto(&rig, 1., Playback::Clamp, &mut local)?;
+    assert_eq!(local[arm].translation.x, 4.);
+    assert_eq!(local[tip].translation.y, 8.);
+    assert_eq!(local[base].translation.x, 2.);
+    let delta = BoneDelta {
+        hash: 10,
+        translation: [3., 0., 0.],
+        rotation: [0.; 4],
+        scale: [0.; 3],
+    };
+    let pose = rig.apply_bone_morphs(local, [(&delta, 0.5)])?;
+    assert_eq!(pose.local()[base].translation.x, 3.5);
+    assert_eq!(pose.local()[arm].translation.x, 4.);
+    assert_eq!(pose.local()[tip].translation.y, 8.);
+    assert!(rig.apply_bone_morphs(Vec::new(), [(&delta, 1.)]).is_err());
+    Ok(())
+}
+
+#[test]
 fn local_world_and_inverse_bind_matrices_follow_the_parent_chain() -> anyhow::Result<()> {
     let rig = Skeleton::from_json(RIG)?;
     let tip = rig.slot(30).unwrap();

@@ -1799,6 +1799,36 @@ pub(super) fn set_time_controller_period(guid: u64, bone: u32, period: f32) -> O
 }
 
 #[cfg(native_stubs)]
+pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = readers.active.as_ref() else {
+        return Some(Vec::new());
+    };
+    // Sims can live in a global placement group. Their resolved location
+    // (including a slot parent) determines which lot currently owns the draw.
+    Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
+        let placed = reader.locations.get(&guid).filter(|p| p.lot == lot)?;
+        let handle = reader.world.handle_for_guid(guid)?;
+        Some(crate::sim_frame::publish::Node {
+            guid,
+            handle,
+            level: placed.level,
+            world: reader
+                .world
+                .world_pose(guid)
+                .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]),
+            rig: reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
+            samples: reader
+                .components
+                .get(&guid)
+                .and_then(|item| item.samples())
+                .unwrap_or_default(),
+            state: state.clone(),
+        })
+    }))
+}
+
+#[cfg(native_stubs)]
 pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_frame::ClockTrackV1>> {
     let readers = READERS.lock().ok()?;
     let mut tracks = Vec::new();
