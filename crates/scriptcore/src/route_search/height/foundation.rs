@@ -82,10 +82,16 @@ impl Deck {
     }
 
     /// Product kind shared by all four sectors of a tile.
-    pub(crate) fn material(
+    pub(crate) fn material(&self, tile: [i32; 2], level: i32) -> Result<Option<u32>, Unsupported> {
+        self.sector_material(tile, level, 15, false)
+    }
+
+    pub(crate) fn sector_material(
         &self,
         [x, z]: [i32; 2],
         level: i32,
+        mask: u8,
+        any: bool,
     ) -> Result<Option<u32>, Unsupported> {
         let Some(layer) = self.layer()? else {
             return Ok(None);
@@ -97,9 +103,9 @@ impl Deck {
             x: x as i8,
             z: z as i8,
             level: level as i8,
-            mask: 15,
+            mask,
         };
-        cell_kind(&layer, self.levels, cell, false, &mut |product| {
+        cell_kind(&layer, self.levels, cell, any, &mut |product| {
             self.kind(product)
         })
         .map_err(|_| Unsupported)

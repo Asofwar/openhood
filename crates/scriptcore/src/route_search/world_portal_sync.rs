@@ -139,6 +139,11 @@ fn remove(lot: &mut LotConnectivity, owner: u64) {
             continue;
         }
         let removed = lot.portal_list.swap_remove(index);
+        for door in &mut lot.front_doors {
+            if usize::try_from(*door) == Ok(index) {
+                *door = -1;
+            }
+        }
         invalidate(lot, removed.sides);
         if removed.sides[0] != u16::MAX && removed.sides[0] == removed.sides[1] {
             let ids = [TUNNEL, LOCK].map(|kind| footprint_id(removed.number, kind));
@@ -244,6 +249,7 @@ mod tests {
     #[test]
     fn replacing_an_owner_rebuilds_the_affected_areas_and_removes_old_footprints() {
         let mut current = lot();
+        current.front_doors = [0, 1];
         let mut edits = PortalEdits::default();
         edits.remove(9, 88);
         let source = PortalCost {
@@ -278,6 +284,7 @@ mod tests {
             [footprint_id(19, TUNNEL), footprint_id(19, LOCK)]
         );
         assert_eq!(current.portal_list[0].owner, 99);
+        assert_eq!(current.front_doors, [-1, -1]);
         let portal = &current.portal_list[1];
         assert_eq!(portal.ends, [point(source.start), point(source.end)]);
         assert_eq!(portal.sides, [4, 5]);

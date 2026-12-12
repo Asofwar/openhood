@@ -173,7 +173,12 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
-                    | ("ScriptCore.World", "World_GetDoorRoomsImpl")
+                    | (
+                        "ScriptCore.World",
+                        "World_GetDoorRoomsImpl"
+                            | "World_GetConnectedRoomsImpl"
+                            | "World_GetInsideRoomsAtLevelImpl"
+                    )
                     | (
                         "ScriptCore.Slots",
                         "Slots_GetRoutingSlotNamesImpl"
@@ -1542,6 +1547,22 @@ fn native_forwarder(
             ("ScriptCore.World", "World_GetDoorRoomsImpl") => (
                 Pointer, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::door_rooms(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetConnectedRoomsImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32"), Scalar("i32")],
+                "crate::saved_native_reader::rooms::connected(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetInsideRoomsAtLevelImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32"), Scalar("i32")],
+                "crate::saved_native_reader::rooms::inside(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetLotFrontDoorImpl") => (
+                Scalar("u64"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::rooms::front_door(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_GetInformationAboutRoomImpl") => (
+                AbiKind::Aggregate(24), &[Scalar("u64"), Scalar("i32"), Scalar("i32")],
+                "NativeAggregate24(crate::saved_native_reader::rooms::information(_arg0, _arg1, _arg2))",
             ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
@@ -4553,6 +4574,61 @@ mod tests {
             assert!(generated
                 .rust_source
                 .contains(&format!("-> NativeAggregate{size}")));
+        }
+    }
+
+    #[test]
+    fn room_queries_bind_typed_results_and_marshal_only_array_aliases() {
+        for (name, result, kinds, method) in [
+            (
+                "GetConnectedRooms",
+                "ptr",
+                &["u64", "i32", "i32"][..],
+                "connected",
+            ),
+            (
+                "GetInsideRoomsAtLevel",
+                "ptr",
+                &["u64", "i32", "i32"],
+                "inside",
+            ),
+            ("GetLotFrontDoor", "u64", &["u64", "u32"], "front_door"),
+            (
+                "GetInformationAboutRoom",
+                "aggregate:24",
+                &["u64", "i32", "i32"],
+                "information",
+            ),
+        ] {
+            let entry = format!("World_{name}Impl");
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", &entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.World");
+            declaration["arguments"] = Value::Array(
+                kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name": format!("a{i}"), "kind": kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            let target = format!("crate::saved_native_reader::rooms::{method}(");
+            assert_eq!(
+                generated.aliases.len(),
+                usize::from(result == "ptr"),
+                "{name}"
+            );
+            let body = if let Some(alias) = generated.aliases.first() {
+                let (original, alias) = generated
+                    .rust_source
+                    .split_once(&format!("#[export_name = {:?}]", alias.symbol))
+                    .unwrap();
+                assert!(!original.contains(&target));
+                alias
+            } else {
+                &generated.rust_source
+            };
+            assert!(body.contains(&target), "{name}");
         }
     }
 

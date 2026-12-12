@@ -83,6 +83,7 @@ internal static class PInvokeRedirectTests
         CheckSlotNamesResult();
         CheckSlotChildrenResult();
         CheckRoomIdsResult();
+        CheckRoomIdAliases();
         CheckFloatArrayArgument();
         CheckRouteGoalArguments();
         CheckFloatArrayResult();
@@ -205,6 +206,52 @@ internal static class PInvokeRedirectTests
         Marshal.WriteInt32(odd, 1);
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(odd)),
             "a partial slot child is rejected");
+    }
+
+    private static void CheckRoomIdAliases()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var world = new TypeDefinition("ScriptCore", "World", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var definition = new TypeDefinition("Sims3.SimIFace", "eRoomDefinition", Mono.Cecil.TypeAttributes.Public);
+            module.Types.Add(world);
+            module.Types.Add(definition);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            foreach (string name in new[] { "GetDoorRooms", "GetConnectedRooms", "GetInsideRoomsAtLevel" })
+            {
+                var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(module.TypeSystem.Int32));
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_" + name + "Impl", native);
+                method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+                if (name != "GetDoorRooms")
+                    method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
+                method.Parameters.Add(new ParameterDefinition(name == "GetConnectedRooms" ? module.TypeSystem.Int32 : definition));
+                method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.I4 };
+                method.MethodReturnType.HasFieldMarshal = true;
+                world.Methods.Add(method);
+            }
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var method in world.Methods)
+                aliases.Append("ScriptCore\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                    .Append("\toh_").Append(method.Name).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "room aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                foreach (var method in output.MainModule.GetType("ScriptCore.World").Methods)
+                {
+                    var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
+                    Require(info != null && info.Cookie == "room-ids"
+                        && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, method.Name);
+                }
+            }
+        }
     }
 
     private static void CheckRoomIdsResult()

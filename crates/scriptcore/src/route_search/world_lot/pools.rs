@@ -114,6 +114,10 @@ impl Curves {
     }
 
     fn sector(&self, tile: [i32; 2], level: i32, mask: u8) -> bool {
+        self.covers_sector(tile, level, mask, false)
+    }
+
+    fn covers_sector(&self, tile: [i32; 2], level: i32, mask: u8, whole: bool) -> bool {
         let [x, z] = tile.map(|v| v as i8 as f32);
         let centre = [x + 0.5, z + 0.5];
         let level = i32::from(level.wrapping_add(1) as i8) - 1;
@@ -136,13 +140,35 @@ impl Curves {
         } else {
             return false;
         };
-        [side[0], side[1], centre]
-            .into_iter()
-            .any(|point| self.point(point, level))
+        let points = [side[0], side[1], centre];
+        if whole {
+            self.0.iter().any(|edge| {
+                edge.level == level && points.into_iter().all(|point| edge.contains(point))
+            })
+        } else {
+            points.into_iter().any(|point| self.point(point, level))
+        }
     }
 }
 
 impl LotView {
+    /// Room area discounts water only when the whole triangle is submerged.
+    #[cfg(native_stubs)]
+    pub(crate) fn pool_covers_sector(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        mask: u8,
+    ) -> Result<bool, Unsupported> {
+        let base = level.wrapping_sub(1);
+        Ok(matches!(self.foundation_kind(tile, base)?, Some(3 | 6))
+            && self
+                .curved_pools
+                .as_ref()
+                .map_err(|_| Unsupported)?
+                .covers_sector(tile, base, mask, true))
+    }
+
     pub(super) fn curved_pool(&self, point: LotPoint, above: i32) -> Result<bool, Unsupported> {
         let base = above.wrapping_sub(1);
         let tile = [point.x, point.z].map(|v| i32::from(v.floor() as i32 as i8));
@@ -236,6 +262,16 @@ mod tests {
         assert!(curves.sector([3, 2], -1, 4));
         // The centre of (1, 2) is inside even though neither far corner is.
         assert!(curves.sector([1, 2], -1, 4));
+    }
+
+    #[test]
+    fn room_area_excludes_only_whole_sectors_under_a_curved_pool() {
+        let curves = Curves::new([edge(true)]);
+        assert!(curves.sector([2, 2], -1, 1));
+        assert!(!curves.covers_sector([2, 2], -1, 1, true));
+        assert!(curves.covers_sector([1, 2], -1, 1, true));
+        assert!(!curves.covers_sector([1, 2], -1, 4, true));
+        assert!(curves.covers_sector([3, 2], -1, 4, true));
     }
 
     #[test]

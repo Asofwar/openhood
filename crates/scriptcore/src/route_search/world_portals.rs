@@ -211,7 +211,7 @@ impl LotPortals {
         let internal_count = reader.u32()?;
         let edge_count = reader.u32()?;
         let main_entrance = reader.u32()? as i32;
-        reader.skip(8)?;
+        let front_doors = [reader.u32()? as i32, reader.u32()? as i32];
         let base_level = reader.u32()? as i32;
         let current = reader.u8()? != 0;
         let reset = reader.u8()? != 0;
@@ -250,6 +250,7 @@ impl LotPortals {
                 edge_waypoints,
                 edge_flags,
                 main_entrance,
+                front_doors,
                 base_level,
                 portal_list,
                 tunnels_built: current && !reset,
@@ -263,6 +264,39 @@ impl LotPortals {
             local_to_world,
             lot_area,
         })
+    }
+
+    /// Front-door queries address the lot-wide list, independently of boundary exits.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn front_door(&self, mode: u32) -> u64 {
+        let [calculated, selected] = self.connectivity.front_doors;
+        let lookup = |index| {
+            self.connectivity
+                .portal_list
+                .get(usize::try_from(index).ok()?)
+        };
+        match mode {
+            0 => lookup(selected).or_else(|| lookup(calculated)),
+            1 => lookup(selected),
+            2 => lookup(calculated),
+            _ => None,
+        }
+        .map_or(0, |door| door.owner)
+    }
+
+    /// Physical neighbours, independent of route permissions, locks and direction.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn adjacent_rooms(&self, area: u16) -> Option<Vec<u32>> {
+        self.connectivity.areas.get(usize::from(area))?;
+        let mut rooms = std::collections::BTreeSet::new();
+        for portal in self.area_portals(area).filter(|p| !p.shared_ends()) {
+            for side in portal.sides {
+                if side != u16::MAX && side != area {
+                    rooms.insert(side.saturating_sub(16) as i16);
+                }
+            }
+        }
+        Some(rooms.into_iter().map(|room| room as u32).collect())
     }
 
     /// The portal of `area.+0x04[index]`.
@@ -375,7 +409,9 @@ mod tests {
         placement.extend(0x77u64.to_le_bytes());
         placement.extend([0; 12]);
         word(&mut placement, 1); // main entrance
-        placement.extend([0; 12]);
+        word(&mut placement, 0); // default front door
+        word(&mut placement, 1); // selected front door
+        word(&mut placement, 0); // base level
         placement.extend([current, 0, 0]);
         placement.extend([0; 128]);
         word(&mut placement, 0);
@@ -474,6 +510,49 @@ mod tests {
         let second = bytes.len() - 158;
         bytes[second..second + 4].copy_from_slice(&2u32.to_le_bytes());
         assert!(LotPortals::read(&bytes, false).is_none());
+    }
+
+    #[test]
+    fn front_doors_index_the_lot_list_and_only_auto_mode_falls_back() {
+        let mut lot = LotPortals::read(&lot_location(10, 1, 1), true).unwrap();
+        assert_eq!(lot.front_door(0), 0xAA);
+        assert_eq!(lot.front_door(1), 0xAA);
+        assert_eq!(lot.front_door(2), 0xBB);
+        assert_eq!(lot.front_door(3), 0);
+        for invalid in [-1, 2] {
+            lot.connectivity.front_doors[1] = invalid;
+            assert_eq!(lot.front_door(1), 0);
+            assert_eq!(lot.front_door(0), 0xBB);
+        }
+        lot.connectivity.front_doors[0] = -1;
+        assert_eq!(lot.front_door(0), 0);
+    }
+
+    #[test]
+    fn adjacent_rooms_use_both_ends_and_ignore_direction_cost_and_shared_exits() {
+        let mut lot = LotPortals::read(&lot_location(10, 1, 1), true).unwrap();
+        lot.connectivity.resize_areas(23);
+        let area = &mut lot.connectivity.areas[17];
+        for (sides, flags) in [
+            ([17, 22], 1),
+            ([19, 17], 0),
+            ([17, 19], 0),
+            ([17, 17], 0),
+            ([3, 17], 0),
+            ([17, 16], 0),
+            ([17, 20], 2),
+            ([17, u16::MAX], 0),
+        ] {
+            area.portals.push(Some(Arc::new(PortalObject {
+                sides,
+                flags,
+                cost: 1.0e6,
+                ..PortalObject::default()
+            })));
+        }
+        assert_eq!(lot.adjacent_rooms(17), Some(vec![0, 3, 6]));
+        assert_eq!(lot.adjacent_rooms(18), Some(vec![]));
+        assert_eq!(lot.adjacent_rooms(23), None);
     }
 
     #[test]
