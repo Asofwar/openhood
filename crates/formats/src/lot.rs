@@ -726,8 +726,9 @@ pub fn parse_terrain_mask(bytes: &[u8]) -> Result<TerrainMask<'_>, Error> {
         .checked_mul(2)
         .ok_or(Error::Invalid("lot terrain selectors"))?;
     let selectors_le = reader.take(selector_bytes)?;
-    let blocks = reader.take(compressed_bytes)?;
+    // One uniform value per block precedes the explicit sample blocks.
     let uniform_values = reader.take(count)?;
+    let blocks = reader.take(compressed_bytes)?;
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("lot terrain mask trailing bytes"));
     }
