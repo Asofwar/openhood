@@ -1392,6 +1392,84 @@ pub(crate) unsafe fn window_screen_transform_into(
     known
 }
 
+/// Image types with their own reader (`0x1089780`, compared without the
+/// two low bits by `0xD63980`).
+const READER_IMAGE_TYPES: [u32; 24] = [
+    0x0580_a2b4,
+    0x0589_dc44,
+    0x0580_a2cc,
+    0x05b1_7698,
+    0x05b1_b524,
+    0x626f_60cc,
+    0x2e75_c764,
+    0xad36_6f94,
+    0xd84e_7fc4,
+    0x6b6d_837c,
+    0x2653_e3c8,
+    0x5de9_dba0,
+    0x2d42_84f0,
+    0xfcea_b658,
+    0xf6a0_b710,
+    0x9a6b_ff0c,
+    0x8f78_f748,
+    0x4894_85b4,
+    0x5437_2470,
+    0x4638_d6d0,
+    0xf708_262c,
+    0xdc0f_b990,
+    0x85aa_4520,
+    0x7461_adb0,
+];
+/// Types that the UI image factory reads (`0x7E73D0`): DDS, PNG, JPEG and
+/// TGA.
+const FACTORY_IMAGE_TYPES: [u32; 4] = [0x00b2_d882, 0x2f7d_0004, 0x2f7d_0002, 0x2f7d_0006];
+/// The type that `0x77F350` builds an image for without a resource.
+const BUILT_IMAGE_TYPE: u32 = 0x0cc0_ec90;
+
+/// A new image or hit mask gets a handle from the window manager's table
+/// (slot `0xC8`, prefix `0x30`), which the headless host shares with the
+/// windows. `None` when the game lookup is not ready.
+fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    let key = oh_dbpf::Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    if !crate::resources::installed_resource_exists(&key)? {
+        return Some(0);
+    }
+    lock(&WINDOWS).allocate()
+}
+
+/// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
+/// loads the resource (`0x7E8390`). Other types go to the UI image factory
+/// (`0x7E88D0`), which takes only its own types. Its stack of image
+/// replacements (`0x11658CC`) is filled and emptied by layout reading
+/// (`0x7E8DC0`, `0x7E8CB0`) and is empty when a script runs. A missing
+/// resource gives 0. `None` when the answer is not known.
+pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    if READER_IMAGE_TYPES.contains(&(type_id & !3)) || FACTORY_IMAGE_TYPES.contains(&type_id) {
+        return image_handle(instance, group, type_id);
+    }
+    if type_id == BUILT_IMAGE_TYPE {
+        return None;
+    }
+    Some(0)
+}
+
+/// `UIManager_LoadUIHitMaskImpl` (`0x779470`): the hit mask factory
+/// (`0x548CB0`) reads the types `0x2F7D0000` to `0x2F7D0031`. A missing
+/// resource gives 0. `None` when the answer is not known.
+pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Option<u32> {
+    if type_id == u32::MAX {
+        return None;
+    }
+    if (0x2f7d_0000..0x2f7d_0032).contains(&type_id) {
+        return image_handle(instance, group, type_id);
+    }
+    Some(0)
+}
+
 /// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
 /// back (`+0x70`), and the window manager refreshes the cursor only when
 /// the window is, or holds, the window under the pointer (`0x50AEC0`). The
@@ -2295,6 +2373,26 @@ mod tests {
             window_screen_transform(u32::MAX, [0.0; 2], true),
             (true, None)
         );
+    }
+
+    #[test]
+    fn only_image_types_with_a_reader_load_images() {
+        assert_eq!(load_ui_image(1, 0, 0x1234_5678), Some(0));
+        assert_eq!(load_ui_image(1, 0, BUILT_IMAGE_TYPE), None);
+        assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0032), Some(0));
+        assert_eq!(load_ui_hit_mask(1, 0, u32::MAX), None);
+        // Without the game lookup the resource cannot be checked.
+        if crate::resources::installed_resource_exists(&oh_dbpf::Tgi {
+            type_id: 0x2f7d_0004,
+            group: 0,
+            instance: 1,
+        })
+        .is_none()
+        {
+            assert_eq!(load_ui_image(1, 0, 0x2f7d_0004), None);
+            assert_eq!(load_ui_image(1, 0, 0x0580_a2b5), None);
+            assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0000), None);
+        }
     }
 
     #[test]

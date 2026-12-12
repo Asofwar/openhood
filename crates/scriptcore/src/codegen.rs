@@ -1340,6 +1340,16 @@ fn native_forwarder(
             &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
             "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
         ),
+        ("ScriptCore.UIManager", "UIManager_LoadUIImageImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_ui_image(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIImageImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadUIHitMaskImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_ui_hit_mask(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIHitMaskImpl\"); 0 })",
+        ),
         ("ScriptCore.UIManager", "UIManager_InvalidateCursorImpl") => (
             Void,
             &[Scalar("u32")],
@@ -2518,6 +2528,26 @@ mod tests {
                     {"name": "s", "kind": "i32"}
                 ]),
                 "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+            ),
+            (
+                "UIManager_LoadUIImageImpl",
+                "u32",
+                json!([
+                    {"name": "i", "kind": "u64"},
+                    {"name": "g", "kind": "u32"},
+                    {"name": "t", "kind": "u32"}
+                ]),
+                "crate::windows::load_ui_image(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIImageImpl\"); 0 })",
+            ),
+            (
+                "UIManager_LoadUIHitMaskImpl",
+                "u32",
+                json!([
+                    {"name": "i", "kind": "u64"},
+                    {"name": "g", "kind": "u32"},
+                    {"name": "t", "kind": "u32"}
+                ]),
+                "crate::windows::load_ui_hit_mask(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_LoadUIHitMaskImpl\"); 0 })",
             ),
             (
                 "UIManager_InvalidateCursorImpl",

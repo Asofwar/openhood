@@ -401,6 +401,14 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
     i8::from(resource_exists_by_key(&key))
 }
 
+/// Whether the installed packages hold the key, or `None` before the game
+/// lookup is ready.
+pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
+    XML_RESOURCES
+        .get()
+        .map(|resources| resources.vfs.get(key).is_some())
+}
+
 pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
     (key.type_id != XML && save_resource_scope::contains(key))
         || XML_RESOURCES
