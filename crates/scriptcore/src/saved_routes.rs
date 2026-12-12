@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use oh_formats::save_native::route::{Route, RouteGoal};
 
+use crate::route_plan::{self, PlanState};
 #[cfg(native_stubs)]
-use crate::saved_world_routing::SavedWorldRouting;
-#[cfg(native_stubs)]
-use oh_world::native_objects::NativeObjects;
+use crate::route_plan::{FollowerPose, ReplanRoute, RouteSearch, Unsupported};
 
 /// A route registered from a saved world. Its destination retains the same goal
 /// after the native save reader drops its reference.
@@ -18,8 +17,8 @@ pub(crate) struct SavedRoute {
     forbidden_portals: Vec<u64>,
     /// `+0x1F0`, zero from every route constructor and not saved.
     meta_type: u32,
-    #[cfg(native_stubs)]
-    path: Vec<[f32; 3]>,
+    /// Subpaths, path type, active flag and replan counter of the frame.
+    plan: PlanState,
 }
 
 impl SavedRoute {
@@ -29,8 +28,7 @@ impl SavedRoute {
             goal,
             forbidden_portals: Vec::new(),
             meta_type: 0,
-            #[cfg(native_stubs)]
-            path: Vec::new(),
+            plan: PlanState::default(),
         }
     }
 
@@ -108,57 +106,69 @@ impl SavedRoute {
         self.meta_type = meta_type;
     }
 
-    #[cfg(any(native_stubs, test))]
-    fn allows_pedestrian_planning(&self) -> bool {
-        // The primary RouteOption.DisablePlanningAsPedestrian flag also
-        // applies to car routes created with BeginAsCar and EndAsCar.
-        !self.get_option(0x20, false)
+    #[cfg(native_stubs)]
+    /// Follower GUID, route `+0x40`.
+    pub(crate) fn follower(&self) -> u64 {
+        self.route.object_fields[0]
     }
 
     #[cfg(native_stubs)]
-    pub(super) fn replan(
+    fn replan_route(&mut self) -> ReplanRoute<'_> {
+        let [follower, second_object] = &mut self.route.object_fields;
+        ReplanRoute {
+            state: &mut self.plan,
+            follower: *follower,
+            second_object,
+            route_words: &mut self.route.routing_words,
+            goal: self.goal.as_deref(),
+            filter: &self.route.filter,
+            forbidden_portals: &self.forbidden_portals,
+        }
+    }
+
+    #[cfg(native_stubs)]
+    /// `Route_Replan` (`0x765490`).
+    pub(crate) fn replan(
         &mut self,
-        objects: &NativeObjects,
-        world: Option<&SavedWorldRouting>,
-    ) -> Option<[u8; 72]> {
-        self.path.clear();
-        // The walk planner does not model portals the route must avoid.
-        if !self.allows_pedestrian_planning() || !self.forbidden_portals.is_empty() {
-            return None;
-        }
-        let guid = self.route.object_fields[0];
-        let object = objects.get(objects.handle_for_guid(guid)?)?;
-        let transform = object.transform?;
-        if transform.parent.is_some()
-            || object.group_origin != [0.; 3]
-            || object.group_heading != 0.
-        {
-            return None;
-        }
-        let goal = self.goal.as_deref()?;
-        let plan = world?.plan_walk(transform.position, goal)?;
-        let destination = *plan.path.last()?;
-        let result = replan_success(
-            destination,
-            plan.tag,
-            plan.distance,
-            [plan.sample_count, plan.accepted_count, plan.rejected_count],
-        );
-        self.path = plan.path;
-        use std::io::{self, Write};
-        let _ = writeln!(
-            io::stdout().lock(),
-            "BOOT_STAGE\tPublished saved pedestrian path ({} points, {:.2} m)",
-            self.path.len(),
-            plan.distance,
-        );
-        Some(result)
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; 72], Unsupported> {
+        self.replan_route().replan(follower, search)
+    }
+
+    #[cfg(native_stubs)]
+    /// `Route_ReplanFromPosition` (`0x765550`).
+    pub(crate) fn replan_from_position(
+        &mut self,
+        position: [f32; 3],
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; 72], Unsupported> {
+        self.replan_route()
+            .replan_from_position(position, follower, search)
+    }
+
+    #[cfg(native_stubs)]
+    /// `Route_GetDestPoint` (`0x7532D0`).
+    pub(crate) fn dest_point(&self) -> Option<[f32; 3]> {
+        self.plan.dest_point()
+    }
+
+    #[cfg(native_stubs)]
+    /// `Route_StopFollowingRoute` (`0x753230`).
+    pub(crate) fn stop_following(&mut self, stop_mode: i32) -> bool {
+        self.plan.stop_following(stop_mode)
     }
 
     #[cfg(native_stubs)]
     pub(super) fn path_start(&self, path_index: u32) -> [f32; 3] {
         if path_index == 0 {
-            self.path.first().copied().unwrap_or_default()
+            self.plan
+                .subpaths
+                .first()
+                .and_then(|path| path.first())
+                .copied()
+                .unwrap_or_default()
         } else {
             [0.; 3]
         }
@@ -168,33 +178,7 @@ impl SavedRoute {
 /// Returns the stock RoutePlanResult for an unavailable route planner.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn replan_unavailable() -> [u8; 72] {
-    let mut result = [0; 72];
-    result[..4].copy_from_slice(&2u32.to_le_bytes());
-    result
-}
-
-#[cfg(any(native_stubs, test))]
-fn replan_success(
-    destination: [f32; 3],
-    tag: u32,
-    distance: f32,
-    [generated, accepted, rejected]: [u32; 3],
-) -> [u8; 72] {
-    let mut result = [0; 72];
-    for (offset, field) in [
-        (0, 1),
-        (8, tag),
-        (16, destination[0].to_bits()),
-        (20, destination[1].to_bits()),
-        (24, destination[2].to_bits()),
-        (28, distance.to_bits()),
-        (56, generated),
-        (60, accepted),
-        (64, rejected),
-    ] {
-        result[offset..offset + 4].copy_from_slice(&field.to_le_bytes());
-    }
-    result
+    route_plan::result_with_status(route_plan::status::FAILED)
 }
 
 #[cfg(test)]
@@ -234,22 +218,6 @@ mod tests {
         let result = replan_unavailable();
         assert_eq!(u32::from_le_bytes(*result.first_chunk().unwrap()), 2);
         assert!(result[4..].iter().all(|&byte| byte == 0));
-    }
-
-    #[test]
-    fn writes_success_tag_destination_and_distance_into_the_native_result() {
-        let result = replan_success([1., 2., 3.], 4, 9., [5, 3, 2]);
-        let field = |offset| u32::from_le_bytes(result[offset..offset + 4].try_into().unwrap());
-        assert_eq!(field(0), 1);
-        assert_eq!(field(8), 4);
-        assert_eq!(
-            [field(16), field(20), field(24)].map(f32::from_bits),
-            [1., 2., 3.]
-        );
-        assert_eq!(f32::from_bits(field(28)), 9.);
-        assert_eq!(field(56), 5);
-        assert_eq!(field(60), 3);
-        assert_eq!(field(64), 2);
     }
 
     #[test]
@@ -293,6 +261,15 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_route_has_no_plan_and_no_destination_point() {
+        let route = fixture(None);
+        assert_eq!(route.plan, PlanState::default());
+        assert_eq!(route.plan.dest_point(), None);
+        assert_eq!(route.plan.path_type, 0);
+        assert!(!route.plan.active);
+    }
+
+    #[test]
     fn the_meta_type_starts_at_zero_and_keeps_the_last_value() {
         let mut route = fixture(None);
         assert_eq!(route.meta_type(), 0);
@@ -311,17 +288,6 @@ mod tests {
         assert!(!route.get_option(0x10, false));
         assert!(route.get_option(0x20, true));
         assert!(!route.get_option(0x20, false));
-    }
-
-    #[test]
-    fn car_route_options_prohibit_pedestrian_replanning() {
-        let mut route = fixture(None);
-        assert!(route.allows_pedestrian_planning());
-        assert!(route.set_option(0x2000F0, true, false));
-        assert!(!route.allows_pedestrian_planning());
-        assert!(route.set_option(0x20, false, false));
-        assert!(route.set_option(0x20, true, true));
-        assert!(route.allows_pedestrian_planning());
     }
 
     #[test]

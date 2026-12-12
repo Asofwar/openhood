@@ -361,6 +361,23 @@ pub(super) unsafe fn write_route_path_start(
     }
 }
 
+/// `Route_GetDestPoint` (`0x753950`): writes the end of the planned route and
+/// answers true, or leaves the output untouched and answers false for an
+/// unknown route or one without a valid subpath.
+///
+/// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
+pub(super) unsafe fn write_route_dest_point(route: u32, output: *mut core::ffi::c_void) -> i8 {
+    let Some(point) =
+        crate::saved_native_reader::with_route(route, |route| route.dest_point()).flatten()
+    else {
+        return 0;
+    };
+    if !output.is_null() {
+        unsafe { output.cast::<[f32; 3]>().write_unaligned(point) };
+    }
+    1
+}
+
 /// `World_FindGoodLocationForSpecialLotObject`: the place and rotation of a
 /// lot's mailbox or trash can; null outputs are skipped.
 ///

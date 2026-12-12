@@ -1263,8 +1263,20 @@ pub(super) fn update_vehicle_route(
     }
 }
 
+/// Runs a replan native on a saved route through the planning frame with the
+/// walk search behind it. An unknown handle answers the stock failure (2);
+/// like an answer the search cannot give exactly, it is recorded as
+/// unsupported because the route may be one OpenHood did not restore.
 #[cfg(native_stubs)]
-pub(super) fn replan_route(handle: u32) -> [u8; 72] {
+fn replan_saved_route(
+    handle: u32,
+    entry_point: &'static str,
+    replan: impl FnOnce(
+        &mut SavedRoute,
+        Result<Option<crate::route_plan::FollowerPose>, crate::route_plan::Unsupported>,
+        &mut dyn crate::route_plan::RouteSearch,
+    ) -> Result<[u8; 72], crate::route_plan::Unsupported>,
+) -> [u8; 72] {
     let Ok(mut readers) = READERS.lock() else {
         return crate::saved_routes::replan_unavailable();
     };
@@ -1275,13 +1287,54 @@ pub(super) fn replan_route(handle: u32) -> [u8; 72] {
         let Some(SavedPayload::Route(route)) = reader.payloads.get_mut(ordinal)?.as_mut() else {
             return None;
         };
-        route.replan(&reader.world, reader.routing.as_ref())
+        let follower = follower_pose(&reader.world, &reader.dynamic, route.follower());
+        let mut search = crate::route_plan::walk_search::WalkSearch::new(reader.routing.as_ref());
+        replan(route, follower, &mut search).ok()
     });
     result.unwrap_or_else(|| {
-        let count = reader.unimplemented.entry("Route_Replan").or_default();
-        *count = count.saturating_add(1);
+        record_unimplemented_in(reader, entry_point);
         crate::saved_routes::replan_unavailable()
     })
+}
+
+/// Follower position and forward axis (`0x939560`, `0x959000`, `0x959060`):
+/// `None` when no object has the GUID, unsupported when its world pose is
+/// not available.
+#[cfg(native_stubs)]
+fn follower_pose(
+    world: &NativeObjects,
+    dynamic: &HashMap<u64, DynamicObject>,
+    guid: u64,
+) -> Result<Option<crate::route_plan::FollowerPose>, crate::route_plan::Unsupported> {
+    let known = dynamic.contains_key(&guid) || world.handle_for_guid(guid).is_some();
+    if !known {
+        return Ok(None);
+    }
+    let pose = world
+        .world_pose(guid)
+        .ok_or(crate::route_plan::Unsupported)?;
+    Ok(Some(crate::route_plan::FollowerPose {
+        position: pose.position,
+        forward: pose.z_axis(),
+    }))
+}
+
+/// `Route_Replan` (`0x765490`).
+#[cfg(native_stubs)]
+pub(super) fn replan_route(handle: u32) -> [u8; 72] {
+    replan_saved_route(handle, "Route_Replan", |route, follower, search| {
+        route.replan(follower, search)
+    })
+}
+
+/// `Route_ReplanFromPosition` (`0x765550`).
+#[cfg(native_stubs)]
+pub(super) fn replan_route_from_position(handle: u32, position: [f32; 3]) -> [u8; 72] {
+    replan_saved_route(
+        handle,
+        "Route_ReplanFromPosition",
+        |route, follower, search| route.replan_from_position(position, follower, search),
+    )
 }
 
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
