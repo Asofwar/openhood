@@ -34,6 +34,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) roads: Option<crate::road_network::Roads>,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
+    /// Portal lock flag of each lot routing record (`LotRouting+0x8F`).
+    portal_locks: HashMap<u64, bool>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
@@ -236,6 +238,14 @@ impl SavedWorldRouting {
             .is_some_and(|spaces| spaces.update_lock(owner, created))
     }
 
+    /// `0x62FB60`: sets the portal lock of a lot that has a routing record.
+    pub(super) fn set_portal_lock(&mut self, lot: u64, locked: bool) -> bool {
+        self.portal_locks
+            .get_mut(&lot)
+            .map(|lock| *lock = locked)
+            .is_some()
+    }
+
     pub(super) fn set_portal_cost(&mut self, lot: u64, owner: u64, cost: f32) -> bool {
         let Some(portals) = self.portals.get_mut(&lot) else {
             return false;
@@ -337,6 +347,7 @@ impl SavedWorldRouting {
                     .with_context(|| format!("read saved portals {}", entry.tgi))?,
             );
         }
+        let portal_locks = lots.iter().map(|lot| (lot.id(), false)).collect();
         ensure!(
             lot_ids.is_empty(),
             "saved lots are missing routing locations"
@@ -352,6 +363,7 @@ impl SavedWorldRouting {
             roads,
             lots,
             portals,
+            portal_locks,
             shape_spaces,
             stale_shapes: HashSet::new(),
             removed_owners: HashSet::new(),

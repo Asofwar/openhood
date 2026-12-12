@@ -3221,6 +3221,30 @@ pub(crate) fn set_ocean_portal_owner(guid: u64) -> i8 {
     1
 }
 
+/// `RouteManager_SetPortalLockStatus` (`0x74B490`, `0x62FB60`): writes the
+/// lock flag of the lot's routing record. `0x628A90` rejects 0, all ones and
+/// the global object manager; a lot without a record answers `false`.
+#[cfg(native_stubs)]
+pub(crate) fn set_portal_lock_status(lot: u64, locked: i8) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if lot == 0 || lot == u64::MAX || lot == reader.global_object_group {
+        return 0;
+    }
+    if let Some(routing) = reader.routing.as_mut() {
+        return i8::from(routing.set_portal_lock(lot, locked != 0));
+    }
+    *reader
+        .unimplemented
+        .entry("RouteManager_SetPortalLockStatus")
+        .or_default() += 1;
+    0
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -4094,16 +4118,87 @@ fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
                     candidates.uncertain.push(object.guid);
                 }
             } else if object.group == reader.global_object_group && object.location.is_some() {
+                // `0x749ADA` keeps the object when `(room == Location.room) as i32`
+                // equals the requested room, so only rooms -1, 0 and 1 can match.
                 match reader.locations.get(&object.guid) {
+                    _ if !(-1..=1).contains(&room) => (),
                     Some(placed) if placed.lot != lot => (),
-                    Some(placed) if room == -1 || placed.room.map(i32::from) == Some(room) => {
-                        candidates.confirmed.push(object.guid);
+                    Some(_) if room == -1 => candidates.confirmed.push(object.guid),
+                    Some(SavedPlacedLocation {
+                        room: Some(saved), ..
+                    }) => {
+                        if global_room_matches(i32::from(*saved), room) {
+                            candidates.confirmed.push(object.guid);
+                        }
                     }
-                    Some(placed) if placed.room.is_some() => (),
+                    None if outside_every_lot(reader, object) => (),
                     _ => candidates.uncertain.push(object.guid),
                 }
             }
         }
+    })
+}
+
+/// A global object that is not a sim keeps the lot of its Location at 0 or
+/// at the global manager: the global manager answers kind 2 (`0xC8AF30`), and
+/// only a lot manager (`0xAB4630`) or a discouragement footprint (`0x834370`)
+/// writes a lot (`0xC8ADD0`). A sim whose Location was reset off every lot
+/// (`0xC896E0`, level `INT_MAX`) reloads with lot 0 as well. OpenHood relies
+/// on that only when the root stands outside the padded bounds of every lot.
+#[cfg(native_stubs)]
+fn outside_every_lot(reader: &Reader, object: &NativeObjectState) -> bool {
+    let mut root = object;
+    for _ in 0..reader.world.len() {
+        let Some(parent) = root.transform.and_then(|transform| transform.parent) else {
+            break;
+        };
+        let Some(next) = reader
+            .world
+            .handle_for_guid(parent.guid)
+            .and_then(|handle| reader.world.get(handle))
+        else {
+            return false;
+        };
+        root = next;
+    }
+    let Some(routing) = reader.routing.as_ref() else {
+        return false;
+    };
+    off_lot_root(
+        root.spatial.sim,
+        root.location,
+        root.transform
+            .and_then(|transform| transform.parent)
+            .is_some(),
+        reader.world.world_pose(root.guid).map(|pose| pose.position),
+        |position| {
+            routing
+                .lots
+                .iter()
+                .any(|lot| lot.contains_world_xz(position))
+        },
+    )
+}
+
+/// The room filter of the global manager pass (`0x749ADA`).
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+fn global_room_matches(saved: i32, room: i32) -> bool {
+    room == -1 || i32::from(saved == room) == room
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+fn off_lot_root(
+    sim: bool,
+    location: Option<NativeLocation>,
+    attached: bool,
+    position: Option<[f32; 3]>,
+    on_a_lot: impl Fn([f32; 3]) -> bool,
+) -> bool {
+    if attached || (sim && !location.is_some_and(|location| location.level == i32::MAX)) {
+        return false;
+    }
+    position.is_some_and(|position| {
+        position.iter().all(|value| value.is_finite()) && !on_a_lot(position)
     })
 }
 
@@ -4373,6 +4468,50 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_global_room_filter_compares_the_match_flag_with_the_room() {
+        use super::global_room_matches;
+        assert!(global_room_matches(7, -1));
+        assert!(global_room_matches(3, 0));
+        assert!(!global_room_matches(0, 0));
+        assert!(global_room_matches(1, 1));
+        assert!(!global_room_matches(2, 1));
+        assert!(!global_room_matches(2, 2));
+    }
+
+    #[test]
+    fn only_a_root_off_every_lot_is_known_to_have_no_lot() {
+        use super::off_lot_root;
+        use oh_world::native_objects::NativeLocation;
+        let reset = NativeLocation {
+            flags: 0,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        };
+        let placed = NativeLocation { level: 0, ..reset };
+        let lot = |position: [f32; 3]| position[0] < 10.0;
+        let outside = Some([20.0, 1.0, 5.0]);
+        assert!(off_lot_root(false, Some(placed), false, outside, lot));
+        assert!(!off_lot_root(
+            false,
+            Some(placed),
+            false,
+            Some([5.0, 1.0, 5.0]),
+            lot
+        ));
+        assert!(!off_lot_root(false, Some(placed), false, None, lot));
+        assert!(!off_lot_root(
+            false,
+            Some(placed),
+            false,
+            Some([f32::NAN, 0.0, 0.0]),
+            lot
+        ));
+        assert!(!off_lot_root(false, Some(placed), true, outside, lot));
+        assert!(off_lot_root(true, Some(reset), false, outside, lot));
+        assert!(!off_lot_root(true, Some(placed), false, outside, lot));
+    }
 
     use super::*;
 

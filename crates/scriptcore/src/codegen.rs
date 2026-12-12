@@ -662,6 +662,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "crate::saved_native_reader::set_ocean_portal_owner(_arg0)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_SetPortalLockStatus") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::set_portal_lock_status(_arg0, _arg1)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalCost") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_portal_cost(_arg0, _arg1)",
@@ -1984,6 +1988,13 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetPortalLockStatus",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}, {"name": "locked", "kind": "i8"}]),
+                "set_portal_lock_status(_arg0, _arg1)",
             ),
             (
                 "ScriptCore.World",

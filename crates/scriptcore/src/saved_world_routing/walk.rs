@@ -341,6 +341,7 @@ mod tests {
             roads: None,
             lots: Vec::new(),
             portals: Default::default(),
+            portal_locks: Default::default(),
             stairs: Default::default(),
             shape_spaces: Default::default(),
             stale_shapes: Default::default(),
@@ -468,6 +469,19 @@ mod tests {
             [5.0, 2.0, 5.0]
         );
         assert_eq!(world.portals[&11], portals);
+    }
+
+    #[test]
+    fn locks_the_portals_only_of_a_lot_with_a_routing_record() {
+        let mut world = fixture(0, false);
+        world.portal_locks.insert(10, false);
+        assert!(world.set_portal_lock(10, true));
+        assert!(world.portal_locks[&10]);
+        assert!(world.set_portal_lock(10, false));
+        assert!(world.set_portal_lock(10, false));
+        assert!(!world.portal_locks[&10]);
+        assert!(!world.set_portal_lock(11, true));
+        assert!(!world.portal_locks.contains_key(&11));
     }
 
     #[test]
